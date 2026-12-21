@@ -1,33 +1,61 @@
 use super::*;
 
+fn cached_automatic_device_type(value: &serde_json::Value) -> Option<u8> {
+    crate::continuity::discovery::endpoint_cache::automatic_cached_type(value)
+}
 
-/// Starts a background client that continuously discovers every non-PC Xiaomi
-/// peer and keeps one authenticated KCP/MessageCenter session alive per device.
-/// The long-lived physical route is what makes HyperOS mark this Linux PC as a
-/// direct clipboard target instead of waiting for a phone-initiated route that
-/// newer devices may never open on their own.
+#[cfg(test)]
+mod admission_tests {
+    use super::cached_automatic_device_type;
+
+    #[test]
+    fn cached_endpoints_require_a_known_mobile_type() {
+        for kind in [1, 2] {
+            assert_eq!(cached_automatic_device_type(&serde_json::json!({ "device_type": kind })), Some(kind));
+        }
+        for value in [serde_json::json!({}), serde_json::json!({ "device_type": "phone" }),
+            serde_json::json!({ "device_type": 0 }), serde_json::json!({ "device_type": 3 }),
+            serde_json::json!({ "device_type": 4 }), serde_json::json!({ "device_type": 19 }),
+            serde_json::json!({ "device_type": 257 })] {
+            assert_eq!(cached_automatic_device_type(&value), None);
+        }
+    }
+}
+
+/// 为同账号手机和平板保持经过认证的 KCP/MessageCenter 会话。
+/// 自动建链白名单不影响发现以及由对端发起的连接。
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_realtime_outbound_manager(
-    config: Arc<AppConfig>,
+    shared_discovery: Option<Arc<discovery::ContinuityDiscovery>>,
+    host: Arc<dyn crate::continuity::sdk::host_adapter::HostAdapter>,
+    config: Arc<EngineConfig>,
     profile: Arc<LinuxDeviceProfile>,
     identity: Arc<DeviceIdentity>,
     local_adv_key: [u8; ADV_KEY_LEN],
-    local_device_info: Arc<Mutex<TrustedDeviceInfoFrame>>,
+    local_device_info: Arc<Mutex<PublishedDeviceInfo>>,
     commands: Arc<XiaomiServiceCommandBus>,
     connection_tracker: Arc<XiaomiServiceConnectionTracker>,
-    outbound_clipboards: OutboundClipboardHistory,
+    bindings: SessionBindings,
 ) -> anyhow::Result<()> {
-    let discovery = discovery::ContinuityDiscovery::new()
-        .context("create Xiaomi realtime outbound discovery")?;
-    discovery
-        .start_browsing()
-        .context("start Xiaomi realtime outbound discovery")?;
+    let (discovery, owns_discovery) = match shared_discovery {
+        Some(existing) => (existing, false),
+        None => {
+            let created = discovery::ContinuityDiscovery::new(bindings.p2p.policy.clone(), host.clone())
+                .context("create Xiaomi realtime outbound discovery")?;
+            created
+                .start_browsing()
+                .context("start Xiaomi realtime outbound discovery")?;
+            (Arc::new(created), true)
+        }
+    };
 
     thread::Builder::new()
         .name("xiaomi-outbound-manager".to_owned())
         .spawn(move || {
             realtime_outbound_manager_loop(
                 discovery,
+                owns_discovery,
+                host,
                 config,
                 profile,
                 identity,
@@ -35,7 +63,7 @@ pub fn spawn_realtime_outbound_manager(
                 local_device_info,
                 commands,
                 connection_tracker,
-                outbound_clipboards,
+                bindings,
             );
         })
         .context("start Xiaomi realtime outbound manager")?;
@@ -44,15 +72,17 @@ pub fn spawn_realtime_outbound_manager(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn realtime_outbound_manager_loop(
-    discovery: discovery::ContinuityDiscovery,
-    config: Arc<AppConfig>,
+    discovery: Arc<discovery::ContinuityDiscovery>,
+    owns_discovery: bool,
+    host: Arc<dyn crate::continuity::sdk::host_adapter::HostAdapter>,
+    config: Arc<EngineConfig>,
     profile: Arc<LinuxDeviceProfile>,
     identity: Arc<DeviceIdentity>,
     local_adv_key: [u8; ADV_KEY_LEN],
-    local_device_info: Arc<Mutex<TrustedDeviceInfoFrame>>,
+    local_device_info: Arc<Mutex<PublishedDeviceInfo>>,
     commands: Arc<XiaomiServiceCommandBus>,
     connection_tracker: Arc<XiaomiServiceConnectionTracker>,
-    outbound_clipboards: OutboundClipboardHistory,
+    bindings: SessionBindings,
 ) {
     let local_device_id = profile.device_id_short_hex().to_ascii_lowercase();
     let expected_account_hash = discovery::account_hash_for_uid(&identity.uid);
@@ -64,20 +94,25 @@ pub(super) fn realtime_outbound_manager_loop(
     let mut announced_devices = HashSet::<String>::new();
 
     loop {
-        if crate::runtime::service_bus::service_stop_requested() {
-            discovery.shutdown();
+        if commands.is_stopped() {
+            if owns_discovery {
+                discovery.shutdown();
+            }
             break;
         }
         let mut candidates =
             HashMap::<String, (String, Vec<discovery::DiscoveredXiaomiDevice>)>::new();
-        let endpoints_path = config.data_dir.join("xiaomi").join("ble-wlan-endpoints.json");
-        if let Ok(bytes) = std::fs::read(&endpoints_path) {
-            if let Ok(map) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes) {
+        let observed = discovery.get_xiaomi_candidates();
+        // 缓存只属于其登录账号；旧版未记录类型的端点等下一次真实设备信息交换再使用。
+        if let Some(map) = crate::continuity::discovery::endpoint_cache::load_account_endpoints(&config.data_dir, Some(&identity.uid)) {
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_millis() as i64;
                 for val in map.values() {
+                    let Some(device_type) = cached_automatic_device_type(val) else {
+                        continue;
+                    };
                     let updated_at = val.get("updated_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
                     if now_ms.saturating_sub(updated_at) > 86_400_000 {
                         continue;
@@ -99,29 +134,31 @@ pub(super) fn realtime_outbound_manager_loop(
                             .unwrap_or("")
                             .to_string();
                         if !ip.is_empty() && port > 0 && port <= u16::MAX as u64 {
-                            let same_subnet = match (
-                                lan_address::preferred_lan_ipv4()
-                                    .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok()),
-                                ip.parse::<std::net::Ipv4Addr>().ok(),
+                            let local_ip = interconnect_core::sdk::protocol::lan_ip::preferred_lan_ipv4(
+                                host.local_interfaces(),
+                            );
+                            if !crate::continuity::discovery::endpoint_cache::is_same_ipv4_subnet(
+                                local_ip, ip, false,
                             ) {
-                                (Some(local_ip), Some(peer_ip)) => {
-                                    local_ip.octets()[..3] == peer_ip.octets()[..3]
-                                }
-                                _ => true,
-                            };
-                            if !same_subnet {
                                 continue;
                             }
                             // 缓存仅作为候选回退，不能写回实时发现，否则每轮循环都会
                             // 用旧端口覆盖手机监听器重启后刚刚通告的新端口。
                             let device_id_lower = did.trim().to_ascii_lowercase();
                             if !device_id_lower.is_empty() && device_id_lower != local_device_id {
+                                if observed.iter().any(|device| {
+                                    device.device_id.eq_ignore_ascii_case(&device_id_lower)
+                                        && (!device.supports_automatic_session()
+                                            || !device.matches_account_hash(expected_account_hash))
+                                }) {
+                                    continue;
+                                }
                                 let synth = discovery::DiscoveredXiaomiDevice {
                                     device_id: did.to_string(),
                                     account_hash: Some(expected_account_hash),
                                     device_name: name.to_string(),
                                     name_source: "ble_00150323".to_string(),
-                                    device_type: "phone".to_string(),
+                                    device_type: discovery::lyra_device_type_label(device_type),
                                     model_name,
                                     market_name,
                                     ip_addresses: vec![ip.to_string()],
@@ -139,9 +176,9 @@ pub(super) fn realtime_outbound_manager_loop(
                                     observed_at_ms: updated_at,
                                     app_data_len: None,
                                     app_data_sha256: None,
-                                    trust_state: discovery::TrustState::Authenticated,
-                                    connection_state: discovery::ConnectionState::Connected,
-                                    sync_capable: true,
+                                    trust_state: discovery::TrustState::Unknown,
+                                    connection_state: discovery::ConnectionState::NotConnected,
+                                    sync_capable: false,
                                 };
                                 let entry = candidates
                                     .entry(device_id_lower)
@@ -154,21 +191,16 @@ pub(super) fn realtime_outbound_manager_loop(
                         }
                     }
                 }
-            }
         }
-        for device in discovery.get_xiaomi_candidates() {
-            // short account hash only admits a candidate; AccountPair later
-            // performs the certificate-backed trust decision.
+        for device in observed {
+            // 短账号哈希仅用于候选筛选，AccountPair 才负责后续证书认证。
             if !device.matches_account_hash(expected_account_hash) {
                 continue;
             }
             let device_id = device.device_id.trim().to_ascii_lowercase();
-            // All PC advertisements are excluded, not only the canonical local
-            // id. This also hides stale mDNS aliases for this machine
-            // and prevents a loopback Xiaomi AccountPair attempt.
             if device_id.is_empty()
                 || device_id == local_device_id
-                || device.device_type == "xiaomi_pc"
+                || !device.supports_automatic_session()
             {
                 continue;
             }
@@ -187,12 +219,12 @@ pub(super) fn realtime_outbound_manager_loop(
                 announced_devices.clear();
             }
             if announced_devices.insert(device_id.clone()) {
-                emit_xiaomi_service_diagnostic("peer_discovered");
+                bindings.events.emit_xiaomi_service_diagnostic("peer_discovered");
             }
 
             let endpoints = unique_kcp_endpoints(&devices, None);
             if endpoints.is_empty() {
-                emit_xiaomi_service_diagnostic("kcp_endpoint_missing");
+                bindings.events.emit_xiaomi_service_diagnostic("kcp_endpoint_missing");
                 continue;
             }
             // 端点与上次尝试的不同：视为手机重新入网，立即尝试。
@@ -227,7 +259,7 @@ pub(super) fn realtime_outbound_manager_loop(
             let local_device_info = Arc::clone(&local_device_info);
             let commands = Arc::clone(&commands);
             let connection_tracker = Arc::clone(&connection_tracker);
-            let outbound_clipboards = outbound_clipboards.clone();
+            let bindings = bindings.clone();
             let active_devices_for_worker = Arc::clone(&active_devices);
             let device_id_for_worker = device_id.clone();
             let spawn_result = thread::Builder::new()
@@ -244,7 +276,7 @@ pub(super) fn realtime_outbound_manager_loop(
                         discovery_name: &device_name,
                         commands: commands.as_ref(),
                         connection_tracker: &connection_tracker,
-                        outbound_clipboards: &outbound_clipboards,
+                        bindings: &bindings,
                         local_device_info: &local_device_info,
                     };
                     let initial_device_info = local_device_info
@@ -253,7 +285,7 @@ pub(super) fn realtime_outbound_manager_loop(
                         .clone();
                     let mut any_ok = false;
                     for endpoint in endpoints {
-                        emit_xiaomi_service_diagnostic("kcp_connecting");
+                        bindings.events.emit_xiaomi_service_diagnostic("kcp_connecting");
                         match probe_endpoint(
                             endpoint,
                             &config,
@@ -269,7 +301,7 @@ pub(super) fn realtime_outbound_manager_loop(
                                 any_ok = true;
                                 break;
                             }
-                            Err(error) => emit_xiaomi_service_diagnostic(error.diagnostic_code()),
+                            Err(error) => bindings.events.emit_xiaomi_service_diagnostic(error.diagnostic_code()),
                         }
                     }
                     let _ = any_ok;
@@ -286,7 +318,7 @@ pub(super) fn realtime_outbound_manager_loop(
 
         let deadline = Instant::now() + REALTIME_DISCOVERY_INTERVAL;
         while Instant::now() < deadline {
-            if crate::runtime::service_bus::service_stop_requested() {
+            if commands.is_stopped() {
                 discovery.shutdown();
                 return;
             }

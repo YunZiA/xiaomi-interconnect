@@ -5,7 +5,6 @@ use crate::runtime::clipboard::local_clipboard_file_record;
 use crate::runtime::clipboard_source::history_with_device_names;
 use crate::runtime::history::pending_event_batch;
 use crate::runtime::Runtime;
-use crate::runtime::MAX_HISTORY_ITEMS;
 use crate::service_api::failure as service_api_failure;
 use crate::service_api::success as service_api_success;
 use crate::service_api::Request as ServiceApiRequest;
@@ -18,7 +17,7 @@ use std::time::Duration;
 impl Runtime {
     pub(crate) fn daemon_history_records(self: &Arc<Self>) -> anyhow::Result<Vec<ClipboardRecord>> {
         if self.history_persistence_enabled() {
-            self.history.db.get_history(MAX_HISTORY_ITEMS)
+            self.history.db.get_history(self.max_history())
         } else {
             Ok(self.runtime_history_snapshot())
         }
@@ -199,8 +198,7 @@ impl Runtime {
                         "gap": gap,
                     }))
                 } else {
-                    // Compatibility for pre-cursor clients during an in-place
-                    // daemon upgrade. New clients never destructively drain.
+                    // 兼容升级前未携带游标的旧调用方；新调用方始终按游标增量读取而不做破坏性排空。
                     let events = self
                         .history
                         .pending_events
@@ -293,6 +291,10 @@ impl Runtime {
                         );
                     }
                 };
+                if let Err(error) = self.write_clipboard_files(&[record.content.clone().into()]) {
+                    self.set_last_error(format!("写入文件剪贴板失败：{error}"));
+                    return Some(self.daemon_failure("clipboard_write_failed", "无法写入文件剪贴板"));
+                }
                 if let Ok(events) = self.history.pending_events.lock() {
                     if let Some(last) = events.back() {
                         if last.record.content == record.content
@@ -305,9 +307,6 @@ impl Runtime {
                         }
                     }
                 }
-                self.clipboard
-                    .clipboard_polling_suspended
-                    .store(true, Ordering::Release);
                 match self.enqueue_record(record) {
                     Ok(record) => {
                         self.forward_local_clipboard_record(&record);
@@ -365,9 +364,11 @@ impl Runtime {
                         self.daemon_failure("invalid_file", "No readable clipboard files"),
                     );
                 }
-                self.clipboard
-                    .clipboard_polling_suspended
-                    .store(true, Ordering::Release);
+                let file_paths: Vec<_> = canonical_paths.iter().map(std::path::PathBuf::from).collect();
+                if let Err(error) = self.write_clipboard_files(&file_paths) {
+                    self.set_last_error(format!("写入文件剪贴板失败：{error}"));
+                    return Some(self.daemon_failure("clipboard_write_failed", "无法写入文件剪贴板"));
+                }
                 let mut stored = Vec::with_capacity(records.len());
                 for record in &records {
                     match self.enqueue_record(record.clone()) {
@@ -388,8 +389,7 @@ impl Runtime {
                 } else {
                     self.send_xiaomi_files(&canonical_paths)
                 };
-                // Recording a local clipboard event must still succeed when a
-                // peer is disconnected; retain a bounded diagnostic only.
+                // 即使对端当前断开连接，本机剪贴板事件仍须落库记录，此处仅保留有界诊断信息。
                 if send_result.is_err() {
                     if let Some(error) = self.last_error.lock().unwrap().as_ref() {
                         tracing::warn!(%error, "Multi-file clipboard forward deferred");

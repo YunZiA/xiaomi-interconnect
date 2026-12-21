@@ -1,11 +1,17 @@
+//! 桌面宿主集成能力层，封装本机剪贴板、配置与密钥保险库、通知、文件管理、缓存及本地持久化存储。
+
 pub mod local_clipboard;
+pub mod autostart;
 pub mod app_icon_cache;
+pub(crate) use interconnect_core::sdk::util::{async_rt, atomic_file, clock, framed_io};
+pub(crate) mod desktop_session;
 pub use self::local_clipboard as clipboard;
 pub mod config;
 pub mod credential_vault;
 #[cfg(target_os = "linux")]
 pub mod desktop_scope;
 pub mod device_image_cache;
+pub(crate) mod device_descriptor;
 pub mod file_manager;
 pub mod notify;
 pub mod ring_audio;

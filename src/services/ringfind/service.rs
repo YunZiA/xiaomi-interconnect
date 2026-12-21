@@ -1,23 +1,16 @@
-//! RingFind service (`com.miui.circulate.ringfind`) on the shared channel.
+//! 运行在共享通道上的响铃查找服务（`com.miui.circulate.ringfind`）。
 //!
-//! Phone-side layering, ported 1:1 where Linux can honor it:
-//!
-//! - `RingFindServiceImpl4Sharechannel` — the ring state machine. It answers
-//!   start/stop/getStatus, runs the auto-stop timer (HyperOS default ring
-//!   timeout), and posts status notifications (`ring_state::*`) that would
-//!   travel back as `[1, method, status]` response packets.
-//! - `RingFindService` — the `InterconnectService` face. Raw ringfind bytes
-//!   arriving via `on_payload_received` are decoded and handed to the impl;
-//!   as a `SharedChannelHandler` it is also mountable inside
-//!   `shared_channel`'s router.
-//! - `RingFindServiceImpl4Sharechannel`'s *registration* role ("attach the
-//!   ringfind caller to the shared channel") maps to `SharedChannelRegistration`
-//!   below: it registers `RingFindService` into a `SharedChannelService`.
+//! 手机侧分层设计在 Linux 侧的对应实现：
+//! - `RingFindShareChannelImpl`（对应 `RingFindServiceImpl4Sharechannel`）：
+//!   维护响铃状态机、应答 start/stop/getStatus、记录状态通知（`ring_state::*`）
+//!   以及对端响应错误状态。
+//! - `RingFindService`：对外实现 `InterconnectService` 与 `SharedChannelHandler`，
+//!   既可由运行时直接挂载，也可注册进 `SharedChannelService` 路由器。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use super::packet::{method, packets, ring_state, RingFindPacket};
 use crate::services::shared_channel::{
@@ -25,20 +18,18 @@ use crate::services::shared_channel::{
 };
 use crate::services::{service_mask, InterconnectService};
 
-/// Host hook fired when the ring should audibly play. Receives the peer
-/// device name for display; returns nothing — the service keeps state.
+/// 需要播放本地响铃时触发的宿主回调，传入对端设备名用于展示。
 pub type RingHook = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// `RingFindServiceImpl4Sharechannel` — ring state machine plus notification
-/// bookkeeping (`serverNotify` becomes `notify_log`).
+/// 响铃状态机与状态通知日志（对应 `RingFindServiceImpl4Sharechannel`）。
 pub struct RingFindShareChannelImpl {
-    /// Whether this device is currently ringing.
+    /// 当前是否处于响铃状态。
     ringing: AtomicBool,
-    /// Host ring trigger (default: `info!` placeholder log).
+    /// 宿主响铃触发回调（默认仅输出 `info!` 占位日志）。
     ring_hook: RingHook,
-    /// Status codes posted since construction (`n.a(status)` calls).
+    /// 自构造以来记录的状态通知码列表（对应 `n.a(status)` 调用）。
     notify_log: Mutex<Vec<i32>>,
-    /// Most recent remote terminal/error response and its UI event sequence.
+    /// 最近一次远端终态/错误响应及其 UI 事件序号。
     last_peer_status: Mutex<Option<(u64, i32)>>,
 }
 
@@ -60,7 +51,7 @@ impl RingFindShareChannelImpl {
         }
     }
 
-    /// Java `z()` — `F.d() ? 100 : 101`.
+    /// 查询当前响铃状态（对应 Java `z()`：`F.d() ? 100 : 101`）。
     pub fn status(&self) -> i32 {
         if self.ringing.load(Ordering::SeqCst) {
             ring_state::RINGING
@@ -73,8 +64,7 @@ impl RingFindShareChannelImpl {
         self.ringing.load(Ordering::SeqCst)
     }
 
-    /// Java `g0(userName, deviceName)` — begin ringing.
-    /// Returns the status placed into the `[1, 1, status]` response.
+    /// 开始响铃（对应 Java `g0(userName, deviceName)`），返回写入 `[1, 1, status]` 响应的状态码。
     pub fn start_ring(&self, user_name: &str, device_name: &str) -> i32 {
         debug!(user_name, device_name, "RingFind: start ring");
         self.ringing.store(true, Ordering::SeqCst);
@@ -83,7 +73,7 @@ impl RingFindShareChannelImpl {
         ring_state::RINGING
     }
 
-    /// Tracks remote phone ringing state in the UI without triggering local PC audio.
+    /// 在 UI 状态中跟踪远端手机是否正在响铃，而不触发本地 PC 音频播放。
     pub fn set_remote_ringing(&self, active: bool) -> i32 {
         self.ringing.store(active, Ordering::SeqCst);
         if active {
@@ -93,8 +83,7 @@ impl RingFindShareChannelImpl {
         }
     }
 
-    /// Java `I()` — stop ringing.
-    /// Returns the status placed into the `[1, 2, status]` response.
+    /// 停止响铃（对应 Java `I()`），返回写入 `[1, 2, status]` 响应的状态码。
     pub fn stop_ring(&self) -> i32 {
         debug!("RingFind: stop ring");
         self.ringing.store(false, Ordering::SeqCst);
@@ -102,25 +91,25 @@ impl RingFindShareChannelImpl {
         ring_state::IDLE
     }
 
-    /// Auto-timeout / disconnect path (`c.i()` / `b.i()`).
+    /// 超时自动停止路径（对应 `c.i()` / `b.i()`）。
     pub fn stop_for_timeout(&self) {
         if self.ringing.swap(false, Ordering::SeqCst) {
             self.push_notify(ring_state::RING_TIMEOUT);
         }
     }
 
-    /// Hard teardown used when the peer disconnects or asks us to stop.
+    /// 对端断连或要求停止服务时的强制清理路径。
     pub fn stop_all(&self) {
         if self.ringing.swap(false, Ordering::SeqCst) {
             self.push_notify(ring_state::RING_INTERRUPT);
         }
     }
 
-    /// Java `A.a(status)` — status notifications delivered to the caller.
+    /// 记录状态通知码（对应 Java `A.a(status)`）。
     pub fn push_notify(&self, status: i32) {
         self.notify_log.lock().unwrap().push(status);
     }
-    /// Record a response received from the remote RingFind peer.
+    /// 记录从远端 RingFind 对端收到的响应状态码，并按需更新响铃状态与 UI 事件序号。
     pub fn record_peer_response(&self, method: u8, status: i32) {
         match status {
             ring_state::RINGING => self.ringing.store(true, Ordering::SeqCst),
@@ -146,19 +135,18 @@ impl RingFindShareChannelImpl {
         }
     }
 
-    /// Latest terminal/error status for snapshot-driven UI notifications.
+    /// 返回最近一次终态/错误状态及其事件序号，供快照驱动的 UI 通知消费。
     pub fn latest_peer_status(&self) -> Option<(u64, i32)> {
         *self.last_peer_status.lock().unwrap()
     }
 
-    /// Snapshot of posted status codes (test / diagnostics).
+    /// 获取已记录的状态通知码快照（用于测试与诊断）。
 #[cfg(target_os = "linux")]
     pub fn notifications(&self) -> Vec<i32> {
         self.notify_log.lock().unwrap().clone()
     }
 
-    /// Build the wire response for one decoded request packet.
-    /// Mirrors `RequestHandlerService.c`.
+    /// 根据已解码的请求报文生成线缆响应（对应 `RequestHandlerService.c`）。
     pub fn handle_request(&self, packet: &RingFindPacket) -> Option<Vec<u8>> {
         match packet {
             RingFindPacket::StartRing {
@@ -190,16 +178,12 @@ impl RingFindShareChannelImpl {
     }
 }
 
-/// `RingFindService` — `InterconnectService` + `SharedChannelHandler`.
+/// RingFind 服务门面（同时实现 `InterconnectService` 与 `SharedChannelHandler`）。
 ///
-/// On Android ringfind lives exclusively inside `shared_channel`; the Rust
-/// side keeps a standalone `InterconnectService` impl so the runtime can
-/// mount it directly too, and implements `SharedChannelHandler` so the same
-/// instance can be registered into `SharedChannelService`.
+/// Android 端 ringfind 仅挂在 `shared_channel` 下；Rust 端既保留独立
+/// `InterconnectService` 实现以便直接挂载，也支持注册进 `SharedChannelService`。
 pub struct RingFindService {
     impl_: Arc<RingFindShareChannelImpl>,
-    /// Set once a peer asks us to stop (`STOP_SERVICE` path).
-    stopped: AtomicBool,
 }
 
 impl Default for RingFindService {
@@ -209,18 +193,15 @@ impl Default for RingFindService {
 }
 
 impl RingFindService {
-    /// Build a standalone ring-find service around a shared state machine.
+    /// 围绕共享状态机构建独立 RingFind 服务实例。
     pub fn new(impl_: Arc<RingFindShareChannelImpl>) -> Self {
         Self {
             impl_,
-            stopped: AtomicBool::new(false),
         }
     }
 
-    /// `RingFindServiceImpl4Sharechannel` wiring: register this service as the
-    /// `ringfind` shared-channel handler. Responses flow back through
-    /// `SharedChannelService`'s own outbound sink (handler return value), so
-    /// no extra plumbing is needed here.
+    /// 将当前服务注册为 `SharedChannelService` 的 `ringfind` 业务处理器；
+    /// 响应通过 handler 返回值沿共享通道回传。
     pub fn attach_to_shared_channel(
         service: &Arc<RingFindService>,
         channel: &mut SharedChannelService,
@@ -229,23 +210,17 @@ impl RingFindService {
     }
 
 
-    /// The shared state machine (`RingFindServiceImpl4Sharechannel`).
+    /// 返回底层共享状态机句柄（对应 `RingFindServiceImpl4Sharechannel`）。
     pub fn impl_handle(&self) -> Arc<RingFindShareChannelImpl> {
         self.impl_.clone()
     }
 
-    /// Core dispatch used by both `on_payload_received` and the
-    /// `SharedChannelHandler` face. Returns the response bytes, if any.
+    /// `InterconnectService` 与 `SharedChannelHandler` 共用的核心字节分派入口。
     pub fn handle_ringfind_bytes(&self, peer_id: &str, data: &[u8]) -> Option<Vec<u8>> {
         match RingFindPacket::decode(data) {
             Ok(packet) => {
                 if packet.is_stop_service_signal() {
-                    self.stopped.store(true, Ordering::SeqCst);
                     self.impl_.stop_all();
-                    return None;
-                }
-                if self.stopped.load(Ordering::SeqCst) {
-                    warn!(peer_id, "ringfind packet after stop signal, ignoring");
                     return None;
                 }
                 self.impl_.handle_request(&packet)
@@ -286,7 +261,7 @@ impl InterconnectService for RingFindService {
 
 #[cfg(test)]
 mod tests {
-    use super::{method, ring_state, RingFindPacket, RingFindShareChannelImpl};
+    use super::{method, ring_state, RingFindPacket, RingFindShareChannelImpl, RingFindService};
     use std::sync::Arc;
 
     #[test]
@@ -337,5 +312,20 @@ mod tests {
 
         assert!(!service.is_ringing());
         assert_eq!(service.latest_peer_status(), None);
+    }
+
+    #[test]
+    fn stop_service_does_not_disable_future_ring_requests() {
+        let state = Arc::new(RingFindShareChannelImpl::new(Arc::new(|_| {})));
+        let service = RingFindService::new(state.clone());
+        let start = RingFindPacket::StartRing {
+            user_name: "mock-user".into(), device_name: "mock-phone".into(), timestamp: "0".into(),
+        }.encode();
+        assert!(service.handle_ringfind_bytes("mock-peer", &start).is_some());
+        assert!(state.is_ringing());
+        service.handle_ringfind_bytes("mock-peer", &RingFindPacket::StopServiceRequest.encode());
+        assert!(!state.is_ringing());
+        assert!(service.handle_ringfind_bytes("mock-peer", &start).is_some());
+        assert!(state.is_ringing());
     }
 }

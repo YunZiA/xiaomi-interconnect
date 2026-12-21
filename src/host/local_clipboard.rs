@@ -43,6 +43,7 @@ pub struct ClipboardEvent {
 struct SelectionHint {
     has_image: bool,
     has_text: bool,
+    has_files: bool,
     files: Vec<PathBuf>,
 }
 
@@ -51,6 +52,7 @@ impl Default for SelectionHint {
         Self {
             has_image: true,
             has_text: true,
+            has_files: true,
             files: Vec::new(),
         }
     }
@@ -195,6 +197,11 @@ impl ClipboardMonitor {
             return;
         };
 
+        if let Ok(files) = backend.get().file_list() {
+            if !files.is_empty() {
+                *self.files_hash.lock().unwrap() = Some(file_list_hash(&files));
+            }
+        }
         if let Ok(text) = backend.get_text() {
             if !text.is_empty() {
                 *self.text_hash.lock().unwrap() = Some(truncated_sha256(text.as_bytes()));
@@ -267,37 +274,39 @@ impl ClipboardMonitor {
             }
         }
 
-        // 1. 原生文件列表（Windows CF_HDROP 或 Wayland text/uri-list）
-        if !hint.files.is_empty() {
-            let mut hasher = Sha256::new();
-            for path in &hint.files {
-                hasher.update(path.to_string_lossy().as_bytes());
-                hasher.update([0]);
-            }
-            let digest = hasher.finalize();
-            let mut bytes = [0u8; 8];
-            bytes.copy_from_slice(&digest[..8]);
-            let hash = u64::from_le_bytes(bytes);
-
-            let mut last = self.files_hash.lock().ok()?;
-            if *last != Some(hash) {
-                *last = Some(hash);
-                return Some(ClipboardEvent {
-                    text: None,
-                    image: None,
-                    files: hint.files,
-                    mime_type: "text/uri-list".into(),
-                    timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                });
-            }
-            return None;
-        }
-
         let mut backend_guard = self.backend.lock().ok()?;
         if backend_guard.is_none() {
             *backend_guard = arboard::Clipboard::new().ok();
         }
         let backend = backend_guard.as_mut()?;
+
+        // 1. Windows 事件可直接带 CF_HDROP；Linux MIME 提示则需读取实际 text/uri-list。
+        let mut files = if !hint.files.is_empty() {
+            hint.files
+        } else if hint.has_files {
+            backend.get().file_list().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        files.retain(|path| !is_virtual_remote_desktop_fuse_path(path));
+        if !files.is_empty() {
+            let hash = file_list_hash(&files);
+            let mut last = self.files_hash.lock().ok()?;
+            if *last == Some(hash) {
+                return None;
+            }
+            *last = Some(hash);
+            *self.text_hash.lock().unwrap() = None;
+            *self.image_hash.lock().unwrap() = None;
+            return Some(ClipboardEvent {
+                text: None,
+                image: None,
+                files,
+                mime_type: "text/uri-list".into(),
+                timestamp_ms: chrono::Utc::now().timestamp_millis(),
+            });
+        }
+        *self.files_hash.lock().unwrap() = None;
 
         // 2. 图片（仅当元数据提示存在图像格式时才读取解码 RGBA）
         if hint.has_image {
@@ -443,6 +452,7 @@ impl ClipboardMonitor {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("clipboard backend is unavailable"))?
             .set_text(text)?;
+        *self.files_hash.lock().unwrap() = None;
 
         Ok(())
     }
@@ -482,8 +492,37 @@ impl ClipboardMonitor {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("clipboard backend is unavailable"))?
             .set_image(img)?;
+        *self.files_hash.lock().unwrap() = None;
         Ok(())
     }
+
+    /// 写入系统文件剪贴板并记录同一文件列表的指纹，不暂停后续监听。
+    pub fn write_files_and_suppress(&self, files: &[PathBuf]) -> anyhow::Result<()> {
+        anyhow::ensure!(!files.is_empty() && files.iter().all(|p| p.is_file()), "剪贴板文件不存在");
+        let mut backend = self.backend.lock()
+            .map_err(|_| anyhow::anyhow!("clipboard backend lock is poisoned"))?;
+        if backend.is_none() {
+            *backend = Some(arboard::Clipboard::new()?);
+        }
+        backend.as_mut().unwrap().set().file_list(files)?;
+        *self.files_hash.lock().unwrap() = Some(file_list_hash(files));
+        *self.text_hash.lock().unwrap() = None;
+        *self.image_hash.lock().unwrap() = None;
+        *self.image_suppression_until.lock().unwrap() = None;
+        *self.suppressed_hash.lock().unwrap() = None;
+        *self.suppression_until.lock().unwrap() = None;
+        Ok(())
+    }
+}
+
+fn file_list_hash(files: &[PathBuf]) -> u64 {
+    let mut hasher = Sha256::new();
+    for path in files {
+        hasher.update(path.as_os_str().as_encoded_bytes());
+        hasher.update([0]);
+    }
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest[..8].try_into().unwrap())
 }
 
 fn truncated_sha256(data: &[u8]) -> u64 {
@@ -497,11 +536,15 @@ fn truncated_sha256(data: &[u8]) -> u64 {
 fn classify_mime_list<'a>(mimes: impl IntoIterator<Item = &'a str>) -> SelectionHint {
     let mut has_image = false;
     let mut has_text = false;
+    let mut has_files = false;
     let mut any_mime = false;
     for mime in mimes {
         any_mime = true;
         let lower = mime.trim().to_ascii_lowercase();
-        if lower.starts_with("image/") {
+        if lower == "text/uri-list" || lower == "x-special/gnome-copied-files" {
+            has_files = true;
+            has_text = true;
+        } else if lower.starts_with("image/") {
             has_image = true;
         } else if lower.starts_with("text/")
             || lower == "utf8_string"
@@ -518,6 +561,7 @@ fn classify_mime_list<'a>(mimes: impl IntoIterator<Item = &'a str>) -> Selection
     SelectionHint {
         has_image,
         has_text,
+        has_files,
         files: Vec::new(),
     }
 }
@@ -1058,6 +1102,7 @@ fn run_win32_clipboard_watcher(signal: &Arc<ClipboardWatchSignal>) -> anyhow::Re
                 signal.notify_change(SelectionHint {
                     has_image,
                     has_text,
+                    has_files: !files.is_empty(),
                     files,
                 });
             }
@@ -1069,6 +1114,35 @@ fn run_win32_clipboard_watcher(signal: &Arc<ClipboardWatchSignal>) -> anyhow::Re
     Ok(())
 }
 
+/// 判断路径是否位于 GNOME Remote Desktop 的 `cliprdr-*` 虚拟 FUSE 挂载下。
+///
+/// 对端 RDP 会话断连或未回应文件读取请求时，同步访问该挂载下的元数据会陷入内核
+/// `request_wait_answer` 不可中断 `D` 态导致进程无法正常退出。
+pub(crate) fn is_virtual_remote_desktop_fuse_path(path: &std::path::Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::path::Component;
+        let mut components = path.components().peekable();
+        while let Some(comp) = components.next() {
+            if let Component::Normal(dir) = comp {
+                if dir == "gnome-remote-desktop" {
+                    if let Some(Component::Normal(next)) = components.peek() {
+                        if next.to_string_lossy().starts_with("cliprdr-") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn spawn_platform_clipboard_watcher(_signal: Arc<ClipboardWatchSignal>) {}
 
@@ -1078,10 +1152,31 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn skips_gnome_remote_desktop_cliprdr_fuse_paths() {
+        assert!(is_virtual_remote_desktop_fuse_path(std::path::Path::new(
+            "/run/user/1000/gnome-remote-desktop/cliprdr-demo12/example.png"
+        )));
+        assert!(is_virtual_remote_desktop_fuse_path(std::path::Path::new(
+            "/run/user/1000/gnome-remote-desktop/cliprdr-demo12"
+        )));
+        assert!(!is_virtual_remote_desktop_fuse_path(std::path::Path::new(
+            "/run/user/1000/doc/demo12/example.png"
+        )));
+        assert!(!is_virtual_remote_desktop_fuse_path(std::path::Path::new(
+            "/home/demo/Downloads/example.png"
+        )));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn classify_mime_list_distinguishes_text_and_image_targets() {
         let text_only = classify_mime_list(["TIMESTAMP", "TARGETS", "UTF8_STRING", "text/plain"]);
         assert!(text_only.has_text);
         assert!(!text_only.has_image);
+        assert!(!text_only.has_files);
+
+        let file_only = classify_mime_list(["text/uri-list"]);
+        assert!(file_only.has_files);
 
         let image_only = classify_mime_list(["TARGETS", "image/png", "image/bmp"]);
         assert!(image_only.has_image);

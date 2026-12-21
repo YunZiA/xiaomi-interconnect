@@ -1,31 +1,28 @@
-//! Lyra team-upgrade session registry (`com.milink.runtime.lyra.session`).
+//! Lyra 团队接续会话注册表（对应 `com.milink.runtime.lyra.session`）。
 //!
-//! Xiaomi persists one `/session.json` per app id and lets a device act as
-//! **dispatcher** (owns the session id, invites members) or **handler**
-//! (joins with the dispatcher's id). Members are described by
-//! `SessionMember{appId, networkDeviceId, role, version}` and wrapped in
-//! `SessionWrap{clientNo, sessionId, sessionUri}`.
+//! 小米按 `appId` 持久化 `/session.json`，设备可作为 **dispatcher**（持有会话 ID
+//! 并邀请成员）或 **handler**（凭 dispatcher 的会话 ID 加入）。成员以
+//! `SessionMember{appId, networkDeviceId, role, version}` 描述，并封装在
+//! `SessionWrap{clientNo, sessionId, sessionUri}` 中。
 //!
-//! The Android transport between peers is Binder/Parcel (`RequestPacket` with
-//! `session_manager`, `on_join_session`, `on_leave_session`); the Linux peer
-//! keeps the same data model and JSON persistence so session membership and
-//! the advertised `UpgradeContinuityService` stay consistent, while peer
-//! exchange happens over the authenticated business channel.
+//! Android 端对等通信基于 Binder/Parcel（携带 `session_manager` / `on_join_session` /
+//! `on_leave_session` 的 `RequestPacket`）；Linux 端保留一致的数据模型与 JSON 持久化格式，
+//! 保持会籍与 `UpgradeContinuityService` 宣告一致，同时通过已认证业务通道交换对等消息。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// `SessionManager.SESSION_ROLE_DISPATCHER`.
+/// 对应 `SessionManager.SESSION_ROLE_DISPATCHER`。
 pub const SESSION_ROLE_DISPATCHER: i32 = 1;
-/// `SessionManager.SESSION_FILENAME`.
+/// 对应 `SessionManager.SESSION_FILENAME`。
 pub const SESSION_FILENAME: &str = "session.json";
-/// `MilinkConstants` RPC command names.
+/// 预留 RPC 命令名模块（对应 `MilinkConstants`）。
 pub mod command {
 }
 
-/// `SessionMember`.
+/// 对应 `SessionMember`。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMember {
     #[serde(rename = "appId", default)]
@@ -38,7 +35,7 @@ pub struct SessionMember {
     pub version: i32,
 }
 
-/// `SessionWrap` — a member plus the session identity it joined.
+/// 会话成员及其加入的会话标识（对应 `SessionWrap`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionWrap {
     #[serde(flatten)]
@@ -66,13 +63,12 @@ impl SessionWrap {
         }
     }
 
-    /// `SessionWrap` identity used by `sessionIdMap`.
+    /// `sessionIdMap` 使用的 `(network_device_id, client_no)` 标识键。
     pub fn key(&self) -> (String, String) {
         (self.member.network_device_id.clone(), self.client_no.clone())
     }
 
-    /// Handler map key used by `SessionManager.java:228, 358`
-    /// (`"<sessionUri>:<networkDeviceId>:<appId>"`).
+    /// `SessionManager` 使用的 handler 映射键（`"<sessionUri>:<networkDeviceId>:<appId>"`）。
     pub fn handler_key(&self) -> String {
         format!(
             "{}:{}:{}",
@@ -81,7 +77,7 @@ impl SessionWrap {
     }
 }
 
-/// `JoinSessionParaWrap` — join parameters carried by the RPC.
+/// RPC 携带的加入会话参数（对应 `JoinSessionParaWrap`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinSessionParams {
     #[serde(default)]
@@ -96,7 +92,7 @@ pub struct JoinSessionParams {
     pub flags: i32,
 }
 
-/// Persistent session state per app id.
+/// 按应用 ID 持久化的会话状态。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionStore {
     #[serde(rename = "dispatcher", default)]
@@ -105,7 +101,7 @@ pub struct SessionStore {
     pub handler: HashMap<String, SessionWrap>,
 }
 
-/// `SessionManager` equivalent with JSON persistence.
+/// 带 JSON 持久化的会话管理器（对应 `SessionManager`）。
 pub struct SessionManager {
     local_network_device_id: String,
     store_path: PathBuf,
@@ -113,9 +109,8 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
-    /// Load `/session.json` from `app_dir` (missing file starts empty).
-    /// Supports both Android's top-level JSON array of `SessionWrap` entries
-    /// (`SessionManager.java:224-231`) and the legacy `{dispatcher, handler}` object.
+    /// 从 `app_dir/session.json` 加载会话状态（文件缺失时返回空状态）；
+    /// 同时兼容 Android 顶层 `SessionWrap` 数组格式与旧版 `{dispatcher, handler}` 对象格式。
     pub fn load(app_dir: impl AsRef<Path>, local_network_device_id: impl Into<String>) -> Self {
         let store_path = app_dir.as_ref().join(SESSION_FILENAME);
         let store = std::fs::read(&store_path)
@@ -147,20 +142,19 @@ impl SessionManager {
         &self.store
     }
 
-    /// `getNetworkDeviceId()`.
+    /// 返回本机网络设备 ID（对应 `getNetworkDeviceId()`）。
     pub fn local_network_device_id(&self) -> &str {
         &self.local_network_device_id
     }
 
-    /// `buildSessionId` — dispatcher allocates its own id in `1000..2000`
-    /// (`SessionManager.java:68`: `new SecureRandom().nextInt(1000) + 1000`).
+    /// 生成 `[1000, 2000)` 范围内的随机调度器会话 ID（对应 `SessionManager.buildSessionId`）。
     pub fn build_session_id(&self) -> String {
         use rand::RngExt;
         let value = rand::rng().random_range(1000..2000);
         value.to_string()
     }
 
-    /// Register this device as dispatcher for `app_id`.
+    /// 将本机注册为指定 `app_id` 的 dispatcher 并持久化。
     pub fn become_dispatcher(
         &mut self,
         app_id: impl Into<String>,
@@ -184,7 +178,7 @@ impl SessionManager {
         Ok(wrap)
     }
 
-    /// Handle `on_join_session`: add a handler member to the matching session.
+    /// 处理 `on_join_session`：将 handler 成员加入对应会话并持久化。
     pub fn on_join_session(&mut self, wrap: SessionWrap) -> anyhow::Result<()> {
         if wrap.session_id.is_empty() {
             anyhow::bail!("join session requires a session id");
@@ -197,7 +191,7 @@ impl SessionManager {
         self.persist()
     }
 
-    /// Handle `on_leave_session`.
+    /// 处理 `on_leave_session`：从会话中移除指定成员并持久化。
     pub fn on_leave_session(&mut self, app_id: &str, network_device_id: &str) -> anyhow::Result<()> {
         let before = self.store.handler.len();
         self.store.handler.retain(|_, wrap| {
@@ -216,7 +210,7 @@ impl SessionManager {
         self.persist()
     }
 
-    /// Every locally known member of `app_id` (`getLocalSessionWrapList`).
+    /// 返回本机已知的 `app_id` 全部成员列表（对应 `getLocalSessionWrapList`）。
     pub fn members(&self, app_id: &str) -> Vec<SessionWrap> {
         let mut members = Vec::new();
         if let Some(wrap) = self.store.dispatcher.get(app_id) {
@@ -230,7 +224,7 @@ impl SessionManager {
         members
     }
 
-    /// Sessions whose dispatcher is a remote device (`sessionIdMap` lookup).
+    /// 判断本机是否为指定 `app_id` 会话的 dispatcher（对应 `sessionIdMap` 查询）。
     pub fn is_dispatcher(&self, app_id: &str) -> bool {
         self.store
             .dispatcher
@@ -239,7 +233,7 @@ impl SessionManager {
             .unwrap_or(false)
     }
 
-    /// `getDeviceTypeFromNid` — the `urn:ndn:<type>:mi:<id>` prefix segment.
+    /// 从 `urn:ndn:<type>:mi:<id>` 格式的 NID 中提取设备类型段（对应 `getDeviceTypeFromNid`）。
     pub fn device_type_from_nid(nid: &str) -> Option<&str> {
         nid.strip_prefix("urn:ndn:")
             .and_then(|rest| rest.split(':').next())
@@ -254,7 +248,7 @@ impl SessionManager {
         );
         entries.extend(self.store.dispatcher.values());
         entries.extend(self.store.handler.values());
-        std::fs::write(&self.store_path, serde_json::to_vec_pretty(&entries)?)?;
+        crate::host::atomic_file::write(&self.store_path, &serde_json::to_vec_pretty(&entries)?)?;
         Ok(())
     }
 }

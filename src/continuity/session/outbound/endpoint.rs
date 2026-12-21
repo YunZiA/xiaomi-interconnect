@@ -2,36 +2,31 @@ use super::*;
 
 pub(super) fn probe_endpoint(
     endpoint: SocketAddr,
-    config: &AppConfig,
+    config: &EngineConfig,
     profile: &LinuxDeviceProfile,
     identity: &DeviceIdentity,
     local_adv_key: &[u8; ADV_KEY_LEN],
-    local_device_info: &TrustedDeviceInfoFrame,
+    local_device_info: &PublishedDeviceInfo,
     clipboard_request: &ClipboardProbeRequest,
     timeout: Duration,
     realtime: Option<&RealtimeSessionContext<'_>>,
 ) -> Result<(), AttemptFailure> {
-    let local_phys_conn_id = random_nonzero_u32();
+    let bindings = realtime.map(|context| (*context.bindings).clone()).unwrap_or_default();
     let mut logical = LogicalClientState::new(identity, None)?;
     let private_data = logical.initial_private_data(&identity.uid)?;
-    let physical_request = make_physical_request(
-        config,
+    let physical_request = interconnect_core::sdk::protocol::session::physical::encode_wlan_sync_request(
+        &local_device_info.frame.device_name,
         &profile.device_id_short_hex(),
         &identity.uid,
         &private_data,
-        Some(crate::platform::wifi_p2p::addr_is_lan(endpoint)),
+        Some(crate::continuity::transport::p2p::addr_is_lan(endpoint)),
+        &bindings.p2p.policy,
     )
     .map_err(|_| AttemptFailure::EncodeBootstrap)?;
-    let physical_request =
-        build_miconnect_physical_sync_request(local_phys_conn_id, physical_request)
-            .map_err(|_| AttemptFailure::EncodeBootstrap)?;
-    let physical_request =
-        encode_trans_packet(TRANS_DATA_TYPE_PHYSICAL_PROTOCOL, &physical_request)
-            .map_err(|_| AttemptFailure::EncodeBootstrap)?;
 
     let mut session =
         XiaomiKcpSession::connect(endpoint).map_err(|_| AttemptFailure::OpenTransport)?;
-    emit_xiaomi_service_diagnostic("kcp_connected");
+    bindings.events.emit_xiaomi_service_diagnostic("kcp_connected");
     session
         .send_message(&physical_request)
         .map_err(|_| AttemptFailure::SendBootstrap)?;
@@ -41,25 +36,24 @@ pub(super) fn probe_endpoint(
     let mut physical_accepted = false;
     let mut peer_display = RealtimePeerDisplayInfo {
         device_id: realtime.and_then(|ctx| {
-            let id = ctx.discovery_device_id.trim();
-            (!id.is_empty()).then(|| id.chars().take(8).collect::<String>().to_ascii_uppercase())
+            crate::continuity::netbus::peer::ShortDeviceId::from_legacy(ctx.discovery_device_id)
+                .map(|id| id.to_string())
         }),
         ..RealtimePeerDisplayInfo::default()
     };
-    let mut last_sent_device_type = local_device_info.device_type;
-    let mut last_sent_business_services = local_device_info.business_services.clone();
+    let mut last_revision = local_device_info.revision;
+    let mut last_identity_revision = local_device_info.identity_revision;
     let mut message_center: Option<MessageCenterRoute> = None;
     let mut peer_routes = Vec::<PeerInitiatedMessageCenterRoute>::new();
     let mut client_clipboard_routes = Vec::<ClientInitiatedClipboardRoute>::new();
+    let mut route_orchestrator =
+        (bindings.route_orchestrator)();
     let realtime_capture =
         realtime.and_then(|context| RealtimeCaptureSession::start(context.discovery_name));
     let mut post_auth = PostAuthState {
         realtime_capture,
         ..PostAuthState::default()
     };
-    let outbound_clipboards = realtime
-        .map(|context| context.outbound_clipboards.clone())
-        .unwrap_or_else(OutboundClipboardHistory::new);
     let mut d2d_persisted = false;
     let mut adv_key_persisted = false;
     let mut next_realtime_heartbeat = Instant::now() + Duration::from_secs(1);
@@ -68,16 +62,15 @@ pub(super) fn probe_endpoint(
         .map(|context| context.commands.subscribe())
         .unwrap_or_default();
     let mut realtime_connection_guard: Option<XiaomiServiceConnectionGuard> = None;
-    let mut notification_route: Option<crate::services::notify_trans::ClientRouteGuard> = None;
-    let mut notification_rpc_opened = false;
-    let mut notification_sequence = 0u8;
+    let mut route_activities = bindings.route_activities.create(bindings.sessions.clone());
+    let mut plugin_registration: Option<crate::continuity::netbus::session_registry::SessionRegistration> = None;
 
     loop {
-        if realtime.is_some() && crate::runtime::service_bus::service_stop_requested() {
+        if realtime.is_some_and(|context| context.commands.is_stopped()) {
             break;
         }
         let now = Instant::now();
-        let current_device_info = realtime
+        let current_snapshot = realtime
             .map(|context| {
                 context
                     .local_device_info
@@ -86,10 +79,10 @@ pub(super) fn probe_endpoint(
                     .clone()
             })
             .unwrap_or_else(|| local_device_info.clone());
-        let local_device_info = &current_device_info;
+        let local_device_info = &current_snapshot.frame;
         if let Some(keys) = logical.keys.as_ref() {
             for route in &mut peer_routes {
-                route.poll_failed_p2p_upgrade(&mut session, &outbound_clipboards, keys)?;
+                route.poll_failed_p2p_upgrade(&mut session, &bindings, keys)?;
             }
         }
         if realtime.is_none() && now >= deadline {
@@ -104,17 +97,7 @@ pub(super) fn probe_endpoint(
             return Err(AttemptFailure::ReceiveTransport);
         }
         if realtime.is_some() && physical_accepted && now >= next_realtime_heartbeat {
-            let timestamp_ms =
-                linux_monotonic_ms().unwrap_or_else(|| unix_timestamp_ms().unwrap_or(1));
-            let heartbeat =
-                build_miconnect_physical_keep_alive_request(PhysConnKeepAliveRequestFrame {
-                    timestamp_ms,
-                    heartbeat_flags: 0,
-                    reference_timestamp_ms: 0,
-                    field4_unknown: 0,
-                })
-                .map_err(|_| AttemptFailure::KeepAliveResponseFailed)?;
-            let heartbeat = encode_trans_packet(TRANS_DATA_TYPE_PHYSICAL_PROTOCOL, &heartbeat)
+            let heartbeat = interconnect_core::sdk::protocol::session::physical::encode_keepalive_request()
                 .map_err(|_| AttemptFailure::KeepAliveResponseFailed)?;
             session
                 .send_message(&heartbeat)
@@ -176,19 +159,21 @@ pub(super) fn probe_endpoint(
                                 .ok_or(AttemptFailure::MissingPhysicalDeviceInfo)?;
                             peer_display.update_from_physical(&device_info);
                             physical_accepted = true;
-                            emit_xiaomi_service_diagnostic("physical_sync_accepted");
+                            bindings.events.emit_xiaomi_service_diagnostic("physical_sync_accepted");
                             if !response.conn_private_data.is_empty() {
                                 dispatch_protocol_payload(
                                     &mut session,
                                     &response.conn_private_data,
+                                    &config.data_dir,
                                     &identity.uid,
                                     identity,
                                     &mut logical,
                                     &mut message_center,
                                     &mut peer_routes,
                                     &mut client_clipboard_routes,
+                                    &mut route_orchestrator,
                                     local_device_info,
-                                    &outbound_clipboards,
+                                    &bindings,
                                 )?;
                             }
                         }
@@ -196,10 +181,7 @@ pub(super) fn probe_endpoint(
                             PhysConnFrameType::UpdateDeviceInfo,
                             Some(phys_conn_frame::Frame::UpdateDeviceInfo(update)),
                         ) => {
-                            // HyperOS 4 sends this informational refresh after
-                            // the route is already accepted. It is not a new
-                            // handshake and must not tear down the live
-                            // MessageCenter connection.
+                            // HyperOS 4 会在路由已接受之后补发此信息刷新帧；它不是新握手，绝不能拆掉存活的 MessageCenter 连接。
                             if let Some(device_info) = update.device_info.as_ref() {
                                 peer_display.update_from_physical(device_info);
                             }
@@ -208,13 +190,7 @@ pub(super) fn probe_endpoint(
                             PhysConnFrameType::KeepAliveRequest,
                             Some(phys_conn_frame::Frame::KeepAliveRequest(request)),
                         ) => {
-                            let now_ms = linux_monotonic_ms()
-                                .unwrap_or_else(|| unix_timestamp_ms().unwrap_or(1));
-                            let response =
-                                build_miconnect_physical_keep_alive_response(&request, now_ms)
-                                    .map_err(|_| AttemptFailure::KeepAliveResponseFailed)?;
-                            let response =
-                                encode_trans_packet(TRANS_DATA_TYPE_PHYSICAL_PROTOCOL, &response)
+                            let response = interconnect_core::sdk::protocol::session::physical::encode_keepalive_response(&request)
                                     .map_err(|_| AttemptFailure::KeepAliveResponseFailed)?;
                             session
                                 .send_message(&response)
@@ -228,10 +204,7 @@ pub(super) fn probe_endpoint(
                             PhysConnFrameType::DisconnectRequest,
                             Some(phys_conn_frame::Frame::DisconnectRequest(request)),
                         ) => {
-                            let response = build_miconnect_physical_disconnect_response(&request)
-                                .map_err(|_| AttemptFailure::KeepAliveResponseFailed)?;
-                            let response =
-                                encode_trans_packet(TRANS_DATA_TYPE_PHYSICAL_PROTOCOL, &response)
+                            let response = interconnect_core::sdk::protocol::session::physical::encode_disconnect_response(&request)
                                     .map_err(|_| AttemptFailure::KeepAliveResponseFailed)?;
                             session
                                 .send_message(&response)
@@ -258,14 +231,16 @@ pub(super) fn probe_endpoint(
                     dispatch_protocol_payload(
                         &mut session,
                         packet.payload,
+                        &config.data_dir,
                         &identity.uid,
                         identity,
                         &mut logical,
                         &mut message_center,
                         &mut peer_routes,
                         &mut client_clipboard_routes,
+                        &mut route_orchestrator,
                         local_device_info,
-                        &outbound_clipboards,
+                        &bindings,
                     )?;
                 }
                 TRANS_DATA_TYPE_LOGICAL_PAYLOAD | TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2
@@ -290,17 +265,36 @@ pub(super) fn probe_endpoint(
                             clipboard_request.expected_sha256.as_ref(),
                             &mut post_auth,
                             &mut peer_display,
+                            logical.handshake.peer(),
                             keys,
+                            &bindings,
                         )?;
-                    } else if let Some(route) = client_clipboard_routes
-                        .iter_mut()
-                        .find(|route| route.local_id == destination)
+                    } else if let Some(index) = client_clipboard_routes
+                        .iter()
+                        .position(|route| route.local_id == destination)
                     {
-                        if route
-                            .handle_connected_payload(packet.data_type, packet.payload, keys)
-                            .is_err()
-                        {
-                            emit_xiaomi_service_diagnostic("clipboard_file_receive_failed");
+                        let svc = client_clipboard_routes[index].service_name.clone();
+                        let source_dev_id = client_clipboard_routes[index].source_device_id.clone();
+                        let trust_level = client_clipboard_routes[index].trust_level;
+                        if let Err(err) = client_clipboard_routes[index].handle_connected_payload(
+                            packet.data_type,
+                            packet.payload,
+                            keys,
+                            &bindings,
+                        ) {
+                            tracing::warn!(%svc, dev_id = %source_dev_id, ?err, "出站子路由处理数据载荷失败");
+                            client_clipboard_routes.remove(index);
+                            if route_orchestrator.manages_service(&svc) {
+                                route_orchestrator.on_route_failed(
+                                    &svc,
+                                    &source_dev_id,
+                                    trust_level,
+                                    None,
+                                    &err.to_string(),
+                                );
+                            } else {
+                                bindings.events.emit_xiaomi_service_diagnostic("clipboard_file_receive_failed");
+                            }
                         }
                     } else if let Some(route) = peer_routes
                         .iter_mut()
@@ -312,10 +306,11 @@ pub(super) fn probe_endpoint(
                             packet.payload,
                             local_adv_key,
                             local_device_info,
-                            &outbound_clipboards,
+                            &bindings,
                             clipboard_request.expected_sha256.as_ref(),
                             &mut post_auth,
                             &mut peer_display,
+                            logical.handshake.peer(),
                             keys,
                         ) {
                             tracing::warn!(
@@ -326,9 +321,7 @@ pub(super) fn probe_endpoint(
                             );
                         }
                     } else if let Some(capture) = post_auth.realtime_capture {
-                        // Preserve the authenticated plaintext privately so an
-                        // unexpected HyperOS route id can be diagnosed without
-                        // accepting it or exposing clipboard contents in logs.
+                        // 私下保留已认证明文以便诊断意外的 HyperOS 路由 ID，同时既不放行也不在日志中暴露剪贴板内容。
                         let decoded = match packet.data_type {
                             TRANS_DATA_TYPE_LOGICAL_PAYLOAD => {
                                 decode_connected_payload(packet.payload, keys)
@@ -344,8 +337,7 @@ pub(super) fn probe_endpoint(
                     }
                 }
                 _ => {
-                    // No application payload is accepted before the full
-                    // AccountPair server-finished has authenticated the peer.
+                    // 在完整的 AccountPair server-finished 完成对端认证之前，绝不接收任何应用层载荷。
                 }
             }
         }
@@ -383,18 +375,16 @@ pub(super) fn probe_endpoint(
                 .as_ref()
                 .ok_or(AttemptFailure::EncodeLogicalOpen)?;
             let mut route = MessageCenterRoute::from_authenticated_bootstrap(&logical)?;
-            emit_xiaomi_service_diagnostic("message_center_opening");
+            bindings.events.emit_xiaomi_service_diagnostic("message_center_opening");
             route.send_request(&mut session, keys)?;
             message_center = Some(route);
         }
 
-        let device_type_changed = local_device_info.device_type != last_sent_device_type;
-        let services_changed = local_device_info.business_services != last_sent_business_services;
-        if !post_auth.device_info_request_sent || device_type_changed || services_changed {
+        let identity_changed = current_snapshot.identity_revision != last_identity_revision;
+        if !post_auth.device_info_request_sent || current_snapshot.revision != last_revision {
             if let (Some(route), Some(keys)) = (message_center.as_ref(), logical.keys.as_ref()) {
                 if route.is_connected() {
-                    if !post_auth.device_info_request_sent || device_type_changed {
-                        let _ = crate::host::config::take_pending_device_type_cache_evict();
+                    if !post_auth.device_info_request_sent || identity_changed {
                         if let Ok(offline) = build_device_offline_notify(local_device_info) {
                             let _ = route.send_connected_module(
                                 &mut session,
@@ -413,9 +403,9 @@ pub(super) fn probe_endpoint(
                         keys,
                     )?;
                     post_auth.device_info_request_sent = true;
-                    last_sent_device_type = local_device_info.device_type;
-                    last_sent_business_services = local_device_info.business_services.clone();
-                    emit_xiaomi_service_diagnostic("device_info_sent");
+                    last_revision = current_snapshot.revision;
+                    last_identity_revision = current_snapshot.identity_revision;
+                    bindings.events.emit_xiaomi_service_diagnostic("device_info_sent");
                 }
             }
         }
@@ -430,7 +420,7 @@ pub(super) fn probe_endpoint(
                         keys,
                     )?;
                     post_auth.adv_request_sent = true;
-                    emit_xiaomi_service_diagnostic("adv_key_sent");
+                    bindings.events.emit_xiaomi_service_diagnostic("adv_key_sent");
                 }
             }
         }
@@ -446,48 +436,58 @@ pub(super) fn probe_endpoint(
             && post_auth.device_info_reply_result == Some(0)
             && post_auth.remote_adv_key.is_some()
             && adv_grace_complete;
-        // A connected logical route is not yet a usable clipboard route on
-        // current HyperOS builds. UniversalClipboard drops incoming
-        // publications until it has merged this PC's TrustedDeviceInfo and
-        // AdvKey through Networking. Advertising the generic MessageCenter
-        // route as ready before those replies arrive makes the UI accept a
-        // local copy, consumes the one-shot service command, and silently
-        // sends it before the phone's receiver gate is open.
+        // 在当前 HyperOS 版本中，逻辑路由已连接并不等于剪贴板路由已可用：
+        // UniversalClipboard 在通过 Networking 合并本机的 TrustedDeviceInfo 与 AdvKey 之前会丢弃入站发布。
+        // 若在这些响应到达前就宣告通用 MessageCenter 路由就绪，会导致 UI 放行本地复制、消耗一次性指令，并在手机接收闸门打开前静默丢包。
         //
-        // The phone-opened dedicated business route is only an additional
-        // delivery path; it cannot replace the authenticated root Networking
-        // exchange that authorizes this PC as a clipboard source.
+        // 手机主动打开的专用业务路由只是附加投递路径，无法替代授权本机作为剪贴板源的根 Networking 交换。
         let realtime_route_ready = channel_ready;
 
         if let Some(context) = realtime {
             match (realtime_connection_guard.is_some(), realtime_route_ready) {
                 (false, true) => {
-                    emit_xiaomi_service_diagnostic("message_center_ready");
+                    bindings.events.emit_xiaomi_service_diagnostic("message_center_ready");
                     realtime_connection_guard = Some(
                         context
                             .connection_tracker
                             .register_outbound_device(context.discovery_device_id),
                     );
-                    let peer_id = peer_display.device_id.as_deref()
-                        .filter(|id| !id.is_empty()).unwrap_or(context.discovery_device_id);
+                    let peer_id = peer_display
+                        .device_id
+                        .as_deref()
+                        .filter(|id| !id.is_empty())
+                        .unwrap_or(context.discovery_device_id);
                     let canonical_id = peer_id.trim().to_ascii_uppercase();
-                    if let Some(host) = crate::runtime::plugins::plugin_host() {
-                        notification_route = Some(host.notify_trans.attach_client_route(&canonical_id));
-                        host.remote_file.set_local_device_id(&local_device_info.device_id);
-                        host.remote_file.register_peer(
-                            &canonical_id,
-                            context.discovery_name,
-                            &endpoint.ip().to_string(),
-                        );
+                    {
+                        if let Some(peer) = logical.handshake.peer().and_then(|peer| {
+                            crate::continuity::netbus::peer::PeerIdentity::from_authenticated(
+                                Some(peer_id),
+                                &peer.subject.did,
+                                Some(endpoint),
+                            )
+                        }) {
+                            let peer_id = peer.short_id.to_string();
+                            bindings.dispatch.observe_endpoint(&peer_id, &endpoint.ip().to_string());
+                            plugin_registration = bindings.sessions.register(&peer).ok();
+                            if plugin_registration.is_some() {
+                                route_activities.attach(&peer);
+                            }
+                            (bindings.flush_peer)(&peer_id);
+                            route_orchestrator.observe_peer(crate::continuity::session::route_orchestration::RoutePeerContext {
+                                local_device_id: &local_device_info.device_id,
+                                peer_id: &canonical_id,
+                                peer_name: context.discovery_name,
+                                endpoint: &endpoint.ip().to_string(),
+                            });
+                        }
                     }
-                    notification_rpc_opened = false;
                     if let Some(capture) = post_auth.realtime_capture {
                         capture.capture_note("route_connected");
                     }
                 }
                 (true, false) => {
-                    notification_route = None;
-                    notification_rpc_opened = false;
+                    route_activities.detach();
+                    plugin_registration = None;
                     realtime_connection_guard = None;
                     if let Some(capture) = post_auth.realtime_capture {
                         capture.capture_note("route_disconnected");
@@ -497,78 +497,159 @@ pub(super) fn probe_endpoint(
             }
         }
         if realtime_connection_guard.is_some() {
-            if let Some(context) = realtime {
-                let peer_id = peer_display
-                    .device_id
-                    .as_deref()
-                    .filter(|id| !id.is_empty())
-                    .unwrap_or(context.discovery_device_id);
-                let canonical_id = peer_id.trim().to_ascii_uppercase();
-                let notify_ready_for_rpc = crate::runtime::plugins::plugin_host().is_some_and(|h| {
-                    h.notify_trans.is_relay_enabled()
-                        && h.notify_trans.has_encryption_key(&canonical_id)
-                });
-                if !notify_ready_for_rpc {
-                    notification_rpc_opened = false;
-                } else if !notification_rpc_opened {
-                    if let (Some(peer_key_index), Some(peer), Some(keys)) =
-                        (logical.peer_key_index, logical.handshake.peer(), logical.keys.as_ref())
-                    {
-                        let sub_rpc =
-                            crate::services::notify_trans::NotifyTransService::build_jsonrpc_subscribe(
-                                &local_device_info.device_id,
-                            );
-                        let local_id = next_peer_route_local_id(
-                            &logical,
-                            &peer_routes,
-                            &client_clipboard_routes,
-                        );
-                        if let Ok(subroute) = ClientInitiatedClipboardRoute::open_shared_channel(
-                            &mut session,
-                            &identity.uid,
-                            local_id,
-                            peer_key_index,
-                            endpoint.ip(),
-                            config.data_dir.clone(),
-                            canonical_id,
-                            context.discovery_name.to_string(),
-                            peer_display.source_type(peer).to_string(),
-                            identity,
-                            local_device_info,
-                            keys,
-                            None,
-                            sub_rpc,
-                            "com.milink.service:NotificationTrans",
-                            0x10_u32,
-                        ) {
-                            client_clipboard_routes.push(subroute);
-                            notification_rpc_opened = true;
+            if let (Some(registration), Some(route), Some(keys), Some(peer)) = (
+                plugin_registration.as_ref(), message_center.as_ref().filter(|route| route.is_connected()),
+                logical.keys.as_ref(), logical.handshake.peer(),
+            ) {
+                if let Some(peer) = crate::continuity::netbus::peer::PeerIdentity::from_authenticated(
+                    peer_display.device_id.as_deref(), &peer.subject.did, Some(endpoint),
+                ) {
+                    let destinations = vec![peer.short_id.to_string()];
+                    for publication in registration.take_topics() {
+                        if !bindings.topics.is_enabled(&publication.key) || !bindings.sessions.is_active() || bindings.p2p.stop.check().is_err() { continue; }
+                        if let Ok(body) = publication.encode_sync(&local_device_info.device_id, &destinations) {
+                            if let Err(error) = route.send_topic_sync(&mut session, &body, keys) {
+                                tracing::warn!(?error, "出站 WLAN MessageCenter 发布未发送");
+                            }
                         }
                     }
                 }
             }
+            if let (
+                Some(registration),
+                Some(peer_key_index),
+                Some(peer),
+                Some(keys),
+                Some(context),
+            ) = (
+                plugin_registration.as_ref(),
+                logical.peer_key_index,
+                logical.handshake.peer(),
+                logical.keys.as_ref(),
+                realtime,
+            ) {
+                for pending in
+                    crate::continuity::netbus::session_registry::SessionRegistration::take_open_requests(
+                        registration,
+                    )
+                {
+                    if !pending.sender.is_current() {
+                        continue;
+                    }
+                    let local_id =
+                        next_peer_route_local_id(&logical, &peer_routes, &client_clipboard_routes);
+                    let peer_id =
+                        crate::continuity::netbus::peer::PeerIdentity::from_authenticated(
+                            peer_display
+                                .device_id
+                                .as_deref()
+                                .or(Some(context.discovery_device_id)),
+                            &peer.subject.did,
+                            Some(endpoint),
+                        )
+                        .map(|identity| identity.short_id.to_string())
+                        .unwrap_or_else(|| peer.subject.did.clone());
+                    match ClientInitiatedClipboardRoute::open_shared_channel(
+                        &mut session,
+                        &identity.uid,
+                        local_id,
+                        peer_key_index,
+                        endpoint.ip(),
+                        config.data_dir.clone(),
+                        peer_id,
+                        peer_display.source_name(peer, context.discovery_name),
+                        String::from(peer_display.source_type(peer)),
+                        identity,
+                        local_device_info,
+                        keys,
+                        None,
+                        Vec::new(),
+                        &pending.service_name,
+                        0x10,
+                    ) {
+                        Ok(mut route) => {
+                            route.plugin_sender = Some(pending.sender);
+                            client_clipboard_routes.push(route);
+                        }
+                        Err(_) => bindings.events.emit_xiaomi_service_diagnostic("plugin_channel_open_failed"),
+                    }
+                }
+            }
+            if let (Some(context), Some(peer_key_index), Some(peer), Some(keys)) = (
+                realtime, logical.peer_key_index, logical.handshake.peer(), logical.keys.as_ref(),
+            ) {
+                for pending in route_activities.due_channel_opens(&local_device_info.device_id, now) {
+                    let action = pending.action;
+                    let opened = if bindings.dispatch.service_enabled(&action.service_name) {
+                        let local_id = next_peer_route_local_id(&logical, &peer_routes, &client_clipboard_routes);
+                        match ClientInitiatedClipboardRoute::open_shared_channel(
+                            &mut session, &identity.uid, local_id, peer_key_index, endpoint.ip(),
+                            config.data_dir.clone(), action.device_id, context.discovery_name.to_string(),
+                            peer_display.source_type(peer).to_string(), identity, local_device_info,
+                            keys, None, action.initial_payload, &action.service_name, action.trust_level,
+                        ) {
+                            Ok(subroute) => {
+                                client_clipboard_routes.push(subroute);
+                                true
+                            }
+                            Err(_) => false,
+                        }
+                    } else { false };
+                    route_activities.complete_open(pending.receipt, opened);
+                }
+            }
         }
 
-        if let (Some(notification), Some(route), Some(keys)) =
-            (notification_route.as_ref(), message_center.as_ref(), logical.keys.as_ref())
-        {
-            for message in notification.poll_sync_messages(
-                &local_device_info.device_id, &mut notification_sequence, now,
-            ).map_err(|_| AttemptFailure::SendApplicationPayload)? {
-                route.send_connected_module(&mut session, PayloadModule::MessageCenter, &message, keys)?;
+        if let (Some(route), Some(keys)) = (
+            message_center.as_ref(),
+            logical.keys.as_ref(),
+        ) {
+            for message in route_activities
+                .poll_topic_frames(&local_device_info.device_id, now)
+                .map_err(|_| AttemptFailure::SendApplicationPayload)?
+            {
+                route.send_connected_module(
+                    &mut session,
+                    PayloadModule::MessageCenter,
+                    &message,
+                    keys,
+                )?;
             }
         }
 
         let mut route_idx = 0;
         while route_idx < client_clipboard_routes.len() {
-            if client_clipboard_routes[route_idx].phase
+            let finished = client_clipboard_routes[route_idx].phase
                 == ClientClipboardRoutePhase::ChannelOpenConsumed
                 && client_clipboard_routes[route_idx]
                     .transfer_done
-                    .load(Ordering::Acquire)
-            {
-                let mut finished_route = client_clipboard_routes.remove(route_idx);
-                let _ = finished_route.send_disconnect(&mut session);
+                    .load(Ordering::Acquire);
+            let timed_out = client_clipboard_routes[route_idx].phase
+                != ClientClipboardRoutePhase::ChannelOpenConsumed
+                && client_clipboard_routes[route_idx].opened_at.elapsed()
+                    >= crate::continuity::session::route_orchestration::PENDING_SUBROUTE_HANDSHAKE_TIMEOUT;
+            if finished || timed_out {
+                let mut removed_route = client_clipboard_routes.remove(route_idx);
+                let _ = removed_route.send_disconnect(&mut session);
+                if timed_out {
+                    tracing::warn!(
+                        svc = %removed_route.service_name,
+                        dev_id = %removed_route.source_device_id,
+                        phase = ?removed_route.phase,
+                        "出站会话子路由握手超时，已清理"
+                    );
+                    if route_orchestrator.manages_service(
+                        &removed_route.service_name,
+                    ) {
+                        route_orchestrator.on_route_failed(
+                            &removed_route.service_name,
+                            &removed_route.source_device_id,
+                            removed_route.trust_level,
+                            None,
+                            "handshake timeout",
+                        );
+                    }
+                }
             } else {
                 route_idx += 1;
             }
@@ -605,7 +686,7 @@ pub(super) fn probe_endpoint(
                             HandshakeFailureKind::Other,
                         ),
                     )?;
-                    if !claim_remote_clipboard_fetch(&peer.subject.did, target.sequence_id()) {
+                    if !bindings.events.claim_remote_clipboard_fetch(&peer.subject.did, target.sequence_id()) {
                         continue;
                     }
                     let source_device_name = peer_display.source_name(peer, context.discovery_name);
@@ -632,20 +713,20 @@ pub(super) fn probe_endpoint(
                     ) {
                         Ok(route) => {
                             if let ClipboardFetchTarget::File(ref advertisement) = route.target {
-                                let _ = emit_xiaomi_clipboard_file_start_event(
+                                let _ = bindings.events.emit_xiaomi_clipboard_file_start_event(
                                     advertisement.sequence_id,
                                     &advertisement.file_name,
-                                    advertisement.mime_code.to_mime_str(),
+                                    &advertisement.mime_type,
                                     &route.source_device_id,
                                     &route.source_device_name,
                                     &route.source_device_type,
                                 );
                             }
                             client_clipboard_routes.push(route);
-                            emit_xiaomi_service_diagnostic("clipboard_file_channel_opening");
+                            bindings.events.emit_xiaomi_service_diagnostic("clipboard_file_channel_opening");
                         }
                         Err(_) => {
-                            emit_xiaomi_service_diagnostic("clipboard_file_receive_failed");
+                            bindings.events.emit_xiaomi_service_diagnostic("clipboard_file_receive_failed");
                         }
                     }
                 }
@@ -653,146 +734,69 @@ pub(super) fn probe_endpoint(
                     .commands
                     .queued_commands_after(&mut realtime_command_cursor)
                 {
-                    let is_subroute_command = matches!(
-                        queued.command,
-                        XiaomiClipboardCommand::RingFind { .. }
-                            | XiaomiClipboardCommand::MirrorCast { .. }
-                            | XiaomiClipboardCommand::RemoteFileConnect { .. }
-                    );
-                    if (!is_subroute_command
-                        && context
-                            .connection_tracker
-                            .has_inbound_route(context.discovery_device_id))
-                        || !context.connection_tracker.claim_command_delivery(
+                    let matches_command_target = match &queued.command {
+                        XiaomiServiceCommand::StartRoutePlan { target_device_id, .. }
+                        | XiaomiServiceCommand::OpenLogicalChannel {
+                            target_device_id, ..
+                        } => {
+                            if target_device_id.trim().is_empty() {
+                                true
+                            } else {
+                                let target_canon =
+                                    crate::continuity::netbus::peer::canonical_peer_key(
+                                        target_device_id,
+                                    );
+                                let disc_canon =
+                                    crate::continuity::netbus::peer::canonical_peer_key(
+                                        context.discovery_device_id,
+                                    );
+                                let did_match = logical.handshake.peer().is_some_and(|peer| {
+                                    peer.subject.did.eq_ignore_ascii_case(target_device_id)
+                                });
+                                let display_match = peer_display
+                                    .device_id
+                                    .as_deref()
+                                    .is_some_and(|id| id.eq_ignore_ascii_case(target_device_id));
+                                context
+                                    .discovery_device_id
+                                    .eq_ignore_ascii_case(target_device_id)
+                                    || disc_canon.eq_ignore_ascii_case(&target_canon)
+                                    || did_match
+                                    || display_match
+                            }
+                        }
+                    };
+                    if !matches_command_target {
+                        continue;
+                    }
+                    if !context.connection_tracker.claim_command_delivery(
                             context.discovery_device_id,
-                            logical.handshake.peer().map(|peer| peer.subject.did.as_str()),
+                            logical
+                                .handshake
+                                .peer()
+                                .map(|peer| peer.subject.did.as_str()),
                             queued.seq,
                         )
                     {
                         continue;
                     }
-                    // Static-topic delivery always belongs to the generic
-                    // MessageCenter route. The dedicated business route is a
-                    // raw protobuf RPC channel used afterwards for history and
-                    // full-text requests; sending topic frames on it makes the
-                    // phone receive the current clip but fail to persist it.
-                    let route = message_center
-                        .as_ref()
-                        .filter(|route| route.is_connected());
+                    // 静态主题投递始终属于通用 MessageCenter 路由；专用业务路由是后续用于历史记录和全文请求的原始 protobuf RPC 通道，
+                    // 若在其上发送 topic 帧会导致手机收到当前剪贴但无法持久化。
                     let send_result = match queued.command {
-                        XiaomiClipboardCommand::Text(text) => {
-                            let route = route.ok_or(AttemptFailure::ApplicationRouteMismatch)?;
-                            let (_message_sequence, topic_sequence, topic_message) =
-                                outbound_clipboards.prepare_text_for_command(queued.seq, &text);
-                            route.send_clipboard_topic_message(
-                                &mut session,
-                                topic_sequence,
-                                &topic_message,
-                                keys,
-                            )
-                        }
-                        XiaomiClipboardCommand::File {
-                            path,
-                            file_name,
-                            mime_type,
-                        } => {
-                            let route = route.ok_or(AttemptFailure::ApplicationRouteMismatch)?;
-                            let mime_code = MimeCode::from_file_mime_or_default(&mime_type);
-                            let data = load_realtime_clipboard_file(&path)
-                                .map_err(|_| AttemptFailure::SendApplicationPayload)?;
-                            let thumbnail = mime_type
-                                .starts_with("image/")
-                                .then(|| image_thumbnail(&data))
-                                .unwrap_or_default();
-                            // Register the bytes before publishing the
-                            // MessageCenter announcement. A phone may open
-                            // the dedicated Channel SDK route immediately
-                            // after receiving that announcement; recording
-                            // afterwards creates a race where RequestFileInfo
-                            // sees no matching sequence and the phone gets a
-                            // filename without content.
-                            let (_message_sequence, topic_sequence, topic_message) =
-                                outbound_clipboards
-                                    .prepare_file_for_command(
-                                        queued.seq,
-                                        mime_code,
-                                        &mime_type,
-                                        &file_name,
-                                        data,
-                                        thumbnail,
-                                    )
-                                    .map_err(|_| AttemptFailure::SendApplicationPayload)?;
-                            route.send_clipboard_topic_message(
-                                &mut session,
-                                topic_sequence,
-                                &topic_message,
-                                keys,
-                            )
-                        }
-                        XiaomiClipboardCommand::Files(files) => {
-                            let route = route.ok_or(AttemptFailure::ApplicationRouteMismatch)?;
-                            let mut prepared = Vec::with_capacity(files.len());
-                            for item in &files {
-                                let mime_code =
-                                    MimeCode::from_file_mime_or_default(&item.mime_type);
-                                let data = load_realtime_clipboard_file(&item.path)
-                                    .map_err(|_| AttemptFailure::SendApplicationPayload)?;
-                                let thumbnail = item
-                                    .mime_type
-                                    .starts_with("image/")
-                                    .then(|| image_thumbnail(&data))
-                                    .unwrap_or_default();
-                                prepared.push((
-                                    item.file_name.clone(),
-                                    item.mime_type.clone(),
-                                    mime_code as u8,
-                                    data,
-                                    thumbnail,
-                                ));
-                            }
-                            let (_message_sequence, topic_sequence, topic_message) =
-                                outbound_clipboards
-                                    .prepare_files_for_command(queued.seq, prepared)
-                                    .map_err(|_| AttemptFailure::SendApplicationPayload)?;
-                            route.send_clipboard_topic_message(
-                                &mut session,
-                                topic_sequence,
-                                &topic_message,
-                                keys,
-                            )
-                        }
-                        XiaomiClipboardCommand::RingFind {
+                        XiaomiServiceCommand::OpenLogicalChannel {
                             target_device_id,
-                            start,
+                            service_name,
+                            trust_level,
+                            payload,
                         } => {
                             if let (Some(peer_key_index), Some(peer)) =
                                 (logical.peer_key_index, logical.handshake.peer())
                             {
-                                let matches_target = target_device_id.is_empty()
-                                    || context
-                                        .discovery_device_id
-                                        .eq_ignore_ascii_case(&target_device_id)
-                                    || peer.subject.did.eq_ignore_ascii_case(&target_device_id);
-                                if matches_target {
-                                    let ts = chrono::Utc::now().timestamp_millis().to_string();
-                                    let ring_pkt = if start {
-                                        crate::services::ringfind::packet::RingFindPacket::StartRing {
-                                            user_name: identity.uid.clone(),
-                                            device_name: local_device_info.device_name.clone(),
-                                            timestamp: ts,
-                                        }
-                                    } else {
-                                        crate::services::ringfind::packet::RingFindPacket::StopRing {
-                                            timestamp: ts,
-                                        }
-                                    };
-                                    let wrapped_pkt = crate::services::shared_channel::protocol::wrap_caller_payload(
-                                        crate::services::shared_channel::protocol::CALLER_RINGFIND,
-                                        &ring_pkt.encode(),
-                                    );
-                                    for (svc_name, tr) in [
-                                        ("com.milink.service:shared_channel", 0x30_u32),
-                                    ] {
+                                if bindings.dispatch.service_enabled(&service_name) {
+                                    let peers = vec![target_device_id, context.discovery_device_id.to_string(), peer.subject.did.clone()];
+                                    bindings.dispatch.observe_endpoint(&peer.subject.did, &endpoint.ip().to_string());
+                                    bindings.dispatch.observe_endpoint(context.discovery_device_id, &endpoint.ip().to_string());
+                                    bindings.route_opening(&service_name, &peers);
                                         let local_id = next_peer_route_local_id(
                                             &logical,
                                             &peer_routes,
@@ -813,158 +817,42 @@ pub(super) fn probe_endpoint(
                                                 local_device_info,
                                                 keys,
                                                 None,
-                                                wrapped_pkt.clone(),
-                                                svc_name,
-                                                tr,
+                                                payload,
+                                                &service_name,
+                                                trust_level,
                                             )
                                         {
                                             client_clipboard_routes.push(subroute);
+                                        } else {
+                                            bindings.route_open_failed(&service_name, &peers);
                                         }
-                                    }
                                 }
                             }
                             Ok(())
                         }
-                        XiaomiClipboardCommand::MirrorCast {
-                            target_device_id,
-                            start,
-                        } => {
-                            if let (Some(peer_key_index), Some(peer)) =
-                                (logical.peer_key_index, logical.handshake.peer())
-                            {
-                                let matches_target = target_device_id.is_empty()
-                                    || context
-                                        .discovery_device_id
-                                        .eq_ignore_ascii_case(&target_device_id)
-                                    || peer.subject.did.eq_ignore_ascii_case(&target_device_id);
-                                if matches_target
-                                    && start
-                                    && crate::runtime::plugins::plugin_host()
-                                        .is_some_and(|h| h.is_mirror_relay_enabled())
-                                {
-                                    if let Some(host) = crate::runtime::plugins::plugin_host() {
-                                        host.mirror_cast.set_peer_ip(
-                                            &peer.subject.did,
-                                            endpoint.ip().to_string(),
-                                        );
-                                        host.mirror_cast.set_peer_ip(
-                                            context.discovery_device_id,
-                                            endpoint.ip().to_string(),
-                                        );
-                                        host.mirror_cast.mark_subroute_opening(&target_device_id);
-                                        host.mirror_cast
-                                            .mark_subroute_opening(context.discovery_device_id);
-                                        host.mirror_cast.mark_subroute_opening(&peer.subject.did);
-                                    }
-                                    let session_id_ms = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|d| d.as_millis() as u64)
-                                        .unwrap_or(1);
-                                    let hs_pkt = crate::services::mirror::protocol::MirrorCastMessage::ScreenAction(
-                                        crate::services::mirror::protocol::ProtoScreenAction::open_mirror_screen(
-                                            session_id_ms,
-                                            0,
-                                            0,
-                                            0,
-                                        ),
-                                    )
-                                    .encode();
-                                    let local_id = next_peer_route_local_id(
-                                        &logical,
-                                        &peer_routes,
-                                        &client_clipboard_routes,
-                                    );
-                                    if let Ok(subroute) =
-                                        ClientInitiatedClipboardRoute::open_shared_channel(
-                                            &mut session,
-                                            &identity.uid,
-                                            local_id,
-                                            peer_key_index,
-                                            endpoint.ip(),
-                                            config.data_dir.clone(),
-                                            peer.subject.did.clone(),
-                                            context.discovery_name.to_string(),
-                                            "phone".to_string(),
-                                            identity,
-                                            local_device_info,
-                                            keys,
-                                            None,
-                                            hs_pkt,
-                                            crate::services::mirror::protocol::MIRROR_CAST_FULL_SERVICE_NAME,
-                                            crate::services::mirror::protocol::MIRROR_CAST_TRUST_LEVEL,
-                                        )
-                                    {
-                                        client_clipboard_routes.push(subroute);
-                                    }
-                                }
-                            }
-                            Ok(())
-                        }
-                        XiaomiClipboardCommand::RemoteFileConnect { target_device_id } => {
-                            if let (Some(peer_key_index), Some(peer)) =
-                                (logical.peer_key_index, logical.handshake.peer())
-                            {
-                                let matches_target = target_device_id.is_empty()
-                                    || context
-                                        .discovery_device_id
-                                        .eq_ignore_ascii_case(&target_device_id)
-                                    || peer.subject.did.eq_ignore_ascii_case(&target_device_id);
-                                if matches_target {
-                                    let canonical_dev_id = peer_display
+                        XiaomiServiceCommand::StartRoutePlan { target_device_id, plan_id } => {
+                            if let Some(peer) = logical.handshake.peer() {
+                                let canonical_dev_id = crate::continuity::netbus::peer::canonical_peer_key(
+                                    peer_display
                                         .device_id
                                         .as_deref()
                                         .filter(|id| !id.trim().is_empty())
-                                        .unwrap_or(context.discovery_device_id)
-                                        .trim()
-                                        .to_ascii_uppercase();
-                                    if let Some(host) = crate::runtime::plugins::plugin_host() {
-                                        host.remote_file.set_local_device_id(&local_device_info.device_id);
-                                        host.remote_file.register_peer(
-                                            &canonical_dev_id,
-                                            context.discovery_name,
-                                            &endpoint.ip().to_string(),
-                                        );
-                                    }
-                                    for (svc_name, payload_bytes, trust_lvl) in [
-                                        (
-                                            crate::services::remote_file::DISTRIBUTED_FILE_DATA_SERVICE_NAME,
-                                            Vec::new(),
-                                            0x10_u32,
-                                        ),
-                                        (
-                                            crate::services::remote_file::DISTRIBUTED_FILE_FULL_SERVICE_NAME,
-                                            Vec::new(),
-                                            0x10_u32,
-                                        ),
-                                    ] {
-                                        let local_id = next_peer_route_local_id(
-                                            &logical,
-                                            &peer_routes,
-                                            &client_clipboard_routes,
-                                        );
-                                        if let Ok(subroute) =
-                                            ClientInitiatedClipboardRoute::open_shared_channel(
-                                                &mut session,
-                                                &identity.uid,
-                                                local_id,
-                                                peer_key_index,
-                                                endpoint.ip(),
-                                                config.data_dir.clone(),
-                                                canonical_dev_id.clone(),
-                                                context.discovery_name.to_string(),
-                                                "phone".to_string(),
-                                                identity,
-                                                local_device_info,
-                                                keys,
-                                                None,
-                                                payload_bytes,
-                                                svc_name,
-                                                trust_lvl,
-                                            )
-                                        {
-                                            client_clipboard_routes.push(subroute);
-                                        }
-                                    }
+                                        .unwrap_or(context.discovery_device_id),
+                                );
+                                let peer_name = peer_display.source_name(peer, context.discovery_name);
+                                if route_orchestrator.request_plan(&plan_id, crate::continuity::session::route_orchestration::RoutePeerContext {
+                                    local_device_id: &local_device_info.device_id,
+                                    peer_id: &canonical_dev_id,
+                                    peer_name: &peer_name,
+                                    endpoint: &endpoint.ip().to_string(),
+                                }) {
+                                    tracing::info!(
+                                        dev_id = %canonical_dev_id,
+                                        %target_device_id,
+                                        peer_ip = %endpoint.ip(),
+                                        plan = %plan_id,
+                                        "出站 KCP 会话启动业务开通计划"
+                                    );
                                 }
                             }
                             Ok(())
@@ -972,11 +860,76 @@ pub(super) fn probe_endpoint(
                     };
                     match send_result {
                         Ok(()) => {
-                            emit_xiaomi_service_state("sent");
+                            bindings.events.emit_xiaomi_service_state("sent");
                         }
                         Err(error) => {
-                            emit_xiaomi_service_state("send_failed");
+                            bindings.events.emit_xiaomi_service_state("send_failed");
                             return Err(error);
+                        }
+                    }
+                }
+                for action in route_orchestrator.take_due_actions(Instant::now()) {
+                    let dev_id = action.device_id;
+                    let svc_name = action.service_name.as_str();
+                    let trust_lvl = action.trust_level;
+                    if let (Some(peer_key_index), Some(peer)) =
+                        (logical.peer_key_index, logical.handshake.peer())
+                    {
+                        let mut r_idx = 0;
+                        while r_idx < client_clipboard_routes.len() {
+                            if client_clipboard_routes[r_idx].service_name == svc_name {
+                                let mut old = client_clipboard_routes.remove(r_idx);
+                                let _ = old.send_disconnect(&mut session);
+                            } else {
+                                r_idx += 1;
+                            }
+                        }
+                        while client_clipboard_routes.len() >= 8 {
+                            let mut evicted = client_clipboard_routes.remove(0);
+                            let _ = evicted.send_disconnect(&mut session);
+                        }
+                        let local_id = next_peer_route_local_id(
+                            &logical,
+                            &peer_routes,
+                            &client_clipboard_routes,
+                        );
+                        tracing::info!(
+                            dev_id = %dev_id,
+                            svc = %svc_name,
+                            trust_lvl,
+                            "出站 KCP 会话发起业务计划子路由打开"
+                        );
+                        match ClientInitiatedClipboardRoute::open_shared_channel(
+                            &mut session,
+                            &identity.uid,
+                            local_id,
+                            peer_key_index,
+                            endpoint.ip(),
+                            config.data_dir.clone(),
+                            dev_id.clone(),
+                            peer_display.source_name(peer, context.discovery_name),
+                            peer_display.source_type(peer).to_string(),
+                            identity,
+                            local_device_info,
+                            keys,
+                            None,
+                            action.initial_payload,
+                            svc_name,
+                            trust_lvl,
+                        ) {
+                            Ok(subroute) => {
+                                client_clipboard_routes.push(subroute);
+                            }
+                            Err(err) => {
+                                tracing::warn!(dev_id = %dev_id, svc = %svc_name, ?err, "出站 KCP 会话打开业务计划子路由失败");
+                                route_orchestrator.on_route_failed(
+                                    svc_name,
+                                    &dev_id,
+                                    trust_lvl,
+                                    None,
+                                    &err.to_string(),
+                                );
+                            }
                         }
                     }
                 }
@@ -994,13 +947,13 @@ pub(super) fn probe_endpoint(
                 let source_name = peer_display.source_name(peer, context.discovery_name);
                 let source_type = peer_display.source_type(peer);
                 while let Some(text) = post_auth.received_clipboard_texts.pop_front() {
-                    crate::runtime::sync::mark_wlan_clipboard_delivery();
+                    bindings.events.mark_wlan_clipboard_delivery();
                     tracing::info!(
                         bytes = text.len(),
                         %source_name,
                         "已接收小米设备剪贴板文本（WLAN/MessageCenter）"
                     );
-                    emit_xiaomi_clipboard_event(
+                    bindings.events.emit_xiaomi_clipboard_event(
                         &text,
                         &peer.subject.did,
                         &source_name,
@@ -1029,15 +982,15 @@ pub(super) fn probe_endpoint(
                 message_center.as_ref(),
                 logical.keys.as_ref(),
             ) {
-                let (message_sequence, topic_sequence) = outbound_clipboards.next_sequences();
-                route.send_clipboard_text(
+                let (message_sequence, topic_sequence) = bindings.clipboard.next_sequences();
+                let sync = bindings.clipboard.prepare_probe_text(message_sequence, topic_sequence, text)
+                    .map_err(|_| AttemptFailure::SendApplicationPayload)?;
+                route.send_topic_sync(
                     &mut session,
-                    text,
-                    message_sequence,
-                    topic_sequence,
+                    &sync,
                     keys,
                 )?;
-                outbound_clipboards.record_text(message_sequence, text);
+                bindings.clipboard.record_text(message_sequence, text);
                 post_auth.clipboard_sent_at = Some(Instant::now());
                 println!(
                     "已通过小米 MessageCenter 发送剪贴板文本（UTF-8 字节数={}）。",
@@ -1069,9 +1022,8 @@ pub(super) fn probe_endpoint(
             if !peer.subject.matches_account(&identity.uid) {
                 return Err(AttemptFailure::PeerSyncAccountMismatch);
             }
-            // Hold the authenticated session open so the phone marks our
-            // link address as directly connected (direct_connected=true);
-            // its channel layer only uses such addresses (15011 otherwise).
+            // 保持已认证会话存活，使手机将本机链路地址标记为直连（`direct_connected=true`）；
+            // 其通道层仅使用此类直连地址（否则会报错 15011）。
             let hold_seconds = std::env::var("XIAOMI_PROBE_HOLD_SECONDS")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok());
@@ -1132,4 +1084,3 @@ pub(super) fn probe_endpoint(
         clipboard_expected_match: post_auth.clipboard_expected_match,
     })
 }
-

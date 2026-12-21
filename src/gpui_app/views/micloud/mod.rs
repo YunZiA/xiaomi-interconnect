@@ -1,20 +1,25 @@
 //! 小米云服务（笔记、待办、相册、查找设备）视图模块与共享辅助组件。
 
-mod actions;
 mod find;
 mod gallery;
 mod notes;
 mod todos;
 
+pub(crate) use self::{
+    find::CloudFindView, gallery::CloudGalleryView, notes::CloudNotesView, todos::CloudTodosView,
+};
+
 use chrono::{Datelike, Local, TimeZone, Timelike};
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, Svg, div, prelude::*, px, svg,
+    StatefulInteractiveElement, Styled, Svg, div, px, svg,
 };
 
 use crate::gpui_app::components::{ButtonSize, ButtonVariant, ui_button};
+use crate::gpui_app::store::ViewServices;
 use crate::gpui_app::theme::ThemePalette;
-use crate::gpui_app::workspace::InterconnectWorkspace;
+
+pub(super) use crate::gpui_app::backend::format_bytes;
 
 pub(super) fn icon_svg(path: &'static str, size_px: f32, color: impl Into<gpui::Hsla>) -> Svg {
     svg()
@@ -22,25 +27,6 @@ pub(super) fn icon_svg(path: &'static str, size_px: f32, color: impl Into<gpui::
         .size(px(size_px))
         .flex_shrink_0()
         .text_color(color.into())
-}
-
-pub(super) fn format_bytes(bytes: u64) -> String {
-    if bytes == 0 {
-        return "0 B".to_string();
-    }
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    let b = bytes as f64;
-    if b >= GB {
-        format!("{:.1} GB", b / GB)
-    } else if b >= MB {
-        format!("{:.1} MB", b / MB)
-    } else if b >= KB {
-        format!("{:.0} KB", b / KB)
-    } else {
-        format!("{bytes} B")
-    }
 }
 
 /// 笔记列表项日期格式：
@@ -136,48 +122,25 @@ pub(super) fn remain_days_from_delete_time(delete_time_ms: i64) -> i64 {
     (30 - elapsed_days).clamp(1, 30)
 }
 
-pub(super) fn open_url_in_system_browser(url: &str) {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(url).spawn();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn();
-    }
-}
-
-impl InterconnectWorkspace {
-    /// 顶部分类/设备切换浮层中的通用单选行（带 SVG 勾选标记）。
-    pub(crate) fn render_popover_menu_row(
-        &self,
-        id: impl Into<gpui::ElementId>,
-        label: &str,
-        active: bool,
-        palette: ThemePalette,
-        on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-    ) -> impl IntoElement {
+/// 云服务同步异常内联横幅（支持立即重试或关闭提示）。
+pub(super) fn render_cloud_error_banner<T: 'static>(
+    services: &ViewServices,
+    id_prefix: &'static str,
+    palette: ThemePalette,
+    cx: &mut Context<T>,
+) -> Option<AnyElement> {
+    let err_msg = services.cloud_error(cx)?;
+    let retry_store = services.cloud.clone();
+    let dismiss_store = services.cloud.clone();
+    Some(
         div()
-            .id(id.into())
             .w_full()
             .px_3()
             .py_2()
-            .rounded(px(8.0))
-            .bg(if active {
-                palette.surface_subtle
-            } else {
-                gpui::transparent_black()
-            })
-            .cursor_pointer()
-            .hover(move |s| s.bg(palette.surface_hover))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(on_click)
+            .rounded(px(10.0))
+            .bg(palette.danger_bg)
+            .border_1()
+            .border_color(palette.danger.opacity(0.28))
             .flex()
             .items_center()
             .justify_between()
@@ -187,85 +150,47 @@ impl InterconnectWorkspace {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(13.5))
-                    .font_weight(if active {
-                        gpui::FontWeight::SEMIBOLD
-                    } else {
-                        gpui::FontWeight::NORMAL
-                    })
-                    .text_color(palette.text_primary)
-                    .child(label.to_string()),
+                    .text_size(px(12.0))
+                    .text_color(palette.danger)
+                    .child(format!("同步异常：{err_msg}")),
             )
-            .when(active, |row| {
-                row.child(icon_svg("icons/check.svg", 13.0, palette.accent))
-            })
-    }
-
-    /// 云服务同步异常内联横幅（支持立即重试或关闭提示）。
-    pub(super) fn render_cloud_error_banner(
-        &self,
-        id_prefix: &'static str,
-        palette: ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let err_msg = self.cloud_error.as_ref()?.clone();
-        Some(
-            div()
-                .w_full()
-                .px_3()
-                .py_2()
-                .rounded(px(10.0))
-                .bg(palette.danger_bg)
-                .border_1()
-                .border_color(palette.danger.opacity(0.28))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.0))
-                        .text_color(palette.danger)
-                        .child(format!("同步异常：{err_msg}")),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            ui_button(
-                                (id_prefix, 1usize),
-                                if self.cloud_syncing { "同步中…" } else { "重试" },
-                                ButtonVariant::Subtle,
-                                ButtonSize::Sm,
-                                palette,
-                            )
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.sync_cloud_all(cx);
-                            })),
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        ui_button(
+                            (id_prefix, 1usize),
+                            if services.cloud_syncing(cx) {
+                                "同步中…"
+                            } else {
+                                "重试"
+                            },
+                            ButtonVariant::Subtle,
+                            ButtonSize::Sm,
+                            palette,
                         )
-                        .child(
-                            ui_button(
-                                (id_prefix, 2usize),
-                                "关闭",
-                                ButtonVariant::Ghost,
-                                ButtonSize::Sm,
-                                palette,
-                            )
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cloud_error = None;
-                                cx.notify();
-                            })),
-                        ),
-                )
-                .into_any_element(),
-        )
-    }
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            retry_store.update(cx, |store, cx| store.sync_all(cx))
+                        }),
+                    )
+                    .child(
+                        ui_button(
+                            (id_prefix, 2usize),
+                            "关闭",
+                            ButtonVariant::Ghost,
+                            ButtonSize::Sm,
+                            palette,
+                        )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            dismiss_store.update(cx, |store, cx| store.dismiss_error(cx))
+                        }),
+                    ),
+            )
+            .into_any_element(),
+    )
 }

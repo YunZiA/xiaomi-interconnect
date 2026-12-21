@@ -14,8 +14,8 @@ use crate::continuity::wire::netbus_frame::{
 };
 use crate::continuity::wire::sync_frame::TrustedDeviceInfoFrame;
 use crate::continuity::wire::trans_packet::encode_trans_packet;
-use crate::platform::wifi_p2p::{p2p_preference, P2pPreference};
-use crate::transport::local_medium::{local_interfaces, LocalInterface};
+use crate::continuity::transport::p2p::P2pPreference;
+use crate::continuity::transport::local_medium::{local_interfaces, LocalInterface};
 use std::net::{IpAddr, Ipv4Addr};
 
 const MISHARE_TRANSFER_SERVICE: &str = "com.miui.mishare.connectivity:miLyraShareTransfer";
@@ -32,6 +32,7 @@ pub(super) fn try_request_mishare_lan_fallback(
     device: &TrustedDeviceInfoFrame,
     route: (u8, u8, u32),
     keys: &DirectionalD2dKeys,
+    preference: P2pPreference,
 ) -> anyhow::Result<bool> {
     if service_name != MISHARE_TRANSFER_SERVICE || requested_medium != 32 {
         return Ok(false);
@@ -50,7 +51,7 @@ pub(super) fn try_request_mishare_lan_fallback(
         local.ip(),
         peer.ip(),
         &interfaces,
-        p2p_preference(),
+        preference,
     ) else {
         return Ok(false);
     };

@@ -1,14 +1,11 @@
-//! Reveals files and folders in the platform file manager.
+//! 在平台文件管理器中定位并打开文件或目录。
 //!
-//! The UI previously spawned `xdg-open` directly, which silently did nothing
-//! on Windows because that binary does not exist there. Every reveal action
-//! goes through [`open_path`] so failure is reported instead of swallowed.
+//! 所有打开动作统一经由 [`open_path`] 派发，确保跨平台路由一致且错误可被上层感知。
 
 use std::path::Path;
 use std::process::Command;
 
-/// Opens `path` in the OS file manager (directories) or with the default
-/// application (files).
+/// 使用系统文件管理器打开目录，或用系统默认应用打开文件。
 pub fn open_path(path: impl AsRef<Path>) -> std::io::Result<()> {
     let path = path.as_ref();
 

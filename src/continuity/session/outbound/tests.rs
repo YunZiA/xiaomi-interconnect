@@ -7,7 +7,7 @@ fn endpoint_candidate(
 ) -> discovery::DiscoveredXiaomiDevice {
     discovery::DiscoveredXiaomiDevice {
         device_id: id.into(),
-        account_hash: Some([0x05, 0x06]),
+        account_hash: Some([0xa8, 0x6e]),
         device_name: "Test phone".into(),
         name_source: "test".into(),
         device_type: "phone".into(),

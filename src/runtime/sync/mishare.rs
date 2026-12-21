@@ -1,13 +1,14 @@
-//! Outbound MiShare file transfer routing (WLAN KCP -> ExpressChannel TCP -> BLE GATT).
-
-//! sync operations on an explicitly owned runtime.
+//! 显式绑定到 [`Runtime`] 的出站小米互传（MiShare）文件传输路由（WLAN KCP -> ExpressChannel TCP -> BLE GATT）。
 
 use crate::runtime::Runtime;
 use super::{
-    fallback_persisted_kcp_addr, load_peer_d2d_key, peer_did_for_short_id, select_freshest_d2d,
+    fallback_persisted_kcp_addr, load_peer_d2d_key,
+    select_freshest_d2d,
 };
+use super::devices::peer_did_for_short_id_in_account;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 
 impl Runtime {
@@ -17,39 +18,20 @@ impl Runtime {
         transfer_id: &str,
         target: &str,
     ) -> anyhow::Result<(String, &'static str)> {
+        let account_generation = self.account_session_generation();
         if self.file_transfer.is_cancelled(transfer_id) {
-            self.file_transfer.clear_cancel(transfer_id);
             anyhow::bail!("MiShare transfer cancelled by user");
         }
         let devices = self.current_visible_discovered_devices();
-        let matched_device = if !target.is_empty() {
-            devices.into_iter().find(|d| {
-                d.device_id.eq_ignore_ascii_case(target)
-                    || d.device_name.eq_ignore_ascii_case(target)
-                    || d.ip_addresses.iter().any(|ip| ip.eq_ignore_ascii_case(target))
-            })
-        } else {
-            devices
-                .iter()
-                .find(|d| !d.ip_addresses.is_empty() && d.kcp_port.is_some())
-                .cloned()
-                .or_else(|| {
-                    devices.into_iter().find(|d| {
-                        d.trust_state
-                            == crate::continuity::discovery::mdns::TrustState::Authenticated
-                            || d.connection_state
-                                == crate::continuity::discovery::mdns::ConnectionState::Connected
-                            || !d.ip_addresses.is_empty()
-                            || d.has_ble()
-                    })
-                })
-        };
+        let matched_device = super::select_mishare_target(&devices, target)?.cloned();
+        if target.trim().is_empty() && matched_device.is_none() { anyhow::bail!("没有可自动选择的手机或平板"); }
 
         let target_name = matched_device
             .as_ref()
             .map(|d| d.device_name.clone())
             .unwrap_or_else(|| target.to_string());
         let data_dir = self.config.data_dir.clone();
+        let account = self.current_credential();
         let live_d2d = matched_device.as_ref().and_then(|d| {
             self.transport
                 .ble_learned_d2d
@@ -60,7 +42,9 @@ impl Runtime {
         });
         let peer_did = matched_device
             .as_ref()
-            .and_then(|d| peer_did_for_short_id(&data_dir, &d.device_id));
+            .and_then(|d| account.as_ref().and_then(|account| {
+                peer_did_for_short_id_in_account(&data_dir, &d.device_id, &account.user_id)
+            }));
         let disk_d2d = peer_did
             .as_deref()
             .and_then(|did| load_peer_d2d_key(&data_dir, did));
@@ -90,67 +74,56 @@ impl Runtime {
 
         let mut last_err: Option<anyhow::Error> = None;
 
-        // 1. 优先尝试高速局域网 KCP Continuity 通道（`com.miui.mishare.connectivity:miShareBasic`）
+        // WLAN 一律由 SDK 认证、建连及数据通道协商。只有认证线路尚不可建立时才选择其他介质；
+        // 已发送业务请求后的拒绝或失败不会触发另一条线路的重复确认。
         if let Some(dev) = matched_device.as_ref() {
-            let mut kcp_addrs = dev.kcp_socket_addresses();
-            if kcp_addrs.is_empty() {
-                if let Some(addr) = fallback_persisted_kcp_addr(&data_dir, &dev.device_id) {
-                    kcp_addrs.push(addr);
+            let stop = self.engine.stop_token();
+            let known_pin = peer_did.as_deref().and_then(interconnect_core::sdk::protocol::peer::ShortDeviceId::from_cert_did);
+            let wlan_peer = || {
+                let resolved = known_pin.or_else(|| self.resolve_sdk_peer(&dev.device_id))?;
+                self.engine.snapshot().message_center_peers.iter().any(|entry| {
+                    entry.peer.short_id == resolved && entry.medium == interconnect_core::sdk::MediumKind::Wlan
+                }).then_some(resolved)
+            };
+            let mut ready = wlan_peer();
+            if ready.is_none() && stop.as_ref().is_some_and(|token| !token.is_stopped()) {
+                let requested = self.engine.connect_discovered_peer_with_pin(&dev.device_id, known_pin)
+                    .or_else(|error| {
+                        let pinned = known_pin.ok_or(error)?;
+                        let endpoint = fallback_persisted_kcp_addr(&data_dir, &dev.device_id, account.as_ref().map(|account| account.user_id.as_str()))
+                            .ok_or_else(|| anyhow::anyhow!("没有当前账号可信的 WLAN 端点"))?;
+                        self.engine.connect_verified_endpoint(pinned, endpoint)
+                    });
+                if requested.is_ok() {
+                    let deadline = Instant::now() + Duration::from_secs(25);
+                    while Instant::now() < deadline && ready.is_none() {
+                        anyhow::ensure!(!self.file_transfer.is_cancelled(transfer_id)
+                            && self.account_session_generation() == account_generation
+                            && self.cross_device_flow_enabled()
+                            && stop.as_ref().is_some_and(|token| !token.is_stopped()), "互传认证等待已取消");
+                        std::thread::sleep(Duration::from_millis(100));
+                        ready = wlan_peer();
+                    }
+                    if ready.is_none() {
+                        last_err = Some(anyhow::anyhow!("等待 SDK WLAN 认证线路就绪超时"));
+                    }
+                } else if let Err(error) = requested {
+                    last_err = Some(error);
                 }
             }
-            if !kcp_addrs.is_empty() {
-                if let Ok(meta) =
-                    crate::services::file_transfer::FileTransferEngine::prepare_outbound_meta(
-                        file_path,
-                        transfer_id,
-                    )
-                {
-                    self.file_transfer.begin_outbound_progress(&meta);
-                    self.file_transfer.set_transfer_context(
-                        transfer_id,
-                        &target_name,
-                        "Wi-Fi",
-                        Some(file_path),
-                    );
-                }
-            }
-            for kcp_addr in kcp_addrs {
-                if self.file_transfer.is_cancelled(transfer_id) {
-                    self.file_transfer.clear_cancel(transfer_id);
-                    anyhow::bail!("MiShare transfer cancelled by user");
-                }
-                match self.file_transfer.send_file_via_continuity_kcp(
-                    kcp_addr,
-                    file_path,
-                    transfer_id,
-                    &self.device_name(),
-                    d2d_keys.clone(),
-                    peer_key_index,
-                    local_cred.clone(),
-                    identity.clone(),
-                    local_device_info.clone(),
-                ) {
-                    Ok(_) => {
-                        self.file_transfer.set_transfer_context(
-                            transfer_id,
-                            &target_name,
-                            "Wi-Fi",
-                            Some(file_path),
-                        );
-                        return Ok((target_name, "continuity_kcp"));
-                    }
-                    Err(err) => {
-                        tracing::warn!(%kcp_addr, ?err, "MiShare Continuity KCP transfer attempt failed");
-                        last_err = Some(err);
-                    }
-                }
+            anyhow::ensure!(self.account_session_generation() == account_generation
+                && self.cross_device_flow_enabled() && !self.file_transfer.is_cancelled(transfer_id), "互传认证等待已取消");
+            if let (Some(peer), Some(routes)) = (ready, self.engine.routing_handle()) {
+                    self.file_transfer.set_transfer_context(transfer_id, &target_name, "Wi-Fi", Some(file_path));
+                    self.file_transfer.send_file_via_native_wlan(&routes, peer, file_path, transfer_id, &self.device_name())?;
+                    self.file_transfer.set_transfer_context(transfer_id, &target_name, "Wi-Fi", Some(file_path));
+                    return Ok((target_name, "continuity_kcp"));
             }
         }
 
-        // 2. Try ExpressChannel TCP if an explicit IP address is known
+        // 2. 若已知明确 IP 地址，尝试 ExpressChannel TCP 直连通道
         let target_ip: Option<std::net::IpAddr> = target.parse().ok();
-        if self.file_transfer.is_cancelled(transfer_id) {
-            self.file_transfer.clear_cancel(transfer_id);
+        if self.file_transfer.is_cancelled(transfer_id) || self.account_session_generation() != account_generation || !self.cross_device_flow_enabled() {
             anyhow::bail!("MiShare transfer cancelled by user");
         }
         if let Some(ip) = target_ip {
@@ -160,7 +133,7 @@ impl Runtime {
                 ip,
                 crate::services::file_transfer::protocol::DEFAULT_FILE_TRANSFER_PORT,
             );
-            if crate::runtime::async_rt::block_on(async move {
+            if crate::host::async_rt::block_on(async move {
                 ft.send_file_via_express_channel(addr, &path_buf, None).await
             })
             .is_ok()
@@ -169,21 +142,19 @@ impl Runtime {
             }
         }
 
-        // 3. Try BLE GATT Continuity Channel (`com.miui.mishare.connectivity:miShareBasic`)
+        // 3. 回退尝试 BLE GATT 互联通道（`com.miui.mishare.connectivity:miShareBasic`）
         if let Some(dev) = matched_device.as_ref() {
-            let ble_addr = self
-                .transport
-                .ble_device_addresses
-                .lock()
-                .unwrap()
-                .get(&dev.device_id.to_ascii_uppercase())
-                .copied();
-            let adapter = self.ble_adapter();
+            let ble_addr = self.admitted_ble_route_address(&dev.device_id);
+            let adapter = self.ble_central();
             if self.file_transfer.is_cancelled(transfer_id) {
-                self.file_transfer.clear_cancel(transfer_id);
                 anyhow::bail!("MiShare transfer cancelled by user");
             }
             if let (Some(addr), Some(adapter)) = (ble_addr, adapter) {
+                anyhow::ensure!(self.account_session_generation() == account_generation, "互传所属账号已变化");
+                let p2p = self.session_bindings()?.p2p;
+                let p2p_stop = p2p.stop.clone();
+                let cancel_stop = p2p_stop.clone();
+                let cancel_runtime = Arc::downgrade(self);
                 let meta =
                     crate::services::file_transfer::FileTransferEngine::prepare_outbound_meta(
                         file_path,
@@ -200,15 +171,22 @@ impl Runtime {
                 let cancel_handle = Arc::clone(&self.file_transfer);
                 let cancel_tid = transfer_id.to_string();
                 let cancel: Arc<dyn Fn() -> bool + Send + Sync> =
-                    Arc::new(move || cancel_handle.is_cancelled(&cancel_tid));
+                    Arc::new(move || cancel_handle.is_cancelled(&cancel_tid) || cancel_stop.is_stopped()
+                        || cancel_runtime.upgrade().is_none_or(|runtime| runtime.account_session_generation() != account_generation || !runtime.cross_device_flow_enabled()));
                 let tid = transfer_id.to_string();
                 let dev_name = self.device_name();
                 let path_buf = file_path.to_path_buf();
                 let local_device_info = local_device_info.clone();
-                let res = crate::runtime::async_rt::block_on(async move {
-                    crate::bluetooth::gatt_client::GattClient::send_mishare_file(
+                let route_runtime = Arc::clone(self);
+                let route_id = dev.device_id.clone();
+                let res = crate::host::async_rt::block_on(async move {
+                    let can_connect = || !p2p_stop.is_stopped() && route_runtime.account_session_generation() == account_generation
+                        && route_runtime.cross_device_flow_enabled() && route_runtime.admitted_ble_route_address(&route_id) == Some(addr);
+                    crate::services::file_transfer::ble_gatt::MiShareGattSession::send_mishare_file(
                         adapter,
+                        ft.clone(),
                         addr,
+                        route_runtime.local_ble_short_id(),
                         &path_buf,
                         &tid,
                         &dev_name,
@@ -221,6 +199,8 @@ impl Runtime {
                             ft.update_outbound_progress(&tid, transferred, done);
                         },
                         cancel,
+                        &can_connect,
+                        p2p,
                     )
                     .await
                 });
@@ -241,6 +221,7 @@ impl Runtime {
                             return Ok((target_name, tag));
                         }
                         Err(err) => {
+                            if interconnect_core::sdk::ble::is_gatt_peer_disconnected(&err) { return Err(err); }
                             tracing::warn!(%addr, ?err, "MiShare BLE GATT transfer attempt failed");
                             last_err = Some(err);
                         }
@@ -249,7 +230,6 @@ impl Runtime {
             }
         }
 
-        self.file_transfer.remove_progress(transfer_id);
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("未找到可连接的隔空互传目标设备")))
     }
 

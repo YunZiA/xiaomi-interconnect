@@ -1,6 +1,5 @@
 use super::*;
-/// Private clipboard material loaded from caller-owned files. The probe never
-/// prints these values and compares received text only through SHA-256.
+/// 从调用方私有文件加载的隐私剪贴板素材；探针绝不打印明文内容，仅通过 SHA-256 比对收到的文本。
 pub(super) struct ClipboardProbeRequest {
     pub(super) send_text: Option<String>,
     pub(super) expected_sha256: Option<[u8; 32]>,
@@ -14,14 +13,7 @@ impl ClipboardProbeRequest {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum HandshakeFailureKind {
-    FrameShape,
-    ConfirmationAuthentication,
-    ConfirmationMismatch,
-    PrivateDataAuthentication,
-    Other,
-}
+pub(super) use interconnect_core::sdk::protocol::session::client_auth::HandshakeFailureKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AttemptFailure {
@@ -173,9 +165,7 @@ impl fmt::Display for AttemptFailure {
 }
 
 impl AttemptFailure {
-    /// A stable, data-free failure category for the Flutter diagnostics view.
-    /// Do not include result codes, peer identifiers, addresses, or protocol
-    /// material here: this travels over the helper process stdout channel.
+    /// 供诊断视图消费的稳定、脱敏失败分类码；不得包含结果码、对端标识、地址或协议原文。
     pub(super) fn diagnostic_code(&self) -> &'static str {
         match self {
             Self::OpenTransport => "kcp_open_failed",
@@ -228,18 +218,7 @@ impl AttemptFailure {
 }
 
 impl std::error::Error for AttemptFailure {}
-pub(super) struct LogicalClientState {
-    pub(super) local_id: u8,
-    pub(super) peer_id: Option<u8>,
-    pub(super) logi_conn_id: u32,
-    pub(super) local_key_index: u32,
-    pub(super) peer_key_index: Option<u32>,
-    pub(super) handshake: SameAccountClientHandshake,
-    pub(super) keys: Option<DirectionalD2dKeys>,
-    pub(super) shared_session_key: Option<[u8; 32]>,
-    pub(super) auth_frames: u32,
-    pub(super) client_auth_payloads: u32,
-}
+pub(super) use super::client_state::LogicalClientState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MessageCenterRoutePhase {
@@ -256,96 +235,59 @@ pub(super) struct MessageCenterRoute {
     pub(super) response_private_data_len: usize,
 }
 
-/// A second MessageCenter route opened by the phone on an already authenticated
-/// outbound physical connection. HyperOS uses this quick-connect path when its
-/// universal-clipboard publisher decides the Linux PC is directly connected.
+/// 手机在已认证的出站物理连接上主动打开的 MessageCenter 或其他业务子路由。
 pub(super) struct PeerInitiatedMessageCenterRoute {
-    pub(super) local_id: u8,
-    pub(super) peer_id: u8,
-    pub(super) logi_conn_id: u32,
-    pub(super) service: SupportedLogicalService,
-    /// Concrete business service name from the authenticated Request; plugin
-    /// routing needs it because `service` is only the `Plugin` variant.
-    pub(super) service_name: String,
-    pub(super) phase: PeerInitiatedRoutePhase,
-    pub(super) clipboard_channel: Option<UniversalClipboardChannelServer>,
-    pub(super) clipboard_channel_opened: bool,
-    pub(super) identity: DeviceIdentity,
-    pub(super) peer_candidates: Vec<TrustedPeerCredential>,
-    pub(super) auth_local_key_index: u32,
-    pub(super) server_handshake: Option<SameAccountServerHandshake>,
-    pub(super) derived_keys: Option<DirectionalD2dKeys>,
+    pub(super) state: crate::continuity::session::peer_subroute::PeerSubroute,
+}
+impl std::ops::Deref for PeerInitiatedMessageCenterRoute {
+    type Target = crate::continuity::session::peer_subroute::PeerSubroute;
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+impl std::ops::DerefMut for PeerInitiatedMessageCenterRoute {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ClientClipboardRoutePhase {
-    SyncSent,
-    AwaitingResponse,
-    AwaitingChannelOpen,
-    ChannelOpenConsumed,
-}
+pub(super) use crate::continuity::netbus::routes::ClientRoutePhase as ClientClipboardRoutePhase;
 
 pub(super) use crate::continuity::session::shared_routes::ClipboardFetchTarget;
 
-/// Linux-initiated reverse business route used to retrieve bytes after a phone
-/// publishes a file/image or advanced-channel text announcement on MessageCenter.
+/// 电脑收到 MessageCenter 中文件或文本公告后打开的客户端业务子路由。
 pub(super) struct ClientInitiatedClipboardRoute {
-    pub(super) local_id: u8,
-    pub(super) peer_id: Option<u8>,
-    pub(super) logi_conn_id: u32,
-    pub(super) phase: ClientClipboardRoutePhase,
-    pub(super) channel: UniversalClipboardChannelClient,
-    pub(super) fallback_handshake: SameAccountClientHandshake,
-    pub(super) fallback_local_key_index: u32,
-    pub(super) fallback_peer_key_index: Option<u32>,
-    pub(super) route_keys: Option<DirectionalD2dKeys>,
-    pub(super) target: ClipboardFetchTarget,
-    pub(super) peer_ip: IpAddr,
-    pub(super) data_dir: PathBuf,
+    pub(super) state: crate::continuity::session::clipboard_subroute::ClipboardSubroute,
     pub(super) identity: DeviceIdentity,
-    pub(super) source_device_id: String,
-    pub(super) source_device_name: String,
-    pub(super) source_device_type: String,
-    pub(super) transfer_done: Arc<AtomicBool>,
-    pub(super) disconnect_sent: bool,
-    pub(super) service_name: String,
-    pub(super) trust_level: u32,
-    pub(super) shared_channel_payload: Option<Vec<u8>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SupportedLogicalService {
-    MessageCenter,
-    UniversalClipboard,
-    DistDatabase,
-    MiShare,
-    CrossFileShare,
-    /// Plugin-hosted business services (`shared_channel`, `deviceprofile`,
-    /// `ringfind`, `miMessenger`, `miHandoff`).
-    Plugin,
+impl std::ops::Deref for ClientInitiatedClipboardRoute {
+    type Target = crate::continuity::session::clipboard_subroute::ClipboardSubroute;
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
 }
 
-/// Peer-initiated route state; only `Connected` permits application-payload handling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PeerInitiatedRoutePhase {
-    /// A response requiring confirmation was sent; wait for the peer's `ResponseAck`.
-    AwaitingResponseAck,
-    /// The peer acknowledged the route; application payloads may be handled.
-    Connected,
+impl std::ops::DerefMut for ClientInitiatedClipboardRoute {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state
+    }
 }
+
+pub(super) use crate::continuity::netbus::service::SupportedLogicalService;
+
+pub(super) use crate::continuity::netbus::routes::PeerRoutePhase as PeerInitiatedRoutePhase;
 
 pub(super) struct RealtimeSessionContext<'a> {
     pub(super) discovery_device_id: &'a str,
     pub(super) discovery_name: &'a str,
     pub(super) commands: &'a XiaomiServiceCommandBus,
     pub(super) connection_tracker: &'a Arc<XiaomiServiceConnectionTracker>,
-    pub(super) outbound_clipboards: &'a OutboundClipboardHistory,
-    pub(super) local_device_info: &'a Arc<Mutex<TrustedDeviceInfoFrame>>,
+    pub(super) bindings: &'a SessionBindings,
+    pub(super) local_device_info: &'a Arc<Mutex<PublishedDeviceInfo>>,
 }
 
-/// Private, opt-in protocol capture used only during real-device validation.
-/// Clipboard bytes never reach logs; when capture is enabled they are written
-/// to a mode-0600 file under `XIAOMI_INBOUND_CAPTURE_DIR` for offline parsing.
+/// 仅在真机联调验证时按需开启的私有协议抓包器；剪贴板明文绝不进日志，启用时以 `0600` 权限写入 `XIAOMI_INBOUND_CAPTURE_DIR`。
 #[derive(Clone, Copy)]
 pub(super) struct RealtimeCaptureSession {
     pub(super) index: u64,
@@ -446,8 +388,7 @@ pub(super) struct PostAuthState {
     pub(super) realtime_capture: Option<RealtimeCaptureSession>,
 }
 
-/// Human-readable metadata learned only after the physical/authenticated
-/// device-info exchanges. The certificate DID remains the source identity.
+/// 仅在物理与认证后设备信息交换完成才获知的可读元数据；证书 DID 仍是源身份权威依据。
 #[derive(Clone, Default)]
 pub(super) struct RealtimePeerDisplayInfo {
     pub(super) device_id: Option<String>,
@@ -458,35 +399,21 @@ pub(super) struct RealtimePeerDisplayInfo {
 
 impl RealtimePeerDisplayInfo {
     pub(super) fn update_from_physical(&mut self, device: &DeviceInfo) {
-        let trimmed = device.device_id.trim();
-        if !trimmed.is_empty() {
-            self.device_id = Some(
-                trimmed
-                    .chars()
-                    .take(8)
-                    .collect::<String>()
-                    .to_ascii_uppercase(),
-            );
+        if let Some(id) =
+            crate::continuity::netbus::peer::ShortDeviceId::from_hex(&device.device_id)
+        {
+            self.device_id = Some(id.to_string());
         }
         self.update_name(&device.device_name, 3);
         self.update_device_type(device.device_type);
     }
 
     pub(super) fn update_from_trusted(&mut self, device: &TrustedDeviceInfoFrame) {
-        let short = device.device_id_short.trim();
-        if !short.is_empty() {
-            self.device_id = Some(short.to_ascii_uppercase());
-        } else {
-            let trimmed = device.device_id.trim();
-            if !trimmed.is_empty() {
-                self.device_id = Some(
-                    trimmed
-                        .chars()
-                        .take(8)
-                        .collect::<String>()
-                        .to_ascii_uppercase(),
-                );
-            }
+        use crate::continuity::netbus::peer::ShortDeviceId;
+        if let Some(id) = ShortDeviceId::from_hex(&device.device_id_short)
+            .or_else(|| ShortDeviceId::from_hex(&device.device_id))
+        {
+            self.device_id = Some(id.to_string());
         }
         self.update_name(&device.device_name, 4);
         self.update_name(&device.market_name, 2);
@@ -512,12 +439,9 @@ impl RealtimePeerDisplayInfo {
     }
 
     pub(super) fn source_type(&self, peer: &VerifiedXiaomiPeer) -> &'static str {
-        match self.device_type.unwrap_or(peer.subject.device_type) {
-            1 => "phone",
-            2 | 3 => "pad",
-            4 => "pc",
-            _ => "xiaomi",
-        }
+        crate::continuity::device_type::source_label(
+            self.device_type.unwrap_or(peer.subject.device_type),
+        )
     }
 
     pub(super) fn source_name(&self, peer: &VerifiedXiaomiPeer, discovery_name: &str) -> String {
@@ -546,4 +470,3 @@ pub(super) fn sanitize_realtime_device_name(value: &str) -> Option<String> {
     let candidate = candidate.trim();
     (!candidate.is_empty()).then(|| candidate.to_owned())
 }
-

@@ -169,7 +169,7 @@ impl HotspotMessage {
         }
     }
 
-    /// Encode into wire format matching `HCNCMessageManager` & `HCNCOpenHotspotMessage::getMessageData`.
+    /// 编码为线缆格式（对应 `HCNCMessageManager` 与 `HCNCOpenHotspotMessage::getMessageData`）。
     pub fn encode(&self) -> Vec<u8> {
         let mut payload = Vec::new();
         match self {
@@ -221,7 +221,7 @@ impl HotspotMessage {
         out
     }
 
-    /// Decode a wire frame matching `+[HCNCOpenHotspotBackMessagePayload factoryMethodPayload:]`.
+    /// 从线缆帧解码（对应 `+[HCNCOpenHotspotBackMessagePayload factoryMethodPayload:]`）。
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let header = HotspotProtocolHeader::decode(bytes)?;
         let body = &bytes[HOTSPOT_HEADER_LEN..];
@@ -340,6 +340,7 @@ pub struct HotspotDeviceState {
 pub struct HotspotService {
     devices: RwLock<HashMap<String, HotspotDeviceState>>,
     outbound: Mutex<VecDeque<Vec<u8>>>,
+    outbound_by_peer: Mutex<HashMap<String, VecDeque<Vec<u8>>>>,
 }
 
 impl Default for HotspotService {
@@ -353,11 +354,13 @@ impl HotspotService {
         Self {
             devices: RwLock::new(HashMap::new()),
             outbound: Mutex::new(VecDeque::new()),
+            outbound_by_peer: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn device_state(&self, device_id: &str) -> Option<HotspotDeviceState> {
-        self.devices.read().unwrap().get(device_id).cloned()
+        let id = crate::continuity::netbus::peer::canonical_peer_key(device_id);
+        self.devices.read().unwrap().get(&id).cloned()
     }
 
     pub fn all_device_states(&self) -> Vec<HotspotDeviceState> {
@@ -366,12 +369,13 @@ impl HotspotService {
 
     /// 入队开启手机个人热点请求（`messageType = 1`）。
     pub fn queue_start_hotspot(&self, device_id: &str, auto_type: u8, frequency_band: u8) -> Vec<u8> {
+        let device_id = crate::continuity::netbus::peer::canonical_peer_key(device_id);
         {
             let mut devs = self.devices.write().unwrap();
             let entry = devs
-                .entry(device_id.to_string())
+                .entry(device_id.clone())
                 .or_insert_with(|| HotspotDeviceState {
-                    device_id: device_id.to_string(),
+                    device_id: device_id.clone(),
                     ..Default::default()
                 });
             entry.phase = HotspotPhase::Opening;
@@ -383,25 +387,26 @@ impl HotspotService {
             line_type: HOTSPOT_DEFAULT_LINE_TYPE,
         })
         .encode();
-        self.outbound.lock().unwrap().push_back(frame.clone());
+        self.queue_for_peer(&device_id, frame.clone());
         frame
     }
 
     /// 入队关闭手机个人热点请求（`messageType = 20`），并将本地状态复位为 `Idle`。
     pub fn queue_close_hotspot(&self, device_id: &str) -> Vec<u8> {
+        let device_id = crate::continuity::netbus::peer::canonical_peer_key(device_id);
         let mut devs = self.devices.write().unwrap();
-        if let Some(entry) = devs.get_mut(device_id) {
+        if let Some(entry) = devs.get_mut(&device_id) {
             entry.phase = HotspotPhase::Idle;
         } else {
             for entry in devs.values_mut() {
-                if entry.device_id.eq_ignore_ascii_case(device_id) {
+                if entry.device_id.eq_ignore_ascii_case(&device_id) {
                     entry.phase = HotspotPhase::Idle;
                 }
             }
         }
         drop(devs);
         let frame = HotspotMessage::RequestCloseHotspot.encode();
-        self.outbound.lock().unwrap().push_back(frame.clone());
+        self.queue_for_peer(&device_id, frame.clone());
         frame
     }
 
@@ -412,10 +417,24 @@ impl HotspotService {
         frame
     }
 
+    /// 定向入队查询手机网络状态请求（按对等设备分桶，避免多设备串包）。
+    pub fn queue_query_networking_status_for(&self, device_id: &str) -> Vec<u8> {
+        let frame = HotspotMessage::RequestNetworkingStatus.encode();
+        self.queue_for_peer(device_id, frame.clone());
+        frame
+    }
+
     /// 入队开启手机自动热点开关请求（`messageType = 8`）。
     pub fn queue_enable_auto_hotspot_switch(&self) -> Vec<u8> {
         let frame = HotspotMessage::RequestOpenAutoHotspotSwitch.encode();
         self.outbound.lock().unwrap().push_back(frame.clone());
+        frame
+    }
+
+    /// 定向入队开启手机自动热点开关请求。
+    pub fn queue_enable_auto_hotspot_switch_for(&self, device_id: &str) -> Vec<u8> {
+        let frame = HotspotMessage::RequestOpenAutoHotspotSwitch.encode();
+        self.queue_for_peer(device_id, frame.clone());
         frame
     }
 
@@ -426,18 +445,51 @@ impl HotspotService {
         frame
     }
 
+    /// 定向入队查询手机热点已连接设备数请求。
+    pub fn queue_query_linked_devices_for(&self, device_id: &str) -> Vec<u8> {
+        let frame = HotspotMessage::RequestLinkedDeviceNumbers.encode();
+        self.queue_for_peer(device_id, frame.clone());
+        frame
+    }
+
     pub fn drain_outbound(&self) -> Vec<Vec<u8>> {
         self.outbound.lock().unwrap().drain(..).collect()
+    }
+
+    pub(crate) fn requeue_outbound(&self, packets: Vec<Vec<u8>>) {
+        let mut queue = self.outbound.lock().unwrap();
+        for packet in packets.into_iter().rev() {
+            queue.push_front(packet);
+        }
+    }
+
+    fn queue_for_peer(&self, peer: &str, bytes: Vec<u8>) {
+        let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
+        self.outbound_by_peer.lock().unwrap().entry(peer).or_default().push_back(bytes);
+    }
+
+    /// 定向热点控制不得被其他设备上的通道消费。
+    pub(crate) fn drain_outbound_for(&self, peer: &str) -> Vec<Vec<u8>> {
+        let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
+        self.outbound_by_peer.lock().unwrap().remove(&peer).map_or_else(Vec::new, |queue| queue.into_iter().collect())
+    }
+
+    pub(crate) fn requeue_outbound_for(&self, peer: &str, packets: Vec<Vec<u8>>) {
+        let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
+        let mut queues = self.outbound_by_peer.lock().unwrap();
+        let queue = queues.entry(peer).or_default();
+        for packet in packets.into_iter().rev() { queue.push_front(packet); }
     }
 
     /// 处理来自对端 `peer_id` 的 `LyraAccountApService` 入站载荷。
     pub fn handle_payload(&self, peer_id: &str, payload: &[u8]) -> Result<HotspotMessage> {
         let msg = HotspotMessage::decode(payload)?;
+        let peer_id = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
         let mut devs = self.devices.write().unwrap();
         let entry = devs
-            .entry(peer_id.to_string())
+            .entry(peer_id.clone())
             .or_insert_with(|| HotspotDeviceState {
-                device_id: peer_id.to_string(),
+                device_id: peer_id.clone(),
                 ..Default::default()
             });
         match &msg {
@@ -494,6 +546,16 @@ impl InterconnectService for HotspotService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hotspot_requests_are_not_shared_between_devices() {
+        let service = HotspotService::new();
+        let start = service.queue_start_hotspot("ABCDEF01", 0, 2);
+        let stop = service.queue_close_hotspot("ABCDEF02");
+        assert_eq!(service.drain_outbound_for("abcdef01"), vec![start]);
+        assert_eq!(service.drain_outbound_for("ABCDEF02"), vec![stop]);
+        assert!(service.drain_outbound().is_empty());
+    }
 
     #[test]
     fn encode_request_messages_match_mac_hcnc_message_manager_bytes() {

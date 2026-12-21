@@ -5,16 +5,126 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, prelude::*, px,
 };
 
+use super::render_cloud_error_banner;
 use super::{format_timestamp_ms, icon_svg};
 use crate::gpui_app::backend::CloudTodoView;
+use crate::gpui_app::components::reset_scroll;
 use crate::gpui_app::components::{
-    ButtonSize, ButtonVariant, WindowDragExt, card_bg as comp_card_bg, ui_button, ui_channel_badge,
-    ui_icon_button, ui_status_pill,
+    ButtonSize, ButtonVariant, CheckboxShape, HEADER_HEIGHT_PX, SegmentedOption, SegmentedSize,
+    WIN_CONTROLS_SAFE_RIGHT_PX, WindowDragExt, card_bg as comp_card_bg, ui_button, ui_checkbox,
+    ui_icon_button, ui_segmented_control,
 };
+use crate::gpui_app::store::{ConfirmGuard, ViewServices};
+use crate::gpui_app::text_input::{TextInput, TextInputEvent};
 use crate::gpui_app::theme::ThemePalette;
-use crate::gpui_app::workspace::{InterconnectWorkspace, SidebarNavItem, scroll_view};
+use crate::gpui_app::views::page::{PageEvent, WorkspacePage, impl_page_services};
+use crate::gpui_app::{components::scroll_view, workspace::SidebarNavItem};
+use gpui::{Entity, Focusable, Render, Window};
 
-impl InterconnectWorkspace {
+mod actions;
+
+pub(crate) struct CloudTodosView {
+    services: ViewServices,
+    confirm: ConfirmGuard,
+    account_generation: u64,
+    todo_filter_done: Option<bool>,
+    todo_search_input: Entity<TextInput>,
+    todo_new_input: Entity<TextInput>,
+    todo_edit_input: Entity<TextInput>,
+    todo_completed_expanded: bool,
+    selected_todo_id: Option<String>,
+}
+
+impl_page_services!(CloudTodosView);
+
+impl CloudTodosView {
+    pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
+        let todo_search_input =
+            cx.new(|cx| TextInput::new(cx, "搜索待办…", false).with_tab_index(10));
+        let todo_new_input =
+            cx.new(|cx| TextInput::new(cx, "输入新待办事项，回车添加…", false).with_tab_index(11));
+        let todo_edit_input =
+            cx.new(|cx| TextInput::new(cx, "编辑待办内容…", false).with_tab_index(12));
+        cx.subscribe(&todo_search_input, |_, _, _: &TextInputEvent, cx| {
+            reset_scroll("official-todo-left-scroll");
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&todo_new_input, |this, _, event: &TextInputEvent, cx| {
+            if matches!(event, TextInputEvent::Submitted(_)) {
+                this.submit_new_cloud_todo(cx);
+            }
+        })
+        .detach();
+        cx.subscribe(&todo_edit_input, |this, _, event: &TextInputEvent, cx| {
+            if matches!(event, TextInputEvent::Submitted(_)) {
+                this.save_selected_cloud_todo(cx);
+            }
+        })
+        .detach();
+        let account_generation = services.cloud.read(cx).account_generation();
+        cx.observe(&services.cloud, |this, cloud, cx| {
+            let generation = cloud.read(cx).account_generation();
+            if this.account_generation != generation {
+                this.account_generation = generation;
+                this.selected_todo_id = None;
+                this.confirm.clear();
+                this.todo_new_input.update(cx, |i, cx| i.clear(cx));
+                this.todo_edit_input.update(cx, |i, cx| i.clear(cx));
+                this.todo_search_input.update(cx, |i, cx| i.clear(cx));
+            }
+            cx.notify();
+        })
+        .detach();
+        Self {
+            services,
+            confirm: Default::default(),
+            account_generation,
+            todo_filter_done: None,
+            todo_search_input,
+            todo_new_input,
+            todo_edit_input,
+            todo_completed_expanded: true,
+            selected_todo_id: None,
+        }
+    }
+}
+
+impl WorkspacePage for CloudTodosView {
+    fn on_activate(&mut self, cx: &mut Context<Self>) {
+        if self.cloud_snapshot(cx).synced_at_ms == 0 {
+            self.sync_cloud_all(cx);
+        }
+    }
+    fn handle_escape(&mut self, _: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.todo_search_input.read(cx).text().is_empty() {
+            self.todo_search_input.update(cx, |i, cx| i.clear(cx));
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        window.focus(&self.todo_search_input.read(cx).focus_handle(cx), cx);
+        true
+    }
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.sync_cloud_all(cx);
+    }
+}
+
+impl Render for CloudTodosView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::resolve(
+            crate::gpui_app::theme::current_theme_mode(),
+            window.appearance(),
+        );
+        self.render_cloud_todos_view(palette, cx)
+    }
+}
+
+impl CloudTodosView {
     pub(crate) fn render_cloud_todos_view(
         &self,
         palette: ThemePalette,
@@ -24,7 +134,7 @@ impl InterconnectWorkspace {
         let filter_done = self.todo_filter_done;
 
         let unfinished: Vec<_> = self
-            .cloud_snapshot
+            .cloud_snapshot(cx)
             .todos
             .iter()
             .filter(|t| {
@@ -35,7 +145,7 @@ impl InterconnectWorkspace {
             .cloned()
             .collect();
         let finished: Vec<_> = self
-            .cloud_snapshot
+            .cloud_snapshot(cx)
             .todos
             .iter()
             .filter(|t| {
@@ -47,7 +157,7 @@ impl InterconnectWorkspace {
             .collect();
 
         let selected_todo = self.selected_todo_id.as_ref().and_then(|sid| {
-            self.cloud_snapshot
+            self.cloud_snapshot(cx)
                 .todos
                 .iter()
                 .find(|t| &t.sync_id == sid)
@@ -62,22 +172,22 @@ impl InterconnectWorkspace {
             .bg(palette.bg_canvas)
             .flex()
             .flex_row()
-            // 左栏 240px 待办列表面板
+            // 左栏 220px 待办列表面板
             .child(
                 div()
                     .relative()
-                    .w(px(240.0))
+                    .w(px(220.0))
                     .flex_shrink_0()
                     .h_full()
                     .bg(palette.bg_canvas)
                     .border_r_1()
-                    .border_color(palette.border)
+                    .border_color(palette.row_divider)
                     .flex()
                     .flex_col()
                     .child(
                         div()
                             .w_full()
-                            .h(px(46.0))
+                            .h(px(HEADER_HEIGHT_PX))
                             .px_3()
                             .flex()
                             .items_center()
@@ -85,34 +195,11 @@ impl InterconnectWorkspace {
                             .window_drag_area()
                             .child(
                                 div()
-                                    .id("todo-scope-btn")
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded(px(8.0))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(palette.surface_hover))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.note_scope_menu_open = !this.note_scope_menu_open;
-                                        cx.notify();
-                                    }))
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_size(px(15.5))
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(palette.text_primary)
-                                            .child("待办"),
-                                    )
-                                    .child(icon_svg(
-                                        "icons/chevron_down.svg",
-                                        13.5,
-                                        palette.text_secondary,
-                                    )),
+                                    .pl_1()
+                                    .text_size(px(15.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(palette.text_primary)
+                                    .child("待办"),
                             )
                             .child(
                                 div()
@@ -131,18 +218,19 @@ impl InterconnectWorkspace {
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation()
                                         })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.select_sidebar_item(
-                                                SidebarNavItem::CloudNotes,
-                                                cx,
-                                            );
-                                        })),
+                                        .on_click(
+                                            cx.listener(|_, _, _, cx| {
+                                                cx.emit(PageEvent::Navigate(
+                                                    SidebarNavItem::CloudNotes,
+                                                ));
+                                            }),
+                                        ),
                                     )
                                     .child(
                                         ui_icon_button(
                                             "todo-sync-btn",
                                             "icons/refresh.svg",
-                                            if self.cloud_syncing {
+                                            if self.cloud_syncing(cx) {
                                                 palette.accent
                                             } else {
                                                 palette.text_secondary
@@ -152,103 +240,63 @@ impl InterconnectWorkspace {
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation()
                                         })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.sync_cloud_all(cx);
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.sync_cloud_all(cx);
+                                            }),
+                                        ),
                                     ),
                             ),
                     )
                     // 独立搜索框（不再与右栏新建框共用同一 Entity）
                     .child(
-                        div()
-                            .w_full()
-                            .px_3()
-                            .pt_1()
-                            .pb_2()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(28.0))
-                                    .px_2p5()
-                                    .rounded(px(7.0))
-                                    .bg(palette.input_bg)
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(icon_svg("icons/search.svg", 13.0, palette.text_muted))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(px(12.5))
-                                            .text_color(palette.text_primary)
-                                            .child(self.todo_search_input.clone()),
-                                    ),
-                            ),
+                        div().w_full().px_3().pt_1().pb_2().child(
+                            div()
+                                .w_full()
+                                .h(px(28.0))
+                                .px_2p5()
+                                .rounded(px(7.0))
+                                .bg(palette.input_bg)
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(icon_svg("icons/search.svg", 13.0, palette.text_muted))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.5))
+                                        .text_color(palette.text_primary)
+                                        .child(self.todo_search_input.clone()),
+                                ),
+                        ),
                     )
                     // 状态筛选胶囊（全部 / 未完成 / 已完成）
                     .child(
-                        div()
-                            .w_full()
-                            .px_3()
-                            .pb_2()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .children(
-                                [
-                                    ("todo-flt-all", "全部", None),
-                                    ("todo-flt-open", "未完成", Some(false)),
-                                    ("todo-flt-done", "已完成", Some(true)),
-                                ]
-                                .into_iter()
-                                .map(|(id, label, val)| {
-                                    let active = filter_done == val;
-                                    div()
-                                        .id(id)
-                                        .flex_1()
-                                        .h(px(25.0))
-                                        .rounded(px(6.0))
-                                        .bg(if active {
-                                            palette.accent_bg
-                                        } else {
-                                            palette.surface_subtle
-                                        })
-                                        .cursor_pointer()
-                                        .hover(move |s| {
-                                            if active {
-                                                s
-                                            } else {
-                                                s.bg(palette.surface_hover)
-                                            }
-                                        })
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.todo_filter_done = val;
-                                            cx.notify();
-                                        }))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(12.0))
-                                        .font_weight(if active {
-                                            gpui::FontWeight::SEMIBOLD
-                                        } else {
-                                            gpui::FontWeight::NORMAL
-                                        })
-                                        .text_color(if active {
-                                            palette.accent
-                                        } else {
-                                            palette.text_secondary
-                                        })
-                                        .child(label)
-                                }),
-                            ),
+                        div().w_full().px_3().pb_2().child(ui_segmented_control(
+                            SegmentedSize::Sm,
+                            true,
+                            palette,
+                            [
+                                ("todo-flt-all", "全部", None),
+                                ("todo-flt-open", "未完成", Some(false)),
+                                ("todo-flt-done", "已完成", Some(true)),
+                            ]
+                            .into_iter()
+                            .map(|(id, label, val)| SegmentedOption {
+                                id: id.into(),
+                                label: label.into(),
+                                selected: filter_done == val,
+                                on_click: Box::new(cx.listener(move |this, _, _, cx| {
+                                    this.todo_filter_done = val;
+                                    cx.notify();
+                                })),
+                            })
+                            .collect(),
+                        )),
                     )
                     .when_some(
-                        self.render_cloud_error_banner("todo-err", palette, cx),
+                        render_cloud_error_banner(&self.services, "todo-err", palette, cx),
                         |col, banner| col.child(div().px_3().pb_2().child(banner)),
                     )
                     .child(
@@ -276,7 +324,7 @@ impl InterconnectWorkspace {
                                                 .text_color(palette.text_muted)
                                                 .child(if !search_q.is_empty() {
                                                     "无匹配待办"
-                                                } else if self.cloud_syncing {
+                                                } else if self.cloud_syncing(cx) {
                                                     "正在同步云待办…"
                                                 } else {
                                                     "暂无待办"
@@ -297,10 +345,9 @@ impl InterconnectWorkspace {
                                                     .px_2()
                                                     .py_1p5()
                                                     .cursor_pointer()
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        |_, _, cx| cx.stop_propagation(),
-                                                    )
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation()
+                                                    })
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.todo_completed_expanded =
                                                             !this.todo_completed_expanded;
@@ -331,18 +378,21 @@ impl InterconnectWorkspace {
                                                     ),
                                             )
                                         })
-                                        .when(completed_expanded, |col2| {
-                                            col2.children(finished.into_iter().enumerate().map(
-                                                |(idx, item)| {
-                                                    self.render_compact_todo_row(
-                                                        10_000 + idx,
-                                                        item,
-                                                        palette,
-                                                        cx,
-                                                    )
-                                                },
-                                            ))
-                                        })
+                                        .when(
+                                            completed_expanded,
+                                            |col2| {
+                                                col2.children(finished.into_iter().enumerate().map(
+                                                    |(idx, item)| {
+                                                        self.render_compact_todo_row(
+                                                            10_000 + idx,
+                                                            item,
+                                                            palette,
+                                                            cx,
+                                                        )
+                                                    },
+                                                ))
+                                            },
+                                        )
                                     }),
                             )),
                     ),
@@ -358,24 +408,12 @@ impl InterconnectWorkspace {
                     .child(
                         div()
                             .w_full()
-                            .h(px(46.0))
-                            .pr(px(136.0))
+                            .h(px(HEADER_HEIGHT_PX))
+                            .pr(px(WIN_CONTROLS_SAFE_RIGHT_PX))
                             .flex_shrink_0()
                             .window_drag_area(),
                     )
                     .child({
-                        let open_total = self
-                            .cloud_snapshot
-                            .todos
-                            .iter()
-                            .filter(|t| !t.is_finish)
-                            .count();
-                        let done_total = self
-                            .cloud_snapshot
-                            .todos
-                            .iter()
-                            .filter(|t| t.is_finish)
-                            .count();
                         div()
                             .flex_1()
                             .min_h_0()
@@ -415,158 +453,108 @@ impl InterconnectWorkspace {
                                             ButtonSize::Sm,
                                             palette,
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.submit_new_cloud_todo(cx);
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.submit_new_cloud_todo(cx);
+                                            }),
+                                        ),
                                     ),
                             )
                             // 选中待办详情编辑区
-                            .child(if let Some(todo) = selected_todo {
-                                let toggle_todo = todo.clone();
+                            .when_some(selected_todo, |col, todo| {
                                 let del_id = todo.sync_id.clone();
                                 let del_etag = todo.e_tag.clone();
-                                div()
-                                    .w_full()
-                                    .max_w(px(560.0))
-                                    .p_4()
-                                    .rounded(px(12.0))
-                                    .bg(card_bg)
-                                    .flex()
-                                    .flex_col()
-                                    .gap_3p5()
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(if todo.is_finish {
-                                                        ui_channel_badge("已完成", palette)
-                                                    } else {
-                                                        ui_status_pill("进行中", palette)
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.0))
-                                                            .text_color(palette.text_muted)
-                                                            .child(format_timestamp_ms(
-                                                                if todo.updated_at > 0 {
-                                                                    todo.updated_at
-                                                                } else {
-                                                                    todo.created_at
-                                                                },
-                                                            )),
-                                                    ),
-                                            )
-                                            .child(
-                                                ui_icon_button(
-                                                    "todo-detail-close-btn",
-                                                    "icons/close.svg",
-                                                    palette.text_muted,
-                                                    palette,
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.select_cloud_todo(None, cx);
-                                                })),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .px_3()
-                                            .py_2()
-                                            .rounded(px(8.0))
-                                            .bg(palette.input_bg)
-                                            .text_size(px(14.0))
-                                            .text_color(palette.text_primary)
-                                            .child(self.todo_edit_input.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1p5()
-                                                    .child(
-                                                        ui_button(
-                                                            "todo-detail-save-btn",
-                                                            "保存",
-                                                            ButtonVariant::Primary,
-                                                            ButtonSize::Sm,
-                                                            palette,
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            |this, _, _, cx| {
-                                                                this.save_selected_cloud_todo(cx);
-                                                            },
-                                                        )),
-                                                    )
-                                                    .child(
-                                                        ui_button(
-                                                            "todo-detail-toggle-btn",
-                                                            if todo.is_finish {
-                                                                "设为未完成"
+                                col.child(
+                                    div()
+                                        .w_full()
+                                        .max_w(px(560.0))
+                                        .p_4()
+                                        .rounded(px(12.0))
+                                        .bg(card_bg)
+                                        .flex()
+                                        .flex_col()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .text_color(palette.text_muted)
+                                                        .child(format_timestamp_ms(
+                                                            if todo.updated_at > 0 {
+                                                                todo.updated_at
                                                             } else {
-                                                                "标记完成"
-                                                            },
-                                                            ButtonVariant::Subtle,
-                                                            ButtonSize::Sm,
-                                                            palette,
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.toggle_cloud_todo(
-                                                                    toggle_todo.clone(),
-                                                                    cx,
-                                                                );
+                                                                todo.created_at
                                                             },
                                                         )),
-                                                    ),
-                                            )
-                                            .child(
-                                                ui_icon_button(
-                                                    "todo-detail-del-btn",
-                                                    "icons/trash.svg",
-                                                    palette.text_secondary,
-                                                    palette,
                                                 )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.delete_cloud_todo(
-                                                        del_id.clone(),
-                                                        del_etag.clone(),
-                                                        cx,
-                                                    );
-                                                })),
-                                            ),
-                                    )
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .px_1()
-                                    .text_size(px(12.5))
-                                    .text_color(palette.text_muted)
-                                    .child(format!(
-                                        "待完成 {open_total} 项  ·  已完成 {done_total} 项"
-                                    ))
-                                    .into_any_element()
+                                                .child(
+                                                    ui_icon_button(
+                                                        "todo-detail-close-btn",
+                                                        "icons/close.svg",
+                                                        palette.text_muted,
+                                                        palette,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.select_cloud_todo(None, cx);
+                                                    })),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .px_3()
+                                                .py_2()
+                                                .rounded(px(8.0))
+                                                .bg(palette.input_bg)
+                                                .text_size(px(14.0))
+                                                .text_color(palette.text_primary)
+                                                .child(self.todo_edit_input.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    ui_button(
+                                                        "todo-detail-save-btn",
+                                                        "保存",
+                                                        ButtonVariant::Primary,
+                                                        ButtonSize::Sm,
+                                                        palette,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.save_selected_cloud_todo(cx);
+                                                    })),
+                                                )
+                                                .child(
+                                                    ui_icon_button(
+                                                        "todo-detail-del-btn",
+                                                        "icons/trash.svg",
+                                                        palette.text_secondary,
+                                                        palette,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.delete_cloud_todo(
+                                                            del_id.clone(),
+                                                            del_etag.clone(),
+                                                            cx,
+                                                        );
+                                                    })),
+                                                ),
+                                        ),
+                                )
                             })
                     }),
             )
-            .when(self.note_scope_menu_open, |root| {
-                root.child(self.render_note_scope_popover(palette, cx))
-            })
     }
 
     fn render_compact_todo_row(
@@ -617,34 +605,16 @@ impl InterconnectWorkspace {
                     .items_center()
                     .gap_2p5()
                     .child(
-                        div()
-                            .id(("compact-todo-chk", row_idx))
-                            .w(px(18.0))
-                            .h(px(18.0))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(if item.is_finish {
-                                palette.accent_solid
-                            } else {
-                                palette.border
-                            })
-                            .bg(if item.is_finish {
-                                palette.accent_solid
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_cloud_todo(toggle_item.clone(), cx);
-                            }))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(item.is_finish, |chk| {
-                                chk.child(icon_svg("icons/check.svg", 11.0, gpui::white()))
-                            }),
+                        ui_checkbox(
+                            ("compact-todo-chk", row_idx),
+                            item.is_finish,
+                            CheckboxShape::Circle,
+                            palette,
+                        )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_cloud_todo(toggle_item.clone(), cx);
+                        })),
                     )
                     .child(
                         div()

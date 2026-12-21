@@ -1,15 +1,11 @@
-//! `shared_channel` `InterconnectService` — the Linux equivalent of
-//! `com.miui.circulate.channel.SharedChannelImpl` / `SharedChannelService`.
+//! `shared_channel` 的 `InterconnectService` 实现，对应
+//! `com.miui.circulate.channel.SharedChannelImpl` / `SharedChannelService`。
 //!
-//! One `shared_channel` service (`ServerChannelOptions(48)`) hosts every
-//! circulate business that needs a lightweight peer channel — RingFind,
-//! DeviceProfile, and friends — instead of giving each its own NetBus stream.
+//! 每台对端设备共用一条高信任等级通道（`ServerChannelOptions(48)`），承载各类轻量级
+//! 流转业务（RingFind、DeviceProfile 等），无需为每个子业务单独建立 NetBus 流。
 //!
-//! Framing belongs to `com.xiaomi.continuity.channel`: the SDK decrypts and
-//! decodes the `0x0101ffff` envelope, then hands the business its raw
-//! `EXTRA_SHARE_CHANNEL_DATA` bytes with `deviceId` + `channelId` metadata.
-//! This service therefore routes opaque payloads and never wraps them in a
-//! second frame.
+//! 帧封包与解密由通道层完成，向本服务交付的是剥离信封后的原始 `EXTRA_SHARE_CHANNEL_DATA`
+//! 载荷，因此本服务仅做业务路由而不叠加二次封包。
 
 use std::sync::Arc;
 
@@ -21,7 +17,7 @@ use super::protocol::{
 use super::router::{SharedChannelHandler, SharedChannelRouter};
 use crate::services::{service_mask, InterconnectService};
 
-/// `SharedChannelImpl` service port.
+/// `SharedChannelImpl` 服务端口。
 pub struct SharedChannelService {
     router: SharedChannelRouter,
 }
@@ -39,18 +35,17 @@ impl SharedChannelService {
         }
     }
 
-    /// Attach a business handler (ringfind, deviceprofile, ...).
+    /// 挂载子业务处理器（如 `ringfind`、`deviceprofile` 等）。
     pub fn register_handler(&mut self, handler: Arc<dyn SharedChannelHandler>) {
         self.router.register(handler);
     }
 
-    /// Number of attached businesses (ringfind, deviceprofile, …).
+    /// 返回已挂载的子业务处理器数量。
     pub fn handler_count(&self) -> usize {
         self.router.handler_count()
     }
 
-    /// Entry point mirroring `SharedChannelReceiver.onReceive`: hand the raw
-    /// `EXTRA_SHARE_CHANNEL_DATA` bytes to the router.
+    /// 入站分发入口（对应 `SharedChannelReceiver.onReceive`）：校验载荷长度后交由路由器分派。
     pub fn handle_channel_data(
         &self,
         peer_id: &str,

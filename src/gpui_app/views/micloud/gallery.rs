@@ -4,32 +4,204 @@ use chrono::{Local, TimeZone, Timelike};
 use gpui::{
     BoxShadow, Context, Focusable, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, StyledImage, deferred, div, img, point, prelude::*, px,
-    rgba,
 };
 
 use super::{
     format_bytes, format_duration_sec, format_official_date_group, format_timestamp_ms, icon_svg,
     remain_days_from_delete_time,
 };
-use crate::gpui_app::backend::{CloudMediaView, save_cached_cloud_snapshot};
+use crate::gpui_app::backend::{CloudMediaView, DaemonClient};
 use crate::gpui_app::components::{
-    ButtonSize, ButtonVariant, WindowDragExt, card_bg as comp_card_bg, reset_scroll, ui_button,
-    ui_empty_state_card, ui_icon_button,
+    ButtonSize, ButtonVariant, HEADER_HEIGHT_PX, SIDEBAR_WIDTH_PX, WIN_CONTROLS_SAFE_RIGHT_PX,
+    WindowDragExt, card_bg as comp_card_bg, reset_scroll, ui_button, ui_empty_state_card,
+    ui_icon_button, ui_kv_row, ui_popover_backdrop, ui_popover_surface,
 };
+use crate::gpui_app::store::Confirmable;
 use crate::gpui_app::theme::ThemePalette;
-use crate::gpui_app::workspace::{
-    CloudGalleryTab, InterconnectWorkspace, scroll_view, sidebar_icon,
-};
+use crate::gpui_app::{assets::sidebar_icon, components::scroll_view};
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CloudGalleryTab {
+    #[default]
+    Photos,
+    Albums,
+    Videos,
+    Trash,
+    Transfers,
+}
 
-impl InterconnectWorkspace {
+use super::render_cloud_error_banner;
+use crate::gpui_app::components::render_popover_menu_row;
+use crate::gpui_app::store::{ConfirmGuard, ViewServices};
+use crate::gpui_app::text_input::{TextInput, TextInputEvent};
+use crate::gpui_app::views::page::{WorkspacePage, impl_page_services};
+use gpui::{App, Entity, FocusHandle, Render, Window};
+
+mod actions;
+
+pub(crate) struct CloudGalleryView {
+    services: ViewServices,
+    confirm: ConfirmGuard,
+    account_generation: u64,
+    focus_handle: FocusHandle,
+    selected_album_id: Option<String>,
+    album_create_open: bool,
+    album_new_input: Entity<TextInput>,
+    gallery_busy_id: Option<String>,
+    gallery_subtab: CloudGalleryTab,
+    lightbox_media_id: Option<String>,
+    lightbox_info_open: bool,
+    transfer_subtab: u8,
+    gallery_scope_menu_open: bool,
+}
+
+impl_page_services!(CloudGalleryView);
+
+impl CloudGalleryView {
+    pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
+        let album_new_input = cx.new(|cx| TextInput::new(cx, "相册名称", false).with_tab_index(10));
+        cx.subscribe(&album_new_input, |this, _, event: &TextInputEvent, cx| {
+            if matches!(event, TextInputEvent::Submitted(_)) {
+                this.create_cloud_album(cx);
+            }
+        })
+        .detach();
+        let account_generation = services.cloud.read(cx).account_generation();
+        cx.observe(&services.cloud, |this, cloud, cx| {
+            let generation = cloud.read(cx).account_generation();
+            if this.account_generation != generation {
+                this.account_generation = generation;
+                this.selected_album_id = None;
+                this.lightbox_media_id = None;
+                this.lightbox_info_open = false;
+                this.gallery_busy_id = None;
+                this.gallery_scope_menu_open = false;
+                this.album_create_open = false;
+                this.confirm.clear();
+                this.set_busy_message(None, cx);
+                this.album_new_input.update(cx, |i, cx| i.clear(cx));
+            }
+            cx.notify();
+        })
+        .detach();
+        Self {
+            services,
+            confirm: Default::default(),
+            account_generation,
+            focus_handle: cx.focus_handle(),
+            selected_album_id: None,
+            album_create_open: false,
+            album_new_input,
+            gallery_busy_id: None,
+            gallery_subtab: CloudGalleryTab::Photos,
+            lightbox_media_id: None,
+            lightbox_info_open: false,
+            transfer_subtab: 2,
+            gallery_scope_menu_open: false,
+        }
+    }
+}
+
+impl Focusable for CloudGalleryView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+#[cfg(test)]
+impl CloudGalleryView {
+    pub(crate) fn open_lightbox_info_for_test(&mut self, media_id: &str, cx: &mut Context<Self>) {
+        self.lightbox_media_id = Some(media_id.into());
+        self.lightbox_info_open = true;
+        cx.notify();
+    }
+
+    pub(crate) fn lightbox_state_for_test(&self) -> (Option<&str>, bool) {
+        (self.lightbox_media_id.as_deref(), self.lightbox_info_open)
+    }
+}
+
+impl WorkspacePage for CloudGalleryView {
+    fn on_activate(&mut self, cx: &mut Context<Self>) {
+        if self.cloud_snapshot(cx).synced_at_ms == 0 {
+            self.sync_cloud_all(cx);
+        }
+    }
+    fn on_deactivate(&mut self, cx: &mut Context<Self>) {
+        self.close_popovers(cx);
+        self.clear_confirmation(cx);
+        self.album_create_open = false;
+        self.lightbox_media_id = None;
+        self.lightbox_info_open = false;
+        cx.notify();
+    }
+    fn has_open_popover(&self) -> bool {
+        self.gallery_scope_menu_open
+    }
+    fn close_popovers(&mut self, cx: &mut Context<Self>) {
+        if self.gallery_scope_menu_open {
+            self.gallery_scope_menu_open = false;
+            self.clear_confirmation(cx);
+            cx.notify();
+        }
+    }
+    fn handle_escape(&mut self, _: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.lightbox_info_open {
+            self.lightbox_info_open = false;
+        } else if self.lightbox_media_id.is_some() {
+            self.lightbox_media_id = None;
+        } else if self.has_open_popover() {
+            self.close_popovers(cx);
+            return true;
+        } else if self.album_create_open {
+            self.album_create_open = false;
+        } else {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+    fn focus_after_escape(&self, _: &App) -> Option<FocusHandle> {
+        // 图片信息面板关闭后，灯箱仍需要 GalleryLightbox 上下文接收方向键。
+        self.lightbox_media_id
+            .as_ref()
+            .map(|_| self.focus_handle.clone())
+    }
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.sync_cloud_all(cx);
+    }
+}
+
+impl Render for CloudGalleryView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::resolve(
+            crate::gpui_app::theme::current_theme_mode(),
+            window.appearance(),
+        );
+        div()
+            .id("cloud-gallery-page")
+            .size_full()
+            .track_focus(&self.focus_handle(cx))
+            .when(self.lightbox_media_id.is_some(), |el| {
+                el.key_context("GalleryLightbox")
+            })
+            .child(self.render_cloud_gallery_view(
+                palette,
+                f32::from(window.bounds().size.width),
+                cx,
+            ))
+    }
+}
+
+impl CloudGalleryView {
     pub(crate) fn render_cloud_gallery_view(
         &self,
         palette: ThemePalette,
+        window_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let subtab = self.gallery_subtab;
         let active_album_name = self.selected_album_id.as_ref().and_then(|aid| {
-            self.cloud_snapshot
+            self.cloud_snapshot(cx)
                 .albums
                 .iter()
                 .find(|a| &a.album_id == aid)
@@ -49,31 +221,27 @@ impl InterconnectWorkspace {
         };
 
         let body_element = match subtab {
-            CloudGalleryTab::Albums if self.selected_album_id.is_none() => {
-                self.render_gallery_albums_wall(palette, cx).into_any_element()
-            }
+            CloudGalleryTab::Albums if self.selected_album_id.is_none() => self
+                .render_gallery_albums_wall(palette, window_width, cx)
+                .into_any_element(),
             CloudGalleryTab::Trash => self
-                .render_gallery_trash_grid(palette, cx)
+                .render_gallery_trash_grid(palette, window_width, cx)
                 .into_any_element(),
             CloudGalleryTab::Transfers => self
                 .render_gallery_transfers_panel(palette, cx)
                 .into_any_element(),
             CloudGalleryTab::Photos | CloudGalleryTab::Videos | CloudGalleryTab::Albums => self
-                .render_gallery_timeline_grid(palette, cx)
+                .render_gallery_timeline_grid(palette, window_width, cx)
                 .into_any_element(),
         };
 
+        let snapshot = self.cloud_snapshot(cx);
         let lightbox_media = self.lightbox_media_id.as_ref().and_then(|fid| {
-            self.cloud_snapshot
+            snapshot
                 .medias
                 .iter()
                 .find(|m| &m.file_id == fid)
-                .or_else(|| {
-                    self.cloud_snapshot
-                        .deleted_medias
-                        .iter()
-                        .find(|m| &m.file_id == fid)
-                })
+                .or_else(|| snapshot.deleted_medias.iter().find(|m| &m.file_id == fid))
                 .cloned()
         });
 
@@ -87,9 +255,9 @@ impl InterconnectWorkspace {
             .child(
                 div()
                     .w_full()
-                    .h(px(46.0))
+                    .h(px(HEADER_HEIGHT_PX))
                     .pl_6()
-                    .pr(px(136.0))
+                    .pr(px(WIN_CONTROLS_SAFE_RIGHT_PX))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -110,12 +278,14 @@ impl InterconnectWorkspace {
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.selected_album_id = None;
-                                        this.gallery_subtab = CloudGalleryTab::Albums;
-                                        reset_scroll("gal-albums-wall-scroll");
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.selected_album_id = None;
+                                            this.gallery_subtab = CloudGalleryTab::Albums;
+                                            reset_scroll("gal-albums-wall-scroll");
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                             })
                             .child(
@@ -141,7 +311,7 @@ impl InterconnectWorkspace {
                                         div()
                                             .max_w(px(220.0))
                                             .truncate()
-                                            .text_size(px(15.5))
+                                            .text_size(px(15.0))
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(palette.text_primary)
                                             .child(scope_title),
@@ -155,9 +325,42 @@ impl InterconnectWorkspace {
                     )
                     .child(
                         div()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .flex()
                             .items_center()
                             .gap_1()
+                            .when(
+                                subtab == CloudGalleryTab::Albums
+                                    && self.selected_album_id.is_none(),
+                                |row| {
+                                    row.child(
+                                        ui_button(
+                                            "gal-toggle-create-album-btn",
+                                            "新建相册",
+                                            if self.album_create_open {
+                                                ButtonVariant::AccentTint
+                                            } else {
+                                                ButtonVariant::Subtle
+                                            },
+                                            ButtonSize::Sm,
+                                            palette,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.album_create_open = !this.album_create_open;
+                                                if this.album_create_open {
+                                                    let h = this
+                                                        .album_new_input
+                                                        .read(cx)
+                                                        .focus_handle(cx);
+                                                    window.focus(&h, cx);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                },
+                            )
                             .child(
                                 ui_button(
                                     "gal-circle-upload-btn",
@@ -166,35 +369,33 @@ impl InterconnectWorkspace {
                                     ButtonSize::Sm,
                                     palette,
                                 )
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation()
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.prompt_and_upload_cloud_media(cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.prompt_and_upload_cloud_media(cx);
+                                    },
+                                )),
                             )
                             .child(
                                 ui_icon_button(
                                     "gal-circle-refresh-btn",
                                     "icons/refresh.svg",
-                                    if self.cloud_syncing {
+                                    if self.cloud_syncing(cx) {
                                         palette.accent
                                     } else {
                                         palette.text_secondary
                                     },
                                     palette,
                                 )
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation()
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sync_cloud_all(cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.sync_cloud_all(cx);
+                                    },
+                                )),
                             ),
                     ),
             )
             .when_some(
-                self.render_cloud_error_banner("gal-err", palette, cx),
+                render_cloud_error_banner(&self.services, "gal-err", palette, cx),
                 |col, banner| col.child(div().px_6().pb_2().child(banner)),
             )
             .child(
@@ -206,56 +407,19 @@ impl InterconnectWorkspace {
                     .child(body_element),
             )
             .when(self.gallery_scope_menu_open, |root| {
+                let weak = cx.weak_entity();
                 root.child(deferred(
-                    div()
-                        .id("gallery-scope-backdrop")
-                        .occlude()
-                        .absolute()
-                        .inset_0()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.close_scope_popovers(cx);
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.close_scope_popovers(cx);
-                            }),
-                        )
-                        .on_scroll(|_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .child(
-                            div()
-                                .id("gallery-scope-popover")
-                                .occlude()
-                                .absolute()
-                                .top(px(50.0))
-                                .left(px(16.0))
-                                .w(px(210.0))
-                                .p_2p5()
-                                .rounded(px(16.0))
-                                .bg(palette.elevated_bg)
-                                .border_1()
-                                .border_color(palette.border)
-                                .shadow(vec![BoxShadow {
-                                    color: rgba(0x00000024).into(),
-                                    blur_radius: px(28.0),
-                                    spread_radius: px(0.0),
-                                    offset: point(px(0.0), px(8.0)),
-                                    inset: false,
-                                }])
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_mouse_down(MouseButton::Right, |_, _, cx| {
-                                    cx.stop_propagation()
-                                })
-                                .on_scroll(|_, _, cx| cx.stop_propagation())
-                                .flex()
-                                .flex_col()
+                    ui_popover_backdrop("gallery-scope-backdrop", move |_, cx| {
+                        let _ = weak.update(cx, |this, cx| this.close_popovers(cx));
+                    })
+                    .child(
+                        ui_popover_surface("gallery-scope-popover", palette)
+                            .absolute()
+                            .top(px(46.0))
+                            .left(px(16.0))
+                            .w(px(210.0))
+                            .p_2p5()
+                            .rounded(px(16.0))
                                 .gap_1()
                                 .children(
                                     [
@@ -267,7 +431,7 @@ impl InterconnectWorkspace {
                                     ]
                                     .into_iter()
                                     .map(|(id, label, tab)| {
-                                        self.render_popover_menu_row(
+                                        render_popover_menu_row(
                                             id,
                                             label,
                                             self.gallery_subtab == tab
@@ -278,7 +442,7 @@ impl InterconnectWorkspace {
                                                 this.gallery_scope_menu_open = false;
                                                 this.gallery_subtab = tab;
                                                 this.selected_album_id = None;
-                                                this.confirm_token = None;
+                                                this.confirm.clear();
                                                 reset_scroll("gal-timeline-grid-scroll");
                                                 cx.notify();
                                             }),
@@ -296,10 +460,11 @@ impl InterconnectWorkspace {
     fn render_gallery_timeline_grid(
         &self,
         palette: ThemePalette,
+        window_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let only_videos = self.gallery_subtab == CloudGalleryTab::Videos;
-        let filtered = self.active_gallery_media_list();
+        let filtered = self.active_gallery_media_list(cx);
 
         let mut groups: Vec<(String, Vec<CloudMediaView>)> = Vec::new();
         for media in &filtered {
@@ -311,7 +476,7 @@ impl InterconnectWorkspace {
             }
         }
 
-        let avail_w = (self.window_width - 232.0 - 52.0).max(520.0);
+        let avail_w = (window_width - SIDEBAR_WIDTH_PX - 52.0).max(520.0);
         let cols: usize = if avail_w >= 920.0 {
             6
         } else if avail_w >= 640.0 {
@@ -339,7 +504,7 @@ impl InterconnectWorkspace {
                             .justify_center()
                             .text_size(px(14.0))
                             .text_color(palette.text_muted)
-                            .child(if self.cloud_syncing {
+                            .child(if self.cloud_syncing(cx) {
                                 "正在同步云相册…"
                             } else if only_videos {
                                 "暂无视频"
@@ -348,52 +513,59 @@ impl InterconnectWorkspace {
                             }),
                     )
                 })
-                .children(groups.into_iter().enumerate().map(|(g_idx, (day_title, items))| {
-                    let count_str = format!("{} 项", items.len());
-                    div()
-                        .id(("gal-date-group", g_idx))
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .child(
+                .children(
+                    groups
+                        .into_iter()
+                        .enumerate()
+                        .map(|(g_idx, (day_title, items))| {
+                            let count_str = format!("{} 项", items.len());
                             div()
+                                .id(("gal-date-group", g_idx))
                                 .w_full()
-                                .h(px(38.0))
                                 .flex()
-                                .items_center()
-                                .gap_2()
+                                .flex_col()
                                 .child(
                                     div()
-                                        .text_size(px(14.0))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(palette.text_primary)
-                                        .child(day_title),
+                                        .w_full()
+                                        .h(px(38.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(14.0))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(palette.text_primary)
+                                                .child(day_title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(palette.text_muted)
+                                                .child(count_str),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
-                                        .text_color(palette.text_muted)
-                                        .child(count_str),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap(px(gap_px))
-                                .children(items.into_iter().enumerate().map(|(m_idx, media)| {
-                                    self.render_gallery_square_tile(
-                                        g_idx * 1000 + m_idx,
-                                        tile_px,
-                                        media,
-                                        palette,
-                                        cx,
-                                    )
-                                })),
-                        )
-                })),
+                                        .w_full()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap(px(gap_px))
+                                        .children(items.into_iter().enumerate().map(
+                                            |(m_idx, media)| {
+                                                self.render_gallery_square_tile(
+                                                    g_idx * 1000 + m_idx,
+                                                    tile_px,
+                                                    media,
+                                                    palette,
+                                                    cx,
+                                                )
+                                            },
+                                        )),
+                                )
+                        }),
+                ),
         )
     }
 
@@ -424,32 +596,30 @@ impl InterconnectWorkspace {
                 window.focus(&this.focus_handle(cx), cx);
                 cx.notify();
             }))
-            .child(
-                if let Some(ref thumb_path) = media.local_thumb_path {
-                    img(thumb_path.clone())
-                        .w(px(tile_px))
-                        .h(px(tile_px))
-                        .object_fit(gpui::ObjectFit::Cover)
-                        .into_any_element()
-                } else {
-                    div()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            img(sidebar_icon(if is_video {
-                                "file_type_video.png"
-                            } else {
-                                "file_type_image.png"
-                            }))
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .object_fit(gpui::ObjectFit::Contain),
-                        )
-                        .into_any_element()
-                },
-            )
+            .child(if let Some(ref thumb_path) = media.local_thumb_path {
+                img(thumb_path.clone())
+                    .w(px(tile_px))
+                    .h(px(tile_px))
+                    .object_fit(gpui::ObjectFit::Cover)
+                    .into_any_element()
+            } else {
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        img(sidebar_icon(if is_video {
+                            "file_type_video.png"
+                        } else {
+                            "file_type_image.png"
+                        }))
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .object_fit(gpui::ObjectFit::Contain),
+                    )
+                    .into_any_element()
+            })
             .when(is_video, |tile| {
                 tile.child(
                     div()
@@ -459,7 +629,7 @@ impl InterconnectWorkspace {
                         .px_1p5()
                         .py_0p5()
                         .rounded_full()
-                        .bg(rgba(0x00000073))
+                        .bg(palette.media_badge_scrim)
                         .flex()
                         .items_center()
                         .gap_1()
@@ -474,12 +644,13 @@ impl InterconnectWorkspace {
     fn render_gallery_albums_wall(
         &self,
         palette: ThemePalette,
+        window_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let card_bg = comp_card_bg(palette);
-        let albums = &self.cloud_snapshot.albums;
+        let albums = &self.cloud_snapshot(cx).albums;
 
-        let avail_w = (self.window_width - 232.0 - 52.0).max(520.0);
+        let avail_w = (window_width - SIDEBAR_WIDTH_PX - 52.0).max(520.0);
         let cols: usize = if avail_w >= 860.0 { 5 } else { 4 };
         let card_w = ((avail_w - 16.0 * (cols as f32 - 1.0)) / cols as f32).floor() - 1.0;
         let cover_w = (card_w - 20.0).max(112.0);
@@ -488,43 +659,58 @@ impl InterconnectWorkspace {
             .size_full()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .px_6()
-                    .pt_1()
-                    .pb_2p5()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        div()
-                            .w(px(184.0))
-                            .h(px(28.0))
-                            .px_2p5()
-                            .rounded(px(7.0))
-                            .bg(palette.input_bg)
-                            .flex()
-                            .items_center()
-                            .text_size(px(12.5))
-                            .text_color(palette.text_primary)
-                            .child(self.album_new_input.clone()),
-                    )
-                    .child(
-                        ui_button(
-                            "gal-wall-create-album-btn",
-                            "新建相册",
-                            ButtonVariant::Primary,
-                            ButtonSize::Sm,
-                            palette,
+            .when(self.album_create_open, |col| {
+                col.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .px_6()
+                        .pt_1()
+                        .pb_2p5()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .w(px(200.0))
+                                .h(px(28.0))
+                                .px_2p5()
+                                .rounded(px(7.0))
+                                .bg(palette.input_bg)
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.5))
+                                .text_color(palette.text_primary)
+                                .child(self.album_new_input.clone()),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.create_cloud_album(cx);
-                        })),
-                    ),
-            )
+                        .child(
+                            ui_button(
+                                "gal-wall-create-album-btn",
+                                "创建",
+                                ButtonVariant::Primary,
+                                ButtonSize::Sm,
+                                palette,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.create_cloud_album(cx);
+                            })),
+                        )
+                        .child(
+                            ui_button(
+                                "gal-wall-cancel-album-btn",
+                                "取消",
+                                ButtonVariant::Ghost,
+                                ButtonSize::Sm,
+                                palette,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.album_create_open = false;
+                                cx.notify();
+                            })),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -533,150 +719,140 @@ impl InterconnectWorkspace {
                     .overflow_hidden()
                     .child(scroll_view(
                         "gal-albums-wall-scroll",
-                        div()
-                            .w_full()
-                            .px_6()
-                            .pb_6()
-                            .pt_1()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap_4()
-                                    .children(albums.iter().enumerate().map(|(idx, alb)| {
-                                        let aid = alb.album_id.clone();
-                                        let del_aid = alb.album_id.clone();
-                                        let del_tag = alb.tag.clone();
-                                        let is_sys = alb.is_system;
-                                        let confirm_key = format!("album_del:{del_aid}");
-                                        let confirming = self.confirm_token.as_deref()
-                                            == Some(confirm_key.as_str());
+                        div().w_full().px_6().pb_6().pt_1().gap_4().child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap_4()
+                                .children(albums.iter().enumerate().map(|(idx, alb)| {
+                                    let aid = alb.album_id.clone();
+                                    let del_aid = alb.album_id.clone();
+                                    let del_tag = alb.tag.clone();
+                                    let is_sys = alb.is_system;
+                                    let confirm_key = format!("album_del:{del_aid}");
+                                    let confirming =
+                                        self.confirm.as_deref() == Some(confirm_key.as_str());
 
-                                        let cover_thumb = self
-                                            .cloud_snapshot
-                                            .medias
-                                            .iter()
-                                            .find(|m| {
-                                                (if aid == "100" {
-                                                    m.media_type == "video"
+                                    let cover_thumb = self
+                                        .cloud_snapshot(cx)
+                                        .medias
+                                        .iter()
+                                        .find(|m| {
+                                            (if aid == "100" {
+                                                m.media_type == "video"
+                                            } else {
+                                                m.group_id == aid
+                                            }) && m.local_thumb_path.is_some()
+                                        })
+                                        .and_then(|m| m.local_thumb_path.clone());
+
+                                    div()
+                                        .id(("gal-album-card", idx))
+                                        .w(px(card_w))
+                                        .p_2p5()
+                                        .rounded(px(12.0))
+                                        .bg(card_bg)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(palette.surface_hover))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.selected_album_id = Some(aid.clone());
+                                            this.gallery_subtab = CloudGalleryTab::Photos;
+                                            reset_scroll("gal-timeline-grid-scroll");
+                                            cx.notify();
+                                        }))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(cover_w))
+                                                .h(px(cover_w))
+                                                .rounded(px(8.0))
+                                                .bg(palette.surface_subtle)
+                                                .overflow_hidden()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(if let Some(cover) = cover_thumb {
+                                                    img(cover)
+                                                        .w(px(cover_w))
+                                                        .h(px(cover_w))
+                                                        .object_fit(gpui::ObjectFit::Cover)
+                                                        .into_any_element()
                                                 } else {
-                                                    m.group_id == aid
-                                                }) && m.local_thumb_path.is_some()
-                                            })
-                                            .and_then(|m| m.local_thumb_path.clone());
-
-                                        div()
-                                            .id(("gal-album-card", idx))
-                                            .w(px(card_w))
-                                            .p_2p5()
-                                            .rounded(px(12.0))
-                                            .bg(card_bg)
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(palette.surface_hover))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation()
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.selected_album_id = Some(aid.clone());
-                                                this.gallery_subtab = CloudGalleryTab::Photos;
-                                                reset_scroll("gal-timeline-grid-scroll");
-                                                cx.notify();
-                                            }))
-                                            .flex()
-                                            .flex_col()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .w(px(cover_w))
-                                                    .h(px(cover_w))
-                                                    .rounded(px(8.0))
-                                                    .bg(palette.surface_subtle)
-                                                    .overflow_hidden()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(if let Some(cover) = cover_thumb {
-                                                        img(cover)
-                                                            .w(px(cover_w))
-                                                            .h(px(cover_w))
-                                                            .object_fit(gpui::ObjectFit::Cover)
-                                                            .into_any_element()
-                                                    } else {
-                                                        img(sidebar_icon("photos.png"))
-                                                            .w(px(36.0))
-                                                            .h(px(36.0))
-                                                            .object_fit(gpui::ObjectFit::Contain)
-                                                            .into_any_element()
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap_1()
-                                                    .child(
+                                                    img(sidebar_icon("photos.png"))
+                                                        .w(px(36.0))
+                                                        .h(px(36.0))
+                                                        .object_fit(gpui::ObjectFit::Contain)
+                                                        .into_any_element()
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(13.5))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(palette.text_primary)
+                                                        .child(alb.name.clone()),
+                                                )
+                                                .when(!is_sys, |row| {
+                                                    row.child(
                                                         div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .text_size(px(13.5))
-                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .text_color(palette.text_primary)
-                                                            .child(alb.name.clone()),
-                                                    )
-                                                    .when(!is_sys, |row| {
-                                                        row.child(
-                                                            div()
-                                                                .id(("del-alb-wall", idx))
-                                                                .px_1p5()
-                                                                .py_0p5()
-                                                                .rounded(px(4.0))
-                                                                .hover(move |s| {
-                                                                    s.bg(palette.danger_bg)
-                                                                })
-                                                                .text_size(px(11.5))
-                                                                .text_color(palette.danger)
-                                                                .on_mouse_down(
-                                                                    MouseButton::Left,
-                                                                    |_, _, cx| {
-                                                                        cx.stop_propagation()
-                                                                    },
-                                                                )
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        if this.request_confirm(
-                                                                            confirm_key.clone(),
+                                                            .id(("del-alb-wall", idx))
+                                                            .px_1p5()
+                                                            .py_0p5()
+                                                            .rounded(px(4.0))
+                                                            .hover(move |s| s.bg(palette.danger_bg))
+                                                            .text_size(px(11.5))
+                                                            .text_color(palette.danger)
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if this.request_confirm(
+                                                                        confirm_key.clone(),
+                                                                        cx,
+                                                                    ) {
+                                                                        this.delete_cloud_album(
+                                                                            del_aid.clone(),
+                                                                            del_tag.clone(),
                                                                             cx,
-                                                                        ) {
-                                                                            this.delete_cloud_album(
-                                                                                del_aid.clone(),
-                                                                                del_tag.clone(),
-                                                                                cx,
-                                                                            );
-                                                                        }
-                                                                    },
-                                                                ))
-                                                                .child(if confirming {
-                                                                    "确认删除"
-                                                                } else {
-                                                                    "删除"
-                                                                }),
-                                                        )
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .text_color(palette.text_muted)
-                                                    .child(format!("{} 项", alb.count)),
-                                            )
-                                    })),
-                            ),
+                                                                        );
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child(if confirming {
+                                                                "确认删除"
+                                                            } else {
+                                                                "删除"
+                                                            }),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(palette.text_muted)
+                                                .child(format!("{} 项", alb.count)),
+                                        )
+                                })),
+                        ),
                     )),
             )
     }
@@ -684,12 +860,13 @@ impl InterconnectWorkspace {
     fn render_gallery_trash_grid(
         &self,
         palette: ThemePalette,
+        window_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let deleted = &self.cloud_snapshot.deleted_medias;
+        let deleted = &self.cloud_snapshot(cx).deleted_medias;
         let card_bg = comp_card_bg(palette);
 
-        let avail_w = (self.window_width - 232.0 - 52.0).max(520.0);
+        let avail_w = (window_width - SIDEBAR_WIDTH_PX - 52.0).max(520.0);
         let cols: usize = if avail_w >= 860.0 { 5 } else { 4 };
         let card_w = ((avail_w - 12.0 * (cols as f32 - 1.0)) / cols as f32).floor() - 1.0;
         let thumb_w = (card_w - 16.0).max(108.0);
@@ -701,12 +878,14 @@ impl InterconnectWorkspace {
                 .px_6()
                 .py_3()
                 .gap_4()
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(palette.text_muted)
-                        .child("最近删除内容最多保留 30 天，逾期将自动永久删除"),
-                )
+                .when(!deleted.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(palette.text_muted)
+                            .child("最近删除内容最多保留 30 天，逾期将自动永久删除"),
+                    )
+                })
                 .when(deleted.is_empty(), |col| {
                     col.child(ui_empty_state_card(
                         "暂无删除的内容",
@@ -729,8 +908,7 @@ impl InterconnectWorkspace {
                             let purge_id = media.file_id.clone();
                             let purge_tag = media.tag.clone();
                             let confirm_key = format!("media_purge:{purge_id}");
-                            let confirming =
-                                self.confirm_token.as_deref() == Some(confirm_key.as_str());
+                            let confirming = self.confirm.as_deref() == Some(confirm_key.as_str());
                             let remain = remain_days_from_delete_time(media.delete_time);
 
                             div()
@@ -783,7 +961,7 @@ impl InterconnectWorkspace {
                                                 .right_0()
                                                 .px_2()
                                                 .py_1()
-                                                .bg(rgba(0x00000080))
+                                                .bg(palette.media_video_scrim)
                                                 .text_size(px(11.0))
                                                 .text_color(gpui::white())
                                                 .child(format!("还剩 {remain} 天")),
@@ -805,13 +983,15 @@ impl InterconnectWorkspace {
                                                 palette,
                                             )
                                             .px_2()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.recover_cloud_media(
-                                                    rec_id.clone(),
-                                                    rec_tag.clone(),
-                                                    cx,
-                                                );
-                                            })),
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.recover_cloud_media(
+                                                        rec_id.clone(),
+                                                        rec_tag.clone(),
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
                                         )
                                         .child(
                                             ui_button(
@@ -822,15 +1002,18 @@ impl InterconnectWorkspace {
                                                 palette,
                                             )
                                             .px_2()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if this.request_confirm(confirm_key.clone(), cx) {
-                                                    this.purge_cloud_media(
-                                                        purge_id.clone(),
-                                                        purge_tag.clone(),
-                                                        cx,
-                                                    );
-                                                }
-                                            })),
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if this.request_confirm(confirm_key.clone(), cx)
+                                                    {
+                                                        this.purge_cloud_media(
+                                                            purge_id.clone(),
+                                                            purge_tag.clone(),
+                                                            cx,
+                                                        );
+                                                    }
+                                                }),
+                                            ),
                                         ),
                                 )
                         })),
@@ -845,7 +1028,7 @@ impl InterconnectWorkspace {
     ) -> impl IntoElement {
         let active_tab = self.transfer_subtab;
         let transfers: Vec<_> = self
-            .cloud_snapshot
+            .cloud_snapshot(cx)
             .transfers
             .iter()
             .filter(|t| match active_tab {
@@ -856,7 +1039,7 @@ impl InterconnectWorkspace {
             .cloned()
             .collect();
         let done_count = self
-            .cloud_snapshot
+            .cloud_snapshot(cx)
             .transfers
             .iter()
             .filter(|t| t.status == "completed")
@@ -875,66 +1058,57 @@ impl InterconnectWorkspace {
                     .items_center()
                     .justify_between()
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_7()
-                            .children(
-                                [
-                                    (0u8, "正在下载".to_string()),
-                                    (1u8, "正在上传".to_string()),
-                                    (
-                                        2u8,
-                                        if done_count > 0 {
-                                            format!("传输完成 ({done_count})")
+                        div().flex().items_center().gap_7().children(
+                            [
+                                (0u8, "正在下载".to_string()),
+                                (1u8, "正在上传".to_string()),
+                                (
+                                    2u8,
+                                    if done_count > 0 {
+                                        format!("传输完成 ({done_count})")
+                                    } else {
+                                        "传输完成".to_string()
+                                    },
+                                ),
+                            ]
+                            .into_iter()
+                            .map(|(idx, label)| {
+                                let sel = active_tab == idx;
+                                div()
+                                    .id(("transfer-tab", idx as usize))
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.transfer_subtab = idx;
+                                        cx.notify();
+                                    }))
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(15.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(if sel {
+                                                palette.text_primary
+                                            } else {
+                                                palette.text_muted
+                                            })
+                                            .child(label),
+                                    )
+                                    .child(div().mt_1().w(px(36.0)).h(px(2.0)).rounded_full().bg(
+                                        if sel {
+                                            palette.accent_solid
                                         } else {
-                                            "传输完成".to_string()
+                                            gpui::transparent_black()
                                         },
-                                    ),
-                                ]
-                                .into_iter()
-                                .map(|(idx, label)| {
-                                    let sel = active_tab == idx;
-                                    div()
-                                        .id(("transfer-tab", idx as usize))
-                                        .cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.transfer_subtab = idx;
-                                            cx.notify();
-                                        }))
-                                        .flex()
-                                        .flex_col()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .text_size(px(15.0))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(if sel {
-                                                    palette.text_primary
-                                                } else {
-                                                    palette.text_muted
-                                                })
-                                                .child(label),
-                                        )
-                                        .child(
-                                            div()
-                                                .mt_1()
-                                                .w(px(36.0))
-                                                .h(px(2.0))
-                                                .rounded_full()
-                                                .bg(if sel {
-                                                    palette.accent_solid
-                                                } else {
-                                                    gpui::transparent_black()
-                                                }),
-                                        )
-                                }),
-                            ),
+                                    ))
+                            }),
+                        ),
                     )
-                    .when(!self.cloud_snapshot.transfers.is_empty(), |row| {
+                    .when(!self.cloud_snapshot(cx).transfers.is_empty(), |row| {
                         row.child(
                             ui_button(
                                 "gal-transfers-clear-btn",
@@ -944,8 +1118,10 @@ impl InterconnectWorkspace {
                                 palette,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.cloud_snapshot.transfers.clear();
-                                save_cached_cloud_snapshot(&this.cloud_snapshot);
+                                this.update_cloud(cx, false, |snapshot| {
+                                    snapshot.transfers.clear();
+                                });
+                                this.persist_cloud(cx);
                                 this.show_toast("已清空传输记录", cx);
                                 cx.notify();
                             })),
@@ -983,8 +1159,7 @@ impl InterconnectWorkspace {
                                 )
                             })
                             .children(transfers.into_iter().enumerate().map(|(idx, task)| {
-                                let local_file =
-                                    task.local_path.clone().filter(|p| p.exists());
+                                let local_file = task.local_path.clone().filter(|p| p.exists());
                                 div()
                                     .id(("gal-transfer-row", idx))
                                     .w_full()
@@ -1038,16 +1213,18 @@ impl InterconnectWorkspace {
                                                 ButtonSize::Sm,
                                                 palette,
                                             )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Err(err) =
-                                                    crate::host::file_manager::open_path(&path)
-                                                {
-                                                    this.show_toast(
-                                                        format!("打开文件失败：{err}"),
-                                                        cx,
-                                                    );
-                                                }
-                                            })),
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if let Err(err) =
+                                                        DaemonClient::open_local_path(&path)
+                                                    {
+                                                        this.show_toast(
+                                                            format!("打开文件失败：{err}"),
+                                                            cx,
+                                                        );
+                                                    }
+                                                }),
+                                            ),
                                         )
                                     })
                             })),
@@ -1062,10 +1239,8 @@ impl InterconnectWorkspace {
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let active_list = self.active_gallery_media_list();
-        let cur_idx = active_list
-            .iter()
-            .position(|m| m.file_id == media.file_id);
+        let active_list = self.active_gallery_media_list(cx);
+        let cur_idx = active_list.iter().position(|m| m.file_id == media.file_id);
         let prev_id = cur_idx
             .and_then(|i| i.checked_sub(1))
             .and_then(|i| active_list.get(i))
@@ -1084,10 +1259,7 @@ impl InterconnectWorkspace {
         let is_video = media.media_type == "video";
         let in_trash = media.delete_time > 0;
         let is_downloading = self.gallery_busy_id.as_deref() == Some(media.file_id.as_str());
-        let downloaded_file = media
-            .local_download_path
-            .clone()
-            .filter(|p| p.is_file());
+        let downloaded_file = media.local_download_path.clone().filter(|p| p.is_file());
 
         let dl_media = media.clone();
         let dl_media_cta = media.clone();
@@ -1098,8 +1270,7 @@ impl InterconnectWorkspace {
         let rec_id = media.file_id.clone();
         let rec_tag = media.tag.clone();
         let purge_confirm_key = format!("media_purge:{del_id}");
-        let purge_confirming =
-            self.confirm_token.as_deref() == Some(purge_confirm_key.as_str());
+        let purge_confirming = self.confirm.as_deref() == Some(purge_confirm_key.as_str());
 
         let preview_path = media
             .local_download_path
@@ -1107,11 +1278,7 @@ impl InterconnectWorkspace {
             .filter(|p| p.is_file() && !is_video)
             .or_else(|| media.local_thumb_path.clone());
 
-        let nav_circle_bg: gpui::Hsla = if palette.is_dark {
-            rgba(0x2C2C2ECC).into()
-        } else {
-            rgba(0xF5F5F5D9).into()
-        };
+        let nav_circle_bg = palette.nav_circle_bg;
 
         div()
             .id("gal-lightbox-overlay")
@@ -1126,9 +1293,9 @@ impl InterconnectWorkspace {
             .child(
                 div()
                     .w_full()
-                    .h(px(46.0))
+                    .h(px(HEADER_HEIGHT_PX))
                     .pl_4()
-                    .pr(px(136.0))
+                    .pr(px(WIN_CONTROLS_SAFE_RIGHT_PX))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1146,15 +1313,15 @@ impl InterconnectWorkspace {
                                     ButtonSize::Sm,
                                     palette,
                                 )
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation()
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.lightbox_info_open = false;
-                                    this.lightbox_media_id = None;
-                                    this.confirm_token = None;
-                                    cx.notify();
-                                })),
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.lightbox_info_open = false;
+                                        this.lightbox_media_id = None;
+                                        this.confirm.clear();
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .child(
                                 div()
@@ -1189,19 +1356,23 @@ impl InterconnectWorkspace {
                                     ButtonSize::Sm,
                                     palette,
                                 )
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation()
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.lightbox_info_open = !this.lightbox_info_open;
-                                    cx.notify();
-                                })),
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.lightbox_info_open = !this.lightbox_info_open;
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .when(!in_trash, |row| {
                                 row.child(
                                     ui_button(
                                         "lightbox-action-download",
-                                        if is_downloading { "下载中…" } else { "下载" },
+                                        if is_downloading {
+                                            "下载中…"
+                                        } else {
+                                            "下载"
+                                        },
                                         ButtonVariant::Subtle,
                                         ButtonSize::Sm,
                                         palette,
@@ -1209,9 +1380,11 @@ impl InterconnectWorkspace {
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.download_cloud_media(dl_media.clone(), cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.download_cloud_media(dl_media.clone(), cx);
+                                        },
+                                    )),
                                 )
                                 .child(
                                     ui_button(
@@ -1224,14 +1397,16 @@ impl InterconnectWorkspace {
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.lightbox_info_open = false;
-                                        this.delete_cloud_media(
-                                            del_id.clone(),
-                                            del_tag.clone(),
-                                            cx,
-                                        );
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.lightbox_info_open = false;
+                                            this.delete_cloud_media(
+                                                del_id.clone(),
+                                                del_tag.clone(),
+                                                cx,
+                                            );
+                                        },
+                                    )),
                                 )
                             })
                             .when(in_trash, |row| {
@@ -1246,14 +1421,16 @@ impl InterconnectWorkspace {
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.lightbox_media_id = None;
-                                        this.recover_cloud_media(
-                                            rec_id.clone(),
-                                            rec_tag.clone(),
-                                            cx,
-                                        );
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.lightbox_media_id = None;
+                                            this.recover_cloud_media(
+                                                rec_id.clone(),
+                                                rec_tag.clone(),
+                                                cx,
+                                            );
+                                        },
+                                    )),
                                 )
                                 .child(
                                     ui_button(
@@ -1270,15 +1447,17 @@ impl InterconnectWorkspace {
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.request_confirm(purge_confirm_key.clone(), cx) {
-                                            this.purge_cloud_media(
-                                                purge_id.clone(),
-                                                purge_tag.clone(),
-                                                cx,
-                                            );
-                                        }
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if this.request_confirm(purge_confirm_key.clone(), cx) {
+                                                this.purge_cloud_media(
+                                                    purge_id.clone(),
+                                                    purge_tag.clone(),
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    )),
                                 )
                             }),
                     ),
@@ -1325,7 +1504,7 @@ impl InterconnectWorkspace {
                                 .border_1()
                                 .border_color(palette.border)
                                 .shadow(vec![BoxShadow {
-                                    color: rgba(0x00000028).into(),
+                                    color: palette.shadow_md,
                                     blur_radius: px(18.0),
                                     spread_radius: px(0.0),
                                     offset: point(px(0.0), px(6.0)),
@@ -1353,12 +1532,9 @@ impl InterconnectWorkspace {
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Err(err) =
-                                            crate::host::file_manager::open_path(&video_path)
+                                            DaemonClient::open_local_path(&video_path)
                                         {
-                                            this.show_toast(
-                                                format!("打开视频失败：{err}"),
-                                                cx,
-                                            );
+                                            this.show_toast(format!("打开视频失败：{err}"), cx);
                                         }
                                     }))
                                     .into_any_element()
@@ -1395,9 +1571,7 @@ impl InterconnectWorkspace {
                                 .border_color(palette.border)
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(palette.surface_hover))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation()
-                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.lightbox_media_id = Some(pid.clone());
                                     cx.notify();
@@ -1426,9 +1600,7 @@ impl InterconnectWorkspace {
                                 .border_color(palette.border)
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(palette.surface_hover))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation()
-                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.lightbox_media_id = Some(nid.clone());
                                     cx.notify();
@@ -1446,120 +1618,64 @@ impl InterconnectWorkspace {
             )
             // 3. 居中《信息》模态弹窗
             .when(self.lightbox_info_open, |root| {
+                let weak = cx.weak_entity();
                 root.child(
-                    div()
-                        .id("lightbox-info-modal-backdrop")
-                        .occlude()
-                        .absolute()
-                        .inset_0()
-                        .bg(rgba(0x00000038))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    ui_popover_backdrop("lightbox-info-modal-backdrop", move |_, cx| {
+                        let _ = weak.update(cx, |this, cx| {
                             this.lightbox_info_open = false;
                             cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .id("lightbox-info-modal-card")
-                                .occlude()
-                                .w(px(336.0))
-                                .p_6()
-                                .rounded(px(16.0))
-                                .bg(palette.elevated_bg)
-                                .border_1()
-                                .border_color(palette.border)
-                                .shadow(vec![BoxShadow {
-                                    color: rgba(0x0000002B).into(),
-                                    blur_radius: px(28.0),
-                                    spread_radius: px(0.0),
-                                    offset: point(px(0.0), px(8.0)),
-                                    inset: false,
-                                }])
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation()
-                                })
-                                .flex()
-                                .flex_col()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .text_size(px(18.0))
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(palette.text_primary)
-                                        .child("信息"),
-                                )
-                                .child(Self::render_lightbox_kv(
-                                    "名称",
-                                    &media.file_name,
-                                    palette,
-                                ))
-                                .child(Self::render_lightbox_kv(
-                                    "拍摄时间",
-                                    &format_timestamp_ms(media.date_taken),
-                                    palette,
-                                ))
-                                .child(Self::render_lightbox_kv(
-                                    "文件大小",
-                                    &format_bytes(media.size),
-                                    palette,
-                                ))
-                                .child(Self::render_lightbox_kv(
-                                    "所属相册",
-                                    &media.album_name,
-                                    palette,
-                                ))
-                                .child(
-                                    div()
-                                        .pt_2()
-                                        .w_full()
-                                        .child(
-                                            ui_button(
-                                                "lightbox-info-ok-btn",
-                                                "知道了",
-                                                ButtonVariant::Primary,
-                                                ButtonSize::Lg,
-                                                palette,
-                                            )
-                                            .w_full()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.lightbox_info_open = false;
-                                                cx.notify();
-                                            })),
-                                        ),
+                        });
+                    })
+                    .bg(palette.scrim_light)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        ui_popover_surface("lightbox-info-modal-card", palette)
+                            .w(px(336.0))
+                            .p_6()
+                            .rounded(px(16.0))
+                            .gap_2()
+                            .child(
+                                div()
+                                    .pb_1()
+                                    .text_size(px(18.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(palette.text_primary)
+                                    .child("信息"),
+                            )
+                            .child(ui_kv_row("名称", &media.file_name, palette, false))
+                            .child(ui_kv_row(
+                                "拍摄时间",
+                                &format_timestamp_ms(media.date_taken),
+                                palette,
+                                false,
+                            ))
+                            .child(ui_kv_row(
+                                "文件大小",
+                                &format_bytes(media.size),
+                                palette,
+                                false,
+                            ))
+                            .child(ui_kv_row("所属相册", &media.album_name, palette, true))
+                            .child(
+                                div().pt_2().w_full().child(
+                                    ui_button(
+                                        "lightbox-info-ok-btn",
+                                        "知道了",
+                                        ButtonVariant::Primary,
+                                        ButtonSize::Lg,
+                                        palette,
+                                    )
+                                    .w_full()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.lightbox_info_open = false;
+                                        cx.notify();
+                                    })),
                                 ),
-                        ),
+                            ),
+                    ),
                 )
             })
-    }
-
-    fn render_lightbox_kv(k: &str, v: &str, palette: ThemePalette) -> impl IntoElement {
-        div()
-            .w_full()
-            .pb_2()
-            .border_b_1()
-            .border_color(palette.border)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(
-                div()
-                    .w(px(72.0))
-                    .flex_shrink_0()
-                    .text_size(px(12.5))
-                    .text_color(palette.text_muted)
-                    .child(k.to_string()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(12.5))
-                    .text_color(palette.text_primary)
-                    .child(v.to_string()),
-            )
     }
 }

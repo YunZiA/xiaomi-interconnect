@@ -6,6 +6,8 @@ description = "Xiaomi Interconnect (Continuity & MiShare) native runtime and GPU
 
 
 [dependencies]
+interconnect-core = { path = "sdk/crates/interconnect-core", features = ["account-enrol"] }
+
 # 异步运行时与任务调度
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }  # Tokio 异步运行时
 
@@ -23,7 +25,6 @@ aes-gcm = "0.11"  # 标准 AES-GCM（D2D/通道/通知）
 # 手工 GCM (小米封套用 2 字节 IV + 4 字节截断 tag, aes-gcm 高层 API 不支持)
 aes = "0.9"  # AES 块加密；小米 2 字节 IV GCM 与 MiPush CBC
 ctr = "0.10"  # AES-CTR；MiShare BLE P2P 信息加密
-x25519-dalek = { version = "3", features = ["static_secrets"] }  # legacy X25519 剪贴板密钥
 p256 = { version = "0.14", features = ["ecdh"] }  # P-256 ECDH/ECDSA；证书与握手
 rand = "0.10"  # CSPRNG；nonce/密钥生成
 sha2 = "0.11"  # SHA-256；哈希、证书与 HKDF
@@ -73,16 +74,18 @@ rust-embed = { version = "8.13", features = ["debug-embed"] }
 # GPUI 界面栈。`gpui_platform` 只声明一次：它的特性只是向目标平台专属的子 crate 转发
 # （x11/wayland → gpui_linux，font-kit/runtime_shaders → gpui_macos/ios），
 # 未参与当前目标平台的转发是空操作，所以两个平台可以共用同一份声明。
-gpui = { package = "gpui-pre", version = "=0.3.11" }  # GPUI 桌面 UI 框架
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.11", features = ["font-kit", "runtime_shaders", "x11", "wayland"] }  # 平台后端与字体/着色器特性
+gpui = { package = "gpui-pre", version = "=0.3.14" }  # GPUI 桌面 UI 框架
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["font-kit", "runtime_shaders", "x11", "wayland"] }  # 平台后端与字体/着色器特性
 raw-window-handle = "0.6"  # 独立投屏窗口原生句柄桥接
 bytemuck = { version = "1", features = ["derive"] }  # wgpu uniform / vertex 零拷贝转换
 pollster = "0.4"  # wgpu 异步初始化同步等待
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libloading = "0.8"  # 动态库符号检查与句柄生命周期管理
+
 [target.'cfg(target_os = "linux")'.dependencies]
+interconnect-driver-linux = { path = "sdk/crates/interconnect-driver-linux" }
 zbus = "5.19"  # 保持桌面通知的会话连接，避免发送后立即断开导致通知消失
-# BlueZ D-Bus 蓝牙栈（Windows 由 WinRT 实现替代）
-bluer = { version = "0.17.4", features = ["bluetoothd"] }  # BlueZ BLE 扫描/广播/GATT
 libc = "0.2"  # Linux getifaddrs / mallopt / uinput / ioctl
 tray-icon = { version = "0.26", default-features = false, features = ["ksni"] }
 wgpu = { version = "30.0.1", default-features = false, features = ["std", "metal", "gles", "vulkan", "wgsl", "webgpu"] }
@@ -101,21 +104,10 @@ arboard = "3"
 winresource = "0.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-# WinRT BLE（扫描、广播、GATT）与 Win32 单实例/窗口 API
+interconnect-driver-windows = { path = "sdk/crates/interconnect-driver-windows" }
+# 应用的 Win32 单实例、宿主与窗口 API；BLE 和 P2P 由 SDK 驱动 crate 负责。
 windows = { version = "0.62", features = [
-    "Devices_Bluetooth",
-    "Devices_Enumeration",
-    "Devices_Bluetooth_Advertisement",
-    "Devices_Bluetooth_GenericAttributeProfile",
-    "Devices_Radios",
-    "Devices_WiFiDirect",
-    "Foundation",
-    "Foundation_Collections",
-    "Storage_Streams",
     "Win32_Foundation",
-    "Win32_NetworkManagement_WiFi",
-    "Win32_NetworkManagement_IpHelper",
-    "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_System_Com",
@@ -131,7 +123,7 @@ windows = { version = "0.62", features = [
 ] }
 
 [dev-dependencies]
-gpui = { package = "gpui-pre", version = "=0.3.11", features = ["test-support"] }
+gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }
 
 # gpui-pre-windows 交叉编译补丁：让 gpui-pre-windows 的 build.rs 在非 Windows
 # 宿主机（如 Linux + cargo-xwin）上 include 预生成的着色器常量文件

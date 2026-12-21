@@ -14,8 +14,17 @@ use tracing::{debug, info, warn};
 use super::protocol::{FileChunkPacket, FileTransferMetaRequest, FileTransferMetaResponse};
 use super::{format_bytes_human, unique_destination_path, FileTransferEngine, TransferProgress};
 
+/// 不消费任何后续协议字节；非阻塞 peek 只在操作系统已报告 EOF 或连接错误时拒绝确认。
+fn tcp_confirmation_alive(stream: &tokio::net::TcpStream) -> bool {
+    let mut byte = [std::mem::MaybeUninit::<u8>::uninit(); 1];
+    match socket2::SockRef::from(stream).peek(&mut byte) {
+        Ok(n) => n > 0,
+        Err(error) => matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted),
+    }
+}
+
 impl FileTransferEngine {
-    /// Start an asynchronous TCP listener on the given socket address to receive inbound MiShare files.
+    /// 在指定地址启动异步 TCP 监听以接收入站 MiShare 文件。
     pub async fn start_tcp_listener(
         self: Arc<Self>,
         bind_addr: std::net::SocketAddr,
@@ -72,7 +81,7 @@ impl FileTransferEngine {
             return self.handle_inbound_pc_http_request(stream, peer_addr).await;
         }
 
-        // 1. Read first message: expected FileTransferMetaRequest
+        // 1. 读取首条消息：应为 FileTransferMetaRequest
         let (msg_type, payload) = super::protocol::read_framed_message(stream).await?;
         if msg_type != super::protocol::MSG_TYPE_META_REQUEST {
             bail!("Expected FileTransferMetaRequest, got msg_type={msg_type}");
@@ -83,10 +92,11 @@ impl FileTransferEngine {
         let file_size = meta.file_size;
         let transfer_id = meta.transfer_id.clone();
         let size_str = format_bytes_human(file_size);
-        let accepted = super::protocol::prompt_mishare_inbound_confirmation(
+        let accepted = self.prompt_mishare_inbound_confirmation_with_pump(
             &file_name,
             file_size,
             &peer_addr.ip().to_string(),
+            || tcp_confirmation_alive(stream),
         );
         if !accepted {
             let resp = FileTransferMetaResponse {
@@ -109,7 +119,7 @@ impl FileTransferEngine {
         let resp = self.accept_inbound(meta)?;
         let resp_bytes = resp.encode_to_vec();
         super::protocol::write_framed_message(stream, super::protocol::MSG_TYPE_META_RESPONSE, &resp_bytes).await?;
-        // 2. Loop reading chunks
+        // 2. 循环读取文件分块
         loop {
             let (chunk_type, chunk_data) = match super::protocol::read_framed_message(stream).await {
                 Ok(res) => res,
@@ -134,7 +144,7 @@ impl FileTransferEngine {
             if let Some(prog) = self.get_progress(&transfer_id) {
                 if prog.is_complete {
                     info!(%transfer_id, file = %file_name, "MiShare inbound transfer fully completed");
-                    crate::host::notify::mishare_received(&file_name, Some(&peer_addr.to_string()));
+                    crate::host::notify::mishare_received(&file_name, Some(&peer_addr.to_string()), std::path::PathBuf::from(&prog.local_path));
                     break;
                 }
             }
@@ -149,7 +159,7 @@ impl FileTransferEngine {
         Ok(())
     }
 
-    /// Handles an inbound `libmiexpress-jni.so` (`ExpressChannelImpl`) stream over TCP (`0x7663` magic + `TlvExpressFrame`).
+    /// 通过 TCP 处理入站 `libmiexpress-jni.so`（`ExpressChannelImpl`）流（`0x7663` 魔数 + `TlvExpressFrame`）。
     pub async fn handle_inbound_express_stream(
         &self,
         stream: &mut tokio::net::TcpStream,
@@ -157,7 +167,7 @@ impl FileTransferEngine {
         session_key: Option<&[u8; 16]>,
     ) -> Result<()> {
         use super::protocol::{
-            read_express_socket_frame, try_handle_mishare_control_frame, write_express_socket_frame,
+            read_express_socket_frame, MishareControlSession, write_express_socket_frame,
             TlvBytes, TlvExpressFrame, TlvHandshake, TlvStreamRcvBegin, TlvStreamRcvEnd,
             EXPRESS_STREAMLET_CHUNK_SIZE,
         };
@@ -174,6 +184,7 @@ impl FileTransferEngine {
         }
 
         let mut streams: HashMap<i32, ExpressInboundState> = HashMap::new();
+        let mut control = MishareControlSession::default();
 
         loop {
             let frame = match read_express_socket_frame(stream, session_key).await {
@@ -199,14 +210,15 @@ impl FileTransferEngine {
                 }
                 TlvExpressFrame::Bytes(tlv_bytes) => {
                     let wrapped = TlvExpressFrame::Bytes(tlv_bytes).encode();
-                    if let Some(resp_encoded) = try_handle_mishare_control_frame(&wrapped) {
+                    if let Some(resp_encoded) = control.handle(self, &wrapped, None, || tcp_confirmation_alive(stream)) {
                         if let Ok(resp_frame) = TlvExpressFrame::decode(&resp_encoded) {
                             write_express_socket_frame(stream, &resp_frame, session_key).await?;
                         }
                     }
                 }
                 TlvExpressFrame::StreamSnd(snd) => {
-                    std::fs::create_dir_all(&self.download_dir)?;
+                    let download_dir = self.download_dir();
+                    std::fs::create_dir_all(&download_dir)?;
                     let raw_name = if !snd.filename.trim().is_empty() {
                         snd.filename.clone()
                     } else if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&snd.header) {
@@ -222,10 +234,11 @@ impl FileTransferEngine {
                         .and_then(|n| n.to_str())
                         .unwrap_or("mishare_file.bin")
                         .to_string();
-                    let accepted = super::protocol::prompt_mishare_inbound_confirmation(
+                    let accepted = self.prompt_mishare_inbound_confirmation_with_pump(
                         &safe_name,
                         snd.content_length.max(0),
                         &peer_addr.ip().to_string(),
+                        || tcp_confirmation_alive(stream),
                     );
                     if !accepted {
                         let rcv_end = TlvExpressFrame::StreamRcvEnd(TlvStreamRcvEnd {
@@ -236,8 +249,8 @@ impl FileTransferEngine {
                         write_express_socket_frame(stream, &rcv_end, session_key).await?;
                         continue;
                     }
-                    let final_path = unique_destination_path(&self.download_dir.join(&safe_name));
-                    let part_path = self.download_dir.join(format!(
+                    let final_path = unique_destination_path(&download_dir.join(&safe_name));
+                    let part_path = download_dir.join(format!(
                         ".{}.express_{}.part",
                         safe_name, snd.stream_id
                     ));
@@ -380,6 +393,7 @@ impl FileTransferEngine {
                         std::fs::rename(&st.part_path, &st.final_path)?;
                         let _ = super::super::media_converter::postprocess_received_file(&st.final_path);
                         let completed_name = st.file_name.clone();
+                        let completed_path = st.final_path.clone();
                         streams.remove(&chunk.stream_id);
                         let end = TlvExpressFrame::StreamRcvEnd(TlvStreamRcvEnd {
                             version: 0,
@@ -390,6 +404,7 @@ impl FileTransferEngine {
                         crate::host::notify::mishare_received(
                             &completed_name,
                             Some(&peer_addr.to_string()),
+                            completed_path,
                         );
                     }
                 }
@@ -404,10 +419,9 @@ impl FileTransferEngine {
         Ok(())
     }
 
-    /// Handles the legacy PC MiShare HTTP surface:
-    /// `/api/1.0/{fileinfo,file,report,taskcomplete,fileverify}` from
-    /// `pc/send/b.java`, `/download` / `/thumbnail` from the netty server, and
-    /// the `/websocket` progress channel (`D1/l.java`).
+    /// 处理旧版 PC MiShare HTTP 入口：
+    /// `pc/send/b.java` 的 `/api/1.0/{fileinfo,file,report,taskcomplete,fileverify}`、
+    /// netty 服务的 `/download` 与 `/thumbnail`，以及 `/websocket` 进度通道（`D1/l.java`）。
     pub(crate) async fn handle_inbound_pc_http_request(
         &self,
         stream: &mut tokio::net::TcpStream,
@@ -418,7 +432,7 @@ impl FileTransferEngine {
 
         let mut buffer = Vec::with_capacity(4096);
         let mut chunk = [0u8; 4096];
-        // Read until the header (and, when advertised, the body) is complete.
+        // 持续读取直到 HTTP 头部及声明长度的请求体完整。
         let request = loop {
             let read = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
@@ -440,7 +454,7 @@ impl FileTransferEngine {
             }
         };
 
-        // `/websocket`: RFC 6455 handshake plus progress frames.
+        // `/websocket`：RFC 6455 握手与进度帧通道。
         if request
             .header("upgrade")
             .map(|value| value.eq_ignore_ascii_case("websocket"))
@@ -475,10 +489,9 @@ impl FileTransferEngine {
         Ok(())
     }
 
-    /// `/websocket` control session (`D1/f.java`): `action:<seq>:<name>?<json>`
-    /// frames for version negotiation and `sendRequest`, plus ACKs for client
-    /// `status` actions. The PC pulls bytes through `/download` and reports
-    /// completion with `action:<n>:status?{"type":1}`.
+    /// `/websocket` 控制会话（`D1/f.java`）：发送 `action:<seq>:<name>?<json>` 进行版本协商与
+    /// `sendRequest`，并应答客户端 `status` 动作；PC 通过 `/download` 拉取字节后以
+    /// `action:<n>:status?{"type":1}` 上报完成。
     async fn serve_pc_websocket(
         &self,
         stream: &mut tokio::net::TcpStream,
@@ -594,8 +607,7 @@ impl FileTransferEngine {
                                     }
                                 }
                             }
-                            // Every client action is acknowledged
-                            // (`a(i5, str)` with no payload).
+                            // 应答每条客户端动作（无载荷的 `a(i5, str)`）。
                             let ack = ws_ack(message.seq, &message.name);
                             stream.write_all(&ws_encode_text(&ack)).await?;
                         }

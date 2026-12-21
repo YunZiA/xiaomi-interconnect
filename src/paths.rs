@@ -1,10 +1,9 @@
-//! Platform data-directory and display-name resolution shared by the UI, the
-//! runtime and the inbound helper child process.
+//! 平台数据目录与默认设备显示名解析，供 UI、运行时与辅助路径共享。
 
 use std::env;
 use std::path::PathBuf;
 
-/// User-visible desktop platform name for copy shown in the UI or sent to peers.
+/// 面向用户展示或发往对端设备的桌面平台名称。
 pub const fn platform_name() -> &'static str {
     if cfg!(target_os = "windows") {
         "Windows"
@@ -13,7 +12,7 @@ pub const fn platform_name() -> &'static str {
     }
 }
 
-/// Fallback device name advertised to peers when the host name is unavailable.
+/// 当本机主机名不可用时向对端广播的兜底设备名称。
 pub const fn default_device_name() -> &'static str {
     if cfg!(target_os = "windows") {
         "Windows PC"
@@ -22,12 +21,14 @@ pub const fn default_device_name() -> &'static str {
     }
 }
 
-/// Placeholder PC labels that carry no identifying information.
-pub fn is_generic_pc_name(name: &str) -> bool {
-    matches!(name.trim(), "Linux PC" | "Windows PC")
+pub(crate) fn device_name_or_default(name: &str) -> &str {
+    if name.is_empty() { default_device_name() } else { name }
 }
 
-/// Host name used for the default local device name.
+/// 不携带有效识别信息的占位 PC 名称判定。
+pub use interconnect_core::sdk::protocol::device_type::is_generic_pc_name;
+
+/// 读取系统主机名，用于生成默认本地设备名称。
 pub fn local_hostname() -> Option<String> {
     let variable = if cfg!(target_os = "windows") {
         "COMPUTERNAME"
@@ -40,8 +41,7 @@ pub fn local_hostname() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// Resolves the same data directory used by the desktop UI when no explicit
-/// XDG override is present.
+/// 解析未显式指定 XDG 覆盖目录时桌面端使用的默认数据目录。
 pub fn default_data_directory() -> PathBuf {
     #[cfg(target_os = "windows")]
     {

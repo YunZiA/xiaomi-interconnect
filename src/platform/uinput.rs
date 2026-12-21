@@ -1,9 +1,6 @@
-//! Linux /dev/uinput driver and cross-screen edge crossing detector for Synergy.
+//! Linux `/dev/uinput` 虚拟输入驱动及跨屏边缘穿越参数定义。
 //!
-//! Provides:
-//! - Kernel-level virtual input device creation (`/dev/uinput`).
-//! - Virtual mouse (relative and absolute) and keyboard event injection.
-//! - Screen boundary collision and crossing detection for seamless PC-to-phone cursor migration.
+//! 提供内核级虚拟输入设备创建、虚拟鼠标/键盘事件注入，以及用于键鼠跨屏协同的屏幕几何配置。
 
 #[cfg(target_os = "linux")]
 use std::fs::{File, OpenOptions};
@@ -22,7 +19,7 @@ use tracing::{debug, info, warn};
 
 use anyhow::{bail, Result};
 
-// Linux input event types and codes from <linux/input.h> and <linux/uinput.h>
+// Linux 输入事件类型与键码（来自 `<linux/input.h>` 与 `<linux/uinput.h>`）
 #[cfg(target_os = "linux")]
 pub const EV_SYN: u16 = 0x00;
 #[cfg(target_os = "linux")]
@@ -53,7 +50,7 @@ pub const UI_DEV_CREATE: libc::c_ulong = 0x5501;
 #[cfg(target_os = "linux")]
 pub const UI_DEV_DESTROY: libc::c_ulong = 0x5502;
 
-/// Screen edge on which the remote device is physically positioned.
+/// 远端设备在物理布局中所处的屏幕边缘。
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenEdge {
@@ -63,7 +60,7 @@ pub enum ScreenEdge {
     Bottom,
 }
 
-/// Screen bounds and geometry for edge crossing calculations.
+/// 用于边缘穿越判定的屏幕尺寸与几何配置。
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenGeometry {
@@ -87,14 +84,14 @@ impl Default for ScreenGeometry {
 
 
 #[cfg(target_os = "linux")]
-/// Linux `/dev/uinput` virtual mouse and keyboard controller.
+/// Linux `/dev/uinput` 虚拟鼠标与键盘控制器。
 pub struct VirtualInputDevice {
     device_file: Option<File>,
     is_created: Arc<AtomicBool>,
 }
 
 #[cfg(not(target_os = "linux"))]
-/// Stub virtual input controller for non-Linux platforms.
+/// 非 Linux 平台上的虚拟输入控制器空实现桩。
 pub struct VirtualInputDevice;
 
 #[cfg(not(target_os = "linux"))]
@@ -120,12 +117,12 @@ impl VirtualInputDevice {
 
 #[cfg(target_os = "linux")]
 impl VirtualInputDevice {
-    /// Check if `/dev/uinput` is accessible on this host.
+    /// 检测当前宿主机是否存在可访问的 `/dev/uinput`。
     pub fn is_available() -> bool {
         Path::new("/dev/uinput").exists()
     }
 
-    /// Open `/dev/uinput` and configure a virtual input device.
+    /// 打开 `/dev/uinput` 并注册按键与相对坐标能力后创建虚拟输入设备。
     pub fn create(device_name: &str) -> Result<Self> {
         if !Self::is_available() {
             bail!("/dev/uinput not found; ensure uinput kernel module is loaded");
@@ -150,16 +147,16 @@ impl VirtualInputDevice {
         let fd = file.as_raw_fd();
 
         unsafe {
-            // Enable key events
+            // 启用按键事件
             if libc::ioctl(fd, UI_SET_EVBIT, EV_KEY as libc::c_int) < 0 {
                 bail!("Failed to enable EV_KEY");
             }
-            // Enable relative motion events
+            // 启用相对位移事件
             if libc::ioctl(fd, UI_SET_EVBIT, EV_REL as libc::c_int) < 0 {
                 bail!("Failed to enable EV_REL");
             }
 
-            // Enable mouse axes and buttons
+            // 启用鼠标轴与按键
             libc::ioctl(fd, UI_SET_RELBIT, REL_X as libc::c_int);
             libc::ioctl(fd, UI_SET_RELBIT, REL_Y as libc::c_int);
             libc::ioctl(fd, UI_SET_RELBIT, REL_WHEEL as libc::c_int);
@@ -167,12 +164,12 @@ impl VirtualInputDevice {
             libc::ioctl(fd, UI_SET_KEYBIT, BTN_RIGHT as libc::c_int);
             libc::ioctl(fd, UI_SET_KEYBIT, BTN_MIDDLE as libc::c_int);
 
-            // Enable common keyboard keys (1-255)
+            // 启用常用键盘键码（1..=255）
             for key in 1..256 {
                 libc::ioctl(fd, UI_SET_KEYBIT, key as libc::c_int);
             }
 
-            // Create virtual device
+            // 创建虚拟设备
             if libc::ioctl(fd, UI_DEV_CREATE) < 0 {
                 bail!("Failed to create uinput device");
             }
@@ -188,7 +185,7 @@ impl VirtualInputDevice {
         })
     }
 
-    /// Emit an input event sequence and flush with EV_SYN.
+    /// 发送单条输入事件并紧跟 `EV_SYN` 同步刷新。
     pub fn emit_event(&self, event_type: u16, code: u16, value: i32) -> Result<()> {
         let Some(ref file) = self.device_file else {
             return Ok(());
@@ -231,19 +228,19 @@ impl VirtualInputDevice {
         Ok(())
     }
 
-    /// Move virtual relative mouse cursor.
+    /// 发送虚拟鼠标相对移动事件。
     pub fn emit_mouse_motion(&self, dx: i32, dy: i32) -> Result<()> {
         self.emit_event(EV_REL, REL_X, dx)?;
         self.emit_event(EV_REL, REL_Y, dy)?;
         Ok(())
     }
 
-    /// Emit mouse button press or release.
+    /// 发送鼠标按键按下或释放事件。
     pub fn emit_mouse_button(&self, button_code: u16, pressed: bool) -> Result<()> {
         self.emit_event(EV_KEY, button_code, if pressed { 1 } else { 0 })
     }
 
-    /// Emit keyboard key press or release.
+    /// 发送键盘按键按下或释放事件。
     pub fn emit_key(&self, key_code: u16, pressed: bool) -> Result<()> {
         self.emit_event(EV_KEY, key_code, if pressed { 1 } else { 0 })
     }

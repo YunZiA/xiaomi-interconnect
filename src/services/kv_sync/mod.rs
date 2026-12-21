@@ -1,48 +1,41 @@
-//! Distributed KV sync service (`DistDatabaseService` channel).
+//! 分布式 KV 同步服务（`DistDatabaseService` 通道）。
 //!
-//! Implements the `SyncDataController`/`NetworkSyncController` state machine
-//! on top of an in-memory [`KvStore`]:
-//! - `PULL_REQUEST` → reply `PULL_RESPONSE` with entries newer than the
-//!   remote's `max_version` (`getAllKvDataOverVersion`), or all entries when
-//!   the remote's watermark is ahead of ours (reset-count bump semantics).
-//! - `PUSH_REQUEST` → apply entries when `remote_max_version` matches our
-//!   watermark; otherwise trigger a full pull (watermark 校验失败).
-//! - `PULL_RESPONSE` / `PUSH_RESPONSE` → merge remote entries
-//!   (REMOVE tombstones delete keys; last-write-wins by `write_version`)
-//!   and complete the tracked session.
+//! 在内存 [`KvStore`] 之上实现 `SyncDataController` / `NetworkSyncController` 状态机：
+//! - `PULL_REQUEST` → 返回比对端 `max_version` 更新的条目（对应 `getAllKvDataOverVersion`）；
+//!   若对端水位线超前于本端，则递增 `reset_count` 并全量返回。
+//! - `PUSH_REQUEST` → 当 `remote_max_version` 与本端水位线一致时直接应用；
+//!   水位线校验失败时触发一次全量拉取。
+//! - `PULL_RESPONSE` / `PUSH_RESPONSE` → 合并远端条目（`REMOVE` 墓碑删除本地键，
+//!   按 `write_version` 执行 last-write-wins）并完结对应会话。
 
 pub mod proto;
 
 use anyhow::{bail, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use crate::services::{service_mask, InterconnectService};
 
 pub use proto::{action_type, data_flag, KvData, Packet, SyncData};
 
-/// Callback invoked when remote changes were applied to the local store
-/// (`SubscribeManager.notifyChange`).
+/// 远端变更合并到本地存储后触发的监听回调（对应 `SubscribeManager.notifyChange`）。
 pub trait KvChangeListener: Send + Sync {
     fn on_change(&self, service_id: &str, remote_device: &str, merged: &[KvData]);
 }
 
-/// In-memory distributed KV store.
-///
-/// Data is sharded as `(service_id, remote_device_id) → key → entry`,
-/// mirroring `DBController.getAllKvData(serviceId, deviceId)`.
+/// 内存分布式 KV 存储，按 `(service_id, remote_device_id) → key → KvData` 分片
+/// （对应 `DBController.getAllKvData(serviceId, deviceId)`）。
 #[derive(Default)]
 pub struct KvStore {
-    /// (service, device) → key → KvData
+    /// `(service, device)` → `key` → `KvData`
     entries: HashMap<(String, String), HashMap<String, KvData>>,
-    /// (service, device) → max write version watermark
+    /// `(service, device)` → 最大写入版本水位线
     max_version: HashMap<(String, String), i64>,
-    /// device → last seen seq_num
+    /// `device` → 最近收到的 `seq_num`
     seq_num: HashMap<String, i32>,
-    /// (service, device) → reset count
+    /// `(service, device)` → 重置计数
     reset_count: HashMap<(String, String), i32>,
 }
 
@@ -51,7 +44,7 @@ impl KvStore {
         Self::default()
     }
 
-    /// Local write: assign a new write version and store the entry.
+    /// 本地写入：按指定写入版本写入或更新条目。
     pub fn put(&mut self, service: &str, device: &str, key: &str, value: Vec<u8>, write_version: i64) {
         self.apply_entry(
             service,
@@ -65,7 +58,7 @@ impl KvStore {
         );
     }
 
-    /// Local delete: write a tombstone.
+    /// 本地删除：写入 `REMOVE` 墓碑并移除本地条目。
 #[cfg(target_os = "linux")]
     pub fn delete(&mut self, service: &str, device: &str, key: &str, write_version: i64) {
         self.apply_entry(
@@ -80,8 +73,7 @@ impl KvStore {
         );
     }
 
-    /// Merge a remote entry; last write version wins. REMOVE tombstones
-    /// delete the local row.
+    /// 合并远端条目：按 `write_version` 执行 last-write-wins，`REMOVE` 墓碑会删除本地键。
     pub fn apply_entry(&mut self, service: &str, device: &str, entry: KvData) -> bool {
         let bucket = self
             .entries
@@ -109,8 +101,7 @@ impl KvStore {
         true
     }
 
-    /// All live entries for `(service, device)` newer than `version`
-    /// (`getAllKvDataOverVersion`).
+    /// 返回 `(service, device)` 下写入版本大于 `version` 的全部存活条目（对应 `getAllKvDataOverVersion`）。
     pub fn entries_over_version(
         &self,
         service: &str,
@@ -129,7 +120,7 @@ impl KvStore {
             .unwrap_or_default()
     }
 
-    /// Every live entry for `(service, device)` (`getAllKvData`).
+    /// 返回 `(service, device)` 下的全部存活条目（对应 `getAllKvData`）。
     pub fn all_entries(&self, service: &str, device: &str) -> Vec<KvData> {
         self.entries
             .get(&(service.to_string(), device.to_string()))
@@ -165,9 +156,7 @@ impl KvStore {
             .unwrap_or(0)
     }
 
-    /// `metaData.setResetCount(new SecureRandom().nextInt())` equivalent:
-    /// deterministic enough for our store — bump a monotonically random-ish
-    /// counter so peers detect reset divergence.
+    /// 递增重置计数使对端能够检测到重置分歧（上游使用随机整数 `SecureRandom`）。
     pub fn bump_reset_count(&mut self, service: &str, device: &str) {
         let key = (service.to_string(), device.to_string());
         let cur = self.reset_count.entry(key).or_insert(0);
@@ -175,35 +164,32 @@ impl KvStore {
     }
 }
 
-/// `DistDatabaseService`: incremental KV sync endpoint.
+/// `DistDatabaseService`：增量 KV 同步服务端点。
 pub struct KvSyncService {
     local_device_id: String,
     store: Arc<Mutex<KvStore>>,
     listener: Mutex<Option<Arc<dyn KvChangeListener>>>,
     session_ids: Mutex<HashSet<i64>>,
     session_seed: AtomicI64,
-    outbound_tx: mpsc::UnboundedSender<Packet>,
-    outbound_rx: Mutex<mpsc::UnboundedReceiver<Packet>>,
-    /// Version counter for local writes (`MetaData.maxVersion` analogue).
+    outbound: Mutex<HashMap<String, VecDeque<Packet>>>,
+    /// 本地写入的单调版本计数器（对应 `MetaData.maxVersion`）。
     local_version: AtomicI64,
 }
 
 impl KvSyncService {
     pub fn new(local_device_id: impl Into<String>) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
         Self {
             local_device_id: local_device_id.into(),
             store: Arc::new(Mutex::new(KvStore::new())),
             listener: Mutex::new(None),
             session_ids: Mutex::new(HashSet::new()),
             session_seed: AtomicI64::new(1),
-            outbound_tx: tx,
-            outbound_rx: Mutex::new(rx),
+            outbound: Default::default(),
             local_version: AtomicI64::new(0),
         }
     }
 
-    /// Device id local writes are stored under (`DeviceInfo.deviceId`).
+    /// 本地写入归属的设备 ID（对应 `DeviceInfo.deviceId`）。
     pub fn local_device_id(&self) -> &str {
         &self.local_device_id
     }
@@ -212,33 +198,43 @@ impl KvSyncService {
         Arc::clone(&self.store)
     }
 
-    fn enqueue(&self, packet: Packet) {
-        if let Err(err) = self.outbound_tx.send(packet) {
-            warn!(?err, "kv sync outbound queue closed");
-        }
+    fn enqueue(&self, peer: &str, packet: Packet) {
+        let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
+        self.outbound.lock().unwrap().entry(peer).or_default().push_back(packet);
     }
 
-    /// Drain encoded packets queued for the transport layer.
-    pub fn drain_outbound(&self) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
-        let mut rx = self.outbound_rx.lock().unwrap();
-        while let Ok(pkt) = rx.try_recv() {
-            out.push(pkt.encode_to_vec());
+    /// 取出待发往指定对端的已编码出站报文。
+    pub fn drain_outbound_for(&self, peer: &str) -> Vec<Vec<u8>> {
+        self.take_pending_for(peer).into_iter().map(|packet| packet.encode_to_vec()).collect()
+    }
+
+    pub(crate) fn take_pending_for(&self, peer: &str) -> Vec<Packet> {
+        let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
+        self.outbound.lock().unwrap().remove(&peer).map_or_else(Vec::new, |queue| queue.into_iter().collect())
+    }
+
+    pub(crate) fn requeue_pending_for(&self, peer: &str, packets: Vec<Packet>) {
+        if packets.is_empty() { return; }
+        let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
+        let mut outbound = self.outbound.lock().unwrap();
+        let queue = outbound.entry(peer).or_default();
+        for packet in packets.into_iter().rev() {
+            queue.push_front(packet);
         }
-        out
     }
 
     fn next_session_id(&self) -> i64 {
         self.session_seed.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// `PutAction`: apply locally and PUSH to the peer (syncMode PUSH).
+    /// 本地写入并向对端推送（对应 `PutAction` 的 `PUSH` 同步模式）。
     pub fn put_and_push(&self, service_id: &str, remote_device: &str, key: &str, value: Vec<u8>) {
         let version = self.local_version.fetch_add(1, Ordering::Relaxed) + 1;
         self.store
             .lock()
             .unwrap()
             .put(service_id, &self.local_device_id, key, value.clone(), version);
+        if remote_device.trim().is_empty() { return; }
         self.push_entries(service_id, remote_device, vec![KvData {
             key: key.to_string(),
             value,
@@ -247,7 +243,7 @@ impl KvSyncService {
         }]);
     }
 
-    /// Queue a PUSH_REQUEST for already-built entries.
+    /// 为已构造的 KV 条目入队 `PUSH_REQUEST`。
     fn push_entries(&self, service_id: &str, remote_device: &str, entries: Vec<KvData>) {
         let session_id = self.next_session_id();
         let (remote_max, seq, reset) = {
@@ -275,11 +271,10 @@ impl KvSyncService {
         };
         let packet = Packet::build(action_type::PUSH_REQUEST, session_id, 0, 0, vec![sync]);
         self.session_ids.lock().unwrap().insert(session_id);
-        self.enqueue(packet);
+        self.enqueue(remote_device, packet);
     }
 
-    /// `SyncAction` syncMode PULL: ask `remote_device` for entries newer than
-    /// our watermark for `service_id`.
+    /// 发起 `PULL` 同步请求：向 `remote_device` 拉取高于本端水位线的 `service_id` 条目。
     pub fn request_pull(&self, service_id: &str, remote_device: &str) -> i64 {
         let session_id = self.next_session_id();
         let (max_version, seq, reset) = {
@@ -303,18 +298,18 @@ impl KvSyncService {
         };
         let packet = Packet::build(action_type::PULL_REQUEST, session_id, 0, 0, vec![sync]);
         self.session_ids.lock().unwrap().insert(session_id);
-        self.enqueue(packet);
+        self.enqueue(remote_device, packet);
         session_id
     }
 
     fn handle_pull_request(&self, peer_id: &str, session_id: i64, list: &[SyncData]) {
-        // Build PULL_RESPONSE with our entries newer than their max_version.
+        // 构造 PULL_RESPONSE，返回比对端 max_version 更新的条目。
         let mut response_rows = Vec::new();
         let mut store = self.store.lock().unwrap();
         for req in list {
             let local_max = store.max_version(&req.service_id, &self.local_device_id);
             let data = if req.max_version > local_max {
-                // Remote watermark ahead of ours: reset + send everything.
+                // 对端水位线超前于本端：触发重置计数递增并全量下发。
                 store.bump_reset_count(&req.service_id, &self.local_device_id);
                 store.all_entries(&req.service_id, &self.local_device_id)
             } else {
@@ -337,7 +332,7 @@ impl KvSyncService {
             });
         }
         drop(store);
-        self.enqueue(Packet::build(
+        self.enqueue(peer_id, Packet::build(
             action_type::PULL_RESPONSE,
             session_id,
             0,
@@ -346,11 +341,11 @@ impl KvSyncService {
         ));
     }
 
-    /// Apply a remote SyncData row; returns merged (changed) entries.
+    /// 应用单条远端 `SyncData`，返回实际合并变更的条目列表。
     fn merge_sync_row(&self, peer_id: &str, row: &SyncData) -> Vec<KvData> {
         let mut store = self.store.lock().unwrap();
         let mut merged = Vec::new();
-        // Reset-count divergence: drop all local rows for this (service, peer).
+        // reset_count 发生分歧时清空本地对应 (service, peer) 桶。
         if row.reset_count != 0 && row.reset_count != store.reset_count(&row.service_id, peer_id) {
             if let Some(bucket) = store
                 .entries
@@ -370,7 +365,7 @@ impl KvSyncService {
 
     fn handle_push_request(&self, peer_id: &str, _session_id: i64, list: &[SyncData]) {
         let Some(row) = list.first() else { return };
-        // Watermark check: peer's view of our max version must match ours.
+        // 水位线校验：对端视角中的我方 max_version 必须与本端一致。
         let our_max = self
             .store
             .lock()
@@ -410,13 +405,12 @@ impl KvSyncService {
     }
 
     fn handle_push_response(&self, session_id: i64) {
-        // Ack to a request we sent; just close out the session.
+        // 我方发送请求的 ACK 确认：直接移除对应挂起会话。
         self.session_ids.lock().unwrap().remove(&session_id);
     }
 
     fn handle_pull_by_keys_request(&self, peer_id: &str, session_id: i64, list: &[SyncData]) {
-        // `SyncDataController.java:196-216`: filter requested keys from our
-        // local store and emit `ActionType::PULL_RESPONSE (2)` with local metadata.
+        // 对应 `SyncDataController`：按请求键过滤本地条目，并以 `PULL_RESPONSE (2)` 返回。
         let mut response_rows = Vec::new();
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         for req in list {
@@ -441,7 +435,7 @@ impl KvSyncService {
             });
         }
         drop(store);
-        self.enqueue(Packet::build(
+        self.enqueue(peer_id, Packet::build(
             action_type::PULL_RESPONSE,
             session_id,
             0,
@@ -451,7 +445,7 @@ impl KvSyncService {
         debug!(peer_id, session_id, "handled pull_by_keys request");
     }
 
-    /// Synchronous inbound entry used by the session dispatcher.
+    /// 会话分派器调用的同步入站入口。
     pub fn handle_payload(&self, peer_id: &str, payload: &[u8]) -> Result<()> {
         let packet = Packet::decode(payload)?;
         self.dispatch(peer_id, packet)
@@ -492,7 +486,7 @@ impl KvSyncService {
 }
 
 impl InterconnectService for KvSyncService {
-    /// `com.xiaomi.dist.data.communicate.lyrasdk.ContinuityConstant.SERVICE_NAME`.
+    /// 对应 `com.xiaomi.dist.data.communicate.lyrasdk.ContinuityConstant.SERVICE_NAME`。
     fn service_name(&self) -> &'static str {
         "DistDatabaseService"
     }
@@ -505,5 +499,23 @@ impl InterconnectService for KvSyncService {
 
 
 
+}
+
+#[cfg(test)]
+mod outbound_tests {
+    use super::*;
+
+    #[test]
+    fn pending_pushes_are_drained_only_by_their_target_peer() {
+        let service = KvSyncService::new("ABCDEF00");
+        service.put_and_push("example", "ABCDEF01", "first", vec![1]);
+        service.put_and_push("example", "ABCDEF02", "second", vec![2]);
+        let a = service.drain_outbound_for("abcdef01");
+        let b = service.drain_outbound_for("ABCDEF02");
+        assert_eq!(a.len(), 1);
+        assert_eq!(b.len(), 1);
+        assert_eq!(Packet::decode(&a[0]).unwrap().sync_data[0].remote_device_id, "ABCDEF01");
+        assert_eq!(Packet::decode(&b[0]).unwrap().sync_data[0].remote_device_id, "ABCDEF02");
+    }
 }
 

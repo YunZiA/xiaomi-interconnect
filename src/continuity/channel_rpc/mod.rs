@@ -1,18 +1,6 @@
-//! Xiaomi `pcmanager:universalClipboard` business-channel protocol.
-//!
-//! A normal `universalClipboard` MessageCenter publication only updates the
-//! phone's current clipboard. HyperOS then asks for a dedicated UDP port,
-//! opens a second KCP session, and requests thumbnail/history metadata over an
-//! AES-256-GCM protected socket channel. Without those responses the text is
-//! usable, but it never appears in the input method's cross-device clipboard
-//! list.
+//! 应用 Channel RPC 业务适配；通用协议实现由 SDK 提供。
 
-use crate::continuity::wire::kcp::{XiaomiKcpListener, XiaomiKcpSession};
-use crate::services::clipboard::topic_payload::MimeCode;
-use aes_gcm::{
-    aead::{Aead, AeadInOut, KeyInit},
-    Aes256Gcm, Nonce,
-};
+use crate::continuity::wire::kcp::XiaomiKcpSession;
 use anyhow::{bail, Context};
 use prost::{Message, Oneof};
 use rand::Rng;
@@ -20,69 +8,47 @@ use std::{
     collections::HashMap,
     fs::OpenOptions,
     io::Write,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    thread,
     time::Duration,
 };
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-pub(crate) const TEXT_MIME_CODE: i32 = MimeCode::Text as i32;
-pub(crate) const HTML_MIME_CODE: i32 = MimeCode::Html as i32;
-pub(crate) const FILE_PACKET_TYPE: u16 = 2;
-pub(crate) const FILE_PACKET_SECURITY_ENABLED: u32 = 1;
-pub(crate) const MAX_HISTORY_ITEMS: usize = 50;
+// 过渡剪贴板 RPC 只使用三个固定的伪 MIME 线路编号；完整 MIME 表由业务持有。
+pub(crate) const TEXT_MIME_CODE: i32 = 0xec;
+pub(crate) const HTML_MIME_CODE: i32 = 0xed;
+pub(crate) const TEXT_AND_HTML_MIME_CODE: i32 = 0xef;
 pub(crate) const MAX_OUTBOUND_HISTORY_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const THUMBNAIL_TEXT_CHARS: usize = 26;
-pub const CHANNEL_PROTOCOL_EXTERNAL_DATA: u8 = 1;
-pub const CHANNEL_PROTOCOL_REQUEST_PEER_PORT: u8 = 2;
-pub const CHANNEL_PROTOCOL_RESPONSE_PEER_PORT: u8 = 3;
-pub const CHANNEL_PROTOCOL_REQUEST_CREATE_PROXY_CHANNEL: u8 = 5;
-pub const CHANNEL_PROTOCOL_RESPONSE_CREATE_PROXY_CHANNEL: u8 = 6;
-pub const CHANNEL_PROTOCOL_HEADER_LEN: usize = 16;
-pub(crate) const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(20);
-// A clipboard file can be pasted minutes after its thumbnail was persisted.
-// Keep the SDK stream alive for the whole normal service observation window;
-// a short RPC-style timeout makes delayed provider URI reads silently fail.
-pub(crate) const BUSINESS_PACKET_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-pub(crate) const CHANNEL_PACKET_HEADER_LEN: usize = 8;
-pub(crate) const AES_GCM_NONCE_LEN: usize = 12;
-pub(crate) const AES_GCM_TAG_LEN: usize = 16;
-// ClientChannelListener negotiates 65280 bytes for this socket channel. One
-// encrypted FragmentUtils frame adds 8 bytes of header, a 12-byte nonce, and
-// a 16-byte GCM tag, leaving 65244 bytes of plaintext. KCP performs the UDP
-// segmentation underneath; slicing this again into ~1200-byte business
-// messages overruns HyperOS's receive-message queue on medium-sized images.
-pub const CHANNEL_FRAGMENT_PLAINTEXT_LEN: usize = 65_244;
-// Exact read buffer size used by ChannelImplBase::ContinueSend in Xiaomi's
-// native SDK. With the type-3 TLV overhead this stays below the negotiated
-// 65280-byte Channel message limit.
-pub const CHANNEL_FILE_DATA_CHUNK_LEN: usize = 64_592;
-// The native sender gives every stream block up to 30 seconds to reach the
-// transport. We use the same bound while draining KCP acknowledgements.
-pub(crate) const CHANNEL_FILE_BLOCK_TIMEOUT: Duration = Duration::from_secs(30);
-pub(crate) const MAX_CHANNEL_FRAGMENT_COUNT: usize = 1024;
-pub(crate) const MAX_CHANNEL_BUSINESS_PACKET_LEN: usize = 1024 * 1024;
-pub(crate) const MAX_CHANNEL_FILE_LEN: usize = 64 * 1024 * 1024;
-/// 流式落盘互传单文件最大字节上限（64 GiB），避免异常元数据消耗无界磁盘空间。
-pub(crate) const MAX_MISHARE_STREAM_FILE_LEN: u64 = 64 * 1024 * 1024 * 1024;
-pub(crate) const CHANNEL_PACKET_FLAGS: u16 = 0x5882;
 
+pub use interconnect_core::sdk::protocol::channel_rpc::wire_packet::*;
+pub use interconnect_core::sdk::protocol::channel_rpc::{
+    ChannelStreamCancelled, EncryptedChannelStream,
+    is_kcp_timeout, send_encrypted_packet, send_file_after_control, ChannelResponse,
+    ChannelStreamPayload, SocketPoll, SocketRpcHandler, AES_GCM_NONCE_LEN, AES_GCM_TAG_LEN,
+    BUSINESS_PACKET_TIMEOUT, CHANNEL_FILE_BLOCK_TIMEOUT, CHANNEL_FILE_DATA_CHUNK_LEN,
+    CHANNEL_FRAGMENT_PLAINTEXT_LEN, CHANNEL_PACKET_FLAGS, CHANNEL_PACKET_HEADER_LEN,
+    CHANNEL_PROTOCOL_EXTERNAL_DATA, CHANNEL_PROTOCOL_HEADER_LEN,
+    CHANNEL_PROTOCOL_REQUEST_CREATE_PROXY_CHANNEL, CHANNEL_PROTOCOL_REQUEST_PEER_PORT,
+    CHANNEL_PROTOCOL_RESPONSE_CREATE_PROXY_CHANNEL, CHANNEL_PROTOCOL_RESPONSE_PEER_PORT,
+    FILE_PACKET_SECURITY_ENABLED, FILE_PACKET_TYPE, MAX_CHANNEL_BUSINESS_PACKET_LEN,
+    MAX_CHANNEL_FILE_LEN, MAX_CHANNEL_FRAGMENT_COUNT,
+    MAX_STREAM_FILE_LEN as MAX_MISHARE_STREAM_FILE_LEN, NEGOTIATION_TIMEOUT,
+};
 
+mod business;
 mod client;
-#[cfg(target_os = "linux")]
-pub mod lock;
+mod plugin_channel;
 mod proto;
-mod mishare_inbound;
 mod server;
 mod wire_packet;
 
-
+pub(crate) use business::*;
+pub use business::{ClipboardFetchTarget, ClipboardFileOffer};
 pub use client::*;
-pub use crate::services::clipboard::history::*;
+pub(crate) use plugin_channel::{finish_plugin_channel, run_plugin_channel};
 pub(crate) use proto::*;
-pub use mishare_inbound::*;
 pub use server::*;
 pub use wire_packet::*;

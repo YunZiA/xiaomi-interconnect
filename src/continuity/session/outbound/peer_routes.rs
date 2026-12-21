@@ -1,61 +1,26 @@
 use super::*;
 use crate::continuity::session::lan_preference::try_request_mishare_lan_fallback;
 
-fn load_fallback_d2d_records(target_peer_key_index: u32) -> Vec<(u32, u32, DirectionalD2dKeys)> {
-    let Ok(data_dir) = default_data_dir() else {
-        return Vec::new();
-    };
-    let Ok(content) = std::fs::read_to_string(data_dir.join("xiaomi").join("d2d-keys.json")) else {
-        return Vec::new();
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) else {
-        return Vec::new();
-    };
-    let Some(records) = value.get("records").and_then(|v| v.as_object()) else {
-        return Vec::new();
-    };
-    let mut list: Vec<(bool, u64, u32, u32, DirectionalD2dKeys)> = Vec::new();
-    for rec in records.values() {
-        if let Some(sk_b64) = rec.get("shared_session_key_b64").and_then(|v| v.as_str()) {
-            if let Ok(sk) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, sk_b64) {
-                if sk.len() == 32 {
-                    let updated = rec.get("updated_at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let l_idx = rec
-                        .get("local_key_index")
-                        .and_then(|v| v.as_u64())
-                        .and_then(|v| u32::try_from(v).ok())
-                        .unwrap_or(0);
-                    let p_idx = rec
-                        .get("peer_key_index")
-                        .and_then(|v| v.as_u64())
-                        .and_then(|v| u32::try_from(v).ok())
-                        .unwrap_or(0);
-                    let exact = target_peer_key_index != 0 && p_idx == target_peer_key_index;
-                    list.push((
-                        exact,
-                        updated,
-                        l_idx,
-                        p_idx,
-                        DirectionalD2dKeys::from_shared_session_key(sk),
-                    ));
-                }
-            }
-        }
-    }
-    list.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    list.into_iter()
-        .map(|(_, _, l_idx, p_idx, k)| (l_idx, p_idx, k))
-        .collect()
+fn load_fallback_d2d_records(
+    data_dir: &Path,
+    target_peer_key_index: u32,
+) -> Vec<(u32, u32, DirectionalD2dKeys)> {
+    let paths = BootstrapPaths::for_data_dir(data_dir);
+    crate::continuity::auth::d2d_store::D2dKeyStore::load_fallback_records(
+        &paths.d2d_keys,
+        target_peer_key_index,
+    )
 }
 
-fn load_fallback_d2d_keys() -> Vec<DirectionalD2dKeys> {
-    load_fallback_d2d_records(0)
+fn load_fallback_d2d_keys(data_dir: &Path) -> Vec<DirectionalD2dKeys> {
+    load_fallback_d2d_records(data_dir, 0)
         .into_iter()
         .map(|(_, _, k)| k)
         .collect()
 }
 
 fn persist_handshake_auth_key(
+    data_dir: &Path,
     identity: &DeviceIdentity,
     handshake: &SameAccountServerHandshake,
     local_key_index: u32,
@@ -75,30 +40,32 @@ fn persist_handshake_auth_key(
     let Some(peer) = peer else {
         return;
     };
-    if let Ok(data_dir) = default_data_dir() {
-        if let Err(err) = persist_outbound_device_auth(
-            &data_dir,
-            identity,
-            &peer,
+    if let Err(err) = persist_outbound_device_auth(
+        data_dir,
+        identity,
+        &peer,
+        local_key_index,
+        peer_key_index,
+        session_key,
+    ) {
+        tracing::warn!(
+            ?err,
             local_key_index,
             peer_key_index,
-            session_key,
-        ) {
-            tracing::warn!(?err, local_key_index, peer_key_index, "Failed to persist subroute Auth D2D key");
-        } else {
-            tracing::info!(
-                local_key_index,
-                peer_key_index,
-                peer_did = %peer.subject.did,
-                "Persisted subroute Auth-stage D2D key for quick-connect reuse"
-            );
-        }
+            "Failed to persist subroute Auth D2D key"
+        );
+    } else {
+        tracing::info!(
+            local_key_index,
+            peer_key_index,
+            peer_did = %peer.subject.did,
+            "Persisted subroute Auth-stage D2D key for quick-connect reuse"
+        );
     }
 }
 
 impl PeerInitiatedMessageCenterRoute {
-    /// Plugin dispatch name: the concrete business service from the
-    /// authenticated Request.
+    /// 已认证 Request 中的业务服务名，用于插件分发。
     fn peer_service_name(&self) -> &str {
         if matches!(
             self.service,
@@ -110,25 +77,22 @@ impl PeerInitiatedMessageCenterRoute {
         }
     }
 
-    pub(super) fn matches_route(&self, logical: &LogiConnFrame) -> bool {
-        logical.logi_conn_id == self.logi_conn_id
-            && (logical.remote_id == u32::from(self.local_id)
-                || logical.local_id == u32::from(self.peer_id))
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn accept_initial_sync(
         session: &mut XiaomiKcpSession,
         logical: &LogiConnFrame,
+        data_dir: &Path,
         account_uid: &str,
         local_key_index: u32,
         _peer_key_index: Option<u32>,
         local_id: u8,
         local_device_info: &TrustedDeviceInfoFrame,
-        outbound_clipboards: &OutboundClipboardHistory,
+        bindings: &SessionBindings,
         keys: &DirectionalD2dKeys,
         identity: &DeviceIdentity,
         peer_candidates: &[TrustedPeerCredential],
+        business_peer: Option<crate::continuity::netbus::peer::PeerIdentity>,
+        business_account: Option<String>,
     ) -> Result<Option<Self>, AttemptFailure> {
         if logical.local_id == 0 || logical.logi_conn_id == 0 {
             return Ok(None);
@@ -155,10 +119,10 @@ impl PeerInitiatedMessageCenterRoute {
                     return Ok(None);
                 }
                 let mut has_embedded_request = false;
-                let mut clipboard_channel = None;
+                let mut channel_server = None;
                 let mut matched_fallback_keys: Option<DirectionalD2dKeys> = None;
                 let mut matched_local_key_index: Option<u32> = None;
-                let fallback_records = load_fallback_d2d_records(sync_info.device_key);
+                let fallback_records = load_fallback_d2d_records(data_dir, sync_info.device_key);
                 let mut decrypted_field8 = keys.open_inbound(&sync_info.field8_unknown).ok();
                 if decrypted_field8.is_none() && !sync_info.field8_unknown.is_empty() {
                     for (l_idx, _p_idx, cand) in &fallback_records {
@@ -204,8 +168,12 @@ impl PeerInitiatedMessageCenterRoute {
                 let mut server_handshake: Option<SameAccountServerHandshake> = None;
                 let mut embedded_upgrade = None;
                 let mut embedded_conn_type = 0_u32;
-                let (service, service_name, phase) = if let Some(request_plaintext) = decrypted_field8 {
-                    if let Ok((request, req_upgrade)) = decode_authenticated_request_with_upgrade(&request_plaintext) {
+                let (service, service_name, phase) = if let Some(request_plaintext) =
+                    decrypted_field8
+                {
+                    if let Ok((request, req_upgrade)) =
+                        decode_authenticated_request_with_upgrade(&request_plaintext)
+                    {
                         if let Some(service) = supported_logical_service(&request.service_name) {
                             has_embedded_request = true;
                             embedded_upgrade = req_upgrade;
@@ -213,8 +181,8 @@ impl PeerInitiatedMessageCenterRoute {
                             if service != SupportedLogicalService::MessageCenter
                                 && !request.private_data.is_empty()
                             {
-                                clipboard_channel =
-                                    UniversalClipboardChannelServer::from_connection_private_data_for_service(
+                                channel_server =
+                                    ChannelRpcServer::from_connection_private_data_for_service(
                                         &request.private_data,
                                         matches!(
                                             service,
@@ -225,7 +193,9 @@ impl PeerInitiatedMessageCenterRoute {
                                     .ok();
                             }
                             let needs_p2p = embedded_conn_type == 32
-                                || embedded_upgrade.as_ref().is_some_and(|u| u.server_query.is_some());
+                                || embedded_upgrade
+                                    .as_ref()
+                                    .is_some_and(|u| u.server_query.is_some());
                             let is_mishare = matches!(
                                 service,
                                 SupportedLogicalService::MiShare
@@ -233,9 +203,9 @@ impl PeerInitiatedMessageCenterRoute {
                             );
                             // 只有真的会回 upgrade 帧时才等 ResponseAck：不回帧时手机不会发 ack。
                             let upgrading = needs_p2p
-                                && crate::platform::wifi_p2p::p2p_upgrade_allowed_for_service(
+                                && bindings.p2p.policy.p2p_upgrade_allowed_for_service(
                                     is_mishare,
-                                    crate::platform::wifi_p2p::session_peer_on_lan(session),
+                                    crate::continuity::transport::p2p::session_peer_on_lan(session),
                                 );
                             let phase = if request.further_confirm || upgrading {
                                 PeerInitiatedRoutePhase::AwaitingResponseAck
@@ -244,14 +214,24 @@ impl PeerInitiatedMessageCenterRoute {
                             };
                             (service, request.service_name, phase)
                         } else {
-                            (sync_service, sync_info.service_name.clone(), PeerInitiatedRoutePhase::Connected)
+                            (
+                                sync_service,
+                                sync_info.service_name.clone(),
+                                PeerInitiatedRoutePhase::Connected,
+                            )
                         }
                     } else {
-                        (sync_service, sync_info.service_name.clone(), PeerInitiatedRoutePhase::Connected)
+                        (
+                            sync_service,
+                            sync_info.service_name.clone(),
+                            PeerInitiatedRoutePhase::Connected,
+                        )
                     }
                 } else {
                     if let Ok(inner_emb) = decode_logi_conn_inner_frame(&sync_info.field8_unknown) {
-                        if let Some(logi_conn_inner_frame::Frame::AuthHandshake(auth)) = inner_emb.frame {
+                        if let Some(logi_conn_inner_frame::Frame::AuthHandshake(auth)) =
+                            inner_emb.frame
+                        {
                             if let Ok(mut hs) = SameAccountServerHandshake::with_peer_candidates(
                                 identity.clone(),
                                 Vec::new(),
@@ -265,6 +245,7 @@ impl PeerInitiatedMessageCenterRoute {
                                         .or_else(|| hs.d2d_key())
                                     {
                                         persist_handshake_auth_key(
+                                            data_dir,
                                             identity,
                                             &hs,
                                             auth_local_key_index,
@@ -280,7 +261,11 @@ impl PeerInitiatedMessageCenterRoute {
                             }
                         }
                     }
-                    (sync_service, sync_info.service_name.clone(), PeerInitiatedRoutePhase::Connected)
+                    (
+                        sync_service,
+                        sync_info.service_name.clone(),
+                        PeerInitiatedRoutePhase::Connected,
+                    )
                 };
                 tracing::info!(
                     logi_conn_id = logical.logi_conn_id,
@@ -296,24 +281,30 @@ impl PeerInitiatedMessageCenterRoute {
                 );
                 // 能在这个 KCP 会话上建立逻辑路由，说明对端就在同一局域网：记一笔，
                 // 让设备信息不再声明 Wi-Fi P2P（手机就不会来问升级）。
-                if crate::platform::wifi_p2p::session_peer_on_lan(session) {
-                    crate::platform::wifi_p2p::note_lan_peer_visible();
+                if crate::continuity::transport::p2p::session_peer_on_lan(session) {
+                    bindings.p2p.policy.note_lan_peer_visible();
                 }
 
                 let mut route = Self {
-                    local_id,
-                    peer_id,
-                    logi_conn_id: logical.logi_conn_id,
-                    service,
-                    service_name: service_name.clone(),
-                    phase,
-                    clipboard_channel,
-                    clipboard_channel_opened: false,
-                    identity: identity.clone(),
-                    peer_candidates: peer_candidates.to_vec(),
-                    auth_local_key_index,
-                    server_handshake,
-                    derived_keys: matched_fallback_keys,
+                    state: crate::continuity::session::peer_subroute::PeerSubroute {
+                        data_dir: data_dir.to_path_buf(),
+                        local_id,
+                        peer_id,
+                        logi_conn_id: logical.logi_conn_id,
+                        service,
+                        service_name: service_name.clone(),
+                        phase,
+                        opened_at: Instant::now(),
+                        channel_server,
+                        channel_server_opened: false,
+                        identity: identity.clone(),
+                        peer_candidates: peer_candidates.to_vec(),
+                        auth_local_key_index,
+                        server_handshake,
+                        derived_keys: matched_fallback_keys,
+                        business_peer: business_peer.clone(),
+                        business_account: business_account.clone(),
+                    },
                 };
                 let effective_keys = route.derived_keys.clone().unwrap_or_else(|| keys.clone());
                 let has_valid_quick_key =
@@ -346,7 +337,11 @@ impl PeerInitiatedMessageCenterRoute {
                 }
                 if let Some((auth_key_idx, auth_reply)) = embedded_auth_reply {
                     let inner = auth_handshake_inner_frame(AuthHandshakeFrame {
-                        key_index: if auth_key_idx != 0 { auth_key_idx } else { route.auth_local_key_index },
+                        key_index: if auth_key_idx != 0 {
+                            auth_key_idx
+                        } else {
+                            route.auth_local_key_index
+                        },
                         data: auth_reply,
                     });
                     let outer = encode_protocol_miconnect_frame(
@@ -361,30 +356,56 @@ impl PeerInitiatedMessageCenterRoute {
                 }
                 if has_embedded_request {
                     if try_request_mishare_lan_fallback(
-                        session, &route.service_name, embedded_conn_type, local_device_info,
-                        (route.local_id, route.peer_id, route.logi_conn_id), &effective_keys,
-                    ).map_err(|_| AttemptFailure::SendLogicalOpen)? {
+                        session,
+                        &route.service_name,
+                        embedded_conn_type,
+                        local_device_info,
+                        (route.local_id, route.peer_id, route.logi_conn_id),
+                        &effective_keys,
+                        bindings.p2p.policy.p2p_preference(),
+                    )
+                    .map_err(|_| AttemptFailure::SendLogicalOpen)?
+                    {
                         return Ok(None);
                     }
                     let needs_p2p = embedded_conn_type == 32
-                        || embedded_upgrade.as_ref().is_some_and(|u| u.server_query.is_some());
+                        || embedded_upgrade
+                            .as_ref()
+                            .is_some_and(|u| u.server_query.is_some());
                     let is_mishare = matches!(
                         route.service,
                         SupportedLogicalService::MiShare | SupportedLogicalService::CrossFileShare
                     );
-                    let upgrade_reply = crate::platform::wifi_p2p::p2p_query_response_for_service(
-                        is_mishare,
-                        needs_p2p,
-                        embedded_upgrade.as_ref().and_then(|u| u.server_query.as_ref()),
-                        &local_device_info.ip,
-                        crate::platform::wifi_p2p::session_peer_on_lan(session),
-                    );
-                    route.send_accept_response_with_upgrade(session, &effective_keys, upgrade_reply)?;
-                    if route.is_connected() && route.service == SupportedLogicalService::MessageCenter {
-                        route.send_initial_networking(session, local_device_info, &effective_keys)?;
+                    let upgrade_reply =
+                        bindings.p2p.policy.p2p_query_response_for_service(
+                            is_mishare,
+                            needs_p2p,
+                            embedded_upgrade
+                                .as_ref()
+                                .and_then(|u| u.server_query.as_ref()),
+                            &local_device_info.ip,
+                            crate::continuity::transport::p2p::session_peer_on_lan(session),
+                        );
+                    route.send_accept_response_with_upgrade(
+                        session,
+                        &effective_keys,
+                        upgrade_reply,
+                    )?;
+                    if route.is_connected()
+                        && route.service == SupportedLogicalService::MessageCenter
+                    {
+                        route.send_initial_networking(
+                            session,
+                            local_device_info,
+                            &effective_keys,
+                        )?;
                     }
-                    if route.is_connected() && route.clipboard_channel.is_some() {
-                        route.send_clipboard_channel_open(session, outbound_clipboards, &effective_keys)?;
+                    if route.is_connected() && route.channel_server.is_some() {
+                        route.send_clipboard_channel_open(
+                            session,
+                            bindings,
+                            &effective_keys,
+                        )?;
                     }
                 }
                 Ok(Some(route))
@@ -394,28 +415,34 @@ impl PeerInitiatedMessageCenterRoute {
                     return Ok(None);
                 }
                 if try_request_mishare_lan_fallback(
-                    session, &request.service_name, request.request_conn_type, local_device_info,
-                    (local_id, peer_id, logical.logi_conn_id), keys,
-                ).map_err(|_| AttemptFailure::SendLogicalOpen)? {
+                    session,
+                    &request.service_name,
+                    request.request_conn_type,
+                    local_device_info,
+                    (local_id, peer_id, logical.logi_conn_id),
+                    keys,
+                    bindings.p2p.policy.p2p_preference(),
+                )
+                .map_err(|_| AttemptFailure::SendLogicalOpen)?
+                {
                     return Ok(None);
                 }
                 let Some(service) = supported_logical_service(&request.service_name) else {
                     return Ok(None);
                 };
-                let mut clipboard_channel = None;
+                let mut channel_server = None;
                 if service != SupportedLogicalService::MessageCenter
                     && !request.private_data.is_empty()
                 {
-                    clipboard_channel =
-                        UniversalClipboardChannelServer::from_connection_private_data_for_service(
-                            &request.private_data,
-                            matches!(
-                                service,
-                                SupportedLogicalService::MiShare
-                                    | SupportedLogicalService::CrossFileShare
-                            ),
-                        )
-                        .ok();
+                    channel_server = ChannelRpcServer::from_connection_private_data_for_service(
+                        &request.private_data,
+                        matches!(
+                            service,
+                            SupportedLogicalService::MiShare
+                                | SupportedLogicalService::CrossFileShare
+                        ),
+                    )
+                    .ok();
                 }
                 let phase = if request.further_confirm {
                     PeerInitiatedRoutePhase::AwaitingResponseAck
@@ -423,26 +450,32 @@ impl PeerInitiatedMessageCenterRoute {
                     PeerInitiatedRoutePhase::Connected
                 };
                 let mut route = Self {
-                    local_id,
-                    peer_id,
-                    logi_conn_id: logical.logi_conn_id,
-                    service,
-                    service_name: request.service_name,
-                    phase,
-                    clipboard_channel,
-                    clipboard_channel_opened: false,
-                    identity: identity.clone(),
-                    peer_candidates: peer_candidates.to_vec(),
-                    auth_local_key_index: random_nonzero_u32(),
-                    server_handshake: None,
-                    derived_keys: None,
+                    state: crate::continuity::session::peer_subroute::PeerSubroute {
+                        data_dir: data_dir.to_path_buf(),
+                        local_id,
+                        peer_id,
+                        logi_conn_id: logical.logi_conn_id,
+                        service,
+                        service_name: request.service_name,
+                        phase,
+                        opened_at: Instant::now(),
+                        channel_server,
+                        channel_server_opened: false,
+                        identity: identity.clone(),
+                        peer_candidates: peer_candidates.to_vec(),
+                        auth_local_key_index: random_nonzero_u32(),
+                        server_handshake: None,
+                        derived_keys: None,
+                        business_peer,
+                        business_account,
+                    },
                 };
                 route.send_accept_response(session, keys)?;
                 if route.is_connected() && route.service == SupportedLogicalService::MessageCenter {
                     route.send_initial_networking(session, local_device_info, keys)?;
                 }
-                if route.is_connected() && route.clipboard_channel.is_some() {
-                    route.send_clipboard_channel_open(session, outbound_clipboards, keys)?;
+                if route.is_connected() && route.channel_server.is_some() {
+                    route.send_clipboard_channel_open(session, bindings, keys)?;
                 }
                 Ok(Some(route))
             }
@@ -475,8 +508,16 @@ impl PeerInitiatedMessageCenterRoute {
         let uid_feature = UidFeatureInfo::for_account_uid(account_uid)
             .map_err(|_| AttemptFailure::EncodeLogicalOpen)?;
         let inner = sync_info_inner_frame(LogiConnSyncInfoFrame {
-            timeout: if timeout != 0 { timeout } else { LOGICAL_SYNC_TIMEOUT_MS },
-            trust_level: if trust_level != 0 { trust_level } else { SAME_ACCOUNT_TRUST_LEVEL },
+            timeout: if timeout != 0 {
+                timeout
+            } else {
+                LOGICAL_SYNC_TIMEOUT_MS
+            },
+            trust_level: if trust_level != 0 {
+                trust_level
+            } else {
+                SAME_ACCOUNT_TRUST_LEVEL
+            },
             device_key: local_key_index,
             service_name: peer_service.to_owned(),
             uid_feature: Some(uid_feature),
@@ -553,47 +594,31 @@ impl PeerInitiatedMessageCenterRoute {
     pub(super) fn send_clipboard_channel_open(
         &mut self,
         session: &mut XiaomiKcpSession,
-        outbound_clipboards: &OutboundClipboardHistory,
+        bindings: &SessionBindings,
         keys: &DirectionalD2dKeys,
     ) -> Result<(), AttemptFailure> {
-        if self.clipboard_channel_opened {
+        if self.channel_server_opened {
             return Ok(());
         }
-        let response = self
-            .clipboard_channel
-            .as_ref()
-            .ok_or(AttemptFailure::ApplicationRouteMismatch)?
-            .open_response()
-            .map_err(|_| AttemptFailure::SendApplicationPayload)?;
-        self.send_connected_raw(session, TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, &response, keys)?;
-        self.clipboard_channel
-            .as_mut()
-            .ok_or(AttemptFailure::ApplicationRouteMismatch)?
-            .start_socket_worker(outbound_clipboards.clone())
-            .map_err(|_| AttemptFailure::SendApplicationPayload)?;
-        self.clipboard_channel_opened = true;
-        Ok(())
+        if self.channel_server.is_none() {
+            return Err(AttemptFailure::ApplicationRouteMismatch);
+        }
+        self.state
+            .open_channel(session, keys, bindings)
+            .map_err(|_| AttemptFailure::SendApplicationPayload)
     }
 
     /// P2P 建链失败后，复用原路由把剪贴板通道重新开放在 WLAN 上。
     pub(super) fn poll_failed_p2p_upgrade(
         &mut self,
         session: &mut XiaomiKcpSession,
-        outbound_clipboards: &OutboundClipboardHistory,
+        bindings: &SessionBindings,
         keys: &DirectionalD2dKeys,
     ) -> Result<(), AttemptFailure> {
-        let Some(channel) =
-            crate::platform::wifi_p2p::take_failed_p2p_channel_server(self.logi_conn_id)
-        else {
-            return Ok(());
-        };
-        self.clipboard_channel = Some(channel);
-        self.clipboard_channel_opened = false;
-        tracing::warn!(
-            logi_conn_id = self.logi_conn_id,
-            "P2P upgrade failed before channel open; reopening MiShare over WLAN"
-        );
-        self.send_clipboard_channel_open(session, outbound_clipboards, keys)
+        if self.state.reclaim_failed_upgrade(bindings) {
+            self.send_clipboard_channel_open(session, bindings, keys)?;
+        }
+        Ok(())
     }
 
     pub(super) fn send_connected_raw(
@@ -603,21 +628,8 @@ impl PeerInitiatedMessageCenterRoute {
         plaintext: &[u8],
         keys: &DirectionalD2dKeys,
     ) -> Result<(), AttemptFailure> {
-        let effective_keys = self.derived_keys.as_ref().unwrap_or(keys);
-        let connected = match trans_data_type {
-            TRANS_DATA_TYPE_LOGICAL_PAYLOAD => {
-                encode_connected_payload(self.peer_id, plaintext, effective_keys)
-            }
-            TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2 => {
-                encode_connected_payload_v2(self.peer_id, plaintext, effective_keys)
-            }
-            _ => return Err(AttemptFailure::SendApplicationPayload),
-        }
-        .map_err(|_| AttemptFailure::SendApplicationPayload)?;
-        let packet = encode_trans_packet(trans_data_type, &connected)
-            .map_err(|_| AttemptFailure::SendApplicationPayload)?;
-        session
-            .send_message(&packet)
+        self.state
+            .send_connected(session, trans_data_type, plaintext, keys)
             .map_err(|_| AttemptFailure::SendApplicationPayload)
     }
 
@@ -626,7 +638,7 @@ impl PeerInitiatedMessageCenterRoute {
         session: &mut XiaomiKcpSession,
         logical: LogiConnFrame,
         local_device_info: &TrustedDeviceInfoFrame,
-        outbound_clipboards: &OutboundClipboardHistory,
+        bindings: &SessionBindings,
         keys: &DirectionalD2dKeys,
     ) -> Result<bool, AttemptFailure> {
         if !self.matches_route(&logical) {
@@ -649,7 +661,7 @@ impl PeerInitiatedMessageCenterRoute {
                     candidate_keys.push(DirectionalD2dKeys::from_shared_session_key(*sk));
                 }
             }
-            candidate_keys.extend(load_fallback_d2d_keys());
+            candidate_keys.extend(load_fallback_d2d_keys(&self.data_dir));
             let mut matched_keys: Option<DirectionalD2dKeys> = None;
             let mut decoded_inner = None;
             for cand in &candidate_keys {
@@ -682,9 +694,16 @@ impl PeerInitiatedMessageCenterRoute {
                 }
                 validate_message_center_request(&request)?;
                 if try_request_mishare_lan_fallback(
-                    session, &request.service_name, request.request_conn_type, local_device_info,
-                    (self.local_id, self.peer_id, self.logi_conn_id), &effective_keys,
-                ).map_err(|_| AttemptFailure::SendLogicalOpen)? {
+                    session,
+                    &request.service_name,
+                    request.request_conn_type,
+                    local_device_info,
+                    (self.local_id, self.peer_id, self.logi_conn_id),
+                    &effective_keys,
+                    bindings.p2p.policy.p2p_preference(),
+                )
+                .map_err(|_| AttemptFailure::SendLogicalOpen)?
+                {
                     return Ok(false);
                 }
                 let service = supported_logical_service(&request.service_name)
@@ -694,16 +713,17 @@ impl PeerInitiatedMessageCenterRoute {
                 if service != SupportedLogicalService::MessageCenter
                     && !request.private_data.is_empty()
                 {
-                    self.clipboard_channel = UniversalClipboardChannelServer::from_connection_private_data_for_service(
-                        &request.private_data,
-                        matches!(
-                            service,
-                            SupportedLogicalService::MiShare
-                                | SupportedLogicalService::CrossFileShare
-                        ),
-                    )
-                    .ok();
-                    self.clipboard_channel_opened = false;
+                    self.channel_server =
+                        ChannelRpcServer::from_connection_private_data_for_service(
+                            &request.private_data,
+                            matches!(
+                                service,
+                                SupportedLogicalService::MiShare
+                                    | SupportedLogicalService::CrossFileShare
+                            ),
+                        )
+                        .ok();
+                    self.channel_server_opened = false;
                 }
                 let needs_p2p = request.request_conn_type == 32
                     || inner
@@ -712,7 +732,9 @@ impl PeerInitiatedMessageCenterRoute {
                         .is_some_and(|u| u.server_query.is_some());
                 if needs_p2p {
                     // 记录手机这次到底问了什么：字段组合决定它是否接受“不升级”。
-                    if let Some(query) = inner.upgrade.as_ref().and_then(|u| u.server_query.as_ref()) {
+                    if let Some(query) =
+                        inner.upgrade.as_ref().and_then(|u| u.server_query.as_ref())
+                    {
                         let pair = query.p2p_role_pair.as_ref();
                         let client_config = query.client_config.as_ref();
                         tracing::info!(
@@ -751,13 +773,14 @@ impl PeerInitiatedMessageCenterRoute {
                     self.service,
                     SupportedLogicalService::MiShare | SupportedLogicalService::CrossFileShare
                 );
-                let upgrade_reply = crate::platform::wifi_p2p::p2p_query_response_for_service(
-                    is_mishare,
-                    needs_p2p,
-                    inner.upgrade.as_ref().and_then(|u| u.server_query.as_ref()),
-                    &local_device_info.ip,
-                    crate::platform::wifi_p2p::session_peer_on_lan(session),
-                );
+                let upgrade_reply =
+                    bindings.p2p.policy.p2p_query_response_for_service(
+                        is_mishare,
+                        needs_p2p,
+                        inner.upgrade.as_ref().and_then(|u| u.server_query.as_ref()),
+                        &local_device_info.ip,
+                        crate::continuity::transport::p2p::session_peer_on_lan(session),
+                    );
                 let upgrading = upgrade_reply.is_some();
                 self.send_accept_response_with_upgrade(session, &effective_keys, upgrade_reply)?;
                 self.phase = if request.further_confirm || upgrading {
@@ -768,8 +791,12 @@ impl PeerInitiatedMessageCenterRoute {
                 if self.is_connected() && self.service == SupportedLogicalService::MessageCenter {
                     self.send_initial_networking(session, local_device_info, &effective_keys)?;
                 }
-                if self.is_connected() && self.clipboard_channel.is_some() {
-                    self.send_clipboard_channel_open(session, outbound_clipboards, &effective_keys)?;
+                if self.is_connected() && self.channel_server.is_some() {
+                    self.send_clipboard_channel_open(
+                        session,
+                        bindings,
+                        &effective_keys,
+                    )?;
                 }
                 return Ok(true);
             }
@@ -792,28 +819,33 @@ impl PeerInitiatedMessageCenterRoute {
                             logi_conn_id = self.logi_conn_id,
                             "Received P2P ServerAvailable in ResponseAck on outbound peer route; connecting to phone P2P GO"
                         );
-                        crate::platform::wifi_p2p::spawn_p2p_client_upgrade_worker(
+                        crate::continuity::transport::p2p::spawn_p2p_client_upgrade_worker(
+                            self.data_dir.clone(),
                             avail.clone(),
                             self.local_id,
                             self.peer_id,
                             self.logi_conn_id,
-                            crate::platform::wifi_p2p::p2p_upgrade_allowed_for_service(
+                            bindings.p2p.policy.p2p_upgrade_allowed_for_service(
                                 matches!(
                                     self.service,
                                     SupportedLogicalService::MiShare
                                         | SupportedLogicalService::CrossFileShare
                                 ),
-                                crate::platform::wifi_p2p::session_peer_on_lan(session),
+                                crate::continuity::transport::p2p::session_peer_on_lan(session),
                             ),
                             local_device_info.device_id_short.clone(),
                             self.identity.did.clone(),
                             local_device_info.device_name.clone(),
                             self.identity.uid.clone(),
                             effective_keys.clone(),
-                            self.clipboard_channel.take(),
-                            outbound_clipboards.clone(),
+                            self.business_peer.as_ref().map(|peer| crate::continuity::transport::p2p::P2pHandoffKey::wlan(peer, self.logi_conn_id)),
+                            Some(self.service_name.clone()),
+                            self.business_peer.clone(),
+                            self.business_account.clone(),
+                            self.channel_server.take(),
+                            bindings,
                         );
-                        self.clipboard_channel_opened = true;
+                        self.channel_server_opened = true;
                         self.phase = PeerInitiatedRoutePhase::Connected;
                         return Ok(true);
                     }
@@ -821,8 +853,12 @@ impl PeerInitiatedMessageCenterRoute {
                 self.phase = PeerInitiatedRoutePhase::Connected;
                 if self.service == SupportedLogicalService::MessageCenter {
                     self.send_initial_networking(session, local_device_info, &effective_keys)?;
-                } else if self.clipboard_channel.is_some() {
-                    self.send_clipboard_channel_open(session, outbound_clipboards, &effective_keys)?;
+                } else if self.channel_server.is_some() {
+                    self.send_clipboard_channel_open(
+                        session,
+                        bindings,
+                        &effective_keys,
+                    )?;
                 }
                 return Ok(true);
             }
@@ -838,28 +874,33 @@ impl PeerInitiatedMessageCenterRoute {
                 "Received LOGICAL_CONN_UPGRADE on outbound KCP peer route"
             );
             if let Some(ref avail) = upgrade.server_available {
-                crate::platform::wifi_p2p::spawn_p2p_client_upgrade_worker(
+                crate::continuity::transport::p2p::spawn_p2p_client_upgrade_worker(
+                    self.data_dir.clone(),
                     avail.clone(),
                     self.local_id,
                     self.peer_id,
                     self.logi_conn_id,
-                    crate::platform::wifi_p2p::p2p_upgrade_allowed_for_service(
+                    bindings.p2p.policy.p2p_upgrade_allowed_for_service(
                         matches!(
                             self.service,
                             SupportedLogicalService::MiShare
                                 | SupportedLogicalService::CrossFileShare
                         ),
-                        crate::platform::wifi_p2p::session_peer_on_lan(session),
+                        crate::continuity::transport::p2p::session_peer_on_lan(session),
                     ),
                     local_device_info.device_id_short.clone(),
                     self.identity.did.clone(),
                     local_device_info.device_name.clone(),
                     self.identity.uid.clone(),
                     effective_keys.clone(),
-                    self.clipboard_channel.take(),
-                    outbound_clipboards.clone(),
+                    self.business_peer.as_ref().map(|peer| crate::continuity::transport::p2p::P2pHandoffKey::wlan(peer, self.logi_conn_id)),
+                    Some(self.service_name.clone()),
+                    self.business_peer.clone(),
+                    self.business_account.clone(),
+                    self.channel_server.take(),
+                    bindings,
                 );
-                self.clipboard_channel_opened = true;
+                self.channel_server_opened = true;
                 self.phase = PeerInitiatedRoutePhase::Connected;
                 return Ok(true);
             }
@@ -868,12 +909,12 @@ impl PeerInitiatedMessageCenterRoute {
                     self.service,
                     SupportedLogicalService::MiShare | SupportedLogicalService::CrossFileShare
                 );
-                let reply = crate::platform::wifi_p2p::p2p_query_response_for_service(
+                let reply = bindings.p2p.policy.p2p_query_response_for_service(
                     is_mishare,
                     true,
                     upgrade.server_query.as_ref(),
                     &local_device_info.ip,
-                    crate::platform::wifi_p2p::session_peer_on_lan(session),
+                    crate::continuity::transport::p2p::session_peer_on_lan(session),
                 );
                 let Some(reply) = reply else {
                     // 不升级时不回任何 upgrade 帧：手机把任何 upgrade 帧都当成“正在接入”，
@@ -918,40 +959,40 @@ impl PeerInitiatedMessageCenterRoute {
             .map_err(|_| AttemptFailure::EncodeLogicalOpen)?;
             send_protocol_packet(session, &outer)?;
             self.phase = PeerInitiatedRoutePhase::Connected;
-            if self.clipboard_channel.is_some() {
-                self.send_clipboard_channel_open(session, outbound_clipboards, &effective_keys)?;
+            if self.channel_server.is_some() {
+                self.send_clipboard_channel_open(session, bindings, &effective_keys)?;
             }
             return Ok(true);
         }
         match inner.frame {
             Some(logi_conn_inner_frame::Frame::Request(_))
-            | Some(logi_conn_inner_frame::Frame::Disconnect(_))
             | Some(logi_conn_inner_frame::Frame::ResponseAck(_)) => Ok(true),
+            Some(logi_conn_inner_frame::Frame::Disconnect(_)) => Ok(false),
             Some(logi_conn_inner_frame::Frame::AuthHandshake(auth)) => {
-                let handshake = match self.server_handshake.as_mut() {
+                let handshake = match self.state.server_handshake.as_mut() {
                     Some(existing) => existing,
                     None => {
                         let created = SameAccountServerHandshake::with_peer_candidates(
-                            self.identity.clone(),
+                            self.state.identity.clone(),
                             Vec::new(),
                             None,
-                            self.peer_candidates.clone(),
+                            self.state.peer_candidates.clone(),
                         )
                         .map_err(|_| AttemptFailure::DecodeLogical)?;
-                        self.server_handshake.insert(created)
+                        self.state.server_handshake.insert(created)
                     }
                 };
                 let response = handshake
                     .handle_client_payload(&auth.data)
                     .map_err(|_| AttemptFailure::DecodeLogical)?;
                 let inner = auth_handshake_inner_frame(AuthHandshakeFrame {
-                    key_index: self.auth_local_key_index,
+                    key_index: self.state.auth_local_key_index,
                     data: response,
                 });
                 let outer = encode_protocol_miconnect_frame(
-                    self.local_id,
-                    self.peer_id,
-                    self.logi_conn_id,
+                    self.state.local_id,
+                    self.state.peer_id,
+                    self.state.logi_conn_id,
                     &inner,
                     Some(keys),
                 )
@@ -963,13 +1004,14 @@ impl PeerInitiatedMessageCenterRoute {
                     .or_else(|| handshake.auth_session_key())
                 {
                     persist_handshake_auth_key(
-                        &self.identity,
+                        &self.state.data_dir,
+                        &self.state.identity,
                         handshake,
-                        self.auth_local_key_index,
+                        self.state.auth_local_key_index,
                         auth.key_index,
                         *session_key,
                     );
-                    self.derived_keys =
+                    self.state.derived_keys =
                         Some(DirectionalD2dKeys::from_shared_session_key(*session_key));
                 }
                 Ok(true)
@@ -986,10 +1028,11 @@ impl PeerInitiatedMessageCenterRoute {
         bytes: &[u8],
         local_adv_key: &[u8; ADV_KEY_LEN],
         local_device_info: &TrustedDeviceInfoFrame,
-        outbound_clipboards: &OutboundClipboardHistory,
+        bindings: &SessionBindings,
         expected_clipboard_sha256: Option<&[u8; 32]>,
         post_auth: &mut PostAuthState,
         peer_display: &mut RealtimePeerDisplayInfo,
+        authenticated_peer: Option<&VerifiedXiaomiPeer>,
         keys: &DirectionalD2dKeys,
     ) -> Result<(), AttemptFailure> {
         if !self.is_connected() {
@@ -1009,7 +1052,7 @@ impl PeerInitiatedMessageCenterRoute {
                     self.derived_keys = Some(keys.clone());
                     decoded = Some(res);
                 } else {
-                    for cand in load_fallback_d2d_keys() {
+                    for cand in load_fallback_d2d_keys(&self.data_dir) {
                         if let Ok(res) = decode_with(&cand) {
                             self.derived_keys = Some(cand);
                             decoded = Some(res);
@@ -1025,21 +1068,21 @@ impl PeerInitiatedMessageCenterRoute {
                 SupportedLogicalService::MiShare | SupportedLogicalService::CrossFileShare
             );
             if let Ok(Some(new_server)) =
-                UniversalClipboardChannelServer::from_channel_protocol_request(&plaintext, is_mishare)
+                ChannelRpcServer::from_channel_protocol_request(&plaintext, is_mishare)
             {
                 if self
-                    .clipboard_channel
+                    .channel_server
                     .as_ref()
                     .is_none_or(|existing| !existing.matches_socket_request(&new_server))
                 {
-                    self.clipboard_channel = Some(new_server);
+                    self.channel_server = Some(new_server);
                 }
-                self.clipboard_channel_opened = false;
-                self.send_clipboard_channel_open(session, outbound_clipboards, &effective_keys)?;
+                self.channel_server_opened = false;
+                self.send_clipboard_channel_open(session, bindings, &effective_keys)?;
                 return Ok(());
             }
             let (payload_to_handle, is_proxy_external_data) = if let Some(inner_pt) = self
-                .clipboard_channel
+                .channel_server
                 .as_ref()
                 .and_then(|s| s.decode_external_data(&plaintext))
             {
@@ -1047,33 +1090,29 @@ impl PeerInitiatedMessageCenterRoute {
             } else {
                 (plaintext, false)
             };
-            if self.service == SupportedLogicalService::UniversalClipboard {
-                if is_proxy_external_data {
-                    if let Ok(Some(response)) = outbound_clipboards.handle_request(&payload_to_handle) {
-                        if let Some(server) = self.clipboard_channel.as_ref() {
-                            if let Ok(packets) = server.encode_external_data_packets(&response) {
-                                for pkt in packets {
-                                    self.send_connected_raw(
-                                        session,
-                                        trans_data_type,
-                                        &pkt,
-                                        &effective_keys,
-                                    )?;
-                                }
-                            }
-                        }
-                    }
+            if bindings.inline_business.contains(self.peer_service_name()) {
+                let proxy_only = self.service == SupportedLogicalService::UniversalClipboard;
+                if proxy_only && !is_proxy_external_data {
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            if is_mishare {
+                let authenticated_account = self.business_account.as_deref().filter(|account| *account == self.identity.uid);
                 if let Some(resp_packet) =
-                    crate::continuity::channel_rpc::handle_mishare_business_payload(
+                    bindings.inline_business.dispatch(
+                        crate::continuity::session::inline_business::InlineRouteContext {
+                            service_name: self.peer_service_name(),
+                            peer: self.business_peer.as_ref(),
+                            authenticated_account,
+                            channel_id: self.logi_conn_id,
+                            medium: interconnect_core::sdk::MediumKind::Wlan,
+                        },
                         &payload_to_handle,
+                        || crate::continuity::session::confirmation_liveness::route_alive(
+                            session, &effective_keys, self.local_id, self.logi_conn_id, &bindings.p2p.stop,
+                        ),
                     )
                 {
                     if is_proxy_external_data {
-                        if let Some(server) = self.clipboard_channel.as_ref() {
+                        if let Some(server) = self.channel_server.as_ref() {
                             if let Ok(packets) = server.encode_external_data_packets(&resp_packet) {
                                 for pkt in packets {
                                     self.send_connected_raw(
@@ -1087,6 +1126,9 @@ impl PeerInitiatedMessageCenterRoute {
                             }
                         }
                     }
+                    if proxy_only {
+                        return Ok(());
+                    }
                     self.send_connected_raw(
                         session,
                         trans_data_type,
@@ -1096,27 +1138,35 @@ impl PeerInitiatedMessageCenterRoute {
                 }
                 return Ok(());
             }
+            if self.service == SupportedLogicalService::UniversalClipboard {
+                return Ok(());
+            }
             if matches!(
                 self.service,
                 SupportedLogicalService::Plugin | SupportedLogicalService::DistDatabase
             ) {
-                let peer_key = peer_display
-                    .device_id
-                    .as_deref()
-                    .unwrap_or("xiaomi-peer");
-                if let (Some(host), Ok(addr)) =
-                    (crate::runtime::plugins::plugin_host(), session.peer_addr())
-                {
-                    host.mirror_cast
-                        .set_peer_ip(peer_key, addr.ip().to_string());
+                let Some(peer_key) = authenticated_peer
+                    .and_then(|peer| {
+                        crate::continuity::netbus::peer::PeerIdentity::from_authenticated(
+                            peer_display.device_id.as_deref(),
+                            &peer.subject.did,
+                            session.peer_addr().ok(),
+                        )
+                    })
+                    .map(|identity| identity.short_id.to_string())
+                else {
+                    return Err(AttemptFailure::ApplicationRouteMismatch);
+                };
+                if let Ok(addr) = session.peer_addr() {
+                    bindings.dispatch.observe_endpoint(&peer_key, &addr.ip().to_string());
                 }
-                for reply in crate::runtime::plugins::dispatch_plugin_payload(
+                for reply in bindings.dispatch.dispatch(
                     self.peer_service_name(),
-                    peer_key,
+                    &peer_key,
                     &payload_to_handle,
                 ) {
                     if is_proxy_external_data {
-                        if let Some(server) = self.clipboard_channel.as_ref() {
+                        if let Some(server) = self.channel_server.as_ref() {
                             if let Ok(packets) = server.encode_external_data_packets(&reply) {
                                 for pkt in packets {
                                     self.send_connected_raw(
@@ -1145,7 +1195,9 @@ impl PeerInitiatedMessageCenterRoute {
             expected_clipboard_sha256,
             post_auth,
             peer_display,
+            authenticated_peer,
             &effective_keys,
+            bindings,
         )
     }
 
@@ -1158,9 +1210,4 @@ impl PeerInitiatedMessageCenterRoute {
             response_private_data_len: 0,
         }
     }
-
-    pub(super) fn is_connected(&self) -> bool {
-        self.phase == PeerInitiatedRoutePhase::Connected
-    }
 }
-

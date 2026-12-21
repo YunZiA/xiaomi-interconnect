@@ -34,7 +34,7 @@ pub(super) enum AdvertisementIdentity {
 
 #[derive(Clone)]
 pub(super) struct AdvertisedPull {
-    pub(super) target_addr: crate::bluetooth::bluez_adapter::Address,
+    pub(super) target_addr: interconnect_core::driver_api::BleAddress,
     pub(super) device_id: String,
     pub(super) device_name: String,
     pub(super) source_name: String,

@@ -1,16 +1,13 @@
-//! PipeWire low-latency virtual audio sink node and mixer pipeline.
+//! PipeWire 低延迟虚拟音频汇节点与软件混音管线。
 //!
-//! Provides:
-//! - Virtual audio sink creation via PipeWire native/PulseAudio compatibility layer.
-//! - PCM 48kHz / 16-bit stereo stream ingestion.
-//! - Software volume control and channel muting.
+//! 负责 48kHz / 16-bit 立体声 PCM 音频流写入、软件音量缩放与静音控制。
 
 use anyhow::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tracing::warn;
 
-/// Audio sample format for distributed playback.
+/// 分布式播放使用的音频采样格式。
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioFormat {
@@ -19,7 +16,7 @@ pub enum AudioFormat {
     Aac,
 }
 
-/// Parameters for the PipeWire virtual audio sink node.
+/// PipeWire 虚拟音频汇节点的流参数配置。
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 pub struct AudioStreamConfig {
@@ -41,7 +38,7 @@ impl Default for AudioStreamConfig {
     }
 }
 
-/// Linux PipeWire virtual audio node manager.
+/// Linux PipeWire 虚拟音频节点管理器。
 pub struct PipeWireAudioSink {
     is_active: Arc<AtomicBool>,
     volume: Arc<std::sync::RwLock<f32>>,
@@ -52,8 +49,7 @@ pub struct PipeWireAudioSink {
 impl PipeWireAudioSink {
 
 
-    /// Feed audio PCM chunk from phone to the playback pipeline.
-    /// Applies volume scaling in the S16LE domain before writing.
+    /// 将手机端输入的 PCM 音频块送入播放管线；写入前在 S16LE 域应用软件音量缩放。
     pub fn push_audio_samples(&self, pcm_data: &[u8]) -> Result<usize> {
         if !self.is_active.load(Ordering::Acquire) || self.is_muted.load(Ordering::Acquire) {
             return Ok(0);

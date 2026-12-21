@@ -1,13 +1,15 @@
 //! `诊断`分页：按无线电分组只读展示蓝牙与 Wi-Fi Direct 的能力及运行时状态。
 
 use gpui::{
-    ClipboardItem, Context, Div, Hsla, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, div, px,
+    Context, Div, Hsla, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
 
-use crate::gpui_app::components::{ButtonSize, ButtonVariant, ui_button, ui_grouped_card};
+use super::ControlCenterModal;
+use crate::gpui_app::components::{
+    ButtonSize, ButtonVariant, row_divider_color as comp_row_divider, ui_button, ui_grouped_card,
+    ui_kv_row_with_color,
+};
 use crate::gpui_app::theme::ThemePalette;
-use crate::gpui_app::workspace::InterconnectWorkspace;
 
 /// 只读展示本机两块无线电（蓝牙 / Wi-Fi）的能力与运行时状态。
 ///
@@ -16,27 +18,26 @@ use crate::gpui_app::workspace::InterconnectWorkspace;
 /// Direct」段落内。每个段落标题右侧提供独立「复制」，页面顶部提供「复制全部」。
 ///
 /// 数据全部来自 `service.snapshot` 的 `ble` / `p2p` 字段；视图层不直接访问底层协议句柄。
-impl InterconnectWorkspace {
+impl ControlCenterModal {
     pub(super) fn render_control_tab_diagnostics(
         &self,
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let divider = Self::control_row_divider(palette);
-        let label_col = palette.text_secondary;
+        let divider = comp_row_divider(palette);
         let val_col = palette.text_primary;
         let muted = palette.text_muted;
         let ok_col = palette.connected;
-        let ble = &self.snapshot.ble;
-        let p2p = &self.snapshot.p2p;
+        let ble = &self.snapshot(cx).ble;
+        let p2p = &self.snapshot(cx).p2p;
 
         // 三段复制文本：整页 / 蓝牙 / 局域网（Wi-Fi）。
         let all_line = format!(
             "version={} build={} platform={} service_running={}\n{}\n{}",
-            self.snapshot.app_version,
-            self.snapshot.build_id,
+            self.snapshot(cx).app_version,
+            self.snapshot(cx).build_id,
             std::env::consts::OS,
-            self.snapshot.service_running,
+            self.snapshot(cx).service_running,
             ble.diagnostic_line(),
             p2p.diagnostic_line(),
         );
@@ -83,11 +84,7 @@ impl InterconnectWorkspace {
         } else {
             (p2p.state_label().to_owned(), muted)
         };
-        let medium_color: Hsla = if p2p.advertised_medium {
-            ok_col
-        } else {
-            muted
-        };
+        let medium_color: Hsla = if p2p.advertised_medium { ok_col } else { muted };
         let (join_text, join_color): (String, Hsla) = match p2p.last_join.as_ref() {
             None => (p2p.last_join_label(), muted),
             Some(join) if join.succeeded() => (p2p.last_join_label(), ok_col),
@@ -109,6 +106,7 @@ impl InterconnectWorkspace {
             .child(
                 div()
                     .w_full()
+                    .px_4()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -128,8 +126,11 @@ impl InterconnectWorkspace {
                             palette,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(all_line.clone()));
-                            this.show_toast("已复制全部诊断信息", cx);
+                            this.services.copy_text_with_toast(
+                                all_line.clone(),
+                                "已复制全部诊断信息",
+                                cx,
+                            );
                         })),
                     ),
             )
@@ -150,40 +151,50 @@ impl InterconnectWorkspace {
                                 ButtonSize::Sm,
                                 palette,
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(ble_line.clone()));
-                                this.show_toast("已复制蓝牙诊断信息", cx);
-                            })),
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.services.copy_text_with_toast(
+                                        ble_line.clone(),
+                                        "已复制蓝牙诊断信息",
+                                        cx,
+                                    );
+                                },
+                            )),
                         ),
                     )
                     .child(
                         ui_grouped_card(palette)
                             .child(card_header("运行状态", ble.state_label(), palette, divider))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "原因",
                                 if ble.reason.is_empty() {
                                     "—".to_owned()
                                 } else {
                                     ble.reason.clone()
                                 },
-                                if ble.reason.is_empty() { muted } else { val_col },
+                                if ble.reason.is_empty() {
+                                    muted
+                                } else {
+                                    val_col
+                                },
                                 false,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "适配器",
                                 ble.adapter
                                     .clone()
                                     .unwrap_or_else(|| "平台未提供".to_owned()),
-                                if ble.adapter.is_some() { val_col } else { muted },
+                                if ble.adapter.is_some() {
+                                    val_col
+                                } else {
+                                    muted
+                                },
                                 false,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "适配器地址",
                                 if ble.adapter_address.is_empty() {
                                     "—".to_owned()
@@ -198,36 +209,32 @@ impl InterconnectWorkspace {
                                 false,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "蓝牙无线电",
                                 radio,
                                 radio_color,
                                 false,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "观测到的设备",
                                 ble.observed_devices.to_string(),
                                 val_col,
                                 false,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "已认证对端",
                                 ble.authenticated_peers.to_string(),
                                 val_col,
                                 false,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "剪贴板通道就绪",
                                 if ble.clipboard_ready {
                                     "是".to_owned()
-                                } else if self.snapshot.devices.iter().any(|d| d.has_wlan()) {
+                                } else if self.snapshot(cx).devices.iter().any(|d| d.has_wlan()) {
                                     // 同网时剪贴板投递优先走 WLAN（clipboard_sync.rs）；BLE 周期拉取兜底继续。
                                     // 此处仅表示 BLE 通道尚未完成首次成功拉取。
                                     "否（Wi-Fi 通道优先）".to_owned()
@@ -238,8 +245,7 @@ impl InterconnectWorkspace {
                                 false,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "长文本拉取",
                                 if ble.long_text_refusals == 0 && ble.wlan_deliveries == 0 {
                                     "未发生".to_owned()
@@ -263,54 +269,48 @@ impl InterconnectWorkspace {
                                 divider,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "广播扫描 (observe)",
                                 observe,
                                 observe_col,
                                 false,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "GATT central (connect)",
                                 connect,
                                 connect_col,
                                 false,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "GATT peripheral (serve)",
                                 serve,
                                 serve_col,
                                 false,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "厂商数据广播 (0x038F)",
                                 adv_mfg,
                                 adv_mfg_col,
                                 false,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "可连接广播",
                                 adv_conn,
                                 adv_conn_col,
                                 false,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "扩展广播",
                                 ext_adv,
                                 ext_adv_col,
                                 false,
                             ))
-                            .child(row(label_col, divider, "MTU", mtu, muted, true)),
+                            .child(row(palette, "MTU", mtu, muted, true)),
                     )
                     .child({
                         let mut card = ui_grouped_card(palette).child(card_header(
@@ -321,8 +321,7 @@ impl InterconnectWorkspace {
                         ));
                         if ble.observed.is_empty() {
                             card = card.child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "状态",
                                 "暂无（等待手机广播）".to_owned(),
                                 muted,
@@ -380,10 +379,15 @@ impl InterconnectWorkspace {
                                 ButtonSize::Sm,
                                 palette,
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(p2p_line.clone()));
-                                this.show_toast("已复制 Wi-Fi 诊断信息", cx);
-                            })),
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.services.copy_text_with_toast(
+                                        p2p_line.clone(),
+                                        "已复制 Wi-Fi 诊断信息",
+                                        cx,
+                                    );
+                                },
+                            )),
                         ),
                     )
                     .child(
@@ -395,16 +399,14 @@ impl InterconnectWorkspace {
                                 divider,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "状态",
                                 p2p_state,
                                 p2p_state_color,
                                 false,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "原因",
                                 if p2p.reason.is_empty() {
                                     "—".to_owned()
@@ -415,16 +417,14 @@ impl InterconnectWorkspace {
                                 false,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "后端",
                                 p2p.backend_label(),
                                 val_col,
                                 false,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "网卡",
                                 if p2p.interface.is_empty() {
                                     "—".to_owned()
@@ -439,8 +439,7 @@ impl InterconnectWorkspace {
                                 false,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "本机 Wi-Fi 地址",
                                 if p2p.wifi_mac.is_empty() {
                                     "—".to_owned()
@@ -455,16 +454,14 @@ impl InterconnectWorkspace {
                                 false,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "当前信道",
                                 p2p.channel_label(),
                                 muted,
                                 false,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "对端在局域网内",
                                 if p2p.lan_peer {
                                     "是（局域网优先）".to_owned()
@@ -475,50 +472,40 @@ impl InterconnectWorkspace {
                                 false,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "声明 P2P 介质",
                                 p2p.advertised_medium_label(),
                                 medium_color,
                                 false,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "介质优先级",
                                 p2p.preference_label().to_owned(),
                                 muted,
                                 false,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "上次加入",
                                 join_text,
                                 join_color,
                                 false,
                             ))
                             .child(row(
-                                label_col,
-                                divider,
+                                palette,
                                 "加入统计",
                                 p2p.join_stats_label(),
                                 muted,
                                 false,
                             ))
-                            .child(row(
-                                label_col,
-                                divider,
-                                "最近错误",
-                                last_error,
-                                muted,
-                                true,
-                            )),
+                            .child(row(palette, "最近错误", last_error, muted, true)),
                     ),
             )
             .child(
                 div()
                     .w_full()
+                    .px_4()
                     .pt_0p5()
                     .text_size(px(11.5))
                     .text_color(muted)
@@ -531,7 +518,7 @@ impl InterconnectWorkspace {
 fn section_header(title: &'static str, palette: ThemePalette) -> Div {
     div()
         .w_full()
-        .pl_0p5()
+        .px_4()
         .flex()
         .items_center()
         .justify_between()
@@ -545,12 +532,7 @@ fn section_header(title: &'static str, palette: ThemePalette) -> Div {
 }
 
 /// 诊断卡片表头：加粗卡片名 + 单行说明副标题。
-fn card_header(
-    title: &'static str,
-    subtitle: &str,
-    palette: ThemePalette,
-    divider: Hsla,
-) -> Div {
+fn card_header(title: &'static str, subtitle: &str, palette: ThemePalette, divider: Hsla) -> Div {
     div()
         .w_full()
         .py_2p5()
@@ -581,43 +563,15 @@ fn card_header(
         )
 }
 
-/// 紧凑只读诊断键值行。
+/// 紧凑只读诊断键值行，直接复用全局 `ui_kv_row_with_color` 原语。
 fn row(
-    label_color: Hsla,
-    divider: Hsla,
+    palette: ThemePalette,
     label: &'static str,
     value: String,
     value_color: Hsla,
     last: bool,
 ) -> Div {
-    let row = div()
-        .w_full()
-        .py_2()
-        .min_h(px(34.0))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_4()
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_size(px(12.5))
-                .text_color(label_color)
-                .child(label),
-        )
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_size(px(12.5))
-                .text_color(value_color)
-                .child(value),
-        );
-    if last {
-        row
-    } else {
-        row.border_b_1().border_color(divider)
-    }
+    ui_kv_row_with_color(label, &value, value_color, palette, last)
 }
 
 /// 按字符数截断过长文本，保证单行不撑破卡片。

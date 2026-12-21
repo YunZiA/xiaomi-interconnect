@@ -1,4 +1,4 @@
-//! clipboard operations on an explicitly owned runtime.
+//! 显式绑定到单个 [`Runtime`] 实例的剪贴板监听与转发状态操作。
 
 use super::sync::inferred_clipboard_file_mime;
 use super::RecentXiaomiClipboardEvent;
@@ -50,19 +50,23 @@ impl Default for RemoteRestoreState {
     }
 }
 
-/// State belongs to one Runtime instance; no process-global lookup.
+/// 状态归属于单个 `Runtime` 实例，不依赖进程级全局查找。
 pub(super) struct ClipboardState {
     pub(super) monitor: Mutex<ClipboardMonitor>,
     pub(super) clipboard_monitor_running: AtomicBool,
     pub(super) clipboard_monitor_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     pub(super) clipboard_polling_suspended: AtomicBool,
     pub(super) recent_xiaomi_events: Mutex<VecDeque<RecentXiaomiClipboardEvent>>,
-    pub(super) tray_file_queue: Mutex<VecDeque<PathBuf>>,
-    pub(super) tray_text_queue: Mutex<VecDeque<String>>,
     pub(super) tray_flash_requested: AtomicBool,
     pub(super) restore_state: Mutex<RemoteRestoreState>,
     pub(super) screen_locked: AtomicBool,
-    pub(super) pending_screen_lock_events: Mutex<VecDeque<super::XiaomiInboundClipboardEvent>>,
+    pub(super) pending_screen_lock_events: Mutex<VecDeque<PendingScreenLockEvent>>,
+}
+
+/// 延迟投递仍受收到公告的认证代次约束，不能跨账号或服务重启回放。
+pub(super) struct PendingScreenLockEvent {
+    event: super::XiaomiInboundClipboardEvent,
+    stop: interconnect_core::driver_api::StopToken,
 }
 
 pub(super) fn local_clipboard_record_uses_file_transport(record: &ClipboardRecord) -> bool {
@@ -83,10 +87,13 @@ fn decode_file_uri_to_path(uri: &str) -> Option<PathBuf> {
         return None;
     }
     let path = PathBuf::from(decoded);
+    if crate::host::clipboard::is_virtual_remote_desktop_fuse_path(&path) {
+        return None;
+    }
     path.is_file().then_some(path)
 }
 
-/// Resolves a `file://`, `recent://`, or `trash://` clipboard URI to its real local `PathBuf`.
+/// 将 `file://`、`recent://` 或 `trash://` 剪贴板 URI 解析为真实的本地 `PathBuf`。
 pub(crate) fn resolve_local_clipboard_uri(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') || trimmed == "copy" || trimmed == "cut" {
@@ -138,6 +145,9 @@ pub(super) fn local_clipboard_file_record(path: &Path) -> anyhow::Result<Clipboa
     const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
     if !path.is_absolute() {
         anyhow::bail!("clipboard file path must be absolute");
+    }
+    if crate::host::clipboard::is_virtual_remote_desktop_fuse_path(path) {
+        anyhow::bail!("skipping virtual remote-desktop FUSE clipboard path");
     }
     let canonical = path
         .canonicalize()
@@ -203,29 +213,22 @@ pub(super) fn decode_clipboard_image_path(path: &Path) -> anyhow::Result<image::
 }
 
 impl Runtime {
-    /// The tray remains the platform file-clipboard owner; only this runtime's
-    /// authenticated events are delivered to its associated tray host.
-    pub(super) fn queue_tray_file(&self, path: PathBuf) {
-        let mut queue = self.clipboard.tray_file_queue.lock().unwrap();
-        if queue.len() >= 32 {
-            queue.pop_front();
-        }
-        queue.push_back(path);
+    /// 文件列表由常驻剪贴板后端持有，确保窗口关闭后系统仍可粘贴。
+    pub(crate) fn write_clipboard_files(&self, paths: &[PathBuf]) -> anyhow::Result<()> {
+        self.clipboard.monitor.lock().unwrap().write_files_and_suppress(paths)
     }
-
-    pub(super) fn queue_tray_text(&self, text: String) {
-        let mut queue = self.clipboard.tray_text_queue.lock().unwrap();
-        if queue.len() >= 32 {
-            queue.pop_front();
-        }
-        queue.push_back(text);
-    }
-
 
     pub(crate) fn trigger_tray_flash(&self) {
         self.clipboard
             .tray_flash_requested
             .store(true, Ordering::Release);
+    }
+
+    /// 原子取走并清除一次托盘图标闪烁请求（供 UI 主循环 80ms 轮询消费）。
+    pub(crate) fn take_tray_flash_requested(&self) -> bool {
+        self.clipboard
+            .tray_flash_requested
+            .swap(false, Ordering::AcqRel)
     }
 
 
@@ -296,17 +299,14 @@ impl Runtime {
                     .lock()
                     .unwrap()
                     .write_and_suppress(&text, Duration::from_secs(3));
-                self.queue_tray_text(text);
             }
             Some(LocalClipboardBackup::ImagePath(path)) => {
                 if self.write_clipboard_image_path(&path).is_err() {
-                    self.queue_tray_file(path);
+                    let _ = self.write_clipboard_files(&[path]);
                 }
             }
             Some(LocalClipboardBackup::Files(paths)) => {
-                for path in paths {
-                    self.queue_tray_file(path);
-                }
+                let _ = self.write_clipboard_files(&paths);
             }
             None => {
                 let _ = self
@@ -329,29 +329,54 @@ impl Runtime {
         if locked || !was_locked {
             return 0;
         }
-        let pending: Vec<super::XiaomiInboundClipboardEvent> = self
+        let pending: Vec<PendingScreenLockEvent> = self
             .clipboard
             .pending_screen_lock_events
             .lock()
             .unwrap()
             .drain(..)
             .collect();
-        let count = pending.len();
-        for event in pending {
-            self.handle_xiaomi_clipboard_event(event);
+        let mut count = 0;
+        for pending in pending {
+            if self.handle_xiaomi_clipboard_event(&pending.stop, pending.event) {
+                count += 1;
+            }
         }
         count
     }
 
     pub(super) fn queue_screen_locked_clipboard_event(
         &self,
+        stop: &interconnect_core::driver_api::StopToken,
         event: super::XiaomiInboundClipboardEvent,
-    ) {
+    ) -> Option<super::XiaomiInboundClipboardEvent> {
         let mut queue = self.clipboard.pending_screen_lock_events.lock().unwrap();
-        if queue.len() >= MAX_SCREEN_LOCK_PENDING_ITEMS {
-            queue.pop_front();
+        if !self.is_screen_locked() {
+            return Some(event);
         }
-        queue.push_back(event);
+        if queue.len() >= MAX_SCREEN_LOCK_PENDING_ITEMS {
+            if let Some(old) = queue.pop_front() {
+                self.discard_pending_clipboard_file(&old.event);
+            }
+        }
+        queue.push_back(PendingScreenLockEvent { event, stop: stop.clone() });
+        None
+    }
+
+    pub(super) fn clear_pending_screen_lock_events(&self) {
+        for pending in self.clipboard.pending_screen_lock_events.lock().unwrap().drain(..) {
+            self.discard_pending_clipboard_file(&pending.event);
+        }
+    }
+
+    /// 只清理由本次接收产生、尚未移交历史的私有文件。
+    pub(super) fn discard_pending_clipboard_file(&self, event: &super::XiaomiInboundClipboardEvent) {
+        if event.kind != "file" { return; }
+        let Ok(root) = self.config.data_dir.join("xiaomi-inbound").canonicalize() else { return; };
+        let Ok(path) = std::path::Path::new(&event.path).canonicalize() else { return; };
+        if path.parent() == Some(root.as_path()) && path.is_file() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     fn record_local_clipboard_paths(
@@ -427,16 +452,13 @@ impl Runtime {
         Ok(Some(content))
     }
 
-    /// The daemon, rather than the Flutter client, owns automatic forwarding of
-    /// local clipboard changes. This keeps outbound synchronization alive while
-    /// the UI is closed and prevents the tray-only process from depending on a
-    /// Dart event pump.
+    /// 由运行时而非前端 UI 负责自动转发本机剪贴板变更，保证主窗口关闭常驻托盘时出站同步仍持续生效。
     pub(crate) fn forward_local_clipboard_record(self: &Arc<Self>, record: &ClipboardRecord) {
         let message_center_ready = matches!(
             self.transport.client.lock().unwrap().state(),
             crate::runtime::sync_state::SyncState::MessageCenterReady { .. }
         );
-        let has_ble = self.has_ble_adapter()
+        let has_ble = self.has_ble_central()
             || self.current_visible_discovered_devices().iter().any(|d| {
                 d.has_ble()
                     || d.protocol == crate::continuity::discovery::mdns::DiscoveryProtocol::XiaomiBle
@@ -447,8 +469,7 @@ impl Runtime {
         {
             return;
         }
-        // The send functions retain a bounded diagnostic on failure. Recording a
-        // local clipboard event must still succeed when a peer disconnects.
+        // 发送失败时仅记录有界诊断信息；即使对端断开，本机剪贴板事件仍须正常落库记录。
         let _ = if local_clipboard_record_uses_file_transport(record) {
             self.send_xiaomi_file(&record.content, Some(&record.mime_type))
         } else {
@@ -578,12 +599,12 @@ mod restore_and_lock_tests {
         state.data_source = ClipboardDataSource::Remote;
         state.restore_deadline = Some(t0 + REMOTE_CLIPBOARD_RESTORE_TIMEOUT);
 
-        // Before 120s: not expired
+        // 120 秒内：尚未过期
         assert!(t0 + Duration::from_secs(119) < state.restore_deadline.unwrap());
-        // At 120s: expired
+        // 达到 120 秒：已过期
         assert!(t0 + Duration::from_secs(120) >= state.restore_deadline.unwrap());
 
-        // Local copy while REMOTE cancels the timer and updates backup
+        // 处于 REMOTE 来源状态时发生本地复制：取消恢复定时器并更新本地备份
         state.data_source = ClipboardDataSource::Local;
         state.restore_deadline = None;
         state.local_backup = Some(LocalClipboardBackup::Text("new-local".into()));

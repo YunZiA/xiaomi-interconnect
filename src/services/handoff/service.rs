@@ -1,17 +1,15 @@
-//! Handoff (接续) execution service implementing `InterconnectService`.
+//! 应用接续（Handoff）执行服务，实现 [`InterconnectService`]。
 //!
-//! Mirrors `ho_MessageBus` (`miHandoff` channel) +
-//! `ho_HandoffExecProcessManager` / `ho_CastProcess`:
-//! - Inbound `MessagePacket{path, messageData}` frames are routed by `path`.
-//! - `start_task` / `start_cast` activate a `(session_id, task_id)` state
-//!   machine; completion is reported back with `CastResultMessage` on
-//!   `/handoff_exec/notify_cast_on_result`.
-//! - Outbound frames are queued on `outbound()` for the runtime to send.
+//! 对齐 `ho_MessageBus`（`miHandoff` 通道）以及
+//! `ho_HandoffExecProcessManager` / `ho_CastProcess`：
+//! - 入站 `MessagePacket{path, messageData}` 帧按 `path` 路由；
+//! - `start_task` / `start_cast` 驱动 `(session_id, task_id)` 状态机，完成后通过
+//!   `/handoff_exec/notify_cast_on_result` 回传 `CastResultMessage`；
+//! - 出站报文按对端设备入队，由传输层调用 `drain_outbound_for` 取出发送。
 
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use prost::Message;
@@ -27,24 +25,23 @@ use super::proto::{
     StateDataResponse,
 };
 
-/// `CrossDeviceMessenger` category used by `ho_MessageBus` (`b0.java:43, 315`).
+/// `ho_MessageBus` 使用的 `CrossDeviceMessenger` 分类键。
 pub const HANDOFF_MESSENGER_CATEGORY: &str = "CATEG:com.xiaomi.dist.service:handoff:message";
-/// Local lifecycle of a handoff task execution.
+/// 本地接续任务生命周期状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandoffTaskState {
-    /// Task accepted, execution starting.
+    /// 已受理任务，准备开始执行。
 #[cfg(target_os = "linux")]
     Starting,
-    /// Task actively running on this device.
+    /// 任务正在本机运行。
     Running,
-    /// Execution finished, result reported.
+    /// 执行完成并已上报结果。
     Completed,
-    /// Execution failed, error result reported.
+    /// 执行失败并已上报错误结果。
     Failed,
 }
 
-/// Result code values from `com.xiaomi.dist.common.DistCodes` (`DistCodes.java:5-40`).
-/// `DistCodes.isSucc(code)` is `code == 1`.
+/// 接续结果码（来自 `com.xiaomi.dist.common.DistCodes`，`DistCodes.isSucc(code)` 为 `code == 1`）。
 pub mod result_code {
     pub const SUCCESS: i32 = 1;
     pub const NOT_SUPPORT: i32 = 16;
@@ -52,22 +49,20 @@ pub mod result_code {
     pub const ERR_UNSUPPORTED: i32 = NOT_SUPPORT;
 }
 
-/// Event handed to the [`HandoffExecutor`] implementation.
+/// 传递给 [`HandoffExecutor`] 的执行请求事件。
 #[derive(Debug, Clone)]
 pub enum HandoffExecRequest {
     StartTask,
     StartCast,
 }
 
-/// Pluggable executor that actually performs the handoff action
-/// (e.g. launching the app, starting a mirror cast).
+/// 实际执行接续动作的可插拔执行器抽象（如拉起应用或发起投屏）。
 pub trait HandoffExecutor: Send + Sync {
-    /// Execute the request; return `(result_code, result_msg)`.
+    /// 执行请求并返回 `(result_code, result_msg)`。
     fn execute(&self, request: &HandoffExecRequest) -> (i32, String);
 }
 
-/// Default executor: no real app launcher is available, so every exec
-/// request is answered as unsupported (fail-closed).
+/// 默认执行器：当前平台无可用应用接续启动器，对所有执行请求按 fail-closed 返回不支持。
 pub struct UnsupportedExecutor;
 
 impl HandoffExecutor for UnsupportedExecutor {
@@ -80,7 +75,7 @@ impl HandoffExecutor for UnsupportedExecutor {
     }
 }
 
-/// Per-peer handoff task tracking record.
+/// 按对端与任务维度的接续任务状态记录。
 #[derive(Debug, Clone)]
 pub struct HandoffTask {
     pub session_id: i32,
@@ -88,13 +83,12 @@ pub struct HandoffTask {
     pub last_result_code: i32,
 }
 
-/// `miHandoff` service: handoff task execution + result reporting.
+/// `miHandoff` 服务：接续任务执行与结果回传。
 pub struct HandoffService {
     local_device_id: String,
     executor: Arc<dyn HandoffExecutor>,
-    tasks: Mutex<HashMap<i32, HandoffTask>>,
-    outbound_tx: mpsc::UnboundedSender<MessengerPacket>,
-    outbound_rx: Mutex<mpsc::UnboundedReceiver<MessengerPacket>>,
+    tasks: Mutex<HashMap<(String, i32), HandoffTask>>,
+    outbound: Mutex<HashMap<String, VecDeque<MessengerPacket>>>,
 }
 
 impl Default for HandoffService {
@@ -109,36 +103,46 @@ impl HandoffService {
     }
 
     pub fn with_executor(executor: Arc<dyn HandoffExecutor>) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
         Self {
             local_device_id: String::new(),
             executor,
             tasks: Mutex::new(HashMap::new()),
-            outbound_tx: tx,
-            outbound_rx: Mutex::new(rx),
+            outbound: Default::default(),
         }
     }
 
-    /// Queue an outbound `MessagePacket` wrapped in a `CrossDeviceData.Packet` (`MESSAGE`).
-    fn enqueue(&self, packet: MessagePacket) {
+    /// 将包装在 `CrossDeviceData.Packet`（`MESSAGE` 类型）中的出站 `MessagePacket` 入队。
+    fn enqueue(&self, peer: &str, packet: MessagePacket) {
         let env = MessengerPacket::message(
             HANDOFF_MESSENGER_CATEGORY,
             &self.local_device_id,
             packet.encode_to_vec(),
         );
-        self.enqueue_envelope(env);
+        self.enqueue_envelope(peer, env);
     }
 
-    fn enqueue_envelope(&self, packet: MessengerPacket) {
-        if let Err(err) = self.outbound_tx.send(packet) {
-            warn!(?err, "handoff outbound queue closed");
+    fn enqueue_envelope(&self, peer: &str, packet: MessengerPacket) {
+        let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
+        self.outbound.lock().unwrap().entry(peer).or_default().push_back(packet);
+    }
+
+    /// 向请求方回传本地执行完成结果（`/handoff_exec/notify_cast_on_result`）；
+    /// 当同一 `(session_id, task_id)` 无法唯一确定对端路由时返回 `false`。
+    pub fn report_result(&self, session_id: i32, task_id: i32, code: i32, msg: &str) -> bool {
+        let peers = self.tasks.lock().unwrap().iter()
+            .filter(|((_, id), task)| *id == task_id && task.session_id == session_id)
+            .map(|((peer, _), _)| peer.clone()).collect::<Vec<_>>();
+        if let [peer] = peers.as_slice() {
+            self.report_result_for(peer, session_id, task_id, code, msg);
+            true
+        } else {
+            warn!(session_id, task_id, "handoff result has no unique peer route");
+            false
         }
     }
 
-    /// Report a completed local execution back to the requester
-    /// (`/handoff_exec/notify_cast_on_result`).
-    pub fn report_result(&self, session_id: i32, task_id: i32, code: i32, msg: &str) {
-        self.enqueue(MessagePacket {
+    pub fn report_result_for(&self, peer: &str, session_id: i32, task_id: i32, code: i32, msg: &str) {
+        self.enqueue(peer, MessagePacket {
             path: path::NOTIFY_CAST_ON_RESULT.into(),
             message_data: CastResultMessage {
                 session_id,
@@ -153,12 +157,12 @@ impl HandoffService {
         } else {
             HandoffTaskState::Failed
         };
-        self.upsert_task(session_id, task_id, state, code);
+        self.upsert_task(peer, session_id, task_id, state, code);
     }
 
-    /// Notify the peer that a session transfer completed (`notify_transfer_result`).
-    pub fn notify_transfer_result(&self, session_id: i32, code: i32, message: &str) {
-        self.enqueue(MessagePacket {
+    /// 通知对端会话迁移结果（`/handoff_session/notify_transfer_result`）。
+    pub fn notify_transfer_result(&self, peer: &str, session_id: i32, code: i32, message: &str) {
+        self.enqueue(peer, MessagePacket {
             path: path::NOTIFY_TRANSFER_RESULT.into(),
             message_data: SessionTransferResultMessage {
                 session_id,
@@ -169,18 +173,25 @@ impl HandoffService {
         });
     }
 
-    /// Drain queued outbound `CrossDeviceData.Packet` envelopes for the transport layer.
-    pub fn drain_outbound(&self) -> Vec<MessengerPacket> {
-        let mut out = Vec::new();
-        let mut rx = self.outbound_rx.lock().unwrap_or_else(|e| e.into_inner());
-        while let Ok(pkt) = rx.try_recv() {
-            out.push(pkt);
-        }
-        out
+    /// 取出待发往指定对端的出站 `CrossDeviceData.Packet` 信封。
+    pub fn drain_outbound_for(&self, peer: &str) -> Vec<MessengerPacket> {
+        let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
+        self.outbound.lock().unwrap().remove(&peer).map_or_else(Vec::new, |queue| queue.into_iter().collect())
     }
-    fn upsert_task(&self, session_id: i32, task_id: i32, state: HandoffTaskState, code: i32) {
+
+    pub(crate) fn requeue_outbound_for(&self, peer: &str, packets: Vec<MessengerPacket>) {
+        if packets.is_empty() { return; }
+        let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
+        let mut outbound = self.outbound.lock().unwrap();
+        let queue = outbound.entry(peer).or_default();
+        for packet in packets.into_iter().rev() {
+            queue.push_front(packet);
+        }
+    }
+    fn upsert_task(&self, peer: &str, session_id: i32, task_id: i32, state: HandoffTaskState, code: i32) {
         let mut tasks = self.tasks.lock().unwrap();
-        let entry = tasks.entry(task_id).or_insert(HandoffTask {
+        let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
+        let entry = tasks.entry((peer, task_id)).or_insert(HandoffTask {
             session_id,
             state,
             last_result_code: code,
@@ -195,7 +206,7 @@ impl HandoffService {
     fn handle_start_task(&self, peer_id: &str, body: &[u8]) -> Result<()> {
         let msg = StartTaskMessage::decode(body)?;
         info!(peer_id, task_id = msg.task_id, "handoff start_task");
-        self.upsert_task(0, msg.task_id, HandoffTaskState::Running, 0);
+        self.upsert_task(peer_id, 0, msg.task_id, HandoffTaskState::Running, 0);
         let (code, text) = self
             .executor
             .execute(&HandoffExecRequest::StartTask);
@@ -204,8 +215,8 @@ impl HandoffService {
         } else {
             HandoffTaskState::Failed
         };
-        self.upsert_task(0, msg.task_id, state, code);
-        self.notify_transfer_result(msg.task_id, code, &text);
+        self.upsert_task(peer_id, 0, msg.task_id, state, code);
+        self.notify_transfer_result(peer_id, msg.task_id, code, &text);
         Ok(())
     }
 
@@ -217,9 +228,9 @@ impl HandoffService {
             session_id = msg.session_id,
             "handoff start_cast"
         );
-        self.upsert_task(msg.session_id, msg.task_id, HandoffTaskState::Running, 0);
+        self.upsert_task(peer_id, msg.session_id, msg.task_id, HandoffTaskState::Running, 0);
         let (code, text) = self.executor.execute(&HandoffExecRequest::StartCast);
-        self.report_result(msg.session_id, msg.task_id, code, &text);
+        self.report_result_for(peer_id, msg.session_id, msg.task_id, code, &text);
         Ok(())
     }
 
@@ -237,16 +248,15 @@ impl HandoffService {
         } else {
             HandoffTaskState::Failed
         };
-        self.upsert_task(msg.session_id, msg.task_id, state, msg.result_code);
+        self.upsert_task(peer_id, msg.session_id, msg.task_id, state, msg.result_code);
         Ok(())
     }
 
     fn handle_link_info(&self, peer_id: &str, seq_id: i32, body: &[u8]) -> Result<()> {
         let msg = LinkInfoRequest::decode(body)?;
         debug!(peer_id, session_id = msg.session_id, "handoff link_info request");
-        // `b0.java:112-117, 271-291` & `s.java:237-268`: return `LinkInfoResponse`
-        // inside a `CrossDeviceData.Packet` (`PacketType::RESPONSE`, `response_code = 1`).
-        self.enqueue_envelope(MessengerPacket::response(
+        // 对应 `b0.java` 与 `s.java`：在 `CrossDeviceData.Packet`（`PacketType::RESPONSE`，`response_code = 1`）中返回 `LinkInfoResponse`。
+        self.enqueue_envelope(peer_id, MessengerPacket::response(
             seq_id,
             HANDOFF_MESSENGER_CATEGORY,
             result_code::SUCCESS,
@@ -270,7 +280,7 @@ impl HandoffService {
     fn handle_state_data(&self, peer_id: &str, seq_id: i32, body: &[u8]) -> Result<()> {
         let req = StateDataRequest::decode(body)?;
         debug!(peer_id, session_id = req.session_id, "handoff state_data request");
-        self.enqueue_envelope(MessengerPacket::response(
+        self.enqueue_envelope(peer_id, MessengerPacket::response(
             seq_id,
             HANDOFF_MESSENGER_CATEGORY,
             result_code::SUCCESS,
@@ -280,9 +290,7 @@ impl HandoffService {
         Ok(())
     }
 
-    /// Synchronous inbound entry used by the session dispatcher.
-    /// Accepts both `CrossDeviceData.Packet`-wrapped frames (`b0.java`) and bare
-    /// `MessagePacket` frames as a fallback.
+    /// 会话分派器调用的同步入站入口：同时兼容 `CrossDeviceData.Packet` 封装帧与裸 `MessagePacket` 帧。
     pub fn handle_payload(&self, peer_id: &str, payload: &[u8]) -> Result<()> {
         let (seq_id, packet) = match MessengerPacket::decode(payload) {
             Ok(env)
@@ -332,7 +340,7 @@ impl HandoffService {
 
 
 impl InterconnectService for HandoffService {
-    /// `ho_MessageBus.f23805i = "miHandoff"`.
+    /// 对应 `ho_MessageBus.f23805i = "miHandoff"`。
     fn service_name(&self) -> &'static str {
         "miHandoff"
     }
@@ -346,5 +354,24 @@ impl InterconnectService for HandoffService {
 
 
 
+}
+
+#[cfg(test)]
+mod outbound_tests {
+    use super::*;
+
+    #[test]
+    fn identical_task_ids_from_two_peers_keep_separate_replies() {
+        let service = HandoffService::new();
+        service.report_result_for("ABCDEF01", 10, 1, 0, "first");
+        service.report_result_for("ABCDEF02", 10, 1, 0, "second");
+        // 同一任务 ID 无法唯一确定对端时，不应向任意设备追加回复。
+        service.report_result(10, 1, 0, "ambiguous");
+        let a = service.drain_outbound_for("abcdef01");
+        let b = service.drain_outbound_for("ABCDEF02");
+        assert_eq!(a.len(), 1);
+        assert_eq!(b.len(), 1);
+        assert_ne!(a[0].content, b[0].content);
+    }
 }
 

@@ -10,8 +10,9 @@
 mod inbound_tcp;
 mod outbound_express;
 mod outbound_kcp;
+mod outbound_native;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -22,17 +23,25 @@ use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
-pub(super) use super::{pc_http, protocol};
 use super::protocol::{
     FileChunkAck, FileChunkPacket, FileTransferMetaRequest, FileTransferMetaResponse,
 };
+pub(super) use super::{pc_http, protocol};
 use crate::services::{service_mask, InterconnectService};
 
-pub const DEFAULT_CHUNK_SIZE: usize = 512 * 1024; // 512 KiB default
-// 128 KiB
-// 1 MiB
+pub const DEFAULT_CHUNK_SIZE: usize = 512 * 1024; // 默认分块大小 512 KiB
 
-/// State of an active inbound or outbound file transfer.
+/// 已进入互传业务阶段后，即使传输失败也不能改用其他介质再次请求对端确认。
+#[derive(Debug)]
+pub(crate) struct MishareBusinessPhaseError;
+
+impl std::fmt::Display for MishareBusinessPhaseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("互传业务通道已开始")
+    }
+}
+
+/// 活跃入站或出站文件传输的状态。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TransferProgress {
     pub transfer_id: String,
@@ -71,7 +80,6 @@ struct InboundTransfer {
     received_count: i32,
 }
 
-/// Core high-performance file transfer engine.
 /// 速度采样窗口：低于 250ms 不结算，避免 800ms 的界面轮询把速度算得忽高忽低。
 #[derive(Clone, Copy)]
 struct RateSample {
@@ -80,26 +88,31 @@ struct RateSample {
     bps: f64,
 }
 
+/// 高性能文件传输核心引擎。
 pub struct FileTransferEngine {
-    pub(super) download_dir: PathBuf,
+    pub(super) confirmation: super::confirmation::ConfirmationPort,
+    cancelled_transfers: std::sync::Mutex<HashSet<String>>,
+    native_sends: std::sync::Mutex<HashMap<interconnect_core::sdk::protocol::peer::ShortDeviceId, outbound_native::NativeSend>>,
+    pub(super) transfer_policy: RwLock<Arc<dyn protocol::TransferPolicy>>,
+    pub(crate) data_dir: PathBuf,
+    download_dir: RwLock<PathBuf>,
+    transfers_path: PathBuf,
+    persistence_lock: std::sync::Mutex<()>,
     inbound_transfers: Arc<RwLock<HashMap<String, InboundTransfer>>>,
     pub(super) active_progress: Arc<RwLock<HashMap<String, TransferProgress>>>,
     /// 每个传输的速度采样窗口（上一次采样时刻与字节数）。
     rate_samples: Arc<RwLock<HashMap<String, RateSample>>>,
-    /// Legacy PC push task served through `/api/1.0/*` and `/download`.
+    /// 通过 `/api/1.0/*` 与 `/download` 提供的旧版 PC 推送任务。
     pub(super) pc_tasks: std::sync::Mutex<super::pc_http::PcTaskRegistry>,
-    /// `/thumbnail?taskId=…` payloads keyed by task id.
+    /// 按 task id 索引的 `/thumbnail?taskId=…` 缩略图载荷。
     pub(super) pc_thumbnails: std::sync::Mutex<HashMap<String, Vec<u8>>>,
     /// 是否允许接收外部 MiShare 入站连接（受跨设备流转总开关控制）。
     inbound_enabled: std::sync::atomic::AtomicBool,
 }
 
 impl FileTransferEngine {
-    fn persisted_transfers_path() -> PathBuf {
-        crate::paths::default_data_directory().join("mishare_transfers.json")
-    }
-
     fn save_persisted_transfers(&self) {
+        let _guard = self.persistence_lock.lock().unwrap();
         let mut completed: Vec<TransferProgress> = self
             .active_progress
             .read()
@@ -111,7 +124,9 @@ impl FileTransferEngine {
         completed.sort_by(|a, b| b.start_time_ms.cmp(&a.start_time_ms));
         completed.truncate(30);
         if let Ok(bytes) = serde_json::to_vec(&completed) {
-            let _ = std::fs::write(Self::persisted_transfers_path(), bytes);
+            if let Err(err) = crate::host::atomic_file::write(&self.transfers_path, &bytes) {
+                tracing::warn!(%err, "保存互传历史失败");
+            }
         }
     }
 
@@ -144,12 +159,13 @@ impl FileTransferEngine {
         sample.bps.max(0.0).round() as i64
     }
 
-    /// Initialize file transfer engine with a destination download directory.
-    pub fn new(download_dir: impl Into<PathBuf>) -> Self {
+    /// 接收目录与历史数据目录独立，修改接收目录不会迁移历史。
+    pub fn new(download_dir: impl Into<PathBuf>, data_dir: &std::path::Path) -> Self {
         let dir = download_dir.into();
+        let transfers_path = data_dir.join("mishare_transfers.json");
         let _ = std::fs::create_dir_all(&dir);
         let mut initial_map = HashMap::new();
-        if let Ok(bytes) = std::fs::read(Self::persisted_transfers_path()) {
+        if let Ok(bytes) = std::fs::read(&transfers_path) {
             if let Ok(list) = serde_json::from_slice::<Vec<TransferProgress>>(&bytes) {
                 for item in list {
                     // 完成与失败的记录都恢复；进行中的任务不跨进程保留。
@@ -160,7 +176,14 @@ impl FileTransferEngine {
             }
         }
         Self {
-            download_dir: dir,
+            confirmation: Default::default(),
+            cancelled_transfers: Default::default(),
+            native_sends: Default::default(),
+            transfer_policy: RwLock::new(Arc::new(protocol::DefaultTransferPolicy)),
+            data_dir: data_dir.to_path_buf(),
+            download_dir: RwLock::new(dir),
+            transfers_path,
+            persistence_lock: std::sync::Mutex::new(()),
             inbound_transfers: Arc::new(RwLock::new(HashMap::new())),
             active_progress: Arc::new(RwLock::new(initial_map)),
             rate_samples: Arc::new(RwLock::new(HashMap::new())),
@@ -182,7 +205,16 @@ impl FileTransferEngine {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Clear all completed transfers from memory and persisted storage.
+    /// 目录设置仅作用于新接收任务，正在写入的临时文件继续使用原路径。
+    pub fn set_download_dir(&self, path: PathBuf) {
+        *self.download_dir.write().unwrap() = path;
+    }
+
+    pub(crate) fn download_dir(&self) -> PathBuf {
+        self.download_dir.read().unwrap().clone()
+    }
+
+    /// 清除内存与持久化存储中的所有已完成或已失败传输记录。
     pub fn clear_transfers(&self) {
         self.active_progress
             .write()
@@ -192,7 +224,7 @@ impl FileTransferEngine {
         self.save_persisted_transfers();
     }
 
-    /// Prepare to receive a new inbound file transfer based on metadata request.
+    /// 根据元数据请求准备接收新的入站文件传输。
     pub fn accept_inbound(
         &self,
         meta: FileTransferMetaRequest,
@@ -210,8 +242,10 @@ impl FileTransferEngine {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("received_file");
-        let target_path = self.download_dir.join(safe_name);
-        let temp_path = self.download_dir.join(format!("{}.part", meta.transfer_id));
+        let download_dir = self.download_dir();
+        std::fs::create_dir_all(&download_dir)?;
+        let target_path = unique_destination_path(&download_dir.join(safe_name));
+        let temp_path = download_dir.join(format!("{}.part", meta.transfer_id));
 
         let file = File::create(&temp_path).context("Failed to create temporary download file")?;
         file.set_len(meta.file_size as u64)
@@ -260,11 +294,11 @@ impl FileTransferEngine {
             .unwrap()
             .insert(transfer_id.clone(), progress);
 
-        // Accept and propose listen port (0 for in-band socket reuse, or dynamic port)
+        // 同意接收并给出监听端口（0 表示复用带内通道或由动态端口承接）。
         Ok(FileTransferMetaResponse::accept(transfer_id, 0))
     }
 
-    /// Process an individual received chunk packet.
+    /// 处理收到的单个分块数据包。
     pub fn process_chunk(&self, chunk: FileChunkPacket) -> Result<FileChunkAck> {
         let mut transfers = self.inbound_transfers.write().unwrap();
         let inbound = match transfers.get_mut(&chunk.transfer_id) {
@@ -375,7 +409,7 @@ impl FileTransferEngine {
         })
     }
 
-    /// Get current progress of all active transfers.
+    /// 查询指定传输的当前进度。
     pub fn get_progress(&self, transfer_id: &str) -> Option<TransferProgress> {
         self.active_progress
             .read()
@@ -384,7 +418,7 @@ impl FileTransferEngine {
             .cloned()
     }
 
-    /// List all tracked active and completed transfers, newest first (active prioritized).
+    /// 列出所有跟踪中的活跃与已结束传输记录，进行中优先，同级按时间倒序。
     pub fn list_transfers(&self) -> Vec<TransferProgress> {
         let mut list: Vec<TransferProgress> = self
             .active_progress
@@ -403,7 +437,7 @@ impl FileTransferEngine {
         list
     }
 
-    /// Record or update an inbound/outbound transfer reported by helper or Continuity Channel.
+    /// 记录或更新由辅助进程或 Continuity 通道上报的入站/出站传输进度。
     pub fn report_external_progress(
         &self,
         transfer_id: &str,
@@ -416,10 +450,11 @@ impl FileTransferEngine {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
+        let mut map = self.active_progress.write().unwrap();
+        // 与取消删除记录序列化：先取得进度锁再复核取消集合，避免迟到进度重新插入。
         if self.is_cancelled(transfer_id) {
             return;
         }
-        let mut map = self.active_progress.write().unwrap();
         let entry = map
             .entry(transfer_id.to_string())
             .or_insert_with(|| TransferProgress {
@@ -507,7 +542,7 @@ impl FileTransferEngine {
         active.insert(meta.transfer_id.clone(), progress);
     }
 
-    /// Attach peer device name, transport channel label, and local file path to a tracked transfer.
+    /// 为已跟踪传输补充对端设备名、传输通道标签与本地文件路径。
     pub fn set_transfer_context(
         &self,
         transfer_id: &str,
@@ -533,7 +568,7 @@ impl FileTransferEngine {
         }
     }
 
-    /// Update progress for an active outbound transfer.
+    /// 更新进行中的出站传输进度。
     pub fn update_outbound_progress(
         &self,
         transfer_id: &str,
@@ -559,7 +594,7 @@ impl FileTransferEngine {
         }
     }
 
-    /// Remove an aborted/failed transfer entry.
+    /// 移除已中止或失败的传输进度条目。
     pub fn remove_progress(&self, transfer_id: &str) {
         self.active_progress.write().unwrap().remove(transfer_id);
         self.rate_samples.write().unwrap().remove(transfer_id);
@@ -607,22 +642,21 @@ impl FileTransferEngine {
 
     /// 标记传输被用户取消：记录立刻从列表消失，收发循环在下一个分块边界退出。
     ///
-    /// 取消标记放在 [`super::protocol`] 的进程级集合里，`channel_rpc` 的入站路径
-    /// 才能读到同一个状态（见 `mishare_transfer_cancelled`）。
+    /// 所有入站、出站与数据线程共享本传输引擎的取消状态，其他实例同名任务不受影响。
     pub fn request_cancel(&self, transfer_id: &str) {
-        super::protocol::request_mishare_cancel(transfer_id);
+        self.cancelled_transfers.lock().unwrap_or_else(|e| e.into_inner()).insert(transfer_id.into());
         self.remove_progress(transfer_id);
         self.abort_inbound(transfer_id);
     }
 
     /// 该传输是否已被用户取消。
     pub fn is_cancelled(&self, transfer_id: &str) -> bool {
-        super::protocol::mishare_transfer_cancelled(transfer_id)
+        self.cancelled_transfers.lock().unwrap_or_else(|e| e.into_inner()).contains(transfer_id)
     }
 
     /// 传输结束后清掉取消标记，避免同一 id 复用时误判。
     pub fn clear_cancel(&self, transfer_id: &str) {
-        super::protocol::clear_mishare_cancel(transfer_id);
+        self.cancelled_transfers.lock().unwrap_or_else(|e| e.into_inner()).remove(transfer_id);
     }
 
     /// 删除单条记录（含已落盘的已完成记录）。
@@ -642,13 +676,16 @@ impl FileTransferEngine {
     }
 }
 
-/// Generate unique destination path by appending index if file exists.
+/// 若目标路径已存在，则在文件名后追加递增序号生成唯一路径。
 pub fn unique_destination_path(target: &Path) -> PathBuf {
     if !target.exists() {
         return target.to_path_buf();
     }
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let stem = target
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
     let ext = target.extension().and_then(|e| e.to_str()).unwrap_or("");
     for idx in 1..10000 {
         let candidate_name = if ext.is_empty() {
@@ -697,20 +734,7 @@ pub(crate) fn format_bytes_human(bytes: i64) -> String {
     }
 }
 
-/// 从流中尽量填满 `buf`（自动循环拼接 `BufReader` 跨缓冲边界产生的短读），
-/// 仅在到达 EOF 时返回短于 `buf.len()` 的字节数（已无数据时返回 `0`）。
-pub(crate) fn read_full_chunk<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(filled)
-}
+pub(crate) use interconnect_core::sdk::protocol::channel_rpc::read_full_chunk;
 
 impl InterconnectService for FileTransferEngine {
     fn service_name(&self) -> &'static str {
@@ -727,28 +751,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn read_full_chunk_fills_exact_blocks_across_buf_reader_boundaries() {
-        let payload: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
-        // 使用无法被 64_592 整除的内部缓冲容量（65_536 B），验证不会在流中产生短分块。
-        let mut reader = std::io::BufReader::with_capacity(65_536, std::io::Cursor::new(&payload));
-        let mut chunk_buf = vec![0u8; 64_592];
-        let mut reassembled = Vec::with_capacity(payload.len());
-        let mut chunk_lengths = Vec::new();
-        loop {
-            let n = read_full_chunk(&mut reader, &mut chunk_buf).unwrap();
-            if n == 0 {
-                break;
-            }
-            chunk_lengths.push(n);
-            reassembled.extend_from_slice(&chunk_buf[..n]);
-        }
-        assert_eq!(chunk_lengths, vec![64_592, 64_592, 64_592, 6_224]);
-        assert_eq!(reassembled, payload);
-    }
-
-    #[test]
     fn cancelled_transfer_ignores_late_progress() {
-        let engine = FileTransferEngine::new(std::env::temp_dir());
+        let engine = FileTransferEngine::new(
+            std::env::temp_dir(),
+            &std::env::temp_dir().join(format!("mishare-fixture-{}", uuid::Uuid::new_v4())),
+        );
         let transfer_id = "test-cancelled-transfer";
         engine.request_cancel(transfer_id);
         // 取消后仍被 channel 路径继续上报的进度：不能再把记录插回列表，
@@ -763,7 +770,10 @@ mod tests {
 
     #[test]
     fn external_progress_exposes_speed() {
-        let engine = FileTransferEngine::new(std::env::temp_dir());
+        let engine = FileTransferEngine::new(
+            std::env::temp_dir(),
+            &std::env::temp_dir().join(format!("mishare-fixture-{}", uuid::Uuid::new_v4())),
+        );
         let transfer_id = "test-speed-transfer";
         engine.report_external_progress(transfer_id, "movie.mp4", 0, 4_000_000, false);
         assert_eq!(engine.get_progress(transfer_id).unwrap().speed_bps, 0);
@@ -778,18 +788,9 @@ mod tests {
 
     #[test]
     fn interrupted_inbound_transfer_is_recorded_as_failure() {
-        // 把数据目录重定向到临时目录，避免写脏用户真实的 mishare_transfers.json。
-        let temp_root = std::env::temp_dir().join(format!(
-            "mishare-engine-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::create_dir_all(temp_root.join("XiaomiInterconnect"));
-        let _ = std::fs::create_dir_all(temp_root.join("clipboard-sync"));
-        let previous_local_app_data = std::env::var_os("LOCALAPPDATA");
-        let previous_xdg_data_home = std::env::var_os("XDG_DATA_HOME");
-        std::env::set_var("LOCALAPPDATA", &temp_root);
-        std::env::set_var("XDG_DATA_HOME", &temp_root);
-        let engine = FileTransferEngine::new(&temp_root);
+        let temp_root =
+            std::env::temp_dir().join(format!("mishare-fixture-{}", uuid::Uuid::new_v4()));
+        let engine = FileTransferEngine::new(&temp_root, &temp_root);
         engine.report_external_failure(
             "inbound-interrupted",
             "movie.mp4",
@@ -798,26 +799,22 @@ mod tests {
             "对方取消发送，传输未完成",
         );
 
-        let progress = engine.get_progress("inbound-interrupted").expect("record kept");
+        let progress = engine
+            .get_progress("inbound-interrupted")
+            .expect("record kept");
         assert!(progress.failed);
         assert!(!progress.is_complete);
         assert_eq!(progress.error_message, "对方取消发送，传输未完成");
         assert_eq!(progress.transferred_bytes, 1024);
 
-        let persisted = std::fs::read_to_string(
-            crate::paths::default_data_directory().join("mishare_transfers.json"),
-        )
-        .expect("failure persisted");
+        let persisted = std::fs::read_to_string(temp_root.join("mishare_transfers.json"))
+            .expect("failure persisted");
         assert!(persisted.contains("inbound-interrupted"));
+        let other = FileTransferEngine::new(&temp_root, &temp_root.join("other-data"));
+        assert!(other.get_progress("inbound-interrupted").is_none());
+        let reopened = FileTransferEngine::new(&temp_root, &temp_root);
+        assert!(reopened.get_progress("inbound-interrupted").is_some());
 
-        match previous_local_app_data {
-            Some(value) => std::env::set_var("LOCALAPPDATA", value),
-            None => std::env::remove_var("LOCALAPPDATA"),
-        }
-        match previous_xdg_data_home {
-            Some(value) => std::env::set_var("XDG_DATA_HOME", value),
-            None => std::env::remove_var("XDG_DATA_HOME"),
-        }
         let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

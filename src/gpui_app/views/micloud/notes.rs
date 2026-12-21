@@ -1,39 +1,236 @@
 //! 小米云笔记视图（双栏列表、多行正文编辑与文件夹分类浮层）。
 
 use gpui::{
-    BoxShadow, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, StyledImage, deferred, div, img, point, prelude::*, px,
-    rgba,
+    Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, StyledImage, deferred, div, img, prelude::*, px,
 };
 
-use super::{
-    format_official_editor_meta, format_official_note_list_date, icon_svg,
-    open_url_in_system_browser,
-};
-use crate::gpui_app::backend::CloudNoteView;
+use super::render_cloud_error_banner;
+use super::{format_official_editor_meta, format_official_note_list_date, icon_svg};
+use crate::gpui_app::backend::{CloudNoteView, DaemonClient};
+use crate::gpui_app::components::reset_scroll;
 use crate::gpui_app::components::{
-    ButtonSize, ButtonVariant, WindowDragExt, ui_button, ui_icon_button,
+    ButtonSize, ButtonVariant, HEADER_HEIGHT_PX, WIN_CONTROLS_SAFE_RIGHT_PX, WindowDragExt,
+    render_popover_menu_row, ui_button, ui_icon_button, ui_popover_backdrop, ui_popover_surface,
 };
+use crate::gpui_app::store::Confirmable;
+use crate::gpui_app::store::{ConfirmGuard, ViewServices};
+use crate::gpui_app::text_input::{TextInput, TextInputEvent};
 use crate::gpui_app::theme::ThemePalette;
-use crate::gpui_app::workspace::{
-    InterconnectWorkspace, SidebarNavItem, scroll_view, sidebar_icon,
-};
+use crate::gpui_app::views::page::{PageEvent, WorkspacePage, impl_page_services};
+use crate::gpui_app::{assets::sidebar_icon, components::scroll_view, workspace::SidebarNavItem};
+use gpui::{Entity, Focusable, Render, Window};
 
-impl InterconnectWorkspace {
+mod actions;
+
+pub(crate) struct CloudNotesView {
+    services: ViewServices,
+    confirm: ConfirmGuard,
+    account_generation: u64,
+    active: bool,
+    selected_note_folder_id: Option<String>,
+    selected_note_id: Option<String>,
+    note_editor_base: Option<CloudNoteView>,
+    note_load_generation: u64,
+    note_title_input: Entity<TextInput>,
+    note_body_input: Entity<TextInput>,
+    note_folder_input: Entity<TextInput>,
+    note_search_input: Entity<TextInput>,
+    note_saving: bool,
+    // 仅表示离开页面后尚待调度的保存任务，不表示编辑内容是否有变化。
+    auto_save_pending: bool,
+    note_trash_mode: bool,
+    note_scope_menu_open: bool,
+    show_old_notes_notice: bool,
+    note_sort_by_create: bool,
+}
+
+impl_page_services!(CloudNotesView);
+
+impl CloudNotesView {
+    pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
+        let note_search_input =
+            cx.new(|cx| TextInput::new(cx, "搜索笔记", false).with_tab_index(10));
+        let note_title_input = cx.new(|cx| {
+            TextInput::new(cx, "未命名笔记", false)
+                .with_tab_index(11)
+                .with_read_only(true)
+        });
+        let note_body_input = cx.new(|cx| {
+            TextInput::new(cx, "在此输入笔记内容（支持回车换行）…", false)
+                .with_multiline(true)
+                .with_tab_index(12)
+                .with_read_only(true)
+        });
+        let note_folder_input =
+            cx.new(|cx| TextInput::new(cx, "请输入文件夹名称", false).with_tab_index(13));
+        cx.subscribe(&note_search_input, |_, _, _: &TextInputEvent, cx| {
+            reset_scroll("official-note-list-scroll");
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(
+            &note_title_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Changed(_) => cx.notify(),
+                TextInputEvent::Submitted(_) => this.save_current_cloud_note(cx),
+            },
+        )
+        .detach();
+        cx.subscribe(&note_body_input, |_, _, event: &TextInputEvent, cx| {
+            if matches!(event, TextInputEvent::Changed(_)) {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&note_folder_input, |this, _, event: &TextInputEvent, cx| {
+            if matches!(event, TextInputEvent::Submitted(_)) {
+                this.create_cloud_note_folder(cx);
+            }
+        })
+        .detach();
+        let account_generation = services.cloud.read(cx).account_generation();
+        cx.observe(&services.cloud, |this, cloud, cx| {
+            let generation = cloud.read(cx).account_generation();
+            if this.account_generation != generation {
+                this.account_generation = generation;
+                this.reset_account(cx);
+            }
+            if this.active
+                && !cloud.read(cx).syncing()
+                && this.selected_note_id.is_none()
+                && !this.note_trash_mode
+            {
+                this.select_first_note(cx);
+            }
+            this.auto_save_dirty_note_in_background(cx);
+            cx.notify();
+        })
+        .detach();
+        Self {
+            services,
+            confirm: Default::default(),
+            account_generation,
+            active: false,
+            selected_note_folder_id: None,
+            selected_note_id: None,
+            note_editor_base: None,
+            note_load_generation: 0,
+            note_title_input,
+            note_body_input,
+            note_folder_input,
+            note_search_input,
+            note_saving: false,
+            auto_save_pending: false,
+            note_trash_mode: false,
+            note_scope_menu_open: false,
+            show_old_notes_notice: false,
+            note_sort_by_create: false,
+        }
+    }
+
+    fn reset_account(&mut self, cx: &mut Context<Self>) {
+        self.selected_note_id = None;
+        self.selected_note_folder_id = None;
+        self.note_editor_base = None;
+        self.note_load_generation = self.note_load_generation.wrapping_add(1);
+        self.note_saving = false;
+        self.auto_save_pending = false;
+        self.note_trash_mode = false;
+        self.note_scope_menu_open = false;
+        self.confirm.clear();
+        self.set_note_inputs_programmatically(String::new(), String::new(), true, cx);
+        self.note_search_input.update(cx, |i, cx| i.clear(cx));
+        self.note_folder_input.update(cx, |i, cx| i.clear(cx));
+    }
+
+    fn select_first_note(&mut self, cx: &mut Context<Self>) {
+        let first = self
+            .cloud_snapshot(cx)
+            .notes
+            .first()
+            .map(|note| note.sync_id.clone());
+        if first.is_some() {
+            self.select_cloud_note(first, cx);
+        }
+    }
+}
+
+impl WorkspacePage for CloudNotesView {
+    fn on_activate(&mut self, cx: &mut Context<Self>) {
+        self.active = true;
+        self.auto_save_pending = false;
+        if self.cloud_snapshot(cx).synced_at_ms == 0 {
+            self.sync_cloud_all(cx);
+        }
+        if self.selected_note_id.is_none() && !self.note_trash_mode {
+            self.select_first_note(cx);
+        }
+    }
+    fn on_deactivate(&mut self, cx: &mut Context<Self>) {
+        self.active = false;
+        self.auto_save_pending = self.is_dirty(cx);
+        self.auto_save_dirty_note_in_background(cx);
+        self.close_popovers(cx);
+        self.clear_confirmation(cx);
+    }
+    fn has_open_popover(&self) -> bool {
+        self.note_scope_menu_open
+    }
+    fn close_popovers(&mut self, cx: &mut Context<Self>) {
+        if self.note_scope_menu_open {
+            self.note_scope_menu_open = false;
+            self.clear_confirmation(cx);
+            cx.notify();
+        }
+    }
+    fn handle_escape(&mut self, _: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.has_open_popover() {
+            self.close_popovers(cx);
+            return true;
+        }
+        if !self.note_search_input.read(cx).text().is_empty() {
+            self.note_search_input.update(cx, |i, cx| i.clear(cx));
+            cx.notify();
+            return true;
+        }
+        false
+    }
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        window.focus(&self.note_search_input.read(cx).focus_handle(cx), cx);
+        true
+    }
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.sync_cloud_all(cx);
+    }
+}
+
+impl Render for CloudNotesView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::resolve(
+            crate::gpui_app::theme::current_theme_mode(),
+            window.appearance(),
+        );
+        self.render_cloud_notes_view(palette, f32::from(window.bounds().size.width), cx)
+    }
+}
+
+impl CloudNotesView {
     pub(crate) fn render_cloud_notes_view(
         &self,
         palette: ThemePalette,
+        window_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let in_trash = self.note_trash_mode;
         let selected_folder = self.selected_note_folder_id.as_deref();
         let search_q = self.note_search_input.read(cx).text().trim().to_lowercase();
-        let compact_toolbar = self.window_width < 920.0;
+        let compact_toolbar = window_width < 920.0;
 
         let mut notes_list: Vec<CloudNoteView> = if in_trash {
-            self.cloud_snapshot.deleted_notes.clone()
+            self.cloud_snapshot(cx).deleted_notes.clone()
         } else {
-            self.cloud_snapshot
+            self.cloud_snapshot(cx)
                 .notes
                 .iter()
                 .filter(|n| match selected_folder {
@@ -68,16 +265,14 @@ impl InterconnectWorkspace {
             }
         }
 
+        let snapshot = self.cloud_snapshot(cx);
         let active_note = self.selected_note_id.as_ref().and_then(|id| {
             if id == "__new__" {
                 None
             } else if in_trash {
-                self.cloud_snapshot
-                    .deleted_notes
-                    .iter()
-                    .find(|n| &n.sync_id == id)
+                snapshot.deleted_notes.iter().find(|n| &n.sync_id == id)
             } else {
-                self.cloud_snapshot.notes.iter().find(|n| &n.sync_id == id)
+                snapshot.notes.iter().find(|n| &n.sync_id == id)
             }
         });
 
@@ -87,7 +282,7 @@ impl InterconnectWorkspace {
             if fid == "0" {
                 "未分类".to_string()
             } else {
-                self.cloud_snapshot
+                self.cloud_snapshot(cx)
                     .note_folders
                     .iter()
                     .find(|f| f.sync_id == fid)
@@ -115,23 +310,23 @@ impl InterconnectWorkspace {
             .bg(palette.bg_canvas)
             .flex()
             .flex_row()
-            // 左栏：240px 笔记列表面板
+            // 左栏：220px 笔记列表面板
             .child(
                 div()
                     .relative()
-                    .w(px(240.0))
+                    .w(px(220.0))
                     .flex_shrink_0()
                     .h_full()
                     .bg(palette.bg_canvas)
                     .border_r_1()
-                    .border_color(palette.border)
+                    .border_color(palette.row_divider)
                     .flex()
                     .flex_col()
                     // 1. 顶部分类菜单触发器 + 待办快捷切换
                     .child(
                         div()
                             .w_full()
-                            .h(px(46.0))
+                            .h(px(HEADER_HEIGHT_PX))
                             .px_3()
                             .flex()
                             .items_center()
@@ -157,9 +352,9 @@ impl InterconnectWorkspace {
                                     .gap_1()
                                     .child(
                                         div()
-                                            .max_w(px(124.0))
+                                            .max_w(px(110.0))
                                             .truncate()
-                                            .text_size(px(15.5))
+                                            .text_size(px(15.0))
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(palette.text_primary)
                                             .child(scope_label),
@@ -187,18 +382,19 @@ impl InterconnectWorkspace {
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation()
                                         })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.select_sidebar_item(
-                                                SidebarNavItem::CloudTodos,
-                                                cx,
-                                            );
-                                        })),
+                                        .on_click(
+                                            cx.listener(|_, _, _, cx| {
+                                                cx.emit(PageEvent::Navigate(
+                                                    SidebarNavItem::CloudTodos,
+                                                ));
+                                            }),
+                                        ),
                                     )
                                     .child(
                                         ui_icon_button(
                                             "note-sync-btn",
                                             "icons/refresh.svg",
-                                            if self.cloud_syncing {
+                                            if self.cloud_syncing(cx) {
                                                 palette.accent
                                             } else {
                                                 palette.text_secondary
@@ -208,9 +404,11 @@ impl InterconnectWorkspace {
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation()
                                         })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.sync_cloud_all(cx);
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.sync_cloud_all(cx);
+                                            }),
+                                        ),
                                     ),
                             ),
                     )
@@ -261,18 +459,20 @@ impl InterconnectWorkspace {
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.note_sort_by_create = !this.note_sort_by_create;
-                                        this.show_toast(
-                                            if this.note_sort_by_create {
-                                                "已切换为按创建时间排序"
-                                            } else {
-                                                "已切换为按修改时间排序"
-                                            },
-                                            cx,
-                                        );
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.note_sort_by_create = !this.note_sort_by_create;
+                                            this.show_toast(
+                                                if this.note_sort_by_create {
+                                                    "已切换为按创建时间排序"
+                                                } else {
+                                                    "已切换为按修改时间排序"
+                                                },
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                                 .child(
                                     ui_icon_button(
@@ -285,91 +485,89 @@ impl InterconnectWorkspace {
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.note_scope_menu_open = false;
-                                        this.select_cloud_note(Some("__new__".to_string()), cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.note_scope_menu_open = false;
+                                            this.select_cloud_note(Some("__new__".to_string()), cx);
+                                        },
+                                    )),
                                 )
                             }),
                     )
                     // 3. 同步异常横幅（如有）
                     .when_some(
-                        self.render_cloud_error_banner("note-err", palette, cx),
+                        render_cloud_error_banner(&self.services, "note-err", palette, cx),
                         |col, banner| col.child(div().px_3().pb_2().child(banner)),
                     )
-                    // 4. 旧版笔记网页入口提示卡
+                    // 4. 旧版笔记网页入口提示条
                     .when(self.show_old_notes_notice, |col| {
                         col.child(
-                            div()
-                                .px_3()
-                                .pb_2()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .p_3()
-                                        .rounded(px(12.0))
-                                        .bg(palette.surface_subtle)
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_0p5()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(12.0))
-                                                        .text_color(palette.text_secondary)
-                                                        .child("旧版笔记暂不支持应用内查看，"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id("old-notes-web-link")
-                                                        .cursor_pointer()
-                                                        .text_size(px(12.0))
-                                                        .text_color(palette.accent)
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            |_, _, cx| cx.stop_propagation(),
-                                                        )
-                                                        .on_click(|_, _, _| {
-                                                            open_url_in_system_browser(
-                                                                "https://i.mi.com/note/h5",
-                                                            );
-                                                        })
-                                                        .child("前往网页查看"),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("old-notes-notice-close")
-                                                .w(px(18.0))
-                                                .h(px(18.0))
-                                                .flex_shrink_0()
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    |_, _, cx| cx.stop_propagation(),
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.show_old_notes_notice = false;
-                                                    cx.notify();
-                                                }))
-                                                .child(
-                                                    img(close_icon)
-                                                        .w(px(13.0))
-                                                        .h(px(13.0))
-                                                        .object_fit(gpui::ObjectFit::Contain),
-                                                ),
-                                        ),
-                                ),
+                            div().px_3().pb_1p5().child(
+                                div()
+                                    .w_full()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(palette.surface_subtle)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(palette.text_secondary)
+                                                    .child("旧版笔记 ·"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("old-notes-web-link")
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.5))
+                                                    .text_color(palette.accent)
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation()
+                                                    })
+                                                    .on_click(|_, _, _| {
+                                                        DaemonClient::open_external_url(
+                                                            "https://i.mi.com/note/h5",
+                                                        );
+                                                    })
+                                                    .child("网页查看"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("old-notes-notice-close")
+                                            .w(px(16.0))
+                                            .h(px(16.0))
+                                            .flex_shrink_0()
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_old_notes_notice = false;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                img(close_icon)
+                                                    .w(px(12.0))
+                                                    .h(px(12.0))
+                                                    .object_fit(gpui::ObjectFit::Contain),
+                                            ),
+                                    ),
+                            ),
                         )
                     })
                     // 5. 笔记列表
@@ -398,7 +596,7 @@ impl InterconnectWorkspace {
                                                 .text_color(palette.text_muted)
                                                 .child(if !search_q.is_empty() {
                                                     "没有符合的笔记"
-                                                } else if self.cloud_syncing {
+                                                } else if self.cloud_syncing(cx) {
                                                     "正在同步云笔记…"
                                                 } else {
                                                     "暂无笔记"
@@ -423,20 +621,21 @@ impl InterconnectWorkspace {
                                                 .unwrap_or("无附加内容")
                                                 .to_string()
                                         };
-                                        let date_str = format_official_note_list_date(if in_trash {
-                                            note.deleted_at
-                                        } else if self.note_sort_by_create {
-                                            note.create_date
-                                        } else {
-                                            note.modify_date
-                                        });
+                                        let date_str =
+                                            format_official_note_list_date(if in_trash {
+                                                note.deleted_at
+                                            } else if self.note_sort_by_create {
+                                                note.create_date
+                                            } else {
+                                                note.modify_date
+                                            });
 
                                         div()
                                             .id(("fon-note-item", idx))
                                             .w_full()
-                                            .px_3p5()
-                                            .py_3()
-                                            .rounded(px(10.0))
+                                            .px_3()
+                                            .py_2()
+                                            .rounded(px(8.0))
                                             .bg(if is_sel {
                                                 palette.surface_subtle
                                             } else {
@@ -463,41 +662,29 @@ impl InterconnectWorkspace {
                                             .child(
                                                 div()
                                                     .w_full()
-                                                    .truncate()
-                                                    .text_size(px(14.5))
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(palette.text_primary)
-                                                    .child(display_title),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .truncate()
-                                                    .text_size(px(13.0))
-                                                    .text_color(palette.text_secondary)
-                                                    .child(display_sub),
-                                            )
-                                            .child(
-                                                div()
-                                                    .pt_0p5()
-                                                    .w_full()
                                                     .flex()
                                                     .items_center()
+                                                    .justify_between()
                                                     .gap_1p5()
                                                     .child(
                                                         div()
-                                                            .text_size(px(12.0))
-                                                            .text_color(palette.text_muted)
-                                                            .child(date_str),
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(px(13.5))
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(palette.text_primary)
+                                                            .child(display_title),
                                                     )
                                                     .when(note.sticky_time > 0, |row| {
                                                         row.child(
                                                             div()
+                                                                .flex_shrink_0()
                                                                 .px_1p5()
                                                                 .py(px(1.0))
                                                                 .rounded(px(4.0))
                                                                 .bg(palette.warning_bg)
-                                                                .text_size(px(10.5))
+                                                                .text_size(px(10.0))
                                                                 .font_weight(
                                                                     gpui::FontWeight::SEMIBOLD,
                                                                 )
@@ -505,6 +692,14 @@ impl InterconnectWorkspace {
                                                                 .child("置顶"),
                                                         )
                                                     }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .truncate()
+                                                    .text_size(px(12.0))
+                                                    .text_color(palette.text_muted)
+                                                    .child(format!("{date_str}  ·  {display_sub}")),
                                             )
                                     })),
                             )),
@@ -522,117 +717,99 @@ impl InterconnectWorkspace {
                     .child(
                         div()
                             .w_full()
-                            .h(px(46.0))
-                            .pl(if compact_toolbar { px(14.0) } else { px(24.0) })
-                            .pr(px(136.0))
+                            .h(px(HEADER_HEIGHT_PX))
+                            .pl(if compact_toolbar { px(16.0) } else { px(24.0) })
+                            .pr(px(WIN_CONTROLS_SAFE_RIGHT_PX))
                             .flex()
                             .items_center()
-                            .justify_between()
+                            .justify_end()
                             .gap_2()
                             .overflow_hidden()
                             .window_drag_area()
                             .when(!in_trash, |bar| {
-                                let md_tools: &[(&'static str, &'static str, &'static str)] =
-                                    if compact_toolbar {
-                                        &[
-                                            ("ntb-h1", "H1", "# "),
-                                            ("ntb-b", "B", "**粗体**"),
-                                            ("ntb-todo", "待办", "- [ ] "),
-                                            ("ntb-ul", "列表", "- "),
-                                        ]
-                                    } else {
-                                        &[
-                                            ("ntb-h1", "H1", "# "),
-                                            ("ntb-h2", "H2", "## "),
-                                            ("ntb-b", "B", "**粗体**"),
-                                            ("ntb-i", "I", "*斜体*"),
-                                            ("ntb-todo", "☑", "- [ ] "),
-                                            ("ntb-ul", "≡", "- "),
-                                            ("ntb-hr", "—", "\n---\n"),
-                                        ]
-                                    };
                                 let save_label = if self.note_saving {
                                     "保存中…"
-                                } else if self.note_dirty {
+                                } else if self.is_dirty(cx) {
                                     "保存 *"
                                 } else {
                                     "保存"
                                 };
-                                let save_variant = if self.note_dirty {
+                                let save_variant = if self.is_dirty(cx) {
                                     ButtonVariant::Primary
                                 } else {
                                     ButtonVariant::Subtle
                                 };
-                                bar.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_0p5()
-                                        .children(md_tools.iter().copied().map(
-                                            |(id, icon_txt, md)| {
-                                                ui_button(
-                                                    id,
-                                                    icon_txt,
-                                                    ButtonVariant::Ghost,
-                                                    ButtonSize::Sm,
-                                                    palette,
-                                                )
-                                                .px_2()
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation()
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.append_cloud_note_markdown(md, cx);
-                                                }))
-                                            },
-                                        )),
-                                )
-                                .child({
-                                    let grp = div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
+                                let mut grp = div()
+                                    .flex_shrink_0()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        ui_button(
+                                            "ntb-save-icon",
+                                            save_label,
+                                            save_variant,
+                                            ButtonSize::Sm,
+                                            palette,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.save_current_cloud_note(cx);
+                                            }),
+                                        ),
+                                    );
+                                if let Some(n) = active_note.cloned() {
+                                    let sid = n.sync_id.clone();
+                                    let stag = n.sync_tag.clone();
+                                    let reload_confirming =
+                                        self.confirm.as_deref() == Some("note_reload_discard");
+                                    grp = grp
+                                        .child(if reload_confirming {
                                             ui_button(
-                                                "ntb-save-icon",
-                                                save_label,
-                                                save_variant,
+                                                "ntb-reload",
+                                                "确认放弃草稿",
+                                                ButtonVariant::DangerTint,
                                                 ButtonSize::Sm,
                                                 palette,
                                             )
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation()
-                                            })
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.save_current_cloud_note(cx);
-                                            })),
-                                        );
-                                    if let Some(n) = active_note.cloned() {
-                                        let sid = n.sync_id.clone();
-                                        let stag = n.sync_tag.clone();
-                                        grp.child(
+                                                this.reload_current_cloud_note(cx);
+                                            }))
+                                            .into_any_element()
+                                        } else {
+                                            ui_icon_button(
+                                                "ntb-reload",
+                                                "icons/refresh.svg",
+                                                palette.text_secondary,
+                                                palette,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.reload_current_cloud_note(cx);
+                                            }))
+                                            .into_any_element()
+                                        })
+                                        .child(
                                             ui_icon_button(
                                                 "ntb-delete-icon",
                                                 "icons/trash.svg",
                                                 palette.text_secondary,
                                                 palette,
                                             )
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation()
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.delete_cloud_note(
-                                                    sid.clone(),
-                                                    stag.clone(),
-                                                    cx,
-                                                );
-                                            })),
-                                        )
-                                    } else {
-                                        grp
-                                    }
-                                })
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.delete_cloud_note(
+                                                        sid.clone(),
+                                                        stag.clone(),
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        );
+                                }
+                                bar.child(grp)
                             })
                             .when(in_trash, |bar| {
                                 if let Some(n) = active_note.cloned() {
@@ -641,9 +818,13 @@ impl InterconnectWorkspace {
                                     let purge_tag = n.sync_tag.clone();
                                     let confirm_key = format!("note_purge:{purge_id}");
                                     let confirming =
-                                        self.confirm_token.as_deref() == Some(confirm_key.as_str());
+                                        self.confirm.as_deref() == Some(confirm_key.as_str());
                                     bar.child(
                                         div()
+                                            .flex_shrink_0()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
                                             .flex()
                                             .items_center()
                                             .gap_1p5()
@@ -655,9 +836,6 @@ impl InterconnectWorkspace {
                                                     ButtonSize::Sm,
                                                     palette,
                                                 )
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation()
-                                                })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.restore_cloud_note(rec_id.clone(), cx);
                                                 })),
@@ -674,9 +852,6 @@ impl InterconnectWorkspace {
                                                     ButtonSize::Sm,
                                                     palette,
                                                 )
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation()
-                                                })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if this.request_confirm(confirm_key.clone(), cx)
                                                     {
@@ -733,19 +908,6 @@ impl InterconnectWorkspace {
                                                         modify_ts, char_count,
                                                     )),
                                             )
-                                            .when(self.note_dirty && !in_trash, |row| {
-                                                row.child(
-                                                    div()
-                                                        .px_2()
-                                                        .py(px(1.0))
-                                                        .rounded_full()
-                                                        .bg(palette.accent_bg)
-                                                        .text_size(px(11.0))
-                                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                                        .text_color(palette.accent)
-                                                        .child("未保存修改 (Ctrl+S)"),
-                                                )
-                                            })
                                             .when(in_trash, |row| {
                                                 row.child(
                                                     div()
@@ -782,89 +944,61 @@ impl InterconnectWorkspace {
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let weak = cx.weak_entity();
         deferred(
-            div()
-                .id("note-scope-backdrop")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.close_scope_popovers(cx);
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.close_scope_popovers(cx);
-                    }),
-                )
-                .on_scroll(|_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .child(
-                    div()
-                        .id("note-scope-popover")
-                        .occlude()
-                        .absolute()
-                        .top(px(50.0))
-                        .left(px(12.0))
-                        .w(px(232.0))
-                        .p_2p5()
-                        .rounded(px(16.0))
-                        .bg(palette.elevated_bg)
-                        .border_1()
-                        .border_color(palette.border)
-                        .shadow(vec![BoxShadow {
-                            color: rgba(0x00000024).into(),
-                            blur_radius: px(28.0),
-                            spread_radius: px(0.0),
-                            offset: point(px(0.0), px(8.0)),
-                            inset: false,
-                        }])
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                        .on_scroll(|_, _, cx| cx.stop_propagation())
-                        .flex()
-                        .flex_col()
+            ui_popover_backdrop("note-scope-backdrop", move |_, cx| {
+                let _ = weak.update(cx, |this, cx| this.close_popovers(cx));
+            })
+            .child(
+                ui_popover_surface("note-scope-popover", palette)
+                    .absolute()
+                    .top(px(46.0))
+                    .left(px(12.0))
+                    .w(px(220.0))
+                    .p_2p5()
+                    .rounded(px(16.0))
                         .gap_1()
-                        .child(self.render_popover_menu_row(
+                        .child(render_popover_menu_row(
                             "pop-scope-all",
                             "全部笔记",
-                            !self.note_trash_mode
-                                && self.selected_note_folder_id.is_none()
-                                && self.sidebar_nav == SidebarNavItem::CloudNotes,
+                            !self.note_trash_mode && self.selected_note_folder_id.is_none(),
                             palette,
                             cx.listener(|this, _, _, cx| {
+                                if !this.flush_dirty_note_if_needed(cx) {
+                                    return;
+                                }
                                 this.note_scope_menu_open = false;
                                 this.note_trash_mode = false;
                                 this.selected_note_folder_id = None;
-                                let next = this.cloud_snapshot.notes.first().map(|n| n.sync_id.clone());
-                                this.select_sidebar_item(SidebarNavItem::CloudNotes, cx);
+                                let next = this
+                                    .cloud_snapshot(cx)
+                                    .notes
+                                    .first()
+                                    .map(|n| n.sync_id.clone());
+                                reset_scroll("official-note-list-scroll");
                                 this.select_cloud_note(next, cx);
                             }),
                         ))
-                        .child(self.render_popover_menu_row(
+                        .child(render_popover_menu_row(
                             "pop-scope-uncat",
                             "未分类",
                             !self.note_trash_mode
-                                && self.selected_note_folder_id.as_deref() == Some("0")
-                                && self.sidebar_nav == SidebarNavItem::CloudNotes,
+                                && self.selected_note_folder_id.as_deref() == Some("0"),
                             palette,
                             cx.listener(|this, _, _, cx| {
+                                if !this.flush_dirty_note_if_needed(cx) {
+                                    return;
+                                }
                                 this.note_scope_menu_open = false;
                                 this.note_trash_mode = false;
                                 this.selected_note_folder_id = Some("0".to_string());
                                 let next = this
-                                    .cloud_snapshot
+                                    .cloud_snapshot(cx)
                                     .notes
                                     .iter()
                                     .find(|n| n.folder_id == "0")
                                     .map(|n| n.sync_id.clone());
-                                this.select_sidebar_item(SidebarNavItem::CloudNotes, cx);
+                                reset_scroll("official-note-list-scroll");
                                 this.select_cloud_note(next, cx);
                             }),
                         ))
@@ -878,7 +1012,7 @@ impl InterconnectWorkspace {
                                 .text_color(palette.text_muted)
                                 .child("我的文件夹"),
                         )
-                        .when(self.cloud_snapshot.note_folders.is_empty(), |pop| {
+                        .when(self.cloud_snapshot(cx).note_folders.is_empty(), |pop| {
                             pop.child(
                                 div()
                                     .px_3()
@@ -888,14 +1022,14 @@ impl InterconnectWorkspace {
                                     .child("暂无自定义文件夹"),
                             )
                         })
-                        .children(self.cloud_snapshot.note_folders.iter().enumerate().map(
+                        .children(self.cloud_snapshot(cx).note_folders.iter().enumerate().map(
                             |(idx, folder)| {
                                 let fid = folder.sync_id.clone();
                                 let del_fid = folder.sync_id.clone();
                                 let del_tag = folder.sync_tag.clone();
                                 let confirm_key = format!("folder_del:{del_fid}");
                                 let confirming =
-                                    self.confirm_token.as_deref() == Some(confirm_key.as_str());
+                                    self.confirm.as_deref() == Some(confirm_key.as_str());
                                 let active = !self.note_trash_mode
                                     && self.selected_note_folder_id.as_deref()
                                         == Some(folder.sync_id.as_str());
@@ -904,30 +1038,28 @@ impl InterconnectWorkspace {
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .child(
-                                        div().flex_1().min_w_0().child(self.render_popover_menu_row(
-                                            format!("pop-folder-{idx}"),
-                                            &folder.name,
-                                            active,
-                                            palette,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.note_scope_menu_open = false;
-                                                this.note_trash_mode = false;
-                                                this.selected_note_folder_id = Some(fid.clone());
-                                                let next = this
-                                                    .cloud_snapshot
-                                                    .notes
-                                                    .iter()
-                                                    .find(|n| n.folder_id == fid)
-                                                    .map(|n| n.sync_id.clone());
-                                                this.select_sidebar_item(
-                                                    SidebarNavItem::CloudNotes,
-                                                    cx,
-                                                );
-                                                this.select_cloud_note(next, cx);
-                                            }),
-                                        )),
-                                    )
+                                    .child(div().flex_1().min_w_0().child(render_popover_menu_row(
+                                        format!("pop-folder-{idx}"),
+                                        &folder.name,
+                                        active,
+                                        palette,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if !this.flush_dirty_note_if_needed(cx) {
+                                                return;
+                                            }
+                                            this.note_scope_menu_open = false;
+                                            this.note_trash_mode = false;
+                                            this.selected_note_folder_id = Some(fid.clone());
+                                            let next = this
+                                                .cloud_snapshot(cx)
+                                                .notes
+                                                .iter()
+                                                .find(|n| n.folder_id == fid)
+                                                .map(|n| n.sync_id.clone());
+                                            reset_scroll("official-note-list-scroll");
+                                            this.select_cloud_note(next, cx);
+                                        }),
+                                    )))
                                     .child(
                                         div()
                                             .id(("del-note-folder", idx))
@@ -982,38 +1114,32 @@ impl InterconnectWorkspace {
                                         ButtonSize::Sm,
                                         palette,
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.create_cloud_note_folder(cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.create_cloud_note_folder(cx);
+                                        },
+                                    )),
                                 ),
                         )
-                        .child(self.render_popover_menu_row(
+                        .child(render_popover_menu_row(
                             "pop-scope-trash",
                             "最近删除",
-                            self.note_trash_mode && self.sidebar_nav == SidebarNavItem::CloudNotes,
+                            self.note_trash_mode,
                             palette,
                             cx.listener(|this, _, _, cx| {
+                                if !this.flush_dirty_note_if_needed(cx) {
+                                    return;
+                                }
                                 this.note_scope_menu_open = false;
                                 this.note_trash_mode = true;
                                 this.selected_note_folder_id = None;
                                 let next = this
-                                    .cloud_snapshot
+                                    .cloud_snapshot(cx)
                                     .deleted_notes
                                     .first()
                                     .map(|n| n.sync_id.clone());
-                                this.select_sidebar_item(SidebarNavItem::CloudNotes, cx);
+                                reset_scroll("official-note-list-scroll");
                                 this.select_cloud_note(next, cx);
-                            }),
-                        ))
-                        .child(div().my_1().w_full().h(px(1.0)).bg(palette.border))
-                        .child(self.render_popover_menu_row(
-                            "pop-scope-todo",
-                            "待办",
-                            self.sidebar_nav == SidebarNavItem::CloudTodos,
-                            palette,
-                            cx.listener(|this, _, _, cx| {
-                                this.note_scope_menu_open = false;
-                                this.select_sidebar_item(SidebarNavItem::CloudTodos, cx);
                             }),
                         )),
                 ),

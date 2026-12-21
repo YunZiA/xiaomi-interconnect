@@ -1,26 +1,25 @@
-//! `通用`分页：开机自启动、一键外观主题切换与剪贴板历史保留策略。
+//! `通用`分页：开机自启动、外观主题、桌面提醒与剪贴板历史保留策略。
 
 use gpui::{
-    BoxShadow, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, deferred, div, point, prelude::*, px, rgba, svg,
-    transparent_black,
+    Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, deferred, div, prelude::*, px, svg, transparent_black,
 };
 
+use super::ControlCenterModal;
 use crate::gpui_app::backend::RETENTION_OPTIONS;
-use crate::gpui_app::components::{ButtonSize, ButtonVariant, ui_button, ui_grouped_card};
+use crate::gpui_app::components::{
+    SegmentedOption, SegmentedSize, ui_grouped_card, ui_popover_surface, ui_section_label,
+    ui_segmented_control, ui_switch_row,
+};
 use crate::gpui_app::theme::{ThemeMode, ThemePalette};
-use crate::gpui_app::workspace::InterconnectWorkspace;
 
-impl InterconnectWorkspace {
+impl ControlCenterModal {
     /// 渲染`通用`设置页。
     pub(super) fn render_control_tab_general(
         &self,
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let div_col = Self::control_row_divider(palette);
-        let clear_confirming = self.confirm_token.as_deref() == Some("ctrl_clear_clipboard");
-
         div()
             .w_full()
             .flex()
@@ -28,16 +27,16 @@ impl InterconnectWorkspace {
             .gap_3p5()
             .child(
                 ui_grouped_card(palette)
-                    .child(self.render_control_switch_row(
+                    .child(ui_switch_row(
                         "ctrl-autostart-switch",
                         "开机自启动",
-                        Some("登录桌面后自动在后台运行"),
-                        self.snapshot.autostart_enabled,
+                        None,
+                        self.snapshot(cx).autostart_enabled,
                         false,
                         palette,
                         cx.listener(|this, _, _, cx| {
-                            let next = !this.snapshot.autostart_enabled;
-                            this.snapshot.autostart_enabled = next;
+                            let next = !this.snapshot(cx).autostart_enabled;
+                            this.update_snapshot(cx, |snapshot| snapshot.autostart_enabled = next);
                             cx.notify();
                             let client = this.client.clone();
                             cx.spawn(async move |this, cx| {
@@ -50,7 +49,7 @@ impl InterconnectWorkspace {
                                     })
                                     .await;
                                 let _ = this.update(cx, |this, cx| {
-                                    this.snapshot = res.1;
+                                    this.replace_snapshot(res.1, cx);
                                     if let Err(e) = res.0 {
                                         this.show_toast(format!("设置自启失败：{e}"), cx);
                                     }
@@ -67,110 +66,145 @@ impl InterconnectWorkspace {
                     .w_full()
                     .flex()
                     .flex_col()
-                    .child(Self::render_control_section_header("剪贴板历史", palette))
+                    .child(ui_section_label("桌面提醒", palette))
                     .child(
                         ui_grouped_card(palette)
-                            .child(self.render_control_switch_row(
-                                "ctrl-persist-switch",
-                                "保存剪贴板历史",
+                            .child(ui_switch_row(
+                                "ctrl-notify-switch",
+                                "系统桌面通知",
                                 None,
-                                self.snapshot.history_persistence_enabled,
+                                self.snapshot(cx).notifications_enabled,
                                 false,
                                 palette,
                                 cx.listener(|this, _, _, cx| {
-                                    let next = !this.snapshot.history_persistence_enabled;
-                                    this.snapshot.history_persistence_enabled = next;
-                                    if !next {
-                                        this.ttl_dropdown_open = false;
-                                    }
+                                    let next = !this.snapshot(cx).notifications_enabled;
+                                    this.update_snapshot(cx, |snapshot| {
+                                        snapshot.notifications_enabled = next
+                                    });
                                     cx.notify();
                                     let client = this.client.clone();
                                     cx.spawn(async move |this, cx| {
-                                        let snap = cx
+                                        let (res, snap) = cx
                                             .background_executor()
                                             .spawn(async move {
-                                                let _ = client.set_history_persistence(next);
-                                                client.fetch_snapshot()
+                                                let r = client.set_notifications(next);
+                                                let snap = client.fetch_snapshot();
+                                                (r, snap)
                                             })
                                             .await;
                                         let _ = this.update(cx, |this, cx| {
-                                            this.snapshot = snap;
+                                            this.replace_snapshot(snap, cx);
+                                            if let Err(err) = res {
+                                                this.show_toast(
+                                                    format!("保存桌面通知设置失败：{err}"),
+                                                    cx,
+                                                );
+                                            }
                                             cx.notify();
                                         });
                                     })
                                     .detach();
                                 }),
                             ))
-                            .child(self.render_ttl_dropdown_row(div_col, palette, cx))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .py_2p5()
-                                    .min_h(px(44.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_4()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.5))
-                                                    .text_color(palette.text_primary)
-                                                    .child("清空本地历史"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .text_color(palette.text_muted)
-                                                    .child("仅清除未收藏记录"),
-                                            ),
-                                    )
-                                    .child(
-                                        ui_button(
-                                            "ctrl-clear-history-btn",
-                                            if clear_confirming {
-                                                "确认清空"
-                                            } else {
-                                                "清空"
-                                            },
-                                            if clear_confirming {
-                                                ButtonVariant::DangerTint
-                                            } else {
-                                                ButtonVariant::Subtle
-                                            },
-                                            ButtonSize::Sm,
-                                            palette,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if this.request_confirm("ctrl_clear_clipboard", cx) {
-                                                this.clear_history(cx);
+                            .child(ui_switch_row(
+                                "ctrl-flash-switch",
+                                "状态栏图标闪烁",
+                                None,
+                                self.snapshot(cx).tray_flash_enabled,
+                                true,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    let next = !this.snapshot(cx).tray_flash_enabled;
+                                    this.update_snapshot(cx, |snapshot| {
+                                        snapshot.tray_flash_enabled = next
+                                    });
+                                    cx.notify();
+                                    let client = this.client.clone();
+                                    cx.spawn(async move |this, cx| {
+                                        let (res, snap) = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                let r = client.set_tray_flash(next);
+                                                let snap = client.fetch_snapshot();
+                                                (r, snap)
+                                            })
+                                            .await;
+                                        let _ = this.update(cx, |this, cx| {
+                                            this.replace_snapshot(snap, cx);
+                                            if let Err(err) = res {
+                                                this.show_toast(
+                                                    format!("保存图标闪烁设置失败：{err}"),
+                                                    cx,
+                                                );
                                             }
-                                        })),
-                                    ),
-                            ),
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                }),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(ui_section_label("剪贴板历史", palette))
+                    .child(
+                        ui_grouped_card(palette)
+                            .child(ui_switch_row(
+                                "ctrl-persist-switch",
+                                "保存剪贴板历史",
+                                None,
+                                self.snapshot(cx).history_persistence_enabled,
+                                false,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    let next = !this.snapshot(cx).history_persistence_enabled;
+                                    this.update_snapshot(cx, |snapshot| {
+                                        snapshot.history_persistence_enabled = next
+                                    });
+                                    if !next {
+                                        this.ttl_dropdown_open = false;
+                                    }
+                                    cx.notify();
+                                    let client = this.client.clone();
+                                    cx.spawn(async move |this, cx| {
+                                        let (res, snap) = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                let r = client.set_history_persistence(next);
+                                                let snap = client.fetch_snapshot();
+                                                (r, snap)
+                                            })
+                                            .await;
+                                        let _ = this.update(cx, |this, cx| {
+                                            this.replace_snapshot(snap, cx);
+                                            if let Err(err) = res {
+                                                this.show_toast(
+                                                    format!("保存历史记录开关失败：{err}"),
+                                                    cx,
+                                                );
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                }),
+                            ))
+                            .child(self.render_ttl_dropdown_row(palette, cx)),
                     ),
             )
     }
 
-    /// 内联三态分段控件（跟随系统 / 浅色 / 深色），一键切换无需展开二级下拉菜单。
+    /// 内联三态分段控件（跟随系统 / 浅色 / 深色），一键切换并同步刷新全部窗口。
     fn render_theme_segmented_row(
         &self,
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let current = self.theme_mode;
-        let track_bg = palette.surface_subtle;
-        let active_pill_bg: gpui::Hsla = if palette.is_dark {
-            rgba(0xFFFFFF1E).into()
-        } else {
-            palette.elevated_bg
-        };
+        let current = crate::gpui_app::theme::current_theme_mode();
         let options = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark];
 
         div()
@@ -187,83 +221,38 @@ impl InterconnectWorkspace {
                     .text_color(palette.text_primary)
                     .child("外观主题"),
             )
-            .child(
-                div()
-                    .h(px(30.0))
-                    .p(px(2.5))
-                    .rounded(px(8.0))
-                    .bg(track_bg)
-                    .flex()
-                    .items_center()
-                    .gap_0p5()
-                    .children(options.into_iter().enumerate().map(|(idx, mode)| {
-                        let selected = current == mode;
-                        div()
-                            .id(("ctrl-theme-seg", idx))
-                            .h_full()
-                            .px_2p5()
-                            .rounded(px(6.0))
-                            .bg(if selected {
-                                active_pill_bg
-                            } else {
-                                transparent_black()
-                            })
-                            .when(selected && !palette.is_dark, |el| {
-                                el.shadow(vec![BoxShadow {
-                                    color: rgba(0x00000014).into(),
-                                    blur_radius: px(3.0),
-                                    spread_radius: px(0.0),
-                                    offset: point(px(0.0), px(1.0)),
-                                    inset: false,
-                                }])
-                            })
-                            .cursor_pointer()
-                            .hover(move |s| {
-                                if selected {
-                                    s
-                                } else {
-                                    s.text_color(palette.text_primary)
-                                }
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.theme_mode = mode;
-                                crate::gpui_app::theme::set_current_theme_mode(mode);
-                                this.theme_dropdown_open = false;
-                                cx.notify();
-                            }))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(12.0))
-                            .font_weight(if selected {
-                                gpui::FontWeight::SEMIBOLD
-                            } else {
-                                gpui::FontWeight::NORMAL
-                            })
-                            .text_color(if selected {
-                                palette.text_primary
-                            } else {
-                                palette.text_secondary
-                            })
-                            .child(mode.label())
-                    })),
-            )
+            .child(ui_segmented_control(
+                SegmentedSize::Md,
+                false,
+                palette,
+                options
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, mode)| SegmentedOption {
+                        id: ("ctrl-theme-seg", idx).into(),
+                        label: mode.label().into(),
+                        selected: current == mode,
+                        on_click: Box::new(cx.listener(move |_this, _, _, cx| {
+                            crate::gpui_app::theme::set_current_theme_mode(mode);
+                            cx.refresh_windows();
+                            cx.notify();
+                        })),
+                    })
+                    .collect(),
+            ))
     }
 
     fn render_ttl_dropdown_row(
         &self,
-        div_col: gpui::Hsla,
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let enabled = self.snapshot.history_persistence_enabled;
+        let enabled = self.snapshot(cx).history_persistence_enabled;
         let open = enabled && self.ttl_dropdown_open;
         let pill_bg = palette.subtle_btn_bg;
         let pill_hover = palette.subtle_btn_hover;
-        let menu_bg = palette.elevated_bg;
-        let menu_border = palette.border;
         let item_hover = palette.surface_hover;
-        let current_secs = self.snapshot.history_ttl_seconds;
+        let current_secs = self.snapshot(cx).history_ttl_seconds;
         let current_label = RETENTION_OPTIONS
             .iter()
             .find(|(s, _)| *s == current_secs)
@@ -274,8 +263,6 @@ impl InterconnectWorkspace {
             .w_full()
             .py_2p5()
             .min_h(px(44.0))
-            .border_b_1()
-            .border_color(div_col)
             .when(!enabled, |el| el.opacity(0.45))
             .flex()
             .items_center()
@@ -304,7 +291,6 @@ impl InterconnectWorkspace {
                                         cx.stop_propagation();
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.theme_dropdown_open = false;
                                         this.ttl_dropdown_open = !this.ttl_dropdown_open;
                                         cx.notify();
                                     }))
@@ -332,30 +318,13 @@ impl InterconnectWorkspace {
                     )
                     .when(open, |el| {
                         el.child(deferred(
-                            div()
-                                .id("ctrl-ttl-dropdown-menu")
-                                .occlude()
+                            ui_popover_surface("ctrl-ttl-dropdown-menu", palette)
                                 .absolute()
                                 .top(px(32.0))
                                 .right_0()
                                 .w(px(124.0))
                                 .p_1()
                                 .rounded(px(10.0))
-                                .bg(menu_bg)
-                                .border_1()
-                                .border_color(menu_border)
-                                .shadow(vec![BoxShadow {
-                                    color: rgba(0x00000026).into(),
-                                    blur_radius: px(16.0),
-                                    spread_radius: px(0.0),
-                                    offset: point(px(0.0), px(6.0)),
-                                    inset: false,
-                                }])
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .flex()
-                                .flex_col()
                                 .gap_0p5()
                                 .children(RETENTION_OPTIONS.iter().enumerate().map(
                                     |(idx, (secs, label))| {
@@ -375,21 +344,30 @@ impl InterconnectWorkspace {
                                             .cursor_pointer()
                                             .hover(move |s| s.bg(item_hover))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.snapshot.history_ttl_seconds = target_secs;
+                                                this.update_snapshot(cx, |snapshot| {
+                                                    snapshot.history_ttl_seconds = target_secs
+                                                });
                                                 this.ttl_dropdown_open = false;
                                                 cx.notify();
                                                 let client = this.client.clone();
                                                 cx.spawn(async move |this, cx| {
-                                                    let snap = cx
+                                                    let (res, snap) = cx
                                                         .background_executor()
                                                         .spawn(async move {
-                                                            let _ =
+                                                            let r =
                                                                 client.set_history_ttl(target_secs);
-                                                            client.fetch_snapshot()
+                                                            let snap = client.fetch_snapshot();
+                                                            (r, snap)
                                                         })
                                                         .await;
                                                     let _ = this.update(cx, |this, cx| {
-                                                        this.snapshot = snap;
+                                                        this.replace_snapshot(snap, cx);
+                                                        if let Err(err) = res {
+                                                            this.show_toast(
+                                                                format!("设置保留时长失败：{err}"),
+                                                                cx,
+                                                            );
+                                                        }
                                                         cx.notify();
                                                     });
                                                 })

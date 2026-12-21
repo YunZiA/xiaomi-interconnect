@@ -1,25 +1,159 @@
-//! 小米云查找设备视图（定位雷达画布、可滚动设备浮层与响应式远程指令栏）。
+//! 小米云查找设备视图（交互式高德瓦片地图、定位精度圈、可滚动设备浮层与响应式远程指令栏）。
 
 use gpui::{
-    BoxShadow, ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, div, img, point, prelude::*, px, rgb, rgba,
+    BoxShadow, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, div, img, point, prelude::*, px,
 };
 
-use super::{format_timestamp_ms, open_url_in_system_browser};
-use crate::gpui_app::backend::{FIND_CMD_RING, FIND_CMD_STOP_RING};
+use super::format_timestamp_ms;
+use super::render_cloud_error_banner;
+use crate::gpui_app::backend::{CloudFindDeviceView, DaemonClient, FIND_CMD_RING, FIND_CMD_STOP_RING};
 use crate::gpui_app::components::{
-    ButtonSize, ButtonVariant, WindowDragExt, ui_button, ui_icon_button,
+    ButtonSize, ButtonVariant, HEADER_HEIGHT_PX, MapMarker, WIN_CONTROLS_SAFE_RIGHT_PX,
+    WindowDragExt, tile_map::projection, ui_button, ui_icon_button,
 };
+use crate::gpui_app::components::{TileMap, TileMapEvent};
+use crate::gpui_app::store::{ConfirmGuard, ViewServices};
 use crate::gpui_app::theme::ThemePalette;
-use crate::gpui_app::workspace::{InterconnectWorkspace, scroll_view, sidebar_icon};
+use crate::gpui_app::views::page::{WorkspacePage, impl_page_services};
+use crate::gpui_app::{assets::sidebar_icon, components::scroll_view};
+use gpui::{Entity, Render, Window};
 
-impl InterconnectWorkspace {
+mod actions;
+
+pub(crate) struct CloudFindView {
+    services: ViewServices,
+    confirm: ConfirmGuard,
+    account_generation: u64,
+    selected_cloud_find_fid: Option<String>,
+    find_tile_map: Entity<TileMap>,
+}
+
+impl_page_services!(CloudFindView);
+
+impl CloudFindView {
+    pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
+        let snapshot = services.cloud_snapshot(cx);
+        let selected_cloud_find_fid = snapshot.find_devices.first().map(|d| d.fid.clone());
+        let markers = build_find_map_markers(&snapshot.find_devices);
+        let selected = selected_cloud_find_fid.clone();
+        let cache = services.client.map_tile_cache();
+        let find_tile_map = cx.new(move |cx| {
+            let mut map = TileMap::new(cache);
+            if !markers.is_empty() {
+                map.set_markers(markers, selected, true, cx);
+            }
+            map
+        });
+        cx.subscribe(&find_tile_map, |this, _, event: &TileMapEvent, cx| {
+            let TileMapEvent::MarkerSelected(fid) = event;
+            this.selected_cloud_find_fid = Some(fid.clone());
+            cx.notify();
+        })
+        .detach();
+        let account_generation = services.cloud.read(cx).account_generation();
+        cx.observe(&services.cloud, |this, cloud, cx| {
+            let generation = cloud.read(cx).account_generation();
+            if this.account_generation != generation {
+                this.account_generation = generation;
+                this.selected_cloud_find_fid = None;
+                this.confirm.clear();
+            }
+            if this.selected_cloud_find_fid.is_none() {
+                this.selected_cloud_find_fid = cloud
+                    .read(cx)
+                    .snapshot()
+                    .find_devices
+                    .first()
+                    .map(|d| d.fid.clone());
+            }
+            this.sync_find_map_markers(false, cx);
+            cx.notify();
+        })
+        .detach();
+        Self {
+            services,
+            confirm: Default::default(),
+            account_generation,
+            selected_cloud_find_fid,
+            find_tile_map,
+        }
+    }
+}
+
+impl WorkspacePage for CloudFindView {
+    fn on_activate(&mut self, cx: &mut Context<Self>) {
+        if self.cloud_snapshot(cx).synced_at_ms == 0 {
+            self.sync_cloud_all(cx);
+        }
+    }
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.sync_cloud_all(cx);
+    }
+}
+
+impl Render for CloudFindView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::resolve(
+            crate::gpui_app::theme::current_theme_mode(),
+            window.appearance(),
+        );
+        self.render_cloud_find_view(palette, f32::from(window.bounds().size.width), cx)
+    }
+}
+
+/// 将小米云查找设备列表中有合法 GCJ-02 经纬度的设备映射为地图标记点。
+pub(crate) fn build_find_map_markers(devices: &[CloudFindDeviceView]) -> Vec<MapMarker> {
+    devices
+        .iter()
+        .filter_map(|dev| {
+            let (Some(lat), Some(lng)) = (dev.latitude, dev.longitude) else {
+                return None;
+            };
+            if !projection::is_valid_lat_lng(lat, lng) {
+                return None;
+            }
+            Some(MapMarker {
+                id: dev.fid.clone(),
+                label: dev.display_name.clone(),
+                lat,
+                lng,
+                accuracy: dev.accuracy,
+                online: dev.online,
+            })
+        })
+        .collect()
+}
+
+impl CloudFindView {
+    /// 将工作台当前云端设备定位列表与选中状态同步到交互式瓦片地图组件。
+    pub(crate) fn sync_find_map_markers(&mut self, focus_selected: bool, cx: &mut Context<Self>) {
+        let markers = build_find_map_markers(&self.cloud_snapshot(cx).find_devices);
+        let selected_id = self.selected_cloud_find_fid.clone().or_else(|| {
+            self.cloud_snapshot(cx)
+                .find_devices
+                .first()
+                .map(|d| d.fid.clone())
+        });
+        self.find_tile_map.update(cx, |map, cx| {
+            map.set_markers(markers, selected_id, focus_selected, cx);
+        });
+    }
+
+    /// 选中查找设备并在地图上自动居中聚焦到该设备最新定位。
+    pub(crate) fn select_cloud_find_device(&mut self, fid: String, cx: &mut Context<Self>) {
+        self.selected_cloud_find_fid = Some(fid);
+        self.sync_find_map_markers(true, cx);
+        cx.notify();
+    }
+
     pub(crate) fn render_cloud_find_view(
         &self,
         palette: ThemePalette,
+        window_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let devices = &self.cloud_snapshot.find_devices;
+        let devices = &self.cloud_snapshot(cx).find_devices;
         let selected_dev = self
             .selected_cloud_find_fid
             .as_ref()
@@ -27,156 +161,49 @@ impl InterconnectWorkspace {
             .or_else(|| devices.first())
             .cloned();
 
-        let map_bg: gpui::Hsla = if palette.is_dark {
-            rgb(0x131922).into()
-        } else {
-            rgb(0xE8EEF5).into()
-        };
-        let grid_line_col: gpui::Hsla = if palette.is_dark {
-            rgba(0x3478F618).into()
-        } else {
-            rgba(0x3478F61F).into()
-        };
-        let panel_bg: gpui::Hsla = if palette.is_dark {
-            rgba(0x1E222AE8).into()
-        } else {
-            rgba(0xFFFFFFF0).into()
-        };
-        let compact_card = self.window_width < 920.0;
+        let panel_bg = palette.floating_panel_bg;
+        let compact_card = window_width < 920.0;
 
         div()
             .relative()
             .size_full()
-            .bg(map_bg)
+            .bg(palette.bg_canvas)
             .overflow_hidden()
-            .children((1..8).map(|i| {
-                div()
-                    .absolute()
-                    .top(px(i as f32 * 85.0))
-                    .left_0()
-                    .right_0()
-                    .h(px(1.0))
-                    .bg(grid_line_col)
-            }))
-            .children((1..10).map(|i| {
-                div()
-                    .absolute()
-                    .left(px(i as f32 * 110.0))
-                    .top_0()
-                    .bottom_0()
-                    .w(px(1.0))
-                    .bg(grid_line_col)
-            }))
-            // 顶部 CSD 窗口拖拽条（保留右侧 136px 窗口三键安全边距）
+            // 底层交互式高德瓦片地图画布
+            .child(self.find_tile_map.clone())
+            // 顶部 CSD 窗口拖拽条（保留右侧窗口三键安全边距）
             .child(
                 div()
                     .absolute()
                     .top_0()
                     .left_0()
-                    .right(px(136.0))
-                    .h(px(46.0))
+                    .right(px(WIN_CONTROLS_SAFE_RIGHT_PX))
+                    .h(px(HEADER_HEIGHT_PX))
                     .window_drag_area(),
             )
-            // 中央定位雷达环
+            // 左上角可滚动设备切换浮层（置于 44px 拖拽栏下方）
             .child(
                 div()
+                    .occlude()
                     .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .w(px(280.0))
-                            .h(px(280.0))
-                            .rounded_full()
-                            .bg(rgba(0x3478F614))
-                            .border_1()
-                            .border_color(rgba(0x3478F638))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .w(px(140.0))
-                                    .h(px(140.0))
-                                    .rounded_full()
-                                    .bg(rgba(0x3478F624))
-                                    .border_1()
-                                    .border_color(rgba(0x3478F655))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(if let Some(ref dev) = selected_dev {
-                                        div()
-                                            .px_3p5()
-                                            .py_2()
-                                            .rounded_full()
-                                            .bg(palette.accent_solid)
-                                            .shadow(vec![BoxShadow {
-                                                color: rgba(0x3478F666).into(),
-                                                blur_radius: px(16.0),
-                                                spread_radius: px(2.0),
-                                                offset: point(px(0.0), px(4.0)),
-                                                inset: false,
-                                            }])
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .w(px(8.0))
-                                                    .h(px(8.0))
-                                                    .rounded_full()
-                                                    .bg(if dev.online {
-                                                        rgb(0x34D399)
-                                                    } else {
-                                                        rgb(0x9CA3AF)
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.0))
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(gpui::white())
-                                                    .child(dev.display_name.clone()),
-                                            )
-                                            .into_any_element()
-                                    } else {
-                                        div()
-                                            .text_size(px(13.0))
-                                            .text_color(palette.text_muted)
-                                            .child(if self.cloud_syncing {
-                                                "正在定位云端设备…"
-                                            } else {
-                                                "点击左上角「刷新」加载账号下所有小米设备"
-                                            })
-                                            .into_any_element()
-                                    }),
-                            ),
-                    ),
-            )
-            // 左上角可滚动设备切换浮层（置于 46px 拖拽栏下方）
-            .child(
-                div()
-                    .absolute()
-                    .top(px(48.0))
-                    .left(px(18.0))
-                    .w(px(284.0))
-                    .max_h(px(336.0))
-                    .p_3p5()
-                    .rounded(px(14.0))
+                    .top(px(46.0))
+                    .left(px(16.0))
+                    .w(px(236.0))
+                    .max_h(px(320.0))
+                    .p_2p5()
+                    .rounded(px(12.0))
                     .bg(panel_bg)
                     .border_1()
                     .border_color(palette.border)
                     .shadow(vec![BoxShadow {
-                        color: rgba(0x00000022).into(),
+                        color: palette.shadow_md,
                         blur_radius: px(18.0),
                         spread_radius: px(0.0),
                         offset: point(px(0.0), px(6.0)),
                         inset: false,
                     }])
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -198,20 +225,22 @@ impl InterconnectWorkspace {
                                 ui_icon_button(
                                     "find-panel-sync-btn",
                                     "icons/refresh.svg",
-                                    if self.cloud_syncing {
+                                    if self.cloud_syncing(cx) {
                                         palette.accent
                                     } else {
                                         palette.text_secondary
                                     },
                                     palette,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sync_cloud_all(cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.sync_cloud_all(cx);
+                                    },
+                                )),
                             ),
                     )
                     .when_some(
-                        self.render_cloud_error_banner("find-err", palette, cx),
+                        render_cloud_error_banner(&self.services, "find-err", palette, cx),
                         |col, banner| col.child(banner),
                     )
                     .child(
@@ -225,9 +254,8 @@ impl InterconnectWorkspace {
                                     .w_full()
                                     .gap_1()
                                     .children(devices.iter().enumerate().map(|(idx, dev)| {
-                                        let is_sel = selected_dev
-                                            .as_ref()
-                                            .is_some_and(|s| s.fid == dev.fid);
+                                        let is_sel =
+                                            selected_dev.as_ref().is_some_and(|s| s.fid == dev.fid);
                                         let fid_click = dev.fid.clone();
                                         let row_bg: gpui::Hsla = if is_sel {
                                             palette.accent_bg
@@ -254,9 +282,10 @@ impl InterconnectWorkspace {
                                                 cx.stop_propagation()
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.selected_cloud_find_fid =
-                                                    Some(fid_click.clone());
-                                                cx.notify();
+                                                this.select_cloud_find_device(
+                                                    fid_click.clone(),
+                                                    cx,
+                                                );
                                             }))
                                             .flex()
                                             .items_center()
@@ -325,7 +354,7 @@ impl InterconnectWorkspace {
                                                             .bg(if dev.online {
                                                                 palette.connected
                                                             } else {
-                                                                rgb(0x9CA3AF).into()
+                                                                palette.offline_dot
                                                             }),
                                                     ),
                                             )
@@ -350,16 +379,25 @@ impl InterconnectWorkspace {
                         meta_parts.push(format!("{lvl}%"));
                     }
                 }
-                if !dev.model_name.trim().is_empty() {
-                    meta_parts.push(dev.model_name.clone());
+                let model_trimmed = dev.model_name.trim();
+                if !model_trimmed.is_empty() && !dev.display_name.contains(model_trimmed) {
+                    meta_parts.push(model_trimmed.to_string());
                 }
                 let header_meta = meta_parts.join(" · ");
-                let address_line = if !dev.address.is_empty() {
+                let base_address = if !dev.address.is_empty() {
                     dev.address.clone()
                 } else if let (Some(lat), Some(lng)) = (dev.latitude, dev.longitude) {
                     format!("经纬度 ({lat:.5}, {lng:.5})")
                 } else {
                     "暂无定位记录，点击右侧「刷新位置」获取实时位置".to_string()
+                };
+                let address_line = if dev.location_update_time > 0 {
+                    format!(
+                        "{base_address} · {}",
+                        format_timestamp_ms(dev.location_update_time)
+                    )
+                } else {
+                    base_address.clone()
                 };
                 let coord_subline = match (dev.latitude, dev.longitude) {
                     (Some(lat), Some(lng)) => format!(
@@ -378,8 +416,10 @@ impl InterconnectWorkspace {
                     )),
                     _ => None,
                 };
-                let copy_str =
-                    format!("{} · {} ({})", dev.display_name, address_line, coord_subline);
+                let copy_str = format!(
+                    "{} · {} ({})",
+                    dev.display_name, base_address, coord_subline
+                );
 
                 canvas.child(
                     div()
@@ -391,21 +431,23 @@ impl InterconnectWorkspace {
                         .justify_center()
                         .child(
                             div()
+                                .occlude()
                                 .w_full()
-                                .max_w(px(680.0))
-                                .p_4()
-                                .rounded(px(16.0))
+                                .max_w(px(620.0))
+                                .p_3p5()
+                                .rounded(px(14.0))
                                 .bg(panel_bg)
                                 .border_1()
                                 .border_color(palette.border)
                                 .shadow(vec![BoxShadow {
-                                    color: rgba(0x0000002B).into(),
+                                    color: palette.shadow_lg,
                                     blur_radius: px(24.0),
                                     spread_radius: px(0.0),
                                     offset: point(px(0.0), px(8.0)),
                                     inset: false,
                                 }])
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
                                 .flex()
                                 .when(compact_card, |el| el.flex_col().items_start().gap_3())
                                 .when(!compact_card, |el| {
@@ -441,7 +483,7 @@ impl InterconnectWorkspace {
                                                         .bg(if dev.online {
                                                             palette.connected
                                                         } else {
-                                                            rgb(0x9CA3AF).into()
+                                                            palette.offline_dot
                                                         }),
                                                 )
                                                 .child(
@@ -456,18 +498,10 @@ impl InterconnectWorkspace {
                                             div()
                                                 .w_full()
                                                 .truncate()
-                                                .text_size(px(13.0))
+                                                .text_size(px(12.5))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(palette.text_primary)
+                                                .text_color(palette.text_secondary)
                                                 .child(address_line),
-                                        )
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .truncate()
-                                                .text_size(px(11.5))
-                                                .text_color(palette.text_muted)
-                                                .child(coord_subline),
                                         ),
                                 )
                                 .child(
@@ -485,14 +519,16 @@ impl InterconnectWorkspace {
                                                 ButtonSize::Sm,
                                                 palette,
                                             )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.trigger_cloud_find_command(
-                                                    ring_dev.clone(),
-                                                    FIND_CMD_RING,
-                                                    "播放声音",
-                                                    cx,
-                                                );
-                                            })),
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.trigger_cloud_find_command(
+                                                        ring_dev.clone(),
+                                                        FIND_CMD_RING,
+                                                        "播放声音",
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
                                         )
                                         .when(dev.can_stop_ring, |row| {
                                             row.child(
@@ -521,9 +557,14 @@ impl InterconnectWorkspace {
                                                 ButtonSize::Sm,
                                                 palette,
                                             )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.refresh_cloud_find_device(loc_dev.clone(), cx);
-                                            })),
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.refresh_cloud_find_device(
+                                                        loc_dev.clone(),
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
                                         )
                                         .when_some(map_url, |row, u| {
                                             row.child(
@@ -535,7 +576,7 @@ impl InterconnectWorkspace {
                                                     palette,
                                                 )
                                                 .on_click(move |_, _, _| {
-                                                    open_url_in_system_browser(&u);
+                                                    DaemonClient::open_external_url(&u);
                                                 }),
                                             )
                                         })
@@ -547,12 +588,15 @@ impl InterconnectWorkspace {
                                                 ButtonSize::Sm,
                                                 palette,
                                             )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_str.clone(),
-                                                ));
-                                                this.show_toast("已复制设备位置信息", cx);
-                                            })),
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.services.copy_text_with_toast(
+                                                        copy_str.clone(),
+                                                        "已复制设备位置信息",
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
                                         ),
                                 ),
                         ),

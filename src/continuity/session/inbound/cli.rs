@@ -1,21 +1,27 @@
-//! cli responsibilities of the Xiaomi inbound service.
-use std::path::PathBuf;
-use std::time::Duration;
+//! 小米入站服务的启动配置解析。
+use std::sync::Arc;
+use crate::continuity::sdk::{
+    config::EngineConfig, host_adapter::HostAdapter, identity_provider::IdentityProvider,
+};
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct InboundServiceOptions {
-    pub accept_timeout: Duration,
-    pub bind_port: u16,
-    pub data_dir: PathBuf,
+    pub config: EngineConfig,
+    pub host: Arc<dyn HostAdapter>,
+    pub identity_provider: Arc<dyn IdentityProvider>,
+    pub stop: crate::continuity::netbus::lifecycle::ServiceStopToken,
+    pub(crate) bindings: crate::continuity::session::bindings::SessionBindings,
+    pub(crate) commands: Arc<crate::continuity::session::service_events::XiaomiServiceCommandBus>,
+    /// 与 `Runtime` 共享的 mDNS 发现实例；为 `None` 时由出站管理器自行创建。
+    pub shared_discovery: Option<Arc<crate::continuity::discovery::mdns::ContinuityDiscovery>>,
 }
 
-impl Default for InboundServiceOptions {
-    fn default() -> Self {
-        Self {
-            accept_timeout: Duration::from_secs(60),
-            bind_port: crate::continuity::discovery::mdns::FIXED_INBOUND_KCP_PORT,
-            data_dir: PathBuf::new(),
-        }
+impl std::fmt::Debug for InboundServiceOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InboundServiceOptions")
+            .field("config", &self.config)
+            .field("has_shared_discovery", &self.shared_discovery.is_some())
+            .finish()
     }
 }
 

@@ -1,34 +1,34 @@
 use std::collections::BTreeMap;
-use std::env;
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::bail;
+use anyhow::{bail, Context};
 use reqwest::header::USER_AGENT;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use super::models::{
     AppSnapshot, BleView, ClipboardItemView, HotspotDeviceView, MiShareTransferView,
     NotificationHistoryView, P2pView, RecentAppView, SyncDeviceView,
 };
-use super::passport::{PASSPORT_UA, XiaomiLoginCredential};
+use super::passport::{XiaomiLoginCredential, PASSPORT_UA};
 
-static PROFILE_MEM_CACHE: std::sync::Mutex<BTreeMap<String, (String, Option<PathBuf>)>> =
+static PROFILE_MEM_CACHE: std::sync::Mutex<BTreeMap<(PathBuf, String), (String, Option<PathBuf>)>> =
     std::sync::Mutex::new(BTreeMap::new());
 
-fn fetch_and_cache_xiaomi_profile(user_id: &str) -> (String, Option<PathBuf>) {
+fn fetch_and_cache_xiaomi_profile(data_dir: &Path, user_id: &str) -> (String, Option<PathBuf>) {
     if user_id.is_empty() || user_id == "未登录" {
         return (String::new(), None);
     }
+    let key = (data_dir.to_path_buf(), user_id.to_string());
     if let Ok(guard) = PROFILE_MEM_CACHE.lock() {
-        if let Some(cached) = guard.get(user_id) {
+        if let Some(cached) = guard.get(&key) {
             return cached.clone();
         }
     }
 
-    let cache_dir = crate::paths::default_data_directory().join("xiaomi");
+    let cache_dir = data_dir.join("xiaomi");
     let _ = fs::create_dir_all(&cache_dir);
     let meta_path = cache_dir.join(format!("profile_{user_id}.json"));
     let avatar_path = cache_dir.join(format!("avatar_{user_id}.jpg"));
@@ -43,7 +43,7 @@ fn fetch_and_cache_xiaomi_profile(user_id: &str) -> (String, Option<PathBuf>) {
                     .to_owned();
                 let out = (nick, Some(avatar_path));
                 if let Ok(mut guard) = PROFILE_MEM_CACHE.lock() {
-                    guard.insert(user_id.to_owned(), out.clone());
+                    guard.insert(key.clone(), out.clone());
                 }
                 return out;
             }
@@ -51,7 +51,7 @@ fn fetch_and_cache_xiaomi_profile(user_id: &str) -> (String, Option<PathBuf>) {
     }
 
     let uid_owned = user_id.to_owned();
-    let fetched = crate::runtime::async_rt::block_on(async move {
+    let fetched = crate::host::async_rt::block_on(async move {
         let client = crate::tls::client_builder()
             .timeout(Duration::from_secs(8))
             .build()?;
@@ -62,7 +62,10 @@ fn fetch_and_cache_xiaomi_profile(user_id: &str) -> (String, Option<PathBuf>) {
             .send()
             .await?;
         let text = resp.text().await?;
-        let trimmed = text.trim().strip_prefix("&&&START&&&").unwrap_or(text.trim());
+        let trimmed = text
+            .trim()
+            .strip_prefix("&&&START&&&")
+            .unwrap_or(text.trim());
         let val: Value = serde_json::from_str(trimmed)?;
         let item = val
             .get("data")
@@ -88,23 +91,24 @@ fn fetch_and_cache_xiaomi_profile(user_id: &str) -> (String, Option<PathBuf>) {
             if let Ok(img_resp) = client.get(icon).send().await {
                 if img_resp.status().is_success() {
                     if let Ok(bytes) = img_resp.bytes().await {
-                        if !bytes.is_empty() && fs::write(&avatar_path, &bytes).is_ok() {
+                        if !bytes.is_empty()
+                            && crate::host::atomic_file::write(&avatar_path, &bytes).is_ok()
+                        {
                             saved_avatar = Some(avatar_path.clone());
                         }
                     }
                 }
             }
         }
-        let _ = fs::write(
-            &meta_path,
-            serde_json::to_string(&json!({ "nickname": nickname })).unwrap_or_default(),
-        );
+        if let Ok(bytes) = serde_json::to_vec(&json!({ "nickname": nickname })) {
+            let _ = crate::host::atomic_file::write(&meta_path, &bytes);
+        }
         Ok::<_, anyhow::Error>((nickname, saved_avatar))
     })
     .unwrap_or_else(|_| (user_id.to_owned(), None));
 
     if let Ok(mut guard) = PROFILE_MEM_CACHE.lock() {
-        guard.insert(user_id.to_owned(), fetched.clone());
+        guard.insert(key, fetched.clone());
     }
     fetched
 }
@@ -117,65 +121,59 @@ pub const RETENTION_OPTIONS: &[(i32, &str)] = &[
     (2592000, "30 天"),
 ];
 
-
-fn get_auto_launcher() -> anyhow::Result<auto_launch::AutoLaunch> {
-    let current_exe = env::current_exe()?;
-    let current_exe_str = current_exe
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("invalid current_exe path"))?;
-    auto_launch::AutoLaunchBuilder::new()
-        .set_app_name("XiaomiInterconnect")
-        .set_app_path(current_exe_str)
-        .set_args(&["--hidden"])
-        .build()
-        .map_err(|e| anyhow::anyhow!("{e}"))
-}
-
-pub(super) fn is_autostart_enabled() -> bool {
-    get_auto_launcher()
-        .and_then(|a| a.is_enabled().map_err(Into::into))
-        .unwrap_or(false)
-}
-static LOCAL_PREFS_CACHE: std::sync::Mutex<Option<(bool, bool, String)>> =
-    std::sync::Mutex::new(None);
-
-fn read_cached_local_prefs() -> (bool, bool, String) {
-    if let Ok(guard) = LOCAL_PREFS_CACHE.lock() {
-        if let Some(cached) = guard.as_ref() {
-            return cached.clone();
-        }
-    }
-    let prefs = (
-        is_autostart_enabled(),
-        crate::host::config::is_cross_device_clipboard_sync_enabled(),
-        crate::host::config::resolve_download_dir()
-            .to_string_lossy()
-            .into_owned(),
-    );
-    if let Ok(mut guard) = LOCAL_PREFS_CACHE.lock() {
-        *guard = Some(prefs.clone());
-    }
-    prefs
-}
-
-fn invalidate_local_prefs_cache() {
-    if let Ok(mut guard) = LOCAL_PREFS_CACHE.lock() {
-        *guard = None;
-    }
-}
-
 #[derive(Clone)]
 pub struct DaemonClient {
     runtime: std::sync::Arc<crate::runtime::Runtime>,
+    cloud_scope: Option<(u64, String)>,
 }
 
 impl DaemonClient {
+    pub(crate) fn migrate_saved_login(&self) -> anyhow::Result<()> {
+        super::migrate_saved_login(&self.runtime.config.data_dir)
+    }
+    pub(crate) fn load_saved_login_metadata(&self) -> (String, bool) {
+        super::load_saved_login_metadata(&self.runtime.config.data_dir)
+    }
+    pub(crate) fn load_saved_login_credentials(&self) -> (String, String, bool) {
+        super::load_saved_login_credentials(&self.runtime.config.data_dir)
+    }
+    pub(crate) fn save_login_credentials(
+        &self,
+        account: &str,
+        password: &str,
+        remember: bool,
+    ) -> anyhow::Result<()> {
+        super::save_login_credentials(&self.runtime.config.data_dir, account, password, remember)
+    }
+    pub(crate) fn load_cloud_snapshot(&self, uid: &str) -> Option<super::CloudSnapshot> {
+        super::load_cached_cloud_snapshot(&self.runtime.config.data_dir, uid)
+    }
+
+    pub(crate) fn save_cloud_snapshot(&self, snapshot: &super::CloudSnapshot) {
+        self.runtime.with_account_cache_write(&snapshot.user_id, || super::save_cached_cloud_snapshot(&self.runtime.config.data_dir, snapshot));
+    }
+    pub(crate) fn map_tile_cache(&self) -> std::sync::Arc<super::map_tiles::TileCache> {
+        std::sync::Arc::new(super::map_tiles::TileCache::new(
+            self.runtime.config.data_dir.join("map_tiles"),
+        ))
+    }
+    #[cfg(test)]
+    pub(crate) fn from_test_runtime(runtime: std::sync::Arc<crate::runtime::Runtime>) -> Self {
+        Self {
+            runtime,
+            cloud_scope: None,
+        }
+    }
+
     pub fn new() -> Self {
         Self::try_new().expect("the runtime must be published before a backend client is created")
     }
 
     pub fn try_new() -> Option<Self> {
-        crate::runtime::process_runtime().map(|runtime| Self { runtime })
+        crate::runtime::process_runtime().map(|runtime| Self {
+            runtime,
+            cloud_scope: None,
+        })
     }
 
     pub fn call(&self, method: &str, params: Value) -> anyhow::Result<Value> {
@@ -192,293 +190,211 @@ impl DaemonClient {
     }
 
     pub fn fetch_snapshot(&self) -> AppSnapshot {
-        let (autostart_enabled, clipboard_sync_enabled, mishare_save_dir) =
-            read_cached_local_prefs();
-        let mut snap = AppSnapshot {
-            autostart_enabled,
-            clipboard_sync_enabled,
-            mishare_save_dir,
-            ..AppSnapshot::default()
+        use crate::runtime::sync_state::SyncState;
+        let full = self.runtime.ui_full_snapshot_typed();
+        let (phase, diagnostic) = match &full.service.state {
+            SyncState::DiscoveryOnly { .. } => ("discovery_only".to_owned(), None),
+            SyncState::IdentityBootstrapping { .. } => ("identity_bootstrapping".to_owned(), None),
+            SyncState::AwaitingTrustedIdentity { reason, .. } => (
+                "awaiting_trusted_identity".to_owned(),
+                (!reason.is_empty()).then(|| reason.clone()),
+            ),
+            SyncState::MessageCenterReady { .. } => ("message_center_ready".to_owned(), None),
+            SyncState::Failed { reason, .. } => (
+                "failed".to_owned(),
+                (!reason.is_empty()).then(|| reason.clone()),
+            ),
         };
-        let (service, is_full) = match self.call("ui.full_snapshot", json!({})) {
-            Ok(v) => (v, true),
-            Err(_) => match self.call("service.snapshot", json!({})) {
-                Ok(v) => (v, false),
-                Err(_) => return snap,
-            },
-        };
-        snap.logged_in = service
-            .get("logged_in")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        snap.service_running = service
-            .get("running")
-            .or_else(|| service.get("service_running"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        snap.cross_device_flow_enabled = service
-            .get("cross_device_flow_enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        snap.notification_relay_enabled = service
-            .get("notification_relay_enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        snap.mirror_relay_enabled = service
-            .get("mirror_relay_enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        snap.transport_ready = service
-            .get("transport_ready")
-            .or_else(|| service.get("xiaomi_transport_ready"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        snap.local_monitor_running = service
-            .get("clipboard_monitor_running")
-            .or_else(|| service.get("local_clipboard_monitor_running"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        snap.connected_device_count = service
-            .get("connected_device_count")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
-        snap.phase = service
-            .get("state")
-            .and_then(|s| s.get("phase"))
-            .and_then(Value::as_str)
-            .unwrap_or("idle")
-            .to_owned();
-        snap.diagnostic = service
-            .get("state")
-            .and_then(|s| s.get("diagnostic"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        snap.app_version = service
-            .get("app_version")
-            .and_then(Value::as_str)
-            .unwrap_or(env!("CARGO_PKG_VERSION"))
-            .to_owned();
-        snap.build_id = service
-            .get("build_id")
-            .and_then(Value::as_str)
-            .unwrap_or(crate::runtime::runtime_build_id())
-            .to_owned();
-        snap.service_start_count = service
-            .get("service_start_count")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        snap.pending_event_count = service
-            .get("pending_event_count")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        snap.last_error = service
-            .get("last_error")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        snap.ringfind_active = service
-            .get("ringfind_active")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        snap.ringfind_status_event_id = service
-            .get("ringfind_status_event_id")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        snap.ringfind_status_message = service
-            .get("ringfind_status_message")
-            .and_then(Value::as_str)
-            .filter(|message| !message.is_empty())
-            .map(str::to_owned);
-        snap.p2p = P2pView::from_snapshot(&service);
+        let mut mirror_device_frames = std::collections::HashMap::new();
+        let mut mirror_device_audio = std::collections::HashMap::new();
+        for (k, stats) in &full.mirror_device_stats {
+            mirror_device_frames.insert(k.clone(), stats.video_frames);
+            mirror_device_audio.insert(k.clone(), stats.audio_enabled);
+        }
 
-        snap.mirror_active = service
-            .get("mirror_active")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        snap.mirror_device = service
-            .get("mirror_device")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        if let Some(arr) = service.get("mirror_devices").and_then(Value::as_array) {
-            snap.mirror_devices = arr
+        let mut snap = AppSnapshot {
+            logged_in: full.service.logged_in,
+            service_running: full.service.running,
+            transport_ready: full.service.transport_ready,
+            local_monitor_running: full.service.clipboard_monitor_running,
+            phase,
+            connected_device_count: full.service.connected_device_count,
+            device_name: if full.local_device_name.is_empty() {
+                crate::paths::platform_name().to_owned()
+            } else {
+                full.local_device_name
+            },
+            device_id: full.local_device_id,
+            app_version: full.service.app_version.to_owned(),
+            build_id: full.service.build_id.to_owned(),
+            service_start_count: full.service.service_start_count,
+            pending_event_count: full.service.pending_event_count as u64,
+            diagnostic,
+            last_error: full.service.last_error.clone().filter(|s| !s.is_empty()),
+            devices: full
+                .service
+                .devices
                 .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
+                .map(SyncDeviceView::from_snapshot_item)
+                .collect(),
+            history: full
+                .history
+                .iter()
+                .map(ClipboardItemView::from_record)
+                .collect(),
+            transfers: full
+                .transfers
+                .iter()
+                .map(MiShareTransferView::from_transfer_progress)
+                .collect(),
+            notifications: full
+                .notifications
+                .iter()
+                .map(NotificationHistoryView::from_snapshot_item)
+                .collect(),
+            notification_relay: full.notification_relay,
+            notifications_enabled: full.notifications_enabled,
+            tray_flash_enabled: full.tray_flash_enabled,
+            cross_device_flow_enabled: full.service.cross_device_flow_enabled,
+            notification_relay_enabled: full.service.notification_relay_enabled,
+            mirror_relay_enabled: full.service.mirror_relay_enabled,
+            spoof_as_pad: full.spoof_as_pad,
+            history_persistence_enabled: full.history_persistence_enabled,
+            history_ttl_seconds: i32::try_from(full.history_ttl_seconds)
+                .unwrap_or(crate::host::config::DEFAULT_TTL_SECONDS as i32),
+            autostart_enabled: full.autostart_enabled,
+            clipboard_sync_enabled: full.clipboard_sync_enabled,
+            mishare_save_dir: full.mishare_save_dir,
+            account_user_id: String::new(),
+            account_nickname: String::new(),
+            account_avatar_path: None,
+            ringfind_active: full.ringfind_active,
+            ringfind_status_event_id: full.ringfind_status_event_id,
+            ringfind_status_message: full.ringfind_status_message.filter(|s| !s.is_empty()),
+            mirror_active: full.mirror_active,
+            mirror_device: full.mirror_device.filter(|s| !s.is_empty()),
+            mirror_devices: full
+                .mirror_devices
+                .into_iter()
+                .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
-        }
-        snap.mirror_video_frames = service
-            .get("mirror_stats")
-            .and_then(|s| s.get("video_frames"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        snap.mirror_audio_enabled = service
-            .get("mirror_stats")
-            .and_then(|s| s.get("audio_enabled"))
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        if let Some(obj) = service.get("mirror_device_stats").and_then(Value::as_object) {
-            for (k, val) in obj {
-                if let Some(vf) = val.get("video_frames").and_then(Value::as_u64) {
-                    snap.mirror_device_frames.insert(k.clone(), vf);
-                }
-                if let Some(aud) = val.get("audio_enabled").and_then(Value::as_bool) {
-                    snap.mirror_device_audio.insert(k.clone(), aud);
-                }
+                .collect(),
+            mirror_video_frames: full.mirror_stats.as_ref().map_or(0, |s| s.video_frames),
+            mirror_device_frames,
+            mirror_audio_enabled: full.mirror_stats.as_ref().is_none_or(|s| s.audio_enabled),
+            mirror_device_audio,
+            hotspot_devices: full
+                .hotspot_devices
+                .iter()
+                .map(HotspotDeviceView::from_device_state)
+                .collect(),
+            recent_apps: full
+                .recent_apps
+                .iter()
+                .map(RecentAppView::from_snapshot_item)
+                .collect(),
+            ble: BleView::from_typed_snapshot(&full.service),
+            p2p: P2pView::from_typed_snapshot(&full.service.p2p),
+        };
+
+        if snap.logged_in {
+            if snap.cross_device_flow_enabled && !snap.service_running {
+                let _ = self.call("service.start", json!({}));
+                snap.service_running = true;
             }
-        }
-        if let Some(spoof) = service.get("spoof_as_pad").and_then(Value::as_bool) {
-            snap.spoof_as_pad = spoof;
-        }
-        if let Some(arr) = service.get("hotspot_devices").and_then(Value::as_array) {
-            snap.hotspot_devices = arr.iter().map(HotspotDeviceView::from_json).collect();
-        }
-        if let Some(arr) = service.get("recent_apps").and_then(Value::as_array) {
-            snap.recent_apps = arr.iter().map(RecentAppView::from_json).collect();
-        }
-        if let Some(arr) = service.get("devices").and_then(Value::as_array) {
-            snap.devices = arr.iter().map(SyncDeviceView::from_json).collect();
-        }
-        if is_full {
-            if let Some(name) = service
-                .get("local_device_name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                snap.device_name = name.to_owned();
-            }
-            if let Some(did) = service
-                .get("local_device_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                snap.device_id = did.to_owned();
-            }
-            if let Some(arr) = service.get("history").and_then(Value::as_array) {
-                snap.history = arr.iter().map(ClipboardItemView::from_json).collect();
-            }
-            if let Some(arr) = service.get("transfers").and_then(Value::as_array) {
-                snap.transfers = arr.iter().map(MiShareTransferView::from_json).collect();
-            }
-            if let Some(arr) = service.get("notifications").and_then(Value::as_array) {
-                snap.notifications = arr.iter().map(NotificationHistoryView::from_json).collect();
-            }
-            snap.notification_relay = service.get("notification_relay").cloned()
-                .and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
-            snap.history_persistence_enabled = service
-                .get("history_persistence_enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            snap.history_ttl_seconds = service
-                .get("history_ttl_seconds")
-                .and_then(Value::as_i64)
-                .and_then(|s| i32::try_from(s).ok())
-                .unwrap_or(43200);
-            snap.notifications_enabled = service
-                .get("notifications_enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            snap.tray_flash_enabled = service
-                .get("tray_flash_enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            snap.ble = BleView::from_snapshot(&service);
-            if snap.logged_in {
-                if snap.cross_device_flow_enabled && !snap.service_running {
-                    let _ = self.call("service.start", json!({}));
-                    snap.service_running = true;
-                }
-                let uid = service
-                    .get("account_user_name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty() && *s != "未登录")
-                    .unwrap_or("")
-                    .to_owned();
-                if !uid.is_empty() {
-                    let (nick, avatar) = fetch_and_cache_xiaomi_profile(&uid);
-                    snap.account_user_id = uid;
-                    snap.account_nickname = nick;
-                    snap.account_avatar_path = avatar;
-                }
-            }
-        } else {
-            if let Ok(info) = self.call("runtime.info", json!({})) {
-                if let Some(name) = info
-                    .get("device_name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    snap.device_name = name.to_owned();
-                }
-                if let Some(did) = info
-                    .get("device_id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    snap.device_id = did.to_owned();
-                }
-            }
-            if let Ok(hist) = self.call("clipboard.history", json!({})) {
-                if let Some(arr) = hist.as_array() {
-                    snap.history = arr.iter().map(ClipboardItemView::from_json).collect();
-                }
-            }
-            if let Ok(trans) = self.call("mishare.transfers", json!({})) {
-                if let Some(arr) = trans
-                    .get("transfers")
-                    .and_then(Value::as_array)
-                    .or_else(|| trans.as_array())
-                {
-                    snap.transfers = arr.iter().map(MiShareTransferView::from_json).collect();
-                }
-            }
-            if let Ok(notifs) = self.call("notify_trans.history", json!({})) {
-                if let Some(arr) = notifs
-                    .get("notifications")
-                    .and_then(Value::as_array)
-                    .or_else(|| notifs.as_array())
-                {
-                    snap.notifications =
-                        arr.iter().map(NotificationHistoryView::from_json).collect();
-                }
-            }
-            if snap.logged_in {
-                if snap.cross_device_flow_enabled && !snap.service_running {
-                    let _ = self.call("service.start", json!({}));
-                    snap.service_running = true;
-                }
-                if let Ok(u) = self.call("account.user_name", json!({})) {
-                    let uid = u
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty() && *s != "未登录")
-                        .unwrap_or("")
-                        .to_owned();
-                    if !uid.is_empty() {
-                        let (nick, avatar) = fetch_and_cache_xiaomi_profile(&uid);
-                        snap.account_user_id = uid;
-                        snap.account_nickname = nick;
-                        snap.account_avatar_path = avatar;
-                    }
-                }
+            let uid = full.account_user_name.trim();
+            if !uid.is_empty() && uid != "未登录" {
+                let (nick, avatar) =
+                    fetch_and_cache_xiaomi_profile(&self.runtime.config.data_dir, uid);
+                snap.account_user_id = uid.to_owned();
+                snap.account_nickname = nick;
+                snap.account_avatar_path = avatar;
             }
         }
         snap
     }
 
     pub fn set_clipboard_sync_enabled(&self, enabled: bool) -> anyhow::Result<()> {
-        let res = crate::host::config::set_cross_device_clipboard_sync_enabled(enabled);
-        invalidate_local_prefs_cache();
-        res
+        self.call("config.clipboard_sync.set", json!({ "enabled": enabled }))?;
+        Ok(())
     }
 
     pub fn set_mishare_save_dir(&self, path: &Path) -> anyhow::Result<()> {
-        let res = crate::host::config::set_download_dir(path);
-        invalidate_local_prefs_cache();
-        res
+        self.call(
+            "config.mishare_save_dir.set",
+            json!({ "path": path.to_string_lossy() }),
+        )?;
+        Ok(())
+    }
+
+    /// 触发局域网/蓝牙设备发现主动刷新。
+    pub fn refresh_devices(&self) -> anyhow::Result<()> {
+        self.call("service.refresh_devices", json!({}))?;
+        Ok(())
+    }
+
+    /// 写入纯文本到本机及对端剪贴板。
+    pub fn write_clipboard_text(&self, text: &str) -> anyhow::Result<()> {
+        self.call("clipboard.write_text", json!({ "text": text }))?;
+        Ok(())
+    }
+
+    /// 将本地缓存文件修改写回远端手机文档。
+    pub fn remote_file_writeback(&self, remote_url: &str, local_path: &str) -> anyhow::Result<()> {
+        self.call(
+            "remote_file.writeback",
+            json!({
+                "remote_url": remote_url,
+                "local_path": local_path,
+            }),
+        )?;
+        Ok(())
+    }
+
+    /// 获取强类型的 MiShare 文件传输列表（供独立确认窗口实时轮询进度）。
+    pub fn list_mishare_transfers(&self) -> Vec<MiShareTransferView> {
+        self.runtime
+            .file_transfer
+            .list_transfers()
+            .iter()
+            .map(MiShareTransferView::from_transfer_progress)
+            .collect()
+    }
+
+    /// 解析当前生效的 MiShare 接收保存目录。
+    pub fn resolve_mishare_save_dir(&self) -> PathBuf {
+        self.runtime
+            .mishare_save_dir()
+            .map(PathBuf::from)
+            .unwrap_or_else(Self::default_mishare_save_dir)
+    }
+
+    /// 返回默认的 MiShare 接收保存目录（用于无运行时客户端句柄时的兜底）。
+    pub fn default_mishare_save_dir() -> PathBuf {
+        crate::host::config::default_system_download_dir()
+    }
+
+    /// 在系统文件管理器或默认应用中打开本地路径。
+    pub fn open_local_path(path: &Path) -> anyhow::Result<()> {
+        Ok(crate::host::file_manager::open_path(path)?)
+    }
+
+    /// 使用系统默认浏览器打开外部链接。
+    pub fn open_external_url(url: &str) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open").arg(url).spawn();
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", url])
+                .spawn();
+        }
     }
 
     pub fn clear_mishare_transfers(&self) -> anyhow::Result<()> {
@@ -601,7 +517,12 @@ impl DaemonClient {
         Ok(())
     }
 
-    pub fn send_mirror_command(&self, device_id: &str, command: i32) -> anyhow::Result<()> {
+    pub fn send_mirror_command(
+        &self,
+        device_id: &str,
+        command: super::MirrorNavigation,
+    ) -> anyhow::Result<()> {
+        let command = command.wire_command();
         self.call(
             "mirror.inject_command",
             json!({
@@ -697,7 +618,6 @@ impl DaemonClient {
         Ok(())
     }
 
-
     pub fn toggle_favorite(&self, id: i64) -> anyhow::Result<()> {
         self.call("clipboard.toggle_favorite", json!({ "id": id }))?;
         Ok(())
@@ -737,13 +657,7 @@ impl DaemonClient {
     }
 
     pub fn set_autostart(&self, enabled: bool) -> anyhow::Result<()> {
-        let launcher = get_auto_launcher()?;
-        if enabled {
-            launcher.enable()?;
-        } else {
-            launcher.disable()?;
-        }
-        invalidate_local_prefs_cache();
+        self.call("config.autostart.set", json!({ "enabled": enabled }))?;
         Ok(())
     }
 
@@ -752,34 +666,19 @@ impl DaemonClient {
         paths: &[PathBuf],
         target_device_id: Option<&str>,
     ) -> anyhow::Result<usize> {
-        let mut sent = 0;
-        let mut last_err: Option<anyhow::Error> = None;
-        for path in paths {
-            let Some(path_str) = path.to_str() else {
-                continue;
-            };
-            let params = if let Some(target) = target_device_id.filter(|s| !s.is_empty()) {
-                json!({ "path": path_str, "target": target })
-            } else {
-                json!({ "path": path_str })
-            };
-            match self.call("mishare.send", params) {
-                Ok(_) => sent += 1,
-                Err(e) => last_err = Some(e),
-            }
-        }
-        if sent == 0 {
-            if let Some(err) = last_err {
-                return Err(err);
-            }
-        }
-        Ok(sent)
+        let paths: Vec<_> = paths
+            .iter()
+            .map(|path| path.to_str().context("文件路径不是有效 UTF-8"))
+            .collect::<anyhow::Result<_>>()?;
+        let params = json!({ "paths": paths, "target": target_device_id.unwrap_or("") });
+        let result = self.call("mishare.send", params)?;
+        Ok(result
+            .get("transfer_ids")
+            .and_then(Value::as_array)
+            .map_or(1, Vec::len))
     }
 
     pub fn logout(&self) -> anyhow::Result<()> {
-        if let Some(cred) = self.runtime.current_credential() {
-            super::passport::clear_cached_cloud_tokens(&cred.user_id);
-        }
         self.call("account.logout", json!({}))?;
         Ok(())
     }
@@ -806,20 +705,61 @@ impl DaemonClient {
         Ok(())
     }
 
+    /// 捕获 UI 发起操作时的账号身份，后台任务不得临时换用另一个账号的凭证。
+    pub fn cloud_session(&self, user_id: &str) -> Self {
+        let mut bound = self.clone();
+        bound.cloud_scope = Some((
+            self.runtime.account_session_generation(),
+            user_id.to_owned(),
+        ));
+        bound
+    }
+
+    /// 凭证重新签发即使账号 UID 不变，也使旧的云业务请求失效。
+    pub(crate) fn account_session_generation(&self) -> u64 {
+        self.runtime.account_session_generation()
+    }
+
+    pub fn cloud_session_is_current(&self) -> bool {
+        self.cloud_scope.as_ref().is_some_and(|(generation, uid)| {
+            *generation == self.runtime.account_session_generation()
+                && self
+                    .runtime
+                    .current_credential()
+                    .is_some_and(|cred| &cred.user_id == uid)
+        })
+    }
+
     pub fn micloud_client(&self) -> anyhow::Result<super::micloud::MiCloudAccountClient> {
+        anyhow::ensure!(
+            self.cloud_session_is_current(),
+            "小米账号已变化，请重新打开云服务"
+        );
         let cred = self
             .runtime
             .current_credential()
             .ok_or_else(|| anyhow::anyhow!("尚未登录小米账号"))?;
+        anyhow::ensure!(
+            self.cloud_scope
+                .as_ref()
+                .is_some_and(|(_, uid)| uid == &cred.user_id),
+            "小米账号已变化"
+        );
         let pass_token = cred
             .pass_token
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| anyhow::anyhow!("当前登录凭证不含 passToken，请退出后重新登录一次以启用小米云服务"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!("当前登录凭证不含 passToken，请退出后重新登录一次以启用小米云服务")
+            })?;
+        let runtime = std::sync::Arc::downgrade(&self.runtime);
+        let user_id = cred.user_id.clone();
+        let generation = self.runtime.account_session_generation();
         Ok(super::micloud::MiCloudAccountClient::new(
             cred.user_id,
             pass_token,
             cred.c_user_id,
-        ))
+            self.runtime.config.data_dir.clone(),
+        ).with_cache_gate(std::sync::Arc::new(move |write| runtime.upgrade().is_some_and(|rt| rt.with_account_cache_write_for_generation(&user_id, generation, write)))))
     }
 
     pub fn run_micloud_blocking<T, F, Fut>(&self, f: F) -> anyhow::Result<T>
@@ -828,7 +768,12 @@ impl DaemonClient {
         Fut: Future<Output = anyhow::Result<T>>,
     {
         let mc = self.micloud_client()?;
-        crate::runtime::async_rt::block_on_borrowed(f(mc))
+        let result = crate::host::async_rt::block_on_borrowed(f(mc));
+        anyhow::ensure!(
+            self.cloud_session_is_current(),
+            "小米账号已变化，已忽略旧请求结果"
+        );
+        result
     }
 
     pub fn remote_file_status(
@@ -845,7 +790,10 @@ impl DaemonClient {
     pub fn remote_file_connect(
         &self,
         device_id: &str,
-    ) -> anyhow::Result<(String, Vec<crate::services::remote_file::RemoteDeviceFileState>)> {
+    ) -> anyhow::Result<(
+        String,
+        Vec<crate::services::remote_file::RemoteDeviceFileState>,
+    )> {
         let res = self.call("remote_file.connect", json!({ "device_id": device_id }))?;
         let msg = res
             .get("message")
@@ -967,10 +915,7 @@ impl DaemonClient {
             }),
         };
         let res = self.call("remote_file.download", params)?;
-        let local_path = res
-            .get("local_path")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let local_path = res.get("local_path").and_then(Value::as_str).unwrap_or("");
         Ok(PathBuf::from(local_path))
     }
 

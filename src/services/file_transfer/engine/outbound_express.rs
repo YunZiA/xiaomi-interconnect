@@ -9,8 +9,8 @@ use tracing::info;
 use super::{FileTransferEngine, TransferProgress};
 
 impl FileTransferEngine {
-    /// Stream a local file to a peer over Xiaomi's `ExpressChannel` (`libmiexpress-jni.so`) protocol
-    /// (`TlvHandshake` -> `FileSendRequest` -> `TlvStreamSnd` -> `TlvStreamRcvBegin` -> 128KiB `TlvStreamlet` -> `TlvStreamRcvEnd`).
+    /// 通过小米 `ExpressChannel`（`libmiexpress-jni.so`）协议向对端流式发送本地文件
+    /// （`TlvHandshake` -> `FileSendRequest` -> `TlvStreamSnd` -> `TlvStreamRcvBegin` -> 128 KiB `TlvStreamlet` -> `TlvStreamRcvEnd`）。
     pub async fn send_file_via_express_channel(
         &self,
         target_addr: std::net::SocketAddr,
@@ -76,7 +76,7 @@ impl FileTransferEngine {
             },
         );
 
-        // 1. TlvHandshake exchange
+        // 1. TlvHandshake 握手
         write_express_socket_frame(
             &mut stream,
             &TlvExpressFrame::Handshake(TlvHandshake {
@@ -96,7 +96,7 @@ impl FileTransferEngine {
             bail!("Unexpected ExpressChannel handshake response");
         }
 
-        // 2. Send FileSendRequest inside TlvBytes
+        // 2. 通过 TlvBytes 发送 FileSendRequest
         let req_proto = MiShareFileSendProtocol {
             tag: MISHARE_TAG_FILE_SEND_REQUEST,
             body: MiShareFileSendRequest {
@@ -163,7 +163,7 @@ impl FileTransferEngine {
         } else {
             bail!("Unexpected ExpressChannel frame awaiting FileSendResponse: {resp_frame:?}");
         }
-        // 3. Send TlvStreamSnd & await TlvStreamRcvBegin
+        // 3. 发送 TlvStreamSnd 并等待 TlvStreamRcvBegin
         let stream_id = 1i32;
         let header_json = serde_json::json!({
             "fileName": file_name,
@@ -249,7 +249,7 @@ impl FileTransferEngine {
             }
         }
 
-        // 5. Wait for TlvStreamRcvEnd
+        // 5. 等待 TlvStreamRcvEnd
         match tokio::time::timeout(
             std::time::Duration::from_secs(10),
             read_express_socket_frame(&mut stream, session_key),
@@ -261,7 +261,7 @@ impl FileTransferEngine {
             other => bail!("ExpressChannel stream end error: {other:?}"),
         }
 
-        // 6. Send FileSendComplete
+        // 6. 发送 FileSendComplete
         let comp_proto = MiShareFileSendProtocol {
             tag: MISHARE_TAG_FILE_SEND_COMPLETE,
             body: MiShareFileSendComplete {

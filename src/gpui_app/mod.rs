@@ -4,6 +4,7 @@
 pub mod assets;
 pub mod backend;
 pub mod components;
+mod store;
 pub mod theme;
 pub mod tray;
 pub mod views;
@@ -33,8 +34,7 @@ fn ui_single_instance_socket_path() -> PathBuf {
     crate::paths::default_data_directory().join("ui.sock")
 }
 
-/// Ensures at most one GPUI window process exists per user session.
-/// If an instance is already running, notifies it to activate and returns `None`.
+/// 确保同一用户会话内最多只运行一个 GPUI 主窗口实例；若已有实例运行则唤醒它并返回 `None`。
 #[cfg(unix)]
 fn acquire_single_ui_instance() -> Option<UnixListener> {
     let sock_path = ui_single_instance_socket_path();
@@ -53,9 +53,8 @@ fn acquire_single_ui_instance() -> Option<UnixListener> {
     Some(listener)
 }
 
-/// Windows has no Unix-domain socket in `std`, so the single-instance decision
-/// uses a session-local named mutex. A second launch restores the existing
-/// window by title before exiting.
+/// Windows `std` 不支持 Unix 域套接字，因此改用会话局部命名互斥锁做单实例仲裁；
+/// 二次启动时按窗口标题唤醒已有窗口后退出。
 #[cfg(target_os = "windows")]
 fn acquire_single_ui_instance() -> Option<()> {
     use windows::core::HSTRING;
@@ -65,8 +64,7 @@ fn acquire_single_ui_instance() -> Option<()> {
     unsafe {
         let name = HSTRING::from("Local\\com.xiaomi.interconnect.ui");
         let Ok(handle) = CreateMutexW(None, true, &name) else {
-            // Without a mutex the app must still start; a duplicate instance is
-            // preferable to refusing to run.
+            // 即使创建互斥锁失败也应允许应用启动；宁可多开实例也不拒绝运行。
             return Some(());
         };
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -74,19 +72,16 @@ fn acquire_single_ui_instance() -> Option<()> {
             activate_existing_window();
             return None;
         }
-        // The mutex handle is intentionally never closed: it must stay owned
-        // for the whole process lifetime, and dropping a `HANDLE` closes nothing.
+        // 刻意不关闭该互斥锁句柄：须由当前进程整个生命周期持续持有（仅丢弃 HANDLE 变量不会关闭内核句柄）。
         let _held = handle;
         Some(())
     }
 }
 
-/// Surfaces the window of the already-running instance.
+/// 唤醒并置顶已在运行的实例窗口。
 ///
-/// `ShowWindow(SW_RESTORE)` also shows a window hidden with `SW_HIDE`; toggling
-/// `HWND_TOPMOST` raises it above the current z-order, which plain
-/// `SetForegroundWindow` cannot do while another process owns the foreground
-/// lock. `AttachThreadInput` is the last resort for keyboard focus.
+/// `ShowWindow(SW_RESTORE)` 可恢复被 `SW_HIDE` 隐藏的窗口；切换 `HWND_TOPMOST` 再取消
+/// 可绕过其他进程的前台锁限制将其抬至 Z 序顶层；若仍未获得焦点，则用 `AttachThreadInput` 兜底。
 #[cfg(target_os = "windows")]
 fn activate_existing_window() {
     use windows::core::HSTRING;
@@ -157,8 +152,7 @@ fn activate_existing_window() {
     }
 }
 
-/// Named event a second launch signals so the running instance raises its own
-/// window; `SW_RESTORE` alone leaves it behind whatever owns the foreground.
+/// 二次启动时触发的命名事件，通知已运行实例自行抬升窗口（仅靠 `SW_RESTORE` 可能仍被前台窗口遮挡）。
 #[cfg(target_os = "windows")]
 const UI_ACTIVATE_EVENT_NAME: &str = "Local\\com.xiaomi.interconnect.activate";
 
@@ -188,8 +182,7 @@ impl Drop for UiSocketGuard {
 fn optimize_gui_process_memory_and_gpu() {
     #[cfg(target_os = "linux")]
     unsafe {
-        // Cap glibc per-thread malloc arenas to 2 (default is 8 * num_cores)
-        // to prevent multi-threaded background executor arena fragmentation.
+        // 将 glibc 每线程 malloc arena 上限压低至 2（默认为 8 × 核数），防止多线程后台执行器造成内存碎片膨胀。
         libc::mallopt(libc::M_ARENA_MAX, 2);
     }
 }
@@ -201,62 +194,19 @@ pub(crate) fn trim_process_heap() {
     }
 }
 
-pub struct InProcessMiShareConfirmRequest {
-    pub file_name: String,
-    pub file_size: u64,
-    pub sender_name: String,
-    pub out_path: Option<PathBuf>,
-    pub auto_accept: bool,
-}
+use crate::services::file_transfer::confirmation::{ConfirmationReply, ReceivePrompt};
 
 static GPUI_MAIN_LOOP_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-static PENDING_MISHARE_CONFIRM_WINDOWS: std::sync::Mutex<Vec<InProcessMiShareConfirmRequest>> =
+static PENDING_MISHARE_CONFIRM_WINDOWS: std::sync::Mutex<Vec<ReceivePrompt>> =
     std::sync::Mutex::new(Vec::new());
 
-/// 向当前运行中的 GPUI 主事件循环投递非同账号互传接收确认弹窗请求（需用户点击「接受 / 拒绝」）。
-pub fn request_in_process_mishare_confirm(
-    file_name: &str,
-    file_size: u64,
-    sender_name: &str,
-    out_path: &std::path::Path,
-) -> bool {
-    if !GPUI_MAIN_LOOP_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
-        return false;
+fn enqueue_receive_prompt(request: ReceivePrompt) {
+    if let Ok(mut queue) = PENDING_MISHARE_CONFIRM_WINDOWS.lock() {
+        if GPUI_MAIN_LOOP_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+            queue.push(request);
+        }
     }
-    let Ok(mut guard) = PENDING_MISHARE_CONFIRM_WINDOWS.lock() else {
-        return false;
-    };
-    guard.push(InProcessMiShareConfirmRequest {
-        file_name: file_name.to_owned(),
-        file_size,
-        sender_name: sender_name.to_owned(),
-        out_path: Some(out_path.to_path_buf()),
-        auto_accept: false,
-    });
-    true
-}
-
-/// 向当前运行中的 GPUI 主事件循环投递同账号免确认互传接收进度/完成弹窗请求。
-pub fn request_in_process_mishare_receiving_window(
-    file_name: &str,
-    file_size: u64,
-    sender_name: &str,
-) -> bool {
-    if !GPUI_MAIN_LOOP_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
-        return false;
-    }
-    let Ok(mut guard) = PENDING_MISHARE_CONFIRM_WINDOWS.lock() else {
-        return false;
-    };
-    guard.push(InProcessMiShareConfirmRequest {
-        file_name: file_name.to_owned(),
-        file_size,
-        sender_name: sender_name.to_owned(),
-        out_path: None,
-        auto_accept: true,
-    });
-    true
 }
 
 fn open_mishare_confirm_window_in_app(
@@ -264,11 +214,13 @@ fn open_mishare_confirm_window_in_app(
     file_size: u64,
     sender_name: String,
     out_path: Option<PathBuf>,
+    reply: Option<ConfirmationReply>,
     in_process: bool,
     auto_accept: bool,
     cx: &mut App,
 ) {
     let out_close = out_path.clone();
+    let reply_close = reply.clone();
     let init_title = if auto_accept {
         "正在接收"
     } else {
@@ -291,6 +243,9 @@ fn open_mishare_confirm_window_in_app(
         },
         move |window, cx| {
             window.on_window_should_close(cx, move |_window, cx| {
+                if let Some(reply) = &reply_close {
+                    reply.decide(false);
+                }
                 if let Some(ref p) = out_close {
                     if !p.exists() {
                         let _ = fs::write(p, "reject");
@@ -312,6 +267,7 @@ fn open_mishare_confirm_window_in_app(
                     file_size,
                     sender_name,
                     out_path,
+                    reply,
                     win_handle,
                     in_process,
                     auto_accept,
@@ -337,12 +293,14 @@ pub fn run_mishare_confirm_window(
 ) {
     optimize_gui_process_memory_and_gpu();
     gpui_platform::application().with_assets(assets::EmbeddedImages).run(move |cx: &mut App| {
+        components::focus::bind_keys(cx);
         mishare_window::bind_mishare_window_keys(cx);
         open_mishare_confirm_window_in_app(
             file_name,
             file_size,
             sender_name,
             Some(out_path),
+            None,
             false,
             false,
             cx,
@@ -353,9 +311,9 @@ pub fn run_mishare_confirm_window(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LaunchMode {
-    /// Autostart entry point: run in the tray with the window minimised.
+    /// 开机自启模式：以托盘常驻启动并隐藏主窗口。
     Hidden,
-    /// Inbound MiShare confirmation dialog spawned by the helper process.
+    /// 辅助路径拉起的入站小米互传接收确认弹窗模式。
     MiShareConfirm {
         file_name: String,
         file_size: u64,
@@ -451,8 +409,7 @@ fn rotate_log(data_dir: &std::path::Path, log_path: &std::path::Path) {
     let _ = fs::rename(log_path, data_dir.join("app.log.1"));
 }
 
-/// Single-process logging: one subscriber owns `<data_dir>/app.log`, replacing
-/// the per-process stderr pipes the old daemon and helper used.
+/// 单进程日志初始化：由单一订阅器独占写入 `<data_dir>/app.log`，替代旧版多进程各自的 stderr 管道。
 fn init_logging(data_dir: &std::path::Path) {
     let log_path = data_dir.join("app.log");
     // 启动时超限先轮转：不把新进程继续拴在已经诱发写阻塞的巨文件上。
@@ -513,6 +470,7 @@ fn init_logging(data_dir: &std::path::Path) {
 pub fn run_main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mode = LaunchMode::from_args(&args);
+    let data_dir = crate::paths::default_data_directory();
 
     if let LaunchMode::MiShareConfirm {
         file_name,
@@ -521,14 +479,13 @@ pub fn run_main() {
         out_path,
     } = mode
     {
+        theme::initialize_theme_preferences(&data_dir);
         run_mishare_confirm_window(file_name, file_size, sender, out_path);
         return;
     }
     let start_minimized = matches!(mode, LaunchMode::Hidden);
 
-    // Claim the single-instance slot before opening the runtime: a second
-    // launch only has to surface the running window and must not open the
-    // database, rebind service ports or spawn helpers first.
+    // 先占领单实例锁再初始化 Runtime：二次启动只需唤醒现有窗口，绝不能重复打开数据库或绑定端口。
     let Some(ui_listener) = acquire_single_ui_instance() else {
         return;
     };
@@ -536,11 +493,9 @@ pub fn run_main() {
         path: ui_single_instance_socket_path(),
     };
 
-    // Single-process architecture: this process owns the runtime, the tray, the
-    // inbound helper supervision and every control path. There is no daemon and
-    // no control socket; requests are dispatched in-process.
-    let data_dir = crate::paths::default_data_directory();
+    // 单进程架构：由当前进程统一持有 Runtime、系统托盘、服务监管与全部控制面请求，无独立守护进程与控制套接字。
     let _ = fs::create_dir_all(&data_dir);
+    theme::initialize_theme_preferences(&data_dir);
     init_logging(&data_dir);
     let runtime = match crate::runtime::Runtime::open(&data_dir) {
         Ok(runtime) => runtime,
@@ -551,13 +506,28 @@ pub fn run_main() {
         }
     };
     let _ = runtime.load_credential();
+    crate::runtime::set_process_runtime(&runtime);
+    runtime.file_transfer.install_confirmation_handler(std::sync::Arc::new(enqueue_receive_prompt));
+    // 桌面宿主明确选择保留同账号互传免确认体验；只对当前已认证账号授权，
+    // 未登录、账号换代或业务关闭时不允许旧连接继续接收。
+    let receive_owner = std::sync::Arc::downgrade(&runtime);
+    runtime.file_transfer.install_same_account_receive_policy(std::sync::Arc::new(move |account_uid| {
+        use crate::services::file_transfer::confirmation::SameAccountReceivePolicy;
+        if receive_owner.upgrade().is_some_and(|runtime| {
+            runtime.cross_device_flow_enabled()
+                && runtime.identity_is_ready_for_realtime()
+                && runtime.current_credential().is_some_and(|credential| credential.user_id == account_uid)
+        }) {
+            SameAccountReceivePolicy::Accept
+        } else {
+            SameAccountReceivePolicy::Reject
+        }
+    }));
     if runtime.cross_device_flow_enabled() {
         let _ = runtime.start_unified_service();
     }
-    // The removed daemon used to own the local clipboard monitor; the GUI
-    // process is now the only owner, so capture must start here.
+    // 本 GUI 进程是本地剪贴板监听的唯一持有者，必须在此启动采集线程。
     let _ = runtime.start_clipboard_monitor_worker();
-    crate::runtime::set_process_runtime(&runtime);
 
     let client = DaemonClient::new();
     #[cfg(target_os = "linux")]
@@ -565,9 +535,10 @@ pub fn run_main() {
 
     let mut initial_logged_in = client.fetch_snapshot().logged_in;
     if !initial_logged_in {
-        let d2d_path = crate::paths::default_data_directory()
-            .join("xiaomi")
-            .join("d2d-keys.json");
+        let d2d_path = crate::continuity::identity::bootstrap::BootstrapPaths::for_data_dir(
+            &data_dir,
+        )
+        .d2d_keys;
         if d2d_path.is_file() {
             for _ in 0..8 {
                 std::thread::sleep(Duration::from_millis(50));
@@ -584,11 +555,8 @@ pub fn run_main() {
 
     optimize_gui_process_memory_and_gpu();
     gpui_platform::application().with_assets(assets::EmbeddedImages).run(move |cx: &mut App| {
-        // The workspace replaces its window when the logged-in state flips
-        // (login -> workspace metrics). Quitting on the "last window closed"
-        // would terminate the app during that hand-over, so lifetime is
-        // explicit: titlebar close hides the window; tray quit and the
-        // explicit shutdown actions call `cx.quit()` themselves.
+        // 登录态切换（登录页 -> 主工作区）时会替换窗口；若按“最后窗口关闭即退出”会在交接瞬间误退，
+        // 因此显式控制退出时机：点标题栏关闭仅隐藏窗口，仅托盘“退出”或显式退出动作才调用 `cx.quit()`。
         cx.set_quit_mode(gpui::QuitMode::Explicit);
         text_input::bind_text_input_keys(cx);
         components::focus::bind_keys(cx);
@@ -639,10 +607,9 @@ pub fn run_main() {
         if let Ok(mut slot) = ACTIVE_WORKSPACE_WINDOW.lock() {
             *slot = Some(window_handle);
         }
-        // Tray, activation listener and periodic heap trimming share one
-        // foreground task: the app process is the only owner of the tray now.
+        // 托盘事件轮询、唤醒监听与定期堆内存修剪共用同一前台调度循环。
         trim_process_heap();
-        let tray = tray::AppTrayManager::init().ok();
+        let mut tray = tray::AppTrayManager::init().ok();
         #[cfg(target_os = "windows")]
         let activate_event = create_ui_activate_event();
         let mut pending_hidden = start_minimized;
@@ -657,7 +624,7 @@ pub fn run_main() {
                 if tick_count % 180 == 0 {
                     trim_process_heap();
                 }
-                let pending_confirms: Vec<InProcessMiShareConfirmRequest> =
+                let pending_confirms: Vec<ReceivePrompt> =
                     PENDING_MISHARE_CONFIRM_WINDOWS
                         .lock()
                         .map(|mut q| std::mem::take(&mut *q))
@@ -665,20 +632,21 @@ pub fn run_main() {
                 if !pending_confirms.is_empty() {
                     let _ = cx.update(|cx| {
                         for req in pending_confirms {
+                            let auto_accept = req.reply.is_none();
                             open_mishare_confirm_window_in_app(
                                 req.file_name,
                                 req.file_size,
                                 req.sender_name,
-                                req.out_path,
+                                None,
+                                req.reply,
                                 true,
-                                req.auto_accept,
+                                auto_accept,
                                 cx,
                             );
                         }
                     });
                 }
-                // mapped; minimising during creation is silently undone when
-                // the platform shows the window for the first frame.
+                // 需待窗口完成首帧映射后再隐藏；若在创建阶段直接隐藏，平台首帧显示时会将其静默撤销。
                 if pending_hidden {
                     pending_hidden = false;
                     let _ = cx.update(|cx| {
@@ -723,11 +691,25 @@ pub fn run_main() {
                         activated = true;
                     }
                 }
-                if let Some(tray) = tray.as_ref() {
+                if let Some(tray) = tray.as_mut() {
                     tray.poll_events(
                         || TRAY_OPEN_REQUESTED.store(true, std::sync::atomic::Ordering::Release),
                         || TRAY_QUIT_REQUESTED.store(true, std::sync::atomic::Ordering::Release),
                     );
+                    if let Some(rt) = crate::runtime::process_runtime() {
+                        if rt.tray_flash_enabled() {
+                            if rt.take_tray_flash_requested() {
+                                tray.trigger_flash();
+                            } else {
+                                tray.tick_flash();
+                            }
+                        } else {
+                            let _ = rt.take_tray_flash_requested();
+                            tray.cancel_flash();
+                        }
+                    } else {
+                        tray.tick_flash();
+                    }
                 }
                 let mut quit = false;
                 if TRAY_OPEN_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel) {
@@ -775,8 +757,10 @@ pub fn run_main() {
     });
 
     GPUI_MAIN_LOOP_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
-    // The GUI owns the runtime, so it also owns the helper child process: stop
-    // the service before exiting so no orphan keeps the UDP port bound.
+    if let Ok(mut queue) = PENDING_MISHARE_CONFIRM_WINDOWS.lock() {
+        queue.clear();
+    }
+    // 退出前由本进程停止运行时及全部网络服务，避免遗留端口占用。
     runtime.shutdown_daemon_runtime();
 }
 
@@ -790,8 +774,7 @@ static ACTIVE_WORKSPACE_VIEW: std::sync::Mutex<Option<gpui::Entity<InterconnectW
 static LAST_WORKSPACE_BOUNDS: std::sync::Mutex<Option<Bounds<gpui::Pixels>>> =
     std::sync::Mutex::new(None);
 
-/// Remembers the window geometry before the platform window is removed so the
-/// tray can recreate it at the same position.
+/// 在平台窗口销毁前记住几何位置，便于从托盘重新打开时在原位置恢复。
 #[cfg(not(target_os = "windows"))]
 fn remember_closed_workspace_window(window: &Window) {
     if let Ok(mut slot) = LAST_WORKSPACE_BOUNDS.lock() {
@@ -802,11 +785,10 @@ fn remember_closed_workspace_window(window: &Window) {
     }
 }
 
-/// Hides the main window without ending the process.
+/// 隐藏主窗口而不退出进程。
 ///
-/// Windows keeps the native HWND alive and hides it, which preserves the
-/// existing `WindowHandle`; Linux/macOS remove the GPUI window and recreate it
-/// from `ACTIVE_WORKSPACE_VIEW` when the tray asks for it.
+/// Windows 保留原生 HWND 并执行 `SW_HIDE` 以维持既有 `WindowHandle`；
+/// Linux/macOS 则移除 GPUI 窗口，待托盘唤醒时基于 `ACTIVE_WORKSPACE_VIEW` 重建。
 pub(crate) fn hide_active_workspace_window(window: &mut Window) {
     #[cfg(target_os = "windows")]
     {
@@ -827,7 +809,7 @@ pub(crate) fn hide_active_workspace_window(window: &mut Window) {
     }
 }
 
-/// Handles a platform close request for the main window.
+/// 处理主窗口的系统关闭请求：Windows 隐藏句柄并拦截关闭，其余平台记录坐标后允许移除窗口。
 fn handle_main_window_close(window: &mut Window) -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -855,13 +837,11 @@ fn reopen_active_workspace_window(cx: &mut App) {
         .ok()
         .and_then(|slot| *slot)
         .unwrap_or_default();
-    let logged_in = view.read(cx).snapshot.logged_in;
+    let logged_in = view.read(cx).snapshot(cx).logged_in;
     reopen_centered_workspace_window(view, logged_in, old_bounds, cx);
 }
 
-/// Windows `Window::activate_window` only restores minimized windows; a window
-/// hidden with `SW_HIDE` must be shown explicitly, and raising it above the
-/// current z-order keeps a background activation visible.
+/// Windows 下 `Window::activate_window` 仅恢复最小化窗口；对 `SW_HIDE` 隐藏的窗口需显式 `SW_SHOW` 并抬升 Z 序。
 fn show_hidden_workspace_window() {
     #[cfg(target_os = "windows")]
     {

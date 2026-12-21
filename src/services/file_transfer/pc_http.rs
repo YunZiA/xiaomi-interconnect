@@ -1,22 +1,20 @@
-//! Legacy PC MiShare HTTP API (`/api/1.0/*`) and the netty push endpoints
-//! (`/download`, `/thumbnail`, `/websocket`).
+//! 旧版 PC 小米互传 HTTP API（`/api/1.0/*`）与 netty 推送端点
+//! （`/download`、`/thumbnail`、`/websocket`）。
 //!
-//! Recovered from `com.miui.mishare.connectivity`:
-//! * `pc/send/b.java` — `fileinfo`(1), `file`(2), `report`(3),
-//!   `taskcomplete`(4), `fileverify`(5). Every request needs `user` + `task`
-//!   query parameters that match the active task, otherwise
-//!   `NOT_FOUND_TASK(3)`. `file` additionally needs `id`.
-//! * `p079n1.a` status codes (`{"status": n, "data": {"reason": …}}`).
-//! * `pc/model/{a,b,d,e,g}.java` — response envelope `{status, data}`,
-//!   `fileinfo` payload `{version:"1", data:[{name,size,id,md5,type,path}]}`,
-//!   `taskcomplete` payload `{action, nexttaskid, nexttaskfilecnt}`.
-//! * `D1/l.java` — netty `/download?taskId=…`, `/thumbnail?taskId=…`
-//!   (`application/octet-stream`) and `/websocket` progress frames
-//!   (`{status, taskId, type, …}`, type 2 = error, 3 = cancel).
+//! 协议细节还原自 `com.miui.mishare.connectivity`：
+//! * `pc/send/b.java` — `fileinfo`(1)、`file`(2)、`report`(3)、
+//!   `taskcomplete`(4)、`fileverify`(5)。所有请求均需携带与当前活跃任务匹配的
+//!   `user` 和 `task` 查询参数，否则返回 `NOT_FOUND_TASK(3)`；`file` 还需提供 `id`。
+//! * `p079n1.a` 状态码（`{"status": n, "data": {"reason": …}}`）。
+//! * `pc/model/{a,b,d,e,g}.java` — 响应信封 `{status, data}`、
+//!   `fileinfo` 载荷 `{version:"1", data:[{name,size,id,md5,type,path}]}`、
+//!   `taskcomplete` 载荷 `{action, nexttaskid, nexttaskfilecnt}`。
+//! * `D1/l.java` — netty `/download?taskId=…`、`/thumbnail?taskId=…`
+//!   （`application/octet-stream`）与 `/websocket` 进度帧
+//!   （`{status, taskId, type, …}`，type 2 = 错误，3 = 取消）。
 //!
-//! The WebSocket frame types 0/1/4 for start/progress/finish are inferred from
-//! the surrounding JSON builders; the two error types are explicit in the
-//! decompiled handler.
+//! WebSocket 帧类型 0/1/4（开始/进度/完成）根据上下文 JSON 构造逻辑推断；
+//! 两种错误类型（2/3）在反编译处理器中明确出现。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -26,7 +24,7 @@ use sha1::{Digest as Sha1Digest, Sha1};
 use sha2::Sha256;
 use tokio::io::AsyncWriteExt;
 
-/// `p079n1.a` status values.
+/// `p079n1.a` 状态码定义。
 pub mod status {
     pub const NO_ERROR: i32 = 0;
     pub const HTTP_METHOD_ERROR: i32 = 1;
@@ -40,7 +38,7 @@ pub mod status {
     pub const FILE_VERIFY_FAIL: i32 = 9;
 }
 
-/// `report` action codes (`pc/send/g.java:518-538`, `pc/receive/d.java:145, 252, 376, 423, 579`).
+/// `report` 操作码（`pc/send/g.java:518-538`，`pc/receive/d.java:145, 252, 376, 423, 579`）。
 pub mod report_action {
     pub const RECEIVER_CANCELED: i32 = 2;
     pub const FILE_START: i32 = 3;
@@ -49,7 +47,7 @@ pub mod report_action {
     pub const INSUFFICIENT_STORAGE: i32 = 8;
 }
 
-/// `g.java` transfer state machine.
+/// `g.java` 传输状态机。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskState {
     #[cfg(target_os = "linux")]
@@ -60,7 +58,7 @@ pub enum TaskState {
     Canceled,
 }
 
-/// One file advertised in the `fileinfo` response (`pc/model/a.java`).
+/// `fileinfo` 响应中通告的单个文件条目（`pc/model/a.java`）。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct PcFileEntry {
     #[serde(default)]
@@ -75,29 +73,29 @@ pub struct PcFileEntry {
     pub file_type: i32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
-    /// Local path backing `id`; not serialized to peers.
+    /// `id` 对应的本地文件路径；不序列化给对端。
     #[serde(skip)]
     pub local_path: Option<PathBuf>,
-    /// MIME used as the `/api/1.0/file` content type.
+    /// 作为 `/api/1.0/file` Content-Type 的 MIME 类型。
     #[serde(skip)]
     pub mime_type: String,
 }
 
-/// Response envelope (`pc/model/e.java`).
+/// 响应信封（`pc/model/e.java`）。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PcEnvelope<T> {
     pub status: i32,
     pub data: T,
 }
 
-/// Error payload (`pc/model/f.java`).
+/// 错误载荷（`pc/model/f.java`）。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PcErrorData {
     pub reason: String,
 }
 
-/// `fileinfo` response (`pc/model/g.java` extends `e<List<a>>`, so `status`,
-/// `version` and `data` are siblings).
+/// `fileinfo` 响应（`pc/model/g.java` 继承自 `e<List<a>>`，因此 `status`、
+/// `version` 与 `data` 为同级字段）。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PcFileInfoEnvelope {
     pub status: i32,
@@ -105,7 +103,7 @@ pub struct PcFileInfoEnvelope {
     pub data: Vec<PcFileEntry>,
 }
 
-/// `taskcomplete` payload (`pc/model/d.java`).
+/// `taskcomplete` 载荷（`pc/model/d.java`）。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PcCompleteData {
     pub action: i32,
@@ -113,7 +111,7 @@ pub struct PcCompleteData {
     pub nexttaskfilecnt: i32,
 }
 
-/// `report`/`fileverify` request body (`pc/model/b.java`).
+/// `report`/`fileverify` 请求体（`pc/model/b.java`）。
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct PcReportBody {
     #[serde(default)]
@@ -128,8 +126,7 @@ pub struct PcReportBody {
     pub total: i64,
 }
 
-/// Request envelope (`pc/send/g.java` parses every POST body as
-/// `model.e<T>`: `{status, data}`).
+/// 请求信封（`pc/send/g.java` 将所有 POST 请求体解析为 `model.e<T>`：`{status, data}`）。
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct PcRequestEnvelope<T> {
     #[serde(default)]
@@ -138,19 +135,19 @@ pub struct PcRequestEnvelope<T> {
     pub data: Option<T>,
 }
 
-/// One active PC push task (`pc/send/g.java`).
+/// 单个活跃的 PC 推送任务（`pc/send/g.java`）。
 #[derive(Debug, Clone)]
 pub struct PcTask {
     pub task_id: String,
     pub user: String,
     pub files: Vec<PcFileEntry>,
     pub state: TaskState,
-    /// Per-file progress reported by the receiver (`cur`, `total`).
+    /// 接收端上报的按文件进度 `(cur, total)`。
     pub progress: HashMap<String, (i64, i64)>,
-    /// `senderId`/`senderName` echoed in the `sendRequest` action.
+    /// 在 `sendRequest` 动作中回传的 `senderId`/`senderName`。
     pub sender_id: String,
     pub sender_name: String,
-    /// Optional thumbnail advertised with `sendRequest` (`k.b(taskId)`).
+    /// 随 `sendRequest` 通告的可选缩略图（`k.b(taskId)`）。
     pub thumbnail: Vec<u8>,
     pub thumbnail_width: i32,
     pub thumbnail_height: i32,
@@ -177,13 +174,13 @@ impl PcTask {
         self.files.iter().find(|file| file.id == id)
     }
 
-    /// `TaskSession` total bytes.
+    /// `TaskSession` 总字节数。
     pub fn total_bytes(&self) -> u64 {
         self.files.iter().map(|file| file.size).sum()
     }
 }
 
-/// Single-task registry matching `b.java`'s `f12713a` field.
+/// 单任务注册表，对应 `b.java` 的 `f12713a` 字段。
 #[derive(Debug, Default)]
 pub struct PcTaskRegistry {
     task: Option<PcTask>,
@@ -211,7 +208,7 @@ impl PcTaskRegistry {
 
 }
 
-/// Parsed HTTP request from a raw TCP stream.
+/// 从原始 TCP 流解析出的 HTTP 请求。
 #[derive(Debug, Clone, Default)]
 pub struct PcHttpRequest {
     pub method: String,
@@ -230,8 +227,7 @@ impl PcHttpRequest {
         self.headers.get(&name.to_ascii_lowercase()).map(String::as_str)
     }
 
-    /// Parse one request from `buffer`. Returns the request plus the number of
-    /// bytes consumed so a keep-alive loop can continue.
+    /// 从 `buffer` 解析单个 HTTP 请求，返回请求对象及已消费字节数，便于 keep-alive 循环继续读取。
     pub fn parse(buffer: &[u8]) -> anyhow::Result<(Self, usize)> {
         let header_end = find_subslice(buffer, b"\r\n\r\n")
             .ok_or_else(|| anyhow::anyhow!("truncated HTTP header"))?;
@@ -333,19 +329,19 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-/// HTTP response produced by the PC router.
+/// PC 路由生成的 HTTP 响应。
 pub enum PcHttpResponse {
     Json {
         status: i32,
         body: Vec<u8>,
     },
-    /// Body streamed from disk (`/api/1.0/file`, `/download`).
+    /// 从磁盘流式传输的文件响应体（`/api/1.0/file`、`/download`）。
     File {
         path: PathBuf,
         mime_type: String,
         file_name: String,
     },
-    /// Raw octet-stream body (thumbnails).
+    /// 原始八位字节流响应体（缩略图）。
     Bytes {
         content_type: String,
         body: Vec<u8>,
@@ -378,7 +374,7 @@ fn reason_for(code: i32) -> &'static str {
     }
 }
 
-/// Minimal HTTP server response writer.
+/// 极简 HTTP 服务端响应写入器。
 pub async fn write_response<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     response: PcHttpResponse,
@@ -433,8 +429,7 @@ pub async fn write_response<W: AsyncWriteExt + Unpin>(
     Ok(())
 }
 
-/// Route a PC push request. `thumbnails` maps `task_id` to thumbnail bytes
-/// (`D1/l.java` `/thumbnail`).
+/// 路由 PC 推送请求；`thumbnails` 将 `task_id` 映射到缩略图字节（`D1/l.java` `/thumbnail`）。
 pub fn route(
     request: &PcHttpRequest,
     tasks: &mut PcTaskRegistry,
@@ -594,8 +589,7 @@ fn api_taskcomplete(request: &PcHttpRequest, tasks: &mut PcTaskRegistry) -> PcHt
         Ok(task) => task,
         Err(response) => return response,
     };
-    // `g.l` checks the envelope status; non-zero means the receiver failed and
-    // the session reports 201 but still answers `status:0`.
+    // `g.l` 检查信封状态；非零表示接收端失败，会话内部记为 201 但仍返回 `status: 0`。
     if envelope.status == 0 {
         task.state = TaskState::Completed;
     } else {
@@ -664,7 +658,7 @@ fn netty_download(request: &PcHttpRequest, tasks: &mut PcTaskRegistry) -> PcHttp
             Err(_) => PcHttpResponse::error(status::FILE_NOT_EXIST),
         }
     } else {
-        // Single-file fallback when TAR was not requested.
+        // 未请求 TAR 时的单文件回退分支。
         match task.files.first() {
             Some(file) => match file.local_path.clone() {
                 Some(path) if path.exists() => PcHttpResponse::File {
@@ -702,11 +696,10 @@ fn netty_thumbnail(
     }
 }
 
-// ── WebSocket control channel (`D1/f.java`, `D1/l.java`) ───────────────────
+// ── WebSocket 控制通道（`D1/f.java`、`D1/l.java`） ─────────────────────────────
 
-/// WebSocket control protocol (`D1/f`): text frames are
-/// `action:<seq>:<name>?<json>` from the sender and
-/// `ack:<seq>:<name>?<json>` from the receiver.
+/// WebSocket 控制协议（`D1/f`）：发送端发送 `action:<seq>:<name>?<json>` 文本帧，
+/// 接收端回复 `ack:<seq>:<name>?<json>`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WsMessage {
     pub ack: bool,
@@ -715,24 +708,24 @@ pub struct WsMessage {
     pub json: Option<serde_json::Value>,
 }
 
-/// Action names used by the server.
+/// 服务端使用的动作名称。
 pub mod ws_name {
     pub const VERSION_NEGOTIATION: &str = "versionNegotiation";
     pub const SEND_REQUEST: &str = "sendRequest";
     pub const STATUS: &str = "status";
 }
 
-/// Client action `status.type` values (`D1/l.java` `handleAction`).
+/// 客户端 `status.type` 状态值（`D1/l.java` `handleAction`）。
 pub mod ws_status_type {
-    /// Transfer finished successfully.
+    /// 传输成功完成。
     pub const COMPLETED: i32 = 1;
-    /// Transfer error.
+    /// 传输失败。
     pub const ERROR: i32 = 2;
-    /// Transfer canceled.
+    /// 传输已取消。
     pub const CANCELED: i32 = 3;
 }
 
-/// Build `action:<seq>:<name>?<json>` (or the `ack:` form).
+/// 构造 `action:<seq>:<name>?<json>`（或 `ack:` 形式）文本帧字节。
 pub fn ws_format(ack: bool, seq: u32, name: &str, json: Option<&serde_json::Value>) -> Vec<u8> {
     let mut text = format!("{}:{seq}:{name}", if ack { "ack" } else { "action" });
     if let Some(json) = json {
@@ -742,8 +735,7 @@ pub fn ws_format(ack: bool, seq: u32, name: &str, json: Option<&serde_json::Valu
     text.into_bytes()
 }
 
-/// Parse `action:`/`ack:` frames (`D1/f.f` pattern
-/// `^(\w+):(\d+):(\w+)(\?(.*))?$`).
+/// 解析 `action:`/`ack:` 帧（`D1/f.f` 模式 `^(\w+):(\d+):(\w+)(\?(.*))?$`）。
 pub fn ws_parse(text: &str) -> Option<WsMessage> {
     let (prefix, rest) = text.split_once(':')?;
     let ack = match prefix {
@@ -767,8 +759,7 @@ pub fn ws_parse(text: &str) -> Option<WsMessage> {
     Some(WsMessage { ack, seq, name: name.to_owned(), json })
 }
 
-/// Server `versionNegotiation` action (sent immediately after the handshake,
-/// `D1/l.java:1245-1246`, `D1/k.java:25-29`).
+/// 服务端 `versionNegotiation` 动作（握手完成后立即发送，见 `D1/l.java:1245-1246`、`D1/k.java:25-29`）。
 pub fn ws_version_negotiation() -> Vec<u8> {
     ws_format(
         false,
@@ -778,7 +769,7 @@ pub fn ws_version_negotiation() -> Vec<u8> {
     )
 }
 
-/// Server `sendRequest` action listing the task the PC should pull.
+/// 服务端 `sendRequest` 动作，通告待 PC 拉取的任务。
 pub fn ws_send_request(task: &PcTask, sender_id: &str, sender_name: &str) -> Vec<u8> {
     let file_urls: Vec<String> = task
         .files
@@ -815,15 +806,15 @@ pub fn ws_send_request(task: &PcTask, sender_id: &str, sender_name: &str) -> Vec
     ws_format(false, 1, ws_name::SEND_REQUEST, Some(&json))
 }
 
-/// Server ACK for a client action (no payload, matching `a(i5, str)`).
+/// 服务端对客户端动作的 ACK（无载荷，对应 `a(i5, str)`）。
 pub fn ws_ack(seq: u32, name: &str) -> Vec<u8> {
     ws_format(true, seq, name, None)
 }
 
-/// Encode one unmasked server text frame.
+/// 编码单个未掩码的服务端文本帧。
 pub fn ws_encode_text(payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(payload.len() + 10);
-    frame.push(0x81); // FIN + text
+    frame.push(0x81); // FIN + 文本帧
     match payload.len() {
         len if len < 126 => frame.push(len as u8),
         len if len <= u16::MAX as usize => {
@@ -839,7 +830,7 @@ pub fn ws_encode_text(payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-/// Decode one client frame (masked). Returns `(opcode, payload, consumed)`.
+/// 解码单个客户端帧（已掩码），返回 `(opcode, payload, consumed)`。
 pub fn ws_decode_frame(bytes: &[u8]) -> anyhow::Result<Option<(u8, Vec<u8>, usize)>> {
     if bytes.len() < 2 {
         return Ok(None);
@@ -886,7 +877,7 @@ pub fn ws_decode_frame(bytes: &[u8]) -> anyhow::Result<Option<(u8, Vec<u8>, usiz
     Ok(Some((opcode, payload, offset + length)))
 }
 
-/// `Sec-WebSocket-Accept` value for a client key.
+/// 计算客户端密钥对应的 `Sec-WebSocket-Accept` 值。
 pub fn ws_accept_key(client_key: &str) -> String {
     use base64::Engine;
     let mut hasher = Sha1::new();
@@ -895,7 +886,7 @@ pub fn ws_accept_key(client_key: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
 }
 
-/// Upgrade handshake response for `/websocket`.
+/// `/websocket` 升级握手响应。
 pub fn ws_handshake_response(client_key: &str) -> String {
     format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
@@ -903,9 +894,9 @@ pub fn ws_handshake_response(client_key: &str) -> String {
     )
 }
 
-// ── Push receiver (phone-hosted netty server → PC client) ──────────────────
+// ── 推送接收端（手机端 netty 服务端 → PC 客户端） ──────────────────────────
 
-/// One task announced by the phone's `sendRequest` action.
+/// 手机端 `sendRequest` 动作通告的单个待接收任务。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PcIncomingTask {
     pub task_id: String,
@@ -913,7 +904,7 @@ pub struct PcIncomingTask {
     pub mime_type: String,
     pub file_count: usize,
     pub total_size: u64,
-    /// `fileUrl` entries separated by `##` (content URIs on Android).
+    /// 以 `##` 分隔的 `fileUrl` 条目（Android 端为 content URI）。
     pub file_urls: Vec<String>,
     pub sender_id: String,
     pub sender_name: String,
@@ -967,7 +958,7 @@ impl PcIncomingTask {
     }
 }
 
-/// Encode one masked client text frame (RFC 6455 requires masking).
+/// 编码单个带掩码的客户端文本帧（RFC 6455 要求客户端帧必须掩码）。
 pub fn ws_encode_client_text(payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(payload.len() + 14);
     frame.push(0x81);
@@ -993,7 +984,7 @@ pub fn ws_encode_client_text(payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-/// Minimal WebSocket client for the phone-hosted `/websocket` push channel.
+/// 面向手机端 `/websocket` 推送通道的极简 WebSocket 客户端。
 pub struct PcPushClient {
     stream: tokio::net::TcpStream,
     pending: Vec<u8>,
@@ -1001,7 +992,7 @@ pub struct PcPushClient {
 }
 
 impl PcPushClient {
-    /// Connect and complete the RFC 6455 handshake.
+    /// 建立连接并完成 RFC 6455 握手。
     pub async fn connect(addr: std::net::SocketAddr) -> anyhow::Result<Self> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = tokio::time::timeout(
@@ -1078,7 +1069,7 @@ impl PcPushClient {
         Ok(())
     }
 
-    /// Wait for the phone's `sendRequest` action.
+    /// 等待手机端下发 `sendRequest` 动作。
     pub async fn next_send_request(&mut self) -> anyhow::Result<PcIncomingTask> {
         loop {
             let Some((opcode, payload)) = self.read_frame().await? else {
@@ -1087,7 +1078,7 @@ impl PcPushClient {
             match opcode {
                 0x8 => bail!("PC push channel closed"),
                 0x9 => {
-                    // Pong with the same payload.
+                    // 原样载荷回复 Pong。
                     use tokio::io::AsyncWriteExt;
                     let mut pong = vec![0x8A, payload.len() as u8];
                     pong.extend_from_slice(&payload);
@@ -1115,13 +1106,13 @@ impl PcPushClient {
                             };
                             let task = PcIncomingTask::from_json(json)
                                 .ok_or_else(|| anyhow::anyhow!("sendRequest is missing taskId"))?;
-                            // ACK the action before pulling bytes (`d()`).
+                            // 拉取文件字节前先回复 ACK（`d()`）。
                             let ack = format!("ack:{}:{}", message.seq, ws_name::SEND_REQUEST);
                             self.send_text(ack.as_bytes()).await?;
                             return Ok(task);
                         }
                         ws_name::STATUS => {
-                            // Phone-side status (error/cancel) before a task.
+                            // 任务建立前的手机端状态通知（错误/取消）。
                             let ack = format!("ack:{}:{}", message.seq, ws_name::STATUS);
                             self.send_text(ack.as_bytes()).await?;
                         }
@@ -1133,8 +1124,7 @@ impl PcPushClient {
         }
     }
 
-    /// Pull the announced file via `GET /download?taskId=…` and report
-    /// completion with a `status` action.
+    /// 通过 `GET /download?taskId=…` 拉取通告文件，并发送 `status` 动作上报完成。
     pub async fn download(
         &mut self,
         addr: std::net::SocketAddr,
@@ -1171,7 +1161,7 @@ impl PcPushClient {
                 sha256,
             }
         };
-        // Report success (`status.type = 1`).
+        // 上报成功（`status.type = 1`）。
         let seq = self.next_action_seq;
         self.next_action_seq += 1;
         let action = serde_json::json!({
@@ -1208,7 +1198,7 @@ impl PcPushClient {
 }
 
 impl PcPushClient {
-    /// Convenience: wait for one task and pull its file.
+    /// 便捷入口：等待单个任务并拉取其文件。
     pub async fn receive_one(
         addr: std::net::SocketAddr,
         dest_dir: &Path,
@@ -1219,9 +1209,9 @@ impl PcPushClient {
     }
 }
 
-// ── Pull client (`pc/receive/e.java`) ───────────────────────────────────────
+// ── 拉取客户端（`pc/receive/e.java`） ────────────────────────────────────────
 
-/// Result of a successful PC pull.
+/// PC 拉取成功后的结果。
 #[derive(Debug, Clone)]
 pub struct PcPulledFile {
     pub file_name: String,
@@ -1230,7 +1220,7 @@ pub struct PcPulledFile {
     pub sha256: String,
 }
 
-/// Five-step pull client: `fileinfo → file → report → fileverify → taskcomplete`.
+/// 五步拉取客户端：`fileinfo → file → report → fileverify → taskcomplete`。
 #[cfg(target_os = "linux")]
 pub struct PcHttpClient {
     base_addr: std::net::SocketAddr,
@@ -1274,7 +1264,7 @@ fn safe_file_name(name: &str, fallback: &str) -> String {
 }
 
 
-/// Build a POSIX UStar TAR archive in memory for `files` (`D1/a.java`).
+/// 在内存中为 `files` 构建 POSIX UStar TAR 归档（`D1/a.java`）。
 pub fn build_ustar_tar(files: &[PcFileEntry]) -> anyhow::Result<Vec<u8>> {
     if files.is_empty() {
         bail!("cannot build TAR for empty file list");

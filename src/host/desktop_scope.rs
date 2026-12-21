@@ -1,9 +1,7 @@
-//! Associate the background daemon with its desktop application, even when it
-//! was started by an installer, a terminal, or an XDG autostart entry.
+//! 将后台进程归属到桌面应用对应的 systemd scope（即使由安装器、终端或 XDG 自启动拉起）。
 //!
-//! setsid() only detaches the terminal session; it does not change the cgroup.
-//! Register before spawning the tray/runtime so all children inherit the same
-//! application scope. This is optional integration, not a startup dependency.
+//! `setsid()` 仅脱离终端会话而不会切换 cgroup；应在创建运行时与子进程前注册，
+//! 使后续子进程继承同一应用 scope。该集成为可选增强，不作为启动强依赖。
 
 use anyhow::{bail, Context};
 use std::fs;
@@ -26,8 +24,7 @@ pub(crate) fn register() -> anyhow::Result<()> {
     let mut command = registration_command(pid, &unit);
     run_until(&mut command, deadline)?;
 
-    // StartTransientUnit returns a job, not confirmation that the PID has
-    // already moved. Wait before creating any long-lived child processes.
+    // `StartTransientUnit` 返回的是异步任务而非 PID 已迁入的确认；创建常驻子进程前先等待迁入完成。
     loop {
         if fs::read_to_string("/proc/self/cgroup")?
             .lines()
@@ -54,8 +51,7 @@ fn is_application_scope(cgroup: &str) -> bool {
 }
 
 fn registration_command(pid: u32, unit: &str) -> Command {
-    // busctl ships with systemd; no persistent service or environment import
-    // is needed. Keep the daemon's actual graphical-session environment.
+    // `busctl` 随 systemd 默认提供，无需持久化 service 单元或导入环境变量，从而保留原有图形会话环境。
     let mut command = Command::new("busctl");
     command.args([
         "--user",
@@ -100,7 +96,7 @@ fn run_until(command: &mut Command, deadline: Instant) -> anyhow::Result<()> {
             Ok(Some(status)) => bail!("desktop-scope registration failed: {status}"),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL_INTERVAL),
             result => {
-                // Do not let a stuck or unavailable session bus hang startup.
+                // 避免异常或不可用的会话总线阻塞启动流程。
                 let _ = child.kill();
                 let _ = child.wait();
                 result.context("wait for desktop-scope registration")?;

@@ -1,13 +1,13 @@
-//! CrossFileShare (MiShare) Protobuf protocol messages and codecs.
+//! CrossFileShare (MiShare) Protobuf 协议消息与编解码器。
 //!
-//! Service: `com.xiaomi.mirror:CrossFileShare`
-//! Implements metadata negotiation, chunked streaming, and transfer confirmation.
+//! 服务：`com.xiaomi.mirror:CrossFileShare`
+//! 实现元数据协商、分块流式传输与传输确认。
 
 use anyhow::{bail, Context, Result};
 use prost::Message;
 use sha2::{Digest, Sha256};
 
-/// File metadata announcement request sent by sender before stream begins.
+/// 发送端在数据流开始前发送的文件元数据通告请求。
 #[derive(Clone, PartialEq, Message)]
 pub struct FileTransferMetaRequest {
     #[prost(string, tag = "1")]
@@ -26,7 +26,7 @@ pub struct FileTransferMetaRequest {
     pub chunk_size: i32,
 }
 
-/// Receiver acceptance response indicating readiness and listening TCP port.
+/// 接收端应答，指示是否接收及监听的 TCP 端口。
 #[derive(Clone, PartialEq, Message)]
 pub struct FileTransferMetaResponse {
     #[prost(string, tag = "1")]
@@ -39,7 +39,7 @@ pub struct FileTransferMetaResponse {
     pub reject_reason: String,
 }
 
-/// Individual chunk packet transported over the high-speed data stream.
+/// 通过高速数据流传输的单个分块数据包。
 #[derive(Clone, PartialEq, Message)]
 pub struct FileChunkPacket {
     #[prost(string, tag = "1")]
@@ -54,7 +54,7 @@ pub struct FileChunkPacket {
     pub is_last_chunk: bool,
 }
 
-/// Acknowledgement of individual chunk receipt.
+/// 单个分块的接收确认。
 #[derive(Clone, PartialEq, Message)]
 pub struct FileChunkAck {
     #[prost(string, tag = "1")]
@@ -66,7 +66,7 @@ pub struct FileChunkAck {
 }
 
 impl FileTransferMetaRequest {
-    /// Validate request sanity.
+    /// 校验请求字段合法性。
     pub fn validate(&self) -> Result<()> {
         if self.transfer_id.is_empty() {
             bail!("transfer_id is required");
@@ -86,13 +86,13 @@ impl FileTransferMetaRequest {
         Ok(())
     }
 
-    /// Encode to canonical protobuf bytes.
-#[cfg(target_os = "linux")]
+    /// 编码为标准 Protobuf 字节。
+    #[cfg(target_os = "linux")]
     pub fn encode_to_vec(&self) -> Vec<u8> {
         <Self as Message>::encode_to_vec(self)
     }
 
-    /// Decode from canonical protobuf bytes.
+    /// 从标准 Protobuf 字节解码并校验字段。
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let msg =
             <Self as Message>::decode(bytes).context("Failed to decode FileTransferMetaRequest")?;
@@ -115,21 +115,21 @@ impl FileTransferMetaResponse {
         <Self as Message>::encode_to_vec(self)
     }
 
-#[cfg(target_os = "linux")]
+    #[cfg(target_os = "linux")]
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         <Self as Message>::decode(bytes).context("Failed to decode FileTransferMetaResponse")
     }
 }
 
 impl FileChunkPacket {
-    /// Compute SHA-256 hex digest of this chunk's data.
+    /// 计算分块数据的 SHA-256 十六进制摘要。
     pub fn compute_hash(data: &[u8]) -> String {
         let mut hasher = Sha256::new();
         hasher.update(data);
         hex::encode(hasher.finalize())
     }
 
-    /// Verify this chunk against its embedded hash.
+    /// 校验分块数据是否与内嵌摘要一致（摘要为空时直接通过）。
     pub fn verify_hash(&self) -> bool {
         if self.chunk_hash.is_empty() {
             return true;
@@ -138,7 +138,7 @@ impl FileChunkPacket {
         computed.eq_ignore_ascii_case(&self.chunk_hash)
     }
 
-#[cfg(target_os = "linux")]
+    #[cfg(target_os = "linux")]
     pub fn encode_to_vec(&self) -> Vec<u8> {
         <Self as Message>::encode_to_vec(self)
     }
@@ -161,7 +161,7 @@ impl FileChunkAck {
         <Self as Message>::encode_to_vec(self)
     }
 
-#[cfg(target_os = "linux")]
+    #[cfg(target_os = "linux")]
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         <Self as Message>::decode(bytes).context("Failed to decode FileChunkAck")
     }
@@ -172,10 +172,10 @@ pub const MSG_TYPE_META_RESPONSE: u8 = 2;
 pub const MSG_TYPE_CHUNK_PACKET: u8 = 3;
 pub const MSG_TYPE_CHUNK_ACK: u8 = 4;
 
-/// Default TCP port for MiShare / CrossFileShare high-speed data stream.
+/// MiShare / CrossFileShare 高速数据流默认 TCP 端口。
 pub const DEFAULT_FILE_TRANSFER_PORT: u16 = 14930;
 
-/// Write a framed message: `[msg_type: u8][length: u32 BE][data...]`
+/// 写入带帧头的消息：`[msg_type: u8][length: u32 BE][data...]`。
 pub async fn write_framed_message<W: tokio::io::AsyncWriteExt + Unpin>(
     writer: &mut W,
     msg_type: u8,
@@ -188,7 +188,7 @@ pub async fn write_framed_message<W: tokio::io::AsyncWriteExt + Unpin>(
     Ok(())
 }
 
-/// Read a framed message: `[msg_type: u8][length: u32 BE][data...]`
+/// 读取带帧头的消息：`[msg_type: u8][length: u32 BE][data...]`。
 pub async fn read_framed_message<R: tokio::io::AsyncReadExt + Unpin>(
     reader: &mut R,
 ) -> Result<(u8, Vec<u8>)> {
@@ -202,7 +202,7 @@ pub async fn read_framed_message<R: tokio::io::AsyncReadExt + Unpin>(
     Ok((msg_type, buf))
 }
 
-/// Xiaomi MiShare outer protocol wrapper (`com.miui.mishare.message.proto.FileSendProtocol`).
+/// 小米互传外层协议包装（`com.miui.mishare.message.proto.FileSendProtocol`）。
 #[derive(Clone, PartialEq, Message)]
 pub struct MiShareFileSendProtocol {
     #[prost(int32, tag = "1")]
@@ -229,8 +229,8 @@ pub const MISHARE_TAG_BASIC_CHANNEL_REQUEST: i32 = 13;
 pub const MISHARE_TAG_BASIC_CHANNEL_RESPONSE: i32 = 14;
 pub const MISHARE_TAG_BACKGROUND_WAIT_REQUEST: i32 = 15;
 
-/// Inbound file send request from Xiaomi phone (`tag = 1`).
-/// Recovered from `com.miui.mishare.message.proto.FileSendRequestOuterClass$FileSendRequest`.
+/// 来自小米手机的入站文件发送请求（`tag = 1`）。
+/// 还原自 `com.miui.mishare.message.proto.FileSendRequestOuterClass$FileSendRequest`。
 #[derive(Clone, PartialEq, Message)]
 pub struct MiShareFileSendRequest {
     #[prost(int32, tag = "1")]
@@ -267,7 +267,7 @@ pub struct MiShareFileSendRequest {
     pub link: String,
 }
 
-/// Per-file metadata inside `MiShareFileSendRequest` (`FileSendRequest$FileInfo`).
+/// `MiShareFileSendRequest` 中的单文件元数据（`FileSendRequest$FileInfo`）。
 #[derive(Clone, PartialEq, Message)]
 pub struct MiShareFileInfo {
     #[prost(string, tag = "1")]
@@ -292,7 +292,7 @@ pub struct MiShareFileInfo {
     pub thumb_info: Vec<MiShareThumbInfo>,
 }
 
-/// Thumbnail entry inside `MiShareFileInfo` (`FileSendRequest$ThumbInfo`).
+/// `MiShareFileInfo` 中的缩略图条目（`FileSendRequest$ThumbInfo`）。
 #[derive(Clone, PartialEq, Message)]
 pub struct MiShareThumbInfo {
     #[prost(bytes = "vec", tag = "1")]
@@ -301,7 +301,7 @@ pub struct MiShareThumbInfo {
     pub is_support: bool,
 }
 
-/// Response acknowledging inbound file send request (`tag = 2`).
+/// 入站文件发送请求的确认应答（`tag = 2`）。
 #[derive(Clone, PartialEq, Message)]
 pub struct MiShareFileSendRequestResponse {
     #[prost(int32, tag = "1")]
@@ -309,10 +309,10 @@ pub struct MiShareFileSendRequestResponse {
     #[prost(string, tag = "2")]
     pub task_id: String,
     #[prost(int32, tag = "3")]
-    pub reject_reason: i32, // 0 = accept
+    pub reject_reason: i32, // 0 = 同意
 }
 
-/// Cancel request (`tag = 3`, `FileSendCancel`).
+/// 取消请求（`tag = 3`，`FileSendCancel`）。
 #[derive(Clone, PartialEq, Message)]
 pub struct MiShareFileSendCancel {
     #[prost(int32, tag = "1")]
@@ -323,7 +323,7 @@ pub struct MiShareFileSendCancel {
     pub cancel_reason: i32,
 }
 
-/// Cancel response (`tag = 4`, `FileSendCancelResponse`).
+/// 取消应答（`tag = 4`，`FileSendCancelResponse`）。
 #[derive(Clone, PartialEq, Message)]
 pub struct MiShareFileSendCancelResponse {
     #[prost(int32, tag = "1")]
@@ -336,7 +336,7 @@ pub struct MiShareFileSendCancelResponse {
     pub session_count: i32,
 }
 
-/// Error report (`tag = 5`, `FileSendError`).
+/// 错误上报（`tag = 5`，`FileSendError`）。
 #[derive(Clone, PartialEq, Message)]
 pub struct MiShareFileSendError {
     #[prost(int32, tag = "1")]
@@ -351,7 +351,7 @@ pub struct MiShareFileSendError {
     pub error_reason: i32,
 }
 
-/// Error response (`tag = 6`, `FileSendErrorResponse`).
+/// 错误应答（`tag = 6`，`FileSendErrorResponse`）。
 #[derive(Clone, PartialEq, Message)]
 pub struct MiShareFileSendErrorResponse {
     #[prost(int32, tag = "1")]
@@ -360,7 +360,7 @@ pub struct MiShareFileSendErrorResponse {
     pub task_id: String,
 }
 
-/// File send complete notification from phone (`tag = 7`, `FileSendComplete`).
+/// 手机端发出的文件发送完成通知（`tag = 7`，`FileSendComplete`）。
 #[derive(Clone, PartialEq, Message)]
 pub struct MiShareFileSendComplete {
     #[prost(int32, tag = "1")]
@@ -369,7 +369,7 @@ pub struct MiShareFileSendComplete {
     pub job_id: String,
 }
 
-/// File send complete confirmation from receiver (`tag = 8`, `FileSendCompleteResponse`).
+/// 接收端发出的文件发送完成确认（`tag = 8`，`FileSendCompleteResponse`）。
 #[derive(Clone, PartialEq, Message)]
 pub struct MiShareFileSendCompleteResponse {
     #[prost(int32, tag = "1")]
@@ -380,7 +380,7 @@ pub struct MiShareFileSendCompleteResponse {
     pub action: String,
 }
 
-/// Pre-check request (`tag = 9`, `PreCheckMsgRequest`).
+/// 预检请求（`tag = 9`，`PreCheckMsgRequest`）。
 #[derive(Clone, PartialEq, Message)]
 pub struct MiSharePreCheckMsgRequest {
     #[prost(int32, tag = "1")]
@@ -389,7 +389,7 @@ pub struct MiSharePreCheckMsgRequest {
     pub content: String,
 }
 
-/// Pre-check response (`tag = 10`, `PreCheckMsgResponse`).
+/// 预检应答（`tag = 10`，`PreCheckMsgResponse`）。
 #[derive(Clone, PartialEq, Message)]
 pub struct MiSharePreCheckMsgResponse {
     #[prost(int32, tag = "1")]
@@ -398,7 +398,7 @@ pub struct MiSharePreCheckMsgResponse {
     pub content: String,
 }
 
-/// Send verification request (`tag = 11`, `SendVerifyRequest`).
+/// 发送校验请求（`tag = 11`，`SendVerifyRequest`）。
 #[derive(Clone, PartialEq, Message)]
 pub struct MiShareSendVerifyRequest {
     #[prost(int32, tag = "1")]
@@ -407,7 +407,7 @@ pub struct MiShareSendVerifyRequest {
     pub task_id: String,
 }
 
-/// Send verification response (`tag = 12`, `SendVerifyResponse`).
+/// 发送校验应答（`tag = 12`，`SendVerifyResponse`）。
 #[derive(Clone, PartialEq, Message)]
 pub struct MiShareSendVerifyResponse {
     #[prost(int32, tag = "1")]
@@ -418,7 +418,7 @@ pub struct MiShareSendVerifyResponse {
     pub reject_reason: i32,
 }
 
-/// Basic channel coordination request (`tag = 13`, `BasicChannelRequest`).
+/// 基础通道协调请求（`tag = 13`，`BasicChannelRequest`）。
 #[derive(Clone, PartialEq, Message)]
 pub struct MiShareBasicChannelRequest {
     #[prost(int32, tag = "1")]
@@ -429,7 +429,7 @@ pub struct MiShareBasicChannelRequest {
     pub error_code: i32,
 }
 
-/// Basic channel coordination response (`tag = 14`, `BasicChannelResponse`).
+/// 基础通道协调应答（`tag = 14`，`BasicChannelResponse`）。
 #[derive(Clone, PartialEq, Message)]
 pub struct MiShareBasicChannelResponse {
     #[prost(int32, tag = "1")]
@@ -440,14 +440,14 @@ pub struct MiShareBasicChannelResponse {
     pub result: i32,
 }
 
-/// Background wait notification (`tag = 15`, `BackgroundWaitRequest`).
+/// 后台等待通知（`tag = 15`，`BackgroundWaitRequest`）。
 #[derive(Clone, PartialEq, Message)]
 pub struct MiShareBackgroundWaitRequest {
     #[prost(int32, tag = "1")]
     pub request_id: i32,
 }
 
-/// Decision for an inbound `FileSendRequest` (`tag = 1`).
+/// 入站 `FileSendRequest`（`tag = 1`）的裁决结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendRequestDecision {
     Accept,
@@ -461,21 +461,19 @@ impl SendRequestDecision {
     }
 }
 
-/// Host policy consulted by the MiShare control-frame dispatcher.
+/// MiShare 控制帧分发器查询的宿主策略。
 ///
-/// The APK gates these paths on the running `TaskSession`: a second task is
-/// rejected with `127`, PreCheck reflects the current environment, SendVerify
-/// asks the user before accepting, and `CancelResponse.session_count` reports
-/// how many transfers remain. Defaults accept everything, matching a PC that
-/// is always ready.
+/// APK 会按运行中的 `TaskSession` 限制这些路径：第二个并发任务以 `127` 拒绝，
+/// PreCheck 反映当前环境，SendVerify 在接收前询问用户，`CancelResponse.session_count`
+/// 上报剩余传输会话数。默认实现全部放行，对应始终就绪的 PC 接收端。
 pub trait TransferPolicy: Send + Sync {
     fn decide_send_request(&self, request: &MiShareFileSendRequest) -> SendRequestDecision {
         let _ = request;
         SendRequestDecision::Accept
     }
 
-    /// `PreCheckMsgResponse.content` — `{"one_hop_version": 2, "<cmd>": "<params>"}`
-    /// when `request.content` is a OneHop pre-check JSON (`R1/c.java:45-92`), else echo.
+    /// `PreCheckMsgResponse.content`：当 `request.content` 为 OneHop 预检 JSON
+    /// （`R1/c.java:45-92`）时返回 `{"one_hop_version": 2, "<cmd>": "<params>"}`，否则原样回显。
     fn pre_check(&self, request: &MiSharePreCheckMsgRequest) -> String {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&request.content) {
             if let Some(cmd) = val
@@ -493,80 +491,32 @@ pub trait TransferPolicy: Send + Sync {
         request.content.clone()
     }
 
-    /// `SendVerifyResponse.reject_reason` — `0` accepts.
+    /// `SendVerifyResponse.reject_reason`：`0` 表示同意。
     fn send_verify(&self, verify: &MiShareSendVerifyRequest) -> i32 {
         let _ = verify;
         0
     }
 
-    /// `CancelResponse.session_count` after a cancel.
+    /// 取消后 `CancelResponse.session_count`（剩余传输会话数）。
     fn session_count(&self) -> i32 {
         0
     }
 
-    /// `BackgroundWaitRequest`: the sender backgrounded; extend its timeout.
+    /// `BackgroundWaitRequest`：发送端切入后台，延长其超时时间。
     fn background_wait(&self, request: &MiShareBackgroundWaitRequest) {
         let _ = request;
     }
 
-    /// Per-file transfer failures reported by the peer.
+    /// 对端上报的单文件传输失败通知。
     fn file_send_error(&self, error: &MiShareFileSendError) {
         let _ = error;
     }
 }
 
-/// Accept-everything policy used when the host does not install one.
+/// 人工确认或明确同账号授权后的默认业务策略；本身不授予接收许可。
 pub struct DefaultTransferPolicy;
 
 impl TransferPolicy for DefaultTransferPolicy {}
-
-static TRANSFER_POLICY: std::sync::OnceLock<
-    std::sync::RwLock<std::sync::Arc<dyn TransferPolicy>>,
-> = std::sync::OnceLock::new();
-
-fn policy_slot() -> &'static std::sync::RwLock<std::sync::Arc<dyn TransferPolicy>> {
-    TRANSFER_POLICY.get_or_init(|| {
-        std::sync::RwLock::new(std::sync::Arc::new(DefaultTransferPolicy))
-    })
-}
-
-pub fn current_transfer_policy() -> std::sync::Arc<dyn TransferPolicy> {
-    policy_slot().read().unwrap().clone()
-}
-
-static RECENT_MISHARE_CONFIRM_CACHE: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, (bool, std::time::Instant)>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-/// 进程内共享的「用户已取消的互传」集合。
-///
-/// 互传入站实现分散在两处：`file_transfer::engine`（14930 直连 / Express）与
-/// `continuity::channel_rpc::server`（Continuity 通道）。取消必须对两者同时生效，
-/// 否则被取消的传输会继续跑到完成、把记录改回「传输完成」。
-static CANCELLED_MISHARE_TRANSFERS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<String>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-
-pub fn request_mishare_cancel(transfer_id: &str) {
-    CANCELLED_MISHARE_TRANSFERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(transfer_id.to_string());
-}
-
-pub fn mishare_transfer_cancelled(transfer_id: &str) -> bool {
-    CANCELLED_MISHARE_TRANSFERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(transfer_id)
-}
-
-pub fn clear_mishare_cancel(transfer_id: &str) {
-    CANCELLED_MISHARE_TRANSFERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(transfer_id);
-}
 
 /// 编码一条 MiShare 取消通知（`FileSendCancel`, tag = 3）。
 ///
@@ -585,319 +535,238 @@ pub fn encode_mishare_cancel_frame(transfer_id: &str) -> Vec<u8> {
     .encode_to_vec()
 }
 
-/// 上报「入站传输失败/被对端取消」，让记录以失败态留在历史里。
-pub fn report_mishare_progress_failure(
-    transfer_id: &str,
-    file_name: &str,
-    transferred_bytes: i64,
-    total_bytes: i64,
-    error: &str,
-) {
-    if mishare_transfer_cancelled(transfer_id) {
-        return;
-    }
-    if let Some(runtime) = crate::runtime::process_runtime() {
-        runtime.report_mishare_failure(
-            transfer_id,
-            file_name,
-            transferred_bytes,
-            total_bytes.max(1),
-            error,
-        );
-    }
-}
-
-/// 进程内直接向 `Runtime` 上报入站/出站 MiShare 传输进度（零 JSON 序列化往返）。
-///
-/// 已取消的传输一律不再上报：否则迟到的一次 `is_complete` 上报会把刚被移除的
-/// 记录重新插回列表，并显示成「传输完成」。
-pub fn report_mishare_progress(
-    transfer_id: &str,
-    file_name: &str,
-    transferred_bytes: i64,
-    total_bytes: i64,
-    is_complete: bool,
-) {
-    if mishare_transfer_cancelled(transfer_id) {
-        return;
-    }
-    if let Some(runtime) = crate::runtime::process_runtime() {
-        runtime.report_mishare_progress(
-            transfer_id,
-            file_name,
-            transferred_bytes,
-            total_bytes.max(1),
-            is_complete,
-        );
-    }
-}
-
-fn locate_interconnect_ui_binary() -> Option<std::path::PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            let sibling = parent.join("xiaomi_interconnect");
-            if sibling.is_file() {
-                return Some(sibling);
-            }
-            if let Some(grandparent) = parent.parent() {
-                let upper = grandparent.join("xiaomi_interconnect");
-                if upper.is_file() {
-                    return Some(upper);
-                }
-            }
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
-        let user_bin = home.join(".local/opt/xiaomi-interconnect/xiaomi_interconnect");
-        if user_bin.is_file() {
-            return Some(user_bin);
-        }
-    }
-    let opt_bin = std::path::PathBuf::from("/opt/xiaomi-interconnect/xiaomi_interconnect");
-    if opt_bin.is_file() {
-        return Some(opt_bin);
-    }
-    None
-}
-
-static RECENT_MISHARE_RECEIVING_POPUP_CACHE: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-/// 判断本机是否已登记小米账号设备证书（用于 Continuity 同账号认证通道免确认判断）。
-pub fn is_same_account_enrolled() -> bool {
-    let data_dir = crate::paths::default_data_directory();
-    crate::continuity::identity::bootstrap::load_enrolled_identity(&data_dir).is_ok()
-}
-
-/// 同账号设备免确认自动接收时，弹出「正在接收 -> 接收完成（打开文件夹 / 打开文件 / 完成）」浮窗。
-/// 3 秒内对同一文件名去重，避免同一次传输的 `FileSendRequest` 与 `STREAM_SND` 重复开窗。
-pub fn show_mishare_inbound_receiving_window(
-    file_name: &str,
-    file_size: i64,
-    sender_name: &str,
-) {
-    if cfg!(test) {
-        return;
-    }
-    let has_display = cfg!(not(target_os = "linux"))
-        || std::env::var_os("DISPLAY").is_some()
-        || std::env::var_os("WAYLAND_DISPLAY").is_some();
-    if !has_display {
-        return;
-    }
-    let key = file_name.trim().to_string();
-    {
-        let mut guard = RECENT_MISHARE_RECEIVING_POPUP_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, ts| ts.elapsed() < std::time::Duration::from_secs(3));
-        if guard.contains_key(&key) {
-            return;
-        }
-        guard.insert(key, std::time::Instant::now());
-    }
-    let sender = if sender_name.trim().is_empty() {
-        "小米设备"
-    } else {
-        sender_name.trim()
-    };
-    let _ = crate::gpui_app::request_in_process_mishare_receiving_window(
-        file_name,
-        file_size.max(0) as u64,
-        sender,
-    );
-}
-/// Displays a GPUI confirmation dialog (`xiaomi_interconnect --mishare-confirm`) asking
-/// the user whether to accept an incoming MiShare file transfer.
-/// Caches decisions per filename for 60s so `FileSendRequest` + `STREAM_SND` / `Packet::FromFile`
-/// only prompt once per transfer.
-pub fn prompt_mishare_inbound_confirmation(
-    file_name: &str,
-    file_size: i64,
-    sender_name: &str,
-) -> bool {
-    prompt_mishare_inbound_confirmation_with_pump(file_name, file_size, sender_name, || {})
-}
-
-pub fn prompt_mishare_inbound_confirmation_with_pump<F>(
-    file_name: &str,
-    file_size: i64,
-    sender_name: &str,
-    mut pump_fn: F,
-) -> bool
-where
-    F: FnMut(),
-{
-    if std::env::var_os("CLIPBOARD_SYNC_MISHARE_AUTO_ACCEPT").is_some()
-        || cfg!(test)
-    {
-        return true;
-    }
-    let key = file_name.trim().to_string();
-    {
-        let mut guard = RECENT_MISHARE_CONFIRM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        // 仅在单次互传的握手链窗口（`FileSendRequest` -> `STREAM_SND` / `FromFile`，通常 < 200ms）内复用同一次确认结果，
-        // 避免后续再次发送文件时被长缓存静默跳过确认弹窗。
-        guard.retain(|_, (_, ts)| ts.elapsed() < std::time::Duration::from_secs(3));
-        if let Some((decision, _)) = guard.get(&key).or_else(|| guard.get("*")) {
-            return *decision;
-        }
+/// 控制路由和数据线程共享所属实例的引擎及数据目录。
+impl super::FileTransferEngine {
+    /// 业务策略由文件传输实例持有，不与另一个宿主共享。
+    pub fn install_transfer_policy(&self, policy: std::sync::Arc<dyn TransferPolicy>) {
+        *self.transfer_policy.write().unwrap_or_else(|e| e.into_inner()) = policy;
     }
 
-    let has_display = cfg!(not(target_os = "linux"))
-        || std::env::var_os("DISPLAY").is_some()
-        || std::env::var_os("WAYLAND_DISPLAY").is_some();
-    if !has_display {
-        return true;
+    fn current_transfer_policy(&self) -> std::sync::Arc<dyn TransferPolicy> {
+        self.transfer_policy.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    let dialog_start = std::time::Instant::now();
-    tracing::info!("Opening MiShare receive confirmation");
-
-    let sender = if sender_name.trim().is_empty() {
-        "小米设备"
-    } else {
-        sender_name.trim()
-    };
-    let decision_file = std::env::temp_dir().join(format!(
-        "mishare_confirm_{}_{}.txt",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-    ));
-    let _ = std::fs::remove_file(&decision_file);
-
-    let mut accepted = true;
-    if crate::gpui_app::request_in_process_mishare_confirm(
-        file_name,
-        file_size.max(0) as u64,
-        sender,
-        &decision_file,
+    pub(crate) fn report_failure(
+        &self,
+        transfer_id: &str,
+        file_name: &str,
+        transferred_bytes: i64,
+        total_bytes: i64,
+        error: &str,
     ) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(28);
-        let mut decided = false;
-        loop {
-            pump_fn();
-            if let Ok(raw) = std::fs::read_to_string(&decision_file) {
-                let trimmed = raw.trim();
-                if !trimmed.is_empty() {
-                    accepted = trimmed.eq_ignore_ascii_case("accept");
-                    decided = true;
-                    break;
-                }
-            }
-            if std::time::Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(30));
-        }
-        if !decided {
-            accepted = std::fs::read_to_string(&decision_file)
-                .map(|raw| raw.trim().eq_ignore_ascii_case("accept"))
-                .unwrap_or(false);
-        }
-        let _ = std::fs::remove_file(&decision_file);
-    } else if let Some(ui_bin) = locate_interconnect_ui_binary() {
-        if let Ok(mut child) = std::process::Command::new(ui_bin)
-            .arg("--mishare-confirm")
-            .arg(file_name)
-            .arg(file_size.max(0).to_string())
-            .arg(sender)
-            .arg(&decision_file)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            tracing::info!(
-                dialog_pid = child.id(),
-                launch_ms = dialog_start.elapsed().as_millis() as u64,
-                "MiShare receive confirmation process started"
+        if !self.is_cancelled(transfer_id) {
+            self.report_external_failure(
+                transfer_id,
+                file_name,
+                transferred_bytes,
+                total_bytes.max(1),
+                error,
             );
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(28);
-            let mut decided = false;
-            loop {
-                pump_fn();
-                if let Ok(raw) = std::fs::read_to_string(&decision_file) {
-                    let trimmed = raw.trim();
-                    if !trimmed.is_empty() {
-                        accepted = trimmed.eq_ignore_ascii_case("accept");
-                        decided = true;
-                        break;
-                    }
-                }
-                if let Ok(Some(_)) = child.try_wait() {
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(30));
-            }
-            if !decided {
-                if let Ok(raw) = std::fs::read_to_string(&decision_file) {
-                    accepted = raw.trim().eq_ignore_ascii_case("accept");
-                } else {
-                    accepted = false;
-                }
-            }
-            let _ = std::fs::remove_file(&decision_file);
         }
     }
 
-    {
-        let mut guard = RECENT_MISHARE_CONFIRM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        let now = std::time::Instant::now();
-        guard.insert(key, (accepted, now));
-        guard.insert("*".to_string(), (accepted, now));
+    pub(crate) fn report_progress(
+        &self,
+        transfer_id: &str,
+        file_name: &str,
+        transferred_bytes: i64,
+        total_bytes: i64,
+        is_complete: bool,
+    ) {
+        if !self.is_cancelled(transfer_id) {
+            self.report_external_progress(
+                transfer_id,
+                file_name,
+                transferred_bytes,
+                total_bytes.max(1),
+                is_complete,
+            );
+        }
     }
-    accepted
+
 }
 
-static EXPRESS_BYTES_REASSEMBLY: std::sync::LazyLock<std::sync::Mutex<Vec<u8>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
-
-/// Decodes an incoming MiShare control payload (`FileSendProtocol` tags 1..15, or wrapped
-/// in an `ExpressChannel` `TlvExpressFrame::Bytes`) and returns the encoded response packet.
-pub fn try_handle_mishare_control_frame(plaintext: &[u8]) -> Option<Vec<u8>> {
-    try_handle_mishare_control_frame_for_peer(plaintext, false)
+/// 单条 Express 控制通道的分片缓冲；不同连接不得共享未完成的消息。
+#[derive(Default)]
+pub struct MishareControlSession {
+    express_bytes: Vec<u8>,
+    discarding: bool,
 }
 
-/// 处理入站 MiShare 控制帧。
-/// 当 `same_account_authenticated` 为 `true` 且本机存在同账号证书时，免确认自动接受并弹出接收进度/完成窗；
-/// 否则（如未认证局域网 TCP 投送）弹出「拒绝 / 接受」倒计时确认窗。
+impl MishareControlSession {
+    pub(crate) fn accept_fragment(&mut self, fragment: &TlvBytes) -> Option<Vec<u8>> {
+        // 与 ExpressDataSocket 的单消息安全上限保持一致，超限消息一直丢弃到终止分片。
+        if self.discarding
+            || self.express_bytes.len().saturating_add(fragment.data.len()) > 16 * 1024 * 1024
+        {
+            self.express_bytes.clear();
+            self.discarding = fragment.msg_type != 0;
+            return None;
+        }
+        self.express_bytes.extend_from_slice(&fragment.data);
+        if fragment.msg_type != 0 {
+            return None;
+        }
+        Some(std::mem::take(&mut self.express_bytes))
+    }
+
+    /// 解码本通道的完整控制消息，继续沿用原有的账号认证与接收确认策略。
+    pub fn handle(
+        &mut self,
+        context: &super::FileTransferEngine,
+        plaintext: &[u8],
+        authenticated_account: Option<&str>,
+        mut alive: impl FnMut() -> bool,
+    ) -> Option<Vec<u8>> {
+        if let Ok(TlvExpressFrame::Bytes(tlv_bytes)) = TlvExpressFrame::decode(plaintext) {
+            let version = tlv_bytes.version.max(1);
+            let full_data = self.accept_fragment(&tlv_bytes)?;
+            let inner_resp = try_handle_raw_mishare_protocol(
+                context,
+                &full_data,
+                authenticated_account,
+                None,
+                &mut alive,
+            )?;
+            return Some(
+                TlvExpressFrame::Bytes(TlvBytes {
+                    version,
+                    data: inner_resp,
+                    msg_type: 0,
+                })
+                .encode(),
+            );
+        }
+        try_handle_raw_mishare_protocol(context, plaintext, authenticated_account, None, &mut alive)
+    }
+}
+
+/// 仅用于上游已完成重组的独立控制消息；流式接收应持有 `MishareControlSession`。
 pub fn try_handle_mishare_control_frame_for_peer(
+    context: &super::FileTransferEngine,
     plaintext: &[u8],
-    same_account_authenticated: bool,
+    authenticated_account: Option<&str>,
+    alive: impl FnMut() -> bool,
 ) -> Option<Vec<u8>> {
-    if let Ok(TlvExpressFrame::Bytes(tlv_bytes)) = TlvExpressFrame::decode(plaintext) {
-        let full_data = {
-            let mut buf = EXPRESS_BYTES_REASSEMBLY.lock().unwrap_or_else(|e| e.into_inner());
-            buf.extend_from_slice(&tlv_bytes.data);
-            if tlv_bytes.msg_type != 0 {
-                return None;
-            }
-            std::mem::take(&mut *buf)
+    MishareControlSession::default().handle(context, plaintext, authenticated_account, alive)
+}
+
+/// Socket-Proxy 已重组控制帧，并在保活期间取得本次人工确认；复用该结果而非再次弹窗。
+pub(crate) fn handle_mishare_control_frame_with_decision(
+    context: &super::FileTransferEngine,
+    plaintext: &[u8],
+    authenticated_account: Option<&str>,
+    decision: Option<bool>,
+    mut alive: impl FnMut() -> bool,
+) -> Option<Vec<u8>> {
+    try_handle_raw_mishare_protocol(context, plaintext, authenticated_account, decision, &mut alive)
+}
+
+#[cfg(test)]
+mod control_reassembly_tests {
+    use super::*;
+
+    #[test]
+    fn existing_rejection_is_not_reopened_by_control_dispatch() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
         };
-        let inner_resp = try_handle_raw_mishare_protocol(&full_data, same_account_authenticated)?;
-        let wrapped = TlvExpressFrame::Bytes(TlvBytes {
-            version: tlv_bytes.version.max(1),
-            data: inner_resp,
-            msg_type: 0,
-        });
-        return Some(wrapped.encode());
+        let directory =
+            std::env::temp_dir().join(format!("mishare-decision-fixture-{}", uuid::Uuid::new_v4()));
+        let engine = super::super::FileTransferEngine::new(&directory, &directory);
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let counter = prompts.clone();
+        engine.install_confirmation_handler(Arc::new(move |request| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            request.reply.unwrap().decide(true);
+        }));
+        let request = MiShareFileSendRequest {
+            request_id: 1,
+            job_id: "fixture-job".into(),
+            ..Default::default()
+        };
+        let frame = MiShareFileSendProtocol {
+            tag: MISHARE_TAG_FILE_SEND_REQUEST,
+            body: request.encode_to_vec(),
+            version: 1,
+        };
+        let raw = handle_mishare_control_frame_with_decision(
+            &engine,
+            &frame.encode_to_vec(),
+            None,
+            Some(false),
+            || true,
+        )
+        .unwrap();
+        let reply = MiShareFileSendProtocol::decode(raw.as_slice()).unwrap();
+        let response = MiShareFileSendRequestResponse::decode(reply.body.as_slice()).unwrap();
+        assert_eq!(response.reject_reason, 1);
+        assert_eq!(prompts.load(Ordering::Relaxed), 0);
+        let _ = std::fs::remove_dir_all(directory);
     }
-    try_handle_raw_mishare_protocol(plaintext, same_account_authenticated)
+
+    #[test]
+    fn interleaved_connections_and_reconnect_do_not_share_fragments() {
+        let mut first = MishareControlSession::default();
+        let mut second = MishareControlSession::default();
+        let fragment = |data: &[u8], msg_type| TlvBytes {
+            version: 1,
+            data: data.to_vec(),
+            msg_type,
+        };
+        assert_eq!(first.accept_fragment(&fragment(b"A", 1)), None);
+        assert_eq!(
+            second.accept_fragment(&fragment(b"B", 0)),
+            Some(b"B".to_vec())
+        );
+        assert_eq!(
+            first.accept_fragment(&fragment(b"C", 0)),
+            Some(b"AC".to_vec())
+        );
+        assert_eq!(first.accept_fragment(&fragment(b"D", 1)), None);
+        drop(first);
+        assert_eq!(
+            MishareControlSession::default().accept_fragment(&fragment(b"E", 0)),
+            Some(b"E".to_vec())
+        );
+    }
+
+    #[test]
+    fn oversized_fragment_does_not_poison_next_message() {
+        let mut session = MishareControlSession::default();
+        session.express_bytes.resize(16 * 1024 * 1024, 0);
+        assert!(session
+            .accept_fragment(&TlvBytes {
+                version: 1,
+                data: vec![1],
+                msg_type: 1
+            })
+            .is_none());
+        assert!(session
+            .accept_fragment(&TlvBytes {
+                version: 1,
+                data: vec![2],
+                msg_type: 0
+            })
+            .is_none());
+        assert_eq!(
+            session.accept_fragment(&TlvBytes {
+                version: 1,
+                data: vec![3],
+                msg_type: 0
+            }),
+            Some(vec![3])
+        );
+    }
 }
 
 fn try_handle_raw_mishare_protocol(
+    context: &super::FileTransferEngine,
     plaintext: &[u8],
-    same_account_authenticated: bool,
+    authenticated_account: Option<&str>,
+    decision: Option<bool>,
+    alive: &mut dyn FnMut() -> bool,
 ) -> Option<Vec<u8>> {
     let proto = MiShareFileSendProtocol::decode(plaintext).ok()?;
     match proto.tag {
@@ -924,14 +793,17 @@ fn try_handle_raw_mishare_protocol(
             } else {
                 req.device_name.trim()
             };
-            let user_accepted = if same_account_authenticated && is_same_account_enrolled() {
-                show_mishare_inbound_receiving_window(&file_name, file_size, sender_label);
-                true
+            let user_accepted = if !context.is_inbound_enabled() || !alive() {
+                false
             } else {
-                prompt_mishare_inbound_confirmation(&file_name, file_size, sender_label)
+                decision.unwrap_or_else(|| context.authorize_mishare_receive(
+                    &file_name, file_size, sender_label, authenticated_account, &mut *alive,
+                )) && alive() && context.is_inbound_enabled()
             };
             let reject_reason = if user_accepted {
-                current_transfer_policy().decide_send_request(&req).reject_reason()
+                context.current_transfer_policy()
+                    .decide_send_request(&req)
+                    .reject_reason()
             } else {
                 1
             };
@@ -949,10 +821,10 @@ fn try_handle_raw_mishare_protocol(
                     } else {
                         f.name.as_str()
                     };
-                    report_mishare_progress(&tid, fname, 0, f.size.max(1), false);
+                    context.report_progress(&tid, fname, 0, f.size.max(1), false);
                 }
                 if req.file_info.is_empty() {
-                    report_mishare_progress(&tid, &file_name, 0, file_size.max(1), false);
+                    context.report_progress(&tid, &file_name, 0, file_size.max(1), false);
                 }
                 crate::host::notify::mishare_receiving(
                     &file_name,
@@ -989,7 +861,7 @@ fn try_handle_raw_mishare_protocol(
                 request_id: cancel.request_id,
                 task_id: cancel.task_id,
                 cancel_reason: cancel.cancel_reason,
-                session_count: current_transfer_policy().session_count(),
+                session_count: context.current_transfer_policy().session_count(),
             };
             Some(
                 MiShareFileSendProtocol {
@@ -1009,7 +881,7 @@ fn try_handle_raw_mishare_protocol(
                 error_reason = err.error_reason,
                 "Received MiShare FileSendError from Xiaomi peer"
             );
-            current_transfer_policy().file_send_error(&err);
+            context.current_transfer_policy().file_send_error(&err);
             let resp = MiShareFileSendErrorResponse {
                 request_id: err.request_id,
                 task_id: err.task_id,
@@ -1043,7 +915,7 @@ fn try_handle_raw_mishare_protocol(
             let pre = MiSharePreCheckMsgRequest::decode(&proto.body[..]).ok()?;
             let resp = MiSharePreCheckMsgResponse {
                 request_id: pre.request_id,
-                content: current_transfer_policy().pre_check(&pre),
+                content: context.current_transfer_policy().pre_check(&pre),
             };
             Some(
                 MiShareFileSendProtocol {
@@ -1056,7 +928,7 @@ fn try_handle_raw_mishare_protocol(
         }
         MISHARE_TAG_SEND_VERIFY_REQUEST => {
             let verify = MiShareSendVerifyRequest::decode(&proto.body[..]).ok()?;
-            let reject_reason = current_transfer_policy().send_verify(&verify);
+            let reject_reason = context.current_transfer_policy().send_verify(&verify);
             let resp = MiShareSendVerifyResponse {
                 request_id: verify.request_id,
                 task_id: verify.task_id,
@@ -1090,7 +962,7 @@ fn try_handle_raw_mishare_protocol(
         }
         MISHARE_TAG_BACKGROUND_WAIT_REQUEST => {
             let wait = MiShareBackgroundWaitRequest::decode(&proto.body[..]).ok()?;
-            current_transfer_policy().background_wait(&wait);
+            context.current_transfer_policy().background_wait(&wait);
             None
         }
         _ => None,
@@ -1098,7 +970,7 @@ fn try_handle_raw_mishare_protocol(
 }
 
 // ============================================================================
-// Native `libmiexpress-jni.so` (`ExpressChannelImpl`) TLV & Socket Wire Codec
+// Native `libmiexpress-jni.so` (`ExpressChannelImpl`) TLV 与 Socket 线格式编解码
 // ============================================================================
 
 pub const EXPRESS_SOCKET_HEADER_LEN: usize = 20;
@@ -1119,7 +991,7 @@ const TLV_TAG_STREAM_RCV_BEGIN: i16 = 4;
 const TLV_TAG_STREAM_RCV_END: i16 = 5;
 const TLV_TAG_STREAMLET: i16 = 0x0100;
 
-/// `TlvExpressFrame::TlvHandshake` (`tag = 1`, `0x10bcec`).
+/// `TlvExpressFrame::TlvHandshake`（`tag = 1`，`0x10bcec`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlvHandshake {
     pub version: i32,
@@ -1145,7 +1017,7 @@ impl Default for TlvHandshake {
     }
 }
 
-/// `TlvExpressFrame::TlvBytes` (`tag = 2`, `0x10b450`).
+/// `TlvExpressFrame::TlvBytes`（`tag = 2`，`0x10b450`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlvBytes {
     pub version: i32,
@@ -1153,7 +1025,7 @@ pub struct TlvBytes {
     pub msg_type: i8,
 }
 
-/// `TlvExpressFrame::TlvStreamSnd` (`tag = 3`, `0x10be70`).
+/// `TlvExpressFrame::TlvStreamSnd`（`tag = 3`，`0x10be70`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlvStreamSnd {
     pub version: i32,
@@ -1164,7 +1036,7 @@ pub struct TlvStreamSnd {
     pub sha256: String,
 }
 
-/// `TlvExpressFrame::TlvStreamRcvBegin` (`tag = 4`, `0x10b504`).
+/// `TlvExpressFrame::TlvStreamRcvBegin`（`tag = 4`，`0x10b504`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlvStreamRcvBegin {
     pub version: i32,
@@ -1172,7 +1044,7 @@ pub struct TlvStreamRcvBegin {
     pub status: i32,
 }
 
-/// `TlvExpressFrame::TlvStreamRcvEnd` (`tag = 5`, `0x10b5bc`).
+/// `TlvExpressFrame::TlvStreamRcvEnd`（`tag = 5`，`0x10b5bc`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlvStreamRcvEnd {
     pub version: i32,
@@ -1180,7 +1052,7 @@ pub struct TlvStreamRcvEnd {
     pub status: i32,
 }
 
-/// `TlvExpressFrame::TlvStreamlet` (`tag = 0x0100`, `0x10bf88`).
+/// `TlvExpressFrame::TlvStreamlet`（`tag = 0x0100`，`0x10bf88`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlvStreamlet {
     pub data: Vec<u8>,
@@ -1189,7 +1061,7 @@ pub struct TlvStreamlet {
     pub state: i32,
 }
 
-/// Root `miexpress::channel::proto::TlvExpressFrame` (`TlvOneOfNodes` with tag `-1`).
+/// 根级 `miexpress::channel::proto::TlvExpressFrame`（tag 为 `-1` 的 `TlvOneOfNodes`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TlvExpressFrame {
     Handshake(TlvHandshake),
@@ -1272,7 +1144,10 @@ impl<'a> TlvCursor<'a> {
         let tag = self.read_i16()?;
         let len = self.read_u32()? as usize;
         if self.remaining() < len {
-            bail!("TLV node payload length {len} exceeds remaining {}", self.remaining());
+            bail!(
+                "TLV node payload length {len} exceeds remaining {}",
+                self.remaining()
+            );
         }
         let slice = &self.bytes[self.pos..self.pos + len];
         self.pos += len;
@@ -1304,7 +1179,7 @@ fn parse_i8_payload(slice: &[u8]) -> Result<i8> {
 }
 
 impl TlvExpressFrame {
-    /// Serialize into exact `libmiexpress-jni.so` `TlvExpressFrame` wire bytes.
+    /// 序列化为与 `libmiexpress-jni.so` 一致的 `TlvExpressFrame` 线格式字节。
     pub fn encode(&self) -> Vec<u8> {
         let mut branch_children = Vec::new();
         let branch_tag: i16 = match self {
@@ -1355,7 +1230,12 @@ impl TlvExpressFrame {
         };
 
         let mut branch_node = Vec::with_capacity(8 + branch_children.len());
-        write_tlv_header(&mut branch_node, TLV_TYPE_NODES, branch_tag, branch_children.len());
+        write_tlv_header(
+            &mut branch_node,
+            TLV_TYPE_NODES,
+            branch_tag,
+            branch_children.len(),
+        );
         branch_node.extend_from_slice(&branch_children);
 
         let root_data_len = 2 + branch_node.len();
@@ -1366,7 +1246,7 @@ impl TlvExpressFrame {
         out
     }
 
-    /// Deserialize from `libmiexpress-jni.so` `TlvExpressFrame` wire bytes.
+    /// 从 `libmiexpress-jni.so` 的 `TlvExpressFrame` 线格式字节反序列化。
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut root_cursor = TlvCursor::new(bytes);
         let (root_type, root_tag, root_body) = root_cursor.read_header()?;
@@ -1498,8 +1378,8 @@ impl TlvExpressFrame {
     }
 }
 
-/// Encodes a `TlvExpressFrame` into a 20-byte `ExpressDataSocket` packet (`0x14`, `0x7663` magic),
-/// encrypting with AES-128-GCM when `key` is supplied (`ExpressDataSocket::EncProc` @ `0x11e964`).
+/// 将 `TlvExpressFrame` 编码为 20 字节头的 `ExpressDataSocket` 数据包（头长 `0x14`、魔数 `0x7663`）；
+/// 提供 `key` 时使用 AES-128-GCM 加密（`ExpressDataSocket::EncProc` @ `0x11e964`）。
 pub fn encode_express_socket_packet(
     frame: &TlvExpressFrame,
     key: Option<&[u8; 16]>,
@@ -1514,9 +1394,13 @@ pub fn encode_express_socket_packet(
     let mut iv = [0u8; 12];
     let (encrypted_flag, payload) = if let Some(k) = key {
         rand::rng().fill_bytes(&mut iv);
-        let cipher = Aes128Gcm::new_from_slice(k).map_err(|_| anyhow::anyhow!("invalid AES-128 key"))?;
+        let cipher =
+            Aes128Gcm::new_from_slice(k).map_err(|_| anyhow::anyhow!("invalid AES-128 key"))?;
         let ciphertext = cipher
-            .encrypt(&Nonce::try_from(&iv[..]).expect("12-byte AES-GCM nonce"), raw_tlv.as_slice())
+            .encrypt(
+                &Nonce::try_from(&iv[..]).expect("12-byte AES-GCM nonce"),
+                raw_tlv.as_slice(),
+            )
             .map_err(|_| anyhow::anyhow!("ExpressDataSocket AES-128-GCM encryption failed"))?;
         (0x8000_0000u32, ciphertext)
     } else {
@@ -1566,10 +1450,15 @@ pub fn decode_express_socket_body(
         Aes128Gcm, Nonce,
     };
     if encrypted {
-        let k = key.context("ExpressDataSocket frame is encrypted but no AES-128 key was supplied")?;
-        let cipher = Aes128Gcm::new_from_slice(k).map_err(|_| anyhow::anyhow!("invalid AES-128 key"))?;
+        let k =
+            key.context("ExpressDataSocket frame is encrypted but no AES-128 key was supplied")?;
+        let cipher =
+            Aes128Gcm::new_from_slice(k).map_err(|_| anyhow::anyhow!("invalid AES-128 key"))?;
         let plaintext = cipher
-            .decrypt(&Nonce::try_from(&iv[..]).expect("12-byte AES-GCM nonce"), body)
+            .decrypt(
+                &Nonce::try_from(&iv[..]).expect("12-byte AES-GCM nonce"),
+                body,
+            )
             .map_err(|_| anyhow::anyhow!("ExpressDataSocket AES-128-GCM decryption failed"))?;
         TlvExpressFrame::decode(&plaintext)
     } else {
@@ -1577,7 +1466,7 @@ pub fn decode_express_socket_body(
     }
 }
 
-/// Async writer for an `ExpressDataSocket` frame over a Tokio stream.
+/// 向 Tokio 流异步写入 `ExpressDataSocket` 帧。
 pub async fn write_express_socket_frame<W: tokio::io::AsyncWriteExt + Unpin>(
     writer: &mut W,
     frame: &TlvExpressFrame,
@@ -1589,7 +1478,7 @@ pub async fn write_express_socket_frame<W: tokio::io::AsyncWriteExt + Unpin>(
     Ok(())
 }
 
-/// Async reader for an `ExpressDataSocket` frame over a Tokio stream.
+/// 从 Tokio 流异步读取 `ExpressDataSocket` 帧。
 pub async fn read_express_socket_frame<R: tokio::io::AsyncReadExt + Unpin>(
     reader: &mut R,
     key: Option<&[u8; 16]>,
@@ -1605,8 +1494,7 @@ pub async fn read_express_socket_frame<R: tokio::io::AsyncReadExt + Unpin>(
 #[cfg(test)]
 mod cancel_tests {
     use super::{
-        clear_mishare_cancel, encode_mishare_cancel_frame, mishare_transfer_cancelled,
-        request_mishare_cancel, MiShareFileSendCancel, MiShareFileSendProtocol,
+        encode_mishare_cancel_frame, MiShareFileSendCancel, MiShareFileSendProtocol,
         MISHARE_TAG_FILE_SEND_CANCEL,
     };
     use prost::Message;
@@ -1622,12 +1510,19 @@ mod cancel_tests {
     }
 
     #[test]
-    fn cancel_registry_is_process_wide() {
-        let transfer_id = "test-shared-cancel";
-        assert!(!mishare_transfer_cancelled(transfer_id));
-        request_mishare_cancel(transfer_id);
-        assert!(mishare_transfer_cancelled(transfer_id));
-        clear_mishare_cancel(transfer_id);
-        assert!(!mishare_transfer_cancelled(transfer_id));
+    fn cancel_registry_is_owned_by_transfer_engine() {
+        let directory = std::env::temp_dir().join(format!("cancel-fixture-{}", uuid::Uuid::new_v4()));
+        let first = super::super::FileTransferEngine::new(directory.join("a/downloads"), &directory.join("a"));
+        let second = super::super::FileTransferEngine::new(directory.join("b/downloads"), &directory.join("b"));
+        let transfer_id = "fixture-cancel";
+        assert!(!first.is_cancelled(transfer_id));
+        first.request_cancel(transfer_id);
+        assert!(first.is_cancelled(transfer_id));
+        assert!(!second.is_cancelled(transfer_id));
+        second.request_cancel(transfer_id);
+        first.clear_cancel(transfer_id);
+        assert!(!first.is_cancelled(transfer_id));
+        assert!(second.is_cancelled(transfer_id));
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

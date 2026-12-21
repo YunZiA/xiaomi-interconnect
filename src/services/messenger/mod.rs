@@ -1,45 +1,42 @@
-//! CrossDeviceMessenger request/response envelope and category-routing service.
+//! CrossDeviceMessenger 请求/响应信封与按 category 路由的跨设备消息服务。
 //!
-//! Mirrors `com.xiaomi.dist.messenger` from HyperOS (`com.milink.service`):
-//! - `Packet` proto from `dist/messenger/proto/CrossDeviceData.java`
-//! - Category registry dispatching like `impl/CrossDeviceMessageManager.java`
-//!   (`CATEG:<service>:<channel>` keys routing MESSAGE/REQUEST/RESPONSE packets).
+//! 对齐 HyperOS（`com.milink.service`）中的 `com.xiaomi.dist.messenger`：
+//! - `Packet` protobuf 模型来自 `dist/messenger/proto/CrossDeviceData.java`
+//! - 分类路由表对齐 `impl/CrossDeviceMessageManager.java`（按 `CATEG:<service>:<channel>`
+//!   键路由 `MESSAGE` / `REQUEST` / `RESPONSE` 报文）
 //!
-//! Outbound packets are queued in an internal `mpsc` channel; the runtime
-//! drains `outbound()` and forwards frames over the peer channel
-//! (`send_length_prefixed`), mirroring `LyraCrossDeviceSession`'s channel send.
+//! 出站报文缓存在内部队列中（全局队列与按对端分桶队列），由传输适配器通过
+//! `drain_outbound()` / `drain_outbound_for()` 取出并经由对端通道发送。
 
 use anyhow::{bail, Context, Result};
 use prost::Message;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
+pub(crate) mod channel_adapter;
 use tracing::warn;
 
 use crate::services::{service_mask, InterconnectService};
 
-/// Wire packet protocol version used by `CrossDeviceProto.toPacket` (protoVersion = 1).
+/// `CrossDeviceProto.toPacket` 使用的线缆协议版本号（`protoVersion = 1`）。
 pub const CROSS_DEVICE_PROTO_VERSION: i32 = 1;
 
-/// `CATEG:` prefix required by `createCrossDeviceClient`.
+/// `createCrossDeviceClient` 要求使用的分类前缀。
 pub const CATEGORY_PREFIX: &str = "CATEG:";
-/// Maximum category body length (`Pattern.matches("CATEG:[\\S]{1,120}")`).
+/// 分类名称主体最大长度（对应校验正则 `CATEG:[\S]{1,120}`）。
 pub const MAX_CATEGORY_BODY_LEN: usize = 120;
 
 
-/// `com.xiaomi.dist.common.DistCodes` response codes used by
-/// `CrossDeviceMessageManager`.
+/// `CrossDeviceMessageManager` 使用的响应码常量（对应 `com.xiaomi.dist.common.DistCodes`）。
 pub const DIST_CODE_UNKNOWN: i32 = 0;
 pub const DIST_CODE_SUCC: i32 = 1;
-/// Cross-device packet type values (`CrossDeviceData.PacketType`).
+/// 跨设备报文类型（对应 `CrossDeviceData.PacketType`）。
 pub mod packet_type {
     pub const MESSAGE: i32 = 0;
     pub const REQUEST: i32 = 1;
     pub const RESPONSE: i32 = 2;
 }
 
-/// Envelope of every cross-device message, aligned with
-/// `com.xiaomi.dist.messenger.proto.CrossDeviceData.Packet`.
+/// 跨设备消息通用信封（对齐 `com.xiaomi.dist.messenger.proto.CrossDeviceData.Packet`）。
 #[derive(Clone, PartialEq, Message)]
 pub struct Packet {
     #[prost(int32, tag = "1")]
@@ -61,7 +58,7 @@ pub struct Packet {
 }
 
 impl Packet {
-    /// Shared builder mirroring `CrossDeviceProto.toPacket`.
+    /// 公共报文构造器（对应 `CrossDeviceProto.toPacket`）。
     fn build(
         packet_type: i32,
         seq_id: i32,
@@ -82,7 +79,7 @@ impl Packet {
         }
     }
 
-    /// One-way MESSAGE packet (`toMessagePacket`).
+    /// 构造单向 `MESSAGE` 报文（对应 `toMessagePacket`）。
     pub fn message(category: &str, local_device_id: &str, content: Vec<u8>) -> Self {
         Self::build(
             packet_type::MESSAGE,
@@ -94,7 +91,7 @@ impl Packet {
         )
     }
 
-    /// REQUEST packet carrying an auto-increment seq id (`toRequestPacket`).
+    /// 构造携带递增 `seq_id` 的 `REQUEST` 报文（对应 `toRequestPacket`）。
 #[cfg(target_os = "linux")]
     pub fn request(
         category: &str,
@@ -112,7 +109,7 @@ impl Packet {
         )
     }
 
-    /// RESPONSE packet echoing the request seq id (`toResponsePacket`).
+    /// 构造回显请求 `seq_id` 的 `RESPONSE` 报文（对应 `toResponsePacket`）。
     pub fn response(
         seq_id: i32,
         category: &str,
@@ -134,13 +131,12 @@ impl Packet {
         <Self as Message>::encode_to_vec(self)
     }
 
-    /// Parse a packet; returns `Err` on malformed data
-    /// (`parseFrom` logs and returns null upstream).
+    /// 从字节切片解码报文，格式非法时返回 `Err`（上游 `parseFrom` 会记录日志并返回 null）。
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         <Self as Message>::decode(bytes).context("failed to decode CrossDeviceData.Packet")
     }
 
-    /// Validate basic envelope sanity before dispatch.
+    /// 在分派前校验信封版本、category 格式与报文类型合法性。
     pub fn validate(&self) -> Result<()> {
         if self.proto_version != CROSS_DEVICE_PROTO_VERSION {
             bail!("unsupported proto_version {}", self.proto_version);
@@ -169,42 +165,36 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
-/// Handler registered per packet category, equivalent to the
-/// `CrossDeviceMessenger` client registered via `createCrossDeviceClient`.
+/// 按报文 category 注册的处理器，对应通过 `createCrossDeviceClient` 注册的客户端。
 ///
-/// `on_message` handles `PacketType.MESSAGE`; `on_request` handles
-/// `PacketType.REQUEST` and returns the response payload bytes plus a
-/// response code (`DIST_CODE_SUCC = 1` per `DistCodes.isSucc`).
+/// `on_message` 处理 `PacketType.MESSAGE`；`on_request` 处理 `PacketType.REQUEST`，
+/// 并返回响应载荷与响应码（`DIST_CODE_SUCC = 1`，对应 `DistCodes.isSucc`）。
 pub trait CategoryHandler: Send + Sync {
     fn on_message(&self, from_device: &str, content: &[u8]);
     fn on_request(&self, from_device: &str, content: &[u8]) -> (i32, Vec<u8>);
 }
 
-/// Inbound packet routed to a registered category or to the outbound queue
-/// if the frame is a RESPONSE to a request we issued.
+/// 入站报文未直接触发回调或作为响应匹配的内部事件记录。
 #[derive(Debug)]
 pub enum InboundEvent {
-    /// RESPONSE packet correlated with a request we sent.
+    /// 与本端发出的请求关联成功的 `RESPONSE` 报文。
     Response,
-    /// Unrouted packet (no category handler registered).
+    /// 未匹配到已注册 category 处理器的报文。
     Unhandled,
 }
 
-/// `CrossDeviceMessenger` category router implementing `InterconnectService`.
+/// 实现 `InterconnectService` 的 `CrossDeviceMessenger` 分类路由器。
 ///
-/// On Android the lyra service name is passed by callers into
-/// `new CrossDeviceMessageManager(serviceName, ...)` /
-/// `new LyraCrossDeviceSession(serviceName, ...)`. The first-party
-/// CrossDeviceMessenger endpoint uses `miMessenger` (matching the `miHandoff`
-/// naming convention used by the handoff bus); peers may override via
-/// [`MessengerService::with_service_name`].
+/// Android 端由调用方通过 `CrossDeviceMessageManager(serviceName, ...)` 指定服务名；
+/// 第一方 CrossDeviceMessenger 端点默认使用 `miMessenger`（与 `miHandoff` 命名惯例一致），
+/// 其他业务可通过 [`MessengerService::with_service_name`] 覆写。
 pub struct MessengerService {
     service_name: &'static str,
     local_device_id: String,
     handlers: Mutex<HashMap<String, Arc<dyn CategoryHandler>>>,
     pending_requests: Mutex<HashMap<i32, String>>,
-    outbound_tx: mpsc::UnboundedSender<Vec<u8>>,
-    outbound_rx: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+    outbound: Mutex<std::collections::VecDeque<Vec<u8>>>,
+    outbound_by_peer: Mutex<HashMap<String, std::collections::VecDeque<Vec<u8>>>>,
     inbound: Mutex<std::collections::VecDeque<InboundEvent>>,
 }
 
@@ -215,49 +205,78 @@ impl Default for MessengerService {
 }
 
 impl MessengerService {
-    /// Create the router; `local_device_id` fills `Packet.fromDevice`.
+    /// 创建路由器，`local_device_id` 将填入出站 `Packet.fromDevice`。
     pub fn new(local_device_id: impl Into<String>) -> Self {
         Self::with_service_name("miMessenger", local_device_id)
     }
 
-    /// Create the router with an explicit lyra service name, matching
-    /// `LyraCrossDeviceSession(serviceName, ...)` semantics.
+    /// 使用显式指定的 lyra 服务名创建路由器（对应 `LyraCrossDeviceSession(serviceName, ...)`）。
     pub fn with_service_name(
         service_name: &'static str,
         local_device_id: impl Into<String>,
     ) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
         Self {
             service_name,
             local_device_id: local_device_id.into(),
             handlers: Mutex::new(HashMap::new()),
             pending_requests: Mutex::new(HashMap::new()),
-            outbound_tx: tx,
-            outbound_rx: Mutex::new(rx),
+            outbound: Default::default(),
+            outbound_by_peer: Default::default(),
             inbound: Mutex::new(std::collections::VecDeque::new()),
         }
     }
 
-    /// Queue a one-way MESSAGE frame (`sendMessage`).
+    /// 将一条单向 `MESSAGE` 帧加入全局出站队列（对应 `sendMessage`）。
     pub fn send_message(&self, category: &str, content: &[u8]) -> Result<()> {
         let packet = Packet::message(category, &self.local_device_id, content.to_vec());
         packet.validate()?;
-        self.outbound_tx.send(packet.encode_to_vec())?;
+        self.outbound.lock().unwrap().push_back(packet.encode_to_vec());
         Ok(())
     }
 
-    /// Drain encoded frames that must be written to the peer channel.
-    pub fn drain_outbound(&self) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
-        let mut rx = self.outbound_rx.lock().unwrap();
-        while let Ok(bytes) = rx.try_recv() {
-            out.push(bytes);
-        }
-        out
+    pub fn send_message_for(&self, peer: &str, category: &str, content: &[u8]) -> Result<()> {
+        let packet = Packet::message(category, &self.local_device_id, content.to_vec());
+        packet.validate()?;
+        self.enqueue_for(peer, packet.encode_to_vec());
+        Ok(())
     }
 
-    /// Synchronous inbound entry used by the session dispatcher, mirroring
-    /// `on_payload_received` without an async context.
+    fn enqueue_for(&self, peer: &str, bytes: Vec<u8>) {
+        let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
+        self.outbound_by_peer.lock().unwrap().entry(peer).or_default().push_back(bytes);
+    }
+
+    pub fn drain_outbound_for(&self, peer: &str) -> Vec<Vec<u8>> {
+        let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
+        self.outbound_by_peer.lock().unwrap().remove(&peer).map_or_else(Vec::new, |queue| queue.into_iter().collect())
+    }
+
+    /// 取出待写入对端通道的已编码全局出站报文。
+    pub fn drain_outbound(&self) -> Vec<Vec<u8>> {
+        self.outbound.lock().unwrap().drain(..).collect()
+    }
+
+    /// SDK 队列背压时保留尚未成功投递的原始顺序。
+    pub(crate) fn requeue_outbound_for(&self, peer: &str, packets: Vec<Vec<u8>>) {
+        if packets.is_empty() {
+            return;
+        }
+        let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
+        let mut queues = self.outbound_by_peer.lock().unwrap();
+        let queue = queues.entry(peer).or_default();
+        for packet in packets.into_iter().rev() {
+            queue.push_front(packet);
+        }
+    }
+
+    pub(crate) fn requeue_outbound(&self, packets: Vec<Vec<u8>>) {
+        let mut queue = self.outbound.lock().unwrap();
+        for packet in packets.into_iter().rev() {
+            queue.push_front(packet);
+        }
+    }
+
+    /// 会话分派器调用的同步入站处理入口（无异步上下文，对应 `on_payload_received`）。
     pub fn handle_payload(&self, peer_id: &str, payload: &[u8]) -> anyhow::Result<()> {
         let packet = Packet::decode(payload)
             .map_err(|error| anyhow::anyhow!("invalid messenger packet: {error}"))?;
@@ -265,11 +284,11 @@ impl MessengerService {
             warn!(?err, %peer_id, "dropping invalid messenger packet");
             return Ok(());
         }
-        self.dispatch(packet);
+        self.dispatch(peer_id, packet);
         Ok(())
     }
 
-    fn dispatch(&self, packet: Packet) {
+    fn dispatch(&self, peer_id: &str, packet: Packet) {
         match packet.r#type {
             packet_type::MESSAGE => {
                 let handler = {
@@ -314,9 +333,7 @@ impl MessengerService {
                             &self.local_device_id,
                             body,
                         );
-                        if let Err(err) = self.outbound_tx.send(resp.encode_to_vec()) {
-                            warn!(?err, "failed to queue messenger response");
-                        }
+                        self.enqueue_for(peer_id, resp.encode_to_vec());
                     }
                     None => {
                         warn!(category = %packet.category, "no client to handle request");

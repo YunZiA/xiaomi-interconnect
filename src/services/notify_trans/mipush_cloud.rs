@@ -1,10 +1,10 @@
-//! Xiaomi Cloud (`cn.interconnectapi.micloud.xiaomi.net`) + MiPush (`cn.app.chat.xiaomi.net:5222`)
-//! notification relay client for HyperOS 2 / OS3.1 phones (e.g. Xiaomi 13).
+//! 小米云（`cn.interconnectapi.micloud.xiaomi.net`）+ MiPush（`cn.app.chat.xiaomi.net:5222`）
+//! 云端通知中继客户端，用于适配 HyperOS 2 / OS3.1 手机。
 //!
-//! On OS3.1 (`com.milink.service 17.2.x`), `NotificationHandler` performs the control-plane
-//! handshake (`exc_key` / `ack_key` / `sub` / `query`) over local LAN `notifi_trans`, but sends
-//! the encrypted notification payload (`NotificationTransMessage.MessageContent`) to Xiaomi Cloud
-//! (`mic/interconnect/v1/notification/trans/notify`), which relays it via MiPush (`channel_id = 143442`).
+//! 在 OS3.1（`com.milink.service 17.2.x`）上，`NotificationHandler` 仍通过局域网 `notifi_trans`
+//! 完成控制面握手（`exc_key` / `ack_key` / `sub` / `query`），但将加密后的通知正文
+//! （`NotificationTransMessage.MessageContent`）发往小米云
+//! （`mic/interconnect/v1/notification/trans/notify`），再经由 MiPush（`channel_id = 143442`）推送。
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
@@ -13,9 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
-use aes::Aes128;
-use anyhow::{Context, bail};
+use anyhow::{bail, Context};
 use base64::Engine;
 use flate2::read::{GzDecoder, ZlibDecoder};
 use rand::Rng;
@@ -24,6 +22,10 @@ use sha1::Sha1;
 use sha2::Digest;
 
 use super::{AesCrypto, NotificationMessage, NotifyTransService};
+use crate::services::micloud::client::{
+    aes_cbc_decrypt_pkcs7_with_iv, aes_cbc_encrypt_pkcs7_with_iv, micloud_decrypt_response,
+    micloud_encrypt_param, micloud_gen_signature,
+};
 
 const MILINK_MIPUSH_APP_ID: &str = "2882303761517186436";
 const MILINK_MIPUSH_APP_TOKEN: &str = "5431718646436";
@@ -39,9 +41,8 @@ const MIPUSH_SDK_VERSION_CODE: i32 = 60088;
 const MIPUSH_AES_IV: [u8; 16] = [
     100, 23, 84, 114, 72, 0, 4, 97, 73, 97, 2, 52, 84, 102, 18, 32,
 ];
-const MICLOUD_AES_IV: &[u8; 16] = b"0102030405060708";
 
-/// 1024-bit RSA modulus from `com.xiaomi.push.service.c0` (`f21397a[29..157]`).
+/// 来自 `com.xiaomi.push.service.c0`（`f21397a[29..157]`）的 1024 位 RSA 模数。
 const XMPUSH_RSA_MODULUS: [u8; 128] = [
     0x93, 0xda, 0x8e, 0x1a, 0xb8, 0x4e, 0x10, 0x46, 0xa6, 0x71, 0xe2, 0x24, 0x55, 0xfd, 0xd5, 0x7b,
     0x3d, 0x9e, 0x04, 0xf0, 0x43, 0x13, 0xa6, 0xb7, 0xfb, 0xa7, 0x24, 0x2c, 0xe5, 0x3b, 0x85, 0x48,
@@ -89,10 +90,103 @@ static WORKER_STARTED: LazyLock<Mutex<bool>> = LazyLock::new(|| Mutex::new(false
 static SUBSCRIBED_CLOUD_PEERS: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
+#[derive(Default)]
+struct CloudAccountSession {
+    generation: u64,
+    user_id: Option<String>,
+    data_dir: Option<PathBuf>,
+    stream: Option<TcpStream>,
+    service: std::sync::Weak<super::NotifyTransService>,
+}
+
+impl CloudAccountSession {
+    fn is_current(&self, generation: u64) -> bool {
+        self.generation == generation && self.user_id.is_some()
+    }
+
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.user_id = None;
+        self.data_dir = None;
+        self.service = std::sync::Weak::new();
+        if let Some(stream) = self.stream.take() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+static CLOUD_ACCOUNT_SESSION: LazyLock<Mutex<CloudAccountSession>> =
+    LazyLock::new(|| Mutex::new(CloudAccountSession::default()));
+// 投递可能需要拿通知服务的 peers 锁，不能持有会话状态锁执行投递。
+static CLOUD_DELIVERY_GATE: Mutex<()> = Mutex::new(());
+
+pub(crate) fn activate_account_session(data_dir: &Path, user_id: &str, service: &std::sync::Arc<super::NotifyTransService>) {
+    let mut session = CLOUD_ACCOUNT_SESSION.lock().unwrap();
+    if session.user_id.as_deref() != Some(user_id) || session.data_dir.as_deref() != Some(data_dir)
+    {
+        session.invalidate();
+    }
+    session.user_id = Some(user_id.to_string());
+    session.data_dir = Some(data_dir.to_path_buf());
+    session.service = std::sync::Arc::downgrade(service);
+}
+
+/// 使旧会话的所有回调立即失效，并关闭阻塞在读取上的长连接。
+pub(crate) fn deactivate_account_session() {
+    let _delivery = CLOUD_DELIVERY_GATE.lock().unwrap();
+    let mut session = CLOUD_ACCOUNT_SESSION.lock().unwrap();
+    session.invalidate();
+}
+
+pub(crate) fn clear_account_session(data_dir: &Path) {
+    deactivate_account_session();
+    PENDING_CLOUD_PEERS.lock().unwrap().clear();
+    clear_subscribed_cloud_peers();
+    for path in [
+        mipush_state_path(data_dir),
+        notify_trans_keys_path(data_dir),
+    ] {
+        if let Err(err) = std::fs::remove_file(path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%err, "清理云通知会话缓存失败");
+            }
+        }
+    }
+}
+
+fn current_account_generation() -> Option<u64> {
+    let session = CLOUD_ACCOUNT_SESSION.lock().unwrap();
+    session.user_id.as_ref().map(|_| session.generation)
+}
+
+fn is_current_session(generation: u64) -> bool {
+    CLOUD_ACCOUNT_SESSION.lock().unwrap().is_current(generation)
+}
+
+#[cfg(test)]
+mod account_session_tests {
+    use super::CloudAccountSession;
+
+    #[test]
+    fn logout_and_relogin_invalidate_old_worker_generation() {
+        let mut session = CloudAccountSession::default();
+        assert!(!session.is_current(0));
+        session.user_id = Some("mock-account-a".into());
+        session.data_dir = Some(std::path::PathBuf::from("fixture-a"));
+        assert!(session.is_current(0));
+        session.invalidate();
+        assert!(session.data_dir.is_none());
+        assert!(!session.is_current(0));
+        session.user_id = Some("mock-account-b".into());
+        assert!(!session.is_current(0));
+        assert!(session.is_current(1));
+    }
+}
+
 /// 判断当前是否允许运行云端 MiPush 通知流转（受总开关与通知流转开关控制）。
 pub(super) fn is_cloud_relay_enabled() -> bool {
-    crate::runtime::plugins::plugin_host()
-        .is_none_or(|host| host.notify_trans.is_relay_enabled())
+    let service = CLOUD_ACCOUNT_SESSION.lock().unwrap().service.upgrade();
+    service.is_some_and(|service| service.is_relay_enabled())
 }
 
 /// 清空云端已订阅设备集合，使通知流转重新开启后能重新向云端注册订阅。
@@ -103,14 +197,19 @@ pub(super) fn clear_subscribed_cloud_peers() {
         .clear();
 }
 
-/// Request that `peer_device_id` (8-char short hex, e.g. `"A1B2C3D4"`) be subscribed in
-/// Xiaomi Cloud (`mic/interconnect/v1/notification/trans/subscribe`) and start the
-/// background MiPush receiver thread if not already running.
+/// 请求将 `peer_device_id`（8 位十六进制短 ID，例如 `"A1B2C3D4"`）向小米云
+/// （`mic/interconnect/v1/notification/trans/subscribe`）注册通知订阅，并在未启动时
+/// 拉起后台 MiPush 长连接接收线程。
 pub fn ensure_mipush_cloud_subscriber(peer_device_id: &str) {
     if !is_cloud_relay_enabled() {
         return;
     }
-    let clean = peer_device_id.trim().chars().take(8).collect::<String>().to_ascii_uppercase();
+    let clean = peer_device_id
+        .trim()
+        .chars()
+        .take(8)
+        .collect::<String>()
+        .to_ascii_uppercase();
     if clean.len() == 8 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
         PENDING_CLOUD_PEERS
             .lock()
@@ -144,13 +243,17 @@ fn load_mipush_state(data_dir: &Path) -> Option<PersistedMiPushState> {
     Some(state)
 }
 
-fn save_mipush_state(data_dir: &Path, state: &PersistedMiPushState) {
+fn save_mipush_state(data_dir: &Path, state: &PersistedMiPushState, generation: u64) {
+    let session = CLOUD_ACCOUNT_SESSION.lock().unwrap();
+    if !session.is_current(generation) || session.data_dir.as_deref() != Some(data_dir) {
+        return;
+    }
     let path = mipush_state_path(data_dir);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(bytes) = serde_json::to_vec(state) {
-        let _ = std::fs::write(&path, bytes);
+        let _ = crate::host::atomic_file::write(&path, &bytes);
     }
 }
 
@@ -159,8 +262,15 @@ fn notify_trans_keys_path(data_dir: &Path) -> PathBuf {
 }
 
 pub fn persist_peer_encryption_key(peer_id: &str, key: [u8; 32], encryption_number: i32) {
-    let data_dir = crate::paths::default_data_directory();
-    let path = notify_trans_keys_path(&data_dir);
+    let session = CLOUD_ACCOUNT_SESSION.lock().unwrap();
+    let Some(data_dir) = session
+        .data_dir
+        .as_ref()
+        .filter(|_| session.user_id.is_some())
+    else {
+        return;
+    };
+    let path = notify_trans_keys_path(data_dir);
     let mut map: BTreeMap<String, PersistedPeerKeyEntry> = std::fs::read(&path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -189,13 +299,17 @@ pub fn persist_peer_encryption_key(peer_id: &str, key: [u8; 32], encryption_numb
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(bytes) = serde_json::to_vec_pretty(&map) {
-        let _ = std::fs::write(&path, bytes);
+        let _ = crate::host::atomic_file::write(&path, &bytes);
     }
 }
 
 pub fn load_persisted_peer_key_with_number(peer_id: &str) -> Option<([u8; 32], i32)> {
-    let data_dir = crate::paths::default_data_directory();
-    let path = notify_trans_keys_path(&data_dir);
+    let session = CLOUD_ACCOUNT_SESSION.lock().unwrap();
+    let data_dir = session
+        .data_dir
+        .as_ref()
+        .filter(|_| session.user_id.is_some())?;
+    let path = notify_trans_keys_path(data_dir);
     let bytes = std::fs::read(&path).ok()?;
     let map = serde_json::from_slice::<BTreeMap<String, PersistedPeerKeyEntry>>(&bytes).ok()?;
     let norm = super::client::peer_key(peer_id);
@@ -208,8 +322,15 @@ pub fn load_persisted_peer_key_with_number(peer_id: &str) -> Option<([u8; 32], i
 }
 
 pub fn load_persisted_peer_keys(peer_id: &str) -> Vec<[u8; 32]> {
-    let data_dir = crate::paths::default_data_directory();
-    let path = notify_trans_keys_path(&data_dir);
+    let session = CLOUD_ACCOUNT_SESSION.lock().unwrap();
+    let Some(data_dir) = session
+        .data_dir
+        .as_ref()
+        .filter(|_| session.user_id.is_some())
+    else {
+        return Vec::new();
+    };
+    let path = notify_trans_keys_path(data_dir);
     let Ok(bytes) = std::fs::read(&path) else {
         return Vec::new();
     };
@@ -249,7 +370,7 @@ pub fn load_persisted_peer_keys(peer_id: &str) -> Vec<[u8; 32]> {
     out
 }
 
-/// 1024-bit big-endian unsigned integer (16 `u64` limbs, little-endian limb order).
+/// 1024 位大端无符号整数（内部按小端 limb 顺序存储 16 个 `u64`）。
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct U1024([u64; 16]);
 
@@ -346,7 +467,7 @@ fn rsa1024_encrypt_pkcs1v15(plaintext: &[u8]) -> String {
         block[3 + pad_len..].copy_from_slice(chunk);
 
         let m = U1024::from_be_bytes(&block);
-        // e = 65537 = 2^16 + 1
+        // 公钥指数 e = 65537 = 2^16 + 1
         let mut acc = m;
         for _ in 0..16 {
             acc = acc.mul_mod(&acc, &n);
@@ -355,56 +476,6 @@ fn rsa1024_encrypt_pkcs1v15(plaintext: &[u8]) -> String {
         out.extend_from_slice(&acc.to_be_bytes());
     }
     base64::engine::general_purpose::STANDARD.encode(out)
-}
-
-fn aes128_cbc_encrypt_pkcs7(key: &[u8; 16], iv: &[u8; 16], plaintext: &[u8]) -> Vec<u8> {
-    let cipher = Aes128::new_from_slice(key).expect("AES-128 key has fixed length");
-    let pad_len = 16 - (plaintext.len() % 16);
-    let mut buf = Vec::with_capacity(plaintext.len() + pad_len);
-    buf.extend_from_slice(plaintext);
-    buf.resize(plaintext.len() + pad_len, pad_len as u8);
-
-    let mut prev = *iv;
-    for chunk in buf.chunks_exact_mut(16) {
-        for i in 0..16 {
-            chunk[i] ^= prev[i];
-        }
-        let block: &mut [u8; 16] = chunk.try_into().expect("16-byte AES block");
-        cipher.encrypt_block(block.into());
-        prev.copy_from_slice(chunk);
-    }
-    buf
-}
-
-fn aes128_cbc_decrypt_pkcs7(key: &[u8; 16], iv: &[u8; 16], ciphertext: &[u8]) -> anyhow::Result<Vec<u8>> {
-    if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
-        bail!("invalid AES-128-CBC ciphertext length {}", ciphertext.len());
-    }
-    let cipher = Aes128::new_from_slice(key).expect("AES-128 key has fixed length");
-    let mut out = ciphertext.to_vec();
-    let mut prev = *iv;
-
-    for chunk in out.chunks_exact_mut(16) {
-        let mut next_prev = [0u8; 16];
-        next_prev.copy_from_slice(chunk);
-        let block: &mut [u8; 16] = chunk.try_into().expect("16-byte AES block");
-        cipher.decrypt_block(block.into());
-        for i in 0..16 {
-            chunk[i] ^= prev[i];
-        }
-        prev = next_prev;
-    }
-    let pad = *out.last().unwrap() as usize;
-    if pad == 0 || pad > 16 || pad > out.len() {
-        bail!("invalid PKCS#7 padding {pad}");
-    }
-    for &b in &out[out.len() - pad..] {
-        if b as usize != pad {
-            bail!("corrupted PKCS#7 padding");
-        }
-    }
-    out.truncate(out.len() - pad);
-    Ok(out)
 }
 
 fn rc4_crypt(key: &[u8], data: &[u8]) -> Vec<u8> {
@@ -441,7 +512,7 @@ fn adler32_checksum(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-// --- Protobuf helpers for Slim (`x1`, `b2`, `c2`, `z1`, `a2`) ---
+// --- Slim 协议使用的 Protobuf 编解码辅助函数（`x1`、`b2`、`c2`、`z1`、`a2`）---
 
 fn pb_varint(mut v: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(10);
@@ -533,7 +604,7 @@ fn read_varint(data: &[u8], mut idx: usize) -> anyhow::Result<(u64, usize)> {
     }
 }
 
-// --- Thrift BinaryProtocol helpers (`v5`, `z5`, `a6`, `c6`, `k5`, `l5`, `n5`, `p5`) ---
+// --- Thrift BinaryProtocol 编解码辅助函数（`v5`、`z5`、`a6`、`c6`、`k5`、`l5`、`n5`、`p5`）---
 
 const T_STOP: u8 = 0;
 const T_BOOL: u8 = 2;
@@ -665,20 +736,18 @@ fn th_skip(data: &[u8], mut idx: usize, ftype: u8) -> anyhow::Result<usize> {
             let len = i32::from_be_bytes(data[idx..idx + 4].try_into().unwrap()) as usize;
             Ok(idx + 4 + len)
         }
-        T_STRUCT => {
-            loop {
-                if idx >= data.len() {
-                    bail!("thrift struct eof");
-                }
-                let t = data[idx];
-                idx += 1;
-                if t == T_STOP {
-                    return Ok(idx);
-                }
-                idx += 2;
-                idx = th_skip(data, idx, t)?;
+        T_STRUCT => loop {
+            if idx >= data.len() {
+                bail!("thrift struct eof");
             }
-        }
+            let t = data[idx];
+            idx += 1;
+            if t == T_STOP {
+                return Ok(idx);
+            }
+            idx += 2;
+            idx = th_skip(data, idx, t)?;
+        },
         T_MAP => {
             if idx + 6 > data.len() {
                 bail!("thrift map eof");
@@ -750,7 +819,8 @@ fn th_parse_struct(data: &[u8], mut idx: usize) -> anyhow::Result<(BTreeMap<i16,
                 if idx + 4 > data.len() {
                     bail!("thrift string len eof");
                 }
-                let len = i32::from_be_bytes(data[idx..idx + 4].try_into().unwrap()).max(0) as usize;
+                let len =
+                    i32::from_be_bytes(data[idx..idx + 4].try_into().unwrap()).max(0) as usize;
                 idx += 4;
                 if idx + len > data.len() {
                     bail!("thrift string body eof");
@@ -892,7 +962,11 @@ fn read_slim_frame(
     Ok((btype, h_pb, p_bytes))
 }
 
-fn register_mipush_account_http(data_dir: &Path, short_hex: &str) -> anyhow::Result<PersistedMiPushState> {
+fn register_mipush_account_http(
+    data_dir: &Path,
+    short_hex: &str,
+    generation: u64,
+) -> anyhow::Result<PersistedMiPushState> {
     if let Some(existing) = load_mipush_state(data_dir) {
         return Ok(existing);
     }
@@ -916,7 +990,7 @@ fn register_mipush_account_http(data_dir: &Path, short_hex: &str) -> anyhow::Res
     let raw_json = serde_json::to_vec(&payload)?;
     let request_data = rsa1024_encrypt_pkcs1v15(&raw_json);
 
-    let resp_json: serde_json::Value = crate::runtime::async_rt::block_on(async move {
+    let resp_json: serde_json::Value = crate::host::async_rt::block_on(async move {
         let client = crate::tls::client_builder()
             .timeout(Duration::from_secs(12))
             .build()?;
@@ -970,18 +1044,24 @@ fn register_mipush_account_http(data_dir: &Path, short_hex: &str) -> anyhow::Res
     if state.user_id.is_empty() || state.token.is_empty() || state.ssecurity.is_empty() {
         bail!("xmpush register returned incomplete credentials");
     }
-    save_mipush_state(data_dir, &state);
+    save_mipush_state(data_dir, &state, generation);
     Ok(state)
 }
 
-fn acquire_micloud_auth(data_dir: &Path) -> anyhow::Result<MiCloudAuth> {
-    let config = crate::host::config::AppConfig::load_or_default(data_dir.to_path_buf());
-    let db_path = data_dir.join("state.db");
+fn acquire_micloud_auth(data_dir: &Path, generation: u64) -> anyhow::Result<MiCloudAuth> {
+    let expected_user = {
+        let session = CLOUD_ACCOUNT_SESSION.lock().unwrap();
+        anyhow::ensure!(session.generation == generation, "云通知账号会话已变化");
+        session.user_id.clone().context("云通知账号已退出")?
+    };
+    let config = crate::host::config::AppConfig::load_readonly(data_dir);
+    let db_path = config.db_path();
     let db = crate::host::storage::Database::open(&db_path)?;
     let vault = crate::host::credential_vault::system_vault(&config.device_id);
     let stored = vault
         .load::<crate::continuity::identity::account::ServiceToken>(&db)?
         .context("no Xiaomi account credential in vault")?;
+    anyhow::ensure!(stored.user_id == expected_user, "云通知账号会话已变化");
     let pass_token = stored
         .pass_token
         .as_deref()
@@ -990,13 +1070,15 @@ fn acquire_micloud_auth(data_dir: &Path) -> anyhow::Result<MiCloudAuth> {
         .to_string();
     let user_id = stored.user_id.clone();
 
-    crate::runtime::async_rt::block_on(async move {
+    crate::host::async_rt::block_on(async move {
         let client = crate::tls::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()?;
         let resp = client
-            .get("https://account.xiaomi.com/pass/serviceLogin?sid=micloud&_json=true&_locale=zh_CN")
+            .get(
+                "https://account.xiaomi.com/pass/serviceLogin?sid=micloud&_json=true&_locale=zh_CN",
+            )
             .header(
                 reqwest::header::USER_AGENT,
                 "Dalvik/2.1.0 (Linux; U; Android 16; 2509FPN0BC Build/BP2A.250605.031.A3)",
@@ -1008,7 +1090,10 @@ fn acquire_micloud_auth(data_dir: &Path) -> anyhow::Result<MiCloudAuth> {
             .send()
             .await?;
         let text = resp.text().await?;
-        let trimmed = text.trim().strip_prefix("&&&START&&&").unwrap_or(text.trim());
+        let trimmed = text
+            .trim()
+            .strip_prefix("&&&START&&&")
+            .unwrap_or(text.trim());
         let sl: serde_json::Value = serde_json::from_str(trimmed)?;
         let ssecurity = sl
             .get("ssecurity")
@@ -1095,29 +1180,12 @@ fn micloud_post(
     params: &BTreeMap<&str, String>,
     auth: &MiCloudAuth,
 ) -> anyhow::Result<serde_json::Value> {
-    let key_vec = base64::engine::general_purpose::STANDARD.decode(&auth.ssecurity)?;
-    let key: [u8; 16] = key_vec
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid 16-byte micloud ssecurity"))?;
-
     let mut enc_map = BTreeMap::<String, String>::new();
     for (k, v) in params {
-        let ct = aes128_cbc_encrypt_pkcs7(&key, MICLOUD_AES_IV, v.as_bytes());
-        enc_map.insert(
-            (*k).to_string(),
-            base64::engine::general_purpose::STANDARD.encode(ct),
-        );
+        let enc = micloud_encrypt_param(v, &auth.ssecurity)?;
+        enc_map.insert((*k).to_string(), enc);
     }
-    let mut sig_parts = Vec::with_capacity(enc_map.len() + 3);
-    sig_parts.push("POST".to_string());
-    sig_parts.push(format!("/{path}"));
-    for (k, v) in &enc_map {
-        sig_parts.push(format!("{k}={v}"));
-    }
-    sig_parts.push(auth.ssecurity.clone());
-    let sig_input = sig_parts.join("&");
-    let sig = base64::engine::general_purpose::STANDARD.encode(Sha1::digest(sig_input.as_bytes()));
+    let sig = micloud_gen_signature("POST", &format!("/{path}"), &enc_map, &auth.ssecurity);
     enc_map.insert("signature".to_string(), sig);
 
     let form_body = enc_map
@@ -1126,9 +1194,12 @@ fn micloud_post(
         .collect::<Vec<_>>()
         .join("&");
     let url = format!("https://cn.interconnectapi.micloud.xiaomi.net/{path}");
-    let cookie = format!("cUserId={}; serviceToken={}", auth.c_user_id, auth.service_token);
+    let cookie = format!(
+        "cUserId={}; serviceToken={}",
+        auth.c_user_id, auth.service_token
+    );
 
-    let raw_resp = crate::runtime::async_rt::block_on(async move {
+    let raw_resp = crate::host::async_rt::block_on(async move {
         let client = crate::tls::client_builder()
             .timeout(Duration::from_secs(12))
             .build()?;
@@ -1146,10 +1217,8 @@ fn micloud_post(
         Ok::<String, anyhow::Error>(resp.text().await?)
     })?;
 
-    let ct = base64::engine::general_purpose::STANDARD
-        .decode(raw_resp.trim().replace('-', "+").replace('_', "/"))?;
-    let pt = aes128_cbc_decrypt_pkcs7(&key, MICLOUD_AES_IV, &ct)?;
-    Ok(serde_json::from_slice(&pt)?)
+    let plain = micloud_decrypt_response(&raw_resp, &auth.ssecurity)?;
+    Ok(serde_json::from_str(&plain)?)
 }
 
 fn collect_target_peers(data_dir: &Path, local_short_id: &str) -> Vec<String> {
@@ -1157,20 +1226,17 @@ fn collect_target_peers(data_dir: &Path, local_short_id: &str) -> Vec<String> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let endpoints_path = data_dir.join("xiaomi").join("ble-wlan-endpoints.json");
-    if let Ok(bytes) = std::fs::read(&endpoints_path) {
-        if let Ok(map) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes)
-        {
-            for k in map.keys() {
-                let clean = k.trim().chars().take(8).collect::<String>().to_ascii_uppercase();
-                if clean.len() == 8
-                    && clean != local_short_id
-                    && clean.chars().all(|c| c.is_ascii_hexdigit())
-                {
-                    peers.insert(clean);
-                }
-            }
-        }
+    let uid = CLOUD_ACCOUNT_SESSION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .user_id
+        .clone();
+    for id in crate::continuity::discovery::endpoint_cache::list_account_short_ids(
+        data_dir,
+        uid.as_deref(),
+        local_short_id,
+    ) {
+        peers.insert(id);
     }
     peers.into_iter().collect()
 }
@@ -1181,8 +1247,10 @@ fn register_and_subscribe_on_micloud(
     account_did: &str,
     reg_id: &str,
     peers: &[String],
+    generation: u64,
 ) -> anyhow::Result<()> {
-    let auth = acquire_micloud_auth(data_dir)?;
+    let auth = acquire_micloud_auth(data_dir, generation)?;
+    anyhow::ensure!(is_current_session(generation), "云通知账号会话已变化");
     let client_info = serde_json::json!({
         "spType": "0",
         "type": "0",
@@ -1201,19 +1269,19 @@ fn register_and_subscribe_on_micloud(
     reg_params.insert("clientInfoStr", client_info);
     let reg_res = micloud_post("mic/interconnect/v1/push/register", &reg_params, &auth)?;
     println!("  push/register res={:?}", reg_res);
-    tracing::info!(?reg_res, "Registered MiPush regId with Xiaomi Cloud interconnect API");
-    let app_list = [
-        "com.android.incallui",
-        "com.android.mms",
-        "com.tencent.mm",
-        "com.tencent.mobileqq",
-        "com.ss.android.lark",
-        "com.alibaba.android.rimet",
-        "com.tencent.wework",
-    ]
-    .join(",");
+    tracing::info!(
+        ?reg_res,
+        "Registered MiPush regId with Xiaomi Cloud interconnect API"
+    );
+    let apps = NotifyTransService::default_subscription_app_list();
+    let app_list = apps
+        .iter()
+        .filter_map(|app| app.get("packageName").and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>()
+        .join(",");
 
     for peer_id in peers {
+        anyhow::ensure!(is_current_session(generation), "云通知账号会话已变化");
         let mut sub_params = BTreeMap::new();
         sub_params.insert("hcDid", local_short_id.to_string());
         sub_params.insert("targetHcDid", peer_id.clone());
@@ -1231,10 +1299,13 @@ fn register_and_subscribe_on_micloud(
                     "Subscribed to phone notifications on Xiaomi Cloud interconnect API"
                 );
                 if sub_res.get("code").and_then(|v| v.as_i64()) == Some(0) {
-                    SUBSCRIBED_CLOUD_PEERS
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(peer_id.clone());
+                    let session = CLOUD_ACCOUNT_SESSION.lock().unwrap();
+                    if session.generation == generation && session.user_id.is_some() {
+                        SUBSCRIBED_CLOUD_PEERS
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(peer_id.clone());
+                    }
                 }
             }
             Err(err) => {
@@ -1267,7 +1338,8 @@ fn build_ack_secmsg(
     p5.extend_from_slice(&th_i16(15, 0));
     p5.push(T_STOP);
 
-    let enc_p5 = aes128_cbc_encrypt_pkcs7(reg_sec_raw, &MIPUSH_AES_IV, &p5);
+    let enc_p5 =
+        aes_cbc_encrypt_pkcs7_with_iv(reg_sec_raw, &MIPUSH_AES_IV, &p5).unwrap_or_default();
     let mut n5 = Vec::new();
     n5.extend_from_slice(&th_i64(1, 5));
     n5.extend_from_slice(&th_str(2, user_id));
@@ -1276,7 +1348,7 @@ fn build_ack_secmsg(
     n5.extend_from_slice(&th_bool(5, false));
 
     let mut v5 = Vec::new();
-    v5.extend_from_slice(&th_i32(1, 6)); // y4.AckMessage = 6
+    v5.extend_from_slice(&th_i32(1, 6)); // 对应 y4.AckMessage = 6
     v5.extend_from_slice(&th_bool(2, true));
     v5.extend_from_slice(&th_bool(3, true));
     v5.extend_from_slice(&th_bytes(4, &enc_p5));
@@ -1304,21 +1376,23 @@ fn build_ack_secmsg(
     build_slim_frame(&x1, &enc_v5, None, 1)
 }
 
-fn run_single_mipush_session(data_dir: &Path) -> anyhow::Result<()> {
+fn run_single_mipush_session(data_dir: &Path, generation: u64) -> anyhow::Result<()> {
     let paths = crate::continuity::identity::bootstrap::BootstrapPaths::for_data_dir(data_dir);
     let profile = crate::continuity::identity::profile::LinuxDeviceProfile::load_or_create(
         &paths.profile,
-        &crate::continuity::identity::profile::LinuxHardwareDescriptor::detect(),
+        &crate::host::device_descriptor::hardware_identity_strings().into(),
     )?;
     let local_short_id = profile.device_id_short_hex();
-    let identity = crate::continuity::identity::cert_enrol::DeviceIdentity::load(&paths.identity).ok();
+    let identity =
+        crate::continuity::identity::cert_enrol::DeviceIdentity::load(&paths.identity).ok();
     let account_did_raw = identity
         .map(|i| i.did)
         .unwrap_or_else(|| profile.did().to_string());
     let account_did = base64::engine::general_purpose::STANDARD_NO_PAD
         .encode(Sha1::digest(account_did_raw.as_bytes()));
 
-    let mut acct = register_mipush_account_http(data_dir, &local_short_id)?;
+    let mut acct = register_mipush_account_http(data_dir, &local_short_id, generation)?;
+    anyhow::ensure!(is_current_session(generation), "云通知账号会话已变化");
     let ssec_raw = base64::engine::general_purpose::STANDARD
         .decode(&acct.ssecurity)
         .context("decode mipush ssecurity")?;
@@ -1328,6 +1402,14 @@ fn run_single_mipush_session(data_dir: &Path) -> anyhow::Result<()> {
         .next()
         .context("resolve cn.app.chat.xiaomi.net:5222")?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
+    {
+        let mut session = CLOUD_ACCOUNT_SESSION.lock().unwrap();
+        anyhow::ensure!(
+            session.generation == generation && session.user_id.is_some(),
+            "云通知账号会话已变化"
+        );
+        session.stream = Some(stream.try_clone()?);
+    }
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -1370,7 +1452,7 @@ fn run_single_mipush_session(data_dir: &Path) -> anyhow::Result<()> {
     let resource = if acct.resource.is_empty() {
         let r = format!("an{:06x}", rand::random::<u32>() & 0xffffff);
         acct.resource = r.clone();
-        save_mipush_state(data_dir, &acct);
+        save_mipush_state(data_dir, &acct, generation);
         r
     } else {
         acct.resource.clone()
@@ -1397,8 +1479,8 @@ fn run_single_mipush_session(data_dir: &Path) -> anyhow::Result<()> {
         sig_parts.push(format!("{k}={v}"));
     }
     sig_parts.push(acct.ssecurity.clone());
-    let bind_sig =
-        base64::engine::general_purpose::STANDARD.encode(Sha1::digest(sig_parts.join("&").as_bytes()));
+    let bind_sig = base64::engine::general_purpose::STANDARD
+        .encode(Sha1::digest(sig_parts.join("&").as_bytes()));
 
     let mut z1 = Vec::new();
     z1.extend_from_slice(&pb_field_str(1, &acct.token));
@@ -1410,7 +1492,10 @@ fn run_single_mipush_session(data_dir: &Path) -> anyhow::Result<()> {
 
     let mut x1_bind = Vec::new();
     x1_bind.extend_from_slice(&pb_field_varint(1, 5));
-    x1_bind.extend_from_slice(&pb_field_varint(2, acct.user_id.parse::<u64>().unwrap_or(0)));
+    x1_bind.extend_from_slice(&pb_field_varint(
+        2,
+        acct.user_id.parse::<u64>().unwrap_or(0),
+    ));
     x1_bind.extend_from_slice(&pb_field_str(3, "xiaomi.com"));
     x1_bind.extend_from_slice(&pb_field_str(4, &resource));
     x1_bind.extend_from_slice(&pb_field_str(5, "BIND"));
@@ -1452,7 +1537,7 @@ fn run_single_mipush_session(data_dir: &Path) -> anyhow::Result<()> {
         n5.extend_from_slice(&th_bool(5, false));
 
         let mut v5 = Vec::new();
-        v5.extend_from_slice(&th_i32(1, 1)); // Registration = 1
+        v5.extend_from_slice(&th_i32(1, 1)); // 对应 Registration = 1
         v5.extend_from_slice(&th_bool(2, false));
         v5.extend_from_slice(&th_bool(3, true));
         v5.extend_from_slice(&th_bytes(4, &z5));
@@ -1469,7 +1554,10 @@ fn run_single_mipush_session(data_dir: &Path) -> anyhow::Result<()> {
 
         let mut x1_sec = Vec::new();
         x1_sec.extend_from_slice(&pb_field_varint(1, 5));
-        x1_sec.extend_from_slice(&pb_field_varint(2, acct.user_id.parse::<u64>().unwrap_or(0)));
+        x1_sec.extend_from_slice(&pb_field_varint(
+            2,
+            acct.user_id.parse::<u64>().unwrap_or(0),
+        ));
         x1_sec.extend_from_slice(&pb_field_str(3, "xiaomi.com"));
         x1_sec.extend_from_slice(&pb_field_str(4, &resource));
         x1_sec.extend_from_slice(&pb_field_str(5, "SECMSG"));
@@ -1488,6 +1576,7 @@ fn run_single_mipush_session(data_dir: &Path) -> anyhow::Result<()> {
             &account_did,
             &acct.reg_id,
             &peers,
+            generation,
         );
     }
 
@@ -1502,8 +1591,10 @@ fn run_single_mipush_session(data_dir: &Path) -> anyhow::Result<()> {
     let mut last_sub_check = Instant::now();
 
     loop {
-        if !is_cloud_relay_enabled() {
-            tracing::info!("MiPush cloud notification session paused because notification relay is disabled");
+        if !is_current_session(generation) || !is_cloud_relay_enabled() {
+            tracing::info!(
+                "MiPush cloud notification session paused because notification relay is disabled"
+            );
             return Ok(());
         }
         if !acct.reg_id.is_empty() && last_sub_check.elapsed() >= Duration::from_secs(6) {
@@ -1524,12 +1615,16 @@ fn run_single_mipush_session(data_dir: &Path) -> anyhow::Result<()> {
                     &account_did,
                     &acct.reg_id,
                     &unsynced,
+                    generation,
                 );
             }
         }
 
         match read_slim_frame(&mut stream, Some(&session_key)) {
             Ok((_btype, h_pb, p_bytes)) => {
+                if !is_current_session(generation) {
+                    return Ok(());
+                }
                 let cmd = h_pb.get_str(5).unwrap_or_default();
                 let bid = h_pb.get_str(7).unwrap_or_default();
                 let cipher = h_pb.varints.get(&9).copied().unwrap_or(0);
@@ -1558,15 +1653,21 @@ fn run_single_mipush_session(data_dir: &Path) -> anyhow::Result<()> {
                         continue;
                     };
 
-                    tracing::info!(action, enc_act, payload_len = push_bytes.len(), "Processing SECMSG push");
+                    tracing::info!(
+                        action,
+                        enc_act,
+                        payload_len = push_bytes.len(),
+                        "Processing SECMSG push"
+                    );
                     if action == 1 {
-                        // RegistrationResult (a6)
+                        // RegistrationResult（a6 结构）
                         let plain_act = if enc_act {
                             let Ok(skey): Result<[u8; 16], _> = ssec_raw.as_slice().try_into()
                             else {
                                 continue;
                             };
-                            let Ok(p) = aes128_cbc_decrypt_pkcs7(&skey, &MIPUSH_AES_IV, push_bytes)
+                            let Ok(p) =
+                                aes_cbc_decrypt_pkcs7_with_iv(&skey, &MIPUSH_AES_IV, push_bytes)
                             else {
                                 continue;
                             };
@@ -1581,8 +1682,10 @@ fn run_single_mipush_session(data_dir: &Path) -> anyhow::Result<()> {
                             if err_code == 0 && !reg_id.is_empty() && !reg_secret.is_empty() {
                                 acct.reg_id = reg_id;
                                 acct.reg_secret = reg_secret;
-                                save_mipush_state(data_dir, &acct);
-                                tracing::info!("MiPush Registration succeeded; syncing with Xiaomi Cloud");
+                                save_mipush_state(data_dir, &acct, generation);
+                                tracing::info!(
+                                    "MiPush Registration succeeded; syncing with Xiaomi Cloud"
+                                );
                                 let peers = collect_target_peers(data_dir, &local_short_id);
                                 let _ = register_and_subscribe_on_micloud(
                                     data_dir,
@@ -1590,11 +1693,12 @@ fn run_single_mipush_session(data_dir: &Path) -> anyhow::Result<()> {
                                     &account_did,
                                     &acct.reg_id,
                                     &peers,
+                                    generation,
                                 );
                             }
                         }
                     } else if action == 5 || action == 9 {
-                        // SendMessage (5) or Notification (9)
+                        // SendMessage（5）或 Notification（9）
                         let Ok(reg_sec_vec) =
                             base64::engine::general_purpose::STANDARD.decode(&acct.reg_secret)
                         else {
@@ -1606,9 +1710,11 @@ fn run_single_mipush_session(data_dir: &Path) -> anyhow::Result<()> {
                             continue;
                         };
                         let plain_act = if enc_act {
-                            let Ok(p) =
-                                aes128_cbc_decrypt_pkcs7(&reg_sec_key, &MIPUSH_AES_IV, push_bytes)
-                            else {
+                            let Ok(p) = aes_cbc_decrypt_pkcs7_with_iv(
+                                &reg_sec_key,
+                                &MIPUSH_AES_IV,
+                                push_bytes,
+                            ) else {
                                 continue;
                             };
                             p
@@ -1618,7 +1724,7 @@ fn run_single_mipush_session(data_dir: &Path) -> anyhow::Result<()> {
                         let Ok((inner, _)) = th_parse_struct(&plain_act, 0) else {
                             continue;
                         };
-                        // Extract metaInfo (field 8 of v5) for AckMessage
+                        // 从 v5 字段 8 提取 metaInfo 以构造 AckMessage 确认包
                         if let Some(meta) = v5_in.get(&8).and_then(ThVal::as_struct) {
                             let meta_id = meta.get(&1).and_then(ThVal::as_str).unwrap_or(bid);
                             let meta_ts = meta.get(&2).and_then(ThVal::as_i64).unwrap_or(0);
@@ -1637,7 +1743,7 @@ fn run_single_mipush_session(data_dir: &Path) -> anyhow::Result<()> {
                                 &meta_topic,
                                 ack_seq,
                             );
-                            // Re-wrap with session_key
+                            // 使用 session_key 重新封装外层 Slim 帧
                             let hlen = u16::from_be_bytes([ack_pkt[10], ack_pkt[11]]) as usize;
                             let plen = u32::from_be_bytes([
                                 ack_pkt[12],
@@ -1647,8 +1753,7 @@ fn run_single_mipush_session(data_dir: &Path) -> anyhow::Result<()> {
                             ]) as usize;
                             let h_slice = ack_pkt[16..16 + hlen].to_vec();
                             let p_slice = ack_pkt[16 + hlen..16 + hlen + plen].to_vec();
-                            ack_pkt =
-                                build_slim_frame(&h_slice, &p_slice, Some(&session_key), 1);
+                            ack_pkt = build_slim_frame(&h_slice, &p_slice, Some(&session_key), 1);
                             let _ = stream.write_all(&ack_pkt);
                             let _ = stream.flush();
                         }
@@ -1659,8 +1764,12 @@ fn run_single_mipush_session(data_dir: &Path) -> anyhow::Result<()> {
                                     len = payload_str.len(),
                                     "Received cloud notification payload over MiPush"
                                 );
-                                if let Some(host) = crate::runtime::plugins::plugin_host() {
-                                    host.notify_trans.deliver_cloud_notification(&payload_str);
+                                let _delivery = CLOUD_DELIVERY_GATE.lock().unwrap();
+                                if is_current_session(generation) {
+                                    let service = CLOUD_ACCOUNT_SESSION.lock().unwrap().service.upgrade();
+                                    if let Some(service) = service {
+                                        service.deliver_cloud_notification(&payload_str);
+                                    }
                                 }
                             }
                         }
@@ -1669,26 +1778,25 @@ fn run_single_mipush_session(data_dir: &Path) -> anyhow::Result<()> {
             }
             Err(err) => {
                 let is_timeout = err.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                    matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
-                }) || err.to_string().contains("timed out") || err.to_string().contains("WouldBlock");
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    )
+                }) || err.to_string().contains("timed out")
+                    || err.to_string().contains("WouldBlock");
                 if is_timeout {
-                        if !is_cloud_relay_enabled() {
-                            return Ok(());
-                        }
-                        ping_seq += 1;
-                        let mut x1_ping = Vec::new();
-                        x1_ping.extend_from_slice(&pb_field_varint(1, 0));
-                        x1_ping.extend_from_slice(&pb_field_str(5, "PING"));
-                        x1_ping.extend_from_slice(&pb_field_str(7, &format!("ping-{ping_seq}")));
-                        stream.write_all(&build_slim_frame(
-                            &x1_ping,
-                            &[],
-                            Some(&session_key),
-                            2,
-                        ))?;
-                        stream.flush()?;
-                        continue;
+                    if !is_current_session(generation) || !is_cloud_relay_enabled() {
+                        return Ok(());
                     }
+                    ping_seq += 1;
+                    let mut x1_ping = Vec::new();
+                    x1_ping.extend_from_slice(&pb_field_varint(1, 0));
+                    x1_ping.extend_from_slice(&pb_field_str(5, "PING"));
+                    x1_ping.extend_from_slice(&pb_field_str(7, &format!("ping-{ping_seq}")));
+                    stream.write_all(&build_slim_frame(&x1_ping, &[], Some(&session_key), 2))?;
+                    stream.flush()?;
+                    continue;
+                }
                 return Err(err);
             }
         }
@@ -1696,22 +1804,39 @@ fn run_single_mipush_session(data_dir: &Path) -> anyhow::Result<()> {
 }
 
 fn mipush_cloud_worker_loop() {
-    let data_dir = crate::paths::default_data_directory();
     loop {
         if !is_cloud_relay_enabled() {
             std::thread::sleep(Duration::from_secs(1));
             continue;
         }
-        if let Err(err) = run_single_mipush_session(&data_dir) {
+        let context = {
+            let session = CLOUD_ACCOUNT_SESSION.lock().unwrap();
+            session
+                .data_dir
+                .clone()
+                .filter(|_| session.user_id.is_some())
+                .map(|dir| (dir, session.generation))
+        };
+        let Some((data_dir, generation)) = context else {
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        };
+        if let Err(err) = run_single_mipush_session(&data_dir, generation) {
             tracing::warn!(%err, "MiPush cloud notification session ended; reconnecting in 5s");
+        }
+        {
+            let mut session = CLOUD_ACCOUNT_SESSION.lock().unwrap();
+            if session.generation == generation {
+                session.stream = None;
+            }
         }
         std::thread::sleep(Duration::from_secs(5));
     }
 }
 
 impl NotifyTransService {
-    /// Decrypt and deliver a `NotificationTransMessage.MessageContent` JSON payload
-    /// received over the Xiaomi Cloud / MiPush channel (`channel_id = "143442"`).
+    /// 解密并投递经由小米云 / MiPush 通道（`channel_id = "143442"`）收到的
+    /// `NotificationTransMessage.MessageContent` JSON 载荷。
     pub fn deliver_cloud_notification(&self, payload_json: &str) {
         if !self.is_relay_enabled() {
             return;
@@ -1782,4 +1907,3 @@ impl NotifyTransService {
         self.publish_notification(peer_label, &message);
     }
 }
-

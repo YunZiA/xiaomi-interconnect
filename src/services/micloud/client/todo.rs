@@ -1,0 +1,210 @@
+//! 云待办读取与无损编辑。
+
+use super::*;
+
+impl MiCloudAccountClient {
+    pub async fn list_todos(&self) -> anyhow::Result<Vec<CloudTodoView>> {
+        let mut todos_by_id = BTreeMap::<String, CloudTodoView>::new();
+        let mut sync_token: Option<String> = None;
+        for _page in 0..20 {
+            let mut params = BTreeMap::new();
+            params.insert("limit".to_string(), "100".to_string());
+            if let Some(ref tok) = sync_token {
+                params.insert("syncToken".to_string(), tok.clone());
+            }
+            let data = self
+                .micloud_request("GET", HOST_NOTE, "/mic/todo/pc/v1/user/records", &params)
+                .await?;
+            if let Some(records) = data.get("records").and_then(Value::as_array) {
+                for rec in records {
+                    let status = rec
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("normal");
+                    let id = json_val_to_string(rec.get("id"));
+                    if id.is_empty() {
+                        continue;
+                    }
+                    if status == "deleted" || status == "purged" {
+                        todos_by_id.remove(&id);
+                        continue;
+                    }
+                    if let Some(todo) = parse_todo_record(rec) {
+                        todos_by_id.insert(id, todo);
+                    }
+                }
+            }
+            let has_more = data
+                .get("hasMore")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let next_tok = data
+                .get("syncToken")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+                .filter(|s| !s.is_empty());
+            if !has_more || next_tok.is_none() || next_tok == sync_token {
+                break;
+            }
+            sync_token = next_tok;
+        }
+        let mut list: Vec<CloudTodoView> = todos_by_id.into_values().collect();
+        list.sort_by(|a, b| {
+            a.is_finish
+                .cmp(&b.is_finish)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        Ok(list)
+    }
+
+    pub async fn create_todo(&self, title: &str) -> anyhow::Result<CloudTodoView> {
+        let now = now_ms();
+        let entity_id = (now % 1_000_000_000).max(1);
+        let sort_order = 2_097_152i64;
+        let record =
+            build_todo_record_json(title, title, false, 0, 0, sort_order, now, now, entity_id);
+        let mut params = BTreeMap::new();
+        params.insert("record".to_string(), record.to_string());
+        let data = self
+            .micloud_request("POST", HOST_NOTE, "/mic/todo/pc/v1/user/records", &params)
+            .await?;
+        let srv_rec = checked_write_response(&data, "record", "conflictRecord", "eTag")?;
+        let merged = record_with_server_metadata(record, srv_rec);
+        parse_todo_record(&merged).context("云待办创建响应缺少有效记录")
+    }
+
+    pub async fn update_todo(
+        &self,
+        item: &CloudTodoView,
+        new_title: &str,
+        is_finish: bool,
+    ) -> anyhow::Result<CloudTodoView> {
+        let now = now_ms();
+        let record = build_todo_update(item, new_title, is_finish, now)?;
+        let mut params = BTreeMap::new();
+        params.insert("eTag".to_string(), item.e_tag.clone());
+        params.insert("record".to_string(), record.to_string());
+        let path = format!("/mic/todo/pc/v1/user/records/{}/update", item.sync_id);
+        let data = self
+            .micloud_request("POST", HOST_NOTE, &path, &params)
+            .await?;
+        let srv_rec = checked_write_response(&data, "record", "conflictRecord", "eTag")?;
+        let merged = record_with_server_metadata(record, srv_rec);
+        let updated = parse_todo_record(&merged).context("云待办更新响应缺少有效记录")?;
+        anyhow::ensure!(updated.sync_id == item.sync_id, "云待办更新响应 ID 不匹配");
+        Ok(updated)
+    }
+
+    pub async fn delete_todo(&self, sync_id: &str, e_tag: &str) -> anyhow::Result<()> {
+        let mut params = BTreeMap::new();
+        params.insert("eTag".to_string(), e_tag.to_string());
+        let path = format!("/mic/todo/pc/v1/user/records/{sync_id}/delete");
+        let _ = self
+            .micloud_request("POST", HOST_NOTE, &path, &params)
+            .await?;
+        Ok(())
+    }
+}
+
+pub(super) fn parse_todo_record(rec: &Value) -> Option<CloudTodoView> {
+    let sync_id = json_val_to_string(rec.get("id"));
+    let e_tag = json_val_to_string(rec.get("eTag"));
+    if sync_id.is_empty() {
+        return None;
+    }
+    let cj = rec
+        .get("contentJson")
+        .and_then(|c| c.get("entity").or(Some(c)))?;
+    let raw_content = cj
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let plain_text = cj
+        .get("plainText")
+        .and_then(Value::as_str)
+        .unwrap_or(&raw_content)
+        .to_string();
+    let title = if let Ok(parsed) = serde_json::from_str::<Value>(&raw_content) {
+        parsed
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or(&plain_text)
+            .to_string()
+    } else if !plain_text.is_empty() {
+        plain_text.clone()
+    } else {
+        raw_content.clone()
+    };
+
+    Some(CloudTodoView {
+        sync_id,
+        e_tag,
+        entity_id: cj.get("id").and_then(Value::as_i64).unwrap_or(1),
+        title,
+        content: raw_content,
+        is_finish: cj.get("isFinish").and_then(Value::as_i64).unwrap_or(0) != 0,
+        finish_time: cj
+            .get("markFinishTime")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        remind_time: cj.get("remindTime").and_then(Value::as_i64).unwrap_or(0),
+        created_at: cj.get("createTime").and_then(Value::as_i64).unwrap_or(0),
+        updated_at: cj
+            .get("lastModifiedTime")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        sort_order: cj
+            .get("customSortId")
+            .and_then(Value::as_i64)
+            .unwrap_or(1_048_576),
+        raw_record: Some(rec.clone()),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_todo_record_json(
+    content: &str,
+    plain_text: &str,
+    is_finish: bool,
+    finish_time: i64,
+    remind_time: i64,
+    sort_order: i64,
+    created_at: i64,
+    updated_at: i64,
+    entity_id: i64,
+) -> Value {
+    json!({
+        "type": "entity",
+        "contentJson": {
+            "listType": 0,
+            "content": content,
+            "plainText": plain_text,
+            "isFinish": if is_finish { 1 } else { 0 },
+            "markFinishTime": finish_time,
+            "remindType": if remind_time > 0 { 2 } else { 0 },
+            "remindRepeatType": 0,
+            "remindTime": remind_time,
+            "firstRemindTime": remind_time,
+            "customSortId": sort_order,
+            "createTime": created_at,
+            "lastModifiedTime": updated_at,
+            "inputType": 0,
+            "expireTime": 0,
+            "hideType": 0,
+            "folderId": 1,
+            "colorLabel": 0,
+            "source": "pc",
+            "localStatus": 0,
+            "serverStatus": 0,
+            "audioFileField": "",
+            "audioFileName": "",
+            "audioFileSize": 0,
+            "id": entity_id,
+            "assets": []
+        }
+    })
+}

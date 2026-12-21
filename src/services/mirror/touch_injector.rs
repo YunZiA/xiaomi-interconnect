@@ -1,20 +1,19 @@
-//! Reverse touch, key, scroll, and control message encoding for Cast / Screen Mirroring.
+//! 投屏反向触控、按键、滚轮与控制消息编码器。
 //!
-//! Supports:
-//! 1. The binary `ControlMessage` wire format parsed by
-//!    `com.xiaomi.miplay.client.miracast.mirror.ControlMessageReader` (`Controller.java`):
-//!    - `type = 0`: Inject keycode (`[0, action:u8, keycode:i32_be, meta_state:i32_be]`, 10 bytes)
-//!    - `type = 1`: Inject text (`[1, len:u16_be, utf8...]`)
-//!    - `type = 2`: Inject touch (`[2, action:u8, pointer_id:i64_be, x:i32_be, y:i32_be, w:u16_be, h:u16_be, pressure_u16:u16_be, buttons:i32_be]`, 22 bytes)
-//!    - `type = 3`: Inject scroll (`[3, x:i32_be, y:i32_be, w:u16_be, h:u16_be, hscroll:i32_be, vscroll:i32_be]`, 21 bytes)
-//!    - `type = 4`: Back or turn screen on (`[4]`, 1 byte)
-//!    - `type = 5`: Expand notification panel (`[5]`, 1 byte)
-//!    - `type = 6`: Collapse panels (`[6]`, 1 byte)
-//!    - `type = 7`: Request clipboard text (`[7]`, 1 byte)
-//!    - `type = 8`: Set clipboard text (`[8, len:u16_be, utf8...]`)
-//!    - `type = 9`: Set screen power mode (`[9, mode:u8]`, 2 bytes)
-//!    - `type = 10`: Rotate device (`[10]`, 1 byte)
-//! 2. Normalized `AndroidMotionEvent` protobuf representation.
+//! 同时支持：
+//! 1. `com.xiaomi.miplay.client.miracast.mirror.ControlMessageReader`（`Controller.java`）解析的二进制 `ControlMessage` 线格式：
+//!    - `type = 0`：注入按键码（`[0, action:u8, keycode:i32_be, meta_state:i32_be]`，10 字节）
+//!    - `type = 1`：注入文本（`[1, len:u16_be, utf8...]`）
+//!    - `type = 2`：注入触控（`[2, action:u8, pointer_id:i64_be, x:i32_be, y:i32_be, w:u16_be, h:u16_be, pressure_u16:u16_be, buttons:i32_be]`，22 字节）
+//!    - `type = 3`：注入滚动（`[3, x:i32_be, y:i32_be, w:u16_be, h:u16_be, hscroll:i32_be, vscroll:i32_be]`，21 字节）
+//!    - `type = 4`：返回或唤醒屏幕（`[4]`，1 字节）
+//!    - `type = 5`：展开通知栏（`[5]`，1 字节）
+//!    - `type = 6`：收起面板（`[6]`，1 字节）
+//!    - `type = 7`：请求剪贴板文本（`[7]`，1 字节）
+//!    - `type = 8`：设置剪贴板文本（`[8, len:u16_be, utf8...]`）
+//!    - `type = 9`：设置屏幕电源模式（`[9, mode:u8]`，2 字节）
+//!    - `type = 10`：旋转设备（`[10]`，1 字节）
+//! 2. 归一化 `AndroidMotionEvent` Protobuf 表示。
 
 use anyhow::{bail, Context, Result};
 use prost::Message;
@@ -23,7 +22,7 @@ use super::protocol::{
     proto_keyboard, FingerCoord, KeyboardKeyEvent, MirrorCastMessage, ProtoCommand, ProtoFinger,
     ProtoKeyboard, ProtoMouse,
 };
-/// `ControlMessage.TYPE_*` constants (`Controller.java:33-67` & `ControlMessageReader.java:110-139`).
+/// `ControlMessage.TYPE_*` 常量（`Controller.java:33-67` 与 `ControlMessageReader.java:110-139`）。
 pub mod control_msg_type {
     pub const INJECT_KEYCODE: u8 = 0;
     pub const INJECT_TEXT: u8 = 1;
@@ -38,7 +37,7 @@ pub mod control_msg_type {
     pub const ROTATE_DEVICE: u8 = 10;
 }
 
-/// Android MotionEvent action constants from `<android/input.h>`.
+/// `<android/input.h>` 中的 Android `MotionEvent` 动作常量。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MotionAction {
     Down = 0,
@@ -58,7 +57,7 @@ impl From<i32> for MotionAction {
     }
 }
 
-/// Screen position carrying pixel coordinates and reference screen dimensions (`Position.java`).
+/// 包含像素坐标与参考屏幕尺寸的屏幕位置（`Position.java`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ControlPosition {
     pub x: i32,
@@ -67,7 +66,7 @@ pub struct ControlPosition {
     pub screen_height: u16,
 }
 
-/// Binary control message matching `com.xiaomi.miplay.client.miracast.mirror.ControlMessage`.
+/// 对应 `com.xiaomi.miplay.client.miracast.mirror.ControlMessage` 的二进制控制消息。
 #[derive(Debug, Clone, PartialEq)]
 pub enum MirrorControlMessage {
     InjectKeycode {
@@ -98,7 +97,7 @@ pub enum MirrorControlMessage {
 }
 
 impl MirrorControlMessage {
-    /// Encode into the exact byte layout consumed by `ControlMessageReader.java`.
+    /// 编码为 `ControlMessageReader.java` 解析的字节布局。
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Self::InjectKeycode {
@@ -181,7 +180,7 @@ impl MirrorControlMessage {
         }
     }
 
-    /// Decode a binary `ControlMessage` as implemented in `ControlMessageReader.java`.
+    /// 按 `ControlMessageReader.java` 的实现解码二进制 `ControlMessage`。
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let Some(&msg_type) = bytes.first() else {
             bail!("Empty MirrorControlMessage buffer");
@@ -296,7 +295,7 @@ impl MirrorControlMessage {
     }
 }
 
-/// Reverse touch event packet sent from PC to phone.
+/// 从电脑端发往手机的反向触控事件包。
 #[derive(Clone, PartialEq, Message)]
 pub struct AndroidMotionEvent {
     #[prost(int32, tag = "1")]
@@ -313,7 +312,7 @@ pub struct AndroidMotionEvent {
     pub event_time_ms: i64,
 }
 
-/// Normalizer and builder for reverse touch, mouse, keyboard, and command injection events.
+/// 反向触控、鼠标、键盘与控制指令注入事件的坐标归一化与构造器。
 pub struct TouchInjector {
     window_width: f32,
     window_height: f32,
@@ -369,13 +368,13 @@ impl TouchInjector {
         self.screen_id = screen_id;
     }
 
-    /// Update rendering window dimensions.
+    /// 更新渲染窗口尺寸。
     pub fn update_window_geometry(&mut self, width: f32, height: f32) {
         self.window_width = width;
         self.window_height = height;
     }
 
-    /// Update phone target display resolution (`width`, `height`) from `ScreenConfigurationChangedMessage`.
+    /// 根据 `ScreenConfigurationChangedMessage` 更新手机目标显示分辨率（`width`、`height`）。
     pub fn update_phone_resolution(&mut self, width: u32, height: u32) {
         if width > 0 && height > 0 {
             self.phone_width = width;
@@ -384,7 +383,7 @@ impl TouchInjector {
         }
     }
 
-    /// Update phone screen aspect ratio (`width / height`) reported via `cmd = 10001`.
+    /// 更新通过 `cmd = 10001` 上报的手机屏幕宽高比（`width / height`）。
     pub fn update_phone_aspect_ratio(&mut self, aspect_ratio: f32) {
         if aspect_ratio > 0.0 {
             self.phone_aspect_ratio = aspect_ratio;
@@ -392,14 +391,14 @@ impl TouchInjector {
         }
     }
 
-    /// Convert local window pixel coordinate to normalized [0.0, 1.0] phone coordinate.
+    /// 将本地窗口像素坐标转换为 `[0.0, 1.0]` 归一化手机坐标。
     pub fn normalize_coordinates(&self, local_x: f32, local_y: f32) -> (f32, f32) {
         let norm_x = (local_x / self.window_width.max(1.0)).clamp(0.0, 1.0);
         let norm_y = (local_y / self.window_height.max(1.0)).clamp(0.0, 1.0);
         (norm_x, norm_y)
     }
 
-    /// Convert local window coordinates to phone screen pixel coordinates (`0..phone_width`, `0..phone_height`).
+    /// 将本地窗口坐标转换为手机屏幕像素坐标（`0..phone_width`, `0..phone_height`）。
     pub fn map_to_phone_pixels(&self, local_x: f32, local_y: f32) -> (i32, i32) {
         let (nx, ny) = self.normalize_coordinates(local_x, local_y);
         let px = (nx * (self.phone_width as f32)).round() as i32;
@@ -410,7 +409,7 @@ impl TouchInjector {
         )
     }
 
-    /// Build a `com.xiaomi.mirror:cast` `ProtoFinger` (`type = 34`) message for single-finger touch.
+    /// 构造单指触控的 `com.xiaomi.mirror:cast` `ProtoFinger`（`type = 34`）消息。
     pub fn build_proto_finger(
         &self,
         action: MotionAction,
@@ -434,7 +433,7 @@ impl TouchInjector {
         })
     }
 
-    /// Build a `com.xiaomi.mirror:cast` `ProtoFinger` (`type = 34`) message for multi-touch gestures.
+    /// 构造多指手势的 `com.xiaomi.mirror:cast` `ProtoFinger`（`type = 34`）消息。
     pub fn build_proto_multi_finger(
         &self,
         action: i32,
@@ -463,7 +462,7 @@ impl TouchInjector {
         })
     }
 
-    /// Build a `com.xiaomi.mirror:cast` `ProtoMouse` (`type = 3`) message.
+    /// 构造 `com.xiaomi.mirror:cast` `ProtoMouse`（`type = 3`）消息。
     pub fn build_proto_mouse(
         &self,
         action: i32,
@@ -489,7 +488,7 @@ impl TouchInjector {
         })
     }
 
-    /// Build a `com.xiaomi.mirror:cast` `ProtoKeyboard` (`type = 4`) Android key event message.
+    /// 构造 Android 按键事件的 `com.xiaomi.mirror:cast` `ProtoKeyboard`（`type = 4`）消息。
     pub fn build_proto_key(&self, android_keycode: u32, meta_info: u32, down: bool) -> MirrorCastMessage {
         MirrorCastMessage::Keyboard(ProtoKeyboard {
             session_id: self.session_id,
@@ -503,7 +502,7 @@ impl TouchInjector {
         })
     }
 
-    /// Build a `com.xiaomi.mirror:cast` `ProtoKeyboard` (`type = 4`) direct UTF-8 text injection message.
+    /// 构造直接 UTF-8 文本注入的 `com.xiaomi.mirror:cast` `ProtoKeyboard`（`type = 4`）消息。
     pub fn build_proto_text(&self, text: impl Into<String>) -> MirrorCastMessage {
         MirrorCastMessage::Keyboard(ProtoKeyboard {
             session_id: self.session_id,
@@ -513,7 +512,7 @@ impl TouchInjector {
         })
     }
 
-    /// Build a `com.xiaomi.mirror:cast` `ProtoCommand` (`type = 9`) navigation key (`HOME=0`, `BACK=1`, `MENU=2`).
+    /// 构造导航键（`HOME=0`、`BACK=1`、`MENU=2`）的 `com.xiaomi.mirror:cast` `ProtoCommand`（`type = 9`）消息。
     pub fn build_proto_command(&self, command_type: i32, down: bool) -> MirrorCastMessage {
         MirrorCastMessage::Command(ProtoCommand {
             screen_id: self.screen_id,
@@ -522,7 +521,7 @@ impl TouchInjector {
         })
     }
 
-    /// Build a binary `MirrorControlMessage::InjectTouch` for the given action and local coordinates.
+    /// 根据给定动作与本地坐标构造二进制 `MirrorControlMessage::InjectTouch`。
     pub fn build_control_touch(&self, action: MotionAction, local_x: f32, local_y: f32) -> MirrorControlMessage {
         let (nx, ny) = self.normalize_coordinates(local_x, local_y);
         let w = (self.window_width.max(1.0) as u16).max(1);
@@ -541,7 +540,7 @@ impl TouchInjector {
         }
     }
 
-    /// Build a touch down event.
+    /// 构造按下（Down）触控事件。
     pub fn pointer_down(&self, local_x: f32, local_y: f32) -> AndroidMotionEvent {
         let (x, y) = self.normalize_coordinates(local_x, local_y);
         let now = std::time::SystemTime::now()
@@ -559,7 +558,7 @@ impl TouchInjector {
         }
     }
 
-    /// Build a touch move event.
+    /// 构造移动（Move）触控事件。
     pub fn pointer_move(&self, local_x: f32, local_y: f32) -> AndroidMotionEvent {
         let (x, y) = self.normalize_coordinates(local_x, local_y);
         let now = std::time::SystemTime::now()
@@ -577,7 +576,7 @@ impl TouchInjector {
         }
     }
 
-    /// Build a touch up event.
+    /// 构造抬起（Up）触控事件。
     pub fn pointer_up(&self, local_x: f32, local_y: f32) -> AndroidMotionEvent {
         let (x, y) = self.normalize_coordinates(local_x, local_y);
         let now = std::time::SystemTime::now()
@@ -613,7 +612,7 @@ mod tests {
         let injector = TouchInjector::new(1080.0, 2400.0, 0.45);
         let touch = injector.build_control_touch(MotionAction::Down, 540.0, 1200.0);
         let bytes = touch.encode();
-        assert_eq!(bytes.len(), 28); // 1B type + 27B payload
+        assert_eq!(bytes.len(), 28); // 1 字节类型 + 27 字节载荷
         let decoded = MirrorControlMessage::decode(&bytes).unwrap();
         assert_eq!(decoded, touch);
     }

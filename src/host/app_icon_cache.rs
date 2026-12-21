@@ -1,6 +1,5 @@
-//! Source application icons from Xiaomi's public app detail pages. Only package
-//! names are looked up; notification text and account credentials are not sent.
-//! Downloads run outside the UI and notification delivery paths.
+//! 从小米应用商店公开详情页拉取通知来源应用图标；仅查询包名，不上传通知文本或账号凭据。
+//! 下载任务在独立后台线程执行，不阻塞 UI 与通知投递路径。
 
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -20,7 +19,7 @@ const MAX_DOWNLOAD: usize = 2 * 1024 * 1024;
 #[derive(Default)]
 struct Lookups {
     active: usize,
-    // None means in flight; Some(deadline) is a negative-cache entry.
+    // `None` 表示下载中；`Some(deadline)` 为失败后的负缓存截止时间。
     pending: HashMap<String, Option<Instant>>,
 }
 
@@ -49,8 +48,7 @@ impl AppIconCache {
         })
     }
 
-    /// Returns a local icon immediately and schedules one bounded background
-    /// refresh if needed. A stale icon remains usable while offline.
+    /// 立即返回本地已缓存的图标路径，并在需要时调度有界后台刷新；离线时过期的旧图标仍可继续使用。
     pub fn resolve(self: &Arc<Self>, package: &str) -> Option<PathBuf> {
         let path = self.path(package)?;
         let metadata = std::fs::metadata(&path)
@@ -139,8 +137,7 @@ fn icon_url(value: &str) -> Option<reqwest::Url> {
     Some(url)
 }
 
-// Deliberately only read image attributes, not URLs inside scripts, links or
-// app descriptions. The detail page's first app-CDN image is its app icon.
+// 仅解析 `<img>` 标签的图片属性，忽略脚本、超链接或应用描述中的 URL；详情页首个应用 CDN 图片即应用图标。
 fn parse_icon_url(html: &str) -> Option<reqwest::Url> {
     for element in html.split('<') {
         let tag = element.split('>').next()?;
@@ -206,7 +203,7 @@ async fn bounded_body(response: reqwest::Response) -> anyhow::Result<Vec<u8>> {
 }
 
 fn download_icon(package: &str) -> anyhow::Result<Vec<u8>> {
-    crate::runtime::async_rt::block_on_borrowed(async {
+    crate::host::async_rt::block_on_borrowed(async {
         let client = crate::tls::client_builder()
             .timeout(Duration::from_secs(6))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {

@@ -1,5 +1,5 @@
-//! System-keyring credentials, with verified migration from legacy SQLite.
-//! Backend errors deliberately contain no secret values or D-Bus payloads.
+//! 系统密钥环凭据存储，支持从旧版 SQLite 明文/键值表平滑迁移与校验。
+//! 后端错误消息刻意不携带任何密钥原文或 D-Bus 载荷。
 use crate::host::storage::Database;
 use anyhow::Context;
 use serde::{de::DeserializeOwned, Serialize};
@@ -28,7 +28,7 @@ impl<S: SecretStore> CredentialVault<S> {
     pub fn save<T: StoredCredential>(&self, db: &Database, token: &T) -> anyhow::Result<()> {
         let secret = serde_json::to_string(token).context("serialize account credential")?;
         self.store.store(&secret)?;
-        // Never delete the only working copy until the keyring has read it back.
+        // 必须在密钥环成功回读校验后，才允许删除唯一可用的旧副本。
         if self.store.lookup()?.as_deref() != Some(secret.as_str()) {
             anyhow::bail!("系统密钥环未能验证保存结果，旧凭据已保留");
         }
@@ -38,7 +38,7 @@ impl<S: SecretStore> CredentialVault<S> {
     }
 
     pub fn load<T: StoredCredential>(&self, db: &Database) -> anyhow::Result<Option<T>> {
-        // A failed keyring deletion must never silently log the user back in.
+        // 若此前清除密钥环失败，绝不能静默把用户重新登录回来。
         if db.get_kv(LOGGED_OUT_KEY)?.as_deref() == Some("true") {
             return Ok(None);
         }
@@ -56,7 +56,7 @@ impl<S: SecretStore> CredentialVault<S> {
     }
 
     pub fn clear(&self, db: &Database) -> anyhow::Result<()> {
-        // Durable revocation precedes operations which may fail on a locked vault.
+        // 先持久化注销标记，再执行可能在密钥环锁定时失败的删除操作。
         db.set_kv(LOGGED_OUT_KEY, "true")?;
         db.delete_kv(LEGACY_KEY)?;
         self.store.clear()
@@ -73,14 +73,18 @@ fn parse<T: StoredCredential>(secret: &str) -> anyhow::Result<T> {
 }
 
 pub fn system_vault(scope: &str) -> CredentialVault<SystemSecretStore> {
-    CredentialVault::new(SystemSecretStore {
+    CredentialVault::new(system_secret_store(scope))
+}
+
+/// 与账号令牌使用同一系统密钥环后端，但按独立 scope 存取其他敏感凭据。
+pub fn system_secret_store(scope: &str) -> SystemSecretStore {
+    SystemSecretStore {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         scope: scope.to_owned(),
-    })
+    }
 }
 pub struct SystemSecretStore {
-    /// Installation scope that separates credentials per device identity,
-    /// mirroring libsecret's schema attribute on Linux.
+    /// 按设备身份隔离凭据的安装域标识（在 Linux 上对应 libsecret 的 schema 属性）。
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     scope: String,
 }
@@ -92,7 +96,7 @@ mod linux {
     use std::ptr;
     use std::time::Duration;
 
-    // Opaque pointers keep the libsecret/GLib ABI layout in its own libraries.
+    // 使用不透明指针，将 libsecret/GLib 的 ABI 布局隔离在其自身动态库内。
     #[link(name = "secret-1")]
     extern "C" {
         fn secret_schema_new(name: *const c_char, flags: c_int, ...) -> *mut c_void;
@@ -142,8 +146,7 @@ mod linux {
     }
     impl Session {
         fn new() -> anyhow::Result<Self> {
-            // SAFETY: Names are static NUL-terminated strings; attribute kind 0
-            // is SECRET_SCHEMA_ATTRIBUTE_STRING, followed by a null sentinel.
+            // SAFETY: 名称均为静态 NUL 结尾字面量；属性类型 `0` 对应 `SECRET_SCHEMA_ATTRIBUTE_STRING`，末尾以空指针哨兵结束。
             let schema = unsafe {
                 secret_schema_new(
                     c"com.xiaomi.interconnect.Account".as_ptr(),
@@ -166,8 +169,7 @@ mod linux {
                 anyhow::bail!("无法初始化系统密钥环");
             }
             let (done, wait) = std::sync::mpsc::channel();
-            // GCancellable is thread-safe. Drop joins before unref, so the
-            // timeout thread never dereferences a released GObject.
+            // GCancellable 线程安全；Drop 会先 join 超时线程再 unref，确保超时线程不会解引用已释放的 GObject。
             let pointer = cancellable as usize;
             let timeout = std::thread::spawn(move || {
                 if matches!(

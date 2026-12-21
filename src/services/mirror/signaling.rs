@@ -1,11 +1,11 @@
-//! MiPlay Lyra & LAN signaling protocol (`com.xiaomi.miplay.lyra.transfer` / `com.xiaomi.miplay.lan`).
+//! MiPlay Lyra 与局域网投屏信令协议（`com.xiaomi.miplay.lyra.transfer` / `com.xiaomi.miplay.lan`）。
 //!
-//! Mirrors:
-//! - `com.xiaomi.miplay.lyra.channel.LyraConnBase` (`com.milink.service:miplayService`, trust level 48)
+//! 对应组件：
+//! - `com.xiaomi.miplay.lyra.channel.LyraConnBase`（`com.milink.service:miplayService`，信任等级 48）
 //! - `com.xiaomi.miplay.lyra.MiPlayLyraServer` & `MiPlayLyraClient`
 //! - `com.xiaomi.miplay.lyra.transfer.LyraTransDataUtil` & `DataConstant`
-//! - `com.xiaomi.miplay.lan.CmdSessionUtil` (`_miplay_lan._tcp.local.` 5-byte TLV framing)
-//! - `com.xiaomi.miplay.utils.CmdUtils` (`[39, 61, 9, cmd_type]` legacy command framing)
+//! - `com.xiaomi.miplay.lan.CmdSessionUtil`（`_miplay_lan._tcp.local.` 5 字节 TLV 帧）
+//! - `com.xiaomi.miplay.utils.CmdUtils`（`[39, 61, 9, cmd_type]` 旧版命令帧）
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -16,16 +16,16 @@ use tracing::{debug, info, warn};
 
 use crate::services::{service_mask, InterconnectService};
 
-/// Continuity Channel service name registered by `LyraConnBase.java:19-28`.
+/// `LyraConnBase.java:19-28` 注册的 Continuity 通道服务名与信任等级。
 pub const MIPLAY_SERVICE_PACKAGE: &str = "com.milink.service";
 pub const MIPLAY_SERVICE_ID: &str = "miplayService";
 pub const MIPLAY_FULL_SERVICE_NAME: &str = "com.milink.service:miplayService";
 pub const MIPLAY_TRUST_LEVEL: u32 = 48;
 
-/// Default RTSP server port opened by the phone's `WifiDisplaySource` (`MiPlayService.java:170`).
+/// 手机端 `WifiDisplaySource` 默认开启的 RTSP 服务端端口（`MiPlayService.java:170`）。
 pub const DEFAULT_MIRROR_RTSP_PORT: u16 = 7236;
 
-/// `LyraTransDataUtil` outer envelope `type` constants (`LyraTransDataUtil.java:20-25`).
+/// `LyraTransDataUtil` 外层信封 `type` 常量（`LyraTransDataUtil.java:20-25`）。
 pub mod data_type {
     pub const CLIENT_DEVICE_INFO: i32 = 1;
     pub const SERVER_REQUEST_DISPLAY: i32 = 2;
@@ -35,7 +35,7 @@ pub mod data_type {
     pub const CMD: i32 = 6;
 }
 
-/// `DataConstant.VERIFY_STEP_*` constants (`DataConstant.java:29-33`).
+/// `DataConstant.VERIFY_STEP_*` 校验步骤常量（`DataConstant.java:29-33`）。
 pub mod verify_step {
     pub const START: i32 = 1;
     pub const CONFIRM: i32 = 2;
@@ -44,23 +44,23 @@ pub mod verify_step {
     pub const CANCEL: i32 = 5;
 }
 
-/// `Constant.CMD_TYPE_*` & `CmdUtils.cmd_type_*` constants.
+/// `Constant.CMD_TYPE_*` 与 `CmdUtils.cmd_type_*` 命令类型常量。
 pub mod cmd_type {
-    /// Sent in `HistoryCmdData` (`dataType = 39`) when the sink accepts the display stream.
+    /// 接收端接受显示流后通过 `HistoryCmdData`（`dataType = 39`）回传的绑定成功通知。
     pub const BIND_SUCCESS: i32 = 39;
     pub const LYRA_PHONE_START: i32 = 10000;
-    /// Sent by the phone when screen rotation changes; `extra_data` is aspect ratio (e.g. `"0.4500"`).
+    /// 手机屏幕旋转变化时下发；`extra_data` 为宽高比字符串（如 `"0.4500"`）。
     pub const CONFIGURATION_CHANGED: i32 = 10001;
 }
 
-/// `CmdSessionUtil` command types for `_miplay_lan._tcp.local.` (`CmdSessionUtil.java:10-12`).
+/// `_miplay_lan._tcp.local.` 使用的 `CmdSessionUtil` 命令类型（`CmdSessionUtil.java:10-12`）。
 pub mod lan_cmd {
     pub const CLIENT_SEND_IP_PORT: u8 = 1;
     pub const SERVER_SEND_REJECT_CONNECTION: u8 = 2;
     pub const SERVER_SEND_ACCEPT_CONNECTION: u8 = 3;
 }
 
-/// `type = 1`: `ClientDeviceInfoData` sent by the phone upon channel creation.
+/// `type = 1`：通道创建后由手机端发送的 `ClientDeviceInfoData`。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientDeviceInfoData {
     pub device_id: i32,
@@ -75,24 +75,24 @@ pub struct ClientDeviceInfoData {
     pub conn_medium_type: i32,
 }
 
-/// `type = 2`: `ServerRequestDisplayData` sent by the sink to request the phone to start RTSP server.
+/// `type = 2`：接收端发往手机以请求启动 RTSP 服务端的 `ServerRequestDisplayData`。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerRequestDisplayData {
     pub device_id: i32,
     pub extra_data: String,
 }
 
-/// `type = 3`: `DisplayPreparedData` sent by the phone once its RTSP server is listening.
+/// `type = 3`：手机端 RTSP 服务端开始监听后回传的 `DisplayPreparedData`。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayPreparedData {
     pub device_id: i32,
     pub ip_address: String,
     pub display_port: u16,
-    /// Optional 32-byte AES key encoded as ISO-8859-1 string (`LyraTransDataUtil.java:147`).
+    /// 可选的 32 字节 AES 密钥，按 ISO-8859-1 字符串编码（`LyraTransDataUtil.java:147`）。
     pub encrypt_key: Option<Vec<u8>>,
 }
 
-/// `type = 4`: `VerifyCodeData` exchanged for PIN verification / sink device metadata.
+/// `type = 4`：用于 PIN 码校验与接收端设备元数据交换的 `VerifyCodeData`。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifyCodeData {
     pub device_id: i32,
@@ -106,7 +106,7 @@ pub struct VerifyCodeData {
     pub network_type: String,
 }
 
-/// `type = 5`: `HistoryCmdData` carrying legacy command codes (`39` = bind success).
+/// `type = 5`：承载旧版命令码的 `HistoryCmdData`（`39` = 绑定成功）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryCmdData {
     pub device_id: i32,
@@ -114,7 +114,7 @@ pub struct HistoryCmdData {
     pub data_value: String,
 }
 
-/// `type = 6`: `CmdData` carrying runtime control events (such as `10001` rotation aspect ratio).
+/// `type = 6`：承载运行时控制事件的 `CmdData`（如 `10001` 旋转宽高比变更）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CmdData {
     pub device_id: i32,
@@ -122,7 +122,7 @@ pub struct CmdData {
     pub extra_data: String,
 }
 
-/// Parsed `LyraTransBeanBase` variant.
+/// 解析后的 `LyraTransBeanBase` 消息变体。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LyraTransMessage {
     ClientDeviceInfo(ClientDeviceInfoData),
@@ -153,7 +153,7 @@ impl LyraTransMessage {
         }
     }
 
-    /// Encode into the double-JSON wire format of `LyraTransDataUtil.generateTransData`.
+    /// 编码为 `LyraTransDataUtil.generateTransData` 的双重 JSON 线格式。
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut map: HashMap<&'static str, String> = HashMap::new();
         let msg_type = match self {
@@ -224,7 +224,7 @@ impl LyraTransMessage {
         serde_json::to_vec(&env).context("serialize outer LyraTransData envelope")
     }
 
-    /// Parse from the double-JSON wire format of `LyraTransDataUtil.parseTransData`.
+    /// 从 `LyraTransDataUtil.parseTransData` 的双重 JSON 线格式解析。
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let env: OuterEnvelope =
             serde_json::from_slice(bytes).context("parse outer LyraTransData JSON")?;
@@ -318,8 +318,7 @@ impl LyraTransMessage {
     }
 }
 
-/// Encode a 5-byte length-prefixed `_miplay_lan._tcp.local.` command packet
-/// (`CmdSessionUtil.getDlnaCmdByte`).
+/// 编码 5 字节长度前缀的 `_miplay_lan._tcp.local.` 命令包（`CmdSessionUtil.getDlnaCmdByte`）。
 pub fn encode_lan_cmd_frame(cmd_type: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(5 + payload.len());
     out.push(cmd_type);
@@ -328,8 +327,7 @@ pub fn encode_lan_cmd_frame(cmd_type: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Decode a 5-byte length-prefixed `_miplay_lan._tcp.local.` command packet
-/// (`CmdSessionUtil.isMdnsCmd` + `getCmdInfoLength`).
+/// 解码 5 字节长度前缀的 `_miplay_lan._tcp.local.` 命令包（`CmdSessionUtil.isMdnsCmd` + `getCmdInfoLength`）。
 pub fn decode_lan_cmd_frame(bytes: &[u8]) -> Result<(u8, &[u8])> {
     if bytes.len() <= 5 {
         bail!("MiPlay LAN cmd frame too short: {} <= 5", bytes.len());
@@ -346,7 +344,7 @@ pub fn decode_lan_cmd_frame(bytes: &[u8]) -> Result<(u8, &[u8])> {
     Ok((cmd_type, &bytes[5..]))
 }
 
-/// Legacy 4-byte command framing (`CmdUtils.createCmdByte`: `[39, 61, 9, cmd_type, ...]`).
+/// 旧版 4 字节命令帧编码（`CmdUtils.createCmdByte`：`[39, 61, 9, cmd_type, ...]`）。
 pub fn encode_legacy_cmd_bytes(cmd_type: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + payload.len());
     out.extend_from_slice(&[39, 61, 9, cmd_type]);
@@ -354,7 +352,7 @@ pub fn encode_legacy_cmd_bytes(cmd_type: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Decode `CmdUtils.isCmdData` frame.
+/// 解码 `CmdUtils.isCmdData` 帧。
 pub fn decode_legacy_cmd_bytes(bytes: &[u8]) -> Option<(u8, &[u8])> {
     if bytes.len() >= 4 && bytes[0] == 39 && bytes[1] == 61 && bytes[2] == 9 {
         Some((bytes[3], &bytes[4..]))
@@ -363,7 +361,7 @@ pub fn decode_legacy_cmd_bytes(bytes: &[u8]) -> Option<(u8, &[u8])> {
     }
 }
 
-/// Phase of a peer's MiPlay signaling session.
+/// 对端 MiPlay 信令会话所处阶段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SignalingPhase {
@@ -374,7 +372,7 @@ pub enum SignalingPhase {
     Disconnected,
 }
 
-/// State of an active or recent peer MiPlay signaling session.
+/// 活跃或近期对端 MiPlay 信令会话的状态快照。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerSignalingSession {
     pub peer_id: String,
@@ -384,14 +382,14 @@ pub struct PeerSignalingSession {
     pub screen_aspect_ratio: Option<f32>,
 }
 
-/// Callback invoked when the phone reports its RTSP display server is ready (`type = 3`).
+/// 手机端报告 RTSP 显示服务端已就绪（`type = 3`）时触发的回调。
 pub type DisplayReadyCallback =
     Arc<dyn Fn(&str, &DisplayPreparedData, Option<&ClientDeviceInfoData>) -> Result<()> + Send + Sync>;
 
-/// Callback invoked when the phone reports a screen rotation / aspect ratio change (`cmd = 10001`).
+/// 手机端报告屏幕旋转或宽高比变更（`cmd = 10001`）时触发的回调。
 pub type AspectRatioCallback = Arc<dyn Fn(&str, f32) + Send + Sync>;
 
-/// Server-side `com.milink.service:miplayService` signaling coordinator (`MiPlayLyraServer`).
+/// 服务端 `com.milink.service:miplayService` 信令协调器（`MiPlayLyraServer`）。
 pub struct MiPlaySignalingService {
     local_miplay_id: i32,
     local_mac: String,
@@ -465,15 +463,14 @@ impl MiPlaySignalingService {
         })
     }
 
-    /// Process an inbound `com.milink.service:miplayService` payload from `peer_id`
-    /// and return the outbound response packets to send back on the same channel.
+    /// 处理来自 `peer_id` 的 `com.milink.service:miplayService` 入站载荷，
+    /// 并返回需在同一通道回发的响应报文列表。
     pub fn handle_channel_payload(&self, peer_id: &str, payload: &[u8]) -> Result<Vec<Vec<u8>>> {
         let msg = LyraTransMessage::decode(payload)?;
         let mut replies = Vec::new();
 
-        // Note: `MiPlayLyraClient.java:186` checks `connectionDevice.getId() == transData.getDeviceId()`.
-        // When the phone discovered us via LyraAdvCommand, `connectionDevice.getId()` is our
-        // `local_miplay_id`; if it connected directly with its own id, we echo the id expected.
+        // `MiPlayLyraClient.java:186` 会校验 `connectionDevice.getId() == transData.getDeviceId()`。
+        // 手机通过 LyraAdvCommand 发现本机时使用的是 `local_miplay_id`；若直连自带其 ID，则回显对方 ID。
         let reply_device_id = if self.local_miplay_id > 0 {
             self.local_miplay_id
         } else {
@@ -497,8 +494,7 @@ impl MiPlaySignalingService {
                     );
                     SignalingPhase::AwaitingVerifyConfirm
                 } else {
-                    // Auto-confirm verification (verify_step = 3) and immediately request display (type = 2)
-                    // per `MiPlayLyraServer.verifyCodeConfirmResult` + `startLyraMirrorDisplay`.
+                    // 按 `MiPlayLyraServer.verifyCodeConfirmResult` + `startLyraMirrorDisplay` 自动确认校验（verify_step = 3）并立即请求推流（type = 2）。
                     replies.push(
                         self.build_verify_code_msg(reply_device_id, verify_step::CONFIRM_SUCCESS)
                             .encode()?,
@@ -581,8 +577,7 @@ impl MiPlaySignalingService {
                     }
                 }
 
-                // Acknowledge display bind success (`HistoryCmdData` with `dataType = 39`
-                // per `MiPlayLyraClient.java:210-212`).
+                // 应答显示绑定成功（`HistoryCmdData`，`dataType = 39`，见 `MiPlayLyraClient.java:210-212`）。
                 replies.push(self.build_bind_success_msg(reply_device_id).encode()?);
             }
             LyraTransMessage::Cmd(cmd) => {
@@ -677,7 +672,7 @@ mod tests {
             Ok(())
         }));
 
-        // Step 1: Phone sends ClientDeviceInfo (type = 1)
+        // 步骤 1：手机发送 ClientDeviceInfo（type = 1）
         let client_info = LyraTransMessage::ClientDeviceInfo(ClientDeviceInfoData {
             device_id: 0x4A2B,
             device_name: "Xiaomi 17".to_string(),
@@ -705,7 +700,7 @@ mod tests {
         ));
         assert!(matches!(msg1, LyraTransMessage::ServerRequestDisplay(_)));
 
-        // Step 2: Phone sends DisplayPreparedData (type = 3)
+        // 步骤 2：手机发送 DisplayPreparedData（type = 3）
         let display_ready = LyraTransMessage::ClientDisplayReady(DisplayPreparedData {
             device_id: 0x4A2B,
             ip_address: "192.168.1.50".to_string(),

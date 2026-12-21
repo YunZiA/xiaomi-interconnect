@@ -1,17 +1,15 @@
-//! Distributed KV sync wire protocol (`com.xiaomi.dist.data.proto.DistServiceMetaData`).
+//! 分布式 KV 同步线缆协议（对应 `com.xiaomi.dist.data.proto.DistServiceMetaData`）。
 //!
-//! A [`Packet`] wraps a list of [`SyncData`] metadata rows; each row carries
-//! a list of [`KvData`] entries. Used by `SyncDataController` /
-//! `DistServiceMetaDataProto` for incremental pull/push synchronization.
+//! 顶层 [`Packet`] 封装一组 [`SyncData`] 元数据行，每行携带若干 [`KvData`] 条目，
+//! 由 `SyncDataController` / `DistServiceMetaDataProto` 用于增量 pull/push 同步。
 
 use anyhow::{Context, Result};
 use prost::Message;
 
-/// `Packet.version` written by `DistServiceMetaDataProto.convert`
-/// (`com.xiaomi.dist.data.BuildConfig.VERSION_CODE`).
+/// `DistServiceMetaDataProto.convert` 写入的协议版本号（对应 `com.xiaomi.dist.data.BuildConfig.VERSION_CODE`）。
 pub const DIST_DATA_VERSION: i32 = 1001003001;
 
-/// `DistServiceMetaData.ActionType` values.
+/// `DistServiceMetaData.ActionType` 动作类型常量。
 pub mod action_type {
     pub const PULL_REQUEST: i32 = 1;
     pub const PULL_RESPONSE: i32 = 2;
@@ -21,17 +19,17 @@ pub mod action_type {
     pub const PULL_BY_KEYS_RESPONSE: i32 = 6;
 }
 
-/// `DistServiceMetaData.DataFlag` values.
+/// `DistServiceMetaData.DataFlag` 条目标记常量。
 pub mod data_flag {
-    /// Normal value.
+    /// 常规数据值。
     pub const DEFAULT: i32 = 0;
-    /// Tombstone — key was removed on the writer side.
+    /// 墓碑标记：写入端已删除该键。
     pub const REMOVE: i32 = 1;
-    /// New/updated value.
+    /// 新增或更新的数据值。
     pub const UPDATE: i32 = 2;
 }
 
-/// `DistServiceMetaData.KvData` — single key/value row with write version.
+/// 单条带写入版本号的键值记录（对应 `DistServiceMetaData.KvData`）。
 #[derive(Clone, PartialEq, Message)]
 pub struct KvData {
     #[prost(string, tag = "1")]
@@ -44,7 +42,7 @@ pub struct KvData {
     pub flag: i32,
 }
 
-/// `DistServiceMetaData.SyncData` — per-service sync metadata + entries.
+/// 按服务维度组织的同步元数据与条目集合（对应 `DistServiceMetaData.SyncData`）。
 #[derive(Clone, PartialEq, Message)]
 pub struct SyncData {
     #[prost(string, tag = "1")]
@@ -63,12 +61,12 @@ pub struct SyncData {
     pub reset_count: i32,
     #[prost(string, tag = "8")]
     pub remote_device_id: String,
-    /// Watermark: max version the writer knows the *remote* side holds.
+    /// 水位线：写入端已知*对端*持有的最大版本号。
     #[prost(int64, tag = "9")]
     pub remote_max_version: i64,
 }
 
-/// `DistServiceMetaData.Packet` — top-level sync frame.
+/// 顶层同步帧（对应 `DistServiceMetaData.Packet`）。
 #[derive(Clone, PartialEq, Message)]
 pub struct Packet {
     #[prost(int32, tag = "1")]
@@ -79,7 +77,7 @@ pub struct Packet {
     pub action_type: i32,
     #[prost(message, repeated, tag = "4")]
     pub sync_data: Vec<SyncData>,
-    /// Bitmask of `netbus_medium` types the sender is online on.
+    /// 发送端当前在线的 `netbus_medium` 介质位掩码。
     #[prost(int32, tag = "5")]
     pub medium_types: i32,
     #[prost(int64, tag = "6")]
@@ -87,7 +85,7 @@ pub struct Packet {
 }
 
 impl Packet {
-    /// Build a packet mirroring `DistServiceMetaDataProto.convert`.
+    /// 构造同步报文（对应 `DistServiceMetaDataProto.convert`）。
     pub fn build(
         action_type: i32,
         session_id: i64,

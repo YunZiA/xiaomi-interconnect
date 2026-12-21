@@ -1,0 +1,587 @@
+//! 蓝牙与 P2P 诊断。
+
+use super::*;
+
+/// 一个被 BLE 扫描观测到的设备（诊断页「绑定」用）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BleObservedDevice {
+    pub device_id: String,
+    pub address: String,
+}
+
+/// 诊断页使用的 BLE 状态视图：由 `service.snapshot` 的 `ble` 对象与三个计数派生。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BleView {
+    pub state: String,
+    pub reason: String,
+    pub adapter: Option<String>,
+    /// 适配器 MAC（WinRT/BlueZ 读到的本机地址，读不到时为空）。
+    pub adapter_address: String,
+    /// 蓝牙无线电是否打开；`None` 表示平台没有上报适配器信息（真未知）。
+    pub radio_on: Option<bool>,
+    pub discoverable: bool,
+    pub pairable: bool,
+    pub observe: bool,
+    pub connect: bool,
+    pub serve: bool,
+    pub advertise_manufacturer: bool,
+    pub advertise_connectable: bool,
+    pub extended_advertising: bool,
+    pub mtu_hint: Option<u16>,
+    pub observed_devices: usize,
+    pub authenticated_peers: usize,
+    pub clipboard_ready: bool,
+    /// 针对已广播序号连续两次 GATT 拉取仍未取得正文的计数。
+    pub long_text_refusals: u64,
+    /// 通过 WLAN/MessageCenter 成功投递的剪贴板次数。
+    pub wlan_deliveries: u64,
+    /// 扫描到的 BLE 设备（device_id + 当前地址）。
+    pub observed: Vec<BleObservedDevice>,
+}
+
+impl BleView {
+    /// 从强类型 [`ServiceApiSnapshot`] 构造 BLE 状态视图。
+    pub(crate) fn from_typed_snapshot(snapshot: &ServiceApiSnapshot) -> Self {
+        use crate::bluetooth::capabilities::{BleCapabilities, BleStatus};
+        let (state, reason, adapter, caps) = match &snapshot.ble {
+            BleStatus::Unsupported { reason } => (
+                "unsupported".to_owned(),
+                reason.clone(),
+                None,
+                BleCapabilities::none(),
+            ),
+            BleStatus::NotStarted { capabilities } => {
+                ("not_started".to_owned(), String::new(), None, *capabilities)
+            }
+            BleStatus::Running {
+                capabilities,
+                adapter,
+            } => (
+                "running".to_owned(),
+                String::new(),
+                adapter.clone(),
+                *capabilities,
+            ),
+            BleStatus::Failed { error } => (
+                "failed".to_owned(),
+                error.clone(),
+                None,
+                BleCapabilities::none(),
+            ),
+        };
+        let adapter_info = snapshot.ble_adapter_info.as_ref();
+        Self {
+            state,
+            reason,
+            adapter: adapter.or_else(|| {
+                adapter_info
+                    .map(|info| info.name.clone())
+                    .filter(|name| !name.is_empty())
+            }),
+            adapter_address: adapter_info
+                .map(|info| info.address.clone())
+                .unwrap_or_default(),
+            radio_on: adapter_info.map(|info| info.powered),
+            discoverable: adapter_info.is_some_and(|info| info.discoverable),
+            pairable: adapter_info.is_some_and(|info| info.pairable),
+            observe: caps.observe,
+            connect: caps.connect,
+            serve: caps.serve,
+            advertise_manufacturer: caps.advertise_manufacturer,
+            advertise_connectable: caps.advertise_connectable,
+            extended_advertising: caps.extended_advertising,
+            mtu_hint: caps.mtu_hint,
+            observed_devices: snapshot.ble_observed_devices,
+            authenticated_peers: snapshot.ble_authenticated_peers,
+            clipboard_ready: snapshot.ble_clipboard_ready,
+            long_text_refusals: snapshot.ble_long_text_refusals,
+            wlan_deliveries: snapshot.wlan_clipboard_deliveries,
+            observed: snapshot
+                .ble_observed
+                .iter()
+                .map(|row| BleObservedDevice {
+                    device_id: row.device_id.clone(),
+                    address: row.address.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_snapshot(snapshot: &Value) -> Self {
+        let ble = snapshot.get("ble");
+        let capabilities = ble.and_then(|value| value.get("capabilities"));
+        let flag = |key: &str| {
+            capabilities
+                .and_then(|caps| caps.get(key))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        };
+        let adapter_info = snapshot.get("ble_adapter_info");
+        let info_str = |key: &str| {
+            adapter_info
+                .and_then(|value| value.get(key))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        let info_flag = |key: &str| {
+            adapter_info
+                .and_then(|value| value.get(key))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        };
+        Self {
+            state: ble
+                .and_then(|value| value.get("state"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned(),
+            reason: ble
+                .and_then(|value| {
+                    value
+                        .get("reason")
+                        .or_else(|| value.get("error"))
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or("")
+                .to_owned(),
+            adapter: ble
+                .and_then(|value| value.get("adapter"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    let name = info_str("name");
+                    (!name.is_empty()).then_some(name)
+                }),
+            adapter_address: info_str("address"),
+            radio_on: adapter_info
+                .and_then(|value| value.get("powered"))
+                .and_then(Value::as_bool),
+            discoverable: info_flag("discoverable"),
+            pairable: info_flag("pairable"),
+            observe: flag("observe"),
+            connect: flag("connect"),
+            serve: flag("serve"),
+            advertise_manufacturer: flag("advertise_manufacturer"),
+            advertise_connectable: flag("advertise_connectable"),
+            extended_advertising: flag("extended_advertising"),
+            mtu_hint: capabilities
+                .and_then(|caps| caps.get("mtu_hint"))
+                .and_then(Value::as_u64)
+                .and_then(|value| u16::try_from(value).ok()),
+            observed_devices: snapshot
+                .get("ble_observed_devices")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            authenticated_peers: snapshot
+                .get("ble_authenticated_peers")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            clipboard_ready: snapshot
+                .get("ble_clipboard_ready")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            long_text_refusals: snapshot
+                .get("ble_long_text_refusals")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            wlan_deliveries: snapshot
+                .get("wlan_clipboard_deliveries")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            observed: snapshot
+                .get("ble_observed")
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|row| {
+                            let device_id = row.get("device_id")?.as_str()?.to_owned();
+                            let address = row.get("address")?.as_str()?.to_owned();
+                            Some(BleObservedDevice { device_id, address })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// 状态的中文标签（未知状态原样返回）。
+    pub fn state_label(&self) -> &str {
+        match self.state.as_str() {
+            "running" => "运行中",
+            "not_started" => "未启动",
+            "unsupported" => "平台/硬件不支持",
+            "failed" => "启动失败",
+            other => other,
+        }
+    }
+
+    /// 供「复制诊断」使用的机器可读摘要。
+    pub fn diagnostic_line(&self) -> String {
+        format!(
+            "ble.state={} ble.reason={} ble.adapter={} ble.adapter_address={} ble.radio_on={} \
+             ble.observe={} ble.connect={} ble.serve={} \
+             ble.advertise_manufacturer={} ble.advertise_connectable={} ble.extended_advertising={} \
+             ble.mtu_hint={:?} ble.observed={} ble.authenticated={} ble.clipboard_ready={} \
+             ble.long_text_refusals={} ble.wlan_clipboard_deliveries={}",
+            self.state,
+            if self.reason.is_empty() { "-" } else { &self.reason },
+            self.adapter.as_deref().unwrap_or("-"),
+            if self.adapter_address.is_empty() {
+                "-"
+            } else {
+                &self.adapter_address
+            },
+            match self.radio_on {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "-",
+            },
+            self.observe,
+            self.connect,
+            self.serve,
+            self.advertise_manufacturer,
+            self.advertise_connectable,
+            self.extended_advertising,
+            self.mtu_hint,
+            self.observed_devices,
+            self.authenticated_peers,
+            self.clipboard_ready,
+            self.long_text_refusals,
+            self.wlan_deliveries,
+        )
+    }
+}
+
+/// 最近一次 P2P 加入尝试（诊断页「上次加入」行）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct P2pJoinView {
+    pub ssid: String,
+    /// 结果码：`ok` / `scan_miss` / `auth_failed` / `connect_timeout` / `no_dhcp_lease` / `aborted`
+    pub result: String,
+    pub elapsed_ms: u64,
+    pub error: String,
+}
+
+impl P2pJoinView {
+    /// 从强类型 [`UiP2pLastJoin`] 构造加入结果视图。
+    pub(crate) fn from_typed_snapshot(join: &UiP2pLastJoin) -> Self {
+        Self {
+            ssid: join.ssid.clone(),
+            result: join.result.to_owned(),
+            elapsed_ms: join.elapsed_ms,
+            error: join.error.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let value = value.as_object()?;
+        Some(Self {
+            ssid: value.get("ssid").and_then(Value::as_str)?.to_owned(),
+            result: value
+                .get("result")
+                .and_then(Value::as_str)
+                .unwrap_or("aborted")
+                .to_owned(),
+            elapsed_ms: value.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0),
+            error: value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        })
+    }
+
+    pub fn succeeded(&self) -> bool {
+        self.result == "ok"
+    }
+
+    /// 结果为中文短语；`ok` 返回「成功」。
+    pub fn result_label(&self) -> &'static str {
+        match self.result.as_str() {
+            "ok" => "成功",
+            "scan_miss" => "未发现网络",
+            "auth_failed" => "密钥错误",
+            "connect_timeout" => "连接超时",
+            "no_dhcp_lease" => "未获取地址",
+            _ => "已中止",
+        }
+    }
+}
+
+/// Wi-Fi Direct 能力与运行时状态（诊断页与复制诊断使用）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct P2pView {
+    pub state: String,
+    pub reason: String,
+    pub backend: String,
+    pub interface: String,
+    pub advertised_medium: bool,
+    /// 偏好策略：`auto` / `always` / `never`
+    pub preference: String,
+    pub wifi_mac: String,
+    pub wifi_frequency: u32,
+    pub winrt_p2p: bool,
+    /// 最近确认过有小米设备与本机在同一局域网（决定是否声明 medium 32）。
+    pub lan_peer: bool,
+    pub joins: u64,
+    pub failures: u64,
+    pub last_join: Option<P2pJoinView>,
+}
+
+impl Default for P2pView {
+    fn default() -> Self {
+        Self {
+            state: "unknown".to_owned(),
+            reason: String::new(),
+            backend: String::new(),
+            interface: String::new(),
+            advertised_medium: false,
+            preference: "auto".to_owned(),
+            wifi_mac: String::new(),
+            wifi_frequency: 0,
+            winrt_p2p: false,
+            lan_peer: false,
+            joins: 0,
+            failures: 0,
+            last_join: None,
+        }
+    }
+}
+
+impl P2pView {
+    /// 从强类型 [`UiP2pSnapshot`] 构造 P2P 诊断视图。
+    pub(crate) fn from_typed_snapshot(p2p: &UiP2pSnapshot) -> Self {
+        Self {
+            state: p2p.state.to_owned(),
+            reason: p2p.reason.clone(),
+            backend: p2p.backend.to_owned(),
+            interface: p2p.interface.clone(),
+            advertised_medium: p2p.advertised_medium,
+            preference: p2p.preference.to_owned(),
+            wifi_mac: p2p.wifi_mac.clone(),
+            wifi_frequency: p2p.wifi_frequency,
+            winrt_p2p: p2p.winrt_p2p,
+            lan_peer: p2p.lan_peer,
+            joins: p2p.joins,
+            failures: p2p.failures,
+            last_join: p2p.last_join.as_ref().map(P2pJoinView::from_typed_snapshot),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_snapshot(snapshot: &Value) -> Self {
+        let Some(p2p) = snapshot.get("p2p").filter(|value| value.is_object()) else {
+            // 老快照没有这一段：保持 unknown，不能显示成「不支持」。
+            return Self::default();
+        };
+        let string = |key: &str| {
+            p2p.get(key)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        Self {
+            state: p2p
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned(),
+            reason: string("reason"),
+            backend: string("backend"),
+            interface: string("interface"),
+            advertised_medium: p2p
+                .get("advertised_medium")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            preference: p2p
+                .get("preference")
+                .and_then(Value::as_str)
+                .unwrap_or("auto")
+                .to_owned(),
+            wifi_mac: string("wifi_mac"),
+            wifi_frequency: p2p
+                .get("wifi_frequency")
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or(0),
+            winrt_p2p: p2p
+                .get("winrt_p2p")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            lan_peer: p2p
+                .get("lan_peer")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            joins: p2p.get("joins").and_then(Value::as_u64).unwrap_or(0),
+            failures: p2p.get("failures").and_then(Value::as_u64).unwrap_or(0),
+            last_join: p2p.get("last_join").and_then(P2pJoinView::from_json),
+        }
+    }
+
+    pub fn state_label(&self) -> &str {
+        match self.state.as_str() {
+            "ready" => "后端可用",
+            "unsupported" => "平台/硬件不支持",
+            "failed" => "探测失败",
+            _ => "未探测",
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.state == "ready"
+    }
+
+    pub fn backend_label(&self) -> String {
+        match self.backend.as_str() {
+            "wlanapi" => "wlanapi (Windows)".to_owned(),
+            "nmcli" => "nmcli (NetworkManager)".to_owned(),
+            _ => "—".to_owned(),
+        }
+    }
+
+    pub fn preference_label(&self) -> &'static str {
+        match self.preference.as_str() {
+            "always" => "始终",
+            "never" => "从不",
+            _ => "自动（同网不升级）",
+        }
+    }
+
+    /// 「声明 P2P 介质」行的取值，附带不声明的原因。
+    pub fn advertised_medium_label(&self) -> String {
+        if self.advertised_medium {
+            return "是".to_owned();
+        }
+        match self.state.as_str() {
+            _ if self.preference == "never" => "否（策略 MISHARE_P2P=never）".to_owned(),
+            "unsupported" => "否（平台不支持）".to_owned(),
+            "failed" => "否（探测失败）".to_owned(),
+            "ready" if self.preference == "auto" && self.lan_peer => {
+                "否（对端在同一局域网：直传）".to_owned()
+            }
+            "ready" if self.preference == "auto" => "否".to_owned(),
+            "ready" => "否".to_owned(),
+            _ => "否（未探测）".to_owned(),
+        }
+    }
+
+    /// `5 GHz · 149 · 5745 MHz`；未知时 `—`。
+    pub fn channel_label(&self) -> String {
+        let mhz = self.wifi_frequency;
+        if mhz < 2400 {
+            return "—".to_owned();
+        }
+        if mhz == 2484 {
+            return "2.4 GHz · 14 · 2484 MHz".to_owned();
+        }
+        if (2412..2500).contains(&mhz) {
+            let channel = (mhz - 2412) / 5 + 1;
+            return format!("2.4 GHz · {channel} · {mhz} MHz");
+        }
+        if (2400..2412).contains(&mhz) {
+            return format!("2.4 GHz · ? · {mhz} MHz");
+        }
+        if (5950..7125).contains(&mhz) {
+            let channel = (mhz - 5950) / 5;
+            return format!("6 GHz · {channel} · {mhz} MHz");
+        }
+        if (5000..5900).contains(&mhz) {
+            let channel = (mhz - 5000) / 5;
+            return format!("5 GHz · {channel} · {mhz} MHz");
+        }
+        format!("{mhz} MHz")
+    }
+
+    /// 「上次加入」行的取值。
+    pub fn last_join_label(&self) -> String {
+        let Some(join) = self.last_join.as_ref() else {
+            return "未发生".to_owned();
+        };
+        let ssid = truncate_chars(&join.ssid, 24);
+        let seconds = join.elapsed_ms as f64 / 1000.0;
+        if join.succeeded() {
+            format!("{ssid} · 成功 · {seconds:.1} s")
+        } else {
+            format!("{ssid} · 失败（{}）· {seconds:.1} s", join.result_label())
+        }
+    }
+
+    /// 「加入统计」行的取值。
+    pub fn join_stats_label(&self) -> String {
+        // 计数在“开始”和“结束”各写一次，正在进行的尝试不能算成功，因此报
+        // 尝试/失败而不是成功/失败。
+        format!("尝试 {} / 失败 {}", self.joins, self.failures)
+    }
+
+    /// 供「复制诊断」使用的机器可读摘要（单行，缺值 `-`）。
+    pub fn diagnostic_line(&self) -> String {
+        let last_join = match self.last_join.as_ref() {
+            Some(join) => format!("{}/{}ms", join.result, join.elapsed_ms),
+            None => "-".to_owned(),
+        };
+        let last_ssid = self
+            .last_join
+            .as_ref()
+            .map(|join| join.ssid.as_str())
+            .unwrap_or("-");
+        let last_error = self
+            .last_join
+            .as_ref()
+            .map(|join| join.error.as_str())
+            .unwrap_or("")
+            .trim();
+        format!(
+            "p2p.state={} p2p.reason=\"{}\" p2p.backend={} p2p.interface=\"{}\" p2p.advertised_medium={} \
+             p2p.preference={} p2p.lan_peer={} p2p.wifi_mac={} p2p.freq={} p2p.winrt_p2p={} \
+             p2p.joins={} p2p.failures={} p2p.last_join={} p2p.last_ssid=\"{}\" p2p.error=\"{}\"",
+            self.state,
+            if self.reason.is_empty() {
+                "-"
+            } else {
+                &self.reason
+            },
+            if self.backend.is_empty() {
+                "-"
+            } else {
+                &self.backend
+            },
+            if self.interface.is_empty() {
+                "-"
+            } else {
+                &self.interface
+            },
+            self.advertised_medium,
+            self.preference,
+            self.lan_peer,
+            if self.wifi_mac.is_empty() {
+                "-"
+            } else {
+                &self.wifi_mac
+            },
+            if self.wifi_frequency == 0 {
+                "-".to_owned()
+            } else {
+                self.wifi_frequency.to_string()
+            },
+            self.winrt_p2p,
+            self.joins,
+            self.failures,
+            last_join,
+            if last_ssid.is_empty() { "-" } else { last_ssid },
+            if last_error.is_empty() { "-" } else { last_error },
+        )
+    }
+}
+
+/// 按字符（而非字节）截断，避免切坏多字节字符。
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_owned();
+    }
+    let mut truncated: String = value.chars().take(max_chars.saturating_sub(1)).collect();
+    truncated.push('…');
+    truncated
+}

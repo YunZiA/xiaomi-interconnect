@@ -1,26 +1,26 @@
+//! 剪贴板业务 RPC 与宿主落盘；在公共通道客户端上实现具体业务请求。
+
 use super::*;
 
-/// Client-side half of Xiaomi's Channel SDK peer-port negotiation. It is used
-/// when the phone publishes an image/file and Linux must fetch the bytes from
-/// the phone instead of serving bytes to it.
-#[derive(Debug, Clone)]
-pub struct UniversalClipboardChannelClient {
-    pub(crate) client_channel_id: u32,
-    pub(crate) transport_key: [u8; 32],
-    pub(crate) user_security_key: [u8; 32],
+#[derive(Debug, Clone, Default)]
+pub struct ChannelRpcClient(interconnect_core::sdk::protocol::channel_rpc::ChannelRpcClient);
+
+impl std::ops::Deref for ChannelRpcClient {
+    type Target = interconnect_core::sdk::protocol::channel_rpc::ChannelRpcClient;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
-/// Fully authenticated file returned by the source device's dedicated
-/// universal-clipboard socket.
+/// 由源设备专用 `universalClipboard` 通道返回的已认证完整文件。
 pub struct ReceivedClipboardFile {
     pub file_name: String,
     pub mime_type: String,
     pub data: Vec<u8>,
 }
 
-/// Convert a private file-fetch error chain into a closed, data-free
-/// diagnostic. The helper process must never put paths, MIME values, packet
-/// bytes, or other clipboard data on the service pipe.
+/// 将私有文件拉取错误链折叠为封闭、无敏感数据的诊断码；绝不向服务事件通道泄露路径、MIME 值、包字节或剪贴板内容。
 pub fn clipboard_file_receive_diagnostic_code(error: &anyhow::Error) -> &'static str {
     let chain = format!("{error:#}");
     if chain.contains("persist received Xiaomi clipboard file") {
@@ -38,8 +38,7 @@ pub fn clipboard_file_receive_diagnostic_code(error: &anyhow::Error) -> &'static
     }
 }
 
-/// Commits a received remote file under the helper's private data directory.
-/// The returned path is safe to pass through the bounded service event API.
+/// 将接收到的远端文件原子落盘至受限数据目录；返回的安全路径可直接经服务事件 API 向上游传递。
 pub fn persist_received_clipboard_file(
     data_dir: &Path,
     received: ReceivedClipboardFile,
@@ -94,97 +93,29 @@ pub fn persist_received_clipboard_file(
     Ok((path, safe_name, received.mime_type))
 }
 
-impl UniversalClipboardChannelClient {
+impl ChannelRpcClient {
     pub fn new() -> Self {
-        let mut random = [0_u8; 68];
-        rand::rng().fill_bytes(&mut random);
-        Self {
-            client_channel_id: (u32::from_le_bytes(
-                random[..4].try_into().expect("four random bytes"),
-            ) & 0x7fff_ffff)
-                .max(1),
-            transport_key: random[4..36].try_into().expect("32-byte transport key"),
-            user_security_key: random[36..].try_into().expect("32-byte user security key"),
-        }
+        Self(Default::default())
     }
 
-    /// Private data placed in the authenticated logical Request. The phone
-    /// responds with a ChannelProtocol type-3 payload containing its UDP port.
+    /// 普通剪贴板通道沿用历史应用声明。
     pub fn connection_private_data(&self) -> Vec<u8> {
         self.connection_private_data_for_app("com.milink.service")
     }
 
-    pub fn connection_private_data_for_app(&self, app_id: &str) -> Vec<u8> {
-        self.connection_private_data_with_proxy_type(app_id, 2)
+    pub fn connection_private_data_for_app(&self, app_id_or_svc: &str) -> Vec<u8> {
+        let app_id = app_id_or_svc.split(':').next().unwrap_or(app_id_or_svc);
+        let pc_platform =
+            app_id == "com.miui.mishare.connectivity" || app_id_or_svc.contains("DistributedFile");
+        self.0
+            .connection_private_data(app_id, if pc_platform { 2 } else { 1 }, 2)
     }
 
     pub fn ble_connection_private_data_for_app(&self, app_id: &str) -> Vec<u8> {
-        self.connection_private_data_with_proxy_type(app_id, 2)
+        self.connection_private_data_for_app(app_id)
     }
 
-    fn connection_private_data_with_proxy_type(&self, app_id_or_svc: &str, proxy_conn_type: u32) -> Vec<u8> {
-        let app_id = app_id_or_svc.split(':').next().unwrap_or(app_id_or_svc);
-        let is_pc_platform_required = app_id == "com.miui.mishare.connectivity"
-            || app_id_or_svc.contains("DistributedFile");
-        let request = RequestOfPeerPort {
-            client_channel_id: self.client_channel_id,
-            field2_unknown: 0,
-            field3_unknown: 0,
-            trans_key: self.transport_key.to_vec(),
-            user_security_key: self.user_security_key.to_vec(),
-        };
-        let proxy_request = RequestOfCreateProxyChannel {
-            client_channel_id: self.client_channel_id,
-            proxy_conn_type,
-            status: 0,
-            user_security_key: self.user_security_key.to_vec(),
-        };
-        ChannelUserInfo {
-            platform_type: if is_pc_platform_required { 2 } else { 1 },
-            app_id: app_id.to_string(),
-            app_signature: "C9:00:9D:01:EB:F9:F5:D0:30:2B:C7:1B:2F:E9:AA:9A:47:A4:32:BB:A1:73:08:A3:11:1B:75:D7:B2:14:90:25".to_string(),
-            sys_data_rtm: vec![0x08, 0x01],
-            system_data: vec![
-                0x01, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x15, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x04, 0x00, 0x00, 0xff, 0x00, 0x00, 0x06, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-                0x01,
-            ],
-            ver: 1,
-            peer_port_request: request.encode_to_vec(),
-            proxy_channel_request: proxy_request.encode_to_vec(),
-        }
-        .encode_to_vec()
-    }
-
-    /// Builds `ChannelProtocol` type 2 (`RequestOfPeerPort`) for non-quick-connect socket channels.
-    pub fn peer_port_request_protocol(&self) -> anyhow::Result<Vec<u8>> {
-        let request = RequestOfPeerPort {
-            client_channel_id: self.client_channel_id,
-            field2_unknown: 0,
-            field3_unknown: 0,
-            trans_key: self.transport_key.to_vec(),
-            user_security_key: self.user_security_key.to_vec(),
-        };
-        encode_channel_protocol(
-            CHANNEL_PROTOCOL_REQUEST_PEER_PORT,
-            0,
-            &request.encode_to_vec(),
-        )
-    }
-
-    pub fn user_security_key(&self) -> [u8; 32] {
-        self.user_security_key
-    }
-
-    pub fn transport_key(&self) -> [u8; 32] {
-        self.transport_key
-    }
-
-    /// Opens the phone-hosted KCP channel and retrieves one advertised item.
-    /// `open_payload` is the authenticated raw logical payload sent after the
-    /// Request/Response/ResponseAck handshake.
-    /// Opens the phone-hosted KCP channel and retrieves all files declared in `ResponseFileInfo`.
-        /// Opens the phone-hosted KCP channel and retrieves all files declared in `ResponseFileInfo`.
+    /// 从已认证的反向子路由拉取 ResponseFileInfo 声明的全部文件；代次或业务取消后不可继续读取。
     pub fn fetch_all_files(
         &self,
         peer_ip: IpAddr,
@@ -192,12 +123,30 @@ impl UniversalClipboardChannelClient {
         sequence_id: u8,
         advertised_file_name: &str,
         advertised_mime: &str,
+        stop: &interconnect_core::driver_api::StopToken,
+        route_alive: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        active: impl Fn() -> bool,
     ) -> anyhow::Result<Vec<ReceivedClipboardFile>> {
-        let endpoint = self.parse_open_response(peer_ip, open_payload)?;
-        let mut session = XiaomiKcpSession::connect(endpoint.address)?;
-        session.send_message(&build_negotiation_request(endpoint.channel_id))?;
-        let negotiation = session.receive_message(NEGOTIATION_TIMEOUT)?;
-        parse_negotiation_response(&negotiation, endpoint.channel_id)?;
+        anyhow::ensure!(active(), "剪贴板反向路由已关闭");
+        let mut session = self
+            .connect_socket_until(peer_ip, open_payload, stop, route_alive)
+            .context("file_channel_connect")?
+            .session;
+        let mut stream = EncryptedChannelStream::new(&mut session, self.transport_key())
+            .with_transport_liveness(stop.clone(), route_alive.clone());
+        self.fetch_all_files_from_stream(&mut stream, sequence_id, advertised_file_name, advertised_mime, active)
+    }
+
+    /// 已认证数据通道的文件业务拉取，复用于 SDK 原生 Stream 和迁移入口。
+    pub(crate) fn fetch_all_files_from_stream(
+        &self,
+        stream: &mut EncryptedChannelStream<'_>,
+        sequence_id: u8,
+        advertised_file_name: &str,
+        advertised_mime: &str,
+        active: impl Fn() -> bool,
+    ) -> anyhow::Result<Vec<ReceivedClipboardFile>> {
+        anyhow::ensure!(active(), "剪贴板反向路由已关闭");
 
         let info_request = ChannelMessage {
             message_type: MessageType::RequestFileInfo as i32,
@@ -205,8 +154,8 @@ impl UniversalClipboardChannelClient {
                 sequence_id: i32::from(sequence_id),
             })),
         };
-        send_channel_message(&mut session, &self.transport_key, &info_request)?;
-        let info_response = receive_channel_message(&mut session, &self.transport_key)?;
+        send_channel_message(stream, &info_request)?;
+        let info_response = receive_channel_message(stream, &active)?;
         let file_info = match (info_response.message_type, info_response.body) {
             (value, Some(channel_message::Body::ResponseFileInfo(response)))
                 if value == MessageType::ResponseFileInfo as i32
@@ -230,6 +179,7 @@ impl UniversalClipboardChannelClient {
         };
 
         for item_id in item_ids {
+            anyhow::ensure!(active(), "剪贴板反向路由已关闭");
             let content_request = ChannelMessage {
                 message_type: MessageType::RequestFileContent as i32,
                 body: Some(channel_message::Body::RequestFileContent(
@@ -239,14 +189,11 @@ impl UniversalClipboardChannelClient {
                     },
                 )),
             };
-            if send_channel_message(&mut session, &self.transport_key, &content_request).is_err() {
+            if send_channel_message(stream, &content_request).is_err()
+            {
                 continue;
             }
-            let metadata_packet = match receive_encrypted_business_packet(
-                &mut session,
-                &self.transport_key,
-                BUSINESS_PACKET_TIMEOUT,
-            ) {
+            let metadata_packet = match stream.receive_packet_while(BUSINESS_PACKET_TIMEOUT, &active) {
                 Ok(p) => p,
                 Err(_) => continue,
             };
@@ -264,25 +211,23 @@ impl UniversalClipboardChannelClient {
                 }
             }
             let metadata = match parse_packet_file_metadata(&metadata_packet) {
-                Ok(m) => m,
+                Ok(m) if m.content_len <= MAX_CHANNEL_FILE_LEN => m,
                 Err(_) => continue,
+                Ok(_) => continue,
             };
-            if send_encrypted_packet(
-                &mut session,
-                &self.transport_key,
-                &wrap_file_stream_state(metadata.packet_id, 2, 0xffff),
-            ).is_err() {
+            anyhow::ensure!(active(), "剪贴板反向路由已关闭");
+            if stream.send_control_packet(&wrap_file_stream_state(metadata.packet_id, 2, 0xffff))
+            .is_err()
+            {
                 continue;
             }
-            let data = match receive_file_stream(
-                &mut session,
-                &self.transport_key,
+            let mut data = Vec::with_capacity(metadata.content_len);
+            if stream.receive_to_writer(
                 metadata.packet_id,
                 metadata.content_len,
-            ) {
-                Ok(d) => d,
-                Err(_) => continue,
-            };
+                &mut data,
+                |_, _| active(),
+            ).is_err() { continue; }
 
             let default_name = if item_id == 0 {
                 advertised_file_name.to_owned()
@@ -307,6 +252,7 @@ impl UniversalClipboardChannelClient {
             });
         }
 
+        anyhow::ensure!(active(), "剪贴板反向路由已关闭");
         if received_files.is_empty() {
             bail!("failed to receive any Xiaomi clipboard files");
         }
@@ -319,22 +265,19 @@ impl UniversalClipboardChannelClient {
         open_payload: &[u8],
         sequence_id: u8,
         item_id: i32,
-        mime_code: MimeCode,
+        mime_code: u8,
+        stop: &interconnect_core::driver_api::StopToken,
+        route_alive: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        active: impl Fn() -> bool,
     ) -> anyhow::Result<String> {
-        let endpoint = self
-            .parse_open_response(peer_ip, open_payload)
-            .context("text_channel_open_response")?;
-        let mut session =
-            XiaomiKcpSession::connect(endpoint.address).context("text_channel_connect")?;
-        session
-            .send_message(&build_negotiation_request(endpoint.channel_id))
-            .context("text_channel_negotiation_send")?;
-        let negotiation = session
-            .receive_message(NEGOTIATION_TIMEOUT)
-            .context("text_channel_negotiation_receive")?;
-        parse_negotiation_response(&negotiation, endpoint.channel_id)
-            .context("text_channel_negotiation_parse")?;
-        self.fetch_text_item_from_session(&mut session, sequence_id, item_id, mime_code)
+        anyhow::ensure!(active(), "剪贴板反向路由已关闭");
+        let mut session = self
+            .connect_socket_until(peer_ip, open_payload, stop, route_alive)
+            .context("text_channel_connect")?
+            .session;
+        let mut stream = EncryptedChannelStream::new(&mut session, self.transport_key())
+            .with_transport_liveness(stop.clone(), route_alive.clone());
+        self.fetch_text_item_from_stream(&mut stream, sequence_id, item_id, mime_code, active)
     }
 
     pub fn fetch_text_item_from_session(
@@ -342,28 +285,42 @@ impl UniversalClipboardChannelClient {
         session: &mut XiaomiKcpSession,
         sequence_id: u8,
         item_id: i32,
-        mime_code: MimeCode,
+        mime_code: u8,
     ) -> anyhow::Result<String> {
-        if mime_code == MimeCode::TextAndHtml {
+        let mut stream = EncryptedChannelStream::new(session, self.transport_key());
+        self.fetch_text_item_from_stream(&mut stream, sequence_id, item_id, mime_code, || true)
+    }
+
+    pub(crate) fn fetch_text_item_from_stream(
+        &self,
+        stream: &mut EncryptedChannelStream<'_>,
+        sequence_id: u8,
+        item_id: i32,
+        mime_code: u8,
+        active: impl Fn() -> bool,
+    ) -> anyhow::Result<String> {
+        if i32::from(mime_code) == TEXT_AND_HTML_MIME_CODE {
             if let Ok(text) =
-                self.request_single_text_item(session, sequence_id, item_id, MimeCode::Text)
+                self.request_single_text_item(stream, sequence_id, item_id, TEXT_MIME_CODE as u8, &active)
             {
                 return Ok(text);
             }
-            return self.request_single_text_item(session, sequence_id, item_id, MimeCode::Html);
+            return self.request_single_text_item(stream, sequence_id, item_id, HTML_MIME_CODE as u8, &active);
         }
-        self.request_single_text_item(session, sequence_id, item_id, mime_code)
+        self.request_single_text_item(stream, sequence_id, item_id, mime_code, active)
     }
 
-    pub fn request_single_text_item(
+    fn request_single_text_item(
         &self,
-        session: &mut XiaomiKcpSession,
+        stream: &mut EncryptedChannelStream<'_>,
         sequence_id: u8,
         item_id: i32,
-        mime_code: MimeCode,
+        mime_code: u8,
+        active: impl Fn() -> bool,
     ) -> anyhow::Result<String> {
-        let wire_mime_code = if mime_code == MimeCode::TextAndHtml {
-            MimeCode::Text
+        anyhow::ensure!(active(), "剪贴板反向路由已关闭");
+        let wire_mime_code = if i32::from(mime_code) == TEXT_AND_HTML_MIME_CODE {
+            TEXT_MIME_CODE as u8
         } else {
             mime_code
         };
@@ -373,13 +330,13 @@ impl UniversalClipboardChannelClient {
                 RequestTextContent {
                     sequence_id: i32::from(sequence_id),
                     item_id,
-                    mime_type: i32::from(wire_mime_code as u8),
+                    mime_type: i32::from(wire_mime_code),
                 },
             )),
         };
-        send_channel_message(session, &self.transport_key, &request)
+        send_channel_message(stream, &request)
             .context("text_channel_request_send")?;
-        let reply = receive_channel_message(session, &self.transport_key)
+        let reply = receive_channel_message(stream, active)
             .context("text_channel_response_receive")?;
         match (reply.message_type, reply.body) {
             (value, Some(channel_message::Body::ResponseTextContent(response)))
@@ -389,7 +346,7 @@ impl UniversalClipboardChannelClient {
                     && response.response_status == 0
                     && !response.text_content.is_empty() =>
             {
-                if wire_mime_code == MimeCode::Html {
+                if i32::from(wire_mime_code) == HTML_MIME_CODE {
                     Ok(strip_windows_cf_html_header(&response.text_content))
                 } else {
                     Ok(response.text_content)
@@ -398,42 +355,9 @@ impl UniversalClipboardChannelClient {
             _ => bail!("phone rejected Xiaomi clipboard text-content request"),
         }
     }
-
-    pub(crate) fn parse_open_response(
-        &self,
-        peer_ip: IpAddr,
-        bytes: &[u8],
-    ) -> anyhow::Result<ChannelSocketEndpoint> {
-        let frame = decode_channel_protocol(bytes)?;
-        if frame.protocol_type != CHANNEL_PROTOCOL_RESPONSE_PEER_PORT {
-            bail!("unexpected Xiaomi Channel peer-port response type");
-        }
-        let response = ResponseOfPeerPort::decode(frame.payload)
-            .context("decode Xiaomi Channel peer-port response")?;
-        if response.client_channel_id != self.client_channel_id
-            || response.server_channel_id == 0
-            || response.port == 0
-            || response.port > u32::from(u16::MAX)
-            || response.sdk_socket != 1
-            || response.status != 0
-            || response.user_security_key.len() != 32
-        {
-            bail!("invalid Xiaomi Channel peer-port response");
-        }
-        Ok(ChannelSocketEndpoint {
-            address: SocketAddr::new(peer_ip, response.port as u16),
-            channel_id: response.server_channel_id,
-        })
-    }
 }
 
-impl Default for UniversalClipboardChannelClient {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Encodes a canonical `RequestThumbnailInfo` channel message into bytes.
+/// 将标准 `RequestThumbnailInfo` 通道消息编码为字节流。
 pub fn encode_request_thumbnail_info(timestamp: u64) -> Vec<u8> {
     ChannelMessage {
         message_type: MessageType::RequestThumbnailInfo as i32,
@@ -444,7 +368,7 @@ pub fn encode_request_thumbnail_info(timestamp: u64) -> Vec<u8> {
     .encode_to_vec()
 }
 
-/// Encodes a canonical `RequestTextContent` channel message into bytes.
+/// 将标准 `RequestTextContent` 通道消息编码为字节流。
 pub fn encode_request_text_content(sequence_id: i32, item_id: i32, mime_type: i32) -> Vec<u8> {
     ChannelMessage {
         message_type: MessageType::RequestTextContent as i32,
@@ -459,24 +383,22 @@ pub fn encode_request_text_content(sequence_id: i32, item_id: i32, mime_type: i3
     .encode_to_vec()
 }
 
-/// Unwraps Xiaomi Channel business packet envelope to retrieve payload.
+/// 解开小米 Channel 业务包信封以提取内部载荷。
 pub fn unwrap_channel_packet(bytes: &[u8]) -> anyhow::Result<&[u8]> {
     unwrap_packet_bytes(bytes)
 }
 
-/// Decodes a channel message from bytes (handling both raw ChannelMessage and packet envelope)
-/// and extracts text content from `ResponseThumbnailInfo` or `ResponseTextContent`.
+/// 从字节流解码通道消息（兼容原始 `ChannelMessage` 与业务包信封），并从 `ResponseThumbnailInfo` 或 `ResponseTextContent` 提取文本。
 pub fn decode_clipboard_response_text(bytes: &[u8]) -> anyhow::Result<Option<String>> {
     decode_clipboard_response_text_internal(bytes, false)
 }
 
-/// Decodes a channel message and extracts only complete text content (ignoring truncated thumbnail previews).
+/// 解码通道消息并仅提取完整文本内容（忽略被截断的缩略预览）。
 pub fn decode_clipboard_response_full_text(bytes: &[u8]) -> anyhow::Result<Option<String>> {
     decode_clipboard_response_text_internal(bytes, true)
 }
 
-/// Extracts the phone's response status so callers can distinguish an empty
-/// clipboard (`INFO_NOT_EXIST`) from a protocol/transport failure.
+/// 提取手机端响应状态码，便于调用方区分剪贴板为空（`INFO_NOT_EXIST`）与协议/传输失败。
 pub fn decode_clipboard_response_status(bytes: &[u8]) -> Option<i32> {
     let payload = unwrap_packet_bytes(bytes).unwrap_or(bytes);
     let message = ChannelMessage::decode(payload).ok()?;
@@ -489,9 +411,8 @@ pub fn decode_clipboard_response_status(bytes: &[u8]) -> Option<i32> {
     }
 }
 
-/// Parameters for fetching an incomplete text item advertised in a
-/// `ResponseThumbnailInfo`. Xiaomi's own client requests the full item with
-/// the detail's sequence id, the item index, and that item's MIME code.
+/// 用于拉取 `ResponseThumbnailInfo` 中通告的未完整文本条目的参数；
+/// 小米客户端按详情的 `sequence_id`、条目索引及 MIME 编码请求全文。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClipboardTextRequest {
     pub sequence_id: i32,
@@ -512,7 +433,7 @@ pub fn decode_clipboard_thumbnail_text_request(bytes: &[u8]) -> Option<Clipboard
     if response.response_status != 0 {
         return None;
     }
-    let text_and_html_code = i32::from(MimeCode::TextAndHtml.as_u8());
+    let text_and_html_code = TEXT_AND_HTML_MIME_CODE;
     for detail in &response.detail_data {
         for (item_id, thumb) in detail.thumbnail_data.iter().enumerate() {
             if (thumb.mime_type == TEXT_MIME_CODE
@@ -557,7 +478,7 @@ pub(crate) fn decode_clipboard_response_text_internal(
             if response.response_status != 0 {
                 return Ok(None);
             }
-            let text_and_html_code = i32::from(MimeCode::TextAndHtml.as_u8());
+            let text_and_html_code = TEXT_AND_HTML_MIME_CODE;
             for (detail_idx, detail) in response.detail_data.into_iter().enumerate() {
                 for thumb in detail.thumbnail_data {
                     if thumb.mime_type == TEXT_MIME_CODE
@@ -566,9 +487,8 @@ pub(crate) fn decode_clipboard_response_text_internal(
                         || thumb.mime_type == 0
                     {
                         if require_complete && !thumb.is_complete_data && detail_idx == 0 {
-                            // The newest clipboard entry is truncated; return None so the
-                            // caller sends RequestTextContent for it instead of falling
-                            // back to an older complete entry in the 10-minute history.
+                            // 最新剪贴板条目处于截断预览状态：返回 `None` 以促使调用方发送
+                            // `RequestTextContent` 拉取全文，避免误回退到 10 分钟历史中的较旧完整条目。
                             return Ok(None);
                         }
                         if (!require_complete || thumb.is_complete_data)
@@ -601,8 +521,7 @@ pub(crate) fn decode_clipboard_response_text_internal(
     }
 }
 
-/// Strips any Windows `CF_HTML` header prefix before `"<html"`, matching
-/// `SingleTextRequest.formatHtmlFromWindows` (`SingleTextRequest.java:46-58`).
+/// 剥离 `"<html"` 之前的 Windows `CF_HTML` 头部前缀（对齐 `SingleTextRequest.formatHtmlFromWindows` 行为）。
 pub fn strip_windows_cf_html_header(text: &str) -> String {
     if let Some(pos) = text.find("<html") {
         if pos > 0 {
@@ -611,7 +530,6 @@ pub fn strip_windows_cf_html_header(text: &str) -> String {
     }
     text.to_owned()
 }
-
 
 /// 诊断用：把 `ResponseThumbnailInfo` 解成一行摘要（不参与业务逻辑）。
 ///
@@ -649,5 +567,29 @@ pub fn describe_clipboard_thumbnail_response(bytes: &[u8]) -> Option<String> {
             ))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distributed_file_services_encode_pc_platform_type() {
+        let client = ChannelRpcClient::new();
+        for svc in [
+            "com.milink.service:DistributedFile",
+            "com.milink.service:DistributedFileServer",
+        ] {
+            let encoded = client.connection_private_data_for_app(svc);
+            let info = ChannelUserInfo::decode(encoded.as_slice()).expect("ChannelUserInfo");
+            assert_eq!(info.app_id, "com.milink.service");
+            assert_eq!(info.platform_type, 2, "远程文件通道必须声明 PC 平台类型");
+        }
+
+        // 若错误截断为纯包名而不带服务名，则退化为 Android (1)。
+        let bare = client.connection_private_data_for_app("com.milink.service");
+        let bare_info = ChannelUserInfo::decode(bare.as_slice()).expect("ChannelUserInfo");
+        assert_eq!(bare_info.platform_type, 1);
     }
 }

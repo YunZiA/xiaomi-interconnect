@@ -1,31 +1,29 @@
-//! Intel / AMD VA-API hardware acceleration and software video decoding pipeline.
+//! Intel / AMD VA-API 硬件加速与软件兜底视频解码管线。
 //!
-//! Provides:
-//! - VA-API (libva) GPU-accelerated H.264 / HEVC video decoding.
-//! - Direct DMABUF / DRM memory plane export for Wayland zero-copy display.
-//! - Graceful adaptive CPU software decoding fallback for older integrated graphics.
+//! 负责通过 FFmpeg 子进程调用 VA-API（`libva`）或低延迟软件解码器解码 H.264 / HEVC 码流，
+//! 并保留 DMABUF / DRM 零拷贝内存平面描述符定义。
 use anyhow::Result;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::os::unix::io::AsRawFd;
 use tracing::{info, warn};
-/// Supported video stream codecs for Xiaomi Cast / Mirror.
+/// 小米投屏（Cast / Mirror）支持的视频编解码器类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoCodecType {
     H264,
     Hevc,
 }
 
-/// Raw decoded pixel formats.
+/// 解码输出原始像素格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
-    Nv12,    // Standard VA-API hardware decode output (Y plane + interleaved UV)
-    Yuv420p, // Planar YUV
-    Rgba,    // Packed RGBA for software rendering
+    Nv12,    // 标准 VA-API 硬解输出（Y 平面 + 交错 UV 平面）
+    Yuv420p, // 平面格式 YUV
+    Rgba,    // 用于软件渲染的紧凑 RGBA
 }
 
-/// Linux DRM / DMABUF memory descriptor for zero-copy Wayland Surface rendering.
+/// 用于 Wayland Surface 零拷贝渲染的 Linux DRM / DMABUF 内存描述符。
 #[derive(Debug, Clone)]
 pub struct DmaBufDescriptor {
     pub fds: Vec<i32>,
@@ -37,7 +35,7 @@ pub struct DmaBufDescriptor {
     pub fourcc: u32, // DRM_FORMAT_NV12 = 0x3231564e
 }
 
-/// Decoded video frame ready for presentation.
+/// 已解码待呈现的视频帧。
 pub struct DecodedVideoFrame {
     pub width: u32,
     pub height: u32,
@@ -47,9 +45,9 @@ pub struct DecodedVideoFrame {
     pub dmabuf: Option<DmaBufDescriptor>,
 }
 
-/// Hardware-accelerated VA-API video decoder pipeline.
+/// 基于 VA-API 硬件加速（支持自动回退软解）的视频解码器管线。
 pub struct VaapiDecoder {
-    /// DRM render node the decoder was opened against (diagnostics only).
+    /// 解码器打开时选定的 DRM 渲染节点路径（仅用于诊断展示）。
     render_node_path: PathBuf,
     is_hardware_accelerated: bool,
     active_codec: VideoCodecType,
@@ -61,7 +59,7 @@ pub struct VaapiDecoder {
 }
 
 impl VaapiDecoder {
-    /// Find a usable Intel (`0x8086`) or AMD (`0x1002`) VA-API render node in `/dev/dri/renderD*`.
+    /// 在 `/dev/dri/renderD*` 中查找可用的 Intel（`0x8086`）或 AMD（`0x1002`）VA-API 渲染节点。
     fn find_vaapi_render_node() -> Option<PathBuf> {
         for idx in 128..136 {
             let node_name = format!("renderD{idx}");
@@ -80,12 +78,12 @@ impl VaapiDecoder {
         None
     }
 
-    /// Detect whether VA-API render nodes exist and belong to a supported Intel/AMD driver.
+    /// 检测是否存在受支持的 Intel / AMD VA-API 渲染节点。
     pub fn is_vaapi_supported() -> bool {
         Self::find_vaapi_render_node().is_some()
     }
 
-    /// Initialize decoder pipeline for specified codec, width and height.
+    /// 按指定编解码器与宽高初始化解码器管线。
     pub fn new(codec: VideoCodecType, width: u32, height: u32) -> Result<Self> {
         let detected_node = Self::find_vaapi_render_node();
         let hw_supported = detected_node.is_some();
@@ -126,11 +124,10 @@ impl VaapiDecoder {
         self.is_hardware_accelerated
     }
 
-    /// Decode an incoming compressed NALU byte buffer (SPS, PPS, IDR or P frame)
-    /// through a real FFmpeg subprocess. When a supported VA-API render node exists
-    /// the pipeline requests VA-API hardware acceleration; otherwise it falls back
-    /// to FFmpeg's low-latency software decoder. Returns the decoded NV12 frame or
-    /// `None` when FFmpeg produced no complete frame yet (e.g. SPS/PPS only).
+    /// 通过 FFmpeg 子进程解码压缩 NALU 字节缓冲（SPS、PPS、IDR 或 P 帧）。
+    ///
+    /// 若存在受支持的 VA-API 渲染节点则启用硬件加速，否则回退到低延迟软解；
+    /// 当 FFmpeg 尚未产出完整帧（如仅输入 SPS/PPS）时返回 `Ok(None)`。
     pub fn decode_packet(
         &mut self,
         nalu_bytes: &[u8],
@@ -144,7 +141,7 @@ impl VaapiDecoder {
         if let Some(frame) = self.pump_ffmpeg(nalu_bytes, timestamp_us)? {
             return Ok(Some(frame));
         }
-        // If hardware VA-API ffmpeg exited unexpectedly, fall back to software decode.
+        // 若 VA-API 硬解子进程异常退出，自动重建为纯软件解码器。
         if self.is_hardware_accelerated {
             if let Some(child) = self.ffmpeg.as_mut() {
                 if let Ok(Some(_)) = child.try_wait() {
@@ -257,8 +254,7 @@ impl VaapiDecoder {
     ) -> Result<Option<DecodedVideoFrame>> {
         let aud = self.aud_nalu();
         let Some(child) = self.ffmpeg.as_mut() else {
-            // No decoder available: return the raw NALU wrapped so callers can
-            // still forward bitstream; data holds the annex-B bytes.
+            // 无可用解码器时按原始 NALU 封装返回，由调用方透传 Annex-B 码流。
             return Ok(Some(DecodedVideoFrame {
                 width: self.width,
                 height: self.height,
@@ -294,11 +290,9 @@ impl VaapiDecoder {
         let Some(stdout) = child.stdout.as_mut() else {
             return Ok(None);
         };
-        // Drain available pipe chunks into `stdout_buf`. Because a Linux pipe buffer is
-        // 64 KiB while a 1080p NV12 frame is ~3.1 MiB, `ffmpeg` blocks in `write(1, ...)`
-        // after every 64 KiB until we drain `stdout`. Poll briefly for decode completion,
-        // and once a frame starts arriving (`stdout_buf` non-empty), keep polling until
-        // the full `frame_size` has been drained.
+        // 将管道中已就绪的数据块排空到 `stdout_buf`：Linux 管道缓冲区仅 64 KiB，而 1080p NV12
+        // 单帧约 3.1 MiB，若不持续排空 `stdout`，`ffmpeg` 会在 `write(1, ...)` 上阻塞。
+        // 刚写入时短暂轮询等待出帧；一旦开始收到字节（`stdout_buf` 非空），则继续轮询直至攒齐整帧 `frame_size`。
         let fd = stdout.as_raw_fd();
         let mut chunk = [0u8; 64 * 1024];
         let start = std::time::Instant::now();
@@ -375,7 +369,7 @@ mod tests {
 
     #[test]
     fn vaapi_decoder_decodes_multi_pipe_buffer_h264_frame_without_plane_truncation() {
-        // Generate a 640x480 H.264 Annex-B IDR frame (> 64 KiB NV12 output = 460,800 bytes) via ffmpeg.
+        // 通过 ffmpeg 生成一帧 640x480 H.264 Annex-B IDR 帧（其 NV12 输出 460,800 字节，大于 64 KiB 管道缓冲）。
         let output = Command::new("ffmpeg")
             .args([
                 "-loglevel",

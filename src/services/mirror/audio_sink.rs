@@ -1729,15 +1729,15 @@ mod tests {
         // 1. 小米 `libmirror-jni.so` `0x83` 私有头（flags = 0x03：14B 格式块 + 16B 分片头 + S16LE 数据）
         let mut xm = vec![0x00, 0x03];
         let mut fmt_hdr = [0u8; 14];
-        fmt_hdr[4] = 2; // channels = 2
-        fmt_hdr[5] = 16; // bits = 16
+        fmt_hdr[4] = 2; // 声道数 = 2
+        fmt_hdr[5] = 16; // 位深 = 16
         fmt_hdr[6..10].copy_from_slice(&48_000u32.to_be_bytes());
         fmt_hdr[10..14].copy_from_slice(&1u32.to_be_bytes());
         xm.extend_from_slice(&fmt_hdr);
         let mut chunk_hdr = [0u8; 16];
-        chunk_hdr[2..6].copy_from_slice(&4u32.to_be_bytes()); // 4 bytes S16LE
+        chunk_hdr[2..6].copy_from_slice(&4u32.to_be_bytes()); // 4 字节 S16LE
         xm.extend_from_slice(&chunk_hdr);
-        xm.extend_from_slice(&[0x34, 0x12, 0x78, 0x56]); // S16LE samples
+        xm.extend_from_slice(&[0x34, 0x12, 0x78, 0x56]); // S16LE 采样
 
         let (rate, pcm) = extract_pcm_stereo_s16le(&xm).expect("xiaomi lpcm");
         assert_eq!(rate, 48_000);

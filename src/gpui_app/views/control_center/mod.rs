@@ -5,28 +5,157 @@ pub mod account;
 pub mod diagnostics;
 pub mod general;
 pub mod interconnect;
-pub mod notifications;
 
 use gpui::{
-    App, BoxShadow, Context, Div, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, img, point, prelude::*, px, rgba, svg,
-    transparent_black,
+    BoxShadow, Context, Focusable, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, point, px, transparent_black,
 };
 
+use crate::gpui_app::assets::app_icon;
+use crate::gpui_app::components::{FocusScopeExt, reset_scroll};
 use crate::gpui_app::components::{
-    WindowDragExt, card_bg as comp_card_bg, row_divider_color as comp_row_divider,
-    ui_section_label, ui_switch_row, ui_switch_row_enabled,
+    HEADER_HEIGHT_PX, WindowDragExt, ui_icon_button, ui_window_controls,
 };
+use crate::gpui_app::store::{ConfirmGuard, ViewServices};
+use crate::gpui_app::text_input::{TextInput, TextInputEvent};
 use crate::gpui_app::theme::ThemePalette;
-use crate::gpui_app::workspace::{ControlTab, InterconnectWorkspace, scroll_view, sidebar_icon};
+use crate::gpui_app::views::page::{PageEvent, WorkspacePage, impl_page_services};
+use crate::gpui_app::{components::scroll_view, workspace::ControlTab};
+use gpui::{AppContext, Entity, FocusHandle, PathPromptOptions, Render};
 
-impl InterconnectWorkspace {
-    /// 渲染居中于半透明遮罩之上的二级设置模态弹窗（最大 `720×480px`，自适应窗口高度）：
-    /// - 左侧分类导航（`160px`）：`我的账号`、`通用`、`设备互联`、`通知` | `诊断`、`关于`
+pub(crate) struct ControlCenterModal {
+    services: ViewServices,
+    confirm: ConfirmGuard,
+    focus_handle: FocusHandle,
+    control_tab: ControlTab,
+    ttl_dropdown_open: bool,
+    last_synced_device_name: String,
+    device_name_input: Entity<TextInput>,
+    device_name_saving: bool,
+}
+
+impl_page_services!(ControlCenterModal);
+
+impl ControlCenterModal {
+    pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
+        let initial_device_name = services.snapshot(cx).device_name.clone();
+        let last_synced_device_name = initial_device_name.clone();
+        let device_name_input = cx.new(|cx| {
+            let mut input = TextInput::new(cx, "请输入本机名称", false).with_tab_index(4);
+            input.set_text(initial_device_name, cx);
+            input
+        });
+        cx.subscribe(
+            &device_name_input,
+            |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Changed(_) => cx.notify(),
+                TextInputEvent::Submitted(_) => this.save_device_name(cx),
+            },
+        )
+        .detach();
+        services.observe_runtime(cx);
+        Self {
+            services,
+            confirm: Default::default(),
+            focus_handle: cx.focus_handle(),
+            control_tab: ControlTab::Account,
+            ttl_dropdown_open: false,
+            last_synced_device_name,
+            device_name_input,
+            device_name_saving: false,
+        }
+    }
+    pub(crate) fn tab(&self) -> ControlTab {
+        self.control_tab
+    }
+    pub(crate) fn select_tab(&mut self, tab: ControlTab, cx: &mut Context<Self>) {
+        self.control_tab = tab;
+        self.close_popovers(cx);
+        self.clear_confirmation(cx);
+        reset_scroll("control-center-scroll");
+        cx.notify();
+    }
+    fn close_control_modal(&mut self, cx: &mut Context<Self>) {
+        cx.emit(PageEvent::CloseControl);
+    }
+    fn open_login_view(&mut self, cx: &mut Context<Self>) {
+        cx.emit(PageEvent::OpenLogin);
+    }
+    pub(crate) fn pick_mishare_save_dir(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择小米互传接收文件保存位置".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(dir) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| {
+                        let client = this.client.clone();
+                        match client.set_mishare_save_dir(&dir) {
+                            Ok(()) => {
+                                this.update_snapshot(cx, |snapshot| {
+                                    snapshot.mishare_save_dir = dir.to_string_lossy().into_owned()
+                                });
+                                this.show_toast("已更新小米互传保存位置", cx);
+                            }
+                            Err(e) => {
+                                this.show_toast(format!("设置保存目录失败：{e}"), cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+}
+impl WorkspacePage for ControlCenterModal {
+    fn has_open_popover(&self) -> bool {
+        self.ttl_dropdown_open
+    }
+    fn close_popovers(&mut self, cx: &mut Context<Self>) {
+        if self.has_open_popover() {
+            self.ttl_dropdown_open = false;
+            cx.notify();
+        }
+    }
+    fn handle_escape(&mut self, _: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.has_open_popover() {
+            self.close_popovers(cx);
+            return true;
+        }
+        false
+    }
+}
+impl Render for ControlCenterModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let snapshot_name = self.snapshot(cx).device_name.clone();
+        if snapshot_name != self.last_synced_device_name
+            && !self.device_name_input.focus_handle(cx).is_focused(window)
+        {
+            self.last_synced_device_name = snapshot_name.clone();
+            self.device_name_input
+                .update(cx, |input, cx| input.set_text(snapshot_name, cx));
+        }
+        let palette = ThemePalette::resolve(
+            crate::gpui_app::theme::current_theme_mode(),
+            window.appearance(),
+        );
+        self.render_control_center_overlay(palette, window.scale_factor(), cx)
+    }
+}
+
+impl ControlCenterModal {
+    /// 渲染居中于半透明遮罩之上的二级设置模态弹窗（最大 `680×460px`，自适应窗口高度）：
+    /// - 左侧分类导航（`148px`）：`我的账号`、`通用`、`设备互联` | `诊断`、`关于`
     /// - 右侧单轴紧凑顶栏与滚动内容区（切换分页时自动重置滚动偏移与展开菜单）
     pub(crate) fn render_control_center_overlay(
         &self,
         palette: ThemePalette,
+        scale_factor: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let sidebar_bg = palette.bg_sidebar;
@@ -39,44 +168,31 @@ impl InterconnectWorkspace {
         let divider_col = palette.row_divider;
 
         let tab_content = match self.control_tab {
-            ControlTab::Account => self.render_control_tab_account(palette, cx).into_any_element(),
-            ControlTab::General => self.render_control_tab_general(palette, cx).into_any_element(),
+            ControlTab::Account => self
+                .render_control_tab_account(palette, scale_factor, cx)
+                .into_any_element(),
+            ControlTab::General => self
+                .render_control_tab_general(palette, cx)
+                .into_any_element(),
             ControlTab::Interconnect => self
                 .render_control_tab_interconnect(palette, cx)
-                .into_any_element(),
-            ControlTab::Notifications => self
-                .render_control_tab_notifications(palette, cx)
                 .into_any_element(),
             ControlTab::Diagnostics => self
                 .render_control_tab_diagnostics(palette, cx)
                 .into_any_element(),
-            ControlTab::About => self.render_control_tab_about(palette, cx).into_any_element(),
+            ControlTab::About => self
+                .render_control_tab_about(palette, cx)
+                .into_any_element(),
         };
-
-        let win_btn_bg = palette.win_ctrl_bg;
-        let win_btn_hover = palette.win_ctrl_hover;
-        let min_icon = sidebar_icon(if palette.is_dark {
-            "window_minimize_dark.png"
-        } else {
-            "window_minimize.png"
-        });
-        let max_icon = sidebar_icon(if palette.is_dark {
-            "window_maximize_dark.png"
-        } else {
-            "window_maximize.png"
-        });
-        let win_close_icon = sidebar_icon(if palette.is_dark {
-            "window_close_dark.png"
-        } else {
-            "window_close.png"
-        });
 
         div()
             .id("control-center-backdrop")
+            .track_focus(&self.focus_handle)
+            .focus_scope(20, cx)
             .occlude()
             .absolute()
             .inset_0()
-            .bg(rgba(0x00000038))
+            .bg(palette.scrim_light)
             .flex()
             .flex_col()
             .on_scroll(|_, _, cx| {
@@ -86,9 +202,9 @@ impl InterconnectWorkspace {
                 div()
                     .id("control-center-top-header-strip")
                     .w_full()
-                    .h(px(46.0))
+                    .h(px(HEADER_HEIGHT_PX))
                     .flex_shrink_0()
-                    .pr_3()
+                    .pr(px(10.0))
                     .flex()
                     .items_center()
                     .justify_end()
@@ -97,83 +213,7 @@ impl InterconnectWorkspace {
                         window.show_window_menu(e.position);
                     })
                     .child(div().flex_1().h_full().window_drag_area())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap_3()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(
-                                div()
-                                    .id("modal-win-minimize-btn")
-                                    .w(px(24.0))
-                                    .h(px(24.0))
-                                    .rounded_full()
-                                    .bg(win_btn_bg)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(win_btn_hover))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_click(|_, window, cx| {
-                                        cx.stop_propagation();
-                                        window.minimize_window();
-                                    })
-                                    .child(
-                                        img(min_icon)
-                                            .w(px(15.0))
-                                            .h(px(15.0))
-                                            .object_fit(gpui::ObjectFit::Contain),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("modal-win-zoom-btn")
-                                    .w(px(24.0))
-                                    .h(px(24.0))
-                                    .rounded_full()
-                                    .bg(win_btn_bg)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(win_btn_hover))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_click(|_, window, cx| {
-                                        cx.stop_propagation();
-                                        window.zoom_window();
-                                    })
-                                    .child(
-                                        img(max_icon)
-                                            .w(px(15.0))
-                                            .h(px(15.0))
-                                            .object_fit(gpui::ObjectFit::Contain),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("modal-win-close-btn")
-                                    .w(px(24.0))
-                                    .h(px(24.0))
-                                    .rounded_full()
-                                    .bg(win_btn_bg)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(win_btn_hover))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_click(|_, window, cx| {
-                                        cx.stop_propagation();
-                                        crate::gpui_app::hide_active_workspace_window(window);
-                                    })
-                                    .child(
-                                        img(win_close_icon)
-                                            .w(px(15.0))
-                                            .h(px(15.0))
-                                            .object_fit(gpui::ObjectFit::Contain),
-                                    ),
-                            ),
-                    ),
+                    .child(ui_window_controls("modal-win", palette)),
             )
             .child(
                 div()
@@ -188,8 +228,7 @@ impl InterconnectWorkspace {
                     .justify_center()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            window.focus(&this.focus_handle, cx);
+                        cx.listener(|this, _, _, cx| {
                             this.close_control_modal(cx);
                         }),
                     )
@@ -197,16 +236,16 @@ impl InterconnectWorkspace {
                         div()
                             .id("control-center-card")
                             .occlude()
-                            .w(px(720.0))
+                            .w(px(680.0))
                             .max_w_full()
-                            .h(px(480.0))
+                            .h(px(460.0))
                             .max_h_full()
                             .rounded(px(14.0))
                             .bg(right_bg)
                             .border_1()
                             .border_color(split_border)
                             .shadow(vec![BoxShadow {
-                                color: rgba(0x00000030).into(),
+                                color: palette.shadow_lg,
                                 blur_radius: px(32.0),
                                 spread_radius: px(0.0),
                                 offset: point(px(0.0), px(10.0)),
@@ -215,28 +254,27 @@ impl InterconnectWorkspace {
                             .on_scroll(|_, _, cx| {
                                 cx.stop_propagation();
                             })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if this.theme_dropdown_open || this.ttl_dropdown_open {
-                                        this.theme_dropdown_open = false;
-                                        this.ttl_dropdown_open = false;
-                                        cx.notify();
-                                    }
-                                }),
-                            )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if this.ttl_dropdown_open {
+                                            this.ttl_dropdown_open = false;
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
                             .flex()
                             .flex_row()
                             .child(
                                 div()
-                                    .w(px(160.0))
+                                    .w(px(148.0))
                                     .flex_shrink_0()
                                     .h_full()
                                     .rounded_l(px(14.0))
                                     .bg(sidebar_bg)
                                     .border_r_1()
-                                    .border_color(split_border)
+                                    .border_color(divider_col)
                                     .pt_4()
                                     .px_2p5()
                                     .pb_4()
@@ -258,12 +296,6 @@ impl InterconnectWorkspace {
                                     .child(self.render_control_nav_item(
                                         "ctrl-nav-interconnect",
                                         ControlTab::Interconnect,
-                                        palette,
-                                        cx,
-                                    ))
-                                    .child(self.render_control_nav_item(
-                                        "ctrl-nav-notifications",
-                                        ControlTab::Notifications,
                                         palette,
                                         cx,
                                     ))
@@ -296,7 +328,9 @@ impl InterconnectWorkspace {
                                             .w_full()
                                             .h(px(50.0))
                                             .flex_shrink_0()
-                                            .px_6()
+                                            // 左侧 32px（滚动区 px_4 + 卡片 px_4）与页内文字共线；右侧 pr_6 使 28px 关闭按钮内的 15px 图标与内容右缘光学对齐。
+                                            .pl_8()
+                                            .pr_6()
                                             .flex()
                                             .items_center()
                                             .justify_between()
@@ -308,55 +342,27 @@ impl InterconnectWorkspace {
                                                     .child(self.control_tab.title()),
                                             )
                                             .child(
-                                                div()
-                                                    .id("control-center-close-btn")
-                                                    .w(px(28.0))
-                                                    .h(px(28.0))
-                                                    .rounded(px(7.0))
-                                                    .cursor_pointer()
-                                                    .hover(move |s| s.bg(palette.subtle_btn_hover))
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        |_, _, cx| {
-                                                            cx.stop_propagation();
-                                                        },
-                                                    )
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.close_control_modal(cx);
-                                                    }))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(
-                                                        svg()
-                                                            .path("icons/close.svg")
-                                                            .size(px(15.0))
-                                                            .text_color(palette.text_secondary),
-                                                    ),
+                                                ui_icon_button(
+                                                    "control-center-close-btn",
+                                                    "icons/close.svg",
+                                                    palette.text_secondary,
+                                                    palette,
+                                                )
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.close_control_modal(cx);
+                                                })),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_h_0()
-                                            .w_full()
-                                            .child(scroll_view(
-                                                "control-center-scroll",
-                                                div()
-                                                    .px_6()
-                                                    .pt_0p5()
-                                                    .pb_5()
-                                                    .gap_3p5()
-                                                    .child(tab_content),
-                                            )),
-                                    ),
+                                    .child(div().flex_1().min_h_0().w_full().child(scroll_view(
+                                        "control-center-scroll",
+                                        div().px_4().pt_0p5().pb_5().gap_3p5().child(tab_content),
+                                    ))),
                             ),
                     ),
             )
-    }
-
-    pub(crate) fn render_control_section_header(title: &'static str, palette: ThemePalette) -> Div {
-        ui_section_label(title, palette)
     }
 
     fn render_control_nav_item(
@@ -390,9 +396,8 @@ impl InterconnectWorkspace {
             .hover(move |s| if selected { s } else { s.bg(hover_bg) })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.control_tab = tab;
-                this.theme_dropdown_open = false;
                 this.ttl_dropdown_open = false;
-                this.confirm_token = None;
+                this.confirm.clear();
                 crate::gpui_app::components::reset_scroll("control-center-scroll");
                 window.focus(&this.focus_handle, cx);
                 cx.notify();
@@ -407,44 +412,5 @@ impl InterconnectWorkspace {
             })
             .text_color(text_col)
             .child(tab.title())
-    }
-
-    pub(crate) fn control_card_bg(palette: ThemePalette) -> gpui::Hsla {
-        comp_card_bg(palette)
-    }
-
-    pub(crate) fn control_row_divider(palette: ThemePalette) -> gpui::Hsla {
-        comp_row_divider(palette)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn render_control_switch_row(
-        &self,
-        id: &'static str,
-        title: &'static str,
-        subtitle: Option<&'static str>,
-        checked: bool,
-        last: bool,
-        palette: ThemePalette,
-        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> impl IntoElement {
-        ui_switch_row(id, title, subtitle, checked, last, palette, on_click)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn render_control_switch_row_enabled(
-        &self,
-        id: &'static str,
-        title: &'static str,
-        subtitle: Option<&'static str>,
-        checked: bool,
-        enabled: bool,
-        last: bool,
-        palette: ThemePalette,
-        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> impl IntoElement {
-        ui_switch_row_enabled(
-            id, title, subtitle, checked, enabled, last, palette, on_click,
-        )
     }
 }

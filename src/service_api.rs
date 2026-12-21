@@ -1,8 +1,7 @@
-//! Stable, versioned control-plane contract shared by every host frontend.
+//! 稳定的带版本号控制面契约，供前端与运行时共享。
 //!
-//! Transport, process supervision and platform code live elsewhere. Keeping
-//! the wire envelope here prevents the C ABI adapter from becoming the owner
-//! of application-domain types.
+//! 传输、进程监管与平台适配代码位于其他模块；将线协议信封集中于此，
+//! 可避免前端适配器演化为应用领域类型的所有者。
 
 use serde::{Deserialize, Serialize};
 

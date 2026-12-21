@@ -1,15 +1,12 @@
 //! 界面主题模式（跟随系统 / 浅色 / 深色）、持久化读写与语义化色板定义。
 
-#[cfg(not(test))]
 use std::fs;
-#[cfg(not(test))]
-use std::path::PathBuf;
-#[cfg(not(test))]
-use std::sync::Once;
+use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
-
-use gpui::{Hsla, WindowAppearance, rgb, rgba};
 #[cfg(not(test))]
+use std::{path::PathBuf, sync::OnceLock};
+
+use gpui::{rgb, rgba, Hsla, WindowAppearance};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,7 +59,6 @@ impl ThemeMode {
     }
 }
 
-#[cfg(not(test))]
 #[derive(Default, Serialize, Deserialize)]
 struct UiPrefsFile {
     #[serde(default)]
@@ -71,61 +67,58 @@ struct UiPrefsFile {
 
 static CURRENT_THEME_MODE: AtomicU8 = AtomicU8::new(0);
 #[cfg(not(test))]
-static THEME_PREFS_INIT: Once = Once::new();
+static THEME_PREFS_PATH: OnceLock<PathBuf> = OnceLock::new();
 
-#[cfg(not(test))]
-fn ui_prefs_path() -> PathBuf {
-    crate::paths::default_data_directory().join("ui_prefs.json")
+fn read_theme_mode(path: &Path) -> ThemeMode {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<UiPrefsFile>(&bytes).ok())
+        .map_or(ThemeMode::System, |prefs| {
+            ThemeMode::from_key(&prefs.theme_mode)
+        })
 }
 
-/// 读取用户已保存的主题模式并同步到进程内全局原子状态。
-pub fn load_saved_theme_mode() -> ThemeMode {
+fn write_theme_mode(path: &Path, mode: ThemeMode) -> anyhow::Result<()> {
+    let payload = UiPrefsFile {
+        theme_mode: mode.as_key().to_string(),
+    };
+    crate::host::atomic_file::write(path, &serde_json::to_vec_pretty(&payload)?)?;
+    Ok(())
+}
+
+/// UI 启动时注入所属数据目录，一次性加载主题；渲染阶段只读内存。
+pub(super) fn initialize_theme_preferences(data_dir: &Path) {
     #[cfg(test)]
-    {
-        return ThemeMode::from_u8(CURRENT_THEME_MODE.load(Ordering::Acquire));
-    }
+    let _ = data_dir;
     #[cfg(not(test))]
     {
-        THEME_PREFS_INIT.call_once(|| {
-            if let Ok(bytes) = fs::read(ui_prefs_path()) {
-                if let Ok(prefs) = serde_json::from_slice::<UiPrefsFile>(&bytes) {
-                    let mode = ThemeMode::from_key(&prefs.theme_mode);
-                    CURRENT_THEME_MODE.store(mode.to_u8(), Ordering::Release);
-                }
-            }
+        THEME_PREFS_PATH.get_or_init(|| {
+            let path = data_dir.join("ui_prefs.json");
+            CURRENT_THEME_MODE.store(read_theme_mode(&path).to_u8(), Ordering::Release);
+            path
         });
-        ThemeMode::from_u8(CURRENT_THEME_MODE.load(Ordering::Acquire))
     }
 }
 
 /// 获取当前全局生效的主题模式（供独立弹窗、输入框等无工作台引用的组件统一读取）。
 pub fn current_theme_mode() -> ThemeMode {
-    load_saved_theme_mode()
+    ThemeMode::from_u8(CURRENT_THEME_MODE.load(Ordering::Acquire))
 }
 
 /// 更新当前主题模式并持久化写入 `ui_prefs.json`。
 pub fn set_current_theme_mode(mode: ThemeMode) {
-    #[cfg(not(test))]
-    let _ = load_saved_theme_mode();
     CURRENT_THEME_MODE.store(mode.to_u8(), Ordering::Release);
     #[cfg(not(test))]
-    {
-        let path = ui_prefs_path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let payload = UiPrefsFile {
-            theme_mode: mode.as_key().to_owned(),
-        };
-        if let Ok(json) = serde_json::to_vec_pretty(&payload) {
-            let _ = fs::write(path, json);
+    if let Some(path) = THEME_PREFS_PATH.get() {
+        if let Err(error) = write_theme_mode(path, mode) {
+            tracing::warn!(%error, "保存界面主题偏好失败");
         }
     }
 }
 
 /// 统一语义色板（融合 GNOME Libadwaita 层次感与小米澎湃蓝品牌强调色）：
-/// - 侧边栏：`#F3F3F5`（浅色）/ `#26262A`（深色）
-/// - 主画布：`#FAFAFA`（浅色）/ `#1D1D20`（深色）
+/// - 侧边栏：`#F2F3F5`（浅色）/ `#232327`（深色）
+/// - 主画布：`#FAFAFA`（浅色）/ `#1B1B1E`（深色）
 /// - 强调色：统一使用澎湃蓝体系（文字/线框在深色下提亮以保证对比度，实心按钮保持 `#3478F6`）
 #[derive(Clone, Copy, Debug)]
 pub struct ThemePalette {
@@ -147,7 +140,6 @@ pub struct ThemePalette {
     pub accent_solid: Hsla,
     pub accent_hover: Hsla,
     pub accent_bg: Hsla,
-    pub channel_badge_bg: Hsla,
     pub subtle_btn_bg: Hsla,
     pub subtle_btn_hover: Hsla,
     pub win_ctrl_bg: Hsla,
@@ -159,6 +151,46 @@ pub struct ThemePalette {
     pub warning_bg: Hsla,
     pub danger: Hsla,
     pub danger_bg: Hsla,
+    // 侧边栏与头像语义色
+    pub sidebar_title: Hsla,
+    pub sidebar_item_active_bg: Hsla,
+    pub sidebar_item_hover_bg: Hsla,
+    pub sidebar_item_active_fg: Hsla,
+    pub sidebar_item_fg: Hsla,
+    pub sidebar_item_icon_fg: Hsla,
+    pub avatar_placeholder_bg: Hsla,
+    // 登录页语义色
+    pub login_bg: Hsla,
+    pub login_input_bg: Hsla,
+    pub login_title: Hsla,
+    pub login_link: Hsla,
+    pub login_subtle: Hsla,
+    // 控件、浮层、遮罩与状态指示语义色
+    pub progress_track_bg: Hsla,
+    pub segmented_active_bg: Hsla,
+    pub scrim_light: Hsla,
+    pub media_badge_scrim: Hsla,
+    pub media_video_scrim: Hsla,
+    pub toast_bg: Hsla,
+    pub drag_over_bg: Hsla,
+    pub floating_panel_bg: Hsla,
+    pub nav_circle_bg: Hsla,
+    pub scrollbar_thumb: Hsla,
+    pub favorite_star: Hsla,
+    pub offline_dot: Hsla,
+    // 地图与标点语义色
+    pub map_online_dot: Hsla,
+    pub map_pin_offline: Hsla,
+    pub map_canvas_bg: Hsla,
+    pub map_loading_scrim: Hsla,
+    pub map_grid_line: Hsla,
+    pub map_accuracy_fill: Hsla,
+    pub map_accuracy_border: Hsla,
+    // 统一阴影层级
+    pub shadow_sm: Hsla,
+    pub shadow_md: Hsla,
+    pub shadow_lg: Hsla,
+    pub shadow_pin: Hsla,
 }
 
 impl ThemePalette {
@@ -175,8 +207,8 @@ impl ThemePalette {
         if is_dark {
             Self {
                 is_dark: true,
-                bg_sidebar: rgb(0x26262A).into(),
-                bg_canvas: rgb(0x1D1D20).into(),
+                bg_sidebar: rgb(0x232327).into(),
+                bg_canvas: rgb(0x1B1B1E).into(),
                 surface: rgb(0x28282C).into(),
                 card_bg: rgb(0x28282B).into(),
                 elevated_bg: rgb(0x2C2C30).into(),
@@ -192,11 +224,10 @@ impl ThemePalette {
                 accent_solid: rgb(0x3478F6).into(),
                 accent_hover: rgb(0x2868E6).into(),
                 accent_bg: rgba(0x3478F628).into(),
-                channel_badge_bg: rgba(0x3478F624).into(),
                 subtle_btn_bg: rgba(0xFFFFFF12).into(),
                 subtle_btn_hover: rgba(0xFFFFFF1E).into(),
-                win_ctrl_bg: rgba(0xFFFFFF14).into(),
-                win_ctrl_hover: rgba(0xFFFFFF24).into(),
+                win_ctrl_bg: gpui::transparent_black(),
+                win_ctrl_hover: rgba(0xFFFFFF18).into(),
                 switch_off_bg: rgb(0x48484E).into(),
                 connected: rgb(0x33D17A).into(),
                 connected_bg: rgba(0x34C75924).into(),
@@ -204,11 +235,46 @@ impl ThemePalette {
                 warning_bg: rgba(0xFF9F0A26).into(),
                 danger: rgb(0xF05252).into(),
                 danger_bg: rgba(0xE01B2428).into(),
+                sidebar_title: rgb(0xF5F5F7).into(),
+                sidebar_item_active_bg: rgba(0xFFFFFF18).into(),
+                sidebar_item_hover_bg: rgba(0xFFFFFF0C).into(),
+                sidebar_item_active_fg: rgb(0xF5F5F7).into(),
+                sidebar_item_fg: rgb(0xB0B0B4).into(),
+                sidebar_item_icon_fg: rgb(0xB0B0B4).into(),
+                avatar_placeholder_bg: rgb(0x1E62EC).into(),
+                login_bg: rgb(0x1C1C1F).into(),
+                login_input_bg: rgb(0x28282D).into(),
+                login_title: rgb(0xF5F5F7).into(),
+                login_link: rgb(0x7E96C4).into(),
+                login_subtle: rgb(0x8E8E93).into(),
+                progress_track_bg: rgba(0xFFFFFF18).into(),
+                segmented_active_bg: rgba(0xFFFFFF1E).into(),
+                scrim_light: rgba(0x00000038).into(),
+                media_badge_scrim: rgba(0x00000073).into(),
+                media_video_scrim: rgba(0x00000080).into(),
+                toast_bg: rgba(0x26262AE8).into(),
+                drag_over_bg: rgba(0x3478F618).into(),
+                floating_panel_bg: rgba(0x1E222AE8).into(),
+                nav_circle_bg: rgba(0x2C2C2ECC).into(),
+                scrollbar_thumb: rgba(0x8E8E936E).into(),
+                favorite_star: rgb(0xF59E0B).into(),
+                offline_dot: rgb(0x9CA3AF).into(),
+                map_online_dot: rgb(0x34D399).into(),
+                map_pin_offline: rgb(0x6B7280).into(),
+                map_canvas_bg: rgb(0x181C24).into(),
+                map_loading_scrim: rgba(0x181C24B8).into(),
+                map_grid_line: rgba(0xFFFFFF0D).into(),
+                map_accuracy_fill: rgba(0x3478F620).into(),
+                map_accuracy_border: rgba(0x3478F658).into(),
+                shadow_sm: rgba(0x00000014).into(),
+                shadow_md: rgba(0x00000024).into(),
+                shadow_lg: rgba(0x00000030).into(),
+                shadow_pin: rgba(0x00000044).into(),
             }
         } else {
             Self {
                 is_dark: false,
-                bg_sidebar: rgb(0xF3F3F5).into(),
+                bg_sidebar: rgb(0xF2F3F5).into(),
                 bg_canvas: rgb(0xFAFAFA).into(),
                 surface: rgb(0xF2F2F4).into(),
                 card_bg: rgb(0xF4F4F5).into(),
@@ -225,11 +291,10 @@ impl ThemePalette {
                 accent_solid: rgb(0x3478F6).into(),
                 accent_hover: rgb(0x2868E6).into(),
                 accent_bg: rgb(0xEBF2FF).into(),
-                channel_badge_bg: rgba(0x3478F614).into(),
                 subtle_btn_bg: rgba(0x00000008).into(),
                 subtle_btn_hover: rgba(0x00000012).into(),
-                win_ctrl_bg: rgb(0xE7E7E7).into(),
-                win_ctrl_hover: rgb(0xDADADA).into(),
+                win_ctrl_bg: gpui::transparent_black(),
+                win_ctrl_hover: rgba(0x00000010).into(),
                 switch_off_bg: rgb(0xDCDCE0).into(),
                 connected: rgb(0x1C7D4D).into(),
                 connected_bg: rgba(0x34C7591A).into(),
@@ -237,6 +302,41 @@ impl ThemePalette {
                 warning_bg: rgb(0xFEF3C7).into(),
                 danger: rgb(0xC82838).into(),
                 danger_bg: rgb(0xF6E4E7).into(),
+                sidebar_title: rgb(0x1B1D1F).into(),
+                sidebar_item_active_bg: rgb(0xE3E4E8).into(),
+                sidebar_item_hover_bg: rgb(0xEAEBEF).into(),
+                sidebar_item_active_fg: rgb(0x141416).into(),
+                sidebar_item_fg: rgb(0x48484A).into(),
+                sidebar_item_icon_fg: rgb(0x58585A).into(),
+                avatar_placeholder_bg: rgb(0x1E62EC).into(),
+                login_bg: rgb(0xFFFFFF).into(),
+                login_input_bg: rgb(0xF3F3F6).into(),
+                login_title: rgb(0x1A1A1A).into(),
+                login_link: rgb(0x576B95).into(),
+                login_subtle: rgb(0x8E8E93).into(),
+                progress_track_bg: rgba(0x00000012).into(),
+                segmented_active_bg: rgb(0xFFFFFF).into(),
+                scrim_light: rgba(0x00000038).into(),
+                media_badge_scrim: rgba(0x00000073).into(),
+                media_video_scrim: rgba(0x00000080).into(),
+                toast_bg: rgba(0x1D1D20E6).into(),
+                drag_over_bg: rgba(0x3478F614).into(),
+                floating_panel_bg: rgba(0xFFFFFFF0).into(),
+                nav_circle_bg: rgba(0xF5F5F5D9).into(),
+                scrollbar_thumb: rgba(0x8E8E936E).into(),
+                favorite_star: rgb(0xF59E0B).into(),
+                offline_dot: rgb(0x9CA3AF).into(),
+                map_online_dot: rgb(0x34D399).into(),
+                map_pin_offline: rgb(0x6B7280).into(),
+                map_canvas_bg: rgb(0xE8EEF5).into(),
+                map_loading_scrim: rgba(0xFFFFFFB8).into(),
+                map_grid_line: rgba(0x0000000C).into(),
+                map_accuracy_fill: rgba(0x3478F620).into(),
+                map_accuracy_border: rgba(0x3478F658).into(),
+                shadow_sm: rgba(0x00000014).into(),
+                shadow_md: rgba(0x00000024).into(),
+                shadow_lg: rgba(0x00000030).into(),
+                shadow_pin: rgba(0x00000044).into(),
             }
         }
     }
@@ -245,6 +345,21 @@ impl ThemePalette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_preferences_are_scoped_and_replace_existing_file() {
+        let root = std::env::temp_dir().join(format!("theme-fixture-{}", uuid::Uuid::new_v4()));
+        let first = root.join("first/ui_prefs.json");
+        let second = root.join("second/ui_prefs.json");
+        assert_eq!(read_theme_mode(&first), ThemeMode::System);
+        write_theme_mode(&first, ThemeMode::Dark).unwrap();
+        write_theme_mode(&second, ThemeMode::Light).unwrap();
+        write_theme_mode(&first, ThemeMode::System).unwrap();
+        assert_eq!(read_theme_mode(&first), ThemeMode::System);
+        assert_eq!(read_theme_mode(&second), ThemeMode::Light);
+        assert_eq!(fs::read_dir(first.parent().unwrap()).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
 
     #[test]
     fn theme_mode_key_roundtrip_and_atomic_sync() {

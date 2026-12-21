@@ -1,8 +1,13 @@
 use crate::continuity::channel_rpc::*;
-use crate::services::clipboard::topic_payload::{MimeCode, TopicMessage};
+use super::topic_payload::{MimeCode, TopicMessage};
+use super::topic_wire::build_universal_clipboard_sync_frame;
+use crate::host::config::DEFAULT_MAX_HISTORY as MAX_HISTORY_ITEMS;
 use anyhow::{bail, Context};
 use prost::Message;
-use std::{collections::{HashMap, VecDeque}, sync::{Arc, Mutex, MutexGuard}};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 const THUMBNAIL_RETENTION_WINDOW_MS: u64 = 600_000;
 const MAX_THUMBNAIL_PAYLOAD_BUDGET_BYTES: usize = 768 * 1024;
@@ -64,21 +69,17 @@ impl PublishedClipboard {
             Self::File(record) => record
                 .items
                 .iter()
-                .map(|it| it.data.len() + it.thumbnail.len() + it.file_name.len() + it.mime_type.len())
+                .map(|it| {
+                    it.data.len() + it.thumbnail.len() + it.file_name.len() + it.mime_type.len()
+                })
                 .sum(),
         }
     }
 }
 
-pub(crate) enum ChannelResponse {
-    Bytes(Vec<u8>),
-    File(PublishedFileItem),
-}
-
-/// Cloneable per-physical-session catalog served to the phone's dedicated
-/// clipboard channel. Clipboard contents remain in memory only for the
-/// lifetime of the authenticated session. The socket worker owns a clone so
-/// newly published records remain visible while it is serving RPCs.
+/// 可克隆的每会话出站剪贴板目录，供对端专属剪贴板通道按需拉取。
+/// 剪贴板内容仅在已认证会话生命周期内常驻内存；Socket 工作线程持有其克隆句柄，
+/// 使新发布的记录在处理 RPC 时立即可见。
 #[derive(Clone)]
 pub struct OutboundClipboardHistory {
     pub(crate) inner: Arc<Mutex<OutboundClipboardHistoryInner>>,
@@ -93,6 +94,7 @@ pub(crate) struct PreparedCommandPublication {
 }
 
 pub(crate) struct OutboundClipboardHistoryInner {
+    image_dir: Option<std::path::PathBuf>,
     pub(crate) next_sequence_id: u8,
     pub(crate) next_topic_sequence: u8,
     pub(crate) records: VecDeque<PublishedClipboard>,
@@ -120,8 +122,10 @@ impl OutboundClipboardHistoryInner {
         {
             return;
         }
-        let img_dir = crate::paths::default_data_directory().join("clipboard_images");
-        let Ok(entries) = std::fs::read_dir(&img_dir) else {
+        let Some(img_dir) = &self.image_dir else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(img_dir) else {
             return;
         };
         let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
@@ -184,9 +188,19 @@ impl Default for OutboundClipboardHistory {
 
 impl OutboundClipboardHistory {
     pub fn new() -> Self {
+        Self::with_image_dir(None)
+    }
+
+    /// 已绑定数据目录的会话才允许读取本地剪贴板图像缓存。
+    pub fn with_data_dir(data_dir: &std::path::Path) -> Self {
+        Self::with_image_dir(Some(data_dir.join("clipboard_images")))
+    }
+
+    fn with_image_dir(image_dir: Option<std::path::PathBuf>) -> Self {
         let seed = chrono::Utc::now().timestamp_millis().unsigned_abs();
         Self {
             inner: Arc::new(Mutex::new(OutboundClipboardHistoryInner {
+                image_dir,
                 next_sequence_id: (seed % 127) as u8,
                 next_topic_sequence: (seed % 16) as u8,
                 records: VecDeque::new(),
@@ -201,8 +215,8 @@ impl OutboundClipboardHistory {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Xiaomi's own publisher increments clipboard sequence IDs modulo 127
-    /// and MessageCenter topic sequence IDs modulo 16.
+    /// 分配下一对 `(message_sequence, topic_sequence)`：剪贴板序列号按模 127 递增，
+    /// MessageCenter 主题序列号按模 16 递增。
     pub fn next_sequences(&self) -> (u8, u8) {
         let mut inner = self.lock_inner();
         let result = (inner.next_sequence_id, inner.next_topic_sequence);
@@ -213,9 +227,7 @@ impl OutboundClipboardHistory {
 
     pub fn record_text(&self, sequence_id: u8, text: &str) {
         let mut inner = self.lock_inner();
-        // A SessionId is (source device id, sequence id). Never retain two
-        // records with the same sequence inside the phone's two-minute
-        // conflict window.
+        // 会话标识由 (源设备 ID, 序列号) 组成，手机侧 2 分钟冲突窗口内不得保留同序列号的重复记录。
         inner
             .records
             .retain(|record| record.sequence_id() != sequence_id);
@@ -229,14 +241,9 @@ impl OutboundClipboardHistory {
             }));
     }
 
-    /// Allocates one `(message_sequence, topic_sequence)` pair and records the
-    /// text item once per `command_seq` across all connected sessions sharing
-    /// this `OutboundClipboardHistory`.
-    pub fn prepare_text_for_command(
-        &self,
-        command_seq: u64,
-        text: &str,
-    ) -> (u8, u8, TopicMessage) {
+    /// 为指定 `command_seq` 分配（或复用）一对 `(message_sequence, topic_sequence)` 并记录文本条目，
+    /// 确保跨多个并发连接共享同一序列号。
+    pub fn prepare_text_for_command(&self, command_seq: u64, text: &str) -> (u8, u8, TopicMessage) {
         let mut inner = self.lock_inner();
         if command_seq != 0 {
             if let Some(existing) = inner
@@ -271,19 +278,20 @@ impl OutboundClipboardHistory {
             while inner.prepared_commands.len() >= MAX_HISTORY_ITEMS {
                 inner.prepared_commands.pop_front();
             }
-            inner.prepared_commands.push_back(PreparedCommandPublication {
-                command_seq,
-                message_sequence,
-                topic_sequence,
-                topic_message: topic_message.clone(),
-            });
+            inner
+                .prepared_commands
+                .push_back(PreparedCommandPublication {
+                    command_seq,
+                    message_sequence,
+                    topic_sequence,
+                    topic_message: topic_message.clone(),
+                });
         }
         (message_sequence, topic_sequence, topic_message)
     }
 
-    /// Allocates one `(message_sequence, topic_sequence)` pair and records the
-    /// file item once per `command_seq` across all connected sessions sharing
-    /// this `OutboundClipboardHistory`.
+    /// 为指定 `command_seq` 分配（或复用）一对 `(message_sequence, topic_sequence)` 并记录单文件条目，
+    /// 确保跨多个并发连接共享同一序列号。
     pub fn prepare_file_for_command(
         &self,
         command_seq: u64,
@@ -341,18 +349,19 @@ impl OutboundClipboardHistory {
             while inner.prepared_commands.len() >= MAX_HISTORY_ITEMS {
                 inner.prepared_commands.pop_front();
             }
-            inner.prepared_commands.push_back(PreparedCommandPublication {
-                command_seq,
-                message_sequence,
-                topic_sequence,
-                topic_message: topic_message.clone(),
-            });
+            inner
+                .prepared_commands
+                .push_back(PreparedCommandPublication {
+                    command_seq,
+                    message_sequence,
+                    topic_sequence,
+                    topic_message: topic_message.clone(),
+                });
         }
         Ok((message_sequence, topic_sequence, topic_message))
     }
 
-    /// Allocates one `(message_sequence, topic_sequence)` pair and records all files
-    /// for a multi-file clipboard publication.
+    /// 为多文件剪贴板发布分配（或复用）一对 `(message_sequence, topic_sequence)` 并记录全部文件项。
     pub fn prepare_files_for_command(
         &self,
         command_seq: u64,
@@ -381,8 +390,7 @@ impl OutboundClipboardHistory {
         let items: Vec<(String, MimeCode)> = files
             .iter()
             .map(|(file_name, _, code, _, _)| {
-                let mime_code = MimeCode::try_from(*code)
-                    .unwrap_or(MimeCode::OctetStream);
+                let mime_code = MimeCode::try_from(*code).unwrap_or(MimeCode::OctetStream);
                 (file_name.clone(), mime_code)
             })
             .collect();
@@ -394,53 +402,48 @@ impl OutboundClipboardHistory {
             .retain(|record| record.sequence_id() != message_sequence);
         let incoming_bytes: usize = files
             .iter()
-            .map(|(name, _, _, data, thumb)| {
-                name.len() + data.len() + thumb.len() + 64
-            })
+            .map(|(name, _, _, data, thumb)| name.len() + data.len() + thumb.len() + 64)
             .sum();
         inner.trim_for_incoming(incoming_bytes);
         let items: Vec<PublishedFileItem> = files
             .into_iter()
             .enumerate()
-            .map(|(idx, (file_name, mime_type, mime_code, data, thumbnail))| {
-                PublishedFileItem {
+            .map(
+                |(idx, (file_name, mime_type, mime_code, data, thumbnail))| PublishedFileItem {
                     item_id: idx as i32,
                     mime_code: i32::from(mime_code),
                     mime_type,
                     file_name,
                     data: Arc::from(data),
                     thumbnail: Arc::from(thumbnail),
-                }
-            })
+                },
+            )
             .collect();
         inner
             .records
             .push_back(PublishedClipboard::File(PublishedFile {
                 sequence_id: message_sequence,
-                timestamp_ms: u64::try_from(chrono::Utc::now().timestamp_millis())
-                    .unwrap_or(0),
+                timestamp_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
                 items,
             }));
         if command_seq != 0 {
             while inner.prepared_commands.len() >= MAX_HISTORY_ITEMS {
                 inner.prepared_commands.pop_front();
             }
-            inner.prepared_commands.push_back(PreparedCommandPublication {
-                command_seq,
-                message_sequence,
-                topic_sequence,
-                topic_message: topic_message.clone(),
-            });
+            inner
+                .prepared_commands
+                .push_back(PreparedCommandPublication {
+                    command_seq,
+                    message_sequence,
+                    topic_sequence,
+                    topic_message: topic_message.clone(),
+                });
         }
         Ok((message_sequence, topic_sequence, topic_message))
     }
 
-
-    /// Parses one authenticated raw business-channel packet and returns the
-    /// raw protobuf response expected by Android's `Packet.fromBytes` API.
-    /// Compatibility entry point for the older raw logical business route.
-    /// File streams require the dedicated socket channel and are therefore not
-    /// returned through this bytes-only API.
+    /// 解析单条已认证原始业务通道报文，返回符合 Android `Packet.fromBytes` 预期的 protobuf 响应。
+    /// 作为旧版逻辑业务路由的兼容入口；文件流需走专用 Socket 通道，因此不通过该纯字节接口返回。
     pub fn handle_request(&self, bytes: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
         Ok(match self.handle_channel_request(bytes)? {
             Some(ChannelResponse::Bytes(bytes)) => Some(bytes),
@@ -458,7 +461,10 @@ impl OutboundClipboardHistory {
         })
     }
 
-    pub(crate) fn handle_channel_request(&self, bytes: &[u8]) -> anyhow::Result<Option<ChannelResponse>> {
+    pub(crate) fn handle_channel_request(
+        &self,
+        bytes: &[u8],
+    ) -> anyhow::Result<Option<ChannelResponse>> {
         let request = ChannelMessage::decode(bytes)
             .context("decode Xiaomi universalClipboard business request")?;
         let response = match (request.message_type, request.body) {
@@ -531,8 +537,7 @@ impl OutboundClipboardHistory {
                         .iter()
                         .map(|it| {
                             let transfer_data = if !it.thumbnail.is_empty()
-                                && cumulative_thumbnail_bytes
-                                    .saturating_add(it.thumbnail.len())
+                                && cumulative_thumbnail_bytes.saturating_add(it.thumbnail.len())
                                     <= MAX_THUMBNAIL_PAYLOAD_BUDGET_BYTES
                             {
                                 cumulative_thumbnail_bytes += it.thumbnail.len();
@@ -678,17 +683,20 @@ impl OutboundClipboardHistory {
             })
             .or_else(|| {
                 inner.records.iter().rev().find_map(|record| match record {
-                    PublishedClipboard::File(record) => {
-                        record
-                            .get_item(request.item_id)
-                            .or_else(|| record.items.first())
-                            .cloned()
-                    }
+                    PublishedClipboard::File(record) => record
+                        .get_item(request.item_id)
+                        .or_else(|| record.items.first())
+                        .cloned(),
                     _ => None,
                 })
             });
         match item {
-            Some(item) => ChannelResponse::File(item),
+            Some(item) => ChannelResponse::File(ChannelStreamPayload {
+                item_id: item.item_id,
+                mime_type: item.mime_type,
+                file_name: item.file_name,
+                data: item.data,
+            }),
             None => ChannelResponse::Bytes(
                 ChannelMessage {
                     message_type: MessageType::ResponseFileContent as i32,
@@ -706,3 +714,61 @@ impl OutboundClipboardHistory {
     }
 }
 
+impl ClipboardSessionSink for OutboundClipboardHistory {
+    fn next_sequences(&self) -> (u8, u8) {
+        OutboundClipboardHistory::next_sequences(self)
+    }
+    fn record_text(&self, sequence_id: u8, text: &str) {
+        OutboundClipboardHistory::record_text(self, sequence_id, text);
+    }
+    fn prepare_text_for_command(&self, command_seq: u64, text: &str) -> anyhow::Result<Vec<u8>> {
+        let (_, topic_sequence, message) = OutboundClipboardHistory::prepare_text_for_command(self, command_seq, text);
+        build_universal_clipboard_sync_frame(topic_sequence, &message.to_message_data()?)
+    }
+    fn prepare_probe_text(&self, message_sequence: u8, topic_sequence: u8, text: &str) -> anyhow::Result<Vec<u8>> {
+        build_universal_clipboard_sync_frame(topic_sequence, &TopicMessage::new_text(message_sequence, text).to_message_data()?)
+    }
+    fn prepare_file_for_command(
+        &self,
+        command_seq: u64,
+        mime_type: &str,
+        file_name: &str,
+        data: Vec<u8>,
+        thumbnail: Vec<u8>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let mime_code = MimeCode::from_file_mime_or_default(mime_type);
+        let (_, topic_sequence, message) = OutboundClipboardHistory::prepare_file_for_command(
+            self,
+            command_seq,
+            mime_code,
+            mime_type,
+            file_name,
+            data,
+            thumbnail,
+        )?;
+        build_universal_clipboard_sync_frame(topic_sequence, &message.to_message_data()?)
+    }
+    fn prepare_files_for_command(
+        &self,
+        command_seq: u64,
+        files: Vec<(String, String, Vec<u8>, Vec<u8>)>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let files = files.into_iter().map(|(name, mime_type, data, thumbnail)| {
+            let mime_code = MimeCode::from_file_mime_or_default(&mime_type) as u8;
+            (name, mime_type, mime_code, data, thumbnail)
+        }).collect();
+        let (_, topic_sequence, message) = OutboundClipboardHistory::prepare_files_for_command(self, command_seq, files)?;
+        build_universal_clipboard_sync_frame(topic_sequence, &message.to_message_data()?)
+    }
+    fn dispatch_topic(&self, topics: &interconnect_core::sdk::TopicRegistry, route: &interconnect_core::sdk::TopicRouteContext,
+        sync_frame: &[u8], active: &dyn Fn() -> bool) -> anyhow::Result<Option<ClipboardTopicAction>> {
+        super::topic_handler::dispatch_sync(topics, route, sync_frame, active)
+    }
+    fn dispatch_topic_record(&self, topics: &interconnect_core::sdk::TopicRegistry, route: &interconnect_core::sdk::TopicRouteContext,
+        record: interconnect_core::sdk::TopicEnvelope, active: &dyn Fn() -> bool) -> anyhow::Result<Option<ClipboardTopicAction>> {
+        super::topic_handler::dispatch_record(topics, route, record, active)
+    }
+    fn handle_channel_request(&self, bytes: &[u8]) -> anyhow::Result<Option<ChannelResponse>> {
+        OutboundClipboardHistory::handle_channel_request(self, bytes)
+    }
+}

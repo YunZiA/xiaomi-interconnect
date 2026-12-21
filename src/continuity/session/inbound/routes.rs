@@ -1,9 +1,7 @@
-//! routes responsibilities of the Xiaomi inbound service.
+//! 入站主连接上的逻辑子路由；公共状态与数据通道由 session 公共层持有。
 use super::constants::LOGICAL_SYNC_TIMEOUT_MS;
-use crate::continuity::session::lan_preference::try_request_mishare_lan_fallback;
 use super::constants::MILINK_UNIVERSAL_CLIPBOARD_CHANNEL_SERVICE;
 use super::constants::SAME_ACCOUNT_TRUST_LEVEL;
-use super::constants::WIFI_LAN_MEDIUM_GROUP;
 use super::diagnostics::capture_message;
 use super::identity::IdentityStores;
 use super::protocol::decode_authenticated_request_with_upgrade;
@@ -18,32 +16,20 @@ use crate::continuity::auth::chain::SameAccountClientPhase;
 use crate::continuity::auth::chain::SameAccountServerHandshake;
 use crate::continuity::auth::d2d_cipher::DirectionalD2dKeys;
 use crate::continuity::auth::trusted_auth::TrustedPeerCredential;
-use crate::continuity::channel_rpc::OutboundClipboardHistory;
-use crate::continuity::channel_rpc::UniversalClipboardChannelClient;
-use crate::continuity::channel_rpc::UniversalClipboardChannelServer;
+use crate::continuity::channel_rpc::ChannelRpcClient;
+use crate::continuity::channel_rpc::ChannelRpcServer;
+use crate::continuity::session::bindings::SessionBindings;
 use crate::continuity::identity::cert_enrol::DeviceIdentity;
+use crate::continuity::session::lan_preference::try_request_mishare_lan_fallback;
 use crate::continuity::wire::kcp::XiaomiKcpSession;
-use crate::continuity::wire::logical_channel::decode_connected_payload;
-use crate::continuity::wire::logical_channel::decode_connected_raw_payload_v2;
 use crate::continuity::wire::logical_channel::decode_protocol_logical_frame;
-use crate::continuity::wire::logical_channel::encode_connected_payload;
-use crate::continuity::wire::logical_channel::encode_connected_payload_v2;
 use crate::continuity::wire::logical_channel::encode_protocol_miconnect_frame;
 use crate::continuity::wire::netbus_frame::auth_handshake_inner_frame;
 use crate::continuity::wire::netbus_frame::decode_logi_conn_inner_frame;
 use crate::continuity::wire::netbus_frame::decode_sync_info_embedded_frame;
-use crate::continuity::wire::netbus_frame::encode_logi_conn_inner_frame;
 use crate::continuity::wire::netbus_frame::logi_conn_inner_frame;
-use crate::continuity::wire::netbus_frame::request_inner_frame;
-use crate::continuity::wire::netbus_frame::response_ack_inner_frame;
-use crate::continuity::wire::netbus_frame::sync_info_inner_frame;
 use crate::continuity::wire::netbus_frame::AuthHandshakeFrame;
 use crate::continuity::wire::netbus_frame::LogiConnFrame;
-use crate::continuity::wire::netbus_frame::LogiConnRequestFrame;
-use crate::continuity::wire::netbus_frame::LogiConnResponseAckFrame;
-use crate::continuity::wire::netbus_frame::LogiConnSyncInfoFrame;
-use crate::continuity::wire::netbus_frame::UidFeatureInfo;
-use crate::continuity::wire::netbus_frame::TRANS_DATA_TYPE_LOGICAL_PAYLOAD;
 use crate::continuity::wire::netbus_frame::TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2;
 use crate::continuity::wire::netbus_frame::TRANS_DATA_TYPE_LOGICAL_PROTOCOL;
 use crate::continuity::wire::sync_frame::TrustedDeviceInfoFrame;
@@ -53,89 +39,50 @@ use anyhow::Context;
 use prost::Message;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
 
-/// Inbound peer route handshake state; connected routes may process application payloads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PeerClipboardRoutePhase {
-    /// A response requiring confirmation was sent; wait for the peer's `ResponseAck`.
-    AwaitingResponseAck,
-    /// The peer acknowledged the route; application payloads may be handled.
-    Connected,
-}
-
-/// Outbound client subroute handshake and channel-open lifecycle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ClientClipboardRoutePhase {
-    /// Initial `SyncInfo` was sent; waiting for the peer's response.
-    SyncSent,
-    /// Waiting for the logical connection response.
-    AwaitingResponse,
-    /// Response acknowledgement was sent; waiting for the channel-open payload.
-    AwaitingChannelOpen,
-    /// The channel-open payload was consumed; do not process it again.
-    ChannelOpenConsumed,
-}
+pub(super) use crate::continuity::netbus::routes::{
+    ClientRoutePhase as ClientClipboardRoutePhase, PeerRoutePhase as PeerClipboardRoutePhase,
+};
 
 pub(super) use crate::continuity::session::shared_routes::{
     encode_auth_reciprocal_sync_info, encode_quick_reciprocal_sync_info,
-    send_subroute_accept_response_with_upgrade,
-    send_subroute_disconnect, spawn_reverse_clipboard_receiver, ClipboardFetchTarget,
+    send_subroute_accept_response_with_upgrade, send_subroute_disconnect, ClipboardFetchTarget,
 };
 
-/// Reverse universalClipboard route opened after a phone publishes image/file
-/// or advanced-channel text metadata on MessageCenter.
+/// 入站主连接上主动打开的剪贴板或共享通道。
 pub(super) struct ClientClipboardRoute {
-    pub(super) local_id: u8,
-    pub(super) peer_id: Option<u8>,
-    pub(super) logi_conn_id: u32,
-    pub(super) phase: ClientClipboardRoutePhase,
-    pub(super) channel: UniversalClipboardChannelClient,
-    pub(super) fallback_handshake: SameAccountClientHandshake,
-    pub(super) fallback_local_key_index: u32,
-    pub(super) fallback_peer_key_index: Option<u32>,
-    pub(super) route_keys: Option<DirectionalD2dKeys>,
-    pub(super) target: ClipboardFetchTarget,
-    pub(super) peer_ip: IpAddr,
-    pub(super) data_dir: PathBuf,
-    pub(super) source_device_id: String,
-    pub(super) source_device_name: String,
-    pub(super) source_device_type: String,
-    pub(super) transfer_done: Arc<AtomicBool>,
-    pub(super) disconnect_sent: bool,
-    pub(super) service_name: String,
-    pub(super) trust_level: u32,
-    pub(super) shared_channel_payload: Option<Vec<u8>>,
+    pub(super) state: crate::continuity::session::clipboard_subroute::ClipboardSubroute,
+}
+
+impl std::ops::Deref for ClientClipboardRoute {
+    type Target = crate::continuity::session::clipboard_subroute::ClipboardSubroute;
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for ClientClipboardRoute {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state
+    }
 }
 
 pub(super) struct PeerClipboardRoute {
-    pub(super) local_id: u8,
-    pub(super) peer_id: u8,
-    pub(super) logi_conn_id: u32,
-    pub(super) phase: PeerClipboardRoutePhase,
-    pub(super) service: SupportedLogicalService,
-    pub(super) service_name: String,
-    pub(super) channel_server: Option<UniversalClipboardChannelServer>,
-    pub(super) channel_server_opened: bool,
-    pub(super) identity: DeviceIdentity,
-    pub(super) peer_candidates: Vec<TrustedPeerCredential>,
-    pub(super) auth_local_key_index: u32,
-    pub(super) server_handshake: Option<SameAccountServerHandshake>,
-    pub(super) derived_keys: Option<DirectionalD2dKeys>,
+    pub(super) state: crate::continuity::session::peer_subroute::PeerSubroute,
+}
+impl std::ops::Deref for PeerClipboardRoute {
+    type Target = crate::continuity::session::peer_subroute::PeerSubroute;
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+impl std::ops::DerefMut for PeerClipboardRoute {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state
+    }
 }
 
 impl PeerClipboardRoute {
-    pub(super) fn matches_route(&self, logical: &LogiConnFrame) -> bool {
-        logical.logi_conn_id == self.logi_conn_id
-            && (logical.remote_id == u32::from(self.local_id)
-                || logical.local_id == u32::from(self.peer_id))
-    }
-
-    pub(super) fn is_connected(&self) -> bool {
-        self.phase == PeerClipboardRoutePhase::Connected
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn accept_initial_sync(
         session: &mut XiaomiKcpSession,
@@ -145,10 +92,13 @@ impl PeerClipboardRoute {
         peer_key_index: u32,
         local_id: u8,
         local_device_info: &TrustedDeviceInfoFrame,
-        outbound_clipboards: &OutboundClipboardHistory,
+        bindings: &SessionBindings,
         keys: &DirectionalD2dKeys,
         identity: &DeviceIdentity,
         peer_candidates: &[TrustedPeerCredential],
+        business_peer: Option<crate::continuity::netbus::peer::PeerIdentity>,
+        business_account: Option<String>,
+        data_dir: PathBuf,
     ) -> anyhow::Result<Option<Self>> {
         let Some(sync_info) = peer_initial_sync_info(logical, Some(keys)) else {
             return Ok(None);
@@ -169,7 +119,9 @@ impl PeerClipboardRoute {
         let mut embedded_conn_type = 0_u32;
         let (further_confirm, service_name) = match keys.open_inbound(&sync_info.field8_unknown) {
             Ok(plaintext) => {
-                if let Ok((request, req_upgrade)) = decode_authenticated_request_with_upgrade(&plaintext) {
+                if let Ok((request, req_upgrade)) =
+                    decode_authenticated_request_with_upgrade(&plaintext)
+                {
                     has_embedded_request = true;
                     embedded_upgrade = req_upgrade;
                     embedded_conn_type = request.request_conn_type;
@@ -178,7 +130,7 @@ impl PeerClipboardRoute {
                         && req_svc != Some(SupportedLogicalService::MessageCenter)
                     {
                         channel_server =
-                            UniversalClipboardChannelServer::from_connection_private_data_for_service(
+                            ChannelRpcServer::from_connection_private_data_for_service(
                                 &request.private_data,
                                 matches!(
                                     req_svc,
@@ -213,28 +165,34 @@ impl PeerClipboardRoute {
         );
         // 只有真的会回 upgrade 帧时才等 ResponseAck：不回帧时手机不会发 ack。
         let upgrading = needs_p2p_upgrade
-            && crate::platform::wifi_p2p::p2p_upgrade_allowed_for_service(
+            && bindings.p2p.policy.p2p_upgrade_allowed_for_service(
                 is_mishare,
-                crate::platform::wifi_p2p::session_peer_on_lan(session),
+                crate::continuity::transport::p2p::session_peer_on_lan(session),
             );
         let mut route = Self {
-            local_id,
-            peer_id,
-            logi_conn_id: logical.logi_conn_id,
-            phase: if further_confirm || upgrading {
-                PeerClipboardRoutePhase::AwaitingResponseAck
-            } else {
-                PeerClipboardRoutePhase::Connected
+            state: crate::continuity::session::peer_subroute::PeerSubroute {
+                data_dir,
+                local_id,
+                peer_id,
+                logi_conn_id: logical.logi_conn_id,
+                phase: if further_confirm || upgrading {
+                    PeerClipboardRoutePhase::AwaitingResponseAck
+                } else {
+                    PeerClipboardRoutePhase::Connected
+                },
+                service: initial_service,
+                service_name: service_name.clone(),
+                opened_at: std::time::Instant::now(),
+                channel_server,
+                channel_server_opened: false,
+                identity: identity.clone(),
+                peer_candidates: peer_candidates.to_vec(),
+                auth_local_key_index: random_nonzero_u32(),
+                server_handshake: None,
+                derived_keys: None,
+                business_peer,
+                business_account,
             },
-            service: initial_service,
-            service_name: service_name.clone(),
-            channel_server,
-            channel_server_opened: false,
-            identity: identity.clone(),
-            peer_candidates: peer_candidates.to_vec(),
-            auth_local_key_index: random_nonzero_u32(),
-            server_handshake: None,
-            derived_keys: None,
         };
 
         let local_credential = local_device_info
@@ -260,21 +218,28 @@ impl PeerClipboardRoute {
             .context("send Xiaomi clipboard-route reciprocal sync-info")?;
         if has_embedded_request {
             if try_request_mishare_lan_fallback(
-                session, &route.service_name, embedded_conn_type, local_device_info,
-                (route.local_id, route.peer_id, route.logi_conn_id), keys,
+                session,
+                &route.service_name,
+                embedded_conn_type,
+                local_device_info,
+                (route.local_id, route.peer_id, route.logi_conn_id),
+                keys,
+                bindings.p2p.policy.p2p_preference(),
             )? {
                 return Ok(None);
             }
-            let upgrade_reply = crate::platform::wifi_p2p::p2p_query_response_for_service(
+            let upgrade_reply = bindings.p2p.policy.p2p_query_response_for_service(
                 is_mishare,
                 needs_p2p_upgrade,
-                embedded_upgrade.as_ref().and_then(|u| u.server_query.as_ref()),
+                embedded_upgrade
+                    .as_ref()
+                    .and_then(|u| u.server_query.as_ref()),
                 &local_device_info.ip,
-                crate::platform::wifi_p2p::session_peer_on_lan(session),
+                crate::continuity::transport::p2p::session_peer_on_lan(session),
             );
             route.send_accept_response_with_upgrade(session, keys, upgrade_reply)?;
             if route.is_connected() && route.channel_server.is_some() {
-                route.send_clipboard_channel_open(session, keys, outbound_clipboards)?;
+                route.send_clipboard_channel_open(session, keys, bindings)?;
             }
         }
         Ok(Some(route))
@@ -301,27 +266,15 @@ impl PeerClipboardRoute {
         &mut self,
         session: &mut XiaomiKcpSession,
         keys: &DirectionalD2dKeys,
-        outbound_clipboards: &OutboundClipboardHistory,
+        bindings: &SessionBindings,
     ) -> anyhow::Result<()> {
-        if self.channel_server_opened {
+        if self.channel_server_opened || self.channel_server.is_none() {
             return Ok(());
         }
-        let Some(server) = self.channel_server.as_ref() else {
-            return Ok(());
-        };
-        let response = server.open_response()?;
-        self.send_connected_bytes(
-            session,
-            TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
-            &response,
-            keys,
-        )?;
-        self.channel_server
-            .as_mut()
-            .expect("channel_server checked above")
-            .start_socket_worker(outbound_clipboards.clone())?;
-        self.channel_server_opened = true;
-        Ok(())
+        if !self.is_connected() {
+            bail!("Xiaomi clipboard logical route is not connected");
+        }
+        self.state.open_channel(session, keys, bindings)
     }
 
     /// P2P 建链失败后，复用原路由把剪贴板通道重新开放在 WLAN 上。
@@ -329,20 +282,12 @@ impl PeerClipboardRoute {
         &mut self,
         session: &mut XiaomiKcpSession,
         keys: &DirectionalD2dKeys,
-        outbound_clipboards: &OutboundClipboardHistory,
+        bindings: &SessionBindings,
     ) -> anyhow::Result<()> {
-        let Some(server) =
-            crate::platform::wifi_p2p::take_failed_p2p_channel_server(self.logi_conn_id)
-        else {
-            return Ok(());
-        };
-        self.channel_server = Some(server);
-        self.channel_server_opened = false;
-        tracing::warn!(
-            logi_conn_id = self.logi_conn_id,
-            "P2P upgrade failed before channel open; reopening MiShare over WLAN"
-        );
-        self.send_clipboard_channel_open(session, keys, outbound_clipboards)
+        if self.state.reclaim_failed_upgrade(bindings) {
+            self.send_clipboard_channel_open(session, keys, bindings)?;
+        }
+        Ok(())
     }
 
     pub(super) fn handle_protocol_frame(
@@ -350,7 +295,7 @@ impl PeerClipboardRoute {
         session: &mut XiaomiKcpSession,
         logical: &LogiConnFrame,
         local_device_info: &TrustedDeviceInfoFrame,
-        outbound_clipboards: &OutboundClipboardHistory,
+        bindings: &SessionBindings,
         keys: &DirectionalD2dKeys,
     ) -> anyhow::Result<bool> {
         if !self.matches_route(logical) {
@@ -368,8 +313,13 @@ impl PeerClipboardRoute {
                 }
                 validate_message_center_request(&request)?;
                 if try_request_mishare_lan_fallback(
-                    session, &request.service_name, request.request_conn_type, local_device_info,
-                    (self.local_id, self.peer_id, self.logi_conn_id), &effective_keys,
+                    session,
+                    &request.service_name,
+                    request.request_conn_type,
+                    local_device_info,
+                    (self.local_id, self.peer_id, self.logi_conn_id),
+                    &effective_keys,
+                    bindings.p2p.policy.p2p_preference(),
                 )? {
                     return Ok(false);
                 }
@@ -384,7 +334,7 @@ impl PeerClipboardRoute {
                     && req_svc != Some(SupportedLogicalService::MessageCenter)
                 {
                     self.channel_server =
-                        UniversalClipboardChannelServer::from_connection_private_data_for_service(
+                        ChannelRpcServer::from_connection_private_data_for_service(
                             &request.private_data,
                             matches!(
                                 req_svc,
@@ -406,13 +356,14 @@ impl PeerClipboardRoute {
                     self.service,
                     SupportedLogicalService::MiShare | SupportedLogicalService::CrossFileShare
                 );
-                let upgrade_reply = crate::platform::wifi_p2p::p2p_query_response_for_service(
-                    is_mishare,
-                    needs_p2p_upgrade,
-                    inner.upgrade.as_ref().and_then(|u| u.server_query.as_ref()),
-                    &local_device_info.ip,
-                    crate::platform::wifi_p2p::session_peer_on_lan(session),
-                );
+                let upgrade_reply =
+                    bindings.p2p.policy.p2p_query_response_for_service(
+                        is_mishare,
+                        needs_p2p_upgrade,
+                        inner.upgrade.as_ref().and_then(|u| u.server_query.as_ref()),
+                        &local_device_info.ip,
+                        crate::continuity::transport::p2p::session_peer_on_lan(session),
+                    );
                 let upgrading = upgrade_reply.is_some();
                 self.send_accept_response_with_upgrade(session, &effective_keys, upgrade_reply)?;
                 self.phase = if request.further_confirm || upgrading {
@@ -421,7 +372,11 @@ impl PeerClipboardRoute {
                     PeerClipboardRoutePhase::Connected
                 };
                 if self.is_connected() && self.channel_server.is_some() {
-                    self.send_clipboard_channel_open(session, &effective_keys, outbound_clipboards)?;
+                    self.send_clipboard_channel_open(
+                        session,
+                        &effective_keys,
+                        bindings,
+                    )?;
                 }
                 return Ok(true);
             }
@@ -438,26 +393,31 @@ impl PeerClipboardRoute {
                             logi_conn_id = self.logi_conn_id,
                             "Received P2P ServerAvailable in ResponseAck on inbound route; connecting to phone P2P GO"
                         );
-                        crate::platform::wifi_p2p::spawn_p2p_client_upgrade_worker(
+                        crate::continuity::transport::p2p::spawn_p2p_client_upgrade_worker(
+                            self.data_dir.clone(),
                             avail.clone(),
                             self.local_id,
                             self.peer_id,
                             self.logi_conn_id,
-                            crate::platform::wifi_p2p::p2p_upgrade_allowed_for_service(
+                            bindings.p2p.policy.p2p_upgrade_allowed_for_service(
                                 matches!(
                                     self.service,
                                     SupportedLogicalService::MiShare
                                         | SupportedLogicalService::CrossFileShare
                                 ),
-                                crate::platform::wifi_p2p::session_peer_on_lan(session),
+                                crate::continuity::transport::p2p::session_peer_on_lan(session),
                             ),
                             local_device_info.device_id_short.clone(),
                             self.identity.did.clone(),
                             local_device_info.device_name.clone(),
                             self.identity.uid.clone(),
                             effective_keys.clone(),
+                            self.business_peer.as_ref().map(|peer| crate::continuity::transport::p2p::P2pHandoffKey::wlan(peer, self.logi_conn_id)),
+                            Some(self.service_name.clone()),
+                            self.business_peer.clone(),
+                            self.business_account.clone(),
                             self.channel_server.take(),
-                            outbound_clipboards.clone(),
+                            bindings,
                         );
                         self.channel_server_opened = true;
                         self.phase = PeerClipboardRoutePhase::Connected;
@@ -466,7 +426,11 @@ impl PeerClipboardRoute {
                 }
                 self.phase = PeerClipboardRoutePhase::Connected;
                 if self.channel_server.is_some() {
-                    self.send_clipboard_channel_open(session, &effective_keys, outbound_clipboards)?;
+                    self.send_clipboard_channel_open(
+                        session,
+                        &effective_keys,
+                        bindings,
+                    )?;
                 }
                 return Ok(true);
             }
@@ -482,26 +446,31 @@ impl PeerClipboardRoute {
                 "Received inbound LOGICAL_CONN_UPGRADE frame"
             );
             if let Some(ref avail) = upgrade.server_available {
-                crate::platform::wifi_p2p::spawn_p2p_client_upgrade_worker(
+                crate::continuity::transport::p2p::spawn_p2p_client_upgrade_worker(
+                    self.data_dir.clone(),
                     avail.clone(),
                     self.local_id,
                     self.peer_id,
                     self.logi_conn_id,
-                    crate::platform::wifi_p2p::p2p_upgrade_allowed_for_service(
+                    bindings.p2p.policy.p2p_upgrade_allowed_for_service(
                         matches!(
                             self.service,
                             SupportedLogicalService::MiShare
                                 | SupportedLogicalService::CrossFileShare
                         ),
-                        crate::platform::wifi_p2p::session_peer_on_lan(session),
+                        crate::continuity::transport::p2p::session_peer_on_lan(session),
                     ),
                     local_device_info.device_id_short.clone(),
                     self.identity.did.clone(),
                     local_device_info.device_name.clone(),
                     self.identity.uid.clone(),
                     effective_keys.clone(),
+                    self.business_peer.as_ref().map(|peer| crate::continuity::transport::p2p::P2pHandoffKey::wlan(peer, self.logi_conn_id)),
+                    Some(self.service_name.clone()),
+                    self.business_peer.clone(),
+                    self.business_account.clone(),
                     self.channel_server.take(),
-                    outbound_clipboards.clone(),
+                    bindings,
                 );
                 self.channel_server_opened = true;
                 self.phase = PeerClipboardRoutePhase::Connected;
@@ -512,12 +481,12 @@ impl PeerClipboardRoute {
                     self.service,
                     SupportedLogicalService::MiShare | SupportedLogicalService::CrossFileShare
                 );
-                let reply = crate::platform::wifi_p2p::p2p_query_response_for_service(
+                let reply = bindings.p2p.policy.p2p_query_response_for_service(
                     is_mishare,
                     true,
                     upgrade.server_query.as_ref(),
                     &local_device_info.ip,
-                    crate::platform::wifi_p2p::session_peer_on_lan(session),
+                    crate::continuity::transport::p2p::session_peer_on_lan(session),
                 );
                 let Some(reply) = reply else {
                     // 不升级时不回任何 upgrade 帧：手机把任何 upgrade 帧都当成“正在接入”。
@@ -543,7 +512,7 @@ impl PeerClipboardRoute {
             let _ = self.send_upgrade_client_introduction_ack(session, &effective_keys);
             self.phase = PeerClipboardRoutePhase::Connected;
             if self.channel_server.is_some() {
-                self.send_clipboard_channel_open(session, &effective_keys, outbound_clipboards)?;
+                self.send_clipboard_channel_open(session, &effective_keys, bindings)?;
             }
             return Ok(true);
         }
@@ -551,27 +520,27 @@ impl PeerClipboardRoute {
             Some(logi_conn_inner_frame::Frame::Request(_))
             | Some(logi_conn_inner_frame::Frame::ResponseAck(_)) => Ok(true),
             Some(logi_conn_inner_frame::Frame::AuthHandshake(auth)) => {
-                let handshake = match self.server_handshake.as_mut() {
+                let handshake = match self.state.server_handshake.as_mut() {
                     Some(existing) => existing,
                     None => {
                         let created = SameAccountServerHandshake::with_peer_candidates(
-                            self.identity.clone(),
+                            self.state.identity.clone(),
                             Vec::new(),
                             None,
-                            self.peer_candidates.clone(),
+                            self.state.peer_candidates.clone(),
                         )?;
-                        self.server_handshake.insert(created)
+                        self.state.server_handshake.insert(created)
                     }
                 };
                 let response = handshake.handle_client_payload(&auth.data)?;
                 let inner = auth_handshake_inner_frame(AuthHandshakeFrame {
-                    key_index: self.auth_local_key_index,
+                    key_index: self.state.auth_local_key_index,
                     data: response,
                 });
                 let outer = encode_protocol_miconnect_frame(
-                    self.local_id,
-                    self.peer_id,
-                    self.logi_conn_id,
+                    self.state.local_id,
+                    self.state.peer_id,
+                    self.state.logi_conn_id,
                     &inner,
                     Some(keys),
                 )?;
@@ -582,7 +551,7 @@ impl PeerClipboardRoute {
                     .or_else(|| handshake.auth_session_key())
                     .or_else(|| handshake.d2d_key())
                 {
-                    self.derived_keys =
+                    self.state.derived_keys =
                         Some(DirectionalD2dKeys::from_shared_session_key(*session_key));
                 }
                 Ok(true)
@@ -640,19 +609,8 @@ impl PeerClipboardRoute {
         if !self.is_connected() {
             bail!("Xiaomi clipboard logical route is not connected");
         }
-        let effective_keys = self.derived_keys.as_ref().unwrap_or(keys);
-        let connected = match trans_data_type {
-            TRANS_DATA_TYPE_LOGICAL_PAYLOAD => {
-                encode_connected_payload(self.peer_id, bytes, effective_keys)
-            }
-            TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2 => {
-                encode_connected_payload_v2(self.peer_id, bytes, effective_keys)
-            }
-            _ => bail!("unsupported Xiaomi connected payload transport type"),
-        }?;
-        let packet = encode_trans_packet(trans_data_type, &connected)?;
-        session.send_message(&packet)?;
-        Ok(())
+        self.state
+            .send_connected(session, trans_data_type, bytes, keys)
     }
 }
 
@@ -673,66 +631,48 @@ impl ClientClipboardRoute {
         local_device_info: &TrustedDeviceInfoFrame,
         keys: &DirectionalD2dKeys,
     ) -> anyhow::Result<Self> {
-        let local_credential = local_device_info
-            .trusted_group
-            .as_ref()
-            .context("Linux Xiaomi device info omitted its trusted-group credential")?
-            .encode_to_vec();
-        validate_quick_device_credential(&local_credential)?;
-
-        let channel = UniversalClipboardChannelClient::new();
+        let channel = ChannelRpcClient::new();
         let fallback_handshake =
             SameAccountClientHandshake::new(identity.clone(), Vec::new(), None)
                 .context("prepare reverse clipboard DeviceAuth fallback")?;
-        let request = request_inner_frame(LogiConnRequestFrame {
-            further_confirm: true,
-            service_name: MILINK_UNIVERSAL_CLIPBOARD_CHANNEL_SERVICE.to_owned(),
-            private_data: channel.connection_private_data(),
-            trust_level: SAME_ACCOUNT_TRUST_LEVEL,
-            timeout: LOGICAL_SYNC_TIMEOUT_MS,
-            request_conn_type: WIFI_LAN_MEDIUM_GROUP,
-            field7_enabled: true,
-            options: Vec::new(),
-        });
-        let request = encode_logi_conn_inner_frame(&request)?;
+        let request = crate::continuity::session::clipboard_subroute::ClipboardSubroute::request(
+            &channel,
+            MILINK_UNIVERSAL_CLIPBOARD_CHANNEL_SERVICE,
+            SAME_ACCOUNT_TRUST_LEVEL,
+            false,
+        );
         let logi_conn_id = random_nonzero_u32();
-        let sync_info = sync_info_inner_frame(LogiConnSyncInfoFrame {
-            timeout: LOGICAL_SYNC_TIMEOUT_MS,
-            trust_level: SAME_ACCOUNT_TRUST_LEVEL,
-            device_key: peer_key_index,
-            service_name: MILINK_UNIVERSAL_CLIPBOARD_CHANNEL_SERVICE.to_owned(),
-            uid_feature: Some(UidFeatureInfo::for_account_uid(account_uid)?),
-            encrypted_cred: keys.seal_outbound(&local_credential)?,
-            field7_unknown: 0,
-            field8_unknown: keys.seal_outbound(&request)?,
-        });
-        let outer = encode_protocol_miconnect_frame(local_id, 0, logi_conn_id, &sync_info, None)?;
+        let outer = crate::continuity::session::shared_routes::encode_client_subroute_open(
+            local_id,
+            logi_conn_id,
+            peer_key_index,
+            account_uid,
+            local_device_info,
+            request,
+            keys,
+        )?;
         let packet = encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)?;
         session
             .send_message(&packet)
             .context("open Xiaomi reverse clipboard logical route")?;
 
         Ok(Self {
-            local_id,
-            peer_id: None,
-            logi_conn_id,
-            phase: ClientClipboardRoutePhase::SyncSent,
-            channel,
-            fallback_handshake,
-            fallback_local_key_index: random_nonzero_u32(),
-            fallback_peer_key_index: None,
-            route_keys: None,
-            target,
-            peer_ip,
-            data_dir,
-            source_device_id,
-            source_device_name,
-            source_device_type,
-            transfer_done: Arc::new(AtomicBool::new(false)),
-            disconnect_sent: false,
-            service_name: MILINK_UNIVERSAL_CLIPBOARD_CHANNEL_SERVICE.to_owned(),
-            trust_level: SAME_ACCOUNT_TRUST_LEVEL,
-            shared_channel_payload: None,
+            state: crate::continuity::session::clipboard_subroute::ClipboardSubroute::new(
+                local_id,
+                logi_conn_id,
+                channel,
+                fallback_handshake,
+                random_nonzero_u32(),
+                target,
+                peer_ip,
+                data_dir,
+                source_device_id,
+                source_device_name,
+                source_device_type,
+                String::from(MILINK_UNIVERSAL_CLIPBOARD_CHANNEL_SERVICE),
+                SAME_ACCOUNT_TRUST_LEVEL,
+                None,
+            ),
         })
     }
 
@@ -754,81 +694,57 @@ impl ClientClipboardRoute {
         svc_override: &str,
         trust_override: u32,
     ) -> anyhow::Result<Self> {
-        let local_credential = local_device_info
-            .trusted_group
-            .as_ref()
-            .context("Linux Xiaomi device info omitted its trusted-group credential")?
-            .encode_to_vec();
-        validate_quick_device_credential(&local_credential)?;
-
-        let channel = UniversalClipboardChannelClient::new();
+        let channel = ChannelRpcClient::new();
         let fallback_handshake =
             SameAccountClientHandshake::new(identity.clone(), Vec::new(), None)
                 .context("prepare reverse shared_channel DeviceAuth fallback")?;
         let svc = svc_override.to_string();
-        let app_pkg = svc.split(':').next().unwrap_or("com.milink.service");
-        let request = request_inner_frame(LogiConnRequestFrame {
-            further_confirm: true,
-            service_name: svc.clone(),
-            private_data: channel.connection_private_data_for_app(app_pkg),
-            trust_level: trust_override,
-            timeout: LOGICAL_SYNC_TIMEOUT_MS,
-            request_conn_type: WIFI_LAN_MEDIUM_GROUP,
-            field7_enabled: true,
-            options: Vec::new(),
-        });
-        let request = encode_logi_conn_inner_frame(&request)?;
+        // 必须传入完整 `svc`（含 `:DistributedFile` / `:DistributedFileServer`），
+        // 否则 `connection_private_data_for_app` 会把 `platform_type` 编成 1 (Android)，
+        // 被手机侧 `FSServer.onChannelOrRpcConfirm` 按 `ERR_CLIENT_IS_ANDROID (521)` 拒绝。
+        let request = crate::continuity::session::clipboard_subroute::ClipboardSubroute::request(
+            &channel,
+            &svc,
+            trust_override,
+            true,
+        );
         let logi_conn_id = random_nonzero_u32();
-        let sync_info = sync_info_inner_frame(LogiConnSyncInfoFrame {
-            timeout: LOGICAL_SYNC_TIMEOUT_MS,
-            trust_level: trust_override,
-            device_key: peer_key_index,
-            service_name: svc.clone(),
-            uid_feature: Some(UidFeatureInfo::for_account_uid(account_uid)?),
-            encrypted_cred: keys.seal_outbound(&local_credential)?,
-            field7_unknown: 0,
-            field8_unknown: keys.seal_outbound(&request)?,
-        });
-        let outer = encode_protocol_miconnect_frame(local_id, 0, logi_conn_id, &sync_info, None)?;
+        let outer = crate::continuity::session::shared_routes::encode_client_subroute_open(
+            local_id,
+            logi_conn_id,
+            peer_key_index,
+            account_uid,
+            local_device_info,
+            request,
+            keys,
+        )?;
         let packet = encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)?;
         session
             .send_message(&packet)
             .context("open Xiaomi reverse shared_channel logical route")?;
 
         Ok(Self {
-            local_id,
-            peer_id: None,
-            logi_conn_id,
-            phase: ClientClipboardRoutePhase::SyncSent,
-            channel,
-            fallback_handshake,
-            fallback_local_key_index: random_nonzero_u32(),
-            fallback_peer_key_index: None,
-            route_keys: None,
-            target: ClipboardFetchTarget::Text {
-                sequence_id: 250,
-                item_id: 0,
-                mime_code: crate::services::clipboard::topic_payload::MimeCode::OctetStream,
-            },
-            peer_ip,
-            data_dir,
-            source_device_id,
-            source_device_name,
-            source_device_type,
-            transfer_done: Arc::new(AtomicBool::new(false)),
-            disconnect_sent: false,
-            service_name: svc,
-            trust_level: trust_override,
-            shared_channel_payload: Some(payload),
+            state: crate::continuity::session::clipboard_subroute::ClipboardSubroute::new(
+                local_id,
+                logi_conn_id,
+                channel,
+                fallback_handshake,
+                random_nonzero_u32(),
+                ClipboardFetchTarget::Text {
+                    sequence_id: 250,
+                    item_id: 0,
+                    mime_code: 0,
+                },
+                peer_ip,
+                data_dir,
+                source_device_id,
+                source_device_name,
+                source_device_type,
+                svc,
+                trust_override,
+                Some(payload),
+            ),
         })
-    }
-
-    pub(super) fn matches_protocol_route(&self, logical: &LogiConnFrame) -> bool {
-        logical.logi_conn_id == self.logi_conn_id
-            && (logical.remote_id == 0 || logical.remote_id == u32::from(self.local_id))
-            && self
-                .peer_id
-                .is_none_or(|peer_id| logical.local_id == u32::from(peer_id))
     }
 
     pub(super) fn send_fallback_auth_payload(
@@ -839,17 +755,7 @@ impl ClientClipboardRoute {
         let peer_id = self
             .peer_id
             .context("Xiaomi reverse clipboard DeviceAuth has no peer id")?;
-        let auth = auth_handshake_inner_frame(AuthHandshakeFrame {
-            key_index: self.fallback_local_key_index,
-            data: payload.to_vec(),
-        });
-        let outer = encode_protocol_miconnect_frame(
-            self.local_id,
-            peer_id,
-            self.logi_conn_id,
-            &auth,
-            None,
-        )?;
+        let outer = self.state.encode_fallback_auth(peer_id, payload)?;
         let packet = encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)?;
         session
             .send_message(&packet)
@@ -864,28 +770,7 @@ impl ClientClipboardRoute {
         let peer_id = self
             .peer_id
             .context("Xiaomi reverse clipboard request has no peer id")?;
-        let app_pkg = self.service_name.split(':').next().unwrap_or("com.milink.service");
-        let request = request_inner_frame(LogiConnRequestFrame {
-            further_confirm: true,
-            service_name: self.service_name.clone(),
-            private_data: if self.shared_channel_payload.is_some() {
-                self.channel.connection_private_data_for_app(app_pkg)
-            } else {
-                self.channel.connection_private_data()
-            },
-            trust_level: self.trust_level,
-            timeout: LOGICAL_SYNC_TIMEOUT_MS,
-            request_conn_type: WIFI_LAN_MEDIUM_GROUP,
-            field7_enabled: true,
-            options: Vec::new(),
-        });
-        let outer = encode_protocol_miconnect_frame(
-            self.local_id,
-            peer_id,
-            self.logi_conn_id,
-            &request,
-            Some(keys),
-        )?;
+        let outer = self.state.encode_channel_request(peer_id, keys)?;
         let packet = encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)?;
         session
             .send_message(&packet)
@@ -896,13 +781,13 @@ impl ClientClipboardRoute {
         &mut self,
         session: &mut XiaomiKcpSession,
     ) -> anyhow::Result<()> {
-        if self.fallback_handshake.phase() != SameAccountClientPhase::NotStarted {
+        let Some(payload) = self
+            .state
+            .start_fallback()
+            .context("start Xiaomi reverse clipboard DeviceAuth")?
+        else {
             return Ok(());
-        }
-        let payload = self
-            .fallback_handshake
-            .start()
-            .context("start Xiaomi reverse clipboard DeviceAuth")?;
+        };
         self.send_fallback_auth_payload(session, &payload)
     }
 
@@ -913,22 +798,17 @@ impl ClientClipboardRoute {
         identity: &DeviceIdentity,
         stores: &mut IdentityStores,
     ) -> anyhow::Result<()> {
-        if self.fallback_handshake.phase() == SameAccountClientPhase::NotStarted {
-            bail!("phone sent reverse clipboard DeviceAuth before client start");
-        }
-        let post_auth = matches!(
-            self.fallback_handshake.phase(),
-            SameAccountClientPhase::WaitAccountPairServerNotify
-                | SameAccountClientPhase::WaitAccountPairServerFinished
-        );
-        if auth.key_index != 0 {
-            match self.fallback_peer_key_index {
-                Some(index) if index != auth.key_index && !post_auth => {
-                    bail!("phone changed key index during reverse clipboard DeviceAuth");
+        use crate::continuity::session::clipboard_subroute::FallbackAuthError;
+        self.state
+            .accept_fallback_key_index(auth.key_index)
+            .map_err(|err| match err {
+                FallbackAuthError::NotStarted => {
+                    anyhow::anyhow!("phone sent reverse clipboard DeviceAuth before client start")
                 }
-                _ => self.fallback_peer_key_index = Some(auth.key_index),
-            }
-        }
+                FallbackAuthError::ChangedKeyIndex => {
+                    anyhow::anyhow!("phone changed key index during reverse clipboard DeviceAuth")
+                }
+            })?;
         let next = self
             .fallback_handshake
             .handle_server_payload(&auth.data)
@@ -966,13 +846,6 @@ impl ClientClipboardRoute {
         Ok(())
     }
 
-    pub(super) fn active_keys<'a>(
-        &'a self,
-        root_keys: &'a DirectionalD2dKeys,
-    ) -> &'a DirectionalD2dKeys {
-        self.route_keys.as_ref().unwrap_or(root_keys)
-    }
-
     pub(super) fn send_disconnect(&mut self, session: &mut XiaomiKcpSession) -> anyhow::Result<()> {
         if self.disconnect_sent {
             return Ok(());
@@ -995,6 +868,7 @@ impl ClientClipboardRoute {
         identity: &DeviceIdentity,
         stores: &mut IdentityStores,
         keys: &DirectionalD2dKeys,
+        bindings: &SessionBindings,
     ) -> anyhow::Result<bool> {
         if !self.matches_protocol_route(logical) || logical.local_id == 0 {
             bail!("Xiaomi reverse clipboard logical frame used an unexpected route");
@@ -1007,11 +881,19 @@ impl ClientClipboardRoute {
             let inner = decode_logi_conn_inner_frame(&logical.data)?;
             match inner.frame {
                 Some(logi_conn_inner_frame::Frame::SyncInfo(sync_info)) => {
+                    tracing::info!(
+                        svc = %self.service_name,
+                        sync_trust = sync_info.trust_level,
+                        self_trust = self.trust_level,
+                        sync_svc = %sync_info.service_name,
+                        dev_key = sync_info.device_key,
+                        "入站会话子路由收到对端 SyncInfo"
+                    );
                     if sync_info.timeout != LOGICAL_SYNC_TIMEOUT_MS
-                        || (sync_info.trust_level != self.trust_level
-                            && sync_info.trust_level != 0x10
-                            && sync_info.trust_level != 0x20
-                            && sync_info.trust_level != 0x30)
+                        || !crate::continuity::session::shared_routes::is_accepted_subroute_trust_level(
+                            sync_info.trust_level,
+                            self.trust_level,
+                        )
                         || !sync_info
                             .uid_feature
                             .as_ref()
@@ -1057,7 +939,19 @@ impl ClientClipboardRoute {
                     self.handle_fallback_auth(session, auth, identity, stores)?;
                     return Ok(true);
                 }
-                Some(logi_conn_inner_frame::Frame::Disconnect(_)) => return Ok(false),
+                Some(logi_conn_inner_frame::Frame::Disconnect(disc)) => {
+                    tracing::info!(
+                        svc = %self.service_name,
+                        logi_conn_id = self.logi_conn_id,
+                        status = disc.status,
+                        reason = %disc.reason,
+                        "入站会话子路由收到未加密 Disconnect"
+                    );
+                    self.last_reject_status = Some(disc.status);
+                    self.last_disconnect_reason = disc.reason;
+                    bindings.route_disconnected(&self.service_name, &self.source_device_id);
+                    return Ok(false);
+                }
                 _ => bail!("Xiaomi reverse clipboard route expected sync-info or DeviceAuth"),
             }
         }
@@ -1074,6 +968,16 @@ impl ClientClipboardRoute {
                     bail!("Xiaomi reverse clipboard route received a duplicate response");
                 }
                 if response.status != 0 {
+                    tracing::warn!(
+                        svc = %self.service_name,
+                        logi_conn_id = self.logi_conn_id,
+                        status = response.status,
+                        desc = %response.description,
+                        "入站会话子路由被对端拒绝 (Response)"
+                    );
+                    self.last_reject_status = Some(response.status);
+                    self.last_disconnect_reason = response.description;
+                    bindings.route_disconnected(&self.service_name, &self.source_device_id);
                     bail!(
                         "phone rejected the reverse clipboard route (status={})",
                         response.status
@@ -1082,12 +986,7 @@ impl ClientClipboardRoute {
                 let peer_id = self
                     .peer_id
                     .context("Xiaomi reverse clipboard response omitted its peer id")?;
-                let ack = response_ack_inner_frame(LogiConnResponseAckFrame {
-                    status: 0,
-                    private_data: Vec::new(),
-                    first_sequence: 0,
-                    options: None,
-                });
+                let ack = crate::continuity::netbus::routes::accepted_response_ack();
                 let outer = encode_protocol_miconnect_frame(
                     self.local_id,
                     peer_id,
@@ -1117,9 +1016,26 @@ impl ClientClipboardRoute {
                     }
                 }
                 self.phase = ClientClipboardRoutePhase::AwaitingChannelOpen;
+                tracing::info!(
+                    svc = %self.service_name,
+                    logi_conn_id = self.logi_conn_id,
+                    "入站会话子路由已确认，等待对端返回 Channel 端口"
+                );
                 Ok(true)
             }
-            Some(logi_conn_inner_frame::Frame::Disconnect(_)) => Ok(false),
+            Some(logi_conn_inner_frame::Frame::Disconnect(disc)) => {
+                tracing::info!(
+                    svc = %self.service_name,
+                    logi_conn_id = self.logi_conn_id,
+                    status = disc.status,
+                    reason = %disc.reason,
+                    "入站会话子路由收到加密 Disconnect"
+                );
+                self.last_reject_status = Some(disc.status);
+                self.last_disconnect_reason = disc.reason;
+                bindings.route_disconnected(&self.service_name, &self.source_device_id);
+                Ok(false)
+            }
             _ => bail!("Xiaomi reverse clipboard route received an unexpected frame"),
         }
     }
@@ -1129,450 +1045,25 @@ impl ClientClipboardRoute {
         trans_data_type: u8,
         bytes: &[u8],
         keys: &DirectionalD2dKeys,
+        bindings: &SessionBindings,
     ) -> anyhow::Result<()> {
-        if self.phase != ClientClipboardRoutePhase::AwaitingChannelOpen {
-            bail!("Xiaomi reverse clipboard route is not awaiting Channel SDK negotiation");
-        }
-        let active_keys = self.active_keys(keys);
-        let (destination, plaintext) = match trans_data_type {
-            TRANS_DATA_TYPE_LOGICAL_PAYLOAD => decode_connected_payload(bytes, active_keys),
-            TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2 => {
-                decode_connected_raw_payload_v2(bytes, active_keys)
-            }
-            _ => bail!("unsupported Xiaomi reverse clipboard payload transport type"),
-        }?;
-        if destination != self.local_id {
-            bail!("Xiaomi reverse clipboard payload used an unexpected destination");
-        }
+        use crate::continuity::session::clipboard_subroute::ChannelOpenError;
+        let plaintext = self
+            .state
+            .decode_channel_open(trans_data_type, bytes, keys)
+            .map_err(|err| match err {
+                ChannelOpenError::WrongRoute => anyhow::anyhow!(
+                    "Xiaomi reverse clipboard route is not awaiting the expected channel open"
+                ),
+                ChannelOpenError::Decode(err) => err,
+            })?;
         capture_message("reverse_channel_open_plaintext", &plaintext, 9_001);
-        if let Some(sc_payload) = self.shared_channel_payload.clone() {
-            let channel = self.channel.clone();
-            let peer_ip = self.peer_ip;
-            let dev_id = self.source_device_id.clone();
-            let svc_name = self.service_name.clone();
-            let done = Arc::clone(&self.transfer_done);
-            std::thread::Builder::new()
-                .name("xiaomi-inbound-shared-channel".into())
-                .spawn(move || {
-                    if let Ok(proto) = crate::continuity::channel_rpc::decode_channel_protocol(&plaintext) {
-                        if proto.protocol_type == crate::continuity::channel_rpc::CHANNEL_PROTOCOL_RESPONSE_PEER_PORT {
-                            if let Ok(resp) = crate::continuity::channel_rpc::ResponseOfPeerPort::decode(proto.payload) {
-                                if resp.status == 0 && resp.port > 0 && resp.port <= u32::from(u16::MAX) {
-                                    let addr = std::net::SocketAddr::new(peer_ip, resp.port as u16);
-                                    let user_secret_key = (resp.user_security_key.len() == 32).then(|| {
-                                        crate::continuity::channel_rpc::derive_proxy_channel_secret_key(
-                                            &channel.user_security_key(),
-                                            &resp.user_security_key,
-                                        )
-                                    });
-                                    if let Ok(mut sock) = crate::continuity::wire::kcp::XiaomiKcpSession::connect(addr) {
-                                        let _ = sock.send_message(&crate::continuity::channel_rpc::build_negotiation_request(resp.server_channel_id));
-                                        if let Ok(neg_reply) = sock.receive_message(std::time::Duration::from_secs(5)) {
-                                            if crate::continuity::channel_rpc::parse_negotiation_response(&neg_reply, resp.server_channel_id).is_ok() {
-                                                let is_distributed_file_rpc = svc_name == crate::services::remote_file::DISTRIBUTED_FILE_FULL_SERVICE_NAME
-                                                    || svc_name.ends_with(":DistributedFile");
-                                                let is_distributed_file_data = svc_name == crate::services::remote_file::DISTRIBUTED_FILE_DATA_SERVICE_NAME
-                                                    || svc_name.ends_with(":DistributedFileServer");
-                                                let is_mirror_cast = svc_name == crate::services::mirror::protocol::MIRROR_CAST_FULL_SERVICE_NAME
-                                                    || svc_name.ends_with(":cast")
-                                                    || svc_name.ends_with(":car-cast");
-                                                let is_notify_trans = !is_distributed_file_rpc
-                                                    && !is_distributed_file_data
-                                                    && sc_payload.starts_with(b"{\"jsonrpc\"");
-                                                let local_dev_id = crate::runtime::plugins::plugin_host()
-                                                    .map(|h| h.remote_file.local_device_id())
-                                                    .filter(|s| !s.is_empty())
-                                                    .unwrap_or_else(|| dev_id.clone());
-                                                let has_notify_key = crate::runtime::plugins::plugin_host()
-                                                    .is_some_and(|h| h.notify_trans.has_encryption_key(&dev_id));
-                                                let sent_initial = if sc_payload.is_empty() || (is_notify_trans && !has_notify_key) {
-                                                    true
-                                                } else if let Ok(wrapped) = crate::continuity::channel_rpc::wrap_packet_bytes(&sc_payload) {
-                                                    if let Ok(frags) = crate::continuity::channel_rpc::encode_encrypted_fragments(
-                                                        &wrapped,
-                                                        &channel.transport_key(),
-                                                        crate::continuity::channel_rpc::CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-                                                    ) {
-                                                        for frag in frags {
-                                                            let _ = sock.send_message(&frag);
-                                                        }
-                                                        let _ = sock.wait_send_drained(std::time::Duration::from_secs(3));
-                                                        true
-                                                    } else {
-                                                        false
-                                                    }
-                                                } else {
-                                                    false
-                                                };
-                                                if sent_initial {
-                                                    {
-                                                        if is_notify_trans {
-                                                            let mut sent_sub = has_notify_key;
-                                                            let mut sent_ack_and_sub = false;
-                                                            let mut installed_enc_num: Option<i32> = None;
-                                                            for _ in 0..8 {
-                                                                if !sent_sub {
-                                                                    for _ in 0..40 {
-                                                                        if crate::runtime::plugins::plugin_host()
-                                                                            .is_some_and(|h| h.notify_trans.has_encryption_key(&dev_id))
-                                                                        {
-                                                                            sent_sub = true;
-                                                                            let sub_rpc = crate::services::notify_trans::NotifyTransService::build_jsonrpc_subscribe(&local_dev_id);
-                                                                            if let Ok(w_sub) = crate::continuity::channel_rpc::wrap_packet_bytes(&sub_rpc) {
-                                                                                if let Ok(f_sub) = crate::continuity::channel_rpc::encode_encrypted_fragments(
-                                                                                    &w_sub,
-                                                                                    &channel.transport_key(),
-                                                                                    crate::continuity::channel_rpc::CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-                                                                                ) {
-                                                                                    for frag in f_sub {
-                                                                                        let _ = sock.send_message(&frag);
-                                                                                    }
-                                                                                    let _ = sock.wait_send_drained(std::time::Duration::from_secs(3));
-                                                                                }
-                                                                            }
-                                                                            break;
-                                                                        }
-                                                                        std::thread::sleep(std::time::Duration::from_millis(100));
-                                                                    }
-                                                                    if !sent_sub {
-                                                                        break;
-                                                                    }
-                                                                }
-                                                                let Ok(pkt) = crate::continuity::channel_rpc::receive_encrypted_business_packet(
-                                                                    &mut sock,
-                                                                    &channel.transport_key(),
-                                                                    std::time::Duration::from_secs(4),
-                                                                ) else {
-                                                                    break;
-                                                                };
-                                                                let Ok(inner) = crate::continuity::channel_rpc::unwrap_packet_bytes(&pkt) else {
-                                                                    continue;
-                                                                };
-                                                                let text = String::from_utf8_lossy(inner);
-                                                                tracing::info!(%dev_id, rpc_msg = %text, "Inbound NotificationTrans JSON-RPC recv");
-                                                                let Ok(val) = serde_json::from_slice::<serde_json::Value>(inner) else {
-                                                                    continue;
-                                                                };
-                                                                if let Some(method) = val.get("method").and_then(|v| v.as_str()) {
-                                                                    if let Some(req_id) = val.get("id").and_then(|v| v.as_i64()) {
-                                                                        let ack_resp = serde_json::to_vec(&serde_json::json!({
-                                                                            "jsonrpc": "2.0",
-                                                                            "id": req_id,
-                                                                            "result": serde_json::Value::Null
-                                                                        }))
-                                                                        .unwrap_or_default();
-                                                                        if let Ok(w_ack) = crate::continuity::channel_rpc::wrap_packet_bytes(&ack_resp) {
-                                                                            if let Ok(f_ack) = crate::continuity::channel_rpc::encode_encrypted_fragments(
-                                                                                &w_ack,
-                                                                                &channel.transport_key(),
-                                                                                crate::continuity::channel_rpc::CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-                                                                            ) {
-                                                                                for frag in f_ack {
-                                                                                    let _ = sock.send_message(&frag);
-                                                                                }
-                                                                                let _ = sock.wait_send_drained(std::time::Duration::from_secs(2));
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                    if method.ends_with(".onSuccess") {
-                                                                        let param_obj = val.get("params").and_then(|p| {
-                                                                            if p.is_array() {
-                                                                                p.as_array().and_then(|a| a.first())
-                                                                            } else {
-                                                                                Some(p)
-                                                                            }
-                                                                        });
-                                                                        if let Some(p) = param_obj {
-                                                                            let key_b64 = p.get("encryptionKey").and_then(|v| v.as_str()).unwrap_or("");
-                                                                            let enc_num = p.get("encryptionNumber").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                                                                            if let Ok(key) = crate::services::notify_trans::decode_encryption_key(key_b64) {
-                                                                                if let Some(host) = crate::runtime::plugins::plugin_host() {
-                                                                                    host.notify_trans.install_peer_encryption_key(&dev_id, key, enc_num);
-                                                                                    host.notify_trans.mark_peer_ready(&dev_id);
-                                                                                }
-                                                                                installed_enc_num = Some(enc_num);
-                                                                                tracing::info!(%dev_id, enc_num, "Installed NotificationTrans AES-256-GCM key from phone (inbound)!");
-                                                                            }
-                                                                        }
-                                                                    } else if method.ends_with(".onResult") {
-                                                                        if let Some(host) = crate::runtime::plugins::plugin_host() {
-                                                                            host.notify_trans.mark_peer_ready(&dev_id);
-                                                                        }
-                                                                        break;
-                                                                    }
-                                                                }
-                                                                if !sent_ack_and_sub {
-                                                                    if let Some(enc_num) = installed_enc_num {
-                                                                        sent_ack_and_sub = true;
-                                                                        for next_rpc in [
-                                                                            crate::services::notify_trans::NotifyTransService::build_jsonrpc_ack_key(&local_dev_id, enc_num),
-                                                                            crate::services::notify_trans::NotifyTransService::build_jsonrpc_subscribe(&local_dev_id),
-                                                                        ] {
-                                                                            if let Ok(w_next) = crate::continuity::channel_rpc::wrap_packet_bytes(&next_rpc) {
-                                                                                if let Ok(f_next) = crate::continuity::channel_rpc::encode_encrypted_fragments(
-                                                                                    &w_next,
-                                                                                    &channel.transport_key(),
-                                                                                    crate::continuity::channel_rpc::CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-                                                                                ) {
-                                                                                    for frag in f_next {
-                                                                                        let _ = sock.send_message(&frag);
-                                                                                    }
-                                                                                }
-                                                                            }
-                                                                        }
-                                                                        let _ = sock.wait_send_drained(std::time::Duration::from_secs(3));
-                                                                    }
-                                                                }
-                                                            }
-                                                        } else if is_mirror_cast {
-                                                            if let Some(host) = crate::runtime::plugins::plugin_host() {
-                                                                host.mirror_cast.set_peer_ip(&dev_id, peer_ip.to_string());
-                                                            }
-                                                            let trust_msg = crate::services::mirror::protocol::MirrorCastMessage::Trust(
-                                                                crate::services::mirror::protocol::ProtoTrust::query_phone_auth_status(),
-                                                            )
-                                                            .encode();
-                                                            if let Ok(w) = crate::continuity::channel_rpc::wrap_packet_bytes(&trust_msg) {
-                                                                if let Ok(frags) = crate::continuity::channel_rpc::encode_encrypted_fragments(
-                                                                    &w,
-                                                                    &channel.transport_key(),
-                                                                    crate::continuity::channel_rpc::CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-                                                                ) {
-                                                                    for frag in frags {
-                                                                        let _ = sock.send_message(&frag);
-                                                                    }
-                                                                }
-                                                            }
-                                                            let _ = sock.wait_send_drained(std::time::Duration::from_secs(2));
-                                                            let channel_cipher = crate::continuity::channel_rpc::new_channel_cipher(&channel.transport_key());
-                                                            let fallback_cipher = user_secret_key.as_ref().map(crate::continuity::channel_rpc::new_channel_cipher);
-                                                            let start_time = std::time::Instant::now();
-                                                            let mut last_hb = std::time::Instant::now();
-                                                            while start_time.elapsed() < std::time::Duration::from_secs(3600) {
-                                                                if last_hb.elapsed() >= std::time::Duration::from_secs(2) {
-                                                                    last_hb = std::time::Instant::now();
-                                                                    let hb = crate::services::mirror::protocol::MirrorCastMessage::Heartbeat.encode();
-                                                                    if let Ok(w) = crate::continuity::channel_rpc::wrap_packet_bytes(&hb) {
-                                                                        if let Ok(frags) = crate::continuity::channel_rpc::encode_encrypted_fragments_with_cipher(
-                                                                            &w,
-                                                                            &channel_cipher,
-                                                                            crate::continuity::channel_rpc::CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-                                                                        ) {
-                                                                            for frag in frags {
-                                                                                let _ = sock.send_message(&frag);
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                }
-                                                                if let Some(host) = crate::runtime::plugins::plugin_host() {
-                                                                    let outbound_pkts = host.mirror_cast.drain_outbound_for(&dev_id);
-                                                                    if !outbound_pkts.is_empty() {
-                                                                        for out_pkt in outbound_pkts {
-                                                                            if let Ok(w) = crate::continuity::channel_rpc::wrap_packet_bytes(&out_pkt) {
-                                                                                if let Ok(frags) = crate::continuity::channel_rpc::encode_encrypted_fragments_with_cipher(
-                                                                                    &w,
-                                                                                    &channel_cipher,
-                                                                                    crate::continuity::channel_rpc::CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-                                                                                ) {
-                                                                                    for frag in frags {
-                                                                                        // `send_message` 内部已立即调用 `ikcp_flush` 将数据报推入网卡，
-                                                                                        // 此处不再逐包停等对端 Wi-Fi ACK，避免拖拽事件出现 RTT 级阻塞。
-                                                                                        let _ = sock.send_message(&frag);
-                                                                                    }
-                                                                                }
-                                                                            }
-                                                                        }
-                                                                        if sock.pending_send_segments() > crate::continuity::wire::kcp::XIAOMI_KCP_STREAM_HIGH_WATERMARK {
-                                                                            let _ = sock.wait_send_below(
-                                                                                crate::continuity::wire::kcp::XIAOMI_KCP_STREAM_HIGH_WATERMARK,
-                                                                                std::time::Duration::from_millis(10),
-                                                                            );
-                                                                        }
-                                                                    }
-                                                                }
-                                                                if let Ok(pkt) = crate::continuity::channel_rpc::receive_encrypted_business_packet_with_cipher(
-                                                                    &mut sock,
-                                                                    &channel_cipher,
-                                                                    fallback_cipher.as_ref(),
-                                                                    std::time::Duration::from_millis(2),
-                                                                ) {
-                                                                    let inner = crate::continuity::channel_rpc::unwrap_packet_bytes(&pkt)
-                                                                        .unwrap_or(&pkt);
-                                                                    let replies = crate::runtime::plugins::dispatch_plugin_payload(
-                                                                        "cast",
-                                                                        &dev_id,
-                                                                        inner,
-                                                                    );
-                                                                    for reply in replies {
-                                                                        if let Ok(w) = crate::continuity::channel_rpc::wrap_packet_bytes(&reply) {
-                                                                            if let Ok(frags) = crate::continuity::channel_rpc::encode_encrypted_fragments_with_cipher(
-                                                                                &w,
-                                                                                &channel_cipher,
-                                                                                crate::continuity::channel_rpc::CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-                                                                            ) {
-                                                                                for frag in frags {
-                                                                                    let _ = sock.send_message(&frag);
-                                                                                }
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                }
-                                                                if let Some(host) = crate::runtime::plugins::plugin_host() {
-                                                                    if host.cast.is_stop_requested_for(&dev_id)
-                                                                        || matches!(
-                                                                            host.cast.current_state_for(&dev_id),
-                                                                            crate::services::mirror::session::CastSessionState::Terminated
-                                                                        )
-                                                                    {
-                                                                        break;
-                                                                    }
-                                                                }
-                                                            }
-                                                        } else if is_distributed_file_rpc {
-                                                            let canonical_id = crate::services::remote_file::RemoteFileService::canonical_device_id(&dev_id);
-                                                            std::thread::sleep(std::time::Duration::from_millis(450));
-                                                            if let Some(host) = crate::runtime::plugins::plugin_host() {
-                                                                host.remote_file.register_peer(&canonical_id, "", &peer_ip.to_string());
-                                                                for boot_pkt in host.remote_file.build_session_bootstrap_rpcs() {
-                                                                    if let Ok(w) = crate::continuity::channel_rpc::wrap_packet_bytes(&boot_pkt) {
-                                                                        if let Ok(frags) = crate::continuity::channel_rpc::encode_encrypted_fragments(
-                                                                            &w,
-                                                                            &channel.transport_key(),
-                                                                            crate::continuity::channel_rpc::CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-                                                                        ) {
-                                                                            for frag in frags {
-                                                                                let _ = sock.send_message(&frag);
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                }
-                                                                let _ = sock.wait_send_drained(std::time::Duration::from_secs(2));
-                                                            }
-                                                            let start_time = std::time::Instant::now();
-                                                            while start_time.elapsed() < std::time::Duration::from_secs(600) {
-                                                                if let Some(host) = crate::runtime::plugins::plugin_host() {
-                                                                    for out_rpc in host.remote_file.drain_outbound_rpc(&canonical_id) {
-                                                                        if let Ok(w) = crate::continuity::channel_rpc::wrap_packet_bytes(&out_rpc) {
-                                                                            if let Ok(frags) = crate::continuity::channel_rpc::encode_encrypted_fragments(
-                                                                                &w,
-                                                                                &channel.transport_key(),
-                                                                                crate::continuity::channel_rpc::CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-                                                                            ) {
-                                                                                for frag in frags {
-                                                                                    let _ = sock.send_message(&frag);
-                                                                                }
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                    let _ = sock.wait_send_drained(std::time::Duration::from_millis(50));
-                                                                }
-                                                                if let Ok(pkt) = crate::continuity::channel_rpc::receive_encrypted_business_packet_with_fallback(
-                                                                    &mut sock,
-                                                                    &channel.transport_key(),
-                                                                    user_secret_key.as_ref(),
-                                                                    std::time::Duration::from_millis(120),
-                                                                ) {
-                                                                    let inner = crate::continuity::channel_rpc::unwrap_packet_bytes(&pkt)
-                                                                        .unwrap_or(&pkt);
-                                                                    let replies = crate::runtime::plugins::dispatch_plugin_payload(
-                                                                        "DistributedFile",
-                                                                        &canonical_id,
-                                                                        inner,
-                                                                    );
-                                                                    for reply in replies {
-                                                                        if let Ok(w) = crate::continuity::channel_rpc::wrap_packet_bytes(&reply) {
-                                                                            if let Ok(frags) = crate::continuity::channel_rpc::encode_encrypted_fragments(
-                                                                                &w,
-                                                                                &channel.transport_key(),
-                                                                                crate::continuity::channel_rpc::CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-                                                                            ) {
-                                                                                for frag in frags {
-                                                                                    let _ = sock.send_message(&frag);
-                                                                                }
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                    let _ = sock.wait_send_drained(std::time::Duration::from_millis(200));
-                                                                }
-                                                            }
-                                                        } else if is_distributed_file_data {
-                                                            let canonical_id = crate::services::remote_file::RemoteFileService::canonical_device_id(&dev_id);
-                                                            let start_time = std::time::Instant::now();
-                                                            while start_time.elapsed() < std::time::Duration::from_secs(600) {
-                                                                if let Ok(pkt) = crate::continuity::channel_rpc::receive_encrypted_business_packet_with_fallback(
-                                                                    &mut sock,
-                                                                    &channel.transport_key(),
-                                                                    user_secret_key.as_ref(),
-                                                                    std::time::Duration::from_millis(200),
-                                                                ) {
-                                                                    if let Ok(meta) = crate::continuity::channel_rpc::parse_distributed_file_packet_metadata(&pkt) {
-                                                                        let _ = crate::continuity::channel_rpc::send_encrypted_packet(
-                                                                            &mut sock,
-                                                                            &channel.transport_key(),
-                                                                            &crate::continuity::channel_rpc::wrap_file_stream_state(meta.packet_id, 2, 0xffff),
-                                                                        );
-                                                                        if let Ok(file_bytes) = crate::continuity::channel_rpc::receive_distributed_file_stream(
-                                                                            &mut sock,
-                                                                            &channel.transport_key(),
-                                                                            meta.packet_id,
-                                                                            meta.content_len,
-                                                                        ) {
-                                                                            let tag_or_type = if !meta.tag.is_empty() {
-                                                                                meta.tag.as_str()
-                                                                            } else {
-                                                                                meta.content_type.as_str()
-                                                                            };
-                                                                            if let Some(host) = crate::runtime::plugins::plugin_host() {
-                                                                                host.remote_file.handle_data_channel_packet(
-                                                                                    &canonical_id,
-                                                                                    tag_or_type,
-                                                                                    &file_bytes,
-                                                                                );
-                                                                            }
-                                                                        }
-                                                                    } else {
-                                                                        let inner = crate::continuity::channel_rpc::unwrap_packet_bytes(&pkt)
-                                                                            .unwrap_or(&pkt);
-                                                                        if let Some(host) = crate::runtime::plugins::plugin_host() {
-                                                                            host.remote_file.handle_data_channel_packet(
-                                                                                &canonical_id,
-                                                                                "",
-                                                                                inner,
-                                                                            );
-                                                                        }
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    done.store(true, std::sync::atomic::Ordering::Release);
-                })
-                .ok();
-            self.phase = ClientClipboardRoutePhase::ChannelOpenConsumed;
-            return Ok(());
-        }
-
-        spawn_reverse_clipboard_receiver(
-            "xiaomi-inbound-clipboard-receiver",
-            self.channel.clone(),
-            self.peer_ip,
+        self.state.consume_channel_open(
             plaintext,
-            self.target.clone(),
-            self.data_dir.clone(),
-            self.source_device_id.clone(),
-            self.source_device_name.clone(),
-            self.source_device_type.clone(),
-            Arc::clone(&self.transfer_done),
-        )?;
-        self.phase = ClientClipboardRoutePhase::ChannelOpenConsumed;
-        Ok(())
+            "xiaomi-inbound-shared-channel",
+            "入站子路由",
+            "xiaomi-inbound-clipboard-receiver",
+            bindings,
+        )
     }
 }

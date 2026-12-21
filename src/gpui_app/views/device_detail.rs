@@ -1,21 +1,28 @@
-use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px};
-
-use crate::gpui_app::backend::ClipboardItemView;
-use crate::gpui_app::components::{
-    ButtonSize, ButtonVariant, ui_button, ui_kv_row,
+use gpui::{
+    Context, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div, prelude::*, px,
 };
-use crate::gpui_app::theme::ThemePalette;
-use crate::gpui_app::workspace::{InterconnectWorkspace, device_model_image_sized, scroll_view};
 
-impl InterconnectWorkspace {
+use super::InterconnectView;
+use crate::gpui_app::assets::device_model_image_sized;
+use crate::gpui_app::backend::ClipboardItemView;
+use crate::gpui_app::components::render_clipboard_row;
+use crate::gpui_app::components::scroll_view;
+use crate::gpui_app::components::{ButtonSize, ButtonVariant, ui_button};
+use crate::gpui_app::theme::ThemePalette;
+use crate::gpui_app::views::page::PageEvent;
+use crate::gpui_app::workspace::SidebarNavItem;
+
+impl InterconnectView {
     pub(crate) fn render_device_detail_subpage(
         &self,
         device_id: &str,
         palette: ThemePalette,
+        window_width: f32,
+        scale_factor: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let Some(device) = self
-            .snapshot
+            .snapshot(cx)
             .devices
             .iter()
             .find(|d| d.id == device_id)
@@ -40,25 +47,24 @@ impl InterconnectWorkspace {
         let dev_name_hotspot = device.name.clone();
         let dev_id_recent = device.id.clone();
         let dev_name_recent = device.name.clone();
-        let is_ringing_this = self.snapshot.ringfind_active
-            && self.ringing_device_id.as_deref() == Some(device.id.as_str());
-        let is_mirroring_this = self.is_device_mirroring(&device.id, &device.ip_addresses);
-        let hotspot_state = self.snapshot.hotspot_for_device(&device.id).cloned();
+        let is_ringing_this = self.snapshot(cx).ringfind_active
+            && self.runtime.read(cx).ringing_device_id() == Some(device.id.as_str());
+        let is_mirroring_this = self.is_device_mirroring(&device.id, &device.ip_addresses, cx);
+        let hotspot_state = self.snapshot(cx).hotspot_for_device(&device.id).cloned();
         let is_hotspot_active = hotspot_state
             .as_ref()
             .is_some_and(|h| h.is_active_or_opening())
-            || self.hotspot_target_device_id.as_deref() == Some(device.id.as_str());
-        let recent_apps = self.snapshot.recent_apps_for_device(&device.id);
+            || self.runtime.read(cx).hotspot_target_device_id() == Some(device.id.as_str());
+        let recent_apps = self.snapshot(cx).recent_apps_for_device(&device.id);
         let recent_apps_loading = self.recent_apps_loading;
         let mirror_frames = self
-            .snapshot
+            .snapshot(cx)
             .mirror_frames_for_device(&device.id, &device.ip_addresses);
         let mirror_audio_on_pc = self
-            .snapshot
+            .snapshot(cx)
             .mirror_audio_for_device(&device.id, &device.ip_addresses);
-        let scale_factor = self.window_scale_factor;
         let device_history: Vec<ClipboardItemView> = self
-            .snapshot
+            .snapshot(cx)
             .history
             .iter()
             .filter(|item| {
@@ -78,19 +84,30 @@ impl InterconnectWorkspace {
             .cloned()
             .collect();
 
+        let total_device_history = device_history.len();
+        let device_history_top: Vec<ClipboardItemView> =
+            device_history.into_iter().take(5).collect();
+
         let ip_display = if device.ip_addresses.is_empty() {
             "蓝牙连接".to_string()
         } else {
             device.ip_addresses.join(", ")
         };
 
-        let compact = self.window_width < 880.0;
+        let compact = window_width < 880.0;
         let model_lbl = device
             .model_display_label()
             .unwrap_or_else(|| device.category_label().to_string());
         let hero_meta = match device.screen_state_label() {
-            Some((scr_lbl, _)) => format!("{model_lbl}  ·  {}  ·  {scr_lbl}", device.channel_label()),
+            Some((scr_lbl, _)) => {
+                format!("{model_lbl}  ·  {}  ·  {scr_lbl}", device.channel_label())
+            }
             None => format!("{model_lbl}  ·  {}", device.channel_label()),
+        };
+        let network_line = if device.ssid.is_empty() {
+            ip_display
+        } else {
+            format!("{}  ·  {}", device.ssid, ip_display)
         };
 
         scroll_view(
@@ -170,6 +187,14 @@ impl InterconnectWorkspace {
                                                         .text_color(palette.text_secondary)
                                                         .child(hero_meta),
                                                 ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .text_color(palette.text_muted)
+                                                .child(network_line),
                                         ),
                                 ),
                         )
@@ -238,11 +263,9 @@ impl InterconnectWorkspace {
                                         ButtonSize::Sm,
                                         palette,
                                     )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.selected_mishare_device_id =
-                                            Some(dev_id_send.clone());
-                                        this.pick_and_send_files(Some(dev_id_send.clone()), cx);
-                                    })),
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(PageEvent::SendFiles(Some(dev_id_send.clone())));
+})),
                                 )
                                 .child(
                                     ui_button(
@@ -252,12 +275,9 @@ impl InterconnectWorkspace {
                                         ButtonSize::Sm,
                                         palette,
                                     )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_remote_files_for_device(
-                                            dev_id_files.clone(),
-                                            cx,
-                                        );
-                                    })),
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(PageEvent::OpenRemoteFiles(dev_id_files.clone()));
+})),
                                 )
                                 .child(
                                     ui_button(
@@ -290,30 +310,30 @@ impl InterconnectWorkspace {
                     el.child(
                         div()
                             .w_full()
-                            .px_5()
-                            .py_3p5()
+                            .px_4()
+                            .py_2p5()
                             .rounded(px(10.0))
                             .bg(palette.surface)
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap_4()
+                            .gap_3()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_2p5()
+                                    .gap_2()
                                     .child(
                                         div()
-                                            .w(px(8.0))
-                                            .h(px(8.0))
+                                            .w(px(7.0))
+                                            .h(px(7.0))
                                             .rounded_full()
                                             .bg(palette.connected),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(13.0))
-                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(palette.text_primary)
                                             .child(if mirror_frames > 0 {
                                                 "正在投屏".to_string()
@@ -326,20 +346,20 @@ impl InterconnectWorkspace {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
+                                    .gap_1p5()
                                     .child({
                                         let dev_id_nav = device.id.clone();
                                         ui_button(
                                             "mirror-nav-back-btn",
                                             "返回",
                                             ButtonVariant::Subtle,
-                                            ButtonSize::Md,
+                                            ButtonSize::Sm,
                                             palette,
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.send_mirror_nav_command(
                                                 dev_id_nav.clone(),
-                                                crate::services::mirror::protocol::command_type::BACK,
+                                                crate::gpui_app::backend::MirrorNavigation::Back,
                                                 "返回",
                                                 cx,
                                             );
@@ -351,13 +371,13 @@ impl InterconnectWorkspace {
                                             "mirror-nav-home-btn",
                                             "桌面",
                                             ButtonVariant::Subtle,
-                                            ButtonSize::Md,
+                                            ButtonSize::Sm,
                                             palette,
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.send_mirror_nav_command(
                                                 dev_id_nav.clone(),
-                                                crate::services::mirror::protocol::command_type::HOME,
+                                                crate::gpui_app::backend::MirrorNavigation::Home,
                                                 "桌面",
                                                 cx,
                                             );
@@ -369,13 +389,13 @@ impl InterconnectWorkspace {
                                             "mirror-nav-menu-btn",
                                             "多任务",
                                             ButtonVariant::Subtle,
-                                            ButtonSize::Md,
+                                            ButtonSize::Sm,
                                             palette,
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.send_mirror_nav_command(
                                                 dev_id_nav.clone(),
-                                                crate::services::mirror::protocol::command_type::MENU,
+                                                crate::gpui_app::backend::MirrorNavigation::Recents,
                                                 "多任务",
                                                 cx,
                                             );
@@ -396,7 +416,7 @@ impl InterconnectWorkspace {
                                             } else {
                                                 ButtonVariant::Subtle
                                             },
-                                            ButtonSize::Md,
+                                            ButtonSize::Sm,
                                             palette,
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -413,7 +433,7 @@ impl InterconnectWorkspace {
                                             "mirror-idr-btn",
                                             "刷新画面",
                                             ButtonVariant::AccentTint,
-                                            ButtonSize::Md,
+                                            ButtonSize::Sm,
                                             palette,
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -423,7 +443,7 @@ impl InterconnectWorkspace {
                             ),
                     )
                 })
-                // 手机个人热点状态卡片（开启中 / 已就绪 / 含 SSID 与密码信息时展示）
+                // 手机个人热点状态卡片（紧凑两行展示）
                 .when(
                     is_hotspot_active
                         || hotspot_state
@@ -445,16 +465,34 @@ impl InterconnectWorkspace {
                         } else {
                             palette.warning
                         };
+                        let mut parts = Vec::new();
+                        if !hs.ssid.is_empty() {
+                            parts.push(format!("SSID: {}", hs.ssid));
+                        }
+                        if !hs.password.is_empty() {
+                            parts.push(format!("密码: {}", hs.password));
+                        }
+                        if let Some(band) = hs.band_label() {
+                            parts.push(band.to_string());
+                        }
+                        if let Some(bat) = hs.battery {
+                            parts.push(format!("电量 {bat}%"));
+                        }
+                        if let Some(count) = hs.linked_device_numbers {
+                            parts.push(format!("已连 {count} 台"));
+                        }
+                        let detail_line = parts.join("  ·  ");
                         let pwd_copy = hs.password.clone();
                         el.child(
                             div()
                                 .w_full()
-                                .p_4()
+                                .px_4()
+                                .py_3()
                                 .rounded(px(10.0))
                                 .bg(palette.surface)
                                 .flex()
                                 .flex_col()
-                                .gap_3()
+                                .gap_1p5()
                                 .child(
                                     div()
                                         .w_full()
@@ -465,18 +503,18 @@ impl InterconnectWorkspace {
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap_2p5()
+                                                .gap_2()
                                                 .child(
                                                     div()
-                                                        .w(px(8.0))
-                                                        .h(px(8.0))
+                                                        .w(px(7.0))
+                                                        .h(px(7.0))
                                                         .rounded_full()
                                                         .bg(dot_color),
                                                 )
                                                 .child(
                                                     div()
                                                         .text_size(px(13.0))
-                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
                                                         .text_color(palette.text_primary)
                                                         .child(status_text),
                                                 ),
@@ -485,9 +523,9 @@ impl InterconnectWorkspace {
                                             hdr.child(
                                                 ui_button(
                                                     "hotspot-copy-pwd-btn",
-                                                    "复制热点密码",
+                                                    "复制密码",
                                                     ButtonVariant::Subtle,
-                                                    ButtonSize::Md,
+                                                    ButtonSize::Sm,
                                                     palette,
                                                 )
                                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -500,55 +538,20 @@ impl InterconnectWorkspace {
                                             )
                                         }),
                                 )
-                                .when(!hs.ssid.is_empty(), |card| {
-                                    card.child(self.render_kv_row(
-                                        "热点名称 (SSID)",
-                                        &hs.ssid,
-                                        palette,
-                                        hs.password.is_empty()
-                                            && hs.band_label().is_none()
-                                            && hs.battery.is_none()
-                                            && hs.linked_device_numbers.is_none(),
-                                    ))
-                                })
-                                .when(!hs.password.is_empty(), |card| {
-                                    card.child(self.render_kv_row(
-                                        "热点密码",
-                                        &hs.password,
-                                        palette,
-                                        hs.band_label().is_none()
-                                            && hs.battery.is_none()
-                                            && hs.linked_device_numbers.is_none(),
-                                    ))
-                                })
-                                .when_some(hs.band_label(), |card, band| {
-                                    card.child(self.render_kv_row(
-                                        "热点频段",
-                                        band,
-                                        palette,
-                                        hs.battery.is_none() && hs.linked_device_numbers.is_none(),
-                                    ))
-                                })
-                                .when_some(hs.battery, |card, bat| {
-                                    card.child(self.render_kv_row(
-                                        "手机电量",
-                                        &format!("{bat}%"),
-                                        palette,
-                                        hs.linked_device_numbers.is_none(),
-                                    ))
-                                })
-                                .when_some(hs.linked_device_numbers, |card, count| {
-                                    card.child(self.render_kv_row(
-                                        "已连接设备",
-                                        &format!("{count} 台"),
-                                        palette,
-                                        true,
-                                    ))
+                                .when(!detail_line.is_empty(), |card| {
+                                    card.child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_size(px(12.0))
+                                            .text_color(palette.text_secondary)
+                                            .child(detail_line),
+                                    )
                                 }),
                         )
                     },
                 )
-                // 手机最近应用与独立窗口投屏卡片
+                // 手机最近应用（单行可点击胶囊直达启动）
                 .child(
                     div()
                         .w_full()
@@ -557,7 +560,7 @@ impl InterconnectWorkspace {
                         .bg(palette.surface)
                         .flex()
                         .flex_col()
-                        .gap_3()
+                        .gap_2p5()
                         .child(
                             div()
                                 .w_full()
@@ -614,90 +617,68 @@ impl InterconnectWorkspace {
                                         let label_toast = label.clone();
                                         let dev_id_open = dev_id_open_base.clone();
                                         div()
+                                            .id(("dev-detail-open-recent-app-btn", idx))
                                             .px_3()
-                                            .py_2()
+                                            .py_1p5()
                                             .rounded(px(8.0))
                                             .bg(palette.surface_subtle)
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_3()
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.0))
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(palette.text_primary)
-                                                    .child(label),
-                                            )
-                                            .child(
-                                                ui_button(
-                                                    ("dev-detail-open-recent-app-btn", idx),
-                                                    "打开",
-                                                    ButtonVariant::AccentTint,
-                                                    ButtonSize::Sm,
-                                                    palette,
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.launch_recent_app(
-                                                        dev_id_open.clone(),
-                                                        pkg.clone(),
-                                                        label_toast.clone(),
-                                                        cx,
-                                                    );
-                                                })),
-                                            )
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                s.bg(palette.accent_bg).text_color(palette.accent)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.launch_recent_app(
+                                                    dev_id_open.clone(),
+                                                    pkg.clone(),
+                                                    label_toast.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .text_size(px(12.5))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(palette.text_primary)
+                                            .child(label)
                                     })),
                             )
                         }),
                 )
-                // 连接参数详情卡片
-                .child(
-                    div()
-                        .w_full()
-                        .px_4()
-                        .py_3()
-                        .rounded(px(12.0))
-                        .bg(palette.surface)
-                        .flex()
-                        .flex_col()
-                        .when(!device.ssid.is_empty(), |el| {
-                            el.child(self.render_kv_row("Wi-Fi", &device.ssid, palette, false))
-                        })
-                        .child(self.render_kv_row("网络地址", &ip_display, palette, false))
-                        .child(self.render_kv_row(
-                            "通道状态",
-                            if connected { "已连接" } else { "连接中" },
-                            palette,
-                            true,
-                        )),
-                )
-                .when(!device_history.is_empty(), |el| {
+                .when(!device_history_top.is_empty(), |el| {
                     el.child(
                         div()
                             .w_full()
-                            .pt_2()
-                            .text_size(px(13.0))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(palette.text_secondary)
-                            .child("剪贴板记录"),
+                            .pt_1()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(palette.text_secondary)
+                                    .child("最近剪贴板"),
+                            )
+                            .when(total_device_history > 5, |row| {
+                                row.child(
+                                    ui_button(
+                                        "dev-detail-all-clip-btn",
+                                        "全部",
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::Sm,
+                                        palette,
+                                    )
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(PageEvent::Navigate(SidebarNavItem::Clipboard));
+})),
+                                )
+                            }),
                     )
                 })
                 .children(
-                    device_history
+                    device_history_top
                         .into_iter()
-                        .map(|item| self.render_resources_clipboard_row(item, palette, cx)),
+                        .map(|item| render_clipboard_row(item, palette, cx, |_, item, cx| cx.emit(PageEvent::CopyClipboard(item)), |_, id, cx| cx.emit(PageEvent::ToggleClipboardFavorite(id)), |_, item, cx| cx.emit(PageEvent::OpenItemDetail(item)))),
                 ),
         )
         .into_any_element()
-    }
-
-    pub(crate) fn render_kv_row(
-        &self,
-        label: &str,
-        value: &str,
-        palette: ThemePalette,
-        last: bool,
-    ) -> impl IntoElement {
-        ui_kv_row(label, value, palette, last)
     }
 }

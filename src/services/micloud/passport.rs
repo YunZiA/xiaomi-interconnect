@@ -1,66 +1,19 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use reqwest::header::{COOKIE, HeaderMap, LOCATION, SET_COOKIE, USER_AGENT};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::continuity::identity::account::client_sign;
 
-fn saved_login_json_path() -> PathBuf {
-    crate::paths::default_data_directory()
-        .join("xiaomi")
-        .join("saved_login.json")
-}
+#[path = "saved_login.rs"]
+mod saved_login;
+pub use saved_login::{load_saved_login_credentials, load_saved_login_metadata, migrate_saved_login, save_login_credentials};
 
-pub fn load_saved_login_credentials() -> (String, String, bool) {
-    let path = saved_login_json_path();
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return (String::new(), String::new(), true);
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return (String::new(), String::new(), true);
-    };
-    let account = val
-        .get("account")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let remember = val.get("remember").and_then(Value::as_bool).unwrap_or(true);
-    let password = if remember {
-        val.get("password")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned()
-    } else {
-        String::new()
-    };
-    (account, password, remember)
-}
-
-pub fn save_login_credentials(account: &str, password: &str, remember: bool) {
-    let path = saved_login_json_path();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let payload = json!({
-        "account": account,
-        "password": if remember { password } else { "" },
-        "remember": remember,
-    });
-    if let Ok(text) = serde_json::to_string(&payload) {
-        let _ = fs::write(&path, text);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-        }
-    }
-}
-
-/// Pure Rust RFC 1321 MD5 implementation for Xiaomi Passport `serviceLoginAuth2` password hashing.
+/// 纯 Rust 实现的 RFC 1321 MD5，用于小米账号 `serviceLoginAuth2` 登录密码哈希。
 fn md5_hex_upper(input: &[u8]) -> String {
     const S: [u32; 64] = [
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20,
@@ -280,15 +233,15 @@ impl PassportLoginSession {
         account: &str,
         password: &str,
     ) -> anyhow::Result<LoginStepOutcome> {
-        crate::runtime::async_rt::block_on_borrowed(self.login_async(account, password))
+        crate::host::async_rt::block_on_borrowed(self.login_async(account, password))
     }
 
     pub fn send_code_blocking(&mut self) -> anyhow::Result<LoginStepOutcome> {
-        crate::runtime::async_rt::block_on_borrowed(self.send_code_async())
+        crate::host::async_rt::block_on_borrowed(self.send_code_async())
     }
 
     pub fn verify_code_blocking(&mut self, code: &str) -> anyhow::Result<LoginStepOutcome> {
-        crate::runtime::async_rt::block_on_borrowed(self.verify_code_async(code))
+        crate::host::async_rt::block_on_borrowed(self.verify_code_async(code))
     }
 
     async fn build_client() -> anyhow::Result<reqwest::Client> {
@@ -635,21 +588,16 @@ pub struct CloudSidToken {
     pub expires_at_ms: u64,
 }
 
-static CLOUD_SID_CACHE: std::sync::Mutex<BTreeMap<(String, String), CloudSidToken>> =
+static CLOUD_SID_CACHE: std::sync::Mutex<BTreeMap<(PathBuf, String, String), CloudSidToken>> =
     std::sync::Mutex::new(BTreeMap::new());
 
-fn cloud_tokens_cache_path(user_id: &str) -> PathBuf {
-    crate::paths::default_data_directory()
+fn cloud_tokens_cache_path(data_dir: &Path, user_id: &str) -> PathBuf {
+    data_dir
         .join("xiaomi")
         .join(format!("cloud_tokens_{user_id}.json"))
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+use crate::host::clock::unix_ms as now_ms;
 
 fn is_trusted_xiaomi_sts_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
@@ -658,21 +606,21 @@ fn is_trusted_xiaomi_sts_host(host: &str) -> bool {
         .any(|domain| h == *domain || h.ends_with(&format!(".{domain}")))
 }
 
-pub fn clear_cached_cloud_tokens(user_id: &str) {
+pub fn clear_cached_cloud_tokens(data_dir: &Path, user_id: &str) {
     if let Ok(mut guard) = CLOUD_SID_CACHE.lock() {
-        guard.retain(|(uid, _), _| uid != user_id);
+        guard.retain(|(dir, uid, _), _| dir != data_dir || uid != user_id);
     }
-    let _ = fs::remove_file(cloud_tokens_cache_path(user_id));
+    let _ = fs::remove_file(cloud_tokens_cache_path(data_dir, user_id));
 }
 
-pub fn invalidate_cached_cloud_sid(user_id: &str, sid: &str) {
+pub fn invalidate_cached_cloud_sid(data_dir: &Path, user_id: &str, sid: &str) {
     if let Ok(mut guard) = CLOUD_SID_CACHE.lock() {
-        guard.remove(&(user_id.to_owned(), sid.to_owned()));
+        guard.remove(&(data_dir.to_path_buf(), user_id.to_string(), sid.to_string()));
     }
 }
 
-fn load_disk_cached_cloud_sid(user_id: &str, sid: &str) -> Option<CloudSidToken> {
-    let raw = fs::read_to_string(cloud_tokens_cache_path(user_id)).ok()?;
+fn load_disk_cached_cloud_sid(data_dir: &Path, user_id: &str, sid: &str) -> Option<CloudSidToken> {
+    let raw = fs::read_to_string(cloud_tokens_cache_path(data_dir, user_id)).ok()?;
     let map: BTreeMap<String, CloudSidToken> = serde_json::from_str(&raw).ok()?;
     let tok = map.get(sid)?.clone();
     if tok.expires_at_ms > now_ms() && !tok.service_token.is_empty() {
@@ -682,8 +630,8 @@ fn load_disk_cached_cloud_sid(user_id: &str, sid: &str) -> Option<CloudSidToken>
     }
 }
 
-fn save_disk_cached_cloud_sid(token: &CloudSidToken) {
-    let path = cloud_tokens_cache_path(&token.user_id);
+fn save_disk_cached_cloud_sid(data_dir: &Path, token: &CloudSidToken) {
+    let path = cloud_tokens_cache_path(data_dir, &token.user_id);
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -693,26 +641,35 @@ fn save_disk_cached_cloud_sid(token: &CloudSidToken) {
         .unwrap_or_default();
     map.insert(token.sid.clone(), token.clone());
     if let Ok(text) = serde_json::to_string(&map) {
-        let _ = fs::write(&path, text);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-        }
+        let _ = crate::host::atomic_file::write(&path, text.as_bytes());
     }
 }
 
+/// 单次账号会话的缓存写入门禁；宿主实现账号切换与写入的串行化。
+pub(crate) type CacheWriteGate = std::sync::Arc<dyn Fn(&mut dyn FnMut()) -> bool + Send + Sync>;
+
+fn guarded_cache_write(gate: Option<&CacheWriteGate>, write: impl FnOnce()) -> anyhow::Result<()> {
+    if let Some(gate) = gate {
+        let mut write = Some(write);
+        anyhow::ensure!(gate(&mut || { if let Some(write) = write.take() { write(); } }), "小米云账号会话已变化");
+    } else { write(); }
+    Ok(())
+}
+
 pub async fn exchange_pass_token_for_sid_async(
+    data_dir: &Path,
     user_id: &str,
     pass_token: &str,
     initial_c_user_id: &str,
     sid: &str,
     force_refresh: bool,
+    cache_gate: Option<&CacheWriteGate>,
 ) -> anyhow::Result<CloudSidToken> {
+    guarded_cache_write(cache_gate, || {})?;
     if user_id.trim().is_empty() || pass_token.trim().is_empty() {
         bail!("当前登录态缺少 passToken，请重新登录小米账号以启用云服务");
     }
-    let key = (user_id.to_owned(), sid.to_owned());
+    let key = (data_dir.to_path_buf(), user_id.to_string(), sid.to_string());
     if !force_refresh {
         if let Ok(guard) = CLOUD_SID_CACHE.lock() {
             if let Some(cached) = guard.get(&key) {
@@ -721,10 +678,13 @@ pub async fn exchange_pass_token_for_sid_async(
                 }
             }
         }
-        if let Some(disk_tok) = load_disk_cached_cloud_sid(user_id, sid) {
-            if let Ok(mut guard) = CLOUD_SID_CACHE.lock() {
-                guard.insert(key, disk_tok.clone());
-            }
+        if let Some(disk_tok) = load_disk_cached_cloud_sid(data_dir, user_id, sid) {
+            let write = || {
+                if let Ok(mut guard) = CLOUD_SID_CACHE.lock() {
+                    guard.insert(key, disk_tok.clone());
+                }
+            };
+            guarded_cache_write(cache_gate, write)?;
             return Ok(disk_tok);
         }
     }
@@ -894,9 +854,12 @@ pub async fn exchange_pass_token_for_sid_async(
         ssecurity,
         expires_at_ms: now_ms() + 6 * 3600 * 1000,
     };
-    if let Ok(mut guard) = CLOUD_SID_CACHE.lock() {
-        guard.insert(key, token.clone());
-    }
-    save_disk_cached_cloud_sid(&token);
+    let write = || {
+        if let Ok(mut guard) = CLOUD_SID_CACHE.lock() {
+            guard.insert(key, token.clone());
+        }
+        save_disk_cached_cloud_sid(data_dir, &token);
+    };
+    guarded_cache_write(cache_gate, write)?;
     Ok(token)
 }

@@ -1,6 +1,13 @@
-//! 组件级色彩访问器与排版字阶常量。
+//! 组件级色彩访问器、全局布局尺寸常量与排版字阶常量。
 
 use crate::gpui_app::theme::ThemePalette;
+
+/// 左侧主导航栏宽度（`196px`）。
+pub const SIDEBAR_WIDTH_PX: f32 = 196.0;
+/// 全局单层顶部栏高度（`44px`）。
+pub const HEADER_HEIGHT_PX: f32 = 44.0;
+/// 右上角三枚悬浮窗口控制键的安全右侧边距（`112px`）。
+pub const WIN_CONTROLS_SAFE_RIGHT_PX: f32 = 112.0;
 
 /// 辅助说明 / 徽章字号（11px）。
 pub const FONT_XS: f32 = 11.0;
@@ -19,10 +26,6 @@ pub fn row_divider_color(palette: ThemePalette) -> gpui::Hsla {
 
 pub fn accent_tint_bg(palette: ThemePalette) -> gpui::Hsla {
     palette.accent_bg
-}
-
-pub fn channel_badge_bg(palette: ThemePalette) -> gpui::Hsla {
-    palette.channel_badge_bg
 }
 
 pub fn subtle_button_bg(palette: ThemePalette) -> gpui::Hsla {

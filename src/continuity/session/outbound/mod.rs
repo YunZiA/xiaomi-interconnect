@@ -1,17 +1,13 @@
-//! Same-account Xiaomi realtime outbound session manager.
+//! 同账号小米实时出站会话管理器。
 //!
-//! Discovers non-PC Xiaomi Lyra peers, keeps an authenticated KCP/MessageCenter
-//! session alive per device, and publishes local clipboard updates over the
-//! `universalClipboard` logical channel. `probe_main` additionally drives a
-//! one-shot AccountPair/DeviceAuth verification run for protocol research.
-//! Diagnostics stay privacy-safe: no account identifiers, device ids,
-//! addresses, certificates, key material, packet bytes, device names, or
-//! clipboard contents are printed.
+//! 发现同账号小米手机和平板，为每台设备保持经过认证的 KCP/MessageCenter
+//! 会话，并通过 `universalClipboard` 逻辑通道发布剪贴板更新。`probe_main`
+//! 另外提供单次 AccountPair/DeviceAuth 协议验证。诊断不得输出账号或设备标识、
+//! 地址、证书、密钥、原始报文、设备名或剪贴板正文。
 
-use crate::runtime::service_bus::{
-    claim_remote_clipboard_fetch, emit_xiaomi_clipboard_event,
-    emit_xiaomi_clipboard_file_start_event, emit_xiaomi_service_diagnostic,
-    emit_xiaomi_service_state, XiaomiClipboardCommand, XiaomiServiceCommandBus,
+use crate::continuity::session::bindings::*;
+use crate::continuity::session::service_events::{
+    XiaomiServiceCommand, XiaomiServiceCommandBus,
     XiaomiServiceConnectionGuard, XiaomiServiceConnectionTracker
 };
 use crate::{
@@ -28,8 +24,9 @@ use crate::{
             trusted_auth::TrustedPeerCredential,
         },
         channel_rpc::{
-            OutboundClipboardHistory, UniversalClipboardChannelClient,
-            UniversalClipboardChannelServer,
+            ChannelRpcClient,
+            ChannelRpcServer,
+            ClipboardTopicAction,
         },
         discovery::{lan_ip as lan_address, mdns as discovery},
         identity::{
@@ -44,7 +41,6 @@ use crate::{
                 decode_connected_payload, decode_connected_payload_v2,
                 decode_connected_raw_payload_v2, decode_protocol_logical_frame,
                 decode_typed_module_payload, encode_connected_module_payload_v2,
-                encode_connected_payload, encode_connected_payload_v2,
                 encode_protocol_miconnect_frame, encode_typed_module_payload, PayloadModule,
             },
             netbus_frame::{
@@ -55,10 +51,10 @@ use crate::{
                 decode_logi_conn_inner_frame, decode_miconnect_frame, decode_phys_reuse_payload,
                 decode_phys_reuse_payload_v2, decode_sync_info_embedded_frame,
                 disconnect_inner_frame, encode_logi_conn_inner_frame, logi_conn_inner_frame,
-                phys_conn_frame, request_inner_frame, response_ack_inner_frame,
-                response_inner_frame, sync_info_inner_frame, AuthHandshakeFrame, ConfirmInfoFrame,
+                phys_conn_frame, request_inner_frame,
+                response_inner_frame, sync_info_inner_frame, AuthHandshakeFrame,
                 DeviceInfo, LogiConnDisconnectFrame, LogiConnFrame, LogiConnInnerType,
-                LogiConnRequestFrame, LogiConnResponseAckFrame, LogiConnResponseFrame,
+                LogiConnRequestFrame, LogiConnResponseFrame,
                 LogiConnSyncInfoFrame, NetworkInfo, OptionalBool,
                 PhysConnExtOptions, PhysConnFrameType, PhysConnKeepAliveRequestFrame,
                 PhysConnSyncDeviceInfoRequestFrame, UidFeatureInfo, WifiCapabilites,
@@ -66,23 +62,15 @@ use crate::{
                 TRANS_DATA_TYPE_LOGICAL_PROTOCOL, TRANS_DATA_TYPE_PHYSICAL_PROTOCOL,
             },
             sync_frame::{
-                self, build_adv_key_reply, build_adv_key_sync, build_device_info_reply,
+                build_adv_key_reply, build_adv_key_sync, build_device_info_reply,
                 build_device_info_sync, build_device_offline_notify,
                 parse_adv_key_exchange, parse_device_info_exchange, AdvKeyExchange, DeviceInfoExchange,
-                TrustedDeviceInfoFrame, TrustedGroupInfoFrame, ADV_KEY_LEN, SAME_ACCOUNT_TRUSTED_TYPE,
+                TrustedDeviceInfoFrame, ADV_KEY_LEN,
             },
             trans_packet::{decode_trans_packet, encode_trans_packet},
         },
     },
-    services::clipboard::{
-        message_center::{
-            build_universal_clipboard_sync_frame, parse_universal_clipboard_sync_frame,
-        },
-        topic_payload::{
-            MimeCode, TopicMessage,
-        },
-    },
-    host::config::AppConfig,
+    continuity::sdk::{config::EngineConfig, host_adapter::PublishedDeviceInfo},
 };
 use anyhow::{bail, Context};
 use prost::Message;
@@ -96,7 +84,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
     thread,

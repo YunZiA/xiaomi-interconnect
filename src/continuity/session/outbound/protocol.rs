@@ -12,127 +12,29 @@ pub(super) fn send_protocol_packet(
 }
 
 pub(super) fn linux_master_message_center_request() -> LogiConnRequestFrame {
-    LogiConnRequestFrame {
-        further_confirm: false,
-        service_name: MESSAGE_CENTER_SYNC_SERVICE.to_owned(),
-        // Native ConnectionClassic::StartConnect leaves this empty for a
-        // master. Sending ConfirmInfo(0, 0) advertises a generic slave instead.
-        private_data: Vec::new(),
-        trust_level: SAME_ACCOUNT_TRUST_LEVEL,
-        timeout: LOGICAL_SYNC_TIMEOUT_MS,
-        request_conn_type: WIFI_LAN_MEDIUM_GROUP,
-        field7_enabled: true,
-        options: Vec::new(),
-    }
+    interconnect_core::sdk::protocol::session::shared_routes::master_message_center_request()
 }
 
-pub(super) fn validate_message_center_request(request: &LogiConnRequestFrame) -> Result<(), AttemptFailure> {
-    let service = supported_logical_service(&request.service_name)
-        .ok_or(AttemptFailure::LogicalRouteMismatch)?;
-
-    match service {
-        SupportedLogicalService::MessageCenter => {
-            if request.trust_level != SAME_ACCOUNT_TRUST_LEVEL
-                || request.timeout != LOGICAL_SYNC_TIMEOUT_MS
-                || request.request_conn_type != WIFI_LAN_MEDIUM_GROUP
-                || !request.field7_enabled
-                || !request.options.is_empty()
-                || request.further_confirm
-            {
-                return Err(AttemptFailure::LogicalRouteMismatch);
-            }
-            if !request.private_data.is_empty() {
-                let confirm = ConfirmInfoFrame::decode(request.private_data.as_slice())
-                    .map_err(|_| AttemptFailure::DecodeLogical)?;
-                if confirm.encode_to_vec() != request.private_data
-                    || confirm != ConfirmInfoFrame::generic_local_slave()
-                {
-                    return Err(AttemptFailure::LogicalRouteMismatch);
-                }
-            }
-        }
-        SupportedLogicalService::UniversalClipboard
-        | SupportedLogicalService::DistDatabase
-        | SupportedLogicalService::MiShare
-        | SupportedLogicalService::CrossFileShare
-        | SupportedLogicalService::Plugin => {}
-    }
-    Ok(())
+pub(super) fn validate_message_center_request(
+    request: &LogiConnRequestFrame,
+) -> Result<(), AttemptFailure> {
+    use crate::continuity::session::route_validation::{validate_request, RouteValidationError};
+    validate_request(request, true).map_err(|err| match err {
+        RouteValidationError::Decode => AttemptFailure::DecodeLogical,
+        RouteValidationError::Mismatch => AttemptFailure::LogicalRouteMismatch,
+    })
 }
 
-pub(super) fn supported_logical_service(service_name: &str) -> Option<SupportedLogicalService> {
-    let bare = service_name.rsplit(':').next().unwrap_or(service_name);
-    if matches!(
-        bare,
-        "shared_channel"
-            | "deviceprofile"
-            | "ringfind"
-            | "miMessenger"
-            | "miHandoff"
-            | "notifi_trans"
-            | "NotificationTrans"
-            | "aiAction"
-            | "miplayService"
-            | "cast"
-            | "car-cast"
-            | "LyraAccountApService"
-            | "DistributedFile"
-            | "DistributedFileServer"
-    ) {
-        return Some(SupportedLogicalService::Plugin);
-    }
-    if bare == "DistDatabaseService" || service_name.contains("DistDatabaseService") {
-        return Some(SupportedLogicalService::DistDatabase);
-    }
-    if service_name.contains("universalClipboard") {
-        return Some(SupportedLogicalService::UniversalClipboard);
-    }
-    if service_name.contains("CrossFileShare") {
-        return Some(SupportedLogicalService::CrossFileShare);
-    }
-    if service_name.contains("miLyraShare")
-        || service_name.contains("milyraShare")
-        || service_name.contains("miShare")
-        || service_name.contains("mishare")
-        || service_name.contains("ExpressChannel")
-        || service_name.contains("miOneHopShare")
-        || service_name.contains("pcmanager")
-        || service_name.contains("Transfer")
-        || service_name.contains("Share")
-        || service_name.contains("00270525")
-        || service_name.contains("00370E2E")
-    {
-        return Some(SupportedLogicalService::MiShare);
-    }
-    if service_name.contains("DistDatabaseService") {
-        return Some(SupportedLogicalService::DistDatabase);
-    }
-    match service_name {
-        MESSAGE_CENTER_SYNC_SERVICE => Some(SupportedLogicalService::MessageCenter),
-        UNIVERSAL_CLIPBOARD_CHANNEL_SERVICE | MILINK_UNIVERSAL_CLIPBOARD_CHANNEL_SERVICE => {
-            Some(SupportedLogicalService::UniversalClipboard)
-        }
-        _ => None,
-    }
-}
+pub(super) use crate::continuity::netbus::service::supported_logical_service;
 
 pub(super) fn validate_quick_device_credential(bytes: &[u8]) -> Result<(), AttemptFailure> {
-    if sync_frame::validate_credential_feature_bytes(bytes).is_ok() {
-        return Ok(());
-    }
-    let credential =
-        TrustedGroupInfoFrame::decode(bytes).map_err(|_| AttemptFailure::DecodeLogical)?;
-    if credential.trusted_types & SAME_ACCOUNT_TRUSTED_TYPE == 0
-        || credential.same_account_credential.is_empty()
-    {
-        return Err(AttemptFailure::LogicalRouteMismatch);
-    }
-    if sync_frame::validate_credential_feature_bytes(&credential.same_account_credential).is_err()
-        && credential.encode_to_vec() != bytes
-    {
-        return Err(AttemptFailure::LogicalRouteMismatch);
-    }
-    Ok(())
+    use crate::continuity::session::route_validation::{
+        validate_quick_credential, RouteValidationError,
+    };
+    validate_quick_credential(bytes, true).map_err(|err| match err {
+        RouteValidationError::Decode => AttemptFailure::DecodeLogical,
+        RouteValidationError::Mismatch => AttemptFailure::LogicalRouteMismatch,
+    })
 }
 
 pub(super) fn persist_outbound_device_auth(
@@ -187,20 +89,16 @@ pub(super) fn decode_authenticated_request_with_upgrade(
     ),
     AttemptFailure,
 > {
-    if let Ok(inner) = decode_logi_conn_inner_frame(bytes) {
-        let Some(logi_conn_inner_frame::Frame::Request(request)) = inner.frame else {
-            return Err(AttemptFailure::DecodeLogical);
-        };
-        validate_message_center_request(&request)?;
-        return Ok((request, inner.upgrade));
-    }
-
-    let request = LogiConnRequestFrame::decode(bytes).map_err(|_| AttemptFailure::DecodeLogical)?;
+    let (request, upgrade) = crate::continuity::session::route_validation::decode_request(bytes)
+        .map_err(|_| AttemptFailure::DecodeLogical)?;
     validate_message_center_request(&request)?;
-    Ok((request, None))
+    Ok((request, upgrade))
 }
 
-pub(super) fn connected_payload_destination(trans_data_type: u8, bytes: &[u8]) -> Result<u8, AttemptFailure> {
+pub(super) fn connected_payload_destination(
+    trans_data_type: u8,
+    bytes: &[u8],
+) -> Result<u8, AttemptFailure> {
     match trans_data_type {
         TRANS_DATA_TYPE_LOGICAL_PAYLOAD => decode_phys_reuse_payload(bytes)
             .map(|(destination, _)| destination)
@@ -233,14 +131,16 @@ pub(super) fn next_peer_route_local_id(
 pub(super) fn dispatch_protocol_payload(
     session: &mut XiaomiKcpSession,
     bytes: &[u8],
+    data_dir: &Path,
     account_uid: &str,
     identity: &DeviceIdentity,
     bootstrap: &mut LogicalClientState,
     message_center: &mut Option<MessageCenterRoute>,
     peer_routes: &mut Vec<PeerInitiatedMessageCenterRoute>,
     client_clipboard_routes: &mut Vec<ClientInitiatedClipboardRoute>,
+    route_orchestrator: &mut Box<dyn crate::continuity::session::route_orchestration::RouteOrchestrator>,
     local_device_info: &TrustedDeviceInfoFrame,
-    outbound_clipboards: &OutboundClipboardHistory,
+    bindings: &SessionBindings,
 ) -> Result<(), AttemptFailure> {
     let outer = decode_miconnect_frame(bytes).map_err(|_| AttemptFailure::DecodeLogical)?;
     let logical_frames = outer
@@ -273,6 +173,10 @@ pub(super) fn dispatch_protocol_payload(
             let peer_key_index = bootstrap
                 .peer_key_index
                 .ok_or(AttemptFailure::DecodeLogical)?;
+            let prev_phase = client_clipboard_routes[index].phase;
+            let svc = client_clipboard_routes[index].service_name.clone();
+            let trust_level = client_clipboard_routes[index].trust_level;
+            let source_dev_id = client_clipboard_routes[index].source_device_id.clone();
             let keep = client_clipboard_routes[index].handle_logical(
                 session,
                 logical,
@@ -280,6 +184,7 @@ pub(super) fn dispatch_protocol_payload(
                 bootstrap.local_key_index,
                 peer_key_index,
                 keys,
+                bindings,
             );
             match keep {
                 Ok(false) => {
@@ -288,7 +193,20 @@ pub(super) fn dispatch_protocol_payload(
                         logi_conn_id = client_clipboard_routes[index].logi_conn_id,
                         "ClientInitiatedClipboardRoute closed cleanly by peer"
                     );
-                    client_clipboard_routes.remove(index);
+                    let removed = client_clipboard_routes.remove(index);
+                    if prev_phase != ClientClipboardRoutePhase::ChannelOpenConsumed
+                        && route_orchestrator.manages_service(
+                            &svc,
+                        )
+                    {
+                        route_orchestrator.on_route_failed(
+                            &svc,
+                            &source_dev_id,
+                            trust_level,
+                            removed.last_reject_status,
+                            &removed.last_disconnect_reason,
+                        );
+                    }
                 }
                 Ok(true) => {
                     tracing::info!(
@@ -297,6 +215,16 @@ pub(super) fn dispatch_protocol_payload(
                         phase = ?client_clipboard_routes[index].phase,
                         "ClientInitiatedClipboardRoute advanced"
                     );
+                    if client_clipboard_routes[index].phase
+                        == ClientClipboardRoutePhase::AwaitingChannelOpen
+                        && prev_phase != ClientClipboardRoutePhase::AwaitingChannelOpen
+                    {
+                        route_orchestrator.on_route_confirmed(
+                            &svc,
+                            &source_dev_id,
+                            trust_level,
+                        );
+                    }
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -305,8 +233,31 @@ pub(super) fn dispatch_protocol_payload(
                         ?err,
                         "ClientInitiatedClipboardRoute handle_logical failed"
                     );
-                    client_clipboard_routes.remove(index);
-                    emit_xiaomi_service_diagnostic("clipboard_file_receive_failed");
+                    let removed = client_clipboard_routes.remove(index);
+                    if prev_phase != ClientClipboardRoutePhase::ChannelOpenConsumed
+                        && route_orchestrator.manages_service(
+                            &svc,
+                        )
+                    {
+                        let reject_status = match err {
+                            AttemptFailure::LogicalOpenRejected(code) => Some(code),
+                            _ => removed.last_reject_status,
+                        };
+                        let reason = if removed.last_disconnect_reason.is_empty() {
+                            err.to_string()
+                        } else {
+                            removed.state.last_disconnect_reason.clone()
+                        };
+                        route_orchestrator.on_route_failed(
+                            &svc,
+                            &source_dev_id,
+                            trust_level,
+                            reject_status,
+                            &reason,
+                        );
+                    } else if !route_orchestrator.manages_service(&svc) {
+                        bindings.events.emit_xiaomi_service_diagnostic("clipboard_file_receive_failed");
+                    }
                 }
             }
             continue;
@@ -323,7 +274,7 @@ pub(super) fn dispatch_protocol_payload(
                 session,
                 logical,
                 local_device_info,
-                outbound_clipboards,
+                bindings,
                 keys,
             ) {
                 Ok(false) => {
@@ -350,28 +301,42 @@ pub(super) fn dispatch_protocol_payload(
                 .map(TrustedPeerCredential::from_verified)
                 .into_iter()
                 .collect::<Vec<_>>();
+            let business_peer = bootstrap.handshake.peer().and_then(|peer| {
+                crate::continuity::netbus::peer::PeerIdentity::from_authenticated(
+                    None,
+                    &peer.subject.did,
+                    session.peer_addr().ok(),
+                )
+            });
             match PeerInitiatedMessageCenterRoute::accept_initial_sync(
                 session,
                 &logical,
+                data_dir,
                 account_uid,
                 bootstrap.local_key_index,
                 bootstrap.peer_key_index,
                 local_id,
                 local_device_info,
-                outbound_clipboards,
+                bindings,
                 keys,
                 identity,
                 &peer_candidates,
+                business_peer,
+                bootstrap.handshake.peer().and_then(|peer| crate::continuity::session::confirmation_liveness::verified_same_account(&peer.subject, account_uid)).map(str::to_owned),
             ) {
-                Ok(Some(route)) => peer_routes.push(route),
+                Ok(Some(route)) => {
+                    prune_peer_routes(peer_routes, Instant::now());
+                    peer_routes.push(route);
+                }
                 Ok(None) => {}
                 Err(err) => {
-                    tracing::warn!(?err, "Peer-initiated subroute accept_initial_sync failed; ignoring subroute");
+                    tracing::warn!(
+                        ?err,
+                        "Peer-initiated subroute accept_initial_sync failed; ignoring subroute"
+                    );
                 }
             }
-            // Xiaomi multiplexes unrelated business services over the same
-            // physical connection. An unknown route must not tear down the
-            // authenticated universal-clipboard route.
+            // 小米会在同一物理连接上复用多个互不相关的业务服务；遇到未知路由绝不能拆毁已认证的通用剪贴板路由。
             continue;
         }
         continue;
@@ -379,3 +344,42 @@ pub(super) fn dispatch_protocol_payload(
     Ok(())
 }
 
+/// 清理超时未完成握手的对端路由并限制并发容量，避免未关闭的 `ChannelRpcServer` 持续占用端口。
+fn prune_peer_routes(peer_routes: &mut Vec<PeerInitiatedMessageCenterRoute>, now: Instant) {
+    const MAX_PEER_ROUTES: usize = 16;
+    peer_routes.retain(|existing| !existing.is_stale_unopened(now));
+    while peer_routes.len() >= MAX_PEER_ROUTES {
+        let evict_idx = evict_overflow_index(peer_routes.iter().map(|r| r.service));
+        peer_routes.remove(evict_idx);
+    }
+}
+
+/// 超限时优先淘汰最早的非 `MessageCenter` 子路由，尽量保活基础通道。
+fn evict_overflow_index(services: impl Iterator<Item = SupportedLogicalService>) -> usize {
+    services
+        .enumerate()
+        .find(|(_, svc)| *svc != SupportedLogicalService::MessageCenter)
+        .map(|(idx, _)| idx)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod peer_route_pruning_tests {
+    use super::{evict_overflow_index, SupportedLogicalService};
+
+    #[test]
+    fn evict_overflow_prefers_non_message_center_route() {
+        let services = [
+            SupportedLogicalService::MessageCenter,
+            SupportedLogicalService::UniversalClipboard,
+            SupportedLogicalService::MessageCenter,
+        ];
+        assert_eq!(evict_overflow_index(services.into_iter()), 1);
+
+        let all_mc = [
+            SupportedLogicalService::MessageCenter,
+            SupportedLogicalService::MessageCenter,
+        ];
+        assert_eq!(evict_overflow_index(all_mc.into_iter()), 0);
+    }
+}

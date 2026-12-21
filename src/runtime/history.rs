@@ -1,8 +1,7 @@
-//! history operations on an explicitly owned runtime.
+//! 显式绑定到单个 [`Runtime`] 实例的剪贴板历史记录与图片持久化操作。
 
 use super::PendingClipboardEvent;
 use super::Runtime;
-use super::MAX_HISTORY_ITEMS;
 use super::MAX_HISTORY_TTL_SECONDS;
 use super::MAX_PENDING_EVENTS;
 use super::MAX_PENDING_EVENT_BYTES;
@@ -30,7 +29,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-/// State belongs to one Runtime instance; no process-global lookup.
+/// 状态归属于单个 `Runtime` 实例，不依赖进程级全局查找。
 pub(super) struct HistoryState {
     pub(super) db: Arc<Database>,
     pub(super) runtime_history: Mutex<VecDeque<ClipboardRecord>>,
@@ -115,8 +114,9 @@ impl Runtime {
     pub(crate) fn prune_runtime_history(self: &Arc<Self>, history: &mut VecDeque<ClipboardRecord>) {
         let cutoff = chrono::Utc::now().timestamp_millis()
             - self.history.history_ttl_seconds.load(Ordering::Acquire) * 1000;
+        let limit = self.max_history();
         history.retain(|record| record.is_favorite || record.created_at_ms >= cutoff);
-        while history.len() > MAX_HISTORY_ITEMS {
+        while history.len() > limit {
             history.pop_front();
         }
     }
@@ -208,9 +208,7 @@ impl Runtime {
                 std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
             }
 
-            // Stream the PNG directly to disk. Keeping a second Vec for the
-            // encoded image doubled the peak allocation for large clipboard
-            // images (raw RGBA + compressed PNG) on the UI-triggered FFI path.
+            // 直接将 PNG 流式编码写入磁盘：若先在内存中分配完整 PNG `Vec`，大图场景下会使原始 RGBA 与压缩 PNG 的峰值内存翻倍。
             let width = u32::try_from(image.width).context("clipboard image width is too large")?;
             let height =
                 u32::try_from(image.height).context("clipboard image height is too large")?;
@@ -293,9 +291,7 @@ impl Runtime {
         }
 
         if !enabled {
-            // Stop new records from reaching the persistent store before clearing it.
-            // This closes the small race where a clipboard event arrives during the
-            // switch from persistent history to process-lifetime history.
+            // 在清理持久化历史前先停止向持久存储写入新记录，关闭切换为进程内临时历史期间的竞态窗口。
             app.history
                 .history_persistence
                 .store(false, Ordering::Release);
@@ -315,10 +311,9 @@ impl Runtime {
             }
         }
 
-        let mut config = app.config.clone();
-        config.persist_clipboard_history = enabled;
-        config.ttl_seconds = app.history.history_ttl_seconds.load(Ordering::Acquire);
-        if let Err(error) = app.save_config(config) {
+        if let Err(error) = app.update_config(|config| {
+            config.persist_clipboard_history = enabled;
+        }) {
             if !enabled {
                 app.history
                     .history_persistence
@@ -329,11 +324,6 @@ impl Runtime {
         }
 
         app.history.runtime_history.lock().unwrap().clear();
-        if enabled {
-            app.history
-                .history_persistence
-                .store(true, Ordering::Release);
-        }
         *app.last_error.lock().unwrap() = None;
         0
     }
@@ -353,16 +343,13 @@ impl Runtime {
             return -1;
         }
         let app = self;
-        let mut config = app.config.clone();
-        config.persist_clipboard_history = app.history.history_persistence.load(Ordering::Acquire);
-        config.ttl_seconds = seconds;
-        if let Err(error) = app.save_config(config) {
+        let _history_write_guard = app.history.history_write_lock.lock().unwrap();
+        if let Err(error) = app.update_config(|config| {
+            config.ttl_seconds = seconds;
+        }) {
             self.set_last_error(format!("save clipboard history retention failed: {error}"));
             return -1;
         }
-        app.history
-            .history_ttl_seconds
-            .store(seconds, Ordering::Release);
         if self.history_persistence_enabled() {
             let _ = app.history.db.clean_expired(seconds);
         } else {

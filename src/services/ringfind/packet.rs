@@ -1,29 +1,48 @@
-//! RingFind (`com.miui.circulate.ringfind.sc`) shared-channel packet codec.
+//! RingFind（`com.miui.circulate.ringfind.sc`）共享通道报文编解码器。
 //!
-//! Wire layout (`d.java` constants + `g.java` PacketLoader + request receiver):
+//! 线缆布局（对应 `d.java` 常量、`g.java` PacketLoader 与请求接收器）：
 //!
 //! ```text
-//! byte 0: direction  — 0 = request, 1 = response/notify
-//! byte 1: method     — 1 = start ring, 2 = stop ring,
-//!                      3 = get status, 4 = stop service
-//! rest  : payload    — requests: "user_name/device_name/timestamp" UTF-8
-//!                      responses: status as big-endian minimal-length int
-//!                                 (`h.b`/`h.c`, zero ⇒ single 0x00 byte)
+//! byte 0: direction  — 0 = 请求（request）, 1 = 响应/通知（response/notify）
+//! byte 1: method     — 1 = 开始响铃, 2 = 停止响铃, 3 = 查询状态, 4 = 停止服务
+//! rest  : payload    — 请求："user_name/device_name/timestamp" UTF-8 字符串
+//!                      响应：大端最短长度有符号整数状态码（对应 `h.b`/`h.c`，0 编码为单字节 0x00）
 //! ```
 //!
-//! A *response-direction* packet whose status is `STOP_SERVICE_STATUS` (304)
-//! is still delivered to the request handler — the phone uses it to tell the
-//! far end to shut its `RequestHandlerService` down.
+//! 状态码为 `STOP_SERVICE_STATUS`（304）的*响应方向*报文仍会投递给请求端处理器，
+//! 手机端借此通知远端关闭其 `RequestHandlerService`。
 
 use anyhow::{bail, Result};
 
-/// Packet direction byte (`d.h()` / `d.j()`).
+/// WLAN 与 BLE 共用的响铃业务载荷；时间戳由宿主在发出用户命令时提供。
+pub(crate) fn shared_command(
+    uid: &str,
+    device_name: &str,
+    timestamp: String,
+    start: bool,
+) -> Vec<u8> {
+    let packet = if start {
+        RingFindPacket::StartRing {
+            user_name: uid.into(),
+            device_name: device_name.into(),
+            timestamp,
+        }
+    } else {
+        RingFindPacket::StopRing { timestamp }
+    };
+    crate::services::shared_channel::protocol::wrap_caller_payload(
+        crate::services::shared_channel::protocol::CALLER_RINGFIND,
+        &packet.encode(),
+    )
+}
+
+/// 报文方向字节（对应 `d.h()` / `d.j()`）。
 pub mod direction {
     pub const REQUEST: u8 = 0;
     pub const RESPONSE: u8 = 1;
 }
 
-/// RingFind method byte (`d.f()` / `d.g()` / `d.d()` / `d.e()`).
+/// RingFind 方法字节（对应 `d.f()` / `d.g()` / `d.d()` / `d.e()`）。
 pub mod method {
     pub const START_RING: u8 = 1;
     pub const STOP_RING: u8 = 2;
@@ -31,31 +50,30 @@ pub mod method {
     pub const STOP_SERVICE: u8 = 4;
 }
 
-/// `DeviceConstants$RingFindState` values reported to the caller.
+/// 上报给调用方的状态码（对应 `DeviceConstants$RingFindState`）。
 pub mod ring_state {
-    /// Operation succeeded.
+    /// 操作成功。
     pub const OK: i32 = 0;
-    /// `getDeviceStatus` when the ring is active.
+    /// `getDeviceStatus`：正在响铃。
     pub const RINGING: i32 = 100;
-    /// `getDeviceStatus` when idle.
+    /// `getDeviceStatus`：处于空闲状态。
     pub const IDLE: i32 = 101;
-    /// Generic RingFind error.
+    /// 通用响铃查找失败错误。
     pub const ERROR: i32 = 200;
-    /// The peer does not support RingFind.
+    /// 对端设备不支持响铃查找。
     pub const NOT_SUPPORT: i32 = 201;
-    /// Ring was interrupted.
+    /// 响铃被中断。
     pub const RING_INTERRUPT: i32 = 300;
-    /// Ring stopped after losing audio focus.
+    /// 因丢失音频焦点而停止响铃。
     pub const LOSS_AUDIO_FOCUS: i32 = 301;
-    /// Ring auto-timeout elapsed.
+    /// 响铃超时自动停止。
     pub const RING_TIMEOUT: i32 = 302;
-    /// Ring stopped by the user.
+    /// 用户手动停止响铃。
     pub const STOP_RING_BY_USER: i32 = 303;
-    /// In-band "stop the request handler" sentinel (`d.k()` = 304).
+    /// 带内“停止请求处理器”哨兵值（对应 `d.k()` = 304）。
     pub const STOP_SERVICE_STATUS: i32 = 304;
 
-    /// User-facing messages for terminal/error statuses; ordinary ringing,
-    /// idle, and the internal stop-service sentinel do not produce a toast.
+    /// 终态/错误状态的面向用户提示文案；正常响铃、空闲及内部停止服务哨兵不生成提示。
     pub fn user_message(status: i32) -> Option<&'static str> {
         match status {
             ERROR => Some("对方响铃查找失败"),
@@ -70,26 +88,26 @@ pub mod ring_state {
     }
 }
 
-/// Decoded RingFind packet.
+/// 解码后的 RingFind 报文。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RingFindPacket {
-    /// `[0, 1, "user/device/ts"]` — peer asks this device to start ringing.
+    /// `[0, 1, "user/device/ts"]`：对端请求本机开始响铃。
     StartRing {
         user_name: String,
         device_name: String,
         timestamp: String,
     },
-    /// `[0, 2, "user/device/ts"]` — peer asks to stop ringing.
+    /// `[0, 2, "user/device/ts"]`：对端请求停止响铃。
     StopRing { timestamp: String },
-    /// `[0, 3]` — peer asks for the current ring status.
+    /// `[0, 3]`：对端查询当前响铃状态。
     GetStatus,
-    /// `[0, 4]` — peer asks to shut the request service down.
+    /// `[0, 4]`：对端请求关闭响铃请求服务。
     StopServiceRequest,
-    /// `[1, method, status...]` — response/notify record.
+    /// `[1, method, status...]`：响应或状态通知报文。
     Response { method: u8, status: i32 },
 }
 
-/// `h.b` — big-endian minimal-length int encoding (zero ⇒ `[0x00]`).
+/// 对应 `h.b`：大端最短长度整数编码（`0` 编码为单字节 `[0x00]`）。
 pub fn encode_status(status: i32) -> Vec<u8> {
     if status == 0 {
         return vec![0];
@@ -101,11 +119,9 @@ pub fn encode_status(status: i32) -> Vec<u8> {
         .collect()
 }
 
-/// `h.c` — big-endian accumulation over arbitrary-length byte slice.
+/// 对应 `h.c`：按大端字节序从任意长度字节切片还原整数状态码。
 pub fn decode_status(bytes: &[u8]) -> i32 {
-    bytes
-        .iter()
-        .fold(0i32, |acc, &b| (acc << 8) | b as i32)
+    bytes.iter().fold(0i32, |acc, &b| (acc << 8) | b as i32)
 }
 
 fn parse_request_text(payload: &[u8]) -> Result<Vec<String>> {
@@ -114,7 +130,7 @@ fn parse_request_text(payload: &[u8]) -> Result<Vec<String>> {
 }
 
 impl RingFindPacket {
-    /// Serialize to shared-channel bytes.
+    /// 序列化为共享通道字节流。
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Self::StartRing {
@@ -123,16 +139,12 @@ impl RingFindPacket {
                 timestamp,
             } => {
                 let mut out = vec![direction::REQUEST, method::START_RING];
-                out.extend_from_slice(
-                    format!("{user_name}/{device_name}/{timestamp}").as_bytes(),
-                );
+                out.extend_from_slice(format!("{user_name}/{device_name}/{timestamp}").as_bytes());
                 out
             }
             Self::StopRing { timestamp } => {
                 let mut out = vec![direction::REQUEST, method::STOP_RING];
-                out.extend_from_slice(
-                    format!("userName/deviceName/{timestamp}").as_bytes(),
-                );
+                out.extend_from_slice(format!("userName/deviceName/{timestamp}").as_bytes());
                 out
             }
             Self::GetStatus => vec![direction::REQUEST, method::GET_STATUS],
@@ -145,7 +157,7 @@ impl RingFindPacket {
         }
     }
 
-    /// Decode shared-channel bytes (`RequestReceiver` dispatch logic).
+    /// 从共享通道字节流解码（对应 `RequestReceiver` 分派逻辑；兼容带 1 字节 caller 前缀的切片）。
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let bytes = if bytes.len() >= 3
             && matches!(bytes[0], 0x03 | 0x06)
@@ -185,7 +197,7 @@ impl RingFindPacket {
             direction::RESPONSE => {
                 let status = decode_status(payload);
                 if status == ring_state::STOP_SERVICE_STATUS {
-                    // `[1, 4, 0x01 0x30]` — tells the request side to stop.
+                    // `[1, 4, 0x01, 0x30]`：通知请求端停止响铃查找服务。
                     return Ok(Self::Response {
                         method: method::STOP_SERVICE,
                         status,
@@ -200,8 +212,7 @@ impl RingFindPacket {
         }
     }
 
-    /// `RequestReceiver` rule: response-direction packets with status 304 are
-    /// routed back into the request handler.
+    /// 对应 `RequestReceiver` 规则：状态码为 304 的响应方向报文同样路由为停止服务信号。
     pub fn is_stop_service_signal(&self) -> bool {
         matches!(
             self,
@@ -214,11 +225,11 @@ impl RingFindPacket {
     }
 }
 
-/// Convenience builders mirroring `g.a`/`g.b`/`g.c`/`g.d` PacketLoader classes.
+/// 便捷构造方法（对应 `g.a`/`g.b`/`g.c`/`g.d` PacketLoader 类）。
 pub mod packets {
     use super::*;
 
-    /// `g.c.a` / `g.d.a` / `g.a.a` — response packet for a method.
+    /// 构造指定方法字节与状态码的响应报文（对应 `g.c.a` / `g.d.a` / `g.a.a`）。
     pub fn response(method_byte: u8, status: i32) -> Vec<u8> {
         RingFindPacket::Response {
             method: method_byte,
@@ -226,6 +237,4 @@ pub mod packets {
         }
         .encode()
     }
-
 }
-

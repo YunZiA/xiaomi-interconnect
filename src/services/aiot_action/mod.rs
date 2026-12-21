@@ -1,16 +1,14 @@
-//! AIoT-spec-v3 action endpoint (`urn:aiot-spec-v3:com.mi.phones:action:...`).
+//! AIoT-spec-v3 动作服务端点（`urn:aiot-spec-v3:com.mi.phones:action:...`）。
 //!
-//! Mirrors `com.milink.server.aiaction.MirrorAiActionProvider` +
-//! `com.xiaomi.miplay.mylibrary.aiaction.AuduioCastAiActionProvider` +
-//! `TeamUpgradeAiActionProvider`:
-//! - Action dispatch keyed by full URN (`type` field in the request JSON).
-//! - Responses carry `{status, msg}` (+ optional `devices` array), aligned
-//!   with the `{TARGET_CODE, TARGET_OUT}` result bundle (`target_code`,
-//!   `target_out`).
-//! - Mirror actions bridge to `services::mirror::session::CastSession`.
-//! - Audio-cast actions drive an [`AudioCastReceiver`]: TCP PCM receiver +
-//!   `platform::audio_pipewire::PipeWireAudioSink` playback hook.
-//! - `upgrade-pkg` / `check-pkgs` return UNSUPPORTED on Linux.
+//! 对齐 `com.milink.server.aiaction.MirrorAiActionProvider`、
+//! `com.xiaomi.miplay.mylibrary.aiaction.AuduioCastAiActionProvider` 与
+//! `TeamUpgradeAiActionProvider`：
+//! - 按请求 JSON 中的完整 URN（`type` 字段）分派动作。
+//! - 响应携带 `{status, msg}`（及可选 `devices` 数组），封装在
+//!   `{target_code, target_out}`（对应 `TARGET_CODE` / `TARGET_OUT`）结果结构中。
+//! - 镜像动作桥接到 `services::mirror::session::CastSession`。
+//! - 音频投射动作驱动 [`AudioCastReceiver`]（TCP PCM 接收端 + `PipeWireAudioSink` 播放钩子）。
+//! - Linux 端对 `upgrade-pkg` / `check-pkgs` 返回 `UNSUPPORTED`。
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -21,7 +19,7 @@ use tracing::{debug, info, warn};
 
 use crate::services::{service_mask, InterconnectService};
 
-/// Full action URNs (`type` values dispatched by the providers).
+/// 动作调度支持的完整 URN 常量（对应请求中的 `type` 字段）。
 pub mod urn {
     pub const START_MIRROR_CAST: &str =
         "urn:aiot-spec-v3:com.mi.phones:action:[com.milink.service/mirror-service/start-mirror-cast]:0:1.0";
@@ -41,8 +39,7 @@ pub mod urn {
         "urn:aiot-spec-v3:com.mi.phones:action:[com.milink.service.upgrade/team-upgrade/check-pkgs]:0:1.0";
 }
 
-/// Request/response JSON field names (`AiConstants` + `AiConstants$Target` +
-/// `AiConstants$DeviceField`).
+/// 请求/响应 JSON 字段名常量（对应 `AiConstants`、`AiConstants$Target` 与 `AiConstants$DeviceField`）。
 pub mod field {
     pub const DEVICE_KEY: &str = "deviceKey";
     pub const DEVICE_KEY_DASHED: &str = "device-key";
@@ -51,8 +48,7 @@ pub mod field {
     pub const DEVICES: &str = "devices";
 }
 
-/// Result status codes, merging `aiaction.n` (mirror) and
-/// `AiConstants.AudioStatus` (audio). Codes unique to each enum are kept.
+/// 动作结果状态码（合并镜像 `aiaction.n` 与音频 `AiConstants.AudioStatus`，保留各自特有错误码）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActionStatus {
     pub code: i32,
@@ -66,29 +62,29 @@ pub mod status {
     pub const FAIL_MIRROR_CONNECT: ActionStatus = ActionStatus { code: -2, msg: "镜像连接失败" };
     pub const FAIL_NO_DEVICES: ActionStatus = ActionStatus { code: -10, msg: "触发扫描后未发现到设备" };
     pub const FAIL_DEVICE_UNAVAILABLE: ActionStatus = ActionStatus { code: -12, msg: "投屏设备列表已过期" };
-    // Audio-cast specific (AiConstants.AudioStatus).
+    // 音频投射专用错误码（对应 AiConstants.AudioStatus）。
     pub const FAIL_AUDIO_CONNECT: ActionStatus = ActionStatus { code: -5, msg: "音频投射失败" };
     pub const FAIL_STOP_AUDIO_CAST: ActionStatus = ActionStatus { code: -6, msg: "当前不在投射状态" };
-    /// Linux-side additions for capability signalling.
+    /// Linux 端能力声明扩展码：当前平台不支持该动作。
     pub const UNSUPPORTED: ActionStatus = ActionStatus { code: -98, msg: "action unsupported on this platform" };
 }
 
-/// Action request carried inside `on_payload_received` (JSON-encoded bundle).
+/// 经由通道层传来的动作请求（JSON 编码载荷）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiActionRequest {
-    /// Full action URN (`type`).
+    /// 完整动作 URN（`type`）。
     #[serde(rename = "type")]
     pub action_type: String,
     #[serde(rename = "action_request_id")]
     pub request_id: String,
     #[serde(rename = "action_callback_uri")]
     pub callback_uri: String,
-    /// Optional opaque input params (`in` JSON string, e.g. `{"deviceKey":...}`).
+    /// 可选输入参数（`in` 字段，如 `{"deviceKey":...}`）。
     #[serde(rename = "in", default)]
     pub target_in: Option<serde_json::Value>,
 }
 
-/// Discovered cast target advertised in `devices` array.
+/// `devices` 数组中上报的已发现投屏目标设备。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiActionDevice {
     #[serde(rename = "device-key")]
@@ -101,9 +97,8 @@ pub struct AiActionDevice {
     pub account_type: i32,
 }
 
-/// Action result: `target_code` (`0` for async callback bundles per
-/// `MirrorAiActionProvider.java:196-208` / `AuduioCastAiActionProvider.java:248-262`),
-/// `target_out` carrying `{status,msg[,devices]}`.
+/// 动作执行结果：异步回调 `target_code` 固定为 `0`（对齐 `MirrorAiActionProvider` /
+/// `AuduioCastAiActionProvider`），`target_out` 为 `{status, msg[, devices]}` JSON 字符串。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiActionResult {
     #[serde(rename = "target_code")]
@@ -117,30 +112,28 @@ pub struct AiActionResult {
 impl AiActionResult {
 }
 
-/// Bridge to the mirror cast session (`services::mirror::session`).
-/// Injected by the runtime; decoupled via trait so the action endpoint does
-/// not own the session lifecycle.
+/// 投屏会话桥接抽象（对接 `services::mirror::session`）。
+/// 由运行时注入，使动作端点与投屏会话生命周期解耦。
 pub trait MirrorCastBridge: Send + Sync {
-    /// Whether a mirror cast is active (`MirrorCastManager.t().z()`).
+    /// 当前是否处于投屏状态（对应 `MirrorCastManager.t().z()`）。
     fn is_casting(&self) -> bool;
-    /// Initiate mirror cast to `device_key`.
+    /// 向指定 `device_key` 发起镜像投屏。
     fn start_cast(&self, device_key: &str) -> Result<()>;
-    /// Stop the active mirror cast.
+    /// 停止当前活跃的镜像投屏。
     fn stop_cast(&self) -> Result<()>;
-    /// Start scanning for mirror targets; returns when scan kicked off.
+    /// 启动投屏目标扫描。
     fn start_scan(&self) -> Result<()>;
-    /// Last scan results used to answer `start-scan-*` callbacks.
+    /// 返回最近一次扫描结果，用于回答 `start-scan-*` 回调。
     fn discovered_devices(&self) -> Vec<AiActionDevice>;
 }
 
-/// Audio-cast sink side: accepts a TCP stream of length-prefixed PCM frames
-/// and feeds them into the PipeWire playback hook.
+/// 音频投射接收端：监听 TCP 连接读取带长度前缀的 PCM 帧，并送入 PipeWire 播放钩子。
 pub struct AudioCastReceiver {
     listen_port: u16,
     active: Arc<AtomicBool>,
     sink: Mutex<Option<Arc<crate::platform::audio_pipewire::PipeWireAudioSink>>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// Extra playback hook invoked per received PCM chunk (tests/UI meter).
+    /// 每收到一段 PCM 分片时触发的附加回调（用于测试或 UI 电平表）。
     chunk_hook: Mutex<Option<Arc<dyn Fn(&[u8]) + Send + Sync>>>,
 }
 
@@ -164,7 +157,7 @@ impl AudioCastReceiver {
         self.listen_port
     }
 
-    /// Bind the TCP listener and spawn the receive loop.
+    /// 绑定 TCP 监听端口并启动接收循环，返回实际监听端口。
     pub async fn start(&self) -> Result<u16> {
         let listener = tokio::net::TcpListener::bind(("0.0.0.0", self.listen_port))
             .await
@@ -182,7 +175,7 @@ impl AudioCastReceiver {
                 match listener.accept().await {
                     Ok((mut stream, _addr)) => {
                         while active.load(Ordering::Acquire) {
-                            match crate::transport::connection::read_length_prefixed(
+                            match crate::host::framed_io::read_length_prefixed(
                                 &mut stream,
                                 1 << 20,
                             )
@@ -212,7 +205,7 @@ impl AudioCastReceiver {
         Ok(port)
     }
 
-    /// Stop the receiver task (listener socket released via abort).
+    /// 停止接收任务（通过 abort 释放监听套接字）。
     pub fn stop(&self) {
         self.active.store(false, Ordering::Release);
         if let Some(t) = self.task.lock().unwrap().take() {
@@ -228,12 +221,7 @@ impl Drop for AudioCastReceiver {
     }
 }
 
-/// The AIoT action dispatcher service.
-///
-/// The `type` field of an inbound request selects the action exactly like
-/// the provider's `switch (string4)`; unhandled URNs return `null` upstream,
-/// here we enqueue no result.
-/// Build the provider callback result for one action.
+/// 构造单个动作的回调结果载荷。
 fn build_result(
     request: &AiActionRequest,
     st: ActionStatus,
@@ -259,6 +247,9 @@ fn build_result(
     }
 }
 
+/// AIoT 动作分派服务。
+///
+/// 入站请求的 `type` 字段用于选择具体动作；未处理的 URN 上游返回 `null`，此处不入队结果。
 pub struct AiotActionService {
     mirror: Mutex<Option<Arc<dyn MirrorCastBridge>>>,
     audio: Arc<AudioCastReceiver>,
@@ -287,12 +278,12 @@ impl AiotActionService {
         }
     }
 
-    /// Attach the mirror cast bridge (`CastSessionBridge`).
+    /// 注入镜像投屏桥接实例（[`CastSessionBridge`]）。
     pub fn set_mirror_bridge(&self, bridge: Arc<dyn MirrorCastBridge>) {
         *self.mirror.lock().unwrap() = Some(bridge);
     }
 
-    /// Drain result objects the runtime should deliver to the callback uri.
+    /// 取出待回传至 `callback_uri` 的所有动作结果。
     pub fn drain_results(&self) -> Vec<AiActionResult> {
         let mut out = Vec::new();
         let mut rx = self.outbound_rx.lock().unwrap();
@@ -309,9 +300,8 @@ impl AiotActionService {
         }
     }
 
-    /// Extract target device identifier from `in` params: accepts both
-    /// `{"deviceKey": "<id>"}` (`MirrorAiActionProvider`) and
-    /// `{"devices": ["<id>"]}` (`AuduioCastAiActionProvider.java:172-193`).
+    /// 从 `in` 参数中提取目标设备标识：同时兼容 `{"deviceKey": "<id>"}`
+    /// （`MirrorAiActionProvider`）和 `{"devices": ["<id>"]}`（`AuduioCastAiActionProvider`）。
     fn device_key(req: &AiActionRequest) -> Option<String> {
         fn extract_from_obj(v: &serde_json::Value) -> Option<String> {
             if let Some(k) = v
@@ -353,7 +343,7 @@ impl AiotActionService {
         })
     }
 
-    /// Dispatch one request; returns the result that was emitted (also queued).
+    /// 分派单条 AIoT 动作请求，并将结果写入出站结果队列。
     pub fn dispatch(&self, req: &AiActionRequest) -> Result<()> {
         if req.callback_uri.is_empty() || req.action_type.is_empty() || req.request_id.is_empty() {
             anyhow::bail!("callback_uri / type / request_id required");
@@ -445,18 +435,15 @@ impl AiotActionService {
             return Ok(());
         }
         if self.audio_devices.lock().unwrap().is_empty() {
-            // The provider answers `FAIL_NO_DEVICES` until discovery reported
-            // a MiPlay audio target.
+            // 上游 Provider 在尚未发现 MiPlay 音频目标前返回 FAIL_NO_DEVICES。
             self.emit(req, status::FAIL_NO_DEVICES, Some(Vec::new()));
             return Ok(());
         }
         let audio = Arc::clone(&self.audio);
         let request = req.clone();
         let tx = self.outbound_tx.clone();
-        // Report the real bind result instead of a speculative success. This
-        // receiver speaks the host's PCM sink format; the phone-side MiPlay
-        // `CMD_TYPE_*`/`DATATYPE_*` protocol is a separate transport and is
-        // not implemented here.
+        // 上报真实的端口绑定结果而非假成功；该接收端仅对接宿主 PCM 槽位，
+        // 手机端 MiPlay 的 `CMD_TYPE_*`/`DATATYPE_*` 协议属于独立传输，尚未在此实现。
         tokio::spawn(async move {
             let (status, devices) = match audio.start().await {
                 Ok(_port) => (status::SUCCESS, None),
@@ -495,8 +482,7 @@ impl AiotActionService {
 }
 
 impl InterconnectService for AiotActionService {
-    /// `AiConstants.AI_ACTION_SUFFIX` — the channel name suffix used by the
-    /// aicr package when addressing these providers.
+    /// 对应 `AiConstants.AI_ACTION_SUFFIX`（aicr 包寻址该服务时使用的通道后缀）。
     fn service_name(&self) -> &'static str {
         "aiAction"
     }
@@ -511,8 +497,8 @@ impl InterconnectService for AiotActionService {
 
 }
 
-/// Adapter letting `services::mirror::session::CastSession` act as the
-/// mirror bridge (scan results must be supplied by discovery layer).
+/// 将 `services::mirror::session::CastSession` 适配为 [`MirrorCastBridge`]
+/// （扫描结果需由外部发现层填充 `devices`）。
 pub struct CastSessionBridge {
     pub session: Arc<crate::services::mirror::session::CastSession>,
     pub devices: std::sync::RwLock<Vec<AiActionDevice>>,
@@ -544,7 +530,7 @@ impl MirrorCastBridge for CastSessionBridge {
     }
 
     fn start_scan(&self) -> Result<()> {
-        // Discovery is a discovery-layer concern; scan kicks nothing locally.
+        // 设备发现由发现层负责，本地不触发主动扫描。
         Ok(())
     }
 

@@ -1,6 +1,5 @@
 pub mod clipboard;
 pub mod control_center;
-pub mod device_detail;
 pub mod interconnect;
 pub mod login;
 pub mod mishare;
@@ -9,3 +8,4 @@ pub mod mishare_window;
 pub mod notifications_view;
 pub mod remote_files;
 pub mod sidebar;
+pub(crate) mod page;

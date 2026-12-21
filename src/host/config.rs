@@ -29,10 +29,26 @@ pub struct AppConfig {
     /// 关闭时上报为标准电脑（`device_type = 4`）。
     #[serde(default)]
     pub spoof_as_pad: bool,
+    /// 跨端剪贴板同步开关（收口至单一 `AppConfig` 持久化）。
+    #[serde(default = "default_clipboard_sync_enabled")]
+    pub clipboard_sync_enabled: bool,
+    /// 小米互传自定义接收目录（`None` 时按系统下载目录解析）。
+    #[serde(default)]
+    pub mishare_save_dir: Option<String>,
     pub data_dir: PathBuf,
 }
 
+/// 单次配置读取的实时值，供独立协议线程读取而不触发初始化。
+pub struct LiveSettings {
+    pub device_name: String,
+    pub trusted_device_type: i32,
+    pub notification_relay_enabled: bool,
+    pub mirror_relay_enabled: bool,
+}
+
 pub const DEFAULT_TTL_SECONDS: i64 = 43_200;
+/// 剪贴板历史条目上限默认常量（全仓唯一源）。
+pub const DEFAULT_MAX_HISTORY: usize = 50;
 
 fn default_persist_clipboard_history() -> bool {
     true
@@ -62,58 +78,63 @@ fn default_mirror_relay_enabled() -> bool {
     true
 }
 
-/// 当 `spoof_as_pad` 发生切换或进程刚启动时，接下来的若干次 BLE `00150323` 同步
-/// 会先发送 `build_device_offline_notify` 再发送 `build_device_info_sync`，
-/// 强制手机端 `libmicontinuity.so` 的 `DevRepo` 驱逐旧缓存并更新 `device_type`。
-static PENDING_DEVICE_TYPE_EVICT_COUNT: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(3);
-
-pub fn request_device_type_cache_evict() {
-    PENDING_DEVICE_TYPE_EVICT_COUNT.store(3, std::sync::atomic::Ordering::Release);
-}
-
-pub fn has_pending_device_type_cache_evict() -> bool {
-    PENDING_DEVICE_TYPE_EVICT_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0
-}
-
-pub fn take_pending_device_type_cache_evict() -> bool {
-    let mut cur = PENDING_DEVICE_TYPE_EVICT_COUNT.load(std::sync::atomic::Ordering::Acquire);
-    while cur > 0 {
-        match PENDING_DEVICE_TYPE_EVICT_COUNT.compare_exchange_weak(
-            cur,
-            cur - 1,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-        ) {
-            Ok(_) => return true,
-            Err(actual) => cur = actual,
-        }
-    }
-    false
+fn default_clipboard_sync_enabled() -> bool {
+    true
 }
 
 const MAX_DEVICE_NAME_BYTES: usize = 64;
 
 impl AppConfig {
-    pub fn load_or_default(data_dir: PathBuf) -> Self {
-        protect_directory(&data_dir);
+    fn parse_readonly(data_dir: &std::path::Path) -> (Self, bool, bool) {
         let config_path = data_dir.join("config.json");
         if let Ok(data) = std::fs::read_to_string(&config_path) {
-            if let Ok(mut config) = serde_json::from_str::<AppConfig>(&data) {
-                // The caller-selected private data directory is authoritative;
-                // a stale or modified config must not redirect credential files.
-                config.data_dir = data_dir;
-                let _ = config.save();
-                return config;
+            if let Ok(raw_val) = serde_json::from_str::<serde_json::Value>(&data) {
+                if let Ok(mut config) = serde_json::from_value::<AppConfig>(raw_val.clone()) {
+                    // 调用方指定的私有数据目录为权威目录，避免陈旧配置重定向凭据路径。
+                    config.data_dir = data_dir.to_path_buf();
+                    let mut migrated = false;
+                    if raw_val.get("clipboard_sync_enabled").is_none() {
+                        if let Ok(raw) =
+                            std::fs::read_to_string(data_dir.join("clipboard_sync_enabled.txt"))
+                        {
+                            let t = raw.trim();
+                            config.clipboard_sync_enabled =
+                                !(t == "0" || t.eq_ignore_ascii_case("false"));
+                            migrated = true;
+                        }
+                    }
+                    if raw_val.get("mishare_save_dir").is_none() {
+                        if let Ok(raw) =
+                            std::fs::read_to_string(data_dir.join("mishare_save_dir.txt"))
+                        {
+                            let t = raw.trim();
+                            if !t.is_empty() {
+                                config.mishare_save_dir = Some(t.to_owned());
+                                migrated = true;
+                            }
+                        }
+                    }
+                    return (config, true, migrated);
+                }
             }
         }
+
+        let mut clipboard_sync_enabled = true;
+        if let Ok(raw) = std::fs::read_to_string(data_dir.join("clipboard_sync_enabled.txt")) {
+            let t = raw.trim();
+            clipboard_sync_enabled = !(t == "0" || t.eq_ignore_ascii_case("false"));
+        }
+        let mishare_save_dir = std::fs::read_to_string(data_dir.join("mishare_save_dir.txt"))
+            .ok()
+            .map(|raw| raw.trim().to_owned())
+            .filter(|s| !s.is_empty());
 
         let config = AppConfig {
             device_id: uuid::Uuid::new_v4().to_string(),
             device_name: hostname(),
-            sync_port: 14929, // clipboard-sync compatibility TCP port; Xiaomi mDNS 5353 is UDP discovery only
+            sync_port: 14929, // 兼容端口；小米 mDNS 5353 仅作 UDP 发现
             poll_interval_ms: 500,
-            max_history: 50,
+            max_history: DEFAULT_MAX_HISTORY,
             persist_clipboard_history: true,
             ttl_seconds: DEFAULT_TTL_SECONDS,
             notifications_enabled: true,
@@ -122,10 +143,27 @@ impl AppConfig {
             notification_relay_enabled: true,
             mirror_relay_enabled: true,
             spoof_as_pad: false,
-            data_dir,
+            clipboard_sync_enabled,
+            mishare_save_dir,
+            data_dir: data_dir.to_path_buf(),
         };
+        (config, false, false)
+    }
 
-        let _ = config.save();
+    /// 只读加载配置（不创建目录也不写盘），供只读辅助组件与单元测试使用。
+    pub fn load_readonly(data_dir: &std::path::Path) -> Self {
+        Self::parse_readonly(data_dir).0
+    }
+
+    pub fn load_or_default(data_dir: PathBuf) -> Self {
+        protect_directory(&data_dir);
+        let (config, existed_valid, migrated) = Self::parse_readonly(&data_dir);
+        if !existed_valid || migrated {
+            if config.save().is_ok() && migrated {
+                let _ = std::fs::remove_file(data_dir.join("clipboard_sync_enabled.txt"));
+                let _ = std::fs::remove_file(data_dir.join("mishare_save_dir.txt"));
+            }
+        }
         config
     }
 
@@ -141,89 +179,94 @@ impl AppConfig {
         Ok(name.to_owned())
     }
 
-    /// 从磁盘读取最新名称，使独立运行的 Xiaomi 广播线程无需重启即可跟进设置。
-    pub fn current_device_name(&self) -> String {
-        std::fs::read(self.data_dir.join("config.json"))
+    /// 一次读取磁盘上的热配置，保留启动配置作为缺失字段的回退。
+    pub fn current_settings(&self) -> LiveSettings {
+        let raw = std::fs::read(self.data_dir.join("config.json"))
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|config| config.get("device_name")?.as_str().map(str::to_owned))
-            .unwrap_or_else(|| self.device_name.clone())
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        let field = |name: &str| raw.as_ref().and_then(|value| value.get(name));
+        LiveSettings {
+            device_name: field("device_name")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.device_name.clone()),
+            trusted_device_type: if field("spoof_as_pad")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(self.spoof_as_pad)
+            {
+                2
+            } else {
+                4
+            },
+            notification_relay_enabled: field("notification_relay_enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(self.notification_relay_enabled),
+            mirror_relay_enabled: field("mirror_relay_enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(self.mirror_relay_enabled),
+        }
     }
 
-    /// 返回当前应上报给手机 `TrustedDeviceInfoFrame` 的 `device_type`（`2` = 平板，`4` = 电脑）。
-    pub fn current_trusted_device_type(&self) -> i32 {
-        let spoof = std::fs::read(self.data_dir.join("config.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|config| config.get("spoof_as_pad")?.as_bool())
-            .unwrap_or(self.spoof_as_pad);
-        if spoof { 2 } else { 4 }
-    }
-
-    /// 从磁盘读取最新的跨设备通知流转开关状态。
-    pub fn current_notification_relay_enabled(&self) -> bool {
-        std::fs::read(self.data_dir.join("config.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|config| config.get("notification_relay_enabled")?.as_bool())
-            .unwrap_or(self.notification_relay_enabled)
-    }
-
-    /// 从磁盘读取最新的投屏与应用流转开关状态。
-    pub fn current_mirror_relay_enabled(&self) -> bool {
-        std::fs::read(self.data_dir.join("config.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|config| config.get("mirror_relay_enabled")?.as_bool())
-            .unwrap_or(self.mirror_relay_enabled)
+    pub fn resolved_download_dir(&self) -> PathBuf {
+        resolve_configured_download_dir(self.mishare_save_dir.clone())
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.data_dir)?;
         protect_directory(&self.data_dir);
-        let path = self.data_dir.join("config.json");
-        let temporary = self
-            .data_dir
-            .join(format!(".config.{}.tmp", uuid::Uuid::new_v4()));
-        let json = serde_json::to_vec_pretty(self)?;
-        std::fs::write(&temporary, json)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
-        }
-        std::fs::rename(temporary, path)?;
+        crate::host::atomic_file::write(
+            &self.data_dir.join("config.json"),
+            &serde_json::to_vec_pretty(self)?,
+        )?;
         Ok(())
     }
 
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join("clipboard.db")
     }
+}
 
-    pub fn key_path(&self) -> PathBuf {
-        self.data_dir.join("keys")
+/// 系统默认下载目录探测（仅作 `mishare_save_dir` 未配置时的回退）。
+pub fn default_system_download_dir() -> PathBuf {
+    if let Some(user_dirs) = directories::UserDirs::new() {
+        if let Some(dl) = user_dirs.download_dir() {
+            if dl.is_dir() || std::fs::create_dir_all(dl).is_ok() {
+                return dl.to_path_buf();
+            }
+        }
     }
+    if let Some(xdg) = std::env::var_os("XDG_DOWNLOAD_DIR").map(PathBuf::from) {
+        if xdg.is_dir() {
+            return xdg;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let zh = home.join("下载");
+        if zh.is_dir() {
+            return zh;
+        }
+        let en = home.join("Downloads");
+        if en.is_dir() {
+            return en;
+        }
+    }
+    std::env::temp_dir()
 }
 
-/// 解析小米互传当前生效的接收保存目录（由宿主配置层对外统一暴露，避免 UI 直接依赖底层协议模块）。
-pub fn resolve_download_dir() -> PathBuf {
-    crate::continuity::channel_rpc::resolve_download_dir()
+
+pub(crate) fn resolve_configured_download_dir(custom: Option<String>) -> PathBuf {
+    if let Some(trimmed) = custom
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        let p = PathBuf::from(trimmed);
+        if p.is_dir() || std::fs::create_dir_all(&p).is_ok() {
+            return p;
+        }
+    }
+    default_system_download_dir()
 }
 
-/// 更新小米互传的接收保存目录。
-pub fn set_download_dir(path: &std::path::Path) -> anyhow::Result<()> {
-    crate::continuity::channel_rpc::set_download_dir(path)
-}
-
-/// 查询跨端剪贴板同步开关当前状态。
-pub fn is_cross_device_clipboard_sync_enabled() -> bool {
-    crate::continuity::channel_rpc::is_cross_device_clipboard_sync_enabled()
-}
-
-/// 更新跨端剪贴板同步开关状态。
-pub fn set_cross_device_clipboard_sync_enabled(enabled: bool) -> anyhow::Result<()> {
-    crate::continuity::channel_rpc::set_cross_device_clipboard_sync_enabled(enabled)
-}
 
 #[cfg(test)]
 mod tests {
@@ -239,7 +282,9 @@ mod tests {
         assert!(AppConfig::validate_device_name("设备\n名称").is_err());
         assert!(AppConfig::validate_device_name(&"名".repeat(22)).is_err());
         assert_eq!(
-            AppConfig::validate_device_name(&"x".repeat(64)).unwrap().len(),
+            AppConfig::validate_device_name(&"x".repeat(64))
+                .unwrap()
+                .len(),
             64
         );
         assert!(AppConfig::validate_device_name(&"x".repeat(65)).is_err());
@@ -254,11 +299,11 @@ mod tests {
         let mut config = AppConfig::load_or_default(data_dir.clone());
         config.device_name = "旧名称".to_owned();
         config.save().unwrap();
-        assert_eq!(config.current_device_name(), "旧名称");
+        assert_eq!(config.current_settings().device_name, "旧名称");
 
         config.device_name = "新名称".to_owned();
         config.save().unwrap();
-        assert_eq!(config.current_device_name(), "新名称");
+        assert_eq!(config.current_settings().device_name, "新名称");
         std::fs::remove_dir_all(data_dir).unwrap();
     }
 
@@ -293,13 +338,59 @@ mod tests {
         config.mirror_relay_enabled = false;
         config.save().unwrap();
 
-        assert!(!config.current_notification_relay_enabled());
-        assert!(!config.current_mirror_relay_enabled());
+        let live = config.current_settings();
+        assert!(!live.notification_relay_enabled);
+        assert!(!live.mirror_relay_enabled);
 
         let reloaded = AppConfig::load_or_default(data_dir.clone());
         assert!(!reloaded.cross_device_flow_enabled);
         assert!(!reloaded.notification_relay_enabled);
         assert!(!reloaded.mirror_relay_enabled);
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_txt_migrates_once_and_load_readonly_never_writes_disk() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "xiaomi-interconnect-migrate-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        // load_readonly 对空目录绝不创建目录或 config.json
+        let readonly = AppConfig::load_readonly(&data_dir);
+        assert!(readonly.clipboard_sync_enabled);
+        assert!(!data_dir.exists());
+
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let legacy_json = serde_json::json!({
+            "device_id": "test-dev-id",
+            "device_name": "测试主机",
+            "sync_port": 14929,
+            "poll_interval_ms": 500,
+            "max_history": 50,
+            "data_dir": data_dir
+        });
+        std::fs::write(
+            data_dir.join("config.json"),
+            serde_json::to_vec_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(data_dir.join("clipboard_sync_enabled.txt"), "0").unwrap();
+        let custom_dl = data_dir.join("custom_dl");
+        std::fs::write(
+            data_dir.join("mishare_save_dir.txt"),
+            custom_dl.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+
+        let migrated = AppConfig::load_or_default(data_dir.clone());
+        assert!(!migrated.clipboard_sync_enabled);
+        assert_eq!(
+            migrated.mishare_save_dir.as_deref(),
+            Some(custom_dl.to_string_lossy().as_ref())
+        );
+        // 迁移后旧 txt 已移除，且再次 load_or_default 不会覆写 config.json
+        assert!(!data_dir.join("clipboard_sync_enabled.txt").exists());
+        assert!(!data_dir.join("mishare_save_dir.txt").exists());
         std::fs::remove_dir_all(data_dir).unwrap();
     }
 }
@@ -325,4 +416,3 @@ fn protect_directory(path: &std::path::Path) {
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
     }
 }
-

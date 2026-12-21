@@ -7,8 +7,7 @@ use gpui::{AssetSource, SharedString, Styled, StyledImage, img, px};
 
 use super::backend::{ClipboardItemView, ContentKind, SyncDeviceView};
 
-/// All runtime images are embedded at compile time. Paths are relative to
-/// `assets/images`, matching the `AssetSource` paths passed to `img(...)`.
+/// 所有运行时内置图片均在编译期嵌入，路径相对于 `assets/images`，与传给 `img(...)` 的 `AssetSource` 路径一致。
 #[derive(rust_embed::Embed)]
 #[folder = "assets/images"]
 pub(crate) struct EmbeddedImages;
@@ -56,9 +55,67 @@ pub(crate) fn has_file_type_icon(filename: &str) -> bool {
     EmbeddedImages::get(&format!("file_types/{filename}")).is_some()
 }
 
-pub(crate) fn resolve_clipboard_item_icon(item: &ClipboardItemView) -> SharedString {
+/// 按文件名/路径扩展名解析内嵌文件类型图标；未知扩展名返回 `None`。
+pub(crate) fn resolve_file_name_icon_opt(file_name: &str) -> Option<SharedString> {
     static EXT_ICON_CACHE: Mutex<BTreeMap<String, SharedString>> = Mutex::new(BTreeMap::new());
 
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext.is_empty() {
+        return None;
+    }
+
+    if let Ok(guard) = EXT_ICON_CACHE.lock() {
+        if let Some(cached) = guard.get(&ext) {
+            return Some(cached.clone());
+        }
+    }
+
+    let direct = format!("{ext}.png");
+    let resolved = if has_file_type_icon(&direct) {
+        Some(file_type_icon(&direct))
+    } else {
+        let mapped = match ext.as_str() {
+            "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "ico" | "heic"
+            | "avif" => Some("image.png"),
+            "mp4" | "mkv" | "mov" | "avi" | "webm" | "flv" | "wmv" | "m4v" => Some("video.png"),
+            "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "opus" => Some("audio.png"),
+            "pdf" => Some("pdf.png"),
+            "apk" => Some("apk.png"),
+            "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2" | "zst" | "deb" | "rpm"
+            | "iso" => Some("archive.png"),
+            "doc" | "docx" | "rtf" => Some("word.png"),
+            "xls" | "xlsx" | "csv" => Some("excel.png"),
+            "ppt" | "pptx" => Some("ppt.png"),
+            "rdp" | "ini" | "conf" | "cfg" | "toml" | "yaml" | "yml" | "json" => {
+                Some("cfg.png")
+            }
+            "sh" | "bash" | "zsh" => Some("sh.png"),
+            "txt" | "md" | "rs" | "py" | "js" | "ts" | "c" | "cpp" | "h" | "java" | "go" => {
+                Some("txt.png")
+            }
+            _ => None,
+        };
+        mapped.map(file_type_icon)
+    };
+
+    if let Some(path) = resolved.as_ref() {
+        if let Ok(mut guard) = EXT_ICON_CACHE.lock() {
+            guard.insert(ext, path.clone());
+        }
+    }
+    resolved
+}
+
+/// 按文件名/路径解析内嵌文件类型图标（未知扩展名回退为 `default.png`）。
+pub(crate) fn resolve_file_name_icon(file_name: &str) -> SharedString {
+    resolve_file_name_icon_opt(file_name).unwrap_or_else(|| file_type_icon("default.png"))
+}
+
+pub(crate) fn resolve_clipboard_item_icon(item: &ClipboardItemView) -> SharedString {
     let kind = item.kind();
     if kind == ContentKind::Text {
         if item.mime_type.to_ascii_lowercase().contains("html") {
@@ -67,47 +124,8 @@ pub(crate) fn resolve_clipboard_item_icon(item: &ClipboardItemView) -> SharedStr
         return file_type_icon("txt.png");
     }
 
-    let ext = Path::new(&item.content)
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    if !ext.is_empty() {
-        if let Ok(guard) = EXT_ICON_CACHE.lock() {
-            if let Some(cached) = guard.get(&ext) {
-                return cached.clone();
-            }
-        }
-        let direct = format!("{ext}.png");
-        let resolved = if has_file_type_icon(&direct) {
-            Some(file_type_icon(&direct))
-        } else {
-            let mapped = match ext.as_str() {
-                "doc" | "docx" | "rtf" => Some("word.png"),
-                "xls" | "xlsx" => Some("excel.png"),
-                "ppt" | "pptx" => Some("ppt.png"),
-                "zip" | "rar" | "xz" | "bz2" | "zst" | "deb" | "rpm" | "iso" => {
-                    Some("archive.png")
-                }
-                "png" | "jpg" | "jpeg" | "gif" | "bmp" | "ico" | "heic" | "avif" => {
-                    Some("image.png")
-                }
-                "mp4" | "mkv" | "mov" | "avi" | "webm" | "flv" | "wmv" | "m4v" | "ts" => {
-                    Some("video.png")
-                }
-                "json" | "yaml" | "yml" | "toml" | "ini" | "rs" | "c" | "cpp" | "h" | "java"
-                | "go" => Some("txt.png"),
-                _ => None,
-            };
-            mapped.map(file_type_icon)
-        };
-        if let Some(path) = resolved {
-            if let Ok(mut guard) = EXT_ICON_CACHE.lock() {
-                guard.insert(ext, path.clone());
-            }
-            return path;
-        }
+    if let Some(path) = resolve_file_name_icon_opt(&item.content) {
+        return path;
     }
 
     if kind == ContentKind::Image || item.mime_type.starts_with("image/") {
@@ -160,10 +178,6 @@ pub(crate) fn device_model_image_sized(
         .object_fit(gpui::ObjectFit::Contain)
 }
 
-pub(crate) fn device_model_image_element(dev: &SyncDeviceView, scale_factor: f32) -> gpui::Img {
-    device_model_image_sized(dev, 38.0, 57.0, scale_factor)
-}
-
 pub(crate) fn avatar_image_sized(path: &Path, size_dp: f32, scale_factor: f32) -> gpui::Img {
     let scale = if scale_factor.is_finite() && scale_factor >= 1.0 {
         scale_factor
@@ -178,4 +192,18 @@ pub(crate) fn avatar_image_sized(path: &Path, size_dp: f32, scale_factor: f32) -
         .h(px(size_dp))
         .flex_shrink_0()
         .object_fit(gpui::ObjectFit::Fill)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_file_name_icon_handles_common_extensions_and_fallback() {
+        assert_eq!(resolve_file_name_icon("archive.zip").as_ref(), "file_types/archive.png");
+        assert_eq!(resolve_file_name_icon("photo.JPG").as_ref(), "file_types/image.png");
+        assert_eq!(resolve_file_name_icon("notes.docx").as_ref(), "file_types/word.png");
+        assert_eq!(resolve_file_name_icon("config.toml").as_ref(), "file_types/cfg.png");
+        assert_eq!(resolve_file_name_icon("unknown_blob").as_ref(), "file_types/default.png");
+    }
 }

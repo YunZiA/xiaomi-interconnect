@@ -9,38 +9,9 @@ use tracing::info;
 use super::{FileTransferEngine, TransferProgress};
 
 impl FileTransferEngine {
-    /// 通过局域网或 Wi-Fi Direct 的 Continuity KCP 通道向小米设备发送本地文件
-    /// （`com.miui.mishare.connectivity:miShareBasic` -> `ResponseOfPeerPort` -> KCP 数据会话）。
-    pub fn send_file_via_continuity_kcp(
-        &self,
-        target_kcp_addr: std::net::SocketAddr,
-        file_path: &Path,
-        transfer_id: &str,
-        local_device_name: &str,
-        d2d_keys: Option<crate::continuity::auth::d2d_cipher::DirectionalD2dKeys>,
-        peer_key_index: Option<u32>,
-        local_cred: Option<(String, Vec<u8>)>,
-        identity: Option<crate::continuity::identity::cert_enrol::DeviceIdentity>,
-        local_device_info: Option<crate::continuity::wire::sync_frame::TrustedDeviceInfoFrame>,
-    ) -> Result<TransferProgress> {
-        self.send_file_via_continuity_kcp_with_progress(
-            target_kcp_addr,
-            file_path,
-            transfer_id,
-            local_device_name,
-            d2d_keys,
-            peer_key_index,
-            local_cred,
-            identity,
-            local_device_info,
-            |_, _| {},
-        )
-    }
-
-    /// 与 [`Self::send_file_via_continuity_kcp`] 相同，但额外通过 `on_progress` 同步回调实时字节进度
-    /// （例如供 BLE GATT 升级到 Wi-Fi Direct P2P KCP 时回传给外层进度追踪器）。
+    /// 仅用于 BLE 已协商 Wi-Fi Direct 组后的专用数据连接；WLAN 默认由 SDK 原生路由处理。
     #[allow(clippy::too_many_arguments)]
-    pub fn send_file_via_continuity_kcp_with_progress<F>(
+    pub fn send_file_via_p2p_kcp_with_progress<F>(
         &self,
         target_kcp_addr: std::net::SocketAddr,
         file_path: &Path,
@@ -51,6 +22,8 @@ impl FileTransferEngine {
         local_cred: Option<(String, Vec<u8>)>,
         identity: Option<crate::continuity::identity::cert_enrol::DeviceIdentity>,
         local_device_info: Option<crate::continuity::wire::sync_frame::TrustedDeviceInfoFrame>,
+        p2p: &crate::continuity::transport::p2p::P2pPolicy,
+        stop: &interconnect_core::driver_api::StopToken,
         mut on_progress: F,
     ) -> Result<TransferProgress>
     where
@@ -60,12 +33,9 @@ impl FileTransferEngine {
         use crate::continuity::auth::d2d_cipher::DirectionalD2dKeys;
         use crate::continuity::channel_rpc::{
             build_negotiation_request, decode_channel_protocol,
-            encode_encrypted_fragments_with_cipher, new_channel_cipher, parse_file_stream_accept,
-            parse_file_stream_success, parse_negotiation_response,
-            receive_encrypted_business_packet_with_cipher, unwrap_packet_bytes,
-            wrap_file_stream_data, wrap_packet_bytes, wrap_packet_file_metadata_with_tag,
-            ResponseOfPeerPort, UniversalClipboardChannelClient, CHANNEL_FILE_DATA_CHUNK_LEN,
-            CHANNEL_FRAGMENT_PLAINTEXT_LEN, CHANNEL_PROTOCOL_RESPONSE_PEER_PORT,
+            is_kcp_timeout, parse_negotiation_response, EncryptedChannelStream, wrap_packet_bytes,
+            ResponseOfPeerPort, ChannelRpcClient,
+            CHANNEL_PROTOCOL_RESPONSE_PEER_PORT,
         };
         use crate::continuity::wire::kcp::XiaomiKcpSession;
         use crate::continuity::wire::logical_channel::{
@@ -89,26 +59,15 @@ impl FileTransferEngine {
             parse_device_info_exchange, DeviceInfoExchange,
         };
         use crate::continuity::wire::trans_packet::{decode_trans_packet, encode_trans_packet};
-        use super::protocol::{
-            try_handle_mishare_control_frame_for_peer, MiShareFileInfo, MiShareFileSendComplete,
-            MiShareFileSendProtocol, MiShareFileSendRequest, MiShareFileSendRequestResponse,
-            MISHARE_TAG_FILE_SEND_COMPLETE, MISHARE_TAG_FILE_SEND_REQUEST,
-            MISHARE_TAG_FILE_SEND_RESPONSE,
-        };
         use prost::Message;
 
+        stop.check()?;
         let meta = Self::prepare_outbound_meta(file_path, transfer_id)
             .with_context(|| format!("Failed to prepare outbound metadata for {}", file_path.display()))?;
         if meta.file_size <= 0 {
             bail!("Cannot send an empty file via MiShare");
         }
-        let expected_file_len =
-            usize::try_from(meta.file_size).context("MiShare file size exceeds platform usize")?;
         self.begin_outbound_progress(&meta);
-        let file_name = meta.file_name.clone();
-        let file_size = meta.file_size;
-        let mime_type = meta.mime_type.clone();
-        let sha256_hash = meta.sha256_hash.clone();
 
         let local_short_id = identity.as_ref().and_then(|id| {
             use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -127,7 +86,7 @@ impl FileTransferEngine {
             .filter(|u| !u.is_empty())
             .map(|u| hex::encode_upper(crate::continuity::identity::profile::account_hash_for_uid(u)))
             .unwrap_or_default();
-        let channel = UniversalClipboardChannelClient::new();
+        let channel = ChannelRpcClient::new();
         let transport_key = channel.transport_key();
         let service_name = "com.miui.mishare.connectivity:miShareBasic".to_string();
         let mc_service_name = "00150323".to_string();
@@ -155,8 +114,13 @@ impl FileTransferEngine {
         });
         let mc_request_inner_bytes = encode_logi_conn_inner_frame(&mc_request_inner)?;
         let open_mc_first = local_device_info.is_some();
-        let logi_conn_id_mc = 300_u32;
-        let logi_conn_id = 301_u32;
+        let logi_conn_id_mc =
+            crate::continuity::netbus::routes::NetBusSessionEngine::new_ble_connection_id();
+        let mut logi_conn_id =
+            crate::continuity::netbus::routes::NetBusSessionEngine::new_ble_connection_id();
+        if logi_conn_id == logi_conn_id_mc {
+            logi_conn_id = logi_conn_id.wrapping_add(1).max(101);
+        }
         let first_conn_id = if open_mc_first { logi_conn_id_mc } else { logi_conn_id };
         let conn_private_data = if let (Some(keys), Some(key_idx), Some((account_uid, cred))) =
             (d2d_keys.as_ref(), peer_key_index, local_cred.as_ref())
@@ -204,7 +168,7 @@ impl FileTransferEngine {
                 field8_unknown: String::new(),
                 group_id: 0,
                 wifi_capabilities: Some(WifiCapabilites {
-                    value: crate::platform::wifi_p2p::wifi_capabilities(None),
+                    value: p2p.wifi_capabilities(None),
                 }),
                 field11_unknown: None,
                 field12_unknown: None,
@@ -248,6 +212,8 @@ impl FileTransferEngine {
         let mut got_any_ctrl_packet = false;
 
         while std::time::Instant::now() < ctrl_deadline && peer_port_endpoint.is_none() {
+            stop.check()?;
+            anyhow::ensure!(!self.is_cancelled(transfer_id), "互传发送已取消");
             if !got_any_ctrl_packet
                 && ctrl_start.elapsed() >= std::time::Duration::from_millis(2500)
             {
@@ -687,6 +653,7 @@ impl FileTransferEngine {
 
         let (data_port, server_channel_id) = peer_port_endpoint
             .context("Timed out waiting for ResponseOfPeerPort on MiShare KCP control channel")?;
+        stop.check()?;
         let data_addr = std::net::SocketAddr::new(target_kcp_addr.ip(), data_port);
         info!(%data_addr, server_channel_id, "Connecting MiShare KCP data session to phone");
         // 优先复用控制会话已验证可达的本机源网卡地址，避免多网卡或虚拟网卡环境下数据套接字走偏路由。
@@ -705,236 +672,29 @@ impl FileTransferEngine {
             .unwrap_or_else(|| XiaomiKcpSession::connect(data_addr))
             .context("Failed to connect MiShare KCP data session")?;
         data_session.send_message(&build_negotiation_request(server_channel_id))?;
-        let neg_reply = data_session.receive_message(std::time::Duration::from_secs(10))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let neg_reply = loop {
+            stop.check()?;
+            anyhow::ensure!(!self.is_cancelled(transfer_id) && std::time::Instant::now() < deadline,
+                "互传数据协商已取消或超时");
+            match data_session.receive_message(std::time::Duration::from_millis(100)) {
+                Ok(reply) => break reply,
+                Err(error) if is_kcp_timeout(&error) => continue,
+                Err(error) => return Err(error),
+            }
+        };
         parse_negotiation_response(&neg_reply, server_channel_id)?;
 
-        let now_sec = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let file_id = "1".to_string();
-        let req_proto = MiShareFileSendProtocol {
-            tag: MISHARE_TAG_FILE_SEND_REQUEST,
-            body: MiShareFileSendRequest {
-                request_id: 1,
-                device_name: if local_device_name.is_empty() {
-                    crate::paths::default_device_name().to_string()
-                } else {
-                    local_device_name.to_string()
-                },
-                job_id: transfer_id.to_string(),
-                thumbnail: Vec::new(),
-                file_info: vec![MiShareFileInfo {
-                    name: file_name.clone(),
-                    size: file_size,
-                    id: file_id.clone(),
-                    hash: sha256_hash,
-                    mime_type: mime_type.clone(),
-                    create_time: now_sec,
-                    modify_time: now_sec,
-                    thumb: Vec::new(),
-                    is_support: true,
-                    thumb_info: Vec::new(),
-                }],
-                action: String::new(),
-                android_action: String::new(),
-                extend_param: String::new(),
-                text: String::new(),
-                pkg_name: "com.miui.mishare.connectivity".to_string(),
-                title: String::new(),
-                sub_title: String::new(),
-                param: String::new(),
-                version: 1,
-                action_v2: String::new(),
-                link: String::new(),
-            }
-            .encode_to_vec(),
-            version: 1,
-        }
-        .encode_to_vec();
-        let data_cipher = new_channel_cipher(&transport_key);
-        for frag in encode_encrypted_fragments_with_cipher(
-            &wrap_packet_bytes(&req_proto)?,
-            &data_cipher,
-            CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-        )? {
-            data_session.send_message(&frag)?;
-        }
-
-        // 最多等待 30 秒让手机端用户确认接收（FileSendRequestResponse tag = 2）
-        let accept_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        loop {
-            if self.is_cancelled(transfer_id) {
-                self.clear_cancel(transfer_id);
-                if let Ok(wrapped_cancel) = wrap_packet_bytes(
-                    &super::protocol::encode_mishare_cancel_frame(transfer_id),
-                ) {
-                    if let Ok(fragments) = encode_encrypted_fragments_with_cipher(
-                        &wrapped_cancel,
-                        &data_cipher,
-                        CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-                    ) {
-                        for fragment in fragments {
-                            let _ = data_session.send_message(&fragment);
-                        }
-                    }
-                }
-                info!(%transfer_id, "MiShare outbound request cancelled while waiting for phone confirmation");
-                bail!("MiShare transfer cancelled by user");
-            }
-            if std::time::Instant::now() >= accept_deadline {
-                bail!("等待手机确认接收超时");
-            }
-            let pkt = receive_encrypted_business_packet_with_cipher(
-                &mut data_session,
-                &data_cipher,
-                None,
-                std::time::Duration::from_secs(5),
-            )?;
-            let inner = unwrap_packet_bytes(&pkt)?;
-            let proto = MiShareFileSendProtocol::decode(inner)?;
-            if proto.tag == MISHARE_TAG_FILE_SEND_RESPONSE {
-                let resp = MiShareFileSendRequestResponse::decode(&proto.body[..])?;
-                if resp.reject_reason != 0 {
-                    bail!("手机拒绝了隔空互传请求 (reject_reason={})", resp.reject_reason);
-                }
-                break;
-            } else if let Some(reply_bytes) = try_handle_mishare_control_frame_for_peer(inner, true) {
-                for frag in encode_encrypted_fragments_with_cipher(
-                    &wrap_packet_bytes(&reply_bytes)?,
-                    &data_cipher,
-                    CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-                )? {
-                    data_session.send_message(&frag)?;
-                }
+        // 兼容物理连接完成后进入同一业务流处理器，不能产生独立的许可语义。
+        let mut stream = EncryptedChannelStream::new(&mut data_session, transport_key)
+            .with_transport_liveness(stop.clone(), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let result = self.send_file_on_stream(&meta, file_path, local_device_name, &mut stream, &mut on_progress);
+        if result.is_err() && self.is_cancelled(transfer_id) {
+            if let Ok(cancel) = wrap_packet_bytes(&super::protocol::encode_mishare_cancel_frame(transfer_id)) {
+                let _ = stream.send_control_packet(&cancel);
+                let _ = stream.flush_packets(std::time::Duration::from_millis(500));
             }
         }
-
-        // 发送 Packet::FromFile 元数据并按 KCP 高水位流水线流式发送分块（避免整文件驻留内存及逐块停等）
-        let file_meta = wrap_packet_file_metadata_with_tag(
-            expected_file_len,
-            &mime_type,
-            &file_name,
-            &file_id,
-        )?;
-        for frag in encode_encrypted_fragments_with_cipher(
-            &file_meta,
-            &data_cipher,
-            CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-        )? {
-            data_session.send_message(&frag)?;
-        }
-        let control = receive_encrypted_business_packet_with_cipher(
-            &mut data_session,
-            &data_cipher,
-            None,
-            std::time::Duration::from_secs(10),
-        )?;
-        parse_file_stream_accept(&control)?;
-        // 所有控制面握手、手机接收确认及 `Packet::FromFile` 流协商均以标准参数完成后，
-        // 仅在文件分块流阶段启用本地 BDP 自适应扩窗与快速重传，确保手机端协议握手零变动。
-        data_session.enable_bulk_stream_mode();
-
-        let outbound_file = std::fs::File::open(file_path)
-            .with_context(|| format!("Failed to open outbound file {}", file_path.display()))?;
-        let mut file_reader = std::io::BufReader::with_capacity(1024 * 1024, outbound_file);
-        let mut chunk_buf = vec![0u8; CHANNEL_FILE_DATA_CHUNK_LEN];
-        let mut offset = 0usize;
-        let mut last_progress_at = std::time::Instant::now();
-        loop {
-            if self.is_cancelled(transfer_id) {
-                self.clear_cancel(transfer_id);
-                if let Ok(wrapped_cancel) = wrap_packet_bytes(
-                    &super::protocol::encode_mishare_cancel_frame(transfer_id),
-                ) {
-                    if let Ok(fragments) = encode_encrypted_fragments_with_cipher(
-                        &wrapped_cancel,
-                        &data_cipher,
-                        CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-                    ) {
-                        for fragment in fragments {
-                            let _ = data_session.send_message(&fragment);
-                        }
-                    }
-                }
-                info!(%transfer_id, "MiShare outbound transfer cancelled by user; cancel sent to phone");
-                bail!("MiShare transfer cancelled by user");
-            }
-            let n = super::read_full_chunk(&mut file_reader, &mut chunk_buf)
-                .with_context(|| format!("Failed to stream outbound file {}", file_path.display()))?;
-            if n == 0 {
-                break;
-            }
-            let block = wrap_file_stream_data(0, offset, &chunk_buf[..n])?;
-            for frag in encode_encrypted_fragments_with_cipher(
-                &block,
-                &data_cipher,
-                CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-            )? {
-                data_session.wait_for_bulk_send_slot(std::time::Duration::from_secs(30))?;
-                data_session.send_message(&frag)?;
-            }
-            offset += n;
-            if offset >= expected_file_len
-                || last_progress_at.elapsed() >= std::time::Duration::from_millis(50)
-            {
-                last_progress_at = std::time::Instant::now();
-                self.update_outbound_progress(transfer_id, offset as i64, false);
-                on_progress(offset as i64, false);
-            }
-        }
-        if offset != expected_file_len {
-            bail!(
-                "Outbound file length changed during MiShare transfer (expected {expected_file_len}, sent {offset})"
-            );
-        }
-        let completed = crate::continuity::channel_rpc::wrap_file_stream_state(0, 3, 0xffff);
-        for frag in encode_encrypted_fragments_with_cipher(
-            &completed,
-            &data_cipher,
-            CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-        )? {
-            data_session.wait_for_bulk_send_slot(std::time::Duration::from_secs(30))?;
-            data_session.send_message(&frag)?;
-        }
-        data_session.wait_send_drained(std::time::Duration::from_secs(30))?;
-        let finish_control = receive_encrypted_business_packet_with_cipher(
-            &mut data_session,
-            &data_cipher,
-            None,
-            std::time::Duration::from_secs(15),
-        )?;
-        parse_file_stream_success(&finish_control)?;
-        let comp_proto = MiShareFileSendProtocol {
-            tag: MISHARE_TAG_FILE_SEND_COMPLETE,
-            body: MiShareFileSendComplete {
-                request_id: 1,
-                job_id: transfer_id.to_string(),
-            }
-            .encode_to_vec(),
-            version: 1,
-        }
-        .encode_to_vec();
-        for frag in encode_encrypted_fragments_with_cipher(
-            &wrap_packet_bytes(&comp_proto)?,
-            &data_cipher,
-            CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-        )? {
-            data_session.send_message(&frag)?;
-        }
-        // HyperOS 收到 `FileSendComplete` 后可能回发 `CompleteResponse`，也可能直接关闭数据端口；
-        // 短暂排空并尝试读取可选应答即可，不再固定休眠拖慢收尾。
-        let _ = data_session.wait_send_drained(std::time::Duration::from_millis(800));
-        let _ = receive_encrypted_business_packet_with_cipher(
-            &mut data_session,
-            &data_cipher,
-            None,
-            std::time::Duration::from_millis(500),
-        );
-        let _ = data_session.wait_send_drained(std::time::Duration::from_millis(150));
-        self.update_outbound_progress(transfer_id, file_size, true);
-        on_progress(file_size, true);
-        self.get_progress(transfer_id)
-            .ok_or_else(|| anyhow::anyhow!("MiShare transfer progress missing"))
+        result.context(super::MishareBusinessPhaseError)
     }
 }

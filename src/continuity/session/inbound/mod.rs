@@ -1,5 +1,4 @@
-//! Production Xiaomi inbound service. Wire-compatible protocol machinery is
-//! separated from CLI setup, identity/trust, routing, physical I/O and diagnostics.
+//! 小米入站服务模块；将线协议兼容状态机与引导配置、身份信任、路由、物理 I/O 及诊断记录解耦。
 mod authentication;
 mod cli;
 mod connected;
@@ -14,8 +13,7 @@ mod session;
 
 pub use cli::InboundServiceOptions;
 
-/// Runs the inbound service on the calling thread. The GUI owns this thread;
-/// events and commands travel through in-process channels, never a pipe.
+/// 在调用线程上运行入站服务（由运行时工作线程托管，事件与指令均走进程内通道）。
 pub fn run_service(options: InboundServiceOptions) -> anyhow::Result<()> {
     server::run(options)
 }

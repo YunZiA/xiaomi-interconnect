@@ -1,0 +1,149 @@
+//! 云业务视图数据与同步快照。
+
+use super::*;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudQuotaView {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub gallery_used_bytes: u64,
+    pub dc: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CloudFindDeviceView {
+    pub fid: String,
+    pub user_id: String,
+    pub device_type: String,
+    pub device_category: String,
+    pub model_name: String,
+    pub display_name: String,
+    pub online: bool,
+    pub battery_level: Option<i32>,
+    pub battery_charging: bool,
+    pub address: String,
+    pub area: String,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub accuracy: Option<f64>,
+    pub location_update_time: i64,
+    pub can_ring: bool,
+    pub can_stop_ring: bool,
+    pub can_locate: bool,
+    pub can_lost_mode: bool,
+    pub default_component_id: i32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudTodoView {
+    pub sync_id: String,
+    pub e_tag: String,
+    pub entity_id: i64,
+    pub title: String,
+    pub content: String,
+    pub is_finish: bool,
+    pub finish_time: i64,
+    pub remind_time: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub sort_order: i64,
+    /// 服务端原始记录，更新时保留桌面端不认识的字段；旧缓存缺少此字段时必须先同步。
+    #[serde(default)]
+    pub raw_record: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudNoteFolderView {
+    pub sync_id: String,
+    pub sync_tag: String,
+    pub name: String,
+    pub modify_date: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudNoteView {
+    pub sync_id: String,
+    pub sync_tag: String,
+    pub uuid: String,
+    pub subject: String,
+    pub content: String,
+    pub snippet: String,
+    pub folder_id: String,
+    pub folder_name: String,
+    pub note_type: String,
+    pub create_date: i64,
+    pub modify_date: i64,
+    pub color_id: i32,
+    pub sticky_time: i64,
+    #[serde(default)]
+    pub deleted_at: i64,
+    /// 仅单篇详情或成功写入的完整记录可以用于编辑，列表摘要不能作为写入依据。
+    #[serde(default)]
+    pub full_entry: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudAlbumView {
+    pub album_id: String,
+    pub tag: String,
+    pub name: String,
+    pub count: usize,
+    pub updated_at: i64,
+    pub is_system: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudMediaView {
+    pub file_id: String,
+    pub tag: String,
+    pub file_name: String,
+    pub media_type: String, // "image" | "video"
+    pub mime_type: String,
+    pub size: u64,
+    pub sha1: String,
+    pub group_id: String,
+    pub album_name: String,
+    pub date_taken: i64,
+    pub date_modified: i64,
+    pub duration: i64,
+    #[serde(default)]
+    pub delete_time: i64,
+    pub small_thumb_url: String,
+    pub large_thumb_url: String,
+    pub local_thumb_path: Option<PathBuf>,
+    pub local_download_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudTransferTaskView {
+    pub task_id: String,
+    pub file_name: String,
+    pub size: u64,
+    pub is_upload: bool,
+    pub status: String, // "transferring" | "completed" | "failed"
+    pub finished_at: i64,
+    pub local_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CloudSnapshot {
+    pub user_id: String,
+    pub synced_at_ms: i64,
+    pub e2ee_enabled: bool,
+    pub quota: CloudQuotaView,
+    pub find_devices: Vec<CloudFindDeviceView>,
+    pub todos: Vec<CloudTodoView>,
+    pub note_folders: Vec<CloudNoteFolderView>,
+    pub notes: Vec<CloudNoteView>,
+    pub albums: Vec<CloudAlbumView>,
+    pub medias: Vec<CloudMediaView>,
+    #[serde(default)]
+    pub deleted_notes: Vec<CloudNoteView>,
+    #[serde(default)]
+    pub deleted_medias: Vec<CloudMediaView>,
+    #[serde(default)]
+    pub transfers: Vec<CloudTransferTaskView>,
+    /// 本次同步未成功的模块；这些模块的数据仍沿用旧快照。
+    #[serde(default)]
+    pub sync_errors: Vec<String>,
+}

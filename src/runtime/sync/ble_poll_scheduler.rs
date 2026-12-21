@@ -1,6 +1,6 @@
 //! 维护 BLE 最新剪贴板回退拉取的待办、节流和中断重排。
 
-use crate::bluetooth::bluez_adapter::Address;
+use interconnect_core::driver_api::BleAddress as Address;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 pub(super) const PERIODIC_PULL_INTERVAL_HEALTHY: Duration = Duration::from_secs(45);
 /// 尚无 WLAN 会话（手机刚入网/端点待确认）时的周期兜底拉取间隔。
 /// 取 30 s：单次 GATT 会话实测中位约 13 s、p90 约 22 s。会话按设备粒度并发
-/// （`gatt_client::gatt_session_lock`），30 s 使单设备占空比约 40–70%，
+/// （`BleSessionManager::acquire`），30 s 使单设备占空比约 40–70%，
 /// 为射频时分与手机侧功耗留余量。
 pub(super) const PERIODIC_PULL_INTERVAL_DEGRADED: Duration = Duration::from_secs(30);
 
@@ -68,6 +68,10 @@ impl LatestPullScheduler {
     ) {
         let previous = self.started.get(device_id);
         if !should_queue_latest(previous, &signature, now, periodic) {
+            if let Some(pull) = self.pending.get_mut(device_id) {
+                pull.address = address;
+                pull.device_name = device_name.to_string();
+            }
             return;
         }
         let signature = if signature.is_empty() {
@@ -142,6 +146,12 @@ impl LatestPullScheduler {
         self.started.remove(device_id);
     }
 
+    /// 端点或账号准入失效时丢弃待办，迟到的中断结果也不能重新入队。
+    pub(super) fn forget_device(&mut self, device_id: &str) {
+        self.started.remove(device_id);
+        self.pending.remove(device_id);
+    }
+
     /// 仅撤销被中断的那次启动；期间出现的新广播和更新的地址不得被旧任务覆盖。
     pub(super) fn interrupted(&mut self, interrupted: InterruptedLatestPull) -> bool {
         if !self
@@ -165,6 +175,18 @@ mod tests {
 
     /// 测试统一使用固定周期；调用方按链路状态选择健康/降级常量。
     const TEST_PERIODIC: Duration = Duration::from_secs(45);
+
+    #[test]
+    fn revoked_peer_drops_pending_and_rejects_late_interruption() {
+        let now = Instant::now();
+        let mut scheduler = LatestPullScheduler::default();
+        scheduler.observe("phone", Address::default(), "示例设备", vec![1], now, TEST_PERIODIC);
+        let pull = scheduler.pending("phone").unwrap().clone();
+        scheduler.started("phone", now);
+        scheduler.forget_device("phone");
+        assert!(!scheduler.interrupted(InterruptedLatestPull { device_id: "phone".into(), pull, started_at: now }));
+        assert!(scheduler.pending("phone").is_none());
+    }
 
     #[test]
     fn interruption_preserves_newer_advertisement_and_retries_without_poll_delay() {
@@ -295,7 +317,7 @@ mod tests {
         );
         scheduler.started("phone", start);
         // 模拟 pull_tick 每 2 s 的循环：先 queue_periodic 再查 due。
-        let mut tick = |scheduler: &mut LatestPullScheduler, now: Instant, periodic: Duration| {
+        let tick = |scheduler: &mut LatestPullScheduler, now: Instant, periodic: Duration| {
             scheduler.queue_periodic(
                 "phone".to_owned(),
                 Address::default(),

@@ -104,7 +104,6 @@ pub struct TextInput {
     content: SharedString,
     placeholder: SharedString,
     obscure: bool,
-    ascii_only: bool,
     multiline: bool,
     read_only: bool,
     selected_range: Range<usize>,
@@ -130,7 +129,6 @@ impl TextInput {
             content: "".into(),
             placeholder: placeholder.into(),
             obscure,
-            ascii_only: obscure,
             multiline: false,
             read_only: false,
             selected_range: 0..0,
@@ -149,7 +147,6 @@ impl TextInput {
         self.multiline = multiline;
         if multiline {
             self.obscure = false;
-            self.ascii_only = false;
         }
         self
     }
@@ -191,7 +188,10 @@ impl TextInput {
         self.content.to_string()
     }
 
-    pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+    /// 以程序方式静默更新输入框文本并重置光标，不派发 `TextInputEvent::Changed`。
+    ///
+    /// 供表单/编辑器在加载或回写服务端数据时使用，避免 GPUI 延迟 effect 在宿主方法返回后误触发脏标记。
+    pub fn set_text_silent(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.undo_stack.clear();
         let incoming: SharedString = text.into();
         let normalized: SharedString = if self.multiline {
@@ -217,8 +217,12 @@ impl TextInput {
         self.selected_range = len..len;
         self.selection_reversed = false;
         self.marked_range = None;
-        cx.emit(TextInputEvent::Changed(self.content.to_string()));
         cx.notify();
+    }
+
+    pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.set_text_silent(text, cx);
+        cx.emit(TextInputEvent::Changed(self.content.to_string()));
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
@@ -674,13 +678,7 @@ impl EntityInputHandler for TextInput {
             return;
         }
         let filtered: String;
-        let insert_text = if self.ascii_only {
-            filtered = new_text
-                .chars()
-                .filter(|c| c.is_ascii_graphic() || *c == ' ')
-                .collect();
-            filtered.as_str()
-        } else if !self.multiline && (new_text.contains('\n') || new_text.contains('\r')) {
+        let insert_text = if !self.multiline && (new_text.contains('\n') || new_text.contains('\r')) {
             filtered = new_text.replace("\r\n", " ").replace(['\n', '\r'], " ");
             filtered.as_str()
         } else {
@@ -716,29 +714,6 @@ impl EntityInputHandler for TextInput {
         if self.read_only {
             return;
         }
-        if self.ascii_only {
-            let filtered: String = new_text
-                .chars()
-                .filter(|c| c.is_ascii_graphic() || *c == ' ')
-                .collect();
-            let update_marked_edit = self.marked_range.is_some();
-            let range = range_utf16
-                .as_ref()
-                .map(|range_utf16| self.range_from_utf16(range_utf16))
-                .or(self.marked_range.clone())
-                .unwrap_or(self.selected_range.clone());
-            self.record_undo(range.clone(), filtered.len(), update_marked_edit);
-            self.content = (self.content[0..range.start].to_owned()
-                + &filtered
-                + &self.content[range.end..])
-                .into();
-            self.marked_range = None;
-            self.selected_range = range.start + filtered.len()..range.start + filtered.len();
-            cx.emit(TextInputEvent::Changed(self.content.to_string()));
-            cx.notify();
-            return;
-        }
-
         let clean_holder: String;
         let clean_text = if !self.multiline && (new_text.contains('\n') || new_text.contains('\r'))
         {
@@ -993,13 +968,6 @@ struct PrepaintState {
     line_height: Pixels,
     cursor: Option<PaintQuad>,
     selections: Vec<PaintQuad>,
-}
-
-impl IntoElement for TextElement {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for TextElement {
@@ -1469,6 +1437,54 @@ mod interaction_tests {
         cx.simulate_input("篡改");
         view.update(cx, |v, cx| {
             assert_eq!(v.second_input.read(cx).text(), "只读第一行\n只读第二行");
+        });
+    }
+
+    #[gpui::test]
+    fn set_text_silent_does_not_emit_changed_after_effect_flush(cx: &mut TestAppContext) {
+        use super::TextInputEvent;
+
+        struct SilentHostView {
+            input: Entity<TextInput>,
+            changed_count: usize,
+        }
+
+        impl Render for SilentHostView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div().child(self.input.clone())
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let input = cx.new(|cx| TextInput::new(cx, "标题", false));
+            cx.subscribe(&input, |this: &mut SilentHostView, _, event: &TextInputEvent, _| {
+                if let TextInputEvent::Changed(_) = event {
+                    this.changed_count += 1;
+                }
+            })
+            .detach();
+            SilentHostView {
+                input,
+                changed_count: 0,
+            }
+        });
+
+        view.update(cx, |v, cx| {
+            v.input.update(cx, |i, cx| i.set_text_silent("示例标题", cx));
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.changed_count, 0);
+            assert_eq!(v.input.read(cx).text(), "示例标题");
+        });
+
+        view.update(cx, |v, cx| {
+            v.input.update(cx, |i, cx| i.set_text("修改标题", cx));
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.changed_count, 1);
+            assert_eq!(v.input.read(cx).text(), "修改标题");
         });
     }
 }

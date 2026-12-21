@@ -1,4 +1,4 @@
-//! Handoff (app 接续) service: `miHandoff` channel task execution & results.
+//! 应用接续（`miHandoff`）服务通道任务执行与结果分发模块。
 
 pub mod proto;
 pub mod service;

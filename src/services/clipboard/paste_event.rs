@@ -1,15 +1,12 @@
-//! On-demand remote clipboard paste (`VirtualPasteEvent`).
+//! 按需拉取远端剪贴板内容（对应 `VirtualPasteEvent`）。
 //!
-//! Mirrors `com.xiaomi.dist.universalclipboardservice.client.VirtualPasteEvent`:
-//! a virtual paste opens/reuses the authenticated Channel SDK stream and pulls
-//! the selected history item (`RequestTextContent` or `RequestFileInfo` →
-//! `RequestFileContent`), reporting progress to the UI and failing after
-//! `TIME_OUT = 20000` ms.
+//! 对齐 `com.xiaomi.dist.universalclipboardservice.client.VirtualPasteEvent`：
+//! 虚拟粘贴复用已认证的通道连接，按需拉取选定历史条目（`RequestTextContent` 或
+//! `RequestFileInfo` → `RequestFileContent`），向 UI 报告进度并在超过
+//! `TIME_OUT = 20000` ms 后超时失败。
 //!
-//! The wire messages themselves already live in this module
-//! (`encode_request_text_content`, `encode_request_file_info`, …); this file
-//! provides the state machine and the requester contract the runtime fills in
-//! with the real KCP-backed client.
+//! 本文件仅封装与具体传输无关的状态机和 [`RemoteClipboardRequester`] 契约，
+//! 便于单元测试与运行时 KCP 客户端解耦。
 
 use std::future::Future;
 use std::pin::Pin;
@@ -18,33 +15,30 @@ use std::time::Duration;
 
 use crate::services::clipboard::topic_payload::MimeCode;
 
-/// `VirtualPasteEvent.TIME_OUT`.
+/// 虚拟粘贴超时上限（对应 `VirtualPasteEvent.TIME_OUT`）。
 pub const VIRTUAL_PASTE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// `VirtualPasteEvent.SYNC_START` / `SYNC_PROGRESS_UPDATE` / `SYNC_FINISH`.
+/// 同步进度事件（对应 `VirtualPasteEvent.SYNC_START` / `SYNC_PROGRESS_UPDATE` / `SYNC_FINISH`）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum SyncProgress {
-    /// SYNC_START — dialog shows the source device name.
+    /// `SYNC_START`：通知界面展示来源设备名。
     Start { device_name: String },
-    /// SYNC_PROGRESS_UPDATE — bytes pulled so far.
+    /// `SYNC_PROGRESS_UPDATE`：已拉取字节数与总字节数。
     Progress { completed: u64, total: u64 },
-    /// SYNC_FINISH — `success` mirrors `isProgress100()`.
+    /// `SYNC_FINISH`：`success` 对应 `isProgress100()`。
     Finished { success: bool },
 }
 
-/// Progress listener (`SessionProgressListener`).
+/// 同步进度监听器（对应 `SessionProgressListener`）。
 pub trait SyncProgressListener: Send + Sync {
     fn on_progress(&self, progress: SyncProgress);
 }
 
-/// Transport-facing operations a virtual paste needs.
-///
-/// Implemented by the runtime on top of [`super::UniversalClipboardChannelClient`]
-/// so this state machine stays transport-agnostic and unit-testable.
+/// 虚拟粘贴依赖的传输层拉取接口，由运行时基于 `ChannelRpcClient` 实现以保持状态机可测。
 pub type RequesterFuture<'a, T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>;
 
 pub trait RemoteClipboardRequester: Send + Sync {
-    /// `RequestTextContent` for one history item; returns the pulled text.
+    /// 对单个历史条目发起 `RequestTextContent`，返回拉取到的完整文本。
     fn request_text<'a>(
         &'a self,
         device_id: &'a str,
@@ -53,7 +47,7 @@ pub trait RemoteClipboardRequester: Send + Sync {
         mime_type: i32,
     ) -> RequesterFuture<'a, String>;
 
-    /// `RequestFileInfo` + `RequestFileContent` for one history item.
+    /// 对单个历史条目依次发起 `RequestFileInfo` 与 `RequestFileContent`。
     fn request_file<'a>(
         &'a self,
         device_id: &'a str,
@@ -62,26 +56,25 @@ pub trait RemoteClipboardRequester: Send + Sync {
     ) -> RequesterFuture<'a, Vec<u8>>;
 }
 
-/// Clipboard item to pull, as advertised by the peer's topic message.
+/// 待从对端主题公告中拉取的剪贴板条目描述。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PasteTarget {
     pub sequence_id: i32,
     pub item_id: i32,
-    /// `MimeCode` value (`0xec` text, `0xed` HTML, `0xef` text+HTML mapped to
-    /// `0xec` on request, file MIME codes otherwise).
+    /// `MimeCode` 值（`0xec` 文本、`0xed` HTML、`0xef` 文本+HTML 请求时映射为 `0xec`，其余为文件 MIME 码）。
     pub mime_type: i32,
-    /// `true` when the item is a file/image advertisement.
+    /// 是否为文件或图片条目公告。
     pub is_file: bool,
 }
 
-/// One virtual paste run.
+/// 单次虚拟粘贴执行器。
 pub struct VirtualPasteEvent {
     requester: Arc<dyn RemoteClipboardRequester>,
     listener: Option<Arc<dyn SyncProgressListener>>,
     timeout: Duration,
 }
 
-/// Result of a virtual paste.
+/// 虚拟粘贴拉取结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PasteResult {
     Text(String),
@@ -113,10 +106,8 @@ impl VirtualPasteEvent {
         }
     }
 
-    /// Pull `target` from `device_id`, reporting start/progress/finish.
-    ///
-    /// `device_name` is used only for the start notification, matching
-    /// `DialogActivity`'s `KEY_DEVICE_NAME` extra.
+    /// 从 `device_id` 拉取指定 `target`，并全程上报 Start/Progress/Finished 进度；
+    /// `device_name` 仅用于起始通知展示（对应 `DialogActivity` 的 `KEY_DEVICE_NAME`）。
     pub async fn run(
         &self,
         device_id: &str,

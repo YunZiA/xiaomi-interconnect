@@ -1,32 +1,21 @@
-//! physical responsibilities of the Xiaomi inbound service.
+//! 小米入站服务的物理会话驱动与 KCP 套接字主循环。
 const INBOUND_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(35);
 use super::constants::HEARTBEAT_INTERVAL;
-use super::constants::WIFI_LAN1_MEDIUM_TYPE;
 use super::diagnostics::capture_message;
 use super::diagnostics::capture_observed;
 use super::diagnostics::print_transport_stats;
-use super::identity::local_network_infos;
 use super::identity::physical_peer_did_candidates;
 use super::identity::PeerDisplayInfo;
 use super::identity::SharedIdentityStores;
-use super::protocol::linux_monotonic_ms;
-use super::protocol::random_nonzero_u32;
-use super::protocol::unix_timestamp_ms;
 use super::server::SessionWorkerGuard;
 use super::session::InboundLogicalSession;
-use crate::host::config::AppConfig;
+use crate::continuity::sdk::host_adapter::PublishedDeviceInfo;
 use crate::continuity::identity::profile::LinuxDeviceProfile;
 use crate::continuity::identity::cert_enrol::DeviceIdentity;
 use crate::continuity::wire::kcp::XiaomiKcpSession;
-use crate::continuity::wire::netbus_frame::build_miconnect_physical_keep_alive_request;
-use crate::continuity::wire::netbus_frame::build_miconnect_physical_disconnect_response;
-use crate::continuity::wire::netbus_frame::build_miconnect_physical_keep_alive_response;
-use crate::continuity::wire::netbus_frame::build_miconnect_physical_sync_response;
 use crate::continuity::wire::netbus_frame::decode_miconnect_frame;
 use crate::continuity::wire::netbus_frame::phys_conn_frame;
 use crate::continuity::wire::netbus_frame::PhysConnFrameType;
-use crate::continuity::wire::netbus_frame::PhysConnKeepAliveRequestFrame;
-use crate::continuity::wire::netbus_frame::PhysConnSyncDeviceInfoResponseFrame;
 use crate::continuity::wire::netbus_frame::TRANS_DATA_TYPE_LOGICAL_PAYLOAD;
 use crate::continuity::wire::netbus_frame::TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2;
 use crate::continuity::wire::netbus_frame::TRANS_DATA_TYPE_LOGICAL_PROTOCOL;
@@ -34,12 +23,10 @@ use crate::continuity::wire::netbus_frame::TRANS_DATA_TYPE_PHYSICAL_PROTOCOL;
 use crate::continuity::wire::sync_frame::TrustedDeviceInfoFrame;
 use crate::continuity::wire::trans_packet::decode_trans_packet;
 use crate::continuity::wire::trans_packet::encode_trans_packet;
-use crate::continuity::channel_rpc::OutboundClipboardHistory;
-use crate::runtime::service_bus::emit_xiaomi_service_diagnostic;
-use crate::runtime::service_bus::emit_xiaomi_service_state as emit_service_state;
-use crate::runtime::service_bus::XiaomiClipboardCommand;
-use crate::runtime::service_bus::XiaomiServiceCommandBus as ServiceCommandBus;
-use crate::runtime::service_bus::XiaomiServiceConnectionTracker as ServiceConnectionTracker;
+use crate::continuity::session::bindings::SessionBindings;
+use crate::continuity::session::service_events::XiaomiServiceCommand;
+use crate::continuity::session::service_events::XiaomiServiceCommandBus as ServiceCommandBus;
+use crate::continuity::session::service_events::XiaomiServiceConnectionTracker as ServiceConnectionTracker;
 use anyhow::bail;
 use anyhow::Context;
 use std::sync::{Arc, Mutex};
@@ -49,13 +36,9 @@ use std::time::Instant;
 
 #[derive(Default)]
 pub(super) struct Observation {
-    /// The phone accepted the locally pushed TrustedDeviceInfo request. Until
-    /// this happens HyperOS can keep the PC as a discovery-only peer and drop
-    /// universalClipboard publications without an error.
+    /// 手机已接受本机推送的 TrustedDeviceInfo 请求；在此之前 HyperOS 可能仅将 PC 视为可发现设备并静默丢弃 `universalClipboard` 发布。
     pub(super) local_device_info_accepted: bool,
-    /// The phone returned an authenticated AdvKey after that device-info
-    /// exchange. This is the final receiver-gate prerequisite for the
-    /// long-lived realtime route.
+    /// 手机在该设备信息交换后返回了已认证的 AdvKey；这是长连接实时路由打开接收闸门的最终前置条件。
     pub(super) remote_adv_key_received: bool,
     pub(super) physical_keep_alive_requests: u32,
     pub(super) physical_keep_alive_responses: u32,
@@ -80,14 +63,13 @@ pub(super) struct Observation {
 pub(super) fn run_inbound_session(
     mut session: XiaomiKcpSession,
     accepted: usize,
-    app_config: Arc<AppConfig>,
     identity: Arc<DeviceIdentity>,
     profile: Arc<LinuxDeviceProfile>,
     stores: SharedIdentityStores,
-    local_device_info: Arc<Mutex<TrustedDeviceInfoFrame>>,
+    local_device_info: Arc<Mutex<PublishedDeviceInfo>>,
     service_commands: Option<Arc<ServiceCommandBus>>,
     connection_tracker: Arc<ServiceConnectionTracker>,
-    outbound_clipboards: OutboundClipboardHistory,
+    bindings: SessionBindings,
     _worker_guard: SessionWorkerGuard,
 ) {
     let session_result = (|| -> anyhow::Result<()> {
@@ -97,13 +79,13 @@ pub(super) fn run_inbound_session(
             .clone();
         let (mut logical_session, peer_discovery_device_id) = receive_and_answer_physical_sync(
             &mut session,
-            &app_config,
             &identity,
             &profile,
             &stores,
-            &initial_device_info,
+            &initial_device_info.frame,
             Duration::from_secs(10),
             accepted,
+            &bindings.p2p.policy,
         )?;
         println!("第 {accepted} 个会话已解析物理同步，并发出桌面端物理与逻辑响应。");
         print_transport_stats(&session);
@@ -122,7 +104,7 @@ pub(super) fn run_inbound_session(
             service_commands.as_deref(),
             &connection_tracker,
             &peer_discovery_device_id,
-            outbound_clipboards,
+            bindings,
         );
         print_transport_stats(&session);
         if let Err(error) = observation_result {
@@ -169,12 +151,6 @@ pub(super) fn run_inbound_session(
     }
 }
 
-pub(super) fn error_chain_contains(error: &anyhow::Error, needle: &str) -> bool {
-    error
-        .chain()
-        .any(|cause| format!("{cause:#}").contains(needle))
-}
-
 pub(super) fn error_chain_has_io_kind(error: &anyhow::Error, kind: std::io::ErrorKind) -> bool {
     error.chain().any(|cause| {
         cause
@@ -185,13 +161,13 @@ pub(super) fn error_chain_has_io_kind(error: &anyhow::Error, kind: std::io::Erro
 
 pub(super) fn receive_and_answer_physical_sync(
     session: &mut XiaomiKcpSession,
-    app_config: &AppConfig,
     identity: &DeviceIdentity,
     profile: &LinuxDeviceProfile,
     stores: &SharedIdentityStores,
     local_trusted_device_info: &TrustedDeviceInfoFrame,
     timeout: Duration,
     accepted: usize,
+    p2p: &crate::continuity::transport::p2p::P2pPolicy,
 ) -> anyhow::Result<(InboundLogicalSession, String)> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -202,21 +178,8 @@ pub(super) fn receive_and_answer_physical_sync(
                 capture_message("pre_physical", &message, 0);
                 continue;
             }
-            let frame = decode_miconnect_frame(packet.payload)
-                .context("decode initial Xiaomi physical frame")?;
-            let physical = frame
-                .frame_v0
-                .and_then(|v0| v0.phys_conn_frame)
-                .context("initial Xiaomi frame has no physical message")?;
-            let frame_type = PhysConnFrameType::try_from(physical.frame_type)
-                .context("initial Xiaomi physical frame type is unknown")?;
-            let request = match (frame_type, physical.frame) {
-                (
-                    PhysConnFrameType::SyncDeviceInfoRequest,
-                    Some(phys_conn_frame::Frame::SyncDeviceInfoRequest(request)),
-                ) => request,
-                _ => continue,
-            };
+            let Some(request) = interconnect_core::sdk::protocol::session::physical::decode_wlan_sync_request(packet.payload)
+                .context("decode initial Xiaomi physical frame")? else { continue; };
             let peer_device_info = request
                 .device_info
                 .as_ref()
@@ -248,22 +211,10 @@ pub(super) fn receive_and_answer_physical_sync(
                 },
             );
 
-            // HyperOS initiators embed either first-contact DeviceAuth or an
-            // encrypted quick Request in the physical request. The accepting
-            // side returns an empty physical private-data field, then continues
-            // the matching logical flow as standalone TransPack messages.
-            let peer_on_lan = Some(crate::platform::wifi_p2p::session_peer_on_lan(session));
-            let response = PhysConnSyncDeviceInfoResponseFrame {
-                timestamp_ms: unix_timestamp_ms()?,
-                device_info: Some(super::identity::local_device_info_with_uid(app_config, profile, identity.device_type, &identity.uid, peer_on_lan)),
-                local_medium_type: WIFI_LAN1_MEDIUM_TYPE,
-                conn_private_data: Vec::new(),
-                result_code: 0,
-                network_infos: local_network_infos(peer_on_lan),
-                field7_unknown: Vec::new(),
-            };
-            let response = build_miconnect_physical_sync_response(random_nonzero_u32(), response)?;
-            let response = encode_trans_packet(TRANS_DATA_TYPE_PHYSICAL_PROTOCOL, &response)?;
+            let peer_on_lan = Some(crate::continuity::transport::p2p::session_peer_on_lan(session));
+            let response = interconnect_core::sdk::protocol::session::physical::encode_wlan_sync_response(
+                &local_trusted_device_info.device_name, profile, identity, peer_on_lan, p2p,
+            )?;
             session
                 .send_message(&response)
                 .context("send Xiaomi physical sync response")?;
@@ -288,152 +239,145 @@ pub(super) fn observe_established_session(
     logical_session: &mut InboundLogicalSession,
     identity: &DeviceIdentity,
     stores: &SharedIdentityStores,
-    local_device_info: &Arc<Mutex<TrustedDeviceInfoFrame>>,
+    local_device_info: &Arc<Mutex<PublishedDeviceInfo>>,
     service_commands: Option<&ServiceCommandBus>,
     connection_tracker: &Arc<ServiceConnectionTracker>,
     peer_discovery_device_id: &str,
-    mut outbound_clipboards: OutboundClipboardHistory,
+    bindings: SessionBindings,
 ) -> anyhow::Result<()> {
     let mut next_heartbeat = Instant::now() + Duration::from_secs(1);
+    if let InboundLogicalSession::Connected(route) = logical_session {
+        route.route_orchestrator = (bindings.route_orchestrator)();
+    }
     let mut last_activity = Instant::now();
     let mut service_command_cursor = service_commands
         .map(ServiceCommandBus::subscribe)
         .unwrap_or_default();
     let mut connection_guard = None;
-    let mut notification_route: Option<crate::services::notify_trans::ClientRouteGuard> = None;
-    let mut notification_rpc_opened = false;
-    let mut notification_sequence = 0u8;
+    let mut route_activities = bindings.route_activities.create(bindings.sessions.clone());
+    let mut plugin_registration: Option<crate::continuity::netbus::session_registry::SessionRegistration> = None;
+    let initial = local_device_info.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut last_revision = initial.revision;
+    let mut last_identity_revision = initial.identity_revision;
 
-    // The inbound session is long-lived: exit only on idle timeout or stop.
+    // 入站会话为长连接：仅在空闲超时或收到停止信号时退出。
     loop {
-        if crate::runtime::service_bus::service_stop_requested() {
+        if service_commands.is_some_and(ServiceCommandBus::is_stopped) {
             break;
         }
         let now = Instant::now();
         if last_activity.elapsed() >= INBOUND_SESSION_IDLE_TIMEOUT {
             break;
         }
-        logical_session.poll_failed_p2p_upgrades(session, &outbound_clipboards)?;
-        let current_device_info = local_device_info
+        logical_session.poll_failed_p2p_upgrades(session, &bindings)?;
+        let current_snapshot = local_device_info
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        // Do not consume frontend clipboard commands until the phone has
-        // acknowledged the TrustedDeviceInfo and AdvKey exchanges. A raw
-        // logical connection alone is insufficient on Xiaomi 17: the phone
-        // accepts KCP packets but its UniversalClipboard receiver drops them.
+        let current_device_info = current_snapshot.frame;
+        // 必须等手机确认 TrustedDeviceInfo 与 AdvKey 交换后才消费前端剪贴板指令；
+        // 仅建立原始逻辑连接在部分 HyperOS 机型上并不足够：手机虽会接收 KCP 包，但 UniversalClipboard 接收端会直接丢弃。
         let clipboard_route_ready = logical_session.is_connected()
             && observation.local_device_info_accepted
             && observation.remote_adv_key_received;
         if clipboard_route_ready {
+            if let Err(err) = logical_session.poll_route_plans(
+                session,
+                identity,
+                stores,
+                &current_device_info,
+                &bindings,
+            ) {
+                tracing::warn!(?err, "入站会话轮询业务开通计划失败");
+            }
+            if last_revision != current_snapshot.revision {
+                logical_session.republish_device_info(
+                    session, &current_device_info,
+                    last_identity_revision != current_snapshot.identity_revision,
+                )?;
+                last_revision = current_snapshot.revision;
+                last_identity_revision = current_snapshot.identity_revision;
+            }
+            if let Some(registration) = plugin_registration.as_ref() {
+                if let Some(peer) = logical_session.peer_identity(session.peer_addr().ok()) {
+                    let destinations = vec![peer.short_id.to_string()];
+                    for publication in registration.take_topics() {
+                        if !bindings.topics.is_enabled(&publication.key) || !bindings.sessions.is_active() || bindings.p2p.stop.check().is_err() { continue; }
+                        if let Err(error) = publication.encode_sync(&current_device_info.device_id, &destinations)
+                            .and_then(|body| logical_session.send_topic_sync(session, &body)) {
+                            tracing::warn!(%error, "入站 WLAN MessageCenter 发布未发送");
+                        }
+                    }
+                }
+                for pending in crate::continuity::netbus::session_registry::SessionRegistration::take_open_requests(registration) {
+                    if !pending.sender.is_current() { continue; }
+                    if logical_session.open_plugin_channel(session, identity, stores, &current_device_info, pending, &bindings).is_err() {
+                        bindings.events.emit_xiaomi_service_diagnostic("plugin_channel_open_failed");
+                    }
+                }
+            }
             if let Some(commands) = service_commands {
                 for queued in commands.queued_commands_after(&mut service_command_cursor) {
                     let result = match queued.command {
-                        XiaomiClipboardCommand::Text(text) => logical_session.send_clipboard_text(
-                            session,
-                            queued.seq,
-                            &text,
-                            &mut outbound_clipboards,
-                        ),
-                        XiaomiClipboardCommand::File {
-                            path,
-                            file_name,
-                            mime_type,
-                        } => logical_session.send_clipboard_file(
-                            session,
-                            queued.seq,
-                            &path,
-                            &file_name,
-                            &mime_type,
-                            &mut outbound_clipboards,
-                        ),
-                        XiaomiClipboardCommand::Files(items) => logical_session
-                            .send_clipboard_files(
-                                session,
-                                queued.seq,
-                                &items,
-                                &mut outbound_clipboards,
-                            ),
-                        XiaomiClipboardCommand::RingFind { .. } => Ok(()),
-                        XiaomiClipboardCommand::RemoteFileConnect { target_device_id } => {
-                            if connection_tracker.claim_command_delivery(
-                                peer_discovery_device_id,
-                                None,
-                                queued.seq,
-                            ) {
-                                let _ = logical_session.open_remote_file_routes(
-                                    session,
-                                    &target_device_id,
-                                    identity,
-                                    stores,
-                                    &current_device_info,
-                                );
-                            }
-                            Ok(())
-                        }
-                        XiaomiClipboardCommand::MirrorCast {
-                            target_device_id,
-                            start,
-                        } => {
-                            if start
-                                && crate::runtime::plugins::plugin_host()
-                                    .is_some_and(|h| h.is_mirror_relay_enabled())
+                        XiaomiServiceCommand::OpenLogicalChannel { target_device_id, service_name, trust_level, payload } => {
+                            if logical_session.matches_target_device(&target_device_id)
+                                && connection_tracker.claim_command_delivery(
+                                    peer_discovery_device_id,
+                                    logical_session.peer_did(),
+                                    queued.seq,
+                                )
                             {
-                                let _ = logical_session.open_mirror_cast_route(
+                                logical_session.open_service_route(
+                                    session, &target_device_id, &service_name, trust_level, payload, identity, stores, &current_device_info, &bindings,
+                                )
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        XiaomiServiceCommand::StartRoutePlan { target_device_id, plan_id } => {
+                            if logical_session.matches_target_device(&target_device_id)
+                                && connection_tracker.claim_command_delivery(
+                                    peer_discovery_device_id,
+                                    logical_session.peer_did(),
+                                    queued.seq,
+                                )
+                            {
+                                if let Err(err) = logical_session.start_route_plan(
                                     session,
                                     &target_device_id,
+                                    &plan_id,
                                     identity,
                                     stores,
                                     &current_device_info,
-                                );
+                                    &bindings,
+                                ) {
+                                    tracing::warn!(%target_device_id, %plan_id, ?err, "入站会话启动业务开通计划失败");
+                                }
                             }
                             Ok(())
                         }
                     };
                     match result {
-                        Ok(()) => emit_service_state("sent"),
-                        Err(_) => emit_service_state("send_failed"),
+                        Ok(()) => bindings.events.emit_xiaomi_service_state("sent"),
+                        Err(_) => bindings.events.emit_xiaomi_service_state("send_failed"),
                     }
                 }
             }
         }
-        if let Some(notification) = notification_route.as_ref() {
-            let messages = notification.poll_sync_messages(
-                &current_device_info.device_id, &mut notification_sequence, now,
-            )?;
-            logical_session.send_notification_messages(session, messages)?;
-        }
-        let notify_ready_for_rpc = crate::runtime::plugins::plugin_host().is_some_and(|h| {
-            h.notify_trans.is_relay_enabled()
-                && h.notify_trans.has_encryption_key(peer_discovery_device_id)
-        });
-        if !notify_ready_for_rpc {
-            notification_rpc_opened = false;
-        }
-        if connection_guard.is_some() && !notification_rpc_opened && notify_ready_for_rpc {
-            if logical_session
-                .open_notification_trans_route(
-                    session,
-                    identity,
-                    stores,
-                    &current_device_info,
-                )
-                .is_ok()
-            {
-                notification_rpc_opened = true;
+        let frames = route_activities.poll_topic_frames(&current_device_info.device_id, now)?;
+        logical_session.send_topic_frames(session, frames)?;
+        if connection_guard.is_some() {
+            for pending in route_activities.due_channel_opens(&current_device_info.device_id, now) {
+                let action = pending.action;
+                let opened = logical_session.open_service_route(
+                    session, &action.device_id, &action.service_name, action.trust_level,
+                    action.initial_payload, identity, stores, &current_device_info, &bindings,
+                ).is_ok();
+                route_activities.complete_open(pending.receipt, opened);
             }
         }
         if now >= next_heartbeat {
-            let timestamp_ms =
-                linux_monotonic_ms().unwrap_or_else(|| unix_timestamp_ms().unwrap_or(1));
-            let heartbeat =
-                build_miconnect_physical_keep_alive_request(PhysConnKeepAliveRequestFrame {
-                    timestamp_ms,
-                    heartbeat_flags: 0,
-                    reference_timestamp_ms: 0,
-                    field4_unknown: 0,
-                })?;
-            let heartbeat = encode_trans_packet(TRANS_DATA_TYPE_PHYSICAL_PROTOCOL, &heartbeat)?;
+            let heartbeat = interconnect_core::sdk::protocol::session::physical::encode_keepalive_request()?;
             session
                 .send_message(&heartbeat)
                 .context("send Xiaomi physical heartbeat")?;
@@ -471,7 +415,7 @@ pub(super) fn observe_established_session(
                         identity,
                         stores,
                         &current_device_info,
-                        &outbound_clipboards,
+                        &bindings,
                     )?;
                 }
                 TRANS_DATA_TYPE_LOGICAL_PAYLOAD | TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2 => {
@@ -491,7 +435,7 @@ pub(super) fn observe_established_session(
                         identity,
                         stores,
                         &current_device_info,
-                        &outbound_clipboards,
+                        &bindings,
                     )?;
                 }
                 _ => {
@@ -506,18 +450,29 @@ pub(super) fn observe_established_session(
                 && observation.remote_adv_key_received;
             match (connection_guard.is_some(), clipboard_route_ready) {
                 (false, true) => {
-                    emit_xiaomi_service_diagnostic("message_center_ready");
+                    bindings.events.emit_xiaomi_service_diagnostic("message_center_ready");
                     connection_guard =
                         Some(connection_tracker.register_inbound_device(peer_discovery_device_id));
-                    if let Some(host) = crate::runtime::plugins::plugin_host() {
-                        host.remote_file.set_local_device_id(&current_device_info.device_id);
-                        notification_route = Some(host.notify_trans.attach_client_route(peer_discovery_device_id));
+                    {
+                        if let InboundLogicalSession::Connected(route) = logical_session {
+                            route.route_orchestrator.observe_local_device(&current_device_info.device_id);
+                        }
+                        if let Some(peer) = logical_session.peer_identity(session.peer_addr().ok()) {
+                            let peer_id = peer.short_id.to_string();
+                            plugin_registration = bindings.sessions.register_preferred_topics(&peer).ok();
+                            if plugin_registration.is_some() {
+                                route_activities.attach(&peer);
+                            }
+                            (bindings.flush_peer)(&peer_id);
+                            if let Some(endpoint) = peer.endpoint {
+                                bindings.dispatch.observe_endpoint(&peer_id, &endpoint.ip().to_string());
+                            }
+                        }
                     }
-                    notification_rpc_opened = false;
                 }
                 (true, false) => {
-                    notification_route = None;
-                    notification_rpc_opened = false;
+                    route_activities.detach();
+                    plugin_registration = None;
                     connection_guard = None;
                 },
                 _ => {}
@@ -555,11 +510,7 @@ pub(super) fn handle_physical_packet(
         ) => {
             observation.physical_keep_alive_requests =
                 observation.physical_keep_alive_requests.saturating_add(1);
-            let response = build_miconnect_physical_keep_alive_response(
-                &request,
-                linux_monotonic_ms().unwrap_or_else(|| unix_timestamp_ms().unwrap_or(1)),
-            )?;
-            let response = encode_trans_packet(TRANS_DATA_TYPE_PHYSICAL_PROTOCOL, &response)?;
+            let response = interconnect_core::sdk::protocol::session::physical::encode_keepalive_response(&request)?;
             session.send_message(&response)?;
         }
         (
@@ -573,10 +524,8 @@ pub(super) fn handle_physical_packet(
             PhysConnFrameType::DisconnectRequest,
             Some(phys_conn_frame::Frame::DisconnectRequest(request)),
         ) => {
-            if let Ok(response) = build_miconnect_physical_disconnect_response(&request) {
-                if let Ok(packet) = encode_trans_packet(TRANS_DATA_TYPE_PHYSICAL_PROTOCOL, &response) {
-                    let _ = session.send_message(&packet);
-                }
+            if let Ok(packet) = interconnect_core::sdk::protocol::session::physical::encode_disconnect_response(&request) {
+                let _ = session.send_message(&packet);
             }
             return Ok(false);
         }

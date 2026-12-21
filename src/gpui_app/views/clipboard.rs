@@ -5,31 +5,187 @@ use std::sync::Arc;
 
 use gpui::{
     Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, div, img, prelude::*, px, rgb, svg, transparent_black,
+    StatefulInteractiveElement, Styled, div, img, prelude::*, px, svg,
 };
 
-use crate::gpui_app::backend::{ClipboardItemView, HistoryFilter};
+use crate::gpui_app::backend::{ClipboardItemView, DaemonClient, HistoryFilter};
 use crate::gpui_app::components::{
-    ButtonSize, ButtonVariant, reset_scroll, ui_button, ui_detail_icon_button, ui_empty_state_card,
-    ui_icon_button,
+    ButtonSize, ButtonVariant, HEADER_HEIGHT_PX, SegmentedOption, SegmentedSize,
+    WIN_CONTROLS_SAFE_RIGHT_PX, WindowDragExt, render_clipboard_row, reset_scroll, ui_button,
+    ui_empty_state_card, ui_icon_button, ui_segmented_control,
 };
+use crate::gpui_app::components::{scroll_view, virtual_scroll_list};
+use crate::gpui_app::store::Confirmable;
 use crate::gpui_app::theme::ThemePalette;
-use crate::gpui_app::workspace::{
-    InterconnectWorkspace, resolve_clipboard_item_icon, scroll_view, virtual_scroll_list,
-};
+use gpui::ClipboardItem;
 
-impl InterconnectWorkspace {
+use crate::gpui_app::store::{ConfirmGuard, ViewServices};
+use crate::gpui_app::text_input::{TextInput, TextInputEvent};
+use crate::gpui_app::views::page::{PageEvent, WorkspacePage, impl_page_services};
+use gpui::{App, Entity, Focusable, Render, Window};
+
+mod actions;
+
+pub(crate) struct ClipboardView {
+    services: ViewServices,
+    confirm: ConfirmGuard,
+    detail_id: Option<i64>,
+    filter: HistoryFilter,
+    search_input: Entity<TextInput>,
+    search_query: String,
+    search_open: bool,
+    clipboard_sort_asc: bool,
+    item_detail_text_input: Entity<TextInput>,
+}
+impl_page_services!(ClipboardView);
+impl ClipboardView {
+    pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
+        let search_input = cx.new(|cx| TextInput::new(cx, "搜索剪贴板…", false).with_tab_index(10));
+        let item_detail_text_input = cx.new(|cx| {
+            TextInput::new(cx, "", false)
+                .with_multiline(true)
+                .with_read_only(true)
+        });
+        cx.subscribe(&search_input, |this, _, event: &TextInputEvent, cx| {
+            let (TextInputEvent::Changed(text) | TextInputEvent::Submitted(text)) = event;
+            this.search_query = text.clone();
+            reset_scroll("clipboard-virtual-list");
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&services.runtime, |this, runtime, cx| {
+            if let Some(detail_id) = this.detail_id {
+                if !runtime
+                    .read(cx)
+                    .snapshot()
+                    .history
+                    .iter()
+                    .any(|item| item.id == detail_id)
+                {
+                    this.detail_id = None;
+                    this.confirm.clear();
+                    cx.emit(PageEvent::CloseItemDetail);
+                }
+            }
+            cx.notify();
+        })
+        .detach();
+        Self {
+            services,
+            confirm: Default::default(),
+            detail_id: None,
+            filter: HistoryFilter::All,
+            search_input,
+            search_query: String::new(),
+            search_open: false,
+            clipboard_sort_asc: false,
+            item_detail_text_input,
+        }
+    }
+    /// 根据记录 ID 从当前快照历史动态解析详情项，确保收藏、时间等变更单源实时反映。
+    pub(crate) fn active_detail(&self, cx: &App) -> Option<ClipboardItemView> {
+        let id = self.detail_id?;
+        self.snapshot(cx)
+            .history
+            .iter()
+            .find(|item| item.id == id)
+            .cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn detail_id_for_test(&self) -> Option<i64> {
+        self.detail_id
+    }
+    fn request_detail(&mut self, item: ClipboardItemView, cx: &mut Context<Self>) {
+        cx.emit(PageEvent::OpenItemDetail(item));
+    }
+    pub(crate) fn show_detail(&mut self, item: ClipboardItemView, cx: &mut Context<Self>) {
+        self.item_detail_text_input
+            .update(cx, |input, cx| input.set_text(item.content.clone(), cx));
+        self.confirm.clear();
+        reset_scroll("item-detail-scroll");
+        self.detail_id = Some(item.id);
+        cx.notify();
+    }
+    pub(crate) fn close_detail(&mut self, cx: &mut Context<Self>) {
+        self.detail_id = None;
+        self.clear_confirmation(cx);
+        cx.notify();
+    }
+    pub(crate) fn filtered_history(&self, cx: &App) -> Vec<ClipboardItemView> {
+        let mut items: Vec<ClipboardItemView> = self
+            .snapshot(cx)
+            .history
+            .iter()
+            .filter(|item| item.matches_filter(self.filter, &self.search_query))
+            .cloned()
+            .collect();
+        if self.clipboard_sort_asc {
+            items.reverse();
+        }
+        items
+    }
+}
+impl WorkspacePage for ClipboardView {
+    fn on_activate(&mut self, cx: &mut Context<Self>) {
+        self.filter = HistoryFilter::All;
+        reset_scroll("clipboard-virtual-list");
+        cx.notify();
+    }
+    fn handle_escape(&mut self, _: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.detail_id.is_some() {
+            return false;
+        }
+        if !self.search_query.is_empty() || self.search_open {
+            self.search_query.clear();
+            self.search_open = false;
+            self.search_input.update(cx, |input, cx| input.clear(cx));
+            cx.notify();
+            return true;
+        }
+        false
+    }
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.search_open = true;
+        window.focus(&self.search_input.read(cx).focus_handle(cx), cx);
+        cx.notify();
+        true
+    }
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_now(cx);
+        self.show_toast("已刷新状态", cx);
+    }
+}
+impl Render for ClipboardView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::resolve(
+            crate::gpui_app::theme::current_theme_mode(),
+            window.appearance(),
+        );
+        let width = f32::from(window.bounds().size.width);
+        if let Some(item) = self.active_detail(cx) {
+            self.render_item_detail_subpage(&item, palette, width, cx)
+                .into_any_element()
+        } else {
+            self.render_clipboard_view(palette, width, cx)
+                .into_any_element()
+        }
+    }
+}
+
+impl ClipboardView {
     pub(crate) fn render_clipboard_view(
         &self,
         palette: ThemePalette,
+        window_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let items = Arc::new(self.filtered_history());
+        let items = Arc::new(self.filtered_history(cx));
         let filtered_len = items.len();
-        let has_history = !self.snapshot.history.is_empty();
+        let has_history = !self.snapshot(cx).history.is_empty();
         let sort_asc = self.clipboard_sort_asc;
-        let clear_confirming = self.confirm_token.as_deref() == Some("clear_clipboard");
-        let compact = self.window_width < 880.0;
+        let clear_confirming = self.confirm.as_deref() == Some("clear_clipboard");
+        let compact = window_width < 880.0;
         let outer_px = if compact { px(20.0) } else { px(28.0) };
 
         div()
@@ -37,32 +193,36 @@ impl InterconnectWorkspace {
             .bg(palette.bg_canvas)
             .flex()
             .flex_col()
-            // 单行精炼工具栏：搜索 + 分类分段 + 排序切换 + 清空历史
+            // 单层 44px 可拖拽顶栏：搜索 + 分类分段 + 排序切换 + 清空历史
             .child(
                 div()
                     .w_full()
-                    .pt_2()
-                    .px(outer_px)
-                    .pb_2p5()
+                    .h(px(HEADER_HEIGHT_PX))
+                    .flex_shrink_0()
+                    .pl(outer_px)
+                    .pr(px(WIN_CONTROLS_SAFE_RIGHT_PX))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2p5()
+                    .gap_2()
+                    .window_drag_area()
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .h(px(32.0))
-                            .px_3()
+                            .max_w(px(260.0))
+                            .h(px(30.0))
+                            .px_2p5()
                             .rounded(px(8.0))
                             .bg(palette.input_bg)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .flex()
                             .items_center()
                             .gap_2()
                             .child(
                                 svg()
                                     .path("icons/search.svg")
-                                    .size(px(14.0))
+                                    .size(px(13.5))
                                     .flex_shrink_0()
                                     .text_color(palette.text_muted),
                             )
@@ -101,62 +261,31 @@ impl InterconnectWorkspace {
                     )
                     .child(
                         div()
-                            .h(px(32.0))
-                            .p(px(3.0))
-                            .rounded(px(8.0))
-                            .bg(palette.input_bg)
                             .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap_0p5()
-                            .children(HistoryFilter::ALL.into_iter().map(|filter| {
-                                let selected = self.filter == filter;
-                                div()
-                                    .id(("filter-chip", filter as usize))
-                                    .h_full()
-                                    .px_2p5()
-                                    .rounded(px(6.0))
-                                    .bg(if selected {
-                                        if palette.is_dark {
-                                            palette.surface_hover
-                                        } else {
-                                            gpui::white()
-                                        }
-                                    } else {
-                                        transparent_black()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(ui_segmented_control(
+                                SegmentedSize::Md,
+                                false,
+                                palette,
+                                HistoryFilter::ALL
+                                    .into_iter()
+                                    .map(|filter| SegmentedOption {
+                                        id: ("filter-chip", filter as usize).into(),
+                                        label: filter.label().into(),
+                                        selected: self.filter == filter,
+                                        on_click: Box::new(cx.listener(move |this, _, _, cx| {
+                                            this.filter = filter;
+                                            reset_scroll("clipboard-virtual-list");
+                                            cx.notify();
+                                        })),
                                     })
-                                    .cursor_pointer()
-                                    .hover(|s| {
-                                        if selected {
-                                            s
-                                        } else {
-                                            s.bg(palette.surface_hover)
-                                        }
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(12.0))
-                                    .font_weight(if selected {
-                                        gpui::FontWeight::SEMIBOLD
-                                    } else {
-                                        gpui::FontWeight::NORMAL
-                                    })
-                                    .text_color(if selected {
-                                        palette.text_primary
-                                    } else {
-                                        palette.text_secondary
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.filter = filter;
-                                        reset_scroll("clipboard-virtual-list");
-                                        cx.notify();
-                                    }))
-                                    .child(filter.label())
-                            })),
+                                    .collect(),
+                            )),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .flex()
                             .items_center()
                             .gap_1()
@@ -172,19 +301,21 @@ impl InterconnectWorkspace {
                                     palette,
                                 )
                                 .when(sort_asc, |b| b.bg(palette.accent_bg))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.clipboard_sort_asc = !this.clipboard_sort_asc;
-                                    reset_scroll("clipboard-virtual-list");
-                                    this.show_toast(
-                                        if this.clipboard_sort_asc {
-                                            "已切换为最早记录优先"
-                                        } else {
-                                            "已切换为最新记录优先"
-                                        },
-                                        cx,
-                                    );
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.clipboard_sort_asc = !this.clipboard_sort_asc;
+                                        reset_scroll("clipboard-virtual-list");
+                                        this.show_toast(
+                                            if this.clipboard_sort_asc {
+                                                "已切换为最早记录优先"
+                                            } else {
+                                                "已切换为最新记录优先"
+                                            },
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .when(has_history, |row| {
                                 if clear_confirming {
@@ -196,11 +327,13 @@ impl InterconnectWorkspace {
                                             ButtonSize::Sm,
                                             palette,
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if this.request_confirm("clear_clipboard", cx) {
-                                                this.clear_history(cx);
-                                            }
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                if this.request_confirm("clear_clipboard", cx) {
+                                                    this.clear_history(cx);
+                                                }
+                                            }),
+                                        ),
                                     )
                                 } else {
                                     row.child(
@@ -210,191 +343,83 @@ impl InterconnectWorkspace {
                                             palette.text_secondary,
                                             palette,
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if this.request_confirm("clear_clipboard", cx) {
-                                                this.clear_history(cx);
-                                            }
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                if this.request_confirm("clear_clipboard", cx) {
+                                                    this.clear_history(cx);
+                                                }
+                                            }),
+                                        ),
                                     )
                                 }
                             }),
                     ),
             )
             // 虚拟化滚动记录列表
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .child(if filtered_len == 0 {
-                        div()
-                            .w_full()
-                            .px(outer_px)
-                            .pt_2()
-                            .child(ui_empty_state_card(
-                                if !self.search_query.is_empty() {
-                                    "没有匹配的剪贴板记录"
-                                } else {
-                                    "暂无剪贴板记录"
-                                },
-                                "",
-                                true,
-                                palette,
-                            ))
-                            .into_any_element()
-                    } else {
-                        let items_for_list = items.clone();
-                        virtual_scroll_list(
-                            "clipboard-virtual-list",
-                            filtered_len,
-                            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                                range
-                                    .map(|idx| {
-                                        let item = items_for_list[idx].clone();
-                                        div()
-                                            .w_full()
-                                            .h(px(44.0))
-                                            .px(outer_px)
-                                            .child(
-                                                this.render_resources_clipboard_row(
-                                                    item, palette, cx,
-                                                ),
-                                            )
-                                            .into_any_element()
-                                    })
-                                    .collect()
-                            }),
-                        )
+            .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(
+                if filtered_len == 0 {
+                    div()
+                        .w_full()
+                        .px(outer_px)
+                        .pt_2()
+                        .child(ui_empty_state_card(
+                            if !self.search_query.is_empty() {
+                                "没有匹配的剪贴板记录"
+                            } else {
+                                "暂无剪贴板记录"
+                            },
+                            "",
+                            true,
+                            palette,
+                        ))
                         .into_any_element()
-                    }),
-            )
+                } else {
+                    let items_for_list = items.clone();
+                    virtual_scroll_list(
+                        "clipboard-virtual-list",
+                        filtered_len,
+                        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                            range
+                                .map(|idx| {
+                                    let item = items_for_list[idx].clone();
+                                    div()
+                                        .w_full()
+                                        .h(px(42.0))
+                                        .px(outer_px)
+                                        .child(
+                                            this.render_resources_clipboard_row(item, palette, cx),
+                                        )
+                                        .into_any_element()
+                                })
+                                .collect()
+                        }),
+                    )
+                    .into_any_element()
+                },
+            ))
     }
 
-    /// 剪贴板单行：整行点击直接复制（核心高频动作），右侧合并来源时间与星标/详情图标。
-    pub(crate) fn render_resources_clipboard_row(
+    fn render_resources_clipboard_row(
         &self,
         item: ClipboardItemView,
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let id = item.id;
-        let item_for_copy = item.clone();
-        let item_for_detail = item.clone();
-
-        let type_icon_path = resolve_clipboard_item_icon(&item);
-        let single_line_preview = item.single_line_preview.clone();
-        let meta_text = if item.source_short.trim().is_empty() {
-            item.relative_time()
-        } else {
-            format!("{} · {}", item.source_short, item.relative_time())
-        };
-
-        div()
-            .id(("res-clip-row", id as usize))
-            .w_full()
-            .h(px(42.0))
-            .px_3()
-            .rounded(px(8.0))
-            .overflow_hidden()
-            .cursor_pointer()
-            .hover(|s| s.bg(palette.surface_hover))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.copy_record(item_for_copy.clone(), cx);
-            }))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        img(type_icon_path)
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .flex_shrink_0()
-                            .object_fit(gpui::ObjectFit::Contain),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .line_clamp(1)
-                            .text_size(px(13.5))
-                            .text_color(palette.text_primary)
-                            .child(single_line_preview),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .max_w(px(150.0))
-                            .truncate()
-                            .pr_1()
-                            .text_size(px(12.0))
-                            .text_color(palette.text_muted)
-                            .child(meta_text),
-                    )
-                    .child(
-                        div()
-                            .id(("fav-star", id as usize))
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .flex_shrink_0()
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(palette.surface_subtle))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_favorite(id, cx);
-                            }))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                svg()
-                                    .path(if item.is_favorite {
-                                        "icons/star_filled.svg"
-                                    } else {
-                                        "icons/star.svg"
-                                    })
-                                    .size(px(14.5))
-                                    .text_color(if item.is_favorite {
-                                        rgb(0xF59E0B)
-                                    } else {
-                                        palette.text_muted.opacity(0.65).into()
-                                    }),
-                            ),
-                    )
-                    .child(
-                        ui_detail_icon_button(("clip-row-detail-btn", id as usize), palette)
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.open_item_detail(item_for_detail.clone(), cx);
-                            })),
-                    ),
-            )
+        render_clipboard_row(
+            item,
+            palette,
+            cx,
+            Self::copy_record,
+            Self::toggle_favorite,
+            Self::request_detail,
+        )
     }
 
     pub(crate) fn render_item_detail_subpage(
         &self,
         item: &ClipboardItemView,
         palette: ThemePalette,
+        window_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let item_copy = item.clone();
@@ -411,8 +436,8 @@ impl InterconnectWorkspace {
             None
         };
         let del_confirm_key = format!("clip_del:{item_del_id}");
-        let del_confirming = self.confirm_token.as_deref() == Some(del_confirm_key.as_str());
-        let compact = self.window_width < 880.0;
+        let del_confirming = self.confirm.as_deref() == Some(del_confirm_key.as_str());
+        let compact = window_width < 880.0;
 
         scroll_view(
             "item-detail-scroll",
@@ -434,12 +459,16 @@ impl InterconnectWorkspace {
                             div()
                                 .text_size(px(12.5))
                                 .text_color(palette.text_secondary)
-                                .child(format!(
-                                    "{}  ·  {}  ·  {}",
-                                    item.source_label(),
-                                    item.relative_time(),
-                                    item.mime_type
-                                )),
+                                .child(if item.is_file() {
+                                    format!(
+                                        "{}  ·  {}  ·  {}",
+                                        item.source_label(),
+                                        item.relative_time(),
+                                        item.mime_type
+                                    )
+                                } else {
+                                    format!("{}  ·  {}", item.source_label(), item.relative_time())
+                                }),
                         )
                         .child(
                             div()
@@ -459,9 +488,11 @@ impl InterconnectWorkspace {
                                         ButtonSize::Sm,
                                         palette,
                                     )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_favorite(item_fav_id, cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.toggle_favorite(item_fav_id, cx);
+                                        },
+                                    )),
                                 )
                                 .when_some(local_parent_dir, |row, dir_path| {
                                     row.child(
@@ -472,16 +503,18 @@ impl InterconnectWorkspace {
                                             ButtonSize::Sm,
                                             palette,
                                         )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Err(err) =
-                                                crate::host::file_manager::open_path(&dir_path)
-                                            {
-                                                this.show_toast(
-                                                    format!("打开目录失败：{err}"),
-                                                    cx,
-                                                );
-                                            }
-                                        })),
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if let Err(err) =
+                                                    DaemonClient::open_local_path(&dir_path)
+                                                {
+                                                    this.show_toast(
+                                                        format!("打开目录失败：{err}"),
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                        ),
                                     )
                                 })
                                 .child(
@@ -492,9 +525,11 @@ impl InterconnectWorkspace {
                                         ButtonSize::Sm,
                                         palette,
                                     )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.copy_record(item_copy.clone(), cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.copy_record(item_copy.clone(), cx);
+                                        },
+                                    )),
                                 )
                                 .child(
                                     ui_button(
@@ -508,11 +543,13 @@ impl InterconnectWorkspace {
                                         ButtonSize::Sm,
                                         palette,
                                     )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.request_confirm(del_confirm_key.clone(), cx) {
-                                            this.delete_record(item_del_id, cx);
-                                        }
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if this.request_confirm(del_confirm_key.clone(), cx) {
+                                                this.delete_record(item_del_id, cx);
+                                            }
+                                        },
+                                    )),
                                 ),
                         ),
                 )

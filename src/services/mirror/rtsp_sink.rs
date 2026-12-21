@@ -1,9 +1,7 @@
-//! Wi-Fi Display (WFD) + Xiaomi MiPlay RTSP 1.0 Sink client (`WifiDisplaySink` in `libmirror-jni.so`).
+//! Wi-Fi Display (WFD) + 小米 MiPlay RTSP 1.0 Sink 客户端（对应 `libmirror-jni.so` `WifiDisplaySink`）。
 //!
-//! Implements the M1–M7 RTSP handshake against the phone's `WifiDisplaySource`
-//! (default TCP port `7236`), plus RFC 2326 `$ <channel:u8> <len:u16_be>`
-//! interleaved RTP deframing and keyframe (`wfd_idr_request`) / `TEARDOWN`
-//! requests.
+//! 实现与手机端 `WifiDisplaySource`（默认 TCP 端口 `7236`）之间的 M1–M7 RTSP 握手、
+//! RFC 2326 `$ <channel:u8> <len:u16_be>` 交织 RTP 解帧，以及关键帧（`wfd_idr_request`）与 `TEARDOWN` 请求。
 
 use std::collections::HashMap;
 use anyhow::{bail, Context, Result};
@@ -12,17 +10,17 @@ use serde::{Deserialize, Serialize};
 use super::rtp_receiver::VideoCodec;
 use super::protocol::MiPlayCallKey;
 
-/// RTP transport mode negotiated in M3 (`wfd_client_rtp_ports`) and M6 (`SETUP`).
+/// 在 M3（`wfd_client_rtp_ports`）与 M6（`SETUP`）中协商的 RTP 传输模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RtpTransportMode {
-    /// `RTP/AVP/TCP;interleaved mode=play` — RTP packets multiplexed on the RTSP TCP socket.
+    /// `RTP/AVP/TCP;interleaved mode=play` — RTP 数据包复用在 RTSP TCP 连接上传输。
     TcpInterleaved,
-    /// `RTP/AVP/UDP;unicast <port> 0 mode=play` — RTP packets sent to local UDP `port`.
+    /// `RTP/AVP/UDP;unicast <port> 0 mode=play` — RTP 数据包发送至本机 UDP `port`。
     UdpUnicast { local_rtp_port: u16 },
 }
 
-/// Phase of the WFD RTSP Sink state machine.
+/// WFD RTSP Sink 状态机阶段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RtspPhase {
@@ -37,7 +35,7 @@ pub enum RtspPhase {
     Teardown,
 }
 
-/// Negotiated stream parameters reported by the phone in M4 (`SET_PARAMETER`).
+/// 手机在 M4（`SET_PARAMETER`）中上报的协商流参数。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NegotiatedWfdParams {
     pub stream_url: String,
@@ -71,16 +69,16 @@ impl Default for NegotiatedWfdParams {
     }
 }
 
-/// Parsed RTSP packet from the TCP stream: either a text RTSP message or an interleaved binary RTP frame.
+/// 从 TCP 流解析出的 RTSP 数据帧：文本 RTSP 报文或交织二进制 RTP 帧。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RtspStreamFrame {
-    /// RFC 2326 Section 10.12 interleaved binary data (`$ <channel:u8> <len:u16_be> <payload>`).
+    /// RFC 2326 第 10.12 节交织二进制数据（`$ <channel:u8> <len:u16_be> <payload>`）。
     Interleaved { channel: u8, payload: Vec<u8> },
-    /// RTSP/1.0 text request or response.
+    /// RTSP/1.0 文本请求或响应。
     Message(RtspMessage),
 }
 
-/// Parsed RTSP/1.0 text message (request or response).
+/// 已解析的 RTSP/1.0 文本报文（请求或响应）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RtspMessage {
     pub start_line: String,
@@ -242,7 +240,7 @@ impl RtspStreamDeframer {
     }
 }
 
-/// WFD + Xiaomi MiPlay RTSP Sink state machine (`WifiDisplaySink`).
+/// WFD + 小米 MiPlay RTSP Sink 状态机（`WifiDisplaySink`）。
 pub struct WfdRtspSession {
     source_ip: String,
     local_ip: String,
@@ -364,8 +362,8 @@ impl WfdRtspSession {
         }
     }
 
-    /// Handle an incoming RTSP message (request or response) from the phone's `WifiDisplaySource`
-    /// and return any outbound RTSP messages that must be written to the TCP socket.
+    /// 处理来自手机端 `WifiDisplaySource` 的入站 RTSP 报文（请求或响应），
+    /// 返回须写入 TCP 套接字的出站 RTSP 报文列表。
     pub fn handle_message(&mut self, msg: &RtspMessage) -> Result<Vec<Vec<u8>>> {
         if msg.is_response() {
             return self.handle_response(msg);
@@ -377,7 +375,7 @@ impl WfdRtspSession {
 
         match method {
             "OPTIONS" => {
-                // M1: Server queries Sink options -> reply 200 OK (with optional authMsgAck) and send M2 OPTIONS * RTSP/1.0
+                // M1：服务端查询 Sink 能力 -> 回复 200 OK（可选附带 authMsgAck）并发送 M2 OPTIONS * RTSP/1.0
                 self.phase = RtspPhase::OptionsExchanged;
                 let mut extra_m1_headers = String::new();
                 self.chosen_auth_key_type = 0;
@@ -455,7 +453,7 @@ impl WfdRtspSession {
                 Ok(vec![reply.into_bytes(), m2.into_bytes()])
             }
             "GET_PARAMETER" => {
-                // M3 (capability query) or periodic keepalive GET_PARAMETER
+                // M3（能力查询）或周期性 GET_PARAMETER 心跳保活
                 if msg.body.trim().is_empty() {
                     let reply = format!(
                         "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n"
@@ -475,7 +473,7 @@ impl WfdRtspSession {
                 Ok(vec![reply.into_bytes()])
             }
             "SET_PARAMETER" => {
-                // M4 (set negotiated parameters) or M5 (wfd_trigger_method: SETUP/PLAY/PAUSE/TEARDOWN)
+                // M4（下发协商参数）或 M5（wfd_trigger_method: SETUP/PLAY/PAUSE/TEARDOWN）
                 let mut trigger_method: Option<String> = None;
                 self.parse_set_parameter_body(&msg.body, &mut trigger_method);
 
@@ -532,7 +530,7 @@ impl WfdRtspSession {
 
         match req_method {
             "SETUP" => {
-                // Parse Session header (strip `;timeout=...`) and Transport `server_port`, then issue M7 PLAY
+                // 解析 Session 头（剥离 `;timeout=...`）与 Transport `server_port`，随后发出 M7 PLAY
                 if let Some(raw_session) = msg.header("Session") {
                     let clean = raw_session
                         .split(';')
@@ -589,7 +587,7 @@ impl WfdRtspSession {
             }
             match param {
                 "wfd_video_formats" => {
-                    // CEA/VESA/HH bitmasks supporting up to 1080p60
+                    // 最高支持 1080p60 的 CEA/VESA/HH 分辨率位掩码
                     lines.push(
                         "wfd_video_formats: 00 00 02 04 0001FFFF 1FFFFFFF 00000FFF 00 0000 0000 00 none none"
                             .to_string(),
@@ -602,7 +600,7 @@ impl WfdRtspSession {
                     lines.push("wfd_audio_codecs_v2: 1 3".to_string());
                 }
                 "wfd_video_enctype" => {
-                    // 0 = H.264 (preferred for lowest latency and universal SPS/PPS/IDR recovery)
+                    // 0 = H.264（最低延迟且具备通用 SPS/PPS/IDR 恢复能力）
                     lines.push("wfd_video_enctype: 0".to_string());
                 }
                 "wfd_video_gamuttype" => {
@@ -745,8 +743,8 @@ impl WfdRtspSession {
                     lines.push("xiaomi_v2_audio_info: 48000 16 2 3 192000".to_string());
                 }
                 "wfd_buffer_capabity" => {
-                    // Matches WifiDisplaySink::registerWFDCapability (0xb5d364):
-                    // base = 0x64 (100) when auth_key is configured, 0x24 (36) otherwise; ORed with 0x02 => 102 or 38.
+                    // 对应 WifiDisplaySink::registerWFDCapability (0xb5d364)：
+                    // 配置 auth_key 时基值为 0x64 (100)，否则为 0x24 (36)；按位或 0x02 得 102 或 38。
                     let cap = if self
                         .auth_params
                         .as_ref()
@@ -897,7 +895,7 @@ impl WfdRtspSession {
         }
     }
 
-    /// Build M6 `SETUP` request.
+    /// 构造 M6 `SETUP` 请求。
     pub fn build_setup_request(&mut self) -> Vec<u8> {
         let cseq = self.alloc_cseq("SETUP");
         let transport = self.setup_transport_header();
@@ -908,7 +906,7 @@ impl WfdRtspSession {
         .into_bytes()
     }
 
-    /// Build M7 `PLAY` request.
+    /// 构造 M7 `PLAY` 请求。
     pub fn build_play_request(&mut self) -> Vec<u8> {
         let cseq = self.alloc_cseq("PLAY");
         let url = &self.negotiated.stream_url;
@@ -920,7 +918,7 @@ impl WfdRtspSession {
         format!("PLAY {url} RTSP/1.0\r\nCSeq: {cseq}\r\n{session_hdr}\r\n").into_bytes()
     }
 
-    /// Build `PAUSE` request.
+    /// 构造 `PAUSE` 请求。
     pub fn build_pause_request(&mut self) -> Vec<u8> {
         let cseq = self.alloc_cseq("PAUSE");
         let url = &self.negotiated.stream_url;
@@ -932,7 +930,7 @@ impl WfdRtspSession {
         format!("PAUSE {url} RTSP/1.0\r\nCSeq: {cseq}\r\n{session_hdr}\r\n").into_bytes()
     }
 
-    /// Build `SET_PARAMETER` with `wfd_idr_request` to request an immediate IDR keyframe from the phone.
+    /// 构造带 `wfd_idr_request` 的 `SET_PARAMETER` 请求，向手机请求立即发送 IDR 关键帧。
     pub fn build_idr_request(&mut self) -> Vec<u8> {
         let cseq = self.alloc_cseq("SET_PARAMETER");
         let body = "wfd_idr_request\r\n";
@@ -948,7 +946,7 @@ impl WfdRtspSession {
         .into_bytes()
     }
 
-    /// Build `TEARDOWN` request.
+    /// 构造 `TEARDOWN` 请求。
     pub fn build_teardown_request(&mut self) -> Vec<u8> {
         let cseq = self.alloc_cseq("TEARDOWN");
         let url = &self.negotiated.stream_url;
@@ -982,9 +980,9 @@ fn parse_hex_16_bytes(val: &str) -> Option<[u8; 16]> {
 }
 
 
-/// Matches `WifiDisplaySink::genAuthKey(1)` (`0xb4e600..0xb4e7e8`):
-/// concatenates `{local_ip}{local_port}{remote_ip}{remote_port}`, shifts every ASCII digit
-/// `'0'..='9'` by `+0x31` (`'a'..='j'`), and returns the 32-char lowercase MD5 hex digest.
+/// 对应 `WifiDisplaySink::genAuthKey(1)`（`0xb4e600..0xb4e7e8`）：
+/// 拼接 `{local_ip}{local_port}{remote_ip}{remote_port}`，将所有 ASCII 数字 `'0'..='9'`
+/// 偏移 `+0x31`（变为 `'a'..='j'`），返回 32 位小写 MD5 十六进制摘要。
 pub fn gen_ip_port_auth_key(
     local_ip: &str,
     local_port: u16,
@@ -999,8 +997,8 @@ pub fn gen_ip_port_auth_key(
     md5_hex_lower(&shifted)
 }
 
-/// Matches `OAuth::hmac<SHA256 / SHA1 / MD5>` (`0xb4284c..0xb42d50`):
-/// computes lowercase hex HMAC of `message` using `key`.
+/// 对应 `OAuth::hmac<SHA256 / SHA1 / MD5>`（`0xb4284c..0xb42d50`）：
+/// 使用 `key` 计算 `message` 的小写十六进制 HMAC。
 pub fn compute_rtsp_hmac_hex(alg: u32, message: &str, key: &str) -> Option<String> {
     use hmac::{Hmac, KeyInit, Mac};
     match alg {
@@ -1127,7 +1125,7 @@ mod tests {
         let mut deframer = RtspStreamDeframer::new();
         let mut session = WfdRtspSession::new("192.168.1.50", RtpTransportMode::TcpInterleaved);
 
-        // M1: Server sends OPTIONS * RTSP/1.0
+        // M1：服务端发送 OPTIONS * RTSP/1.0
         deframer.push_bytes(
             b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\n\r\n",
         );
@@ -1138,7 +1136,7 @@ mod tests {
         assert_eq!(m1_out.len(), 2); // M1 200 OK + M2 OPTIONS
         assert_eq!(session.phase(), RtspPhase::OptionsExchanged);
 
-        // M3: Server sends GET_PARAMETER
+        // M3：服务端发送 GET_PARAMETER
         let m3_body = "wfd_video_formats\r\nwfd_audio_codecs\r\nwfd_video_enctype\r\nwfd_client_rtp_ports\r\n";
         let m3_raw = format!(
             "GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 2\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{}",
@@ -1155,7 +1153,7 @@ mod tests {
         assert!(m3_reply_str.contains("wfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play"));
         assert!(m3_reply_str.contains("wfd_video_enctype: 0"));
 
-        // M4: Server sends SET_PARAMETER with selected codec and bitrate
+        // M4：服务端发送 SET_PARAMETER，指定编解码器与码率
         let m4_body = "wfd_video_enctype: 1\r\nwfd_video_bitrate: 15000000\r\nwfd_presentation_URL: rtsp://192.168.1.50/wfd1.0/streamid=0 none\r\n";
         let m4_raw = format!(
             "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{}",
@@ -1171,7 +1169,7 @@ mod tests {
         assert_eq!(session.negotiated().video_codec, VideoCodec::Hevc);
         assert_eq!(session.negotiated().video_bitrate, 15_000_000);
 
-        // M5: Server sends SET_PARAMETER with wfd_trigger_method: SETUP
+        // M5：服务端发送 SET_PARAMETER（wfd_trigger_method: SETUP）
         let m5_body = "wfd_trigger_method: SETUP\r\n";
         let m5_raw = format!(
             "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 4\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{}",
@@ -1183,13 +1181,13 @@ mod tests {
             panic!("expected M5 message");
         };
         let m5_out = session.handle_message(&m5).unwrap();
-        assert_eq!(m5_out.len(), 2); // M5 200 OK + M6 SETUP request
+        assert_eq!(m5_out.len(), 2); // M5 200 OK + M6 SETUP 请求
         assert_eq!(session.phase(), RtspPhase::AwaitingSetupResponse);
         let setup_str = String::from_utf8_lossy(&m5_out[1]);
         assert!(setup_str.starts_with("SETUP rtsp://192.168.1.50/wfd1.0/streamid=0 RTSP/1.0"));
         assert!(setup_str.contains("Transport: RTP/AVP/TCP;interleaved=0-1"));
 
-        // M6 response: Server replies 200 OK with Session ID -> triggers M7 PLAY
+        // M6 响应：服务端返回 200 OK 与 Session ID -> 触发 M7 PLAY
         deframer.push_bytes(
             b"RTSP/1.0 200 OK\r\nCSeq: 2\r\nSession: 987654321;timeout=30\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n",
         );
@@ -1197,11 +1195,11 @@ mod tests {
             panic!("expected M6 response");
         };
         let m6_out = session.handle_message(&m6_resp).unwrap();
-        assert_eq!(m6_out.len(), 1); // M7 PLAY request
+        assert_eq!(m6_out.len(), 1); // M7 PLAY 请求
         assert_eq!(session.session_id(), Some("987654321"));
         assert_eq!(session.phase(), RtspPhase::AwaitingPlayResponse);
 
-        // M7 response + interleaved RTP frame back-to-back
+        // M7 响应与交织 RTP 帧紧邻到达
         deframer.push_bytes(b"RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: 987654321\r\n\r\n");
         deframer.push_bytes(&[b'$', 0, 0x00, 0x04, 0xDE, 0xAD, 0xBE, 0xEF]);
 
@@ -1231,7 +1229,7 @@ mod tests {
             auth_key: "0123456789abcdef".to_string(),
         }));
 
-        // M1 with authMsg, authKeyType: 3, authAlgorithmTypes: 4 (HMAC-SHA256)
+        // M1 携带 authMsg、authKeyType: 3、authAlgorithmTypes: 4 (HMAC-SHA256)
         deframer.push_bytes(
             b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\nauthMsg: challenge_123\r\nauthKeyType: 3\r\nauthAlgorithmTypes: 4\r\n\r\n",
         );
@@ -1250,7 +1248,7 @@ mod tests {
         assert!(m2_req.contains("lib_version: 4.0.6101515 20241212\r\n"));
         assert!(m2_req.contains("authMsg:"));
 
-        // M3 GET_PARAMETER querying wfd_buffer_capabity and wfd_data_encrypt
+        // M3 GET_PARAMETER 查询 wfd_buffer_capabity 与 wfd_data_encrypt
         let m3_body = "wfd_buffer_capabity\r\nwfd_data_encrypt\r\nlib_version\r\n";
         let m3_raw = format!(
             "GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 2\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{}",

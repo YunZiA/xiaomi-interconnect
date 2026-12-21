@@ -1,30 +1,29 @@
-//! MIUI+ capability negotiation (`com.miui.circulate.api.protocol.miuiplus`).
+//! MIUI+ 能力协商（对应 `com.miui.circulate.api.protocol.miuiplus`）。
 //!
-//! `MiuiPlusClient` discovers the `com.xiaomi.mirror` provider and reads one
-//! capability entry: key `"pc"`, value `"mpa"` (audio-to-PC), provider version
-//! `30600`. Peers that see `mpa` offer the "音频流转到 PC" entry, so the Linux
-//! peer only advertises it once an audio sink is actually wired.
+//! `MiuiPlusClient` 发现 `com.xiaomi.mirror` Provider 后读取能力项：
+//! 键 `"pc"`、值 `"mpa"`（音频流转到 PC）、Provider 版本 `30600`。
+//! 对端发现 `mpa` 后会展示“音频流转到 PC”入口，因此 Linux 端仅在音频接收槽就绪后宣告该能力。
 
-/// `MiuiPlusClient.KEY_CAPABILITY`.
+/// `MiuiPlusClient.KEY_CAPABILITY`。
 pub const CAPABILITY_KEY: &str = "pc";
-/// `MiuiPlusClient.VALUE_CAPABILITY` — audio-to-PC.
+/// `MiuiPlusClient.VALUE_CAPABILITY`（音频流转到 PC）。
 pub const CAPABILITY_AUDIO_TO_PC: &str = "mpa";
-/// `MiuiPlusClient.MIUIPLUS_VERSION`.
+/// `MiuiPlusClient.MIUIPLUS_VERSION`。
 pub const MIUIPLUS_VERSION: i32 = 30_600;
-/// `MiuiPlusClient.SUPPORT_AUDIO_TO_PC_VERSION` (from `api/protocol/miuiplus`).
+/// `MiuiPlusClient.SUPPORT_AUDIO_TO_PC_VERSION`（来自 `api/protocol/miuiplus`）。
 pub const SUPPORT_AUDIO_TO_PC_VERSION: i32 = 5;
 
-/// `CirculateConstants.FunctionType` values relevant to a Linux desktop.
+/// 适用于 Linux 桌面的 `CirculateConstants.FunctionType` 枚举值。
 pub mod function_type {
     pub const AUDIO_TO_PC: i32 = 5;
 }
 
-/// Capability set advertised alongside the device profile.
+/// 随设备资料一同宣告的能力集合。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MiuiPlusCapabilities {
-    /// Provider version mirrored into the profile.
+    /// 对外宣告的 Provider 版本号。
     pub version: i32,
-    /// `pc` values (e.g. `["mpa"]`).
+    /// `pc` 能力值列表（例如 `["mpa"]`）。
     pub capabilities: Vec<String>,
 }
 
@@ -38,8 +37,7 @@ impl Default for MiuiPlusCapabilities {
 }
 
 impl MiuiPlusCapabilities {
-    /// Audio-to-PC advertising requires both the `mpa` value and a version at
-    /// least [`SUPPORT_AUDIO_TO_PC_VERSION`].
+    /// 宣告音频流转到 PC 需同时满足：传入版本不低于 [`SUPPORT_AUDIO_TO_PC_VERSION`] 且具备 `mpa` 能力。
     pub fn with_audio_to_pc(mut self, version: i32) -> Self {
         if version >= SUPPORT_AUDIO_TO_PC_VERSION && !self.supports_audio_to_pc() {
             self.capabilities.push(CAPABILITY_AUDIO_TO_PC.to_owned());
@@ -53,7 +51,7 @@ impl MiuiPlusCapabilities {
             .any(|value| value == CAPABILITY_AUDIO_TO_PC)
     }
 
-    /// Profile `FunctionType` list this peer should report.
+    /// 返回本端应上报的 `FunctionType` 列表。
     pub fn function_types(&self) -> Vec<i32> {
         let mut types = Vec::new();
         if self.supports_audio_to_pc() {
@@ -62,7 +60,7 @@ impl MiuiPlusCapabilities {
         types
     }
 
-    /// `(key, value)` pairs as read by `MiuiPlusClient` consumers.
+    /// 返回供 `MiuiPlusClient` 消费的 `(key, value)` 键值对列表。
     pub fn entries(&self) -> Vec<(&'static str, &str)> {
         self.capabilities
             .iter()

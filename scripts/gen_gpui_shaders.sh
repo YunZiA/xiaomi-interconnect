@@ -10,7 +10,7 @@ SRC_DIR="${1:?用法: $0 <gpui-pre-windows 的 src 目录>}"
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
 
-modules=(quad shadow path_rasterization path_sprite underline monochrome_sprite subpixel_sprite polychrome_sprite)
+modules=(quad opaque_quad shadow path_tile underline monochrome_sprite subpixel_sprite polychrome_sprite)
 
 hlsl_to_rs() { # <hlsl> <module> <out_rs>
     local hlsl="$1" mod="$2" rs="$3"
@@ -34,5 +34,4 @@ RS="$SRC_DIR/shaders_bytes.generated.rs"
 for m in "${modules[@]}"; do
     hlsl_to_rs "$SRC_DIR/shaders.hlsl" "$m" "$RS"
 done
-hlsl_to_rs "$SRC_DIR/color_text_raster.hlsl" "emoji_rasterization" "$RS"
 echo "已生成 $RS ($(wc -c < "$RS") bytes)"

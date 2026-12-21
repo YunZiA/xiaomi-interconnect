@@ -1,4 +1,4 @@
-//! helper events operations on an explicitly owned runtime.
+//! 显式绑定到单个 [`Runtime`] 实例的服务事件消费与本地投递处理。
 
 use super::clipboard::decode_clipboard_image_path;
 use super::clipboard_source::{needs_device_name, ClipboardDeviceNames};
@@ -20,9 +20,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 
-/// Convert a machine-readable, data-free helper code into a user-facing hint.
-/// This is intentionally a closed list: an unrecognized child-process line
-/// cannot become UI text or expose a value it was not designed to carry.
+/// 将无敏感数据的机器可读诊断码映射为用户可读提示；
+/// 此处刻意采用封闭白名单，避免未知状态码演变为 UI 文案或泄露协议原文。
 pub(super) fn xiaomi_diagnostic_message(code: &str) -> &'static str {
     match code {
         "peer_discovered" => "已发现一台匿名小米设备，正在检查连接条件",
@@ -132,6 +131,29 @@ fn register_xiaomi_clipboard_text_event(
 impl Runtime {
     pub(super) fn handle_xiaomi_clipboard_event(
         self: &Arc<Self>,
+        stop: &interconnect_core::driver_api::StopToken,
+        event: XiaomiInboundClipboardEvent,
+    ) -> bool {
+        // 代次关闭与本地投递串行化；在旧账号真正停止后不能再写系统剪贴板。
+        let mut pending = Some(event);
+        let delivered = stop.with_running(|| {
+            let event = pending.take().expect("剪贴板事件只消费一次");
+            if !self.cross_device_flow_enabled() || !self.clipboard_sync_enabled() {
+                self.discard_pending_clipboard_file(&event);
+                return Ok(false);
+            }
+            self.deliver_xiaomi_clipboard_event(stop, event);
+            Ok(true)
+        });
+        if let Some(event) = pending {
+            self.discard_pending_clipboard_file(&event);
+        }
+        delivered.unwrap_or(false)
+    }
+
+    fn deliver_xiaomi_clipboard_event(
+        self: &Arc<Self>,
+        stop: &interconnect_core::driver_api::StopToken,
         mut event: XiaomiInboundClipboardEvent,
     ) {
         if needs_device_name(&event.source_device_id, &event.source_device_name) {
@@ -140,10 +162,11 @@ impl Runtime {
                 event.source_device_name = name.to_owned();
             }
         }
-        if self.is_screen_locked() && matches!(event.kind.as_str(), "text" | "file") {
-            tracing::debug!(kind = %event.kind, "Screen LOCKED, queueing remote clipboard event");
-            self.queue_screen_locked_clipboard_event(event);
-            return;
+        if matches!(event.kind.as_str(), "text" | "file") {
+            let Some(ready) = self.queue_screen_locked_clipboard_event(stop, event) else {
+                return;
+            };
+            event = ready;
         }
         match event.kind.as_str() {
             "text" => self.handle_xiaomi_clipboard_text_event(event),
@@ -197,7 +220,7 @@ impl Runtime {
         if event.text.is_empty() {
             return;
         }
-        if !crate::continuity::channel_rpc::is_cross_device_clipboard_sync_enabled() {
+        if !self.clipboard_sync_enabled() {
             return;
         }
         let records = self.daemon_history_records().unwrap_or_default();
@@ -242,15 +265,9 @@ impl Runtime {
             self.set_last_error(format!("Store Xiaomi clipboard event failed: {error}"));
             return;
         }
-        self.transport
-            .client
-            .lock()
-            .unwrap()
-            .mark_message_center_ready(1);
         match clipboard_result {
             Ok(()) => {
                 *self.last_error.lock().unwrap() = None;
-                self.queue_tray_text(text.clone());
                 if self.tray_flash_enabled() {
                     self.trigger_tray_flash();
                 }
@@ -325,7 +342,7 @@ impl Runtime {
                 return;
             }
         };
-        if !crate::continuity::channel_rpc::is_cross_device_clipboard_sync_enabled() {
+        if !self.clipboard_sync_enabled() {
             return;
         }
         if !register_xiaomi_clipboard_event(
@@ -338,11 +355,8 @@ impl Runtime {
         }
 
         let is_image = event.mime_type.starts_with("image/");
-        // Xiaomi 17 can publish image/heic and image/heif. Those files are valid
-        // clipboard media, but the small native decoder intentionally supports
-        // only the formats needed for direct RGBA clipboard writes. Keep the
-        // downloaded file and fall back to file-clipboard handling when decoding
-        // is unavailable; a decoder limitation must not discard a valid transfer.
+        // 部分小米设备会发布 `image/heic` / `image/heif`；虽然本地轻量解码器仅覆盖直接写入 RGBA 剪贴板所需格式，
+        // 这些文件仍是有效的剪贴板媒体。解码不可用时保留已下载文件并回退为文件剪贴板处理，不能因解码器限制丢弃有效传输。
         let mut image_decode_error = None;
         let decoded_image = if is_image {
             match decode_clipboard_image_path(&path) {
@@ -378,25 +392,11 @@ impl Runtime {
             self.set_last_error(format!("Store Xiaomi clipboard file failed: {error}"));
             return;
         }
-        if !is_image || decoded_image.is_none() {
-            // The Flutter window may be closed while the daemon keeps syncing.
-            // In that case the minimal GTK tray host owns text/uri-list. This is
-            // also the safe fallback for valid image formats that the native RGBA
-            // decoder cannot decode.
-            self.queue_tray_file(path.clone());
-        }
-        self.transport
-            .client
-            .lock()
-            .unwrap()
-            .mark_message_center_ready(1);
         self.arm_remote_clipboard_restore_timer(Instant::now());
         let clipboard_result = if let Some(image) = decoded_image.as_ref() {
             self.write_decoded_clipboard_image(image)
         } else {
-            // Generic files are placed on the desktop clipboard by the Linux GTK
-            // frontend as text/uri-list after this persisted event is pumped.
-            Ok(())
+            self.write_clipboard_files(&[path])
         };
         let accepted = match clipboard_result {
             Ok(()) if image_decode_error.is_none() => {
@@ -408,20 +408,17 @@ impl Runtime {
                     "Received Xiaomi image was kept as a file because it cannot be decoded"
                         .to_owned()
                 }));
-                // The file is still a valid accepted clipboard item even when the
-                // optional native image decoder cannot handle its format.
+                // 即使内置图片解码器不支持该格式，已接收的文件本身仍是有效的剪贴板条目。
                 true
             }
             Err(error) => {
-                self.set_last_error(format!("Write Xiaomi image to Linux failed: {error}"));
+                self.set_last_error(format!("写入系统剪贴板失败：{error}"));
                 false
             }
         };
 
-        // The event was deduplicated before processing, so this fires once for
-        // the first accepted copy even when Xiaomi delivers the same publication
-        // over both the inbound and outbound routes. Trigger it after the Linux
-        // clipboard write so a failed paste never produces a false notification.
+        // 事件在进入处理前已完成去重，因此即使手机同时经入站与出站路由投递同一条发布，
+        // 也仅在首次接收时触发一次通知；且放在写入本机剪贴板之后触发，防止写入失败时误报。
         if accepted {
             if self.tray_flash_enabled() {
                 self.trigger_tray_flash();
@@ -439,9 +436,9 @@ impl Runtime {
         }
     }
 
-    pub(super) fn handle_xiaomi_service_message(self: &Arc<Self>, message: XiaomiServiceMessage) {
+    pub(super) fn handle_xiaomi_service_message(self: &Arc<Self>, stop: &interconnect_core::driver_api::StopToken, message: XiaomiServiceMessage) {
         match message {
-            XiaomiServiceMessage::Clipboard(event) => self.handle_xiaomi_clipboard_event(event),
+            XiaomiServiceMessage::Clipboard(event) => { self.handle_xiaomi_clipboard_event(stop, event); }
             XiaomiServiceMessage::Route(event) => {
                 if !event.ip.is_empty() && event.kcp_port > 0 && event.kcp_port <= u32::from(u16::MAX) {
                     if let Ok(guard) = self.transport.discovery.lock() {
@@ -486,6 +483,7 @@ impl Runtime {
                     devices.len()
                 };
                 if !connected {
+                    self.plugin_host.mirror_cast.clear_subroute_opening(&id_upper);
                     tracing::debug!(%id_upper, "Xiaomi helper route disconnected; retaining cached WLAN endpoint for reconnect");
                 }
                 if active_devices == 0 {
@@ -538,44 +536,6 @@ impl Runtime {
         }
     }
 
-    pub(super) fn read_service_events(
-        self: &Arc<Self>,
-        receiver: std::sync::mpsc::Receiver<XiaomiServiceMessage>,
-        generation: u64,
-    ) {
-        for message in receiver {
-            if self
-                .transport
-                .xiaomi_inbound_generation
-                .load(Ordering::Acquire)
-                != generation
-            {
-                return;
-            }
-            self.handle_xiaomi_service_message(message);
-        }
-        if self
-            .transport
-            .xiaomi_inbound_generation
-            .load(Ordering::Acquire)
-            == generation
-        {
-            self.plugin_host.notify_trans.clear_reported_statuses();
-            self.transport
-                .service_running
-                .store(false, Ordering::Release);
-            self.transport
-                .connected_xiaomi_devices
-                .lock()
-                .unwrap()
-                .clear();
-            self.transport
-                .client
-                .lock()
-                .unwrap()
-                .mark_transport_disconnected();
-        }
-    }
 }
 
 #[cfg(test)]

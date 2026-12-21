@@ -2,32 +2,38 @@
 
 use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px};
 
-use crate::gpui_app::components::{ButtonSize, ButtonVariant, ui_button, ui_grouped_card};
+use super::ControlCenterModal;
+use crate::gpui_app::assets::avatar_image_sized;
+use crate::gpui_app::components::{
+    ButtonSize, ButtonVariant, card_bg as comp_card_bg, row_divider_color as comp_row_divider,
+    ui_button, ui_grouped_card, ui_section_label,
+};
+use crate::gpui_app::store::Confirmable;
 use crate::gpui_app::theme::ThemePalette;
-use crate::gpui_app::workspace::{InterconnectWorkspace, avatar_image_sized};
 
-impl InterconnectWorkspace {
+impl ControlCenterModal {
     /// 渲染账号资料卡片与本机设备信息卡片。
     pub(super) fn render_control_tab_account(
         &self,
         palette: ThemePalette,
+        scale_factor: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let card_bg = Self::control_card_bg(palette);
-        let div_col = Self::control_row_divider(palette);
-        let display_name = if !self.snapshot.logged_in {
+        let card_bg = comp_card_bg(palette);
+        let div_col = comp_row_divider(palette);
+        let display_name = if !self.snapshot(cx).logged_in {
             "未登录小米账号".to_owned()
-        } else if !self.snapshot.account_nickname.is_empty() {
-            self.snapshot.account_nickname.clone()
+        } else if !self.snapshot(cx).account_nickname.is_empty() {
+            self.snapshot(cx).account_nickname.clone()
         } else {
             "小米账号（已连接）".to_owned()
         };
-        let logout_confirming = self.confirm_token.as_deref() == Some("ctrl_logout");
+        let logout_confirming = self.confirm.as_deref() == Some("ctrl_logout");
         let device_name_changed =
-            self.device_name_input.read(cx).text().trim() != self.snapshot.device_name;
+            self.device_name_input.read(cx).text().trim() != self.snapshot(cx).device_name;
         let show_save_btn = device_name_changed || self.device_name_saving;
         let save_device_name_enabled = device_name_changed && !self.device_name_saving;
-        let device_id = self.snapshot.device_id.clone();
+        let device_id = self.snapshot(cx).device_id.clone();
 
         div()
             .w_full()
@@ -55,13 +61,10 @@ impl InterconnectWorkspace {
                             .items_center()
                             .gap_3()
                             .child(
-                                if let Some(ref avatar_path) = self.snapshot.account_avatar_path {
-                                    avatar_image_sized(
-                                        avatar_path,
-                                        42.0,
-                                        self.window_scale_factor,
-                                    )
-                                    .into_any_element()
+                                if let Some(ref avatar_path) = self.snapshot(cx).account_avatar_path
+                                {
+                                    avatar_image_sized(avatar_path, 42.0, scale_factor)
+                                        .into_any_element()
                                 } else {
                                     div()
                                         .w(px(42.0))
@@ -100,15 +103,18 @@ impl InterconnectWorkspace {
                                             .truncate()
                                             .text_size(px(11.5))
                                             .text_color(palette.text_muted)
-                                            .child(if !self.snapshot.logged_in {
+                                            .child(if !self.snapshot(cx).logged_in {
                                                 "登录后自动发现同账号小米设备".to_owned()
                                             } else {
-                                                format!("小米 ID · {}", self.snapshot.account_user_id)
+                                                format!(
+                                                    "小米 ID · {}",
+                                                    self.snapshot(cx).account_user_id
+                                                )
                                             }),
                                     ),
                             ),
                     )
-                    .child(if self.snapshot.logged_in {
+                    .child(if self.snapshot(cx).logged_in {
                         ui_button(
                             "ctrl-logout-btn",
                             if logout_confirming {
@@ -128,20 +134,25 @@ impl InterconnectWorkspace {
                             if !this.request_confirm("ctrl_logout", cx) {
                                 return;
                             }
-                            this.snapshot.logged_in = false;
+                            this.update_snapshot(cx, |snapshot| snapshot.logged_in = false);
                             cx.notify();
                             let client = this.client.clone();
                             cx.spawn(async move |this, cx| {
-                                let snap = cx
+                                let (result, snap) = cx
                                     .background_executor()
                                     .spawn(async move {
-                                        let _ = client.logout();
-                                        client.fetch_snapshot()
+                                        let result = client.logout();
+                                        (result, client.fetch_snapshot())
                                     })
                                     .await;
                                 let _ = this.update(cx, |this, cx| {
-                                    this.snapshot = snap;
-                                    this.show_toast("已退出小米账号", cx);
+                                    this.replace_snapshot(snap, cx);
+                                    match result {
+                                        Ok(()) => this.show_toast("已退出小米账号", cx),
+                                        Err(err) => {
+                                            this.show_toast(format!("退出小米账号失败：{err}"), cx)
+                                        }
+                                    }
                                     cx.notify();
                                 });
                             })
@@ -167,7 +178,7 @@ impl InterconnectWorkspace {
                     .w_full()
                     .flex()
                     .flex_col()
-                    .child(Self::render_control_section_header("本机信息", palette))
+                    .child(ui_section_label("本机信息", palette))
                     .child(
                         ui_grouped_card(palette)
                             .child(
@@ -228,7 +239,8 @@ impl InterconnectWorkspace {
                                                     .when(save_device_name_enabled, |button| {
                                                         button.on_click(cx.listener(
                                                             |this, _, window, cx| {
-                                                                window.focus(&this.focus_handle, cx);
+                                                                window
+                                                                    .focus(&this.focus_handle, cx);
                                                                 this.save_device_name(cx);
                                                             },
                                                         ))
@@ -307,7 +319,7 @@ impl InterconnectWorkspace {
             return;
         }
         let name = self.device_name_input.read(cx).text().trim().to_owned();
-        if name == self.snapshot.device_name {
+        if name == self.snapshot(cx).device_name {
             return;
         }
 
@@ -328,8 +340,9 @@ impl InterconnectWorkspace {
                 this.device_name_saving = false;
                 match result {
                     Ok(snapshot) => {
-                        this.snapshot = snapshot;
-                        let name = this.snapshot.device_name.clone();
+                        this.replace_snapshot(snapshot, cx);
+                        let name = this.snapshot(cx).device_name.clone();
+                        this.last_synced_device_name = name.clone();
                         this.device_name_input
                             .update(cx, |input, cx| input.set_text(name, cx));
                         this.show_toast("本机名称已保存，设备广播将自动更新", cx);
@@ -343,28 +356,34 @@ impl InterconnectWorkspace {
     }
 
     pub(crate) fn toggle_spoof_as_pad(&mut self, cx: &mut Context<Self>) {
-        let next = !self.snapshot.spoof_as_pad;
-        self.snapshot.spoof_as_pad = next;
+        let next = !self.snapshot(cx).spoof_as_pad;
+        self.update_snapshot(cx, |snapshot| snapshot.spoof_as_pad = next);
         cx.notify();
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
-            let snap = cx
+            let (res, snap) = cx
                 .background_executor()
                 .spawn(async move {
-                    let _ = client.set_spoof_as_pad(next);
-                    client.fetch_snapshot()
+                    let r = client.set_spoof_as_pad(next);
+                    let snap = client.fetch_snapshot();
+                    (r, snap)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.snapshot = snap;
-                this.show_toast(
-                    if next {
-                        "已切换为平板标识，正在同步至手机"
-                    } else {
-                        "已切换为电脑标识，正在同步至手机"
-                    },
-                    cx,
-                );
+                this.replace_snapshot(snap, cx);
+                match res {
+                    Ok(()) => this.show_toast(
+                        if next {
+                            "已切换为平板标识，正在同步至手机"
+                        } else {
+                            "已切换为电脑标识，正在同步至手机"
+                        },
+                        cx,
+                    ),
+                    Err(err) => {
+                        this.show_toast(format!("保存设备标识失败：{err}"), cx);
+                    }
+                }
                 cx.notify();
             });
         })

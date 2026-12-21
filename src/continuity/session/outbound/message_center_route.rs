@@ -51,11 +51,8 @@ impl MessageCenterRoute {
     }
 
     pub(super) fn matches_route(&self, logical: &LogiConnFrame) -> bool {
-        logical.logi_conn_id == self.logi_conn_id
-            && logical.remote_id == u32::from(self.local_id)
-            && self
-                .peer_id
-                .is_none_or(|peer_id| logical.local_id == u32::from(peer_id))
+        use crate::continuity::netbus::routes::{matches_logical_route, LogicalRouteMatch};
+        matches_logical_route(logical, self.local_id, self.peer_id, self.logi_conn_id, LogicalRouteMatch::MessageCenter)
     }
 
     pub(super) fn handle_logical(
@@ -94,10 +91,8 @@ impl MessageCenterRoute {
                     return Err(AttemptFailure::LogicalOpenRejected(response.status));
                 }
                 self.response_private_data_len = response.private_data.len();
-                // The local-master request omits private data and sets
-                // `further_confirm = false`.
-                // Xiaomi's requester state machine moves directly to connected
-                // after a successful response and intentionally sends no Ack.
+                // 本地主控（local-master）请求省略私有数据并将 `further_confirm` 设为 `false`。
+                // 小米请求方状态机在收到成功响应后直接进入已连接态，刻意不再发送 Ack。
                 self.phase = MessageCenterRoutePhase::Connected;
                 Ok(())
             }
@@ -125,8 +120,7 @@ impl MessageCenterRoute {
             .ok_or(AttemptFailure::ApplicationRouteMismatch)?;
         let module_payload = encode_typed_module_payload(module, body)
             .map_err(|_| AttemptFailure::SendApplicationPayload)?;
-        // Current Xiaomi MessageCenter routes negotiate native `payload-v2`.
-        // Its second prefix byte is the D2D-encryption marker and must be `1`.
+        // 当前小米 MessageCenter 路由协商原生 `payload-v2`，其第二个前缀字节为 D2D 加密标记且必须为 `1`。
         let connected = encode_connected_module_payload_v2(peer_id, &module_payload, keys)
             .map_err(|_| AttemptFailure::SendApplicationPayload)?;
         let packet = encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, &connected)
@@ -136,35 +130,14 @@ impl MessageCenterRoute {
             .map_err(|_| AttemptFailure::SendApplicationPayload)
     }
 
-    pub(super) fn send_clipboard_text(
+    /// 发布业务已编码的 command-4 Topic 同步帧；不解释具体业务载荷。
+    pub(super) fn send_topic_sync(
         &self,
         session: &mut XiaomiKcpSession,
-        text: &str,
-        message_sequence: u8,
-        topic_sequence: u8,
+        sync_frame: &[u8],
         keys: &DirectionalD2dKeys,
     ) -> Result<(), AttemptFailure> {
-        let payload = TopicMessage::new_text(message_sequence, text)
-            .to_message_data()
-            .map_err(|_| AttemptFailure::SendApplicationPayload)?;
-        let sync_frame = build_universal_clipboard_sync_frame(topic_sequence, &payload)
-            .map_err(|_| AttemptFailure::SendApplicationPayload)?;
-        self.send_connected_module(session, PayloadModule::MessageCenter, &sync_frame, keys)
-    }
-
-    pub(super) fn send_clipboard_topic_message(
-        &self,
-        session: &mut XiaomiKcpSession,
-        topic_sequence: u8,
-        topic_message: &TopicMessage,
-        keys: &DirectionalD2dKeys,
-    ) -> Result<(), AttemptFailure> {
-        let payload = topic_message
-            .to_message_data()
-            .map_err(|_| AttemptFailure::SendApplicationPayload)?;
-        let sync_frame = build_universal_clipboard_sync_frame(topic_sequence, &payload)
-            .map_err(|_| AttemptFailure::SendApplicationPayload)?;
-        self.send_connected_module(session, PayloadModule::MessageCenter, &sync_frame, keys)
+        self.send_connected_module(session, PayloadModule::MessageCenter, sync_frame, keys)
     }
 
     pub(super) fn handle_connected_payload(
@@ -177,7 +150,9 @@ impl MessageCenterRoute {
         expected_clipboard_sha256: Option<&[u8; 32]>,
         post_auth: &mut PostAuthState,
         peer_display: &mut RealtimePeerDisplayInfo,
+        authenticated_peer: Option<&crate::continuity::identity::x509::VerifiedXiaomiPeer>,
         keys: &DirectionalD2dKeys,
+        bindings: &SessionBindings,
     ) -> Result<(), AttemptFailure> {
         if self.phase != MessageCenterRoutePhase::Connected {
             return Err(AttemptFailure::ApplicationRouteMismatch);
@@ -212,7 +187,7 @@ impl MessageCenterRoute {
                     match exchange {
                         DeviceInfoExchange::Request { device } => {
                             peer_display.update_from_trusted(&device);
-                            crate::runtime::service_bus::emit_xiaomi_service_device_metadata(
+                            bindings.events.emit_xiaomi_service_device_metadata(
                                 &device.device_id,
                                 &device,
                             );
@@ -242,7 +217,7 @@ impl MessageCenterRoute {
                             post_auth.device_info_reply_result = Some(result);
                             if let Some(device) = device {
                                 peer_display.update_from_trusted(&device);
-                                crate::runtime::service_bus::emit_xiaomi_service_device_metadata(
+                                bindings.events.emit_xiaomi_service_device_metadata(
                                     &device.device_id,
                                     &device,
                                 );
@@ -288,12 +263,12 @@ impl MessageCenterRoute {
                                     crate::continuity::wire::sync_frame::ParsedChangeNotification::ScreenState { state } => {
                                         tracing::info!(screen_state = state, "Peer screen state updated via ChangeNotify");
                                         if let Some(device_id) = peer_display.device_id.as_deref() {
-                                            crate::runtime::service_bus::emit_xiaomi_service_screen_state(device_id, state);
+                                            bindings.events.emit_xiaomi_service_screen_state(device_id, state);
                                         }
                                     }
                                     crate::continuity::wire::sync_frame::ParsedChangeNotification::DeviceInfo(device) => {
                                         peer_display.update_from_trusted(&device);
-                                        crate::runtime::service_bus::emit_xiaomi_service_device_metadata(
+                                        bindings.events.emit_xiaomi_service_device_metadata(
                                             &device.device_id,
                                             &device,
                                         );
@@ -329,155 +304,68 @@ impl MessageCenterRoute {
                 if let Some(capture) = post_auth.realtime_capture {
                     capture.capture_bytes("message_center_body", body);
                 }
-                // A MessageCenter route also carries unrelated static topics.
-                // Treat only a strict command-4/topic-2 frame as universal
-                // clipboard, and never log the recovered clipboard bytes.
-                if let Ok(publication) = parse_universal_clipboard_sync_frame(body) {
-                    post_auth.clipboard_messages_received =
-                        post_auth.clipboard_messages_received.saturating_add(1);
-                    if let Ok(message) = TopicMessage::from_message_data(&publication.payload) {
-                        if let Some(text) = message.get_text() {
-                            tracing::info!(
-                                bytes = text.len(),
-                                sequence_id = message.base.sequence_id,
-                                "MessageCenter 收到剪贴板内联文本"
-                            );
-                            post_auth.clipboard_text_messages_received =
-                                post_auth.clipboard_text_messages_received.saturating_add(1);
-                            if expected_clipboard_sha256
-                                .is_some_and(|expected| sha256_bytes(text.as_bytes()) == *expected)
-                            {
-                                post_auth.clipboard_expected_match = true;
-                            }
-                            while post_auth.received_clipboard_texts.len()
-                                >= MAX_BUFFERED_REMOTE_CLIPBOARDS
-                            {
-                                post_auth.received_clipboard_texts.pop_front();
-                            }
-                            post_auth
-                                .received_clipboard_texts
-                                .push_back(text.to_owned());
-                        } else if let Some((item_id, mime_code)) =
-                            message.needs_remote_text_fetch_item()
-                        {
-                            tracing::info!(
-                                sequence_id = message.base.sequence_id,
-                                item_id,
-                                mime_code = mime_code as i32,
-                                "MessageCenter 通知需要通道拉取剪贴板长文本"
-                            );
-                            let target = ClipboardFetchTarget::Text {
-                                sequence_id: message.base.sequence_id,
-                                item_id: item_id as i32,
-                                mime_code,
-                            };
-                            post_auth
-                                .received_clipboard_fetches
-                                .retain(|pending| pending.sequence_id() != target.sequence_id());
-                            while post_auth.received_clipboard_fetches.len()
-                                >= MAX_BUFFERED_REMOTE_CLIPBOARDS
-                            {
-                                post_auth.received_clipboard_fetches.pop_front();
-                            }
-                            post_auth.received_clipboard_fetches.push_back(target);
-                        } else if let Some(file) = message.get_file() {
-                            // MessageCenter contains metadata only. Queue the
-                            // authenticated announcement so the main session
-                            // loop can open a reverse Channel SDK route without
-                            // blocking this packet decoder.
-                            let target = ClipboardFetchTarget::File(file);
-                            post_auth
-                                .received_clipboard_fetches
-                                .retain(|pending| pending.sequence_id() != target.sequence_id());
-                            while post_auth.received_clipboard_fetches.len()
-                                >= MAX_BUFFERED_REMOTE_CLIPBOARDS
-                            {
-                                post_auth.received_clipboard_fetches.pop_front();
-                            }
-                            post_auth.received_clipboard_fetches.push_back(target);
-                        } else {
-                            // Keep unsupported image/pseudo-MIME publications
-                            // observable without exposing their payload. In
-                            // particular, 0xEE is Xiaomi's Bitmap entry and
-                            // is intentionally not treated as an ordinary
-                            // filename-bearing file until its advanced-channel
-                            // semantics are confirmed.
-                            let diagnostic = if message.base.mime_codes.contains(&MimeCode::Bitmap)
-                            {
-                                "clipboard_bitmap_unsupported"
-                            } else {
-                                "clipboard_mime_unsupported"
-                            };
-                            emit_xiaomi_service_diagnostic(diagnostic);
-                        }
-                    }
-                } else {
-                    tracing::debug!(
-                        len = body.len(),
-                        head = %hex::encode(&body[..body.len().min(8)]),
-                        "MessageCenter payload is not a universalClipboard publication"
-                    );
-                }
-                // A publication may coalesce clipboard and named records.
-                // Always dispatch the named topics, even when clipboard parsed.
-                if let Ok(topic_data) =
-                    crate::continuity::wire::sync_frame::parse_message_center_sync(body)
-                {
-                    if let Ok(records) =
-                        crate::services::clipboard::message_center::decode_topic_records(
-                            &topic_data,
-                        )
-                    {
-                        let peer_key = peer_display
-                            .device_id
-                            .as_deref()
-                            .unwrap_or("xiaomi-peer");
-                        let dst_ids: Vec<String> = peer_display
-                            .device_id
-                            .iter()
-                            .cloned()
-                            .collect();
-                        for rec in records {
-                            if let crate::services::clipboard::message_center::TopicRecord::Dynamic(dyn_rec) = rec {
+                use interconnect_core::sdk::{AuthenticatedTrust, ChannelDirection, MediumKind, TopicRouteContext};
+                use interconnect_core::sdk::topic::{decode_compatible_topic_sync_records, TopicRecord};
+                let peer = authenticated_peer.and_then(|peer| crate::continuity::netbus::peer::PeerIdentity::from_authenticated(
+                    peer_display.device_id.as_deref(), &peer.subject.did, session.peer_addr().ok(),
+                ));
+                let Some(peer) = peer else { return Ok(()); };
+                let route = TopicRouteContext { peer, medium: MediumKind::Wlan, direction: ChannelDirection::Outbound,
+                    trust: AuthenticatedTrust::SameAccount, channel_id: self.logi_conn_id };
+                let active = || self.is_connected() && bindings.sessions.is_active() && bindings.p2p.stop.check().is_ok();
+                // 已认证静态主题交给注册 Handler，旧物理循环只消费内联或反向拉取动作。
+                match bindings.clipboard.dispatch_topic(&bindings.topics, &route, body, &active) {
+                    Ok(Some(action)) => {
+                        post_auth.clipboard_messages_received = post_auth.clipboard_messages_received.saturating_add(1);
+                        match action {
+                            ClipboardTopicAction::InlineText { sequence_id, text } => {
                                 tracing::info!(
-                                    topic = %dyn_rec.topic_name,
-                                    seq = dyn_rec.sequence,
-                                    payload_len = dyn_rec.extend_data.len(),
-                                    "Received dynamic MessageCenter topic record"
+                                    bytes = text.len(), sequence_id,
+                                    "MessageCenter 收到剪贴板内联文本"
                                 );
-                                for (reply_index, reply) in crate::runtime::plugins::dispatch_plugin_payload(
-                                    &dyn_rec.topic_name,
-                                    peer_key,
-                                    &dyn_rec.extend_data,
-                                ).into_iter().enumerate() {
-                                    let out_rec = crate::services::clipboard::message_center::DynamicTopicRecord {
-                                        sequence: dyn_rec.sequence.wrapping_add(1 + reply_index as u8) & 0x0f,
-                                        topic_name: dyn_rec.topic_name.clone(),
-                                        extend_data: reply,
-                                    };
-                                    if let Ok(encoded_topic) = crate::services::clipboard::message_center::encode_addressed_dynamic_topic_message(
-                                        &out_rec,
-                                        &local_device_info.device_id,
-                                        &dst_ids,
-                                    ) {
-                                        if let Ok(sync_out) = crate::continuity::wire::sync_frame::build_message_center_sync(&encoded_topic) {
-                                            let _ = self.send_connected_module(
-                                                session,
-                                                PayloadModule::MessageCenter,
-                                                &sync_out,
-                                                keys,
-                                            );
-                                        }
-                                    }
+                                post_auth.clipboard_text_messages_received =
+                                    post_auth.clipboard_text_messages_received.saturating_add(1);
+                                if expected_clipboard_sha256.is_some_and(|expected| sha256_bytes(text.as_bytes()) == *expected) {
+                                    post_auth.clipboard_expected_match = true;
                                 }
+                                while post_auth.received_clipboard_texts.len() >= MAX_BUFFERED_REMOTE_CLIPBOARDS {
+                                    post_auth.received_clipboard_texts.pop_front();
+                                }
+                                post_auth.received_clipboard_texts.push_back(text);
+                            }
+                            ClipboardTopicAction::Fetch(target) => {
+                                // 反向数据通道由主循环按已认证公告打开，不能阻塞当前包解码。
+                                post_auth.received_clipboard_fetches.retain(|pending| pending.sequence_id() != target.sequence_id());
+                                while post_auth.received_clipboard_fetches.len() >= MAX_BUFFERED_REMOTE_CLIPBOARDS {
+                                    post_auth.received_clipboard_fetches.pop_front();
+                                }
+                                post_auth.received_clipboard_fetches.push_back(target);
+                            }
+                            ClipboardTopicAction::Unsupported { diagnostic } => {
+                                bindings.events.emit_xiaomi_service_diagnostic(diagnostic);
                             }
                         }
                     }
-                } else {
-                    tracing::info!(
-                        body_len = body.len(),
-                                                "Received unrecognized MessageCenter payload"
-                    );
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::debug!(%error, "MessageCenter 非剪贴板业务出版载荷");
+                    }
+                }
+                // 一个同步帧可以同时携带剪贴板和命名主题；命名主题不依赖剪贴板解析结果。
+                if let Ok(records) = decode_compatible_topic_sync_records(body) {
+                    let dst_ids = vec![route.peer.short_id.to_string()];
+                    for record in records {
+                        if let TopicRecord::Dynamic(record) = record {
+                            match bindings.dispatch_named_topic(&route, record, active) {
+                                Ok(replies) => for reply in replies {
+                                    if let Ok(sync_out) = reply.encode_sync(&local_device_info.device_id, &dst_ids) {
+                                        let _ = self.send_connected_module(session, PayloadModule::MessageCenter, &sync_out, keys);
+                                    }
+                                },
+                                Err(error) => tracing::debug!(%error, "MessageCenter 命名主题未处理"),
+                            }
+                        }
+                    }
                 }
             }
         }

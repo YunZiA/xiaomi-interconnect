@@ -1,11 +1,14 @@
 //! Linux 通知共用一条长连接，保证 GNOME 不因发送者离线而立即销毁通知来源。
 //!
-//! 本模块接收宿主构造的标准 hint，每次创建新通知，保留互传通知的点击动作。
+//! 本模块接收宿主构造的标准 hint，每次创建新通知，保留互传通知的点击动作；
+//! 同时按正数毫秒超时定时调用 `CloseNotification`，避免 GNOME Shell 忽略 `expire_timeout`
+//! 并在键鼠空闲时长期滞留通知横幅。
 
 use anyhow::{Context, Result};
-use notify_rust::Notification;
+use notify_rust::{Notification, Timeout};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::{Message, Type};
 use zbus::zvariant::Value;
@@ -55,6 +58,43 @@ pub(super) struct Handle {
     signals: Option<MessageIterator>,
 }
 
+/// 仅当通知指定正数毫秒超时时返回客户端自动关闭延迟；`0`、`Never` 或 `Default` 交由服务端默认策略处理。
+fn auto_close_delay(timeout: Timeout) -> Option<Duration> {
+    match timeout {
+        Timeout::Milliseconds(ms) if ms > 0 => Some(Duration::from_millis(u64::from(ms))),
+        Timeout::Milliseconds(_) | Timeout::Never | Timeout::Default => None,
+    }
+}
+
+/// 在共享异步运行时上按超时调度 `CloseNotification(id)`，确保空闲桌面环境下横幅按时收起并结束未点击动作的等待。
+fn schedule_auto_close(connection: &Connection, id: u32, timeout: Timeout) {
+    let Some(delay) = auto_close_delay(timeout) else {
+        return;
+    };
+    if id == 0 {
+        return;
+    }
+    let async_conn = connection.inner().clone();
+    crate::host::async_rt::spawn(async move {
+        tokio::time::sleep(delay).await;
+        if async_conn.is_closed() {
+            return;
+        }
+        if let Err(err) = async_conn
+            .call_method(
+                Some(SERVICE),
+                PATH,
+                Some(SERVICE),
+                "CloseNotification",
+                &id,
+            )
+            .await
+        {
+            tracing::debug!(id, %err, "自动关闭 Linux 桌面通知失败");
+        }
+    });
+}
+
 /// 使用进程持有的同一个发送者；丢弃返回的通知句柄不会关闭会话连接。
 pub(super) fn show(notification: &Notification) -> Result<Handle> {
     let connection = connection()?;
@@ -84,6 +124,7 @@ pub(super) fn show(notification: &Notification) -> Result<Handle> {
         )?
         .body()
         .deserialize::<u32>()?;
+    schedule_auto_close(&connection, id, notification.timeout);
     Ok(Handle { id, signals })
 }
 
@@ -163,5 +204,30 @@ mod tests {
             .unwrap();
         assert_eq!(response(&closed, 7), Some("__closed".into()));
         assert_eq!(response(&closed, 8), None);
+    }
+
+    #[test]
+    fn auto_close_delay_honors_positive_millisecond_timeouts_only() {
+        assert_eq!(
+            auto_close_delay(Timeout::Milliseconds(3500)),
+            Some(Duration::from_millis(3500))
+        );
+        assert_eq!(
+            auto_close_delay(Timeout::Milliseconds(8000)),
+            Some(Duration::from_millis(8000))
+        );
+        assert_eq!(auto_close_delay(Timeout::Milliseconds(0)), None);
+        assert_eq!(auto_close_delay(Timeout::Never), None);
+        assert_eq!(auto_close_delay(Timeout::Default), None);
+    }
+
+    #[test]
+    fn close_notification_wire_shape_encodes_single_u32_id() {
+        let message = Message::method_call(PATH, "CloseNotification")
+            .unwrap()
+            .build(&42u32)
+            .unwrap();
+        assert_eq!(message.body().signature().to_string(), "u");
+        assert_eq!(message.body().deserialize::<u32>().unwrap(), 42);
     }
 }

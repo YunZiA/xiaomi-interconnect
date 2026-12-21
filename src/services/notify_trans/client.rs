@@ -1,5 +1,5 @@
-//! Per-device notification receiver handshake. All authenticated routes for a
-//! phone share this state, including the retry deadline and subscription result.
+//! 按设备维护的通知接收端握手状态机。同一手机的所有已认证路由共享该状态，
+//! 包括重试截止时间与最终订阅结果。
 
 use std::time::{Duration, Instant};
 
@@ -38,8 +38,7 @@ impl ClientPhase {
     }
 }
 
-/// Public diagnostic state; deliberately contains neither encryption keys nor
-/// notification text. Subscription failures retain their per-application codes.
+/// 对外暴露的诊断状态；刻意不包含加密密钥和通知正文，仅保留各应用的订阅错误码。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientStatus {
     pub peer_id: String,
@@ -89,28 +88,35 @@ impl ClientHandshake {
             CODE_SWITCH_OFF => ClientPhase::SwitchOff,
             _ => ClientPhase::Failed,
         };
-        // HyperOS also returns -2 while its authorization dialog is open.
-        // The grant is asynchronous: repeat the same request for a bounded
-        // window so granting permission does not require restarting the app.
+        // HyperOS 在授权确认弹窗打开期间也会返回 -2；授权是异步的，因此在有限窗口内
+        // 持续重试同一请求，使用户授权后无需重启应用即可完成握手。
         self.next_retry = (code == CODE_NO_PERMISSION).then(|| Instant::now() + RETRY_DELAY);
     }
 }
 
-/// Keeps the key alive while any authenticated inbound/outbound route exists.
-/// The last route closing discards it so a reconnect negotiates a fresh key.
+/// 只要对端仍存在任意已认证的入站/出站路由，即保持会话密钥存活；
+/// 最后一条路由关闭时丢弃密钥，使下次重连重新协商。
 pub struct ClientRouteGuard {
     service: Arc<NotifyTransService>,
     peer_id: String,
+    generation: u64,
 }
 
 impl ClientRouteGuard {
+    pub(crate) fn is_current(&self) -> bool {
+        self.generation == self.service.route_generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn poll_sync_messages(
         &self,
         local_id: &str,
         sequence: &mut u8,
         now: Instant,
     ) -> anyhow::Result<Vec<Vec<u8>>> {
-        use crate::services::clipboard::message_center::{
+        if !self.is_current() {
+            return Ok(Vec::new());
+        }
+        use crate::continuity::wire::message_center::{
             encode_addressed_dynamic_topic_message, DynamicTopicRecord,
         };
         self.service
@@ -138,6 +144,9 @@ impl Drop for ClientRouteGuard {
     fn drop(&mut self) {
         {
             let mut peers = self.service.peers.lock().unwrap();
+            if self.generation != self.service.route_generation.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
             let Some(state) = peers.get_mut(&self.peer_id) else {
                 return;
             };
@@ -161,22 +170,36 @@ impl Drop for ClientRouteGuard {
 }
 
 pub(super) fn peer_key(peer_id: &str) -> String {
-    let id = peer_id.trim();
-    if id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return id.to_ascii_uppercase();
+    crate::continuity::netbus::peer::canonical_peer_key(peer_id)
+}
+
+#[cfg(test)]
+mod peer_key_tests {
+    use super::peer_key;
+    use base64::Engine;
+
+    #[test]
+    fn hexadecimal_full_id_and_base64_hash_share_short_id() {
+        let hash = [0xAB, 0xCD, 0xEF, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(peer_key(&hex::encode(hash)), "ABCDEF01");
+        assert_eq!(peer_key(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash)), "ABCDEF01");
+        assert_eq!(peer_key("abcdef01"), "ABCDEF01");
     }
-    if let Ok(bytes) = base64::Engine::decode(
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-        id,
-    ) {
-        if bytes.len() >= 4 {
-            return format!(
-                "{:02X}{:02X}{:02X}{:02X}",
-                bytes[0], bytes[1], bytes[2], bytes[3]
-            );
-        }
+
+    #[test]
+    fn stale_route_guard_cannot_close_new_account_route() {
+        use std::sync::Arc;
+        let service = Arc::new(super::NotifyTransService::new());
+        let previous = service.attach_client_route("ABCDEF01");
+        service.clear_account_peers();
+        let next = service.attach_client_route("ABCDEF01");
+        drop(previous);
+        let peers = service.peers.lock().unwrap();
+        assert_eq!(peers["ABCDEF01"].client.as_ref().unwrap().routes, 1);
+        drop(peers);
+        drop(next);
     }
-    id.to_owned()
 }
 
 impl NotifyTransService {
@@ -238,7 +261,7 @@ impl NotifyTransService {
     pub fn attach_client_route(self: &Arc<Self>, peer_id: &str) -> ClientRouteGuard {
         let peer_id = peer_key(peer_id);
         let enabled = self.is_relay_enabled();
-        {
+        let generation = {
             let mut peers = self.peers.lock().unwrap();
             let state = peers.entry(peer_id.clone()).or_default();
             if state.client.as_ref().is_none_or(|c| c.routes == 0) {
@@ -264,11 +287,13 @@ impl NotifyTransService {
                 }
             }
             state.client.as_mut().unwrap().routes += 1;
-        }
+            self.route_generation.load(std::sync::atomic::Ordering::Acquire)
+        };
         self.emit_client_status(&peer_id);
         ClientRouteGuard {
             service: self.clone(),
             peer_id,
+            generation,
         }
     }
 
@@ -291,8 +316,7 @@ impl NotifyTransService {
         self.emit_client_status(&peer_id);
     }
 
-    /// Called by either session loop. Permission callbacks get a separate
-    /// bounded grant window; other stages retry only their current request.
+    /// 由各会话轮询循环调用。权限拒绝回调享有独立的有限授权重试窗口；其余阶段仅重试当前请求。
     pub fn poll_client(&self, peer_id: &str, now: Instant) -> Vec<Vec<u8>> {
         let peer_id = peer_key(peer_id);
         if !self.is_relay_enabled() {
@@ -408,8 +432,7 @@ impl NotifyTransService {
         }
     }
 
-    /// Consume client callbacks centrally so both transport directions emit
-    /// the same ordered ack -> subscribe -> query sequence.
+    /// 统一消费客户端回调，确保双向传输都能按相同顺序产出 `ack -> subscribe -> query` 序列。
     pub(super) fn client_callback(&self, peer_id: &str, entity: &MessageEntity) -> Vec<Vec<u8>> {
         if !self.is_relay_enabled() {
             return Vec::new();
@@ -444,8 +467,7 @@ impl NotifyTransService {
                                 .ok()
                                 .map(|key| (info, key))
                         }) {
-                            // A duplicate callback for an already installed key must
-                            // still be acknowledged, but must not reset a ready client.
+                            // 已安装密钥的重复回调仍须回发 ack 确认，但不得重置已就绪的客户端状态。
                             let duplicate = state.encryption_key == Some(key)
                                 && state.encryption_number == Some(info.encryption_number);
                             if client.status.phase == ClientPhase::Ready && !duplicate {

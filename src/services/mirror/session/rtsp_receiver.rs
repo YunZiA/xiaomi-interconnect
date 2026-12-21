@@ -1,0 +1,468 @@
+//! RTSP 媒体接收循环、UDP/TCP 传输及解复用调度。
+
+use super::*;
+use crate::services::mirror::wgpu_window::MirrorSessionContext;
+
+/// 在 Linux 单向高帧率 TCP 媒体接收套接字上启用 `TCP_QUICKACK`，
+/// 防止内核进入 40ms 延迟确认（Delayed ACK）模式阻塞手机端发送窗口。
+#[inline]
+pub(super) fn enable_tcp_quickack(stream: &TcpStream) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let one: libc::c_int = 1;
+        unsafe {
+            let _ = libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_QUICKACK,
+                &one as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = stream;
+    }
+}
+
+fn configure_udp_socket(
+    sock: UdpSocket,
+    recv_buf_bytes: usize,
+    timeout: Option<Duration>,
+) -> UdpSocket {
+    let sock2 = socket2::Socket::from(sock);
+    let _ = sock2.set_recv_buffer_size(recv_buf_bytes);
+    let sock: UdpSocket = sock2.into();
+    let _ = sock.set_read_timeout(timeout);
+    sock
+}
+
+fn bind_even_udp_socket_pair() -> Option<(UdpSocket, Option<UdpSocket>, u16)> {
+    // RTP 使用 52130..52158 的偶数端口，RTCP 使用其后奇数端口，匹配防火墙允许范围。
+    for candidate_port in (52130u16..=52158u16).step_by(2) {
+        if let Ok(rtp_sock) = UdpSocket::bind(("0.0.0.0", candidate_port)) {
+            let rtp_sock =
+                configure_udp_socket(rtp_sock, 8 * 1024 * 1024, Some(Duration::from_millis(2)));
+            let rtcp_sock = UdpSocket::bind(("0.0.0.0", candidate_port.saturating_add(1)))
+                .ok()
+                .map(|s| {
+                    let s = configure_udp_socket(s, 512 * 1024, None);
+                    let _ = s.set_nonblocking(true);
+                    s
+                });
+            return Some((rtp_sock, rtcp_sock, candidate_port));
+        }
+    }
+    if let Ok(rtp_sock) = UdpSocket::bind("0.0.0.0:0") {
+        if let Ok(addr) = rtp_sock.local_addr() {
+            let port = addr.port();
+            let rtp_sock =
+                configure_udp_socket(rtp_sock, 8 * 1024 * 1024, Some(Duration::from_millis(2)));
+            let rtcp_sock = UdpSocket::bind(("0.0.0.0", port.saturating_add(1)))
+                .ok()
+                .map(|s| {
+                    let s = configure_udp_socket(s, 512 * 1024, None);
+                    let _ = s.set_nonblocking(true);
+                    s
+                });
+            return Some((rtp_sock, rtcp_sock, port));
+        }
+    }
+    None
+}
+
+fn feed_video_frame_to_player(
+    context: &Arc<MirrorSessionContext>,
+    codec: VideoCodec,
+    annex_b: &[u8],
+    is_keyframe: bool,
+    source_ip: &str,
+    video_window_enabled: bool,
+    video_player: &mut Option<VideoWindowProcess>,
+    stop_flag: &Arc<AtomicBool>,
+) {
+    if !video_window_enabled || annex_b.is_empty() {
+        return;
+    }
+    if video_player.as_ref().is_some_and(|p| p.codec() != codec) {
+        *video_player = None;
+    }
+    if video_player.is_none() {
+        *video_player = VideoWindowProcess::spawn_annex_b(
+            source_ip,
+            codec,
+            Arc::clone(stop_flag),
+            context.clone(),
+        );
+    }
+    if let Some(player) = video_player.as_mut() {
+        if !player.write_video_frame(annex_b, is_keyframe) {
+            info!(%source_ip, "Mirror video window closed by user; stopping RTSP stream for device");
+            stop_flag.store(true, Ordering::Release);
+            if let Some(host) = context.handles() {
+                let destroy = crate::services::mirror::protocol::MirrorCastMessage::ScreenAction(
+                    crate::services::mirror::protocol::ProtoScreenAction::destroy_screen(0),
+                );
+                host.mirror_cast.queue_message_for(source_ip, &destroy);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_demuxed_frames(
+    context: &Arc<MirrorSessionContext>,
+    demuxed: Vec<DemuxedMediaFrame>,
+    source_ip: &str,
+    video_window_enabled: bool,
+    video_player: &mut Option<VideoWindowProcess>,
+    audio_player: Option<&crate::services::mirror::audio_sink::MirrorAudioPlayer>,
+    stop_flag: &Arc<AtomicBool>,
+    video_frames: &AtomicU64,
+    audio_frames: &AtomicU64,
+    keyframes: &AtomicU64,
+    frame_cb: &Option<MediaFrameCallback>,
+) {
+    for media_frame in demuxed {
+        match &media_frame {
+            DemuxedMediaFrame::Video {
+                codec,
+                annex_b,
+                is_keyframe,
+                ..
+            } => {
+                video_frames.fetch_add(1, Ordering::Relaxed);
+                if *is_keyframe {
+                    keyframes.fetch_add(1, Ordering::Relaxed);
+                }
+                feed_video_frame_to_player(
+                    context,
+                    *codec,
+                    annex_b,
+                    *is_keyframe,
+                    source_ip,
+                    video_window_enabled,
+                    video_player,
+                    stop_flag,
+                );
+            }
+            DemuxedMediaFrame::Audio { codec, data, .. } => {
+                audio_frames.fetch_add(1, Ordering::Relaxed);
+                if let Some(ap) = audio_player {
+                    ap.enqueue(*codec, data);
+                }
+            }
+        }
+        if let Some(cb) = frame_cb {
+            cb(&media_frame);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_rtsp_sink_loop(
+    mut stream: TcpStream,
+    source_ip: String,
+    streaming: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    idr_requested: Arc<AtomicBool>,
+    audio_enabled: Arc<AtomicBool>,
+    rtsp_phase: Arc<RwLock<Option<RtspPhase>>>,
+    negotiated: Arc<RwLock<Option<NegotiatedWfdParams>>>,
+    video_frames: Arc<AtomicU64>,
+    audio_frames: Arc<AtomicU64>,
+    keyframes: Arc<AtomicU64>,
+    bytes_received: Arc<AtomicU64>,
+    packet_loss_count: Arc<AtomicU64>,
+    frame_cb: Option<MediaFrameCallback>,
+    video_window_enabled: bool,
+    auth_params: Option<crate::services::mirror::protocol::MiPlayCallKey>,
+    context: Arc<MirrorSessionContext>,
+) {
+    let mut deframer = RtspStreamDeframer::new();
+    let udp_pair: Option<(UdpSocket, Option<UdpSocket>, u16)> = None;
+    let transport_mode = RtpTransportMode::TcpInterleaved;
+    let mut rtsp = WfdRtspSession::new(source_ip.clone(), transport_mode);
+    let local_addr = stream.local_addr().ok();
+    let peer_addr = stream.peer_addr().ok();
+    rtsp.set_socket_endpoints(
+        local_addr
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|| "0.0.0.0".to_string()),
+        local_addr.map(|a| a.port()).unwrap_or(0),
+        peer_addr
+            .map(|a| a.port())
+            .unwrap_or(DEFAULT_MIRROR_RTSP_PORT),
+    );
+    rtsp.set_auth_params(auth_params);
+    let mut ts_demux = MpegTsDemuxer::new();
+    let mut reorder = RtpReorderBuffer::new();
+    let mut read_buf = vec![0u8; 128 * 1024];
+    let mut udp_buf = [0u8; 65536];
+    let mut video_player: Option<VideoWindowProcess> = None;
+    let audio_player = crate::services::mirror::audio_sink::MirrorAudioPlayer::spawn(
+        &source_ip,
+        video_window_enabled,
+        Arc::clone(&audio_enabled),
+        Arc::clone(&stop_flag),
+    );
+    let mut tcp_nonblocking = false;
+    let mut playing_fast_timeout_set = false;
+    let mut peer_rtcp_addr: Option<SocketAddr> = None;
+    let mut last_idr_sent = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(5))
+        .unwrap_or_else(std::time::Instant::now);
+
+    info!(%source_ip, ?transport_mode, "MiPlay WFD RTSP sink worker started");
+    while !stop_flag.load(Ordering::Acquire) {
+        if let Some(player) = video_player.as_ref() {
+            if !player.is_alive() {
+                info!(%source_ip, "Mirror sub-window closed; stopping RTSP stream");
+                stop_flag.store(true, Ordering::Release);
+                break;
+            }
+        }
+        if idr_requested.swap(false, Ordering::AcqRel) && rtsp.phase() == RtspPhase::Playing {
+            let req = rtsp.build_idr_request();
+            if let Err(err) = stream.write_all(&req) {
+                warn!(?err, "Failed to send RTSP wfd_idr_request");
+                break;
+            }
+            last_idr_sent = std::time::Instant::now();
+        }
+
+        if matches!(rtsp.transport_mode(), RtpTransportMode::UdpUnicast { .. }) {
+            if let Some((udp_sock, rtcp_sock, _)) = &udp_pair {
+                for _ in 0..1024 {
+                    match udp_sock.recv_from(&mut udp_buf) {
+                        Ok((n, peer)) if n > 0 => {
+                            let prev = bytes_received.fetch_add(n as u64, Ordering::Relaxed);
+                            if prev < 2048 {
+                                info!(len = n, %peer, "Received initial UDP RTP media packet from phone");
+                            }
+                            if peer_rtcp_addr.is_none() {
+                                let rtcp_port = rtsp
+                                    .server_rtcp_port()
+                                    .unwrap_or_else(|| peer.port().saturating_add(1));
+                                peer_rtcp_addr = Some(SocketAddr::new(peer.ip(), rtcp_port));
+                            }
+                            for ordered_pkt in reorder.ingest(&udp_buf[..n]) {
+                                if let Ok(demuxed) = ts_demux.ingest_rtp_packet(&ordered_pkt) {
+                                    packet_loss_count
+                                        .store(ts_demux.packet_loss_count(), Ordering::Relaxed);
+                                    process_demuxed_frames(
+                                        &context,
+                                        demuxed,
+                                        &source_ip,
+                                        video_window_enabled,
+                                        &mut video_player,
+                                        audio_player.as_ref(),
+                                        &stop_flag,
+                                        &video_frames,
+                                        &audio_frames,
+                                        &keyframes,
+                                        &frame_cb,
+                                    );
+                                }
+                            }
+                            if let (Some(rtcp), Some(target_rtcp)) =
+                                (rtcp_sock.as_ref(), peer_rtcp_addr)
+                            {
+                                for nack in reorder.pending_nacks() {
+                                    let _ = rtcp.send_to(&nack, target_rtcp);
+                                }
+                            }
+                        }
+                        _ => {
+                            if let (Some(rtcp), Some(target_rtcp)) =
+                                (rtcp_sock.as_ref(), peer_rtcp_addr)
+                            {
+                                for nack in reorder.pending_nacks() {
+                                    let _ = rtcp.send_to(&nack, target_rtcp);
+                                }
+                            }
+                            for ordered_pkt in reorder.flush_expired() {
+                                if let Ok(demuxed) = ts_demux.ingest_rtp_packet(&ordered_pkt) {
+                                    packet_loss_count
+                                        .store(ts_demux.packet_loss_count(), Ordering::Relaxed);
+                                    process_demuxed_frames(
+                                        &context,
+                                        demuxed,
+                                        &source_ip,
+                                        video_window_enabled,
+                                        &mut video_player,
+                                        audio_player.as_ref(),
+                                        &stop_flag,
+                                        &video_frames,
+                                        &audio_frames,
+                                        &keyframes,
+                                        &frame_cb,
+                                    );
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if ts_demux.awaiting_keyframe()
+            && rtsp.phase() == RtspPhase::Playing
+            && last_idr_sent.elapsed() >= Duration::from_millis(250)
+        {
+            let req = rtsp.build_idr_request();
+            let _ = stream.write_all(&req);
+            last_idr_sent = std::time::Instant::now();
+        }
+
+        match stream.read(&mut read_buf) {
+            Ok(0) => {
+                info!("MiPlay WFD RTSP source closed connection");
+                break;
+            }
+            Ok(n) => {
+                enable_tcp_quickack(&stream);
+                bytes_received.fetch_add(n as u64, Ordering::Relaxed);
+                deframer.push_bytes(&read_buf[..n]);
+                loop {
+                    match deframer.next_frame() {
+                        Ok(Some(RtspStreamFrame::Message(msg))) => {
+                            info!(
+                                start_line = %msg.start_line,
+                                body = %msg.body.trim(),
+                                "RTSP message received"
+                            );
+                            match rtsp.handle_message(&msg) {
+                                Ok(replies) => {
+                                    *rtsp_phase.write().unwrap() = Some(rtsp.phase());
+                                    *negotiated.write().unwrap() = Some(rtsp.negotiated().clone());
+                                    ts_demux.set_default_video_codec(rtsp.negotiated().video_codec);
+                                    let neg_audio_codec = if rtsp
+                                        .negotiated()
+                                        .audio_codec
+                                        .eq_ignore_ascii_case("LPCM")
+                                    {
+                                        AudioCodec::Pcm
+                                    } else {
+                                        AudioCodec::Aac
+                                    };
+                                    ts_demux.set_default_audio_codec(neg_audio_codec);
+                                    let aes_params = if rtsp.negotiated().encrypted {
+                                        rtsp.negotiated().aes_key.zip(rtsp.negotiated().aes_iv)
+                                    } else {
+                                        None
+                                    };
+                                    ts_demux.set_pes_aes_cbc(aes_params);
+                                    if let Some(rtcp_port) = rtsp.server_rtcp_port() {
+                                        if let Ok(ip) = source_ip.parse() {
+                                            peer_rtcp_addr = Some(SocketAddr::new(ip, rtcp_port));
+                                        }
+                                    }
+                                    for pkt in replies {
+                                        info!(
+                                            reply = %String::from_utf8_lossy(&pkt).trim(),
+                                            "RTSP message sent"
+                                        );
+                                        if let Err(err) = stream.write_all(&pkt) {
+                                            warn!(?err, "RTSP socket write failed");
+                                            stop_flag.store(true, Ordering::Release);
+                                            break;
+                                        }
+                                    }
+                                    if rtsp.phase() == RtspPhase::Playing && !tcp_nonblocking {
+                                        if matches!(
+                                            rtsp.transport_mode(),
+                                            RtpTransportMode::UdpUnicast { .. }
+                                        ) && udp_pair.is_some()
+                                        {
+                                            let _ = stream.set_nonblocking(true);
+                                            tcp_nonblocking = true;
+                                        } else if !playing_fast_timeout_set {
+                                            let _ = stream
+                                                .set_read_timeout(Some(Duration::from_millis(2)));
+                                            playing_fast_timeout_set = true;
+                                        }
+                                        if video_window_enabled && video_player.is_none() {
+                                            video_player = VideoWindowProcess::spawn_annex_b(
+                                                &source_ip,
+                                                rtsp.negotiated().video_codec,
+                                                Arc::clone(&stop_flag),
+                                                context.clone(),
+                                            );
+                                        }
+                                    }
+                                    if rtsp.phase() == RtspPhase::Teardown {
+                                        stop_flag.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!(?err, "RTSP handshake error");
+                                    stop_flag.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(Some(RtspStreamFrame::Interleaved { channel, payload })) => {
+                            // 通道 0 为 MPEG-TS RTP 媒体流，通道 1 为 RTCP。
+                            if channel == 0 {
+                                match ts_demux.ingest_rtp_packet(&payload) {
+                                    Ok(demuxed) => {
+                                        packet_loss_count
+                                            .store(ts_demux.packet_loss_count(), Ordering::Relaxed);
+                                        process_demuxed_frames(
+                                            &context,
+                                            demuxed,
+                                            &source_ip,
+                                            video_window_enabled,
+                                            &mut video_player,
+                                            audio_player.as_ref(),
+                                            &stop_flag,
+                                            &video_frames,
+                                            &audio_frames,
+                                            &keyframes,
+                                            &frame_cb,
+                                        );
+                                    }
+                                    Err(err) => {
+                                        debug!(?err, "RTP/MPEG-TS packet parse skipped");
+                                    }
+                                }
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            warn!(?err, "RTSP stream deframer error");
+                            stop_flag.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(err) => {
+                warn!(?err, "RTSP socket read failed");
+                break;
+            }
+        }
+    }
+
+    drop(audio_player);
+    drop(video_player);
+    if rtsp.phase() == RtspPhase::Playing || rtsp.phase() == RtspPhase::Paused {
+        let teardown = rtsp.build_teardown_request();
+        let _ = stream.write_all(&teardown);
+    }
+    *rtsp_phase.write().unwrap() = Some(RtspPhase::Teardown);
+    streaming.store(false, Ordering::Release);
+    crate::services::mirror::wgpu_window::notify_mirror_window_closed(&context, &source_ip);
+    info!(%source_ip, "MiPlay WFD RTSP sink worker stopped");
+}

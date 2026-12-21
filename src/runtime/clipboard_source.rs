@@ -34,6 +34,7 @@ fn matching_device_name<'a>(
 pub(super) struct ClipboardDeviceNames<'a> {
     devices: Vec<DiscoveredXiaomiDevice>,
     data_dir: &'a Path,
+    account_uid: Option<String>,
     saved: Option<Map<String, Value>>,
 }
 
@@ -42,6 +43,7 @@ impl<'a> ClipboardDeviceNames<'a> {
         Self {
             devices: runtime.current_visible_discovered_devices(),
             data_dir: &runtime.config.data_dir,
+            account_uid: runtime.current_credential().map(|token| token.user_id),
             saved: None,
         }
     }
@@ -57,10 +59,7 @@ impl<'a> ClipboardDeviceNames<'a> {
             return Some(name);
         }
         let saved = self.saved.get_or_insert_with(|| {
-            std::fs::read(self.data_dir.join("xiaomi").join("ble-wlan-endpoints.json"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Map<String, Value>>(&bytes).ok())
-                .unwrap_or_default()
+            crate::continuity::discovery::endpoint_cache::load_account_endpoints(self.data_dir, self.account_uid.as_deref()).unwrap_or_default()
         });
         matching_device_name(
             device_id,
@@ -147,6 +146,7 @@ mod tests {
         let mut names = ClipboardDeviceNames {
             devices: Vec::new(),
             data_dir: Path::new(""),
+            account_uid: Some("fixture-account".into()),
             saved: Some(saved),
         };
         let mut records = [

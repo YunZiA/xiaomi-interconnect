@@ -1,8 +1,6 @@
-pub mod adv_crypto;
+pub use interconnect_core::sdk::protocol::{adv_crypto, kcp, netbus_frame, trans_packet};
 #[cfg(test)]
 mod invariants_tests;
-pub mod kcp;
-pub mod logical_channel;
-pub mod netbus_frame;
-pub mod sync_frame;
-pub mod trans_packet;
+pub use interconnect_core::sdk::protocol::logical_channel;
+pub use interconnect_core::sdk::protocol::sync_frame;
+pub use interconnect_core::sdk::topic as message_center;

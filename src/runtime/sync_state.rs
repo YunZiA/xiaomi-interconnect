@@ -1,9 +1,7 @@
-//! Xiaomi Continuity client readiness state.
+//! 小米互联（Xiaomi Continuity）客户端各层就绪状态机。
 //!
-//! Account login, device-certificate enrolment, passive Lyra discovery, and an
-//! authenticated MessageCenter transport are separate protocol layers. The
-//! state exposed to Flutter keeps those layers distinct and never reports
-//! clipboard delivery merely because a phone was visible over mDNS.
+//! 账号登录、设备证书签发、被动 Lyra 发现与已认证 MessageCenter 传输属于相互独立的协议层级；
+//! 暴露给 UI 的状态严格区分这些层级，绝不因设备仅在 mDNS 上可见就报告剪贴板已可投递。
 
 use crate::continuity::identity::bootstrap::BootstrapStage;
 use serde::{Deserialize, Serialize};
@@ -56,8 +54,7 @@ impl MilinkClient {
         self.state.lock().unwrap().clone()
     }
 
-    /// Marks only the Xiaomi account-login prerequisite. A service token is not
-    /// a Lyra device certificate and does not imply peer trust.
+    /// 仅标记小米账号登录前置条件已满足；service token 并非 Lyra 设备证书，也不代表对端信任。
     pub fn mark_account_ready(&self) {
         *self.account_ready.lock().unwrap() = true;
         let mut state = self.state.lock().unwrap();
@@ -70,9 +67,7 @@ impl MilinkClient {
         };
     }
 
-    /// Clears account-dependent readiness after logout. Passive discovery may
-    /// continue, but no Xiaomi identity or authenticated transport remains
-    /// ready for the previous account.
+    /// 注销后清除所有依赖账号的就绪状态；被动发现仍可继续，但旧账号已不再具备任何可用身份或已认证传输通道。
     pub fn mark_logged_out(&self) {
         *self.account_ready.lock().unwrap() = false;
         let observed_devices = observed_device_count(&self.state());

@@ -149,8 +149,7 @@ impl Runtime {
                 }))
             }
             "synergy.status" => {
-                // Host-side input injection only; the Android synergy path is
-                // Binder-based with no confirmed LAN protocol.
+                // 当前仅实现宿主侧虚拟输入注入；Android 端 Synergy 路径基于 Binder，尚未确认局域网线协议。
                 service_api_success(serde_json::json!({
                     "input_device": self.plugin_host.synergy.has_input_device(),
                     "wire_protocol": false,
@@ -352,7 +351,7 @@ impl Runtime {
                     let _ = self.plugin_host.mirror_cast.drain_outbound();
                     self.plugin_host.cast.prepare_for_new_session();
                 }
-                let kcp_routed = self.send_xiaomi_mirror_cast(target_device_id, true);
+                let kcp_routed = self.send_xiaomi_mirror_cast(target_device_id);
                 if !peer_ip.is_empty() {
                     let cast_clone = Arc::clone(&self.plugin_host.cast);
                     let target_id_owned = target_device_id.trim().to_string();
@@ -517,6 +516,8 @@ impl Runtime {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("")
                     .trim();
+                let resolved_target = self.plugin_host.mirror_cast.canonical_peer_for_target(target_device);
+                let target_device = resolved_target.as_deref().unwrap_or(target_device);
                 let restore_sound =
                     crate::services::mirror::protocol::MirrorCastMessage::SimpleEvent(
                         crate::services::mirror::protocol::ProtoSimpleEvent::pad_sound_routing(
@@ -735,7 +736,7 @@ impl Runtime {
                 self.plugin_host
                     .hotspot
                     .queue_start_hotspot(device_id, auto_type, frequency_band);
-                let (delivered, _) = self.plugin_host.flush_outbound();
+                let delivered = self.plugin_host.flush_outbound_for(device_id);
                 service_api_success(serde_json::json!({
                     "accepted": true,
                     "delivered": delivered,
@@ -748,7 +749,7 @@ impl Runtime {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("default");
                 self.plugin_host.hotspot.queue_close_hotspot(device_id);
-                let (delivered, _) = self.plugin_host.flush_outbound();
+                let delivered = self.plugin_host.flush_outbound_for(device_id);
                 service_api_success(serde_json::json!({
                     "accepted": true,
                     "delivered": delivered,
@@ -771,31 +772,32 @@ impl Runtime {
                 }))
             }
             "remote_file.status" => {
-                for d in self.current_visible_discovered_devices() {
+                let mut eligible = self.automatic_discovered_devices();
+                // 远程文件控制与数据通道均使用 SDK 认证身份分桶，而不是发现别名。
+                for device in &mut eligible {
+                    if let Some(id) = self.resolve_sdk_peer(&device.device_id) {
+                        device.device_id = id.to_string();
+                    }
+                }
+                let mut unique = std::collections::HashSet::new();
+                eligible.retain(|device| unique.insert(device.device_id.clone()));
+                let visible_id = |id: &str| eligible.iter().any(|d| crate::continuity::discovery::endpoint_cache::same_device_id(&d.device_id, id));
+                for d in &eligible {
                     let ip = d.ip_addresses.first().map(String::as_str).unwrap_or("");
                     self.plugin_host
                         .remote_file
                         .register_peer(&d.device_id, &d.device_name, ip);
                 }
                 let mut devices = self.plugin_host.remote_file.device_states();
-                if let Some(lan_dev) = devices
-                    .iter()
-                    .find(|s| !s.peer_ip.is_empty() && s.storage_info.is_empty())
-                    .cloned()
-                {
-                    self.plugin_host
-                        .remote_file
-                        .auto_connect_if_needed(&lan_dev.device_id);
+                devices.retain(|state| visible_id(&state.device_id));
+                let lan_target = eligible.iter().find(|d| !d.ip_addresses.is_empty() && devices.iter().any(|state| crate::continuity::discovery::endpoint_cache::same_device_id(&d.device_id, &state.device_id) && state.storage_info.is_empty()));
+                let selected = lan_target.or_else(|| {
+                    devices.iter().all(|state| state.storage_info.is_empty()).then(|| crate::runtime::sync::default_automatic_device(&eligible)).flatten()
+                });
+                if let Some(target) = selected {
+                    self.plugin_host.remote_file.auto_connect_if_needed(&target.device_id);
                     devices = self.plugin_host.remote_file.device_states();
-                } else if devices.is_empty() || devices.iter().all(|s| s.storage_info.is_empty()) {
-                    let default_id = devices
-                        .first()
-                        .map(|s| s.device_id.clone())
-                        .unwrap_or_else(|| "default".to_string());
-                    self.plugin_host
-                        .remote_file
-                        .auto_connect_if_needed(&default_id);
-                    devices = self.plugin_host.remote_file.device_states();
+                    devices.retain(|state| visible_id(&state.device_id));
                 }
                 service_api_success(serde_json::json!({ "devices": devices }))
             }
@@ -811,16 +813,22 @@ impl Runtime {
                     .get("device_id")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                for d in self.current_visible_discovered_devices() {
-                    let ip = d.ip_addresses.first().map(String::as_str).unwrap_or("");
-                    self.plugin_host
-                        .remote_file
-                        .register_peer(&d.device_id, &d.device_name, ip);
-                }
+                let visible = self.current_visible_discovered_devices();
+                let target = if device_id.trim().is_empty() || device_id == "default" {
+                    crate::runtime::sync::default_automatic_device(&visible)
+                } else {
+                    match crate::runtime::sync::resolve_visible_device(&visible, device_id) {
+                        Ok(device) => device,
+                        Err(error) => return Some(service_api_failure("ambiguous_device", &error.to_string())),
+                    }
+                };
+                let Some(target) = target else { return Some(service_api_failure("no_eligible_device", "没有可连接的当前账号设备")); };
+                let device_id = self.resolve_sdk_peer(&target.device_id).map(|id| id.to_string()).unwrap_or_else(|| target.device_id.clone());
+                self.plugin_host.remote_file.register_peer(&device_id, &target.device_name, target.ip_addresses.first().map(String::as_str).unwrap_or(""));
                 let message = self
                     .plugin_host
                     .remote_file
-                    .connect_and_authorize(device_id)
+                    .connect_and_authorize(&device_id)
                     .unwrap_or_else(|e| e.to_string());
                 let devices = self.plugin_host.remote_file.device_states();
                 service_api_success(serde_json::json!({
@@ -831,38 +839,34 @@ impl Runtime {
                 }))
             }
             "remote_file.list" => {
-                for d in self.current_visible_discovered_devices() {
-                    let ip = d.ip_addresses.first().map(String::as_str).unwrap_or("");
-                    self.plugin_host
-                        .remote_file
-                        .register_peer(&d.device_id, &d.device_name, ip);
-                }
+                let visible = self.current_visible_discovered_devices();
                 let raw_dev_id = request
                     .params
                     .get("device_id")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                let device_id = if raw_dev_id.is_empty() {
-                    self.plugin_host
-                        .remote_file
-                        .device_states()
-                        .first()
-                        .map(|s| s.device_id.clone())
-                        .unwrap_or_else(|| "default".to_string())
+                let target = if raw_dev_id.trim().is_empty() || raw_dev_id == "default" {
+                    crate::runtime::sync::default_automatic_device(&visible)
                 } else {
-                    raw_dev_id.to_string()
+                    match crate::runtime::sync::resolve_visible_device(&visible, raw_dev_id) {
+                        Ok(device) => device,
+                        Err(error) => return Some(service_api_failure("ambiguous_device", &error.to_string())),
+                    }
                 };
+                let Some(target) = target else { return Some(service_api_failure("no_eligible_device", "没有可读取的当前账号设备")); };
+                let device_id = self.resolve_sdk_peer(&target.device_id).map(|id| id.to_string()).unwrap_or_else(|| target.device_id.clone());
+                self.plugin_host.remote_file.register_peer(&device_id, &target.device_name, target.ip_addresses.first().map(String::as_str).unwrap_or(""));
                 let path = request
                     .params
                     .get("path")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("/sdcard");
-                if self
+                if target.supports_automatic_session() && self
                     .plugin_host
                     .remote_file
                     .device_states()
                     .iter()
-                    .find(|s| s.device_id == device_id)
+                    .find(|s| crate::continuity::discovery::endpoint_cache::same_device_id(&s.device_id, &device_id))
                     .is_none_or(|s| s.storage_info.is_empty())
                 {
                     self.plugin_host.remote_file.auto_connect_if_needed(&device_id);
@@ -988,7 +992,7 @@ impl Runtime {
                     .get("dest_dir")
                     .and_then(serde_json::Value::as_str)
                     .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| self.config.data_dir.join("downloads"));
+                    .unwrap_or_else(|| self.file_transfer.download_dir());
                 match self
                     .plugin_host
                     .remote_file

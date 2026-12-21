@@ -1,20 +1,14 @@
-//! Xiaomi `universalClipboard` MessageCenter payload.
+//! 通用剪贴板 universalClipboard 的业务载荷。
 //!
-//! The Android API transports `baseData` and `extendData` as two independent
-//! byte arrays.  There is no verified `[base_len][base][extend]` envelope in
-//! Xiaomi's MessageCenter protocol, so this module deliberately models the two
-//! arrays separately.
+//! Android API 的 `baseData` 和 `extendData` 是独立数组；未验证过
+//! [base_len][base][extend] 封套，因此两者分别建模。
+//! 来源：`com.milink.service` 中的 `UniversalClipData` 与 `MimeUtils`。
 //!
-//! Reverse-engineered from `UniversalClipData` and `MimeUtils` in
-//! `com.milink.service`:
-//!
-//! * `baseData[0] = (sequence_id << 1) | need_advanced_channel`
-//! * `baseData[1..]` contains at most seven one-byte MIME table indexes
-//! * a single text/HTML item stores UTF-8 directly in `extendData`
-//! * multiple textual items use `[index:u32 LE][len:u32 LE][bytes]...`
-//! * the publisher caps the multi-item `extendData` at 2048 bytes
-//! * text/HTML larger than 16000 UTF-8 bytes omits inline `extendData` and
-//!   requests the advanced channel (`MAX_MESSAGE_CENTER_DATA_LEN` is 16383)
+//! * baseData[0] = (sequence_id << 1) | need_advanced_channel。
+//! * 后续最多七个单字节 MIME 索引。
+//! * 单项文本/HTML 直接保存 UTF-8；多项文本使用 [index:u32 LE][len:u32 LE][bytes]。
+//! * 多项预览的 extendData 上限是 2048B；文本/HTML 超过 16000 UTF-8 字节
+//!   时省略内联正文，并请求后续数据通道。
 
 use anyhow::{bail, Context};
 use std::collections::HashSet;
@@ -25,8 +19,8 @@ pub const INLINE_TEXT_LIMIT_BYTES: usize = 16_000;
 pub const ADVANCED_TEXT_THRESHOLD_BYTES: usize = 20_480;
 pub const MAX_SEQUENCE_ID: u8 = 127;
 
-/// Complete 243-entry MIME table (`0x00..=0xF2`) in exact insertion order of
-/// `MimeUtils.mMimeMap` (`LinkedHashMap`) from `com.milink.service`.
+/// 243 项 MIME 表（0x00..=0xF2），严格保留 `com.milink.service` 中
+/// `MimeUtils.mMimeMap`（LinkedHashMap）的插入顺序。
 pub const MIME_TABLE: [&str; 243] = [
     "application/octet-stream", // 0x00 OctetStream
     "application/andrew-inset", // 0x01 AndrewInset
@@ -519,7 +513,7 @@ const MIME_DEFAULT_EXTENSIONS: [&str; 243] = [
     "heif", // 0xF2 Heif
 ];
 
-/// Index in Xiaomi's insertion-ordered `MimeUtils.mMimeMap` (`0x00..=0xF2`).
+/// 小米按插入顺序维护的 `MimeUtils.mMimeMap` 索引（`0x00..=0xF2`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum MimeCode {
@@ -1148,9 +1142,9 @@ pub struct IndexedText {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtendMessage {
     Empty,
-    /// UTF-8 for a single text/HTML item, or the advertised name of one file.
+    /// 单项文本/HTML 的 UTF-8 字节，或单个文件的公告名称。
     Single(Vec<u8>),
-    /// Textual previews for multi-item clipboard data.
+    /// 多项剪贴板的文本预览。
     Multi(Vec<IndexedText>),
 }
 
@@ -1164,8 +1158,7 @@ impl ExtendMessage {
         }
 
         if mime_codes.len() == 1 {
-            // Android intentionally emits no direct payload for the combined
-            // text+HTML type. Its content is obtained over the advanced path.
+            // Android 的 text+HTML 组合类型不发送内联载荷，正文由高级数据通道获取。
             if mime_codes[0] == MimeCode::TextAndHtml {
                 bail!("combined text+HTML must not contain direct extendData");
             }
@@ -1246,9 +1239,7 @@ impl ExtendMessage {
                         .and_then(|n| n.checked_add(content.len()))
                         .context("multi-item extendData length overflow")?;
                     if next_len > MAX_MULTI_EXTEND_BYTES {
-                        // This matches `UniversalClipData.toExtendMessage`: the
-                        // item that would cross 2048 bytes, and all following
-                        // items, are omitted.
+                        // 与 `UniversalClipData.toExtendMessage` 一致：超出 2048B 的该项及后续项均省略。
                         break;
                     }
                     bytes.extend_from_slice(&item.index.to_le_bytes());
@@ -1269,7 +1260,7 @@ impl ExtendMessage {
     }
 }
 
-/// The two arrays carried by Xiaomi's Java `MessageData` object.
+/// Xiaomi Java MessageData 对象中的两个独立数组。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageDataPayload {
     pub base_data: Vec<u8>,
@@ -1282,8 +1273,7 @@ pub struct TopicMessage {
     pub extend: ExtendMessage,
 }
 
-/// Metadata published on MessageCenter before the actual file is fetched over
-/// Xiaomi's authenticated `universalClipboard` business channel.
+/// 文件通过已认证 universalClipboard 业务通道获取前，先在 MessageCenter 公告的元数据。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileAdvertisement {
     pub sequence_id: u8,
@@ -1340,9 +1330,7 @@ impl TopicMessage {
         }
     }
 
-    /// Builds the static-topic advertisement used for one file or image. The
-    /// file bytes are deliberately not embedded in MessageCenter; HyperOS asks
-    /// for them on the authenticated Channel SDK stream only when needed.
+    /// 构造单文件/图片的静态主题公告。不内嵌文件字节，HyperOS 按需从已认证数据通道获取。
     pub fn new_file(sequence_id: u8, file_name: &str, mime_code: MimeCode) -> anyhow::Result<Self> {
         if file_name.is_empty() || file_name.as_bytes().contains(&0) {
             bail!("Xiaomi clipboard file name is empty or contains NUL");
@@ -1356,8 +1344,7 @@ impl TopicMessage {
         Ok(Self {
             base: BaseMessage {
                 sequence_id,
-                // Xiaomi's publisher keeps this bit clear for files. The
-                // provider URI fetch itself opens the advanced channel later.
+                // 文件公告保持此位为 0；之后由 provider URI 拉取触发高级数据通道。
                 is_need_advance_channel: false,
                 mime_codes: vec![mime_code],
             },
@@ -1383,9 +1370,8 @@ impl TopicMessage {
         }
     }
 
-    /// Returns the `(item_index, mime_code)` to request over `RequestTextContent`
-    /// when a text or HTML publication omitted inline `extendData` (or used
-    /// combined `TextAndHtml`, which is mapped to `MimeCode::Text`).
+    /// 文本/HTML 未携带内联正文或使用 TextAndHtml 组合类型时，返回 RequestTextContent
+    /// 所需的项索引和 MIME 码；组合类型映射到 Text。
     pub fn needs_remote_text_fetch_item(&self) -> Option<(usize, MimeCode)> {
         if let Some(idx) = self
             .base
@@ -1412,11 +1398,7 @@ impl TopicMessage {
         None
     }
 
-    /// Returns the first file/image advertised by this topic message.
-    ///
-    /// Supports both single-item and multi-item file/image announcements and
-    /// allows `ExtendMessage::Empty` (falling back to a generated filename
-    /// until `RequestFileInfo` resolves the real name).
+    /// 提取首个文件/图片公告。空 extendData 时使用生成的文件名，等待 RequestFileInfo 获取真实名称。
     pub fn get_file(&self) -> Option<FileAdvertisement> {
         let mime_code = self
             .base
@@ -1454,7 +1436,7 @@ impl TopicMessage {
         })
     }
 
-    /// Creates a topic message that advertises up to 7 file/image items.
+    /// 生成最多七项文件/图片的主题公告。
     pub fn new_files(sequence_id: u8, items: &[(String, MimeCode)]) -> anyhow::Result<Self> {
         if items.is_empty() {
             bail!("Xiaomi clipboard file advertisement must declare at least one item");
@@ -1479,7 +1461,7 @@ impl TopicMessage {
         })
     }
 
-    /// Whether any MIME entry in this message is text/plain, html, or text+html.
+    /// 消息是否包含文本、HTML 或组合类型。
     pub fn is_text_item(&self) -> bool {
         self.base
             .mime_codes
@@ -1487,11 +1469,9 @@ impl TopicMessage {
             .any(|c| matches!(c, MimeCode::Text | MimeCode::Html | MimeCode::TextAndHtml))
     }
 
-    /// Whether this topic message represents text that requires a GATT or KCP
-    /// thumbnail fetch to obtain its complete content.
+    /// 消息是否需要通过 GATT/KCP 进一步获取完整文本。
     pub fn requires_thumbnail_fetch(&self) -> bool {
         self.is_text_item()
             && (self.base.is_need_advance_channel || matches!(self.extend, ExtendMessage::Empty))
     }
 }
-

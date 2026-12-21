@@ -1,4 +1,4 @@
-//! server responsibilities of the Xiaomi inbound service.
+//! 小米入站服务的 UDP/KCP 监听与多设备会话分发入口。
 use super::cli::InboundServiceOptions;
 use super::constants::MAX_CONCURRENT_SESSIONS;
 use super::identity::build_local_trusted_device_info;
@@ -7,19 +7,14 @@ use super::physical::error_chain_has_io_kind;
 use super::physical::run_inbound_session;
 use super::protocol::current_lyra_state_version;
 use super::protocol::random_u8;
-use crate::host::config::AppConfig;
-use crate::continuity::identity::bootstrap::load_enrolled_identity;
+use crate::continuity::sdk::host_adapter::PublishedDeviceInfo;
 use crate::continuity::identity::bootstrap::BootstrapPaths;
 use crate::continuity::discovery::mdns::ContinuityAdvertiser;
 use crate::continuity::discovery::mdns::LyraAdvertisementConfig;
 use crate::continuity::discovery::mdns::LYRA_PC_DEVICE_TYPE;
 use crate::continuity::identity::profile::LinuxDeviceProfile;
-use crate::continuity::identity::profile::LinuxHardwareDescriptor;
 use crate::continuity::wire::kcp::XiaomiKcpListener;
-use crate::runtime::service_bus::emit_xiaomi_service_state as emit_service_state;
-use crate::runtime::service_bus::start_xiaomi_service_command_reader as start_service_command_reader;
-use crate::runtime::service_bus::XiaomiServiceConnectionTracker as ServiceConnectionTracker;
-use crate::continuity::channel_rpc::OutboundClipboardHistory;
+use crate::continuity::session::service_events::XiaomiServiceConnectionTracker as ServiceConnectionTracker;
 use crate::continuity::session::outbound_manager::spawn_realtime_outbound_manager;
 use anyhow::bail;
 use anyhow::Context;
@@ -66,72 +61,76 @@ pub(super) fn reserve_session_worker(
     }
 }
 
-/// Runs the inbound service on the calling thread using in-process channels.
-/// The owning runtime publishes events through `service_bus` and pushes commands
-/// through `send_service_command`; there is no child process and no stdio.
+/// 在调用线程上通过进程内通道运行入站服务；所属运行时经 `service_bus` 接收事件并通过 `send_service_command` 下发指令。
 pub(super) fn run(options: InboundServiceOptions) -> anyhow::Result<()> {
-    let service_commands = start_service_command_reader();
-    let data_dir = options.data_dir.clone();
-    let app_config = Arc::new(AppConfig::load_or_default(data_dir.clone()));
+    let service_commands = Some(options.commands.clone());
+    let bindings = options.bindings.clone();
+    let config = Arc::new(options.config.clone());
+    let host = options.host.clone();
+    let snapshot = host.snapshot();
+    let account = snapshot.account.as_ref().context("宿主未提供账号授权上下文")?;
+    let data_dir = config.data_dir.clone();
     let paths = BootstrapPaths::for_data_dir(&data_dir);
     let profile = Arc::new(
-        LinuxDeviceProfile::load_or_create(&paths.profile, &LinuxHardwareDescriptor::detect())
+        LinuxDeviceProfile::load_or_create(&paths.profile, &host.hardware_descriptor())
             .context("load Linux Xiaomi device profile")?,
     );
     let identity = Arc::new(
-        load_enrolled_identity(&data_dir)
+        options.identity_provider.enrolled_identity(account)
             .context("load enrolled Xiaomi PC identity before inbound probe")?,
     );
+    if identity.uid != account.user_id
+        || host.snapshot().identity_revision != snapshot.identity_revision
+    {
+        bail!("启动时宿主身份代次已变更");
+    }
     if identity.did != profile.device_id_hash_base64() {
         bail!("local Xiaomi profile and enrolled certificate identity do not match");
     }
     if identity.device_type != u32::from(LYRA_PC_DEVICE_TYPE) {
         bail!("enrolled Xiaomi identity is not a PC identity");
     }
-    let stores = IdentityStores::load(paths, &identity)?;
+    let stores = IdentityStores::load_for_generation(paths, &identity, options.stop.clone())?;
     let local_adv_key = *stores.adv_keys.local_key();
     let stores = Arc::new(Mutex::new(stores));
-    let local_trusted_device_info = Arc::new(Mutex::new(build_local_trusted_device_info(
-        &app_config,
-        &profile,
-        &identity,
-        &local_adv_key,
-    )?));
-    let connection_tracker = Arc::new(ServiceConnectionTracker::default());
-    // In-process the GUI runtime already installed the process-wide plugin
-    // host; only a standalone run (tests) needs to create one.
-    if crate::runtime::plugins::plugin_host().is_none() {
-        let plugin_host = crate::runtime::plugins::PluginHost::new(profile.device_id_short_hex());
-        crate::runtime::plugins::install_plugin_host(plugin_host);
-    }
-    let outbound_clipboards = OutboundClipboardHistory::new();
-
-    let bind_addr = options.bind_port;
+    let bind_addr = config.network.bind_port;
     let mut listener =
         XiaomiKcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, bind_addr)))
             .context("bind phone-initiated Xiaomi KCP listener")?;
     let kcp_port = listener.local_addr()?.port();
+    let mut local_device_info = build_local_trusted_device_info(
+        host.as_ref(), &snapshot, &profile, &identity, &local_adv_key, &bindings.p2p.policy,
+    )?;
+    local_device_info.kcp_port = u32::from(kcp_port);
+    let local_trusted_device_info = Arc::new(Mutex::new(PublishedDeviceInfo::new(
+        &snapshot, local_device_info,
+    )));
+    let connection_tracker = Arc::new(ServiceConnectionTracker::with_events(bindings.events.clone()));
     let mut adv_index = random_u8();
-    let advertisement = LyraAdvertisementConfig::from_profile_and_enrolled_identity(
+    let mut advertisement = LyraAdvertisementConfig::from_profile_and_enrolled_identity(
         &profile,
         &identity,
-        app_config.device_name.clone(),
+        snapshot.local_device.device_name.clone(),
         current_lyra_state_version()?,
         kcp_port,
         adv_index,
     )?;
+    advertisement.advertise_p2p = bindings.p2p.policy.p2p_advertise_medium();
+    advertisement.extensions = snapshot.local_device.capabilities.mdns_extensions;
     let advertiser_guard = Arc::new(Mutex::new(Some(ContinuityAdvertiser::register(
-        &advertisement,
+        &advertisement, host.as_ref(),
     )?)));
     {
         let guard = Arc::clone(&advertiser_guard);
         let profile = Arc::clone(&profile);
         let identity = Arc::clone(&identity);
-        let app_config = Arc::clone(&app_config);
+        let host = Arc::clone(&host);
         let device_info_guard = Arc::clone(&local_trusted_device_info);
+        let stop = options.stop.clone();
+        let p2p = bindings.p2p.policy.clone();
         thread::spawn(move || loop {
             for _ in 0..10 {
-                if crate::runtime::service_bus::service_stop_requested() {
+                if stop.is_stopped() {
                     if let Ok(mut current) = guard.lock() {
                         current.take();
                     }
@@ -139,24 +138,21 @@ pub(super) fn run(options: InboundServiceOptions) -> anyhow::Result<()> {
                 }
                 thread::sleep(Duration::from_millis(500));
             }
-            if crate::runtime::service_bus::service_stop_requested() {
+            if stop.is_stopped() {
                 if let Ok(mut current) = guard.lock() {
                     current.take();
                 }
                 return;
             }
-            let device_name = app_config.current_device_name();
-            let device_type = app_config.current_trusted_device_type();
-            let business_services =
-                crate::continuity::wire::sync_frame::linux_pc_business_services_for(
-                    app_config.current_notification_relay_enabled(),
-                    app_config.current_mirror_relay_enabled(),
-                );
-            if let Ok(mut info) = device_info_guard.lock() {
-                info.device_name.clone_from(&device_name);
-                info.device_type = device_type;
-                info.business_services = business_services;
+            let snapshot = host.snapshot();
+            if snapshot.account.as_ref().is_none_or(|account| account.user_id != identity.uid) {
+                stop.request_stop();
+                if let Ok(mut current) = guard.lock() {
+                    current.take();
+                }
+                return;
             }
+            let device_name = snapshot.local_device.device_name.clone();
             let next_version = match current_lyra_state_version() {
                 Ok(version) => version,
                 Err(error) => {
@@ -166,6 +162,15 @@ pub(super) fn run(options: InboundServiceOptions) -> anyhow::Result<()> {
             };
             adv_index = adv_index.wrapping_add(1);
             if let Ok(mut info) = device_info_guard.lock() {
+                if stop.is_stopped() {
+                    return;
+                }
+                info.revision = snapshot.revision;
+                info.identity_revision = snapshot.identity_revision;
+                let info = &mut info.frame;
+                info.device_name.clone_from(&device_name);
+                info.device_type = snapshot.local_device.device_type as i32;
+                info.business_services = snapshot.local_device.capabilities.business_services;
                 let ver = u32::from(next_version.unsigned_abs());
                 info.state_version = ver;
                 info.mdns_online_code = ver;
@@ -173,7 +178,7 @@ pub(super) fn run(options: InboundServiceOptions) -> anyhow::Result<()> {
                     *val = ver;
                 }
             }
-            let next_config = match LyraAdvertisementConfig::from_profile_and_enrolled_identity(
+            let mut next_config = match LyraAdvertisementConfig::from_profile_and_enrolled_identity(
                 &profile,
                 &identity,
                 device_name.clone(),
@@ -187,14 +192,16 @@ pub(super) fn run(options: InboundServiceOptions) -> anyhow::Result<()> {
                     continue;
                 }
             };
+            next_config.advertise_p2p = p2p.p2p_advertise_medium();
+            next_config.extensions = snapshot.local_device.capabilities.mdns_extensions;
             if let Ok(mut current) = guard.lock() {
                 if let Some(advertiser) = current.as_mut() {
-                    if advertiser.update(&next_config).is_ok() {
+                    if advertiser.update(&next_config, host.as_ref()).is_ok() {
                         continue;
                     }
                 }
                 current.take();
-                if let Ok(next) = ContinuityAdvertiser::register(&next_config) {
+                if let Ok(next) = ContinuityAdvertiser::register(&next_config, host.as_ref()) {
                     *current = Some(next);
                 }
             }
@@ -203,37 +210,37 @@ pub(super) fn run(options: InboundServiceOptions) -> anyhow::Result<()> {
 
     if let Some(commands) = service_commands.as_ref() {
         spawn_realtime_outbound_manager(
-            Arc::clone(&app_config),
+            options.shared_discovery.clone(),
+            host.clone(),
+            Arc::clone(&config),
             Arc::clone(&profile),
             Arc::clone(&identity),
             local_adv_key,
             Arc::clone(&local_trusted_device_info),
             Arc::clone(commands),
             Arc::clone(&connection_tracker),
-            outbound_clipboards.clone(),
+            bindings.clone(),
         )?;
     }
 
     println!("Linux 小米 PC 身份与 Lyra 广播已就绪。");
-    emit_service_state("listening");
+    bindings.events.emit_xiaomi_service_state("listening");
     println!(
         "正在等待同账号小米设备主动建立 KCP 连接（单次等待最多 {} 秒，最多并发 {} 台）…",
-        options.accept_timeout.as_secs(),
+        config.network.accept_timeout.as_secs(),
         MAX_CONCURRENT_SESSIONS,
     );
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
-    // Keep accepting while established routes run in independent workers. The
-    // listener and each connected socket share the advertised local port; the
-    // kernel dispatches datagrams by peer address, so one phone can no longer
-    // monopolize Xiaomi clipboard sync for every other device.
+    // 已建立的路由在独立工作线程中运行，监听主循环持续接收新连接；
+    // 监听器与各已连接套接字共享同一对外通告端口，由内核按对端地址分派数据报，避免单台手机独占所有设备的同步通道。
     let active_workers = Arc::new(AtomicUsize::new(0));
     let mut accepted = 0usize;
     loop {
-        if crate::runtime::service_bus::service_stop_requested() {
+        if options.stop.is_stopped() {
             break;
         }
-        let session = match listener.accept_next(options.accept_timeout) {
+        let session = match listener.accept_next(config.network.accept_timeout) {
             Ok(session) => session,
             Err(error) if error_chain_has_io_kind(&error, std::io::ErrorKind::TimedOut) => continue,
             Err(error) => {
@@ -255,28 +262,26 @@ pub(super) fn run(options: InboundServiceOptions) -> anyhow::Result<()> {
             "已收到小米设备的 KCP 入站连接（第 {accepted} 个），正在并发验证物理设备信息同步。"
         );
         let _ = std::io::Write::flush(&mut std::io::stdout());
-        let app_config = Arc::clone(&app_config);
         let identity = Arc::clone(&identity);
         let profile = Arc::clone(&profile);
         let stores = Arc::clone(&stores);
         let local_device_info = Arc::clone(&local_trusted_device_info);
         let service_commands = service_commands.clone();
         let connection_tracker = Arc::clone(&connection_tracker);
-        let outbound_clipboards = outbound_clipboards.clone();
+        let bindings = bindings.clone();
         let spawn = thread::Builder::new()
             .name(format!("xiaomi-inbound-{accepted}"))
             .spawn(move || {
                 run_inbound_session(
                     session,
                     accepted,
-                    app_config,
                     identity,
                     profile,
                     stores,
                     local_device_info,
                     service_commands,
                     connection_tracker,
-                    outbound_clipboards,
+                    bindings,
                     worker_guard,
                 );
             });
@@ -287,6 +292,6 @@ pub(super) fn run(options: InboundServiceOptions) -> anyhow::Result<()> {
     if let Ok(mut current) = advertiser_guard.lock() {
         current.take();
     }
-    emit_service_state("stopped");
+    bindings.events.emit_xiaomi_service_state("stopped");
     Ok(())
 }

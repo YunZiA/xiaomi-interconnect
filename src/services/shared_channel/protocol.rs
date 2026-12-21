@@ -1,21 +1,17 @@
-//! `shared_channel` constants recovered from
-//! `com.miui.circulate.channel.SharedChannelImpl` and
-//! `SharedChannelReceiver`.
+//! `shared_channel` 协议常量与 caller 前缀编解码（对应 `SharedChannelImpl` 与 `SharedChannelReceiver`）。
 //!
-//! On the wire (`SharedChannelImpl.resolvePacket` / `buildIntent`), Android
-//! prepends a 1-byte caller ID before `Packet.fromBytes(data)` and strips
-//! `data[0]` before broadcasting `EXTRA_SHARE_CHANNEL_DATA` to the matching
-//! business category.
+//! 在线缆层面（`SharedChannelImpl.resolvePacket` / `buildIntent`），Android 会在
+//! `Packet.fromBytes(data)` 前附加 1 字节 caller ID，并在向对应业务分发
+//! `EXTRA_SHARE_CHANNEL_DATA` 前剥离首字节 `data[0]`。
 
-/// `ServerChannelOptions(48)` trust level used by `SharedChannelImpl`.
+/// `SharedChannelImpl` 使用的信任等级（对应 `ServerChannelOptions(48)`）。
 #[cfg(target_os = "linux")]
 pub const SHARED_CHANNEL_TRUST_LEVEL: i32 = 48;
 
-/// Service name registered with `ContinuityChannelManager`.
+/// 向 `ContinuityChannelManager` 注册的服务名。
 pub const SHARED_CHANNEL_SERVICE_NAME: &str = "shared_channel";
 
-/// Maximum business payload accepted for one shared-channel message. The
-/// native channel negotiates a ~64 KiB message limit; round up defensively.
+/// 单条共享通道消息允许的最大业务载荷长度（原生通道协商约 64 KiB，此处防御性放宽至 128 KiB）。
 pub const MAX_SHARED_CHANNEL_FRAME_LEN: usize = 128 * 1024;
 
 pub const CALLER_HEADSET: u8 = 1;
@@ -35,7 +31,7 @@ pub const CALLER_CHECK_AUTHORITY_RET: u8 = 14;
 pub const CALLER_CHECK_CODE: u8 = 15;
 pub const CALLER_CHECK_CODE_RET: u8 = 16;
 
-/// Prepend the 1-byte `SharedChannelImpl` caller ID to a business payload.
+/// 在业务载荷前添加 1 字节 `SharedChannelImpl` caller ID。
 pub fn wrap_caller_payload(caller_id: u8, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + data.len());
     out.push(caller_id);
@@ -43,8 +39,7 @@ pub fn wrap_caller_payload(caller_id: u8, data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Map an inbound caller ID to the response caller ID used by
-/// `SharedChannelImpl.resolvePacket` when replying.
+/// 将入站 caller ID 映射为回复时使用的响应 caller ID（对应 `SharedChannelImpl.resolvePacket`）。
 pub fn response_caller_id(caller_id: u8) -> Option<u8> {
     match caller_id {
         CALLER_HEADSET | CALLER_HEADSET_RESPONSE => Some(CALLER_HEADSET_RESPONSE),
@@ -60,7 +55,7 @@ pub fn response_caller_id(caller_id: u8) -> Option<u8> {
     }
 }
 
-/// Map a caller ID byte to the business handler name, if known.
+/// 将已知 caller ID 字节映射到对应的业务处理器名称。
 pub fn caller_handler_name(caller_id: u8) -> Option<&'static str> {
     match caller_id {
         CALLER_HEADSET | CALLER_HEADSET_RESPONSE => Some("headset"),
@@ -72,8 +67,7 @@ pub fn caller_handler_name(caller_id: u8) -> Option<&'static str> {
     }
 }
 
-/// Inspect `data` for a leading `SharedChannelImpl` caller ID byte and return
-/// `(caller_id, business_slice)` when recognized.
+/// 检查 `data` 首字节是否为可识别的 `SharedChannelImpl` caller ID，成功时返回 `(caller_id, 业务载荷切片)`。
 pub fn unwrap_caller_payload(data: &[u8]) -> Option<(u8, &[u8])> {
     let (&caller_id, rest) = data.split_first()?;
     if rest.is_empty() {

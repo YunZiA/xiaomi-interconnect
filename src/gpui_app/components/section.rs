@@ -2,10 +2,10 @@ use gpui::{Div, ParentElement, SharedString, Styled, div, px, relative};
 
 use crate::gpui_app::theme::ThemePalette;
 
-/// 设置中心与子页面分组卡片上方的栏目标签。
+/// 设置中心与子页面分组卡片上方的栏目标签（左右内边距 `16px`，与 `ui_grouped_card` 内文字同轴对齐）。
 pub fn ui_section_label(title: impl Into<SharedString>, palette: ThemePalette) -> Div {
     div()
-        .pl_0p5()
+        .px_4()
         .mb_1p5()
         .whitespace_nowrap()
         .text_size(px(12.0))
@@ -40,7 +40,7 @@ pub fn ui_progress_bar(pct: u32, palette: ThemePalette) -> Div {
         .w_full()
         .h(px(4.0))
         .rounded_full()
-        .bg(palette.surface_subtle)
+        .bg(palette.progress_track_bg)
         .overflow_hidden()
         .child(
             div()

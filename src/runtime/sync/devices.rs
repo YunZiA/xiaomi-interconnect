@@ -1,30 +1,22 @@
-//! Device discovery filtering, serialization, BLE/WLAN endpoint persistence, and D2D key lookup.
+//! 设备发现过滤、序列化、BLE/WLAN 端点缓存持久化及 D2D 会话密钥查询。
 
 use crate::runtime::Runtime;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
+use crate::continuity::discovery::endpoint_cache::{device_id_key, same_device_id, load_account_endpoints, automatic_cached_type};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
 mod connection;
 
-/// 缓存端点用于补全发现信息的短期新鲜度（毫秒），不代表认证路由在线。
-pub(crate) const WLAN_ENDPOINT_FRESHNESS_MS: i64 = 45_000;
-
 pub(crate) fn filter_visible_discovered_devices(
     devices: Vec<crate::continuity::discovery::mdns::DiscoveredXiaomiDevice>,
     local_device_id: Option<&str>,
-    local_device_name: &str,
     expected_account_hash: Option<[u8; 2]>,
 ) -> Vec<crate::continuity::discovery::mdns::DiscoveredXiaomiDevice> {
     let Some(expected_account_hash) = expected_account_hash else {
         return Vec::new();
     };
-    let local_id = local_device_id
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let local_name = normalized_device_name(local_device_name);
+    let local_id = local_device_id.and_then(device_id_key);
     let mut unique =
         BTreeMap::<String, crate::continuity::discovery::mdns::DiscoveredXiaomiDevice>::new();
 
@@ -32,31 +24,11 @@ pub(crate) fn filter_visible_discovered_devices(
         if !device.matches_account_hash(expected_account_hash) {
             continue;
         }
-        let device_id = device.device_id.trim();
-        let is_local_id = local_id.is_some_and(|local| device_id.eq_ignore_ascii_case(local));
-        let is_local_pc_name = device.device_type == "xiaomi_pc"
-            && !local_name.is_empty()
-            && normalized_device_name(&device.device_name) == local_name;
-        if is_local_id || is_local_pc_name {
+        let Some(device_id) = device_id_key(&device.device_id) else { continue; };
+        if local_id.as_ref() == Some(&device_id) {
             continue;
         }
-
-        let existing_key = unique.iter().find_map(|(k, d)| {
-            let same_id = d.device_id.eq_ignore_ascii_case(device_id);
-            let same_name = !device.device_name.is_empty()
-                && !device.device_name.starts_with("Xiaomi Device")
-                && !d.device_name.starts_with("Xiaomi Device")
-                && normalized_device_name(&d.device_name)
-                    == normalized_device_name(&device.device_name);
-            if same_id || same_name {
-                Some(k.clone())
-            } else {
-                None
-            }
-        });
-
-        if let Some(key) = existing_key {
-            if let Some(existing) = unique.get_mut(&key) {
+        if let Some(existing) = unique.get_mut(&device_id) {
                 let mut addresses = BTreeSet::new();
                 addresses.extend(existing.ip_addresses.iter().cloned());
                 addresses.extend(device.ip_addresses.iter().cloned());
@@ -69,11 +41,10 @@ pub(crate) fn filter_visible_discovered_devices(
                     existing.market_name = device.market_name.clone();
                 }
 
-                // Merge rich metadata from mDNS if existing was BLE-only
+                // 同一设备的 mDNS 元数据可以补全 BLE 发现，但不得改写身份。
                 if existing.protocol == crate::continuity::discovery::mdns::DiscoveryProtocol::XiaomiBle
                     && device.protocol != crate::continuity::discovery::mdns::DiscoveryProtocol::XiaomiBle
                 {
-                    existing.device_id = device.device_id;
                     if !device.device_name.is_empty() && device.name_source != "instance" {
                         existing.device_name = device.device_name;
                         existing.name_source = device.name_source;
@@ -106,36 +77,116 @@ pub(crate) fn filter_visible_discovered_devices(
                     existing.transport = "wlan + ble".to_string();
                     existing.medium_type = Some(256 | 2);
                 }
-            }
         } else {
-            let key = if device_id.is_empty() {
-                format!("service:{}", device.service_fullname.to_ascii_lowercase())
-            } else {
-                format!("device:{}", device_id.to_ascii_uppercase())
-            };
-            unique.insert(key, device);
+            unique.insert(device_id, device);
         }
     }
     unique.into_values().collect()
 }
 
-pub(crate) fn normalized_device_name(value: &str) -> String {
-    value.trim().to_lowercase()
+/// 显式目标优先按 ID 定位，兼容旧的名称/IP 输入，但不允许歧义匹配。
+pub(crate) fn resolve_visible_device<'a>(devices: &'a [crate::continuity::discovery::mdns::DiscoveredXiaomiDevice], target: &str) -> anyhow::Result<Option<&'a crate::continuity::discovery::mdns::DiscoveredXiaomiDevice>> {
+    let target = target.trim();
+    if target.is_empty() { return Ok(None); }
+    if let Some(device) = devices.iter().find(|device| same_device_id(&device.device_id, target)) { return Ok(Some(device)); }
+    let mut matches = devices.iter().filter(|device| device.device_name.eq_ignore_ascii_case(target) || device.ip_addresses.iter().any(|ip| ip == target));
+    let first = matches.next();
+    if matches.next().is_some() { anyhow::bail!("目标设备存在重名或地址歧义，请指定设备 ID"); }
+    Ok(first)
 }
 
-pub(crate) fn discovered_device_values(
+/// API 预览与真实互传使用同一默认选择策略；只有手机和平板可被自动选中。
+pub(crate) fn select_mishare_target<'a>(devices: &'a [crate::continuity::discovery::mdns::DiscoveredXiaomiDevice], target: &str) -> anyhow::Result<Option<&'a crate::continuity::discovery::mdns::DiscoveredXiaomiDevice>> {
+    if !target.trim().is_empty() { return resolve_visible_device(devices, target); }
+    Ok(default_automatic_device(devices))
+}
+
+pub(crate) fn default_automatic_device(devices: &[crate::continuity::discovery::mdns::DiscoveredXiaomiDevice]) -> Option<&crate::continuity::discovery::mdns::DiscoveredXiaomiDevice> {
+    let eligible = || devices.iter().filter(|device| device.supports_automatic_session());
+    eligible().find(|device| !device.ip_addresses.is_empty() && device.kcp_port.is_some())
+        .or_else(|| eligible().find(|device| device.sync_capable || device.has_ble() || device.has_wlan()))
+}
+
+#[cfg(test)]
+mod device_selection_tests {
+    use super::*;
+    use crate::continuity::discovery::mdns::DiscoveredXiaomiDevice;
+
+    fn fixture(id: [u8; 4], kind: u8) -> DiscoveredXiaomiDevice {
+        let mut bytes = interconnect_core::sdk::ble::build_fcc0_service_data(id, [5, 6], "示例设备", &[]);
+        bytes[2] = kind;
+        let mut adv = interconnect_core::sdk::ble::XiaomiBleAdvertisement::parse_fcc0(interconnect_core::driver_api::BleAddress::default(), None, &bytes).unwrap();
+        adv.name = Some("同名设备".into());
+        DiscoveredXiaomiDevice::from_ble_advertisement(&adv).unwrap()
+    }
+
+    #[test]
+    fn identical_display_names_do_not_merge_or_select_ambiguous_peers() {
+        let phone = fixture([1, 2, 3, 4], 1);
+        let mut pc = fixture([4, 3, 2, 1], 4);
+        pc.ip_addresses = vec!["192.0.2.1".into()];
+        pc.kcp_port = Some(1234);
+        let visible = filter_visible_discovered_devices(vec![pc.clone(), phone.clone()], None, Some([5, 6]));
+        assert_eq!(visible.len(), 2);
+        assert!(resolve_visible_device(&visible, "同名设备").is_err());
+        assert_eq!(select_mishare_target(&visible, "").unwrap().unwrap().device_id, phone.device_id);
+        assert_eq!(select_mishare_target(&visible, &pc.device_id).unwrap().unwrap().device_id, pc.device_id);
+        assert!(default_automatic_device(&[pc]).is_none());
+    }
+}
+
+/// 对外与 UI 共用的强类型已发现设备快照。
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct DiscoveredDeviceSnapshot {
+    pub device_id: String,
+    pub device_name: String,
+    pub name: String,
+    pub name_source: String,
+    pub device_type: String,
+    pub model: String,
+    pub model_name: String,
+    pub market_name: String,
+    pub image_url: String,
+    pub detail_image_url: String,
+    pub full_image_url: String,
+    pub image_path: String,
+    pub ip: String,
+    pub ip_addresses: Vec<String>,
+    pub hostname: String,
+    pub discovery_port: u16,
+    pub port: u16,
+    pub kcp_port: Option<u16>,
+    pub kcp_endpoint_source: Option<String>,
+    pub service: String,
+    pub service_fullname: String,
+    pub protocol: crate::continuity::discovery::mdns::DiscoveryProtocol,
+    pub transport: String,
+    pub medium_type: Option<u32>,
+    pub wifi_channel: Option<u16>,
+    pub advertised_at_ms: Option<i64>,
+    pub observed_at_ms: i64,
+    pub app_data_len: Option<usize>,
+    pub app_data_sha256: Option<String>,
+    pub trust_state: crate::continuity::discovery::mdns::TrustState,
+    pub connection_state: crate::continuity::discovery::mdns::ConnectionState,
+    pub sync_capable: bool,
+    pub screen_state: Option<i32>,
+    pub lyra_version: String,
+    pub ssid: String,
+    pub capabilities: Vec<String>,
+}
+
+/// 组装强类型的已发现设备列表（合并缓存元数据、图像模型信息与实时能力）。
+pub(crate) fn discovered_device_snapshots(
     devices: &[crate::continuity::discovery::mdns::DiscoveredXiaomiDevice],
-) -> Vec<serde_json::Value> {
-    let data_dir = crate::paths::default_data_directory();
-    let persisted_meta = std::fs::read(data_dir.join("xiaomi").join("ble-wlan-endpoints.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&b).ok())
-        .unwrap_or_default();
+    data_dir: &Path,
+    account_uid: Option<&str>,
+) -> Vec<DiscoveredDeviceSnapshot> {
+    let persisted_meta = load_account_endpoints(data_dir, account_uid).unwrap_or_default();
     devices
         .iter()
         .map(|device| {
-            let id_upper = device.device_id.trim().to_ascii_uppercase();
-            let meta = persisted_meta.get(&id_upper);
+            let meta = device_id_key(&device.device_id).and_then(|id| persisted_meta.get(&id));
             let screen_state = meta
                 .and_then(|m| m.get("screen_state"))
                 .and_then(serde_json::Value::as_i64)
@@ -143,11 +194,13 @@ pub(crate) fn discovered_device_values(
             let lyra_version = meta
                 .and_then(|m| m.get("lyra_version"))
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
+                .unwrap_or("")
+                .to_owned();
             let ssid = meta
                 .and_then(|m| m.get("ssid"))
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
+                .unwrap_or("")
+                .to_owned();
             let capabilities: Vec<String> = meta
                 .and_then(|m| m.get("capabilities"))
                 .and_then(serde_json::Value::as_array)
@@ -159,7 +212,7 @@ pub(crate) fn discovered_device_values(
                 })
                 .unwrap_or_default();
             let cached_img = crate::host::device_image_cache::resolve_or_fetch_device_model(
-                &data_dir,
+                data_dir,
                 &device.model_name,
                 &device.market_name,
                 &device.device_name,
@@ -181,44 +234,56 @@ pub(crate) fn discovered_device_values(
                     .map(|c| c.market_name.clone())
                     .unwrap_or_default()
             };
-            serde_json::json!({
-                "device_id": device.device_id,
-                "device_name": device.device_name,
-                "name": device.device_name,
-                "name_source": device.name_source,
-                "device_type": device.device_type,
-                "model": resolved_model,
-                "model_name": resolved_model,
-                "market_name": resolved_market,
-                "image_url": cached_img.as_ref().map(|c| c.list_image_url.as_str()).unwrap_or(""),
-                "detail_image_url": cached_img.as_ref().map(|c| c.detail_image_url.as_str()).unwrap_or(""),
-                "full_image_url": cached_img.as_ref().map(|c| c.full_image_url.as_str()).unwrap_or(""),
-                "image_path": cached_img.as_ref().map(|c| c.local_image_path.as_str()).unwrap_or(""),
-                "ip": device.ip_addresses.first().cloned().unwrap_or_default(),
-                "ip_addresses": device.ip_addresses,
-                "hostname": device.hostname,
-                "discovery_port": device.discovery_port,
-                "port": device.discovery_port,
-                "kcp_port": device.kcp_port,
-                "kcp_endpoint_source": device.kcp_endpoint_source,
-                "service": device.service_type,
-                "service_fullname": device.service_fullname,
-                "protocol": device.protocol,
-                "transport": device.transport,
-                "medium_type": device.medium_type,
-                "wifi_channel": device.wifi_channel,
-                "advertised_at_ms": device.advertised_at_ms,
-                "observed_at_ms": device.observed_at_ms,
-                "app_data_len": device.app_data_len,
-                "app_data_sha256": device.app_data_sha256,
-                "trust_state": device.trust_state,
-                "connection_state": device.connection_state,
-                "sync_capable": device.sync_capable,
-                "screen_state": screen_state,
-                "lyra_version": lyra_version,
-                "ssid": ssid,
-                "capabilities": capabilities,
-            })
+            DiscoveredDeviceSnapshot {
+                device_id: device.device_id.clone(),
+                device_name: device.device_name.clone(),
+                name: device.device_name.clone(),
+                name_source: device.name_source.clone(),
+                device_type: device.device_type.clone(),
+                model: resolved_model.clone(),
+                model_name: resolved_model,
+                market_name: resolved_market,
+                image_url: cached_img
+                    .as_ref()
+                    .map(|c| c.list_image_url.clone())
+                    .unwrap_or_default(),
+                detail_image_url: cached_img
+                    .as_ref()
+                    .map(|c| c.detail_image_url.clone())
+                    .unwrap_or_default(),
+                full_image_url: cached_img
+                    .as_ref()
+                    .map(|c| c.full_image_url.clone())
+                    .unwrap_or_default(),
+                image_path: cached_img
+                    .as_ref()
+                    .map(|c| c.local_image_path.clone())
+                    .unwrap_or_default(),
+                ip: device.ip_addresses.first().cloned().unwrap_or_default(),
+                ip_addresses: device.ip_addresses.clone(),
+                hostname: device.hostname.clone(),
+                discovery_port: device.discovery_port,
+                port: device.discovery_port,
+                kcp_port: device.kcp_port,
+                kcp_endpoint_source: device.kcp_endpoint_source.clone(),
+                service: device.service_type.clone(),
+                service_fullname: device.service_fullname.clone(),
+                protocol: device.protocol,
+                transport: device.transport.clone(),
+                medium_type: device.medium_type,
+                wifi_channel: device.wifi_channel,
+                advertised_at_ms: device.advertised_at_ms,
+                observed_at_ms: device.observed_at_ms,
+                app_data_len: device.app_data_len,
+                app_data_sha256: device.app_data_sha256.clone(),
+                trust_state: device.trust_state,
+                connection_state: device.connection_state,
+                sync_capable: device.sync_capable,
+                screen_state,
+                lyra_version,
+                ssid,
+                capabilities,
+            }
         })
         .collect()
 }
@@ -245,63 +310,58 @@ impl Runtime {
                 disc.update_device_metadata(&id_upper, device_name, model_name, market_name);
             }
         }
-        let endpoints_path = self.config.data_dir.join("xiaomi").join("ble-wlan-endpoints.json");
-        let mut map = std::fs::read(&endpoints_path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&b).ok())
-            .unwrap_or_default();
-        let entry = map
-            .entry(id_upper.clone())
-            .or_insert_with(|| serde_json::json!({ "device_id": id_upper }));
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64;
-        if let Some(obj) = entry.as_object_mut() {
-            obj.insert("updated_at_ms".to_string(), serde_json::Value::from(now_ms));
-            if !device_name.trim().is_empty() {
-                obj.insert(
-                    "device_name".to_string(),
-                    serde_json::Value::String(device_name.trim().to_string()),
-                );
-            }
-            if !model_name.trim().is_empty() && !crate::paths::is_generic_pc_name(model_name) {
-                obj.insert(
-                    "model_name".to_string(),
-                    serde_json::Value::String(model_name.trim().to_string()),
-                );
-            }
-            if !market_name.trim().is_empty() && !crate::paths::is_generic_pc_name(market_name) {
-                obj.insert(
-                    "market_name".to_string(),
-                    serde_json::Value::String(market_name.trim().to_string()),
-                );
-            }
-            if let Some(sc) = screen_state {
-                obj.insert("screen_state".to_string(), serde_json::Value::from(sc));
-            }
-            if !lyra_version.trim().is_empty() {
-                obj.insert(
-                    "lyra_version".to_string(),
-                    serde_json::Value::String(lyra_version.trim().to_string()),
-                );
-            }
-            if !ssid.trim().is_empty() {
-                obj.insert(
-                    "ssid".to_string(),
-                    serde_json::Value::String(ssid.trim().to_string()),
-                );
-            }
-            if !capabilities.is_empty() {
-                obj.insert(
-                    "capabilities".to_string(),
-                    serde_json::json!(capabilities),
-                );
-            }
-        }
-        if let Ok(bytes) = serde_json::to_vec(&map) {
-            let _ = std::fs::write(&endpoints_path, bytes);
-        }
+        let account_uid = self.current_credential().map(|cred| cred.user_id);
+        let _ = crate::continuity::discovery::endpoint_cache::upsert_endpoint_entry(
+            &self.config.data_dir,
+            account_uid.as_deref(),
+            &id_upper,
+            |obj| {
+                obj.insert("updated_at_ms".to_string(), serde_json::Value::from(now_ms));
+                if !device_name.trim().is_empty() {
+                    obj.insert(
+                        "device_name".to_string(),
+                        serde_json::Value::String(device_name.trim().to_string()),
+                    );
+                }
+                if !model_name.trim().is_empty() && !crate::paths::is_generic_pc_name(model_name) {
+                    obj.insert(
+                        "model_name".to_string(),
+                        serde_json::Value::String(model_name.trim().to_string()),
+                    );
+                }
+                if !market_name.trim().is_empty() && !crate::paths::is_generic_pc_name(market_name) {
+                    obj.insert(
+                        "market_name".to_string(),
+                        serde_json::Value::String(market_name.trim().to_string()),
+                    );
+                }
+                if let Some(sc) = screen_state {
+                    obj.insert("screen_state".to_string(), serde_json::Value::from(sc));
+                }
+                if !lyra_version.trim().is_empty() {
+                    obj.insert(
+                        "lyra_version".to_string(),
+                        serde_json::Value::String(lyra_version.trim().to_string()),
+                    );
+                }
+                if !ssid.trim().is_empty() {
+                    obj.insert(
+                        "ssid".to_string(),
+                        serde_json::Value::String(ssid.trim().to_string()),
+                    );
+                }
+                if !capabilities.is_empty() {
+                    obj.insert(
+                        "capabilities".to_string(),
+                        serde_json::json!(capabilities),
+                    );
+                }
+            },
+        );
         let _ = crate::host::device_image_cache::resolve_or_fetch_device_model(
             &self.config.data_dir,
             model_name,
@@ -322,393 +382,85 @@ impl Runtime {
         {
             return Vec::new();
         }
+        let account_generation = self.account_session_generation();
         let devices = self
             .transport
             .discovery
             .lock()
             .unwrap()
             .as_ref()
-            .map(crate::continuity::discovery::mdns::ContinuityDiscovery::get_discovered)
+            .map(|disc| disc.get_discovered())
             .unwrap_or_default();
         let same_account_hash = *self
             .account
             .same_account_hash
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut devices = filter_visible_discovered_devices(
+        let devices = filter_visible_discovered_devices(
             devices,
             self.local_lyra_device_id.as_deref(),
-            &self.device_name(),
             same_account_hash,
         );
+        let Some(account) = self.current_credential().filter(|_| same_account_hash.is_some()) else {
+            return Vec::new();
+        };
         let connected = self
             .transport
             .connected_xiaomi_devices
             .lock()
             .unwrap()
             .clone();
-        let ble_authenticated = self
-            .transport
-            .ble_authenticated_devices
-            .lock()
-            .unwrap()
-            .clone();
-        let persisted_meta = std::fs::read(
-            self.config.data_dir.join("xiaomi").join("ble-wlan-endpoints.json"),
-        )
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&b).ok())
-        .unwrap_or_default();
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-        let local_id_upper = self
-            .local_lyra_device_id
-            .as_deref()
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        for (meta_id, meta) in &persisted_meta {
-            let id_upper = meta_id.to_ascii_uppercase();
-            if id_upper.is_empty() || id_upper == local_id_upper {
-                continue;
-            }
-            let saved_name = meta
-                .get("device_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Xiaomi Device");
-            if let Some(existing_same_name) = devices.iter_mut().find(|d| {
-                d.device_id.eq_ignore_ascii_case(&id_upper)
-                    || (!saved_name.is_empty()
-                        && !saved_name.starts_with("Xiaomi Device")
-                        && !d.device_name.is_empty()
-                        && !d.device_name.starts_with("Xiaomi Device")
-                        && normalized_device_name(&d.device_name)
-                            == normalized_device_name(saved_name))
-            }) {
-                if existing_same_name.device_id.len() != 8 && id_upper.len() == 8 {
-                    existing_same_name.device_id = id_upper;
-                }
-                continue;
-            }
-            let updated_at = meta.get("updated_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
-            let is_fresh = now_ms.saturating_sub(updated_at) <= WLAN_ENDPOINT_FRESHNESS_MS;
-            let has_same_subnet_wlan = meta
-                .get("ip")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| !s.is_empty() && is_same_lan_subnet(s))
-                && meta
-                    .get("kcp_port")
-                    .and_then(|v| v.as_u64())
-                    .is_some_and(|p| p > 0)
-                && now_ms.saturating_sub(updated_at) <= 86_400_000;
-            if !is_fresh
-                && !has_same_subnet_wlan
-                && !connected.contains(&id_upper)
-                && !ble_authenticated.contains(&id_upper)
-            {
-                continue;
-            }
-            let ip = meta
-                .get("ip")
-                .and_then(|v| v.as_str())
-                .filter(|s| is_same_lan_subnet(s))
-                .unwrap_or("");
-            let kcp_port = if ip.is_empty() {
-                None
-            } else {
-                meta.get("kcp_port")
-                    .and_then(|v| v.as_u64())
-                    .and_then(|p| u16::try_from(p).ok())
-                    .filter(|&p| p > 0)
-            };
-            let saved_model = meta
-                .get("model_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let saved_market = meta
-                .get("market_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            devices.push(crate::continuity::discovery::mdns::DiscoveredXiaomiDevice {
-                device_id: id_upper.clone(),
-                account_hash: same_account_hash,
-                device_name: saved_name.to_string(),
-                name_source: "ble_MessageCenter".to_string(),
-                device_type: "phone".to_string(),
-                model_name: saved_model.to_string(),
-                market_name: saved_market.to_string(),
-                ip_addresses: if ip.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![ip.to_string()]
-                },
-                hostname: format!("{id_upper}.ble.local."),
-                discovery_port: 0,
-                kcp_port,
-                kcp_endpoint_source: Some("ble_MessageCenter".to_string()),
-                service_type: "_xiaomi-ble._ble.local.".to_string(),
-                service_fullname: format!("{id_upper}._xiaomi-ble._ble.local."),
-                protocol: crate::continuity::discovery::mdns::DiscoveryProtocol::XiaomiBle,
-                transport: if !ip.is_empty() && kcp_port.is_some() {
-                    "wlan + ble".to_string()
-                } else {
-                    "ble".to_string()
-                },
-                medium_type: Some(if !ip.is_empty() && kcp_port.is_some() {
-                    256 | 2
-                } else {
-                    2
-                }),
-                wifi_channel: None,
-                advertised_at_ms: None,
-                observed_at_ms: updated_at,
-                app_data_len: None,
-                app_data_sha256: None,
-                trust_state: crate::continuity::discovery::mdns::TrustState::Authenticated,
-                connection_state: crate::continuity::discovery::mdns::ConnectionState::Connected,
-                sync_capable: true,
-            });
-        }
-        for device in &mut devices {
-            let id_upper = device.device_id.to_ascii_uppercase();
-            if let Some(meta) = persisted_meta.get(&id_upper) {
-                if (device.device_name.is_empty()
-                    || device.device_name.starts_with("Xiaomi Device")
-                    || device.name_source == "ble_advertisement")
-                    && meta
-                        .get("device_name")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|s| !s.is_empty())
-                {
-                    if let Some(saved_name) = meta.get("device_name").and_then(serde_json::Value::as_str) {
-                        device.device_name = saved_name.to_string();
-                    }
-                }
-                if device.model_name.is_empty() {
-                    if let Some(saved_model) = meta.get("model_name").and_then(serde_json::Value::as_str) {
-                        if !saved_model.is_empty() {
-                            device.model_name = saved_model.to_string();
-                        }
-                    }
-                }
-                if device.market_name.is_empty() {
-                    if let Some(saved_market) = meta.get("market_name").and_then(serde_json::Value::as_str) {
-                        if !saved_market.is_empty() {
-                            device.market_name = saved_market.to_string();
-                        }
-                    }
-                }
-                let updated_at = meta.get("updated_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
-                // 缓存只补全发现与重连线索，在线状态在后面按当前认证路由覆盖。
-                let has_same_subnet_wlan = meta
-                    .get("ip")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| !s.is_empty() && is_same_lan_subnet(s))
-                    && meta
-                        .get("kcp_port")
-                        .and_then(|v| v.as_u64())
-                        .is_some_and(|p| p > 0)
-                    && now_ms.saturating_sub(updated_at) <= 86_400_000;
-                if now_ms.saturating_sub(updated_at) <= WLAN_ENDPOINT_FRESHNESS_MS
-                    || has_same_subnet_wlan
-                    || connected.contains(&id_upper)
-                {
-                    if let Some(ip) = meta
-                        .get("ip")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty() && is_same_lan_subnet(s))
-                    {
-                        if !device.ip_addresses.iter().any(|existing| existing == ip) {
-                            device.ip_addresses.push(ip.to_string());
-                        }
-                        if let Some(port) = meta
-                            .get("kcp_port")
-                            .and_then(|v| v.as_u64())
-                            .and_then(|p| u16::try_from(p).ok())
-                            .filter(|&p| p > 0)
-                        {
-                            if device.kcp_port.is_none() {
-                                device.kcp_port = Some(port);
-                            }
-                        }
-                    }
-                }
-            }
-            device.ip_addresses.retain(|ip| is_same_lan_subnet(ip));
-            let has_wlan_route = connected.contains(&id_upper);
-            if !has_wlan_route {
-                device.ip_addresses.clear();
-                device.kcp_port = None;
-            }
-            let has_ble_route = ble_authenticated.contains(&id_upper);
-            connection::apply_live_routes(device, has_wlan_route, has_ble_route);
-        }
-        // Drop unauthenticated 6-char legacy 0x038F smart-home / non-Lyra BLE advertisements
-        // (e.g. TVs/speakers or transient RPA aliases) and run a final pass of deduplication
-        // after persisted_meta name enrichment.
-        devices.retain(|d| {
-            let id_up = d.device_id.trim().to_ascii_uppercase();
-            id_up.len() == 8
-                || connected.contains(&id_up)
-                || ble_authenticated.contains(&id_up)
-                || persisted_meta.contains_key(&id_up)
-        });
-        let mut deduped: Vec<crate::continuity::discovery::mdns::DiscoveredXiaomiDevice> =
-            Vec::with_capacity(devices.len());
-        for dev in devices {
-            let dev_name_norm = normalized_device_name(&dev.device_name);
-            if let Some(existing) = deduped.iter_mut().find(|d| {
-                d.device_id.eq_ignore_ascii_case(&dev.device_id)
-                    || (!dev_name_norm.is_empty()
-                        && !dev.device_name.starts_with("Xiaomi Device")
-                        && !d.device_name.starts_with("Xiaomi Device")
-                        && normalized_device_name(&d.device_name) == dev_name_norm)
-            }) {
-                let existing_in_meta =
-                    persisted_meta.contains_key(&existing.device_id.to_ascii_uppercase());
-                let new_in_meta = persisted_meta.contains_key(&dev.device_id.to_ascii_uppercase());
-                if (!existing_in_meta && new_in_meta)
-                    || (existing.device_id.len() != 8 && dev.device_id.len() == 8)
-                {
-                    *existing = dev;
-                }
-            } else {
-                deduped.push(dev);
-            }
-        }
-        deduped
+        let ble_authenticated = self.authenticated_ble_device_ids();
+        let persisted_meta = load_account_endpoints(&self.config.data_dir, Some(&account.user_id)).unwrap_or_default();
+        let devices = connection::assemble_visible_devices(
+            devices,
+            self.local_lyra_device_id.as_deref(),
+            same_account_hash,
+            &persisted_meta,
+            &connected,
+            &ble_authenticated,
+            is_same_lan_subnet,
+        );
+        if self.account_session_generation() == account_generation { devices } else { Vec::new() }
+    }
+
+    /// 面向后台连接与未指定目标的业务，和完整的可见设备列表分开。
+    pub(crate) fn automatic_discovered_devices(self: &Arc<Self>) -> Vec<crate::continuity::discovery::mdns::DiscoveredXiaomiDevice> {
+        self.current_visible_discovered_devices().into_iter().filter(|device| device.supports_automatic_session()).collect()
     }
 
 }
 
-pub(crate) fn is_same_lan_subnet(ip: &str) -> bool {
-    match (
-        crate::continuity::discovery::lan_ip::preferred_lan_ipv4()
-            .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok()),
-        ip.parse::<std::net::Ipv4Addr>().ok(),
-    ) {
-        (Some(local_ip), Some(peer_ip)) => local_ip.octets()[..3] == peer_ip.octets()[..3],
-        _ => false,
-    }
-}
+pub(crate) use crate::continuity::discovery::lan_ip::is_same_lan_subnet;
 
-/// 把 BLE 通道上学到的对端 adv_key 写回 `<data>/xiaomi/adv-keys.json`。
-///
-/// 只更新已存在、且 `did` 匹配的记录（不新建条目）。返回值：`true` 表示记录已是最新
-/// 或写入成功，`false` 表示没有匹配记录/读写失败。key 未变化时不重写文件。
-pub(crate) fn persist_remote_adv_key(data_dir: &Path, did: &str, key: &[u8; 32]) -> bool {
-    let path = data_dir.join("xiaomi").join("adv-keys.json");
-    let Ok(bytes) = std::fs::read(&path) else {
-        return false;
-    };
-    let Ok(mut file) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return false;
-    };
-    let Some(records) = file.get_mut("remote_keys").and_then(|v| v.as_array_mut()) else {
-        return false;
-    };
-    let encoded = base64::engine::general_purpose::STANDARD.encode(key);
-    let mut matched = false;
-    let mut changed = false;
-    for record in records.iter_mut() {
-        if record.get("did").and_then(serde_json::Value::as_str) != Some(did) {
-            continue;
-        }
-        matched = true;
-        let current = record
-            .get("key_base64")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        if current != encoded {
-            if let Some(obj) = record.as_object_mut() {
-                obj.insert(
-                    "key_base64".to_string(),
-                    serde_json::Value::String(encoded.clone()),
-                );
-                changed = true;
-            }
-        }
-        break;
-    }
-    if !matched {
-        return false;
-    }
-    if !changed {
-        return true;
-    }
-    match serde_json::to_vec_pretty(&file) {
-        Ok(encoded) => std::fs::write(&path, encoded).is_ok(),
-        Err(_) => false,
-    }
-}
-
-/// Map a four-byte BLE discovery id (e.g. `A1B2C3D4`) to the full peer DID
-/// stored with the advertising keys.
+/// 从广播密钥记录查询四字节发现 ID 对应的完整对端 DID。
 pub(crate) fn peer_did_for_short_id(data_dir: &Path, short_id: &str) -> Option<String> {
-    let content = std::fs::read_to_string(data_dir.join("xiaomi").join("adv-keys.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&content).ok()?;
-    for entry in value.get("remote_keys")?.as_array()? {
-        let Some(did) = entry.get("did").and_then(|value| value.as_str()) else {
-            continue;
-        };
-        let Ok(bytes) = URL_SAFE_NO_PAD.decode(did) else {
-            continue;
-        };
-        if bytes.len() >= 4 {
-            let candidate = format!(
-                "{:02X}{:02X}{:02X}{:02X}",
-                bytes[0], bytes[1], bytes[2], bytes[3]
-            );
-            if candidate.eq_ignore_ascii_case(short_id) {
-                return Some(did.to_owned());
-            }
-        }
-    }
-    None
+    let paths = crate::continuity::identity::bootstrap::BootstrapPaths::for_data_dir(data_dir);
+    crate::continuity::auth::adv_key_store::AdvKeyStore::find_peer_did_for_short_id(
+        &paths.adv_keys,
+        short_id,
+        None,
+    )
 }
 
-/// Newest stored D2D session key for a peer DID.
+/// 后台连接只承认当前账号的已认证广播密钥记录，不能沿用其他账号或未知类型记录。
+pub(super) fn peer_did_for_short_id_in_account(
+    data_dir: &Path,
+    short_id: &str,
+    account_uid: &str,
+) -> Option<String> {
+    let paths = crate::continuity::identity::bootstrap::BootstrapPaths::for_data_dir(data_dir);
+    crate::continuity::auth::adv_key_store::AdvKeyStore::find_peer_did_for_short_id(
+        &paths.adv_keys,
+        short_id,
+        Some(account_uid),
+    )
+}
+
+/// 获取指定对端 DID 最新保存的 D2D 会话密钥。
 pub(crate) fn load_peer_d2d_key(data_dir: &Path, peer_did: &str) -> Option<([u8; 32], u32)> {
-    let content = std::fs::read_to_string(data_dir.join("xiaomi").join("d2d-keys.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&content).ok()?;
-    let mut newest: Option<([u8; 32], u32, u64)> = None;
-    for record in value.get("records")?.as_object()?.values() {
-        if record.get("peer_did").and_then(|value| value.as_str()) != Some(peer_did) {
-            continue;
-        }
-        let Some(key_b64) = record
-            .get("shared_session_key_b64")
-            .and_then(|value| value.as_str())
-        else {
-            continue;
-        };
-        let Some(index) = record
-            .get("peer_key_index")
-            .and_then(|value| value.as_u64())
-        else {
-            continue;
-        };
-        let Ok(key) = base64::engine::general_purpose::STANDARD.decode(key_b64) else {
-            continue;
-        };
-        if key.len() != 32 {
-            continue;
-        }
-        let mut array = [0_u8; 32];
-        array.copy_from_slice(&key);
-        let updated_at_ms = record
-            .get("updated_at_ms")
-            .and_then(|value| value.as_u64())
-            .unwrap_or(0);
-        if newest
-            .as_ref()
-            .map_or(true, |(_, _, previous)| updated_at_ms > *previous)
-        {
-            newest = Some((array, index as u32, updated_at_ms));
-        }
-    }
-    newest.map(|(key, index, _)| (key, index))
+    let paths = crate::continuity::identity::bootstrap::BootstrapPaths::for_data_dir(data_dir);
+    crate::continuity::auth::d2d_store::D2dKeyStore::load_newest_for_peer(&paths.d2d_keys, peer_did)
 }
 
 pub(crate) fn select_freshest_d2d(
@@ -725,69 +477,28 @@ pub(crate) fn save_peer_d2d_key(
     peer_key_index: u32,
     local_key_index: Option<u32>,
 ) {
-    if peer_did.is_empty() || peer_key_index == 0 {
-        return;
-    }
-    let path = data_dir.join("xiaomi").join("d2d-keys.json");
-    let Ok(content) = std::fs::read_to_string(&path) else {
-        return;
-    };
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&content) else {
-        return;
-    };
-    let Some(records) = value.get_mut("records").and_then(|v| v.as_object_mut()) else {
-        return;
-    };
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64;
-    let key_b64 = base64::engine::general_purpose::STANDARD.encode(key);
-    let mut template_rec: Option<(serde_json::Value, i64)> = None;
-    for rec in records.values() {
-        if rec.get("peer_did").and_then(|v| v.as_str()) == Some(peer_did) {
-            let ts = rec.get("updated_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
-            if template_rec.as_ref().map_or(true, |(_, prev_ts)| ts >= *prev_ts) {
-                template_rec = Some((rec.clone(), ts));
-            }
-        }
-    }
-    if let Some((mut rec_val, _)) = template_rec {
-        if let Some(rec_obj) = rec_val.as_object_mut() {
-            if let Some(l_idx) = local_key_index.filter(|&v| v != 0) {
-                rec_obj.insert("local_key_index".to_string(), serde_json::Value::from(l_idx));
-            }
-            rec_obj.insert("peer_key_index".to_string(), serde_json::Value::from(peer_key_index));
-            rec_obj.insert("shared_session_key_b64".to_string(), serde_json::Value::String(key_b64));
-            rec_obj.insert("updated_at_ms".to_string(), serde_json::Value::from(now_ms));
-            let record_id = {
-                use sha2::{Digest, Sha256};
-                let mut digest = Sha256::new();
-                digest.update(peer_did.as_bytes());
-                digest.update([0]);
-                digest.update(peer_key_index.to_be_bytes());
-                hex::encode(digest.finalize())
-            };
-            records.insert(record_id, rec_val);
-            if let Ok(out) = serde_json::to_vec_pretty(&value) {
-                let _ = std::fs::write(&path, out);
-            }
-        }
-    }
+    let paths = crate::continuity::identity::bootstrap::BootstrapPaths::for_data_dir(data_dir);
+    let _ = crate::continuity::auth::d2d_store::D2dKeyStore::update_peer_key(
+        &paths.d2d_keys,
+        peer_did,
+        key,
+        peer_key_index,
+        local_key_index,
+    );
 }
 
 pub(crate) fn fallback_persisted_kcp_addr(
     data_dir: &Path,
     device_id: &str,
+    account_uid: Option<&str>,
 ) -> Option<std::net::SocketAddr> {
-    let id_upper = device_id.trim().to_ascii_uppercase();
-    if id_upper.is_empty() {
-        return None;
-    }
-    let endpoints_path = data_dir.join("xiaomi").join("ble-wlan-endpoints.json");
-    let bytes = std::fs::read(&endpoints_path).ok()?;
-    let map = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes).ok()?;
+    let id_upper = device_id_key(device_id)?;
+    let map = load_account_endpoints(data_dir, account_uid)?;
     let meta = map.get(&id_upper)?;
+    automatic_cached_type(meta)?;
+    let updated_at = meta.get("updated_at_ms")?.as_i64()?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
+    if updated_at <= 0 || now.saturating_sub(updated_at) > 86_400_000 { return None; }
     let ip_str = meta
         .get("ip")
         .and_then(|v| v.as_str())

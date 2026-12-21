@@ -1,4 +1,4 @@
-//! diagnostics responsibilities of the Xiaomi inbound service.
+//! 小米入站服务的诊断码与脱敏日志输出辅助。
 use super::physical::Observation;
 use crate::continuity::wire::kcp::XiaomiKcpSession;
 use std::path::Path;

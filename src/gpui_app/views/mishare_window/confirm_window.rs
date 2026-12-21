@@ -5,16 +5,15 @@ use std::time::Duration;
 use gpui::{
     App, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, img, prelude::*, px,
-    rgba,
 };
 
 use super::{AcceptOrOpenMiShare, CloseMiShareWindow, file_type_icon_path};
-use crate::gpui_app::backend::{DaemonClient, MiShareTransferView};
+use crate::gpui_app::backend::{ConfirmationReply, DaemonClient, MiShareTransferView};
 use crate::gpui_app::components::{
-    ButtonSize, ButtonVariant, FocusScopeExt, WindowDragExt, ui_button,
+    ButtonSize, ButtonVariant, FocusScopeExt, WindowDragExt, ui_button, ui_progress_bar,
 };
 use crate::gpui_app::theme::ThemePalette;
-use crate::gpui_app::workspace::sidebar_icon;
+use crate::gpui_app::assets::sidebar_icon;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfirmPhase {
     Confirming,
@@ -38,6 +37,7 @@ pub struct MiShareConfirmWindow {
     size_label: String,
     sender_name: String,
     out_path: Option<PathBuf>,
+    reply: Option<ConfirmationReply>,
     remaining_secs: u32,
     phase: ConfirmPhase,
 }
@@ -54,6 +54,7 @@ impl MiShareConfirmWindow {
         file_size: u64,
         sender_name: String,
         out_path: Option<PathBuf>,
+        reply: Option<ConfirmationReply>,
         window_handle: gpui::AnyWindowHandle,
         in_process: bool,
         auto_accept: bool,
@@ -80,6 +81,7 @@ impl MiShareConfirmWindow {
             size_label,
             sender_name,
             out_path,
+            reply,
             remaining_secs: 25,
             phase: initial_phase,
         };
@@ -102,6 +104,7 @@ impl MiShareConfirmWindow {
                                 this.remaining_secs -= 1;
                                 cx.notify();
                             } else {
+                                if let Some(reply) = &this.reply { reply.decide(false); }
                                 if let Some(path) = &this.out_path {
                                     let _ = fs::write(path, "reject");
                                 }
@@ -136,6 +139,7 @@ impl MiShareConfirmWindow {
 
     fn reject_and_quit(&self, cx: &mut Context<Self>) {
         if self.phase == ConfirmPhase::Confirming {
+            if let Some(reply) = &self.reply { reply.decide(false); }
             if let Some(path) = &self.out_path {
                 let _ = fs::write(path, "reject");
             }
@@ -144,6 +148,12 @@ impl MiShareConfirmWindow {
     }
 
     fn accept_and_track_progress(&mut self, cx: &mut Context<Self>) {
+        if let Some(reply) = &self.reply {
+            if !reply.decide(true) {
+                self.close_window_or_quit(cx);
+                return;
+            }
+        }
         if let Some(path) = &self.out_path {
             let _ = fs::write(path, "accept");
         }
@@ -167,26 +177,33 @@ impl MiShareConfirmWindow {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         cx.spawn(async move |this, cx| {
+            const PROGRESS_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+            let mut last_progress_at = std::time::Instant::now();
+            let mut last_progress = 0;
+            let mut tracked_transfer_id: Option<String> = None;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(120))
+                    .timer(Duration::from_millis(250))
                     .await;
                 let c = poll_client.clone();
-                let snap = if let Some(c) = c {
-                    Some(
-                        cx.background_executor()
-                            .spawn(async move { c.fetch_snapshot() })
-                            .await,
-                    )
+                let transfers = if let Some(c) = c {
+                    cx.background_executor()
+                        .spawn(async move { Some(c.list_mishare_transfers()) })
+                        .await
                 } else {
                     None
                 };
-                let dl_dir = crate::host::config::resolve_download_dir();
-                let candidate_path = dl_dir.join(&target_file);
+                let dl_dir = poll_client.as_ref().map_or_else(
+                    DaemonClient::default_mishare_save_dir,
+                    DaemonClient::resolve_mishare_save_dir,
+                );
+                let candidate_path = dl_dir.join(
+                    std::path::Path::new(&target_file).file_name().unwrap_or_default()
+                );
                 let file_ready_on_disk = fs::metadata(&candidate_path)
                     .ok()
                     .is_some_and(|m| {
-                        (expected_size == 0 || m.len() >= expected_size)
+                        m.is_file() && (expected_size == 0 || m.len() >= expected_size)
                             && m.modified()
                                 .ok()
                                 .is_some_and(|t| t >= accepted_at - Duration::from_secs(2))
@@ -195,14 +212,15 @@ impl MiShareConfirmWindow {
                 let mut finished = false;
                 let alive = this
                     .update(cx, |this, cx| {
-                        if let Some(tr) = snap.as_ref().and_then(|s| {
-                            s.transfers
+                        if let Some(tr) = transfers.as_ref().and_then(|transfers| {
+                            transfers
                                 .iter()
                                 .filter(|t| {
                                     t.is_inbound
                                         && t.file_name == target_file
                                         && (accepted_ms == 0 || t.start_time_ms >= accepted_ms - 5_000)
                                 })
+                                .filter(|t| tracked_transfer_id.as_ref().is_none_or(|id| &t.transfer_id == id))
                                 .max_by_key(|t| t.start_time_ms)
                         }) {
                             if tr.failed {
@@ -210,7 +228,14 @@ impl MiShareConfirmWindow {
                                 this.close_window_or_quit(cx);
                                 return;
                             }
-                            if tr.is_complete || file_ready_on_disk {
+                            if tr.transferred_bytes > 0 {
+                                tracked_transfer_id = Some(tr.transfer_id.clone());
+                            }
+                            if tr.transferred_bytes > last_progress {
+                                last_progress = tr.transferred_bytes;
+                                last_progress_at = std::time::Instant::now();
+                            }
+                            if tr.is_complete {
                                 let saved_path = tr
                                     .file_path
                                     .clone()
@@ -225,12 +250,21 @@ impl MiShareConfirmWindow {
                                 };
                             }
                             cx.notify();
-                        } else if file_ready_on_disk {
+                        } else if tracked_transfer_id.is_some() && transfers.is_some() {
+                            // 主窗口取消任务后记录会消失，接收窗也应退出。
+                            finished = true;
+                            this.close_window_or_quit(cx);
+                            return;
+                        } else if poll_client.is_none() && file_ready_on_disk {
                             this.phase = ConfirmPhase::Completed {
                                 saved_path: candidate_path.clone(),
                             };
                             finished = true;
                             cx.notify();
+                        }
+                        if !finished && last_progress_at.elapsed() >= PROGRESS_IDLE_TIMEOUT {
+                            finished = true;
+                            this.close_window_or_quit(cx);
                         }
                     })
                     .is_ok();
@@ -256,7 +290,7 @@ impl MiShareConfirmWindow {
             ConfirmPhase::Confirming => self.accept_and_track_progress(cx),
             ConfirmPhase::Receiving { .. } => {}
             ConfirmPhase::Completed { saved_path } => {
-                if let Err(err) = crate::host::file_manager::open_path(saved_path) {
+                if let Err(err) = DaemonClient::open_local_path(saved_path) {
                     tracing::warn!(
                         ?err,
                         path = %saved_path.display(),
@@ -275,11 +309,6 @@ impl Render for MiShareConfirmWindow {
             ThemePalette::resolve(crate::gpui_app::theme::current_theme_mode(), window.appearance());
         let win_btn_bg = palette.win_ctrl_bg;
         let win_btn_hover = palette.win_ctrl_hover;
-        let track_bg: gpui::Hsla = if palette.is_dark {
-            rgba(0xFFFFFF18).into()
-        } else {
-            rgba(0x00000012).into()
-        };
         let close_icon = sidebar_icon(if palette.is_dark {
             "window_close_dark.png"
         } else {
@@ -312,7 +341,6 @@ impl Render for MiShareConfirmWindow {
                     MiShareTransferView::format_bytes(*transferred_bytes),
                     MiShareTransferView::format_bytes(*total_bytes)
                 );
-                let fill_ratio = (*pct as f32 / 100.0).clamp(0.03, 1.0);
                 div()
                     .w_full()
                     .flex()
@@ -326,21 +354,7 @@ impl Render for MiShareConfirmWindow {
                             .text_color(palette.text_secondary)
                             .child(prog_text),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(5.0))
-                            .rounded_full()
-                            .bg(track_bg)
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .rounded_full()
-                                    .bg(palette.accent)
-                                    .w(gpui::relative(fill_ratio)),
-                            ),
-                    )
+                    .child(ui_progress_bar(*pct, palette))
                     .into_any_element()
             }
         };
@@ -386,10 +400,12 @@ impl Render for MiShareConfirmWindow {
             ConfirmPhase::Receiving { .. } => None,
             ConfirmPhase::Completed { saved_path } => {
                 let file_to_open = saved_path.clone();
-                let folder_to_open = saved_path
-                    .parent()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(crate::host::config::resolve_download_dir);
+                let folder_to_open = saved_path.parent().map(PathBuf::from).unwrap_or_else(|| {
+                    self.client.as_ref().map_or_else(
+                        DaemonClient::default_mishare_save_dir,
+                        DaemonClient::resolve_mishare_save_dir,
+                    )
+                });
                 Some(
                     div()
                         .w_full()
@@ -408,9 +424,7 @@ impl Render for MiShareConfirmWindow {
                                 palette,
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Err(err) =
-                                    crate::host::file_manager::open_path(&folder_to_open)
-                                {
+                                if let Err(err) = DaemonClient::open_local_path(&folder_to_open) {
                                     tracing::warn!(
                                         ?err,
                                         path = %folder_to_open.display(),
@@ -429,9 +443,7 @@ impl Render for MiShareConfirmWindow {
                                 palette,
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Err(err) =
-                                    crate::host::file_manager::open_path(&file_to_open)
-                                {
+                                if let Err(err) = DaemonClient::open_local_path(&file_to_open) {
                                     tracing::warn!(
                                         ?err,
                                         path = %file_to_open.display(),

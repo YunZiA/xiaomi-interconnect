@@ -6,9 +6,7 @@ use std::{path::Path, sync::Mutex};
 
 const DATABASE_SCHEMA_VERSION: i64 = 1;
 
-/// Clipboard records are exchanged through JSON/FFI and retained briefly in
-/// the pending event queue. Keep one unusually large text selection from
-/// multiplying across the database read, queue, and Dart JSON decode.
+/// 单条剪贴板记录内容上限（4 MiB），避免超大文本在数据库读取、待发送队列与控制面序列化间多份膨胀。
 pub const MAX_RECORD_CONTENT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -4,7 +4,7 @@ mod clipboard_api;
 mod config_account_api;
 mod mirror_api;
 mod mishare_api;
-mod snapshot;
+pub(crate) mod snapshot;
 
 use super::safe_error_chain;
 use super::sync_lock::MutexExt;
@@ -104,7 +104,7 @@ impl Runtime {
                 ],
                 "platform": std::env::consts::OS,
             })),
-            // ── plugin business services ───────────────────────────────
+            // ── 插件业务服务 ───────────────────────────────────────────
             "plugin.capabilities" => {
                 let properties: Vec<serde_json::Value> = self
                     .plugin_host
@@ -124,12 +124,13 @@ impl Runtime {
                     .collect();
                 service_api_success(serde_json::json!({
                     "service_mask": self.plugin_host.aggregate_service_mask(),
+                    "ble": self.transport.ble_roles.snapshot().0,
                     "services": self.plugin_host.business_service_names(),
                     "shared_channel_handlers": self.plugin_host.shared_channel.handler_count(),
                     "kv_service": "DistDatabaseService",
                     "local_device_id": self.plugin_host.kv_sync.local_device_id(),
-                    "available_mediums": crate::transport::local_medium::available_mediums(),
-                    "preferred_interface": crate::transport::local_medium::preferred_interface().map(|interface| serde_json::json!({
+                    "available_mediums": crate::continuity::transport::local_medium::available_mediums(),
+                    "preferred_interface": crate::continuity::transport::local_medium::preferred_interface().map(|interface| serde_json::json!({
                         "name": interface.name,
                         "ip": interface.address.to_string(),
                         "medium": interface.medium,
@@ -229,7 +230,12 @@ impl Runtime {
                     .get("content")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                match self.plugin_host.messenger.send_message(category, content.as_bytes()) {
+                let target = request.params.get("device_id").and_then(serde_json::Value::as_str).filter(|id| !id.is_empty());
+                let result = match target {
+                    Some(peer) => self.plugin_host.messenger.send_message_for(peer, category, content.as_bytes()),
+                    None => self.plugin_host.messenger.send_message(category, content.as_bytes()),
+                };
+                match result {
                     Ok(()) => {
                         let (delivered, _) = self.plugin_host.flush_outbound();
                         service_api_success(serde_json::json!({
@@ -249,7 +255,11 @@ impl Runtime {
                     .get("message")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                self.plugin_host.handoff.report_result(session_id, task_id, code, msg);
+                if let Some(peer) = request.params.get("device_id").and_then(serde_json::Value::as_str).filter(|id| !id.is_empty()) {
+                    self.plugin_host.handoff.report_result_for(peer, session_id, task_id, code, msg);
+                } else if !self.plugin_host.handoff.report_result(session_id, task_id, code, msg) {
+                    return service_api_failure("invalid_params", "无法唯一确定接续任务的对端，请提供 device_id");
+                }
                 let (delivered, _) = self.plugin_host.flush_outbound();
                 service_api_success(serde_json::json!({
                     "queued": true,
@@ -258,7 +268,9 @@ impl Runtime {
             }
             "kv.put" => {
                 let service_id = request.params.get("service_id").and_then(serde_json::Value::as_str).unwrap_or("kv");
-                let device = request.params.get("device_id").and_then(serde_json::Value::as_str).unwrap_or("");
+                let peers = self.plugin_host.session_handle().active_peers();
+                let default_device = if let [peer] = peers.as_slice() { peer.to_string() } else { String::new() };
+                let device = request.params.get("device_id").and_then(serde_json::Value::as_str).unwrap_or(&default_device);
                 let Some(key) = request.params.get("key").and_then(serde_json::Value::as_str) else {
                     return service_api_failure("invalid_params", "key is required");
                 };
@@ -282,9 +294,7 @@ impl Runtime {
                 };
                 let store = self.plugin_host.kv_sync.store();
                 let store = store.lock_or_recover();
-                // Local writes are keyed by the local device id; remote
-                // entries use the peer id. Fall back to the local scope when
-                // the requested scope has no row.
+                // 本地写入按本机设备 ID 分域，远端条目按对端设备 ID 分域；请求分域无记录时回退查询本机分域。
                 let entry = store
                     .get(service_id, device, key)
                     .or_else(|| store.get(service_id, local_device, key));
@@ -407,7 +417,6 @@ impl Runtime {
             "runtime.info" => service_api_success(serde_json::json!({
                 "device_name": self.device_name(),
                 "device_id": self.config.device_id,
-                "public_key": self.account.key_manager.public_key_hex(),
                 "channel_port": self.config.sync_port,
             })),
             "identity.state" => {

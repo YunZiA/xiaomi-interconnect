@@ -1,12 +1,9 @@
-//! Business routing inside the `shared_channel` service.
+//! `shared_channel` 服务内部业务路由器。
 //!
-//! `SharedChannelImpl` fans every inbound `EXTRA_SHARE_CHANNEL_DATA` payload
-//! out to the businesses that attached to the shared channel (ringfind,
-//! deviceprofile, tv-lyra, ...). Android broadcasts are replaced here by a
-//! registered-handler list: each `SharedChannelHandler` claims the payload
-//! it understands (matching `EXTRA_SHARE_CHANNEL_DEVICE_ID` context plus its
-//! ServiceType/command byte) and may return a response payload that is sent
-//! back over the same channel.
+//! `SharedChannelImpl` 会将每条入站 `EXTRA_SHARE_CHANNEL_DATA` 载荷分发到已挂载的
+//! 各子业务（ringfind、deviceprofile、tv-lyra 等）。此处用已注册处理器列表替代
+//! Android 广播：各 [`SharedChannelHandler`] 认领自己能识别的载荷并可选返回响应载荷，
+//! 沿同一通道回传。
 
 use std::sync::Arc;
 
@@ -16,28 +13,24 @@ use super::protocol::{
     caller_handler_name, response_caller_id, unwrap_caller_payload, wrap_caller_payload,
 };
 
-/// A business attached to `shared_channel` (e.g. RingFind, DeviceProfile).
+/// 挂载到 `shared_channel` 的子业务处理器（如 RingFind、DeviceProfile）。
 ///
-/// The handler mirrors the Android `BroadcastReceiver` pair that Xiaomi
-/// registers per business: it inspects the raw `EXTRA_SHARE_CHANNEL_DATA`
-/// bytes for the given peer and returns `Some(response)` when it consumed the
-/// payload, `None` to pass the payload to the next handler.
+/// 对应 Android 端按业务注册的 `BroadcastReceiver`：检查对端传来的原始
+/// `EXTRA_SHARE_CHANNEL_DATA` 字节，若消费并返回响应则产出 `Some(response)`，
+/// 返回 `None` 表示无需回复或交由下一个处理器尝试。
 pub trait SharedChannelHandler: Send + Sync {
-    /// Business identifier used for logging (e.g. "ringfind", "deviceprofile").
+    /// 用于日志与 caller 路由匹配的业务标识（如 `"ringfind"`、`"deviceprofile"`）。
     fn handler_name(&self) -> &'static str;
 
-    /// Inspect `data`; return `Some(response_bytes)` when the payload belongs
-    /// to this business and a reply should be sent, `None` when claimed with
-    /// no reply or not claimed at all.
+    /// 检查并处理 `data`；属于本业务且需要应答时返回 `Some(response_bytes)`，
+    /// 否则返回 `None`。
     fn handle_data(&self, device_id: &str, channel_id: i32, data: &[u8]) -> Option<Vec<u8>>;
 }
 
-/// Default router implementation backed by an ordered handler list.
+/// 基于有序处理器列表的默认共享通道路由器。
 ///
-/// Handlers are consulted in registration order, matching how multiple
-/// Android `BroadcastReceiver`s each get a shot at the shared-channel intent.
-/// The first handler returning `Some` wins; handlers returning `None` mean
-/// "not mine" so dispatch continues.
+/// 优先按首字节 caller ID 精确匹配处理器名称；无精确匹配时按注册顺序依次试探，
+/// 最先返回 `Some` 的处理器胜出。
 #[derive(Default)]
 pub struct SharedChannelRouter {
     handlers: Vec<Arc<dyn SharedChannelHandler>>,
@@ -48,19 +41,18 @@ impl SharedChannelRouter {
         Self::default()
     }
 
-    /// Register a business handler (`SharedChannelReceiver` equivalent).
+    /// 注册子业务处理器（对应 `SharedChannelReceiver`）。
     pub fn register(&mut self, handler: Arc<dyn SharedChannelHandler>) {
         debug!(handler = handler.handler_name(), "shared_channel handler registered");
         self.handlers.push(handler);
     }
 
-    /// Number of registered businesses.
+    /// 返回已注册的子业务处理器数量。
     pub fn handler_count(&self) -> usize {
         self.handlers.len()
     }
 
-    /// Dispatch one `EXTRA_SHARE_CHANNEL_DATA` payload to the businesses.
-    /// Returns the response bytes chosen by the claiming handler, if any.
+    /// 将单条 `EXTRA_SHARE_CHANNEL_DATA` 载荷分派给子业务处理器，必要时返回待回传字节。
     pub fn dispatch(&self, device_id: &str, channel_id: i32, data: &[u8]) -> Option<Vec<u8>> {
         if let Some((caller_id, inner)) = unwrap_caller_payload(data) {
             if let Some(target_name) = caller_handler_name(caller_id) {

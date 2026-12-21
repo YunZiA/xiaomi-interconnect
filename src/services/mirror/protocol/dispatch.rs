@@ -1,0 +1,543 @@
+//! 入站控制帧分发及屏幕会话状态转换。
+
+use super::*;
+
+impl MirrorCastChannelService {
+    /// 处理 mirror:cast 通道中连续的一帧或多帧 MessageConvert。
+    pub fn handle_channel_payload(&self, peer_id: &str, payload: &[u8]) -> Result<Vec<Vec<u8>>> {
+        let messages = MirrorCastMessage::decode_all(payload)?;
+        let mut replies = Vec::new();
+        for msg in messages {
+            let mut msg_replies = self.handle_message(peer_id, msg)?;
+            replies.append(&mut msg_replies);
+        }
+        Ok(replies)
+    }
+
+    /// 投屏与应用流转关闭时拒绝入站 `com.xiaomi.mirror:cast` 请求：
+    /// 收到手机预备连接事件 `EVENT_PREPARE_ADVANCED_CONNECTION (16)` 时立即回复失败（`0`），
+    /// 避免手机端长时间阻塞等待超时；其余投屏启动帧静默忽略，不拉起任何投屏窗口。
+    pub fn reject_channel_payload(&self, peer_id: &str, payload: &[u8]) -> Result<Vec<Vec<u8>>> {
+        let messages = MirrorCastMessage::decode_all(payload)?;
+        let mut replies = Vec::new();
+        for msg in messages {
+            if let MirrorCastMessage::SimpleEvent(ev) = msg {
+                if ev.event == 16 {
+                    let reason = match ev.value {
+                        Some(proto_simple_event::Value::VUint32(v)) => v,
+                        _ => 0,
+                    };
+                    info!(
+                        peer_id,
+                        session_id = ev.session_id,
+                        reason,
+                        "Rejecting inbound mirror/app-relay prepare request while mirror relay switch is off"
+                    );
+                    replies.push(
+                        MirrorCastMessage::SimpleEvent(
+                            ProtoSimpleEvent::prepare_advanced_connection_response(
+                                ev.session_id,
+                                0,
+                            ),
+                        )
+                        .encode(),
+                    );
+                    if reason == 1 {
+                        replies.push(
+                            MirrorCastMessage::SimpleEvent(
+                                ProtoSimpleEvent::prepare_response_relay_app(ev.session_id, 0),
+                            )
+                            .encode(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(replies)
+    }
+
+    pub fn handle_message(&self, peer_id: &str, msg: MirrorCastMessage) -> Result<Vec<Vec<u8>>> {
+        let mut replies = Vec::new();
+        match msg {
+            MirrorCastMessage::Heartbeat => {
+                replies.push(MirrorCastMessage::Heartbeat.encode());
+            }
+            MirrorCastMessage::Handshake(hs) => {
+                info!(
+                    peer_id,
+                    device_name = %hs.device_name,
+                    product = %hs.product_name,
+                    app_version = hs.app_version,
+                    "com.xiaomi.mirror:cast Handshake received"
+                );
+                let peer_ip = self.peer_ip(peer_id);
+                {
+                    let mut sessions = self.sessions.write().unwrap();
+                    let entry = sessions.entry(peer_id.to_string()).or_insert_with(|| {
+                        MirrorCastPeerSession {
+                            peer_id: peer_id.to_string(),
+                            peer_ip,
+                            ..Default::default()
+                        }
+                    });
+                    entry.device_name = hs.device_name;
+                    entry.product_name = hs.product_name;
+                    entry.market_name = hs.market_name;
+                    entry.os_version_name = hs.os_version_name;
+                    entry.app_version = hs.app_version;
+                    entry.capabilities = hs.capabilities;
+                }
+                // 依次回复信任查询（LiveScreenTrustManager.queryPhoneAuthStatus）、
+                // PC 握手（CommonMessageHandler.java:691–694）与 SyncScreenInfo。
+                let trust_query = MirrorCastMessage::Trust(ProtoTrust::query_phone_auth_status());
+                let local_name = self.current_local_device_name();
+                let reply_hs = MirrorCastMessage::Handshake(ProtoHandshake::default_pc_sink(
+                    &self.local_device_id,
+                    &local_name,
+                ));
+                let sync_info =
+                    MirrorCastMessage::ScreenAction(ProtoScreenAction::sync_screen_info(
+                        self.default_sink_width,
+                        self.default_sink_height,
+                        self.default_sink_density,
+                    ));
+                replies.push(trust_query.encode());
+                replies.push(reply_hs.encode());
+                replies.push(sync_info.encode());
+            }
+            MirrorCastMessage::DeviceInfo(info) => {
+                info!(
+                    peer_id,
+                    phone_name = %info.phone_name,
+                    model = %info.phone_model,
+                    miui = %info.miui_version,
+                    "com.xiaomi.mirror:cast DeviceInfo received"
+                );
+                let mut sessions = self.sessions.write().unwrap();
+                let entry =
+                    sessions
+                        .entry(peer_id.to_string())
+                        .or_insert_with(|| MirrorCastPeerSession {
+                            peer_id: peer_id.to_string(),
+                            peer_ip: self.peer_ip(peer_id),
+                            ..Default::default()
+                        });
+                if !info.phone_name.is_empty() {
+                    entry.device_name = info.phone_name.clone();
+                }
+                if !info.phone_model.is_empty() {
+                    entry.product_name = info.phone_model.clone();
+                }
+                // 确认 DeviceInfo，成功结果码为 0。
+                let mut ack = info;
+                ack.ack_ret = 0;
+                replies.push(MirrorCastMessage::DeviceInfo(ack).encode());
+            }
+            MirrorCastMessage::ScreenConfigurationChanged(cfg) => {
+                let port = if cfg.port > 0 {
+                    cfg.port as u16
+                } else {
+                    DEFAULT_MIRROR_RTSP_PORT.saturating_add(cfg.screen_id as u16)
+                };
+                match cfg.configuration {
+                    screen_config::PREPARE_CHECK => {
+                        let prep = ProtoScreenAction::prepare_result(
+                            cfg.session_id,
+                            cfg.screen_id,
+                            &cfg.app_id,
+                            0,
+                        );
+                        replies.push(MirrorCastMessage::ScreenAction(prep).encode());
+                    }
+                    screen_config::ON_CREATE => {
+                        let peer_ip = self.peer_ip(peer_id);
+                        let cached_auth = self
+                            .sessions
+                            .read()
+                            .unwrap()
+                            .get(peer_id)
+                            .and_then(|s| s.miplay_auth_params.clone());
+                        let is_landscape = cfg.is_landscape
+                            || (cfg.width > 0 && cfg.height > 0 && cfg.width > cfg.height);
+                        let display_cfg = MirrorScreenDisplayConfig {
+                            session_id: cfg.session_id,
+                            screen_id: cfg.screen_id,
+                            rtsp_port: port,
+                            width: cfg.width,
+                            height: cfg.height,
+                            real_width: cfg.real_width,
+                            real_height: cfg.real_height,
+                            is_landscape,
+                            is_flip_fold: cfg.is_flip_fold,
+                            full_screen: cfg.full_screen,
+                            app_id: cfg.app_id.clone(),
+                            app_name: cfg.app_name.clone(),
+                            rounded_corner_radius: cfg.rounded_corner_radius,
+                            miplay_auth_params: cached_auth,
+                        };
+                        info!(
+                            peer_id,
+                            screen_id = display_cfg.screen_id,
+                            rtsp_port = display_cfg.rtsp_port,
+                            width = display_cfg.width,
+                            height = display_cfg.height,
+                            real_width = display_cfg.real_width,
+                            real_height = display_cfg.real_height,
+                            is_landscape = display_cfg.is_landscape,
+                            rounded_corner_radius = ?display_cfg.rounded_corner_radius,
+                            has_auth = display_cfg.miplay_auth_params.is_some(),
+                            "com.xiaomi.mirror:cast ON_CREATE display ready"
+                        );
+                        let route_to_sink = {
+                            let default_audio = self.default_audio_to_sink.load(Ordering::Relaxed);
+                            let mut sessions = self.sessions.write().unwrap();
+                            let entry = sessions.entry(peer_id.to_string()).or_insert_with(|| {
+                                MirrorCastPeerSession {
+                                    peer_id: peer_id.to_string(),
+                                    peer_ip: peer_ip.clone(),
+                                    audio_to_sink: default_audio,
+                                    ..Default::default()
+                                }
+                            });
+                            entry.screens.insert(cfg.screen_id, display_cfg.clone());
+                            entry.audio_to_sink
+                        };
+                        if cfg.screen_id == 0 {
+                            // 镜像主屏就绪后立即下发 `EVENT_PAD_SOUND_ON (32)` 同步发声端设置，
+                            // 使手机端开启媒体音频采集混音并静音外放（或按用户选择保留手机发声）。
+                            replies.push(
+                                MirrorCastMessage::SimpleEvent(
+                                    ProtoSimpleEvent::pad_sound_routing(
+                                        cfg.session_id,
+                                        route_to_sink,
+                                    ),
+                                )
+                                .encode(),
+                            );
+                        }
+                        if let Some(cb) = self.on_screen_ready.lock().unwrap().clone() {
+                            cb(peer_id, &display_cfg, peer_ip.as_deref())?;
+                        }
+                    }
+                    screen_config::SIZE_CHANGED | screen_config::FULL_SCREEN_CHANGED => {
+                        let updated = {
+                            let mut sessions = self.sessions.write().unwrap();
+                            let entry = sessions.entry(peer_id.to_string()).or_insert_with(|| {
+                                MirrorCastPeerSession {
+                                    peer_id: peer_id.to_string(),
+                                    peer_ip: self.peer_ip(peer_id),
+                                    ..Default::default()
+                                }
+                            });
+                            let disp = entry.screens.entry(cfg.screen_id).or_insert_with(|| {
+                                MirrorScreenDisplayConfig {
+                                    session_id: cfg.session_id,
+                                    screen_id: cfg.screen_id,
+                                    rtsp_port: port,
+                                    width: cfg.width,
+                                    height: cfg.height,
+                                    real_width: cfg.real_width,
+                                    real_height: cfg.real_height,
+                                    is_landscape: cfg.is_landscape,
+                                    is_flip_fold: cfg.is_flip_fold,
+                                    full_screen: cfg.full_screen,
+                                    app_id: cfg.app_id.clone(),
+                                    app_name: cfg.app_name.clone(),
+                                    rounded_corner_radius: cfg.rounded_corner_radius,
+                                    miplay_auth_params: None,
+                                }
+                            });
+                            if cfg.width > 0 {
+                                disp.width = cfg.width;
+                            }
+                            if cfg.height > 0 {
+                                disp.height = cfg.height;
+                            }
+                            if cfg.real_width > 0 {
+                                disp.real_width = cfg.real_width;
+                            }
+                            if cfg.real_height > 0 {
+                                disp.real_height = cfg.real_height;
+                            }
+                            if let Some(rc) = cfg.rounded_corner_radius {
+                                if rc.top_left > 0
+                                    || rc.top_right > 0
+                                    || rc.bottom_left > 0
+                                    || rc.bottom_right > 0
+                                {
+                                    disp.rounded_corner_radius = Some(rc);
+                                }
+                            }
+                            disp.is_landscape = cfg.is_landscape
+                                || (disp.width > 0 && disp.height > 0 && disp.width > disp.height);
+                            disp.is_flip_fold = cfg.is_flip_fold;
+                            disp.full_screen = cfg.full_screen;
+                            disp.clone()
+                        };
+                        info!(
+                            peer_id,
+                            screen_id = updated.screen_id,
+                            width = updated.width,
+                            height = updated.height,
+                            is_landscape = updated.is_landscape,
+                            "com.xiaomi.mirror:cast SIZE_CHANGED display updated"
+                        );
+                        if let Some(cb) = self.on_screen_resize.lock().unwrap().clone() {
+                            cb(peer_id, &updated);
+                        }
+                    }
+                    screen_config::ON_HIDE => {
+                        info!(
+                            peer_id,
+                            screen_id = cfg.screen_id,
+                            "com.xiaomi.mirror:cast ON_HIDE received"
+                        );
+                        if let Some(sess) = self.sessions.write().unwrap().get_mut(peer_id) {
+                            sess.screens.remove(&cfg.screen_id);
+                        }
+                        if let Some(cb) = self.on_screen_closed.lock().unwrap().clone() {
+                            cb(peer_id, cfg.screen_id);
+                        }
+                    }
+                    other => {
+                        debug!(
+                            peer_id,
+                            configuration = other,
+                            screen_id = cfg.screen_id,
+                            "com.xiaomi.mirror:cast ScreenConfigurationChanged handled"
+                        );
+                    }
+                }
+            }
+            MirrorCastMessage::UpdateMirrorPort(mp) => {
+                let port = if mp.port > 0 {
+                    mp.port as u16
+                } else {
+                    DEFAULT_MIRROR_RTSP_PORT
+                };
+                info!(
+                    peer_id,
+                    screen_id = mp.screen_id,
+                    port,
+                    "com.xiaomi.mirror:cast UpdateMirrorPort received"
+                );
+                let peer_ip = self.peer_ip(peer_id);
+                let display_cfg = {
+                    let mut sessions = self.sessions.write().unwrap();
+                    let entry = sessions.entry(peer_id.to_string()).or_insert_with(|| {
+                        MirrorCastPeerSession {
+                            peer_id: peer_id.to_string(),
+                            peer_ip: peer_ip.clone(),
+                            ..Default::default()
+                        }
+                    });
+                    let disp = entry.screens.entry(mp.screen_id).or_insert_with(|| {
+                        MirrorScreenDisplayConfig {
+                            session_id: mp.session_id,
+                            screen_id: mp.screen_id,
+                            rtsp_port: port,
+                            width: 1080,
+                            height: 2400,
+                            real_width: 1080,
+                            real_height: 2400,
+                            is_landscape: false,
+                            is_flip_fold: false,
+                            full_screen: false,
+                            app_id: String::new(),
+                            app_name: String::new(),
+                            rounded_corner_radius: None,
+                            miplay_auth_params: None,
+                        }
+                    });
+                    disp.rtsp_port = port;
+                    disp.clone()
+                };
+                if let Some(cb) = self.on_screen_ready.lock().unwrap().clone() {
+                    cb(peer_id, &display_cfg, peer_ip.as_deref())?;
+                }
+            }
+            MirrorCastMessage::RecentApps(recent) => {
+                let parsed = recent.extract_recent_apps();
+                info!(
+                    peer_id,
+                    count = parsed.len(),
+                    "com.xiaomi.mirror:cast ProtoRecentApps received"
+                );
+                let mut sessions = self.sessions.write().unwrap();
+                let entry =
+                    sessions
+                        .entry(peer_id.to_string())
+                        .or_insert_with(|| MirrorCastPeerSession {
+                            peer_id: peer_id.to_string(),
+                            peer_ip: self.peer_ip(peer_id),
+                            ..Default::default()
+                        });
+                entry.recent_apps = parsed;
+            }
+            MirrorCastMessage::SimpleEvent(ev) => {
+                if ev.event == 16 {
+                    // 手机端主动发起投屏/应用流转/一碰传时先发送 `EVENT_PREPARE_ADVANCED_CONNECTION (16)`
+                    // 并阻塞等待 `EVENT_PREPARE_ADVANCED_CONNECTION_RESPONSE (17, intValue = 1)`
+                    //（`com.xiaomi.mirror.relay.C0667s0`、`y0.java:434-460`、`K.java:100-124`）。
+                    let reason = match ev.value {
+                        Some(proto_simple_event::Value::VUint32(v)) => v,
+                        _ => 0,
+                    };
+                    info!(
+                        peer_id,
+                        session_id = ev.session_id,
+                        reason,
+                        "com.xiaomi.mirror:cast received EVENT_PREPARE_ADVANCED_CONNECTION; replying success"
+                    );
+                    replies.push(
+                        MirrorCastMessage::SimpleEvent(
+                            ProtoSimpleEvent::prepare_advanced_connection_response(
+                                ev.session_id,
+                                1,
+                            ),
+                        )
+                        .encode(),
+                    );
+                    if reason == 1 {
+                        replies.push(
+                            MirrorCastMessage::SimpleEvent(
+                                ProtoSimpleEvent::prepare_response_relay_app(ev.session_id, 1),
+                            )
+                            .encode(),
+                        );
+                    } else if reason == 2 {
+                        // `REASON_PREPARE_ADVANCED_FOR_SCREEN_MIRROR = 2`（手机开启镜像）：
+                        // 同步桌面端身份与分辨率并下发 `OPEN_MIRROR_SCREEN (4)`，触发手机拉起 RTSP `:7236` 与 `ON_CREATE`。
+                        let trust_query =
+                            MirrorCastMessage::Trust(ProtoTrust::query_phone_auth_status());
+                        let local_name = self.current_local_device_name();
+                        let reply_hs = MirrorCastMessage::Handshake(
+                            ProtoHandshake::default_pc_sink(&self.local_device_id, &local_name),
+                        );
+                        let sync_info =
+                            MirrorCastMessage::ScreenAction(ProtoScreenAction::sync_screen_info(
+                                self.default_sink_width,
+                                self.default_sink_height,
+                                self.default_sink_density,
+                            ));
+                        let effective_sid = if ev.session_id == 0 {
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(1)
+                        } else {
+                            ev.session_id
+                        };
+                        let open_mirror = MirrorCastMessage::ScreenAction(
+                            ProtoScreenAction::open_mirror_screen(effective_sid, 0, 0, 0),
+                        );
+                        replies.push(trust_query.encode());
+                        replies.push(reply_hs.encode());
+                        replies.push(sync_info.encode());
+                        replies.push(open_mirror.encode());
+                    }
+                } else if ev.event == 36 {
+                    // `EVENT_WINDOW_CONTROL_BUTTONS_SHOW_MIRROR = 36`（手机窗口控制栏拉起镜像，`R2/d.java:217`）。
+                    let effective_sid = if ev.session_id == 0 {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(1)
+                    } else {
+                        ev.session_id
+                    };
+                    info!(
+                        peer_id,
+                        session_id = effective_sid,
+                        "com.xiaomi.mirror:cast received EVENT_WINDOW_CONTROL_BUTTONS_SHOW_MIRROR; opening mirror"
+                    );
+                    replies.push(
+                        MirrorCastMessage::ScreenAction(ProtoScreenAction::open_mirror_screen(
+                            effective_sid,
+                            0,
+                            0,
+                            0,
+                        ))
+                        .encode(),
+                    );
+                } else if let Some(call_key) = ev.extract_mirror_call_key() {
+                    info!(
+                        peer_id,
+                        event = ev.event,
+                        "com.xiaomi.mirror:cast received MiPlay mirrorCallKey"
+                    );
+                    let mut sessions = self.sessions.write().unwrap();
+                    let entry = sessions.entry(peer_id.to_string()).or_insert_with(|| {
+                        MirrorCastPeerSession {
+                            peer_id: peer_id.to_string(),
+                            peer_ip: self.peer_ip(peer_id),
+                            ..Default::default()
+                        }
+                    });
+                    for disp in entry.screens.values_mut() {
+                        disp.miplay_auth_params = Some(call_key.clone());
+                    }
+                    entry.miplay_auth_params = Some(call_key);
+                } else if ev.event == 32 {
+                    if let Some(proto_simple_event::Value::VBool(phone_sound_on)) = ev.value {
+                        let route_to_sink = !phone_sound_on;
+                        let mut sessions = self.sessions.write().unwrap();
+                        let entry = sessions.entry(peer_id.to_string()).or_insert_with(|| {
+                            MirrorCastPeerSession {
+                                peer_id: peer_id.to_string(),
+                                peer_ip: self.peer_ip(peer_id),
+                                ..Default::default()
+                            }
+                        });
+                        entry.audio_to_sink = route_to_sink;
+                        debug!(
+                            peer_id,
+                            route_to_sink,
+                            "com.xiaomi.mirror:cast EVENT_PAD_SOUND_ON state updated"
+                        );
+                    }
+                } else {
+                    debug!(
+                        peer_id,
+                        event = ev.event,
+                        "com.xiaomi.mirror:cast ProtoSimpleEvent received"
+                    );
+                }
+            }
+            MirrorCastMessage::VolumeValue(vol) => {
+                let mut sessions = self.sessions.write().unwrap();
+                let entry =
+                    sessions
+                        .entry(peer_id.to_string())
+                        .or_insert_with(|| MirrorCastPeerSession {
+                            peer_id: peer_id.to_string(),
+                            peer_ip: self.peer_ip(peer_id),
+                            ..Default::default()
+                        });
+                entry.volume_value = Some(vol.value);
+                debug!(
+                    peer_id,
+                    volume = vol.value,
+                    "com.xiaomi.mirror:cast VolumeValue updated"
+                );
+            }
+            MirrorCastMessage::AudioChannel(ch) => {
+                debug!(
+                    peer_id,
+                    event_type = ch.event_type,
+                    channel_type = ch.channel_type,
+                    port = ch.port,
+                    "com.xiaomi.mirror:cast AudioChannelEvent observed"
+                );
+            }
+            other => {
+                debug!(
+                    peer_id,
+                    msg_type = other.msg_type(),
+                    "com.xiaomi.mirror:cast inbound message observed"
+                );
+            }
+        }
+        Ok(replies)
+    }
+}

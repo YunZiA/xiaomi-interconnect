@@ -194,6 +194,83 @@ impl Runtime {
                     }
                 }
             }
+            "config.clipboard_sync.get" => service_api_success(serde_json::json!({
+                "enabled": self.clipboard_sync_enabled(),
+            })),
+            "config.clipboard_sync.set" => {
+                let Some(enabled) = request
+                    .params
+                    .get("enabled")
+                    .and_then(serde_json::Value::as_bool)
+                else {
+                    return Some(service_api_failure(
+                        "invalid_params",
+                        "Clipboard sync enabled state is required",
+                    ));
+                };
+                match self.set_clipboard_sync_enabled(enabled) {
+                    Ok(()) => service_api_success(serde_json::json!({"enabled": enabled})),
+                    Err(error) => {
+                        self.set_last_error(format!("Save clipboard_sync setting failed: {error}"));
+                        self.daemon_failure(
+                            "settings_save_failed",
+                            "Unable to save clipboard sync setting",
+                        )
+                    }
+                }
+            }
+            "config.mishare_save_dir.get" => service_api_success(serde_json::json!({
+                "path": self.file_transfer.download_dir().to_string_lossy(),
+            })),
+            "config.mishare_save_dir.set" => {
+                let Some(path) = request
+                    .params
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                else {
+                    return Some(service_api_failure(
+                        "invalid_params",
+                        "MiShare save directory path is required",
+                    ));
+                };
+                match self.set_mishare_save_dir(std::path::Path::new(path)) {
+                    Ok(()) => service_api_success(serde_json::json!({ "path": path })),
+                    Err(error) => {
+                        self.set_last_error(format!("Save mishare_save_dir failed: {error}"));
+                        self.daemon_failure(
+                            "settings_save_failed",
+                            "Unable to save MiShare directory setting",
+                        )
+                    }
+                }
+            }
+            "config.autostart.get" => service_api_success(serde_json::json!({
+                "enabled": crate::host::autostart::is_enabled().unwrap_or(false),
+            })),
+            "config.autostart.set" => {
+                let Some(enabled) = request
+                    .params
+                    .get("enabled")
+                    .and_then(serde_json::Value::as_bool)
+                else {
+                    return Some(service_api_failure(
+                        "invalid_params",
+                        "Autostart enabled state is required",
+                    ));
+                };
+                match crate::host::autostart::set_enabled(enabled) {
+                    Ok(()) => service_api_success(serde_json::json!({ "enabled": enabled })),
+                    Err(error) => {
+                        self.set_last_error(format!("Save autostart setting failed: {error}"));
+                        self.daemon_failure(
+                            "settings_save_failed",
+                            "Unable to save autostart setting",
+                        )
+                    }
+                }
+            }
             "account.load" => match self.load_credential() {
                 1 => service_api_success(serde_json::json!({"logged_in": true})),
                 0 => service_api_success(serde_json::json!({"logged_in": false})),
@@ -382,6 +459,77 @@ mod tests {
         assert!(!reopened.plugin_host.notify_trans.is_relay_enabled());
         assert!(!reopened.plugin_host.is_mirror_relay_enabled());
         assert!(!reopened.file_transfer.is_inbound_enabled());
+
+        reopened.shutdown_daemon_runtime();
+        runtime.shutdown_daemon_runtime();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn settings_roundtrip_updates_plugin_host_mishare_and_tray_flash() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "xiaomi-interconnect-settings-roundtrip-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let runtime = Runtime::open(&data_dir).expect("open runtime");
+
+        // 1. 改名同步热更新 PluginHost 属性表
+        assert!(call(
+            &runtime,
+            "config.device_name.set",
+            serde_json::json!({"device_name": "桌面工作站"}),
+        )
+        .ok);
+        assert_eq!(runtime.device_name(), "桌面工作站");
+        let props = runtime.plugin_host.properties.snapshot();
+        assert_eq!(
+            props.get(&crate::continuity::networking::property::PropertyType::PropDeviceName),
+            Some(&crate::continuity::networking::property::PropertyValue::String(
+                "桌面工作站".to_owned()
+            ))
+        );
+
+        // 2. 跨端剪贴板开关与 MiShare 保存目录收口进 AppConfig 与 FileTransferEngine
+        assert!(call(
+            &runtime,
+            "config.clipboard_sync.set",
+            serde_json::json!({"enabled": false}),
+        )
+        .ok);
+        assert!(!runtime.clipboard_sync_enabled());
+
+        let save_dir = data_dir.join("recv_files");
+        assert!(call(
+            &runtime,
+            "config.mishare_save_dir.set",
+            serde_json::json!({"path": save_dir.to_string_lossy()}),
+        )
+        .ok);
+        assert_eq!(
+            runtime.file_transfer.download_dir(),
+            save_dir
+        );
+
+        // 3. 托盘闪烁请求原子消费
+        assert!(call(
+            &runtime,
+            "config.tray_flash.set",
+            serde_json::json!({"enabled": true}),
+        )
+        .ok);
+        runtime.trigger_tray_flash();
+        assert!(runtime.take_tray_flash_requested());
+        assert!(!runtime.take_tray_flash_requested());
+
+        // 4. 重开 Runtime 验证持久化闭环
+        let reopened = Runtime::open(&data_dir).expect("reopen runtime");
+        assert_eq!(reopened.device_name(), "桌面工作站");
+        assert!(!reopened.clipboard_sync_enabled());
+        assert_eq!(
+            reopened.mishare_save_dir().as_deref(),
+            Some(save_dir.to_string_lossy().as_ref())
+        );
+        assert!(reopened.tray_flash_enabled());
 
         reopened.shutdown_daemon_runtime();
         runtime.shutdown_daemon_runtime();

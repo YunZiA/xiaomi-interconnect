@@ -1,0 +1,618 @@
+//! MiPlay 接收器、对端媒体流与会话统计。
+
+use super::rtsp_receiver::enable_tcp_quickack;
+use super::*;
+
+fn default_audio_enabled_true() -> bool {
+    true
+}
+
+/// MiPlay RTSP / MPEG-TS 实时媒体统计快照。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MiPlayStreamStats {
+    pub source_endpoint: Option<String>,
+    pub rtsp_phase: Option<RtspPhase>,
+    pub negotiated: Option<NegotiatedWfdParams>,
+    pub screen_aspect_ratio: Option<f32>,
+    #[serde(default = "default_audio_enabled_true")]
+    pub audio_enabled: bool,
+    pub video_frames: u64,
+    pub audio_frames: u64,
+    pub keyframes: u64,
+    pub bytes_received: u64,
+    pub packet_loss_count: u64,
+}
+
+impl Default for MiPlayStreamStats {
+    fn default() -> Self {
+        Self {
+            source_endpoint: None,
+            rtsp_phase: None,
+            negotiated: None,
+            screen_aspect_ratio: None,
+            audio_enabled: true,
+            video_frames: 0,
+            audio_frames: 0,
+            keyframes: 0,
+            bytes_received: 0,
+            packet_loss_count: 0,
+        }
+    }
+}
+
+/// 每个 MPEG-TS 解复用后的视频或音频帧回调。
+pub type MediaFrameCallback = Arc<dyn Fn(&DemuxedMediaFrame) + Send + Sync>;
+
+/// 单台设备（或单个 RTSP 端点）的独立投屏流状态。
+struct MiPlayEndpointStream {
+    endpoint: String,
+    source_ip: String,
+    peer_id: RwLock<Option<String>>,
+    streaming: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    idr_requested: Arc<AtomicBool>,
+    audio_enabled: Arc<AtomicBool>,
+    rtsp_phase: Arc<RwLock<Option<RtspPhase>>>,
+    negotiated: Arc<RwLock<Option<NegotiatedWfdParams>>>,
+    screen_aspect_ratio: Arc<RwLock<Option<f32>>>,
+    auth_params: Arc<RwLock<Option<crate::services::mirror::protocol::MiPlayCallKey>>>,
+    video_frames: Arc<AtomicU64>,
+    audio_frames: Arc<AtomicU64>,
+    keyframes: Arc<AtomicU64>,
+    bytes_received: Arc<AtomicU64>,
+    packet_loss_count: Arc<AtomicU64>,
+}
+
+impl MiPlayEndpointStream {
+    fn new(
+        endpoint: String,
+        source_ip: String,
+        peer_id: Option<String>,
+        screen_aspect_ratio: Option<f32>,
+        auth_params: Option<crate::services::mirror::protocol::MiPlayCallKey>,
+        audio_enabled: bool,
+    ) -> Self {
+        Self {
+            endpoint,
+            source_ip,
+            peer_id: RwLock::new(peer_id),
+            streaming: Arc::new(AtomicBool::new(true)),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            idr_requested: Arc::new(AtomicBool::new(false)),
+            audio_enabled: Arc::new(AtomicBool::new(audio_enabled)),
+            rtsp_phase: Arc::new(RwLock::new(Some(RtspPhase::Init))),
+            negotiated: Arc::new(RwLock::new(None)),
+            screen_aspect_ratio: Arc::new(RwLock::new(screen_aspect_ratio)),
+            auth_params: Arc::new(RwLock::new(auth_params)),
+            video_frames: Arc::new(AtomicU64::new(0)),
+            audio_frames: Arc::new(AtomicU64::new(0)),
+            keyframes: Arc::new(AtomicU64::new(0)),
+            bytes_received: Arc::new(AtomicU64::new(0)),
+            packet_loss_count: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn matches_target(&self, target: &str) -> bool {
+        let t = target.trim();
+        if t.is_empty() {
+            return false;
+        }
+        let bare_ip = t
+            .rsplit_once(':')
+            .and_then(|(h, p)| {
+                if !h.contains(':') && p.chars().all(|c| c.is_ascii_digit()) {
+                    Some(h)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(t);
+        self.endpoint.eq_ignore_ascii_case(t)
+            || self.source_ip.eq_ignore_ascii_case(t)
+            || self.source_ip.eq_ignore_ascii_case(bare_ip)
+            || self
+                .peer_id
+                .read()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|pid| pid.eq_ignore_ascii_case(t) || pid.eq_ignore_ascii_case(bare_ip))
+    }
+
+    fn stats(&self) -> MiPlayStreamStats {
+        MiPlayStreamStats {
+            source_endpoint: Some(self.endpoint.clone()),
+            rtsp_phase: *self.rtsp_phase.read().unwrap(),
+            negotiated: self.negotiated.read().unwrap().clone(),
+            screen_aspect_ratio: *self.screen_aspect_ratio.read().unwrap(),
+            audio_enabled: self.audio_enabled.load(Ordering::Acquire),
+            video_frames: self.video_frames.load(Ordering::Relaxed),
+            audio_frames: self.audio_frames.load(Ordering::Relaxed),
+            keyframes: self.keyframes.load(Ordering::Relaxed),
+            bytes_received: self.bytes_received.load(Ordering::Relaxed),
+            packet_loss_count: self.packet_loss_count.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// 内置小米 Lyra / MiPlay WFD RTSP + MPEG-2 TS 投屏接收器（支持多台设备并发接收与独立渲染窗口）。
+pub struct MiPlayCastSink {
+    window_context: RwLock<Arc<crate::services::mirror::wgpu_window::MirrorSessionContext>>,
+    /// 按 `ip:port` 索引的多路并发投屏流。
+    streams: RwLock<HashMap<String, Arc<MiPlayEndpointStream>>>,
+    /// 最近一次启动的端点键，用于兼容无参查询。
+    last_endpoint: RwLock<Option<String>>,
+    default_screen_aspect_ratio: RwLock<Option<f32>>,
+    default_auth_params: RwLock<Option<crate::services::mirror::protocol::MiPlayCallKey>>,
+    default_audio_enabled: AtomicBool,
+    pending_ratio_by_target: RwLock<HashMap<String, f32>>,
+    pending_auth_by_target:
+        RwLock<HashMap<String, crate::services::mirror::protocol::MiPlayCallKey>>,
+    pending_audio_by_target: RwLock<HashMap<String, bool>>,
+    frame_callback: Mutex<Option<MediaFrameCallback>>,
+    video_window_enabled: Arc<AtomicBool>,
+    connect_timeout: Duration,
+}
+
+impl Default for MiPlayCastSink {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MiPlayCastSink {
+    pub(crate) fn set_window_context(
+        &self,
+        context: Arc<crate::services::mirror::wgpu_window::MirrorSessionContext>,
+    ) {
+        *self.window_context.write().unwrap() = context;
+    }
+    pub fn new() -> Self {
+        Self {
+            window_context: RwLock::new(Arc::new(Default::default())),
+            streams: RwLock::new(HashMap::new()),
+            last_endpoint: RwLock::new(None),
+            default_screen_aspect_ratio: RwLock::new(None),
+            default_auth_params: RwLock::new(None),
+            default_audio_enabled: AtomicBool::new(true),
+            pending_ratio_by_target: RwLock::new(HashMap::new()),
+            pending_auth_by_target: RwLock::new(HashMap::new()),
+            pending_audio_by_target: RwLock::new(HashMap::new()),
+            frame_callback: Mutex::new(None),
+            video_window_enabled: Arc::new(AtomicBool::new(!cfg!(test))),
+            connect_timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// 设置全局/默认桌面端投屏声音播放开关，并同步应用到所有活跃流。
+    pub fn set_audio_enabled(&self, enabled: bool) {
+        self.default_audio_enabled.store(enabled, Ordering::Release);
+        for stream in self.streams.read().unwrap().values() {
+            stream.audio_enabled.store(enabled, Ordering::Release);
+        }
+    }
+
+    /// 设置指定设备（`peer_id`、IP 或 `ip:port`）的桌面端音频播放开关。
+    pub fn set_audio_enabled_for(&self, target: &str, enabled: bool) {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            self.set_audio_enabled(enabled);
+            return;
+        }
+        let bare = trimmed
+            .rsplit_once(':')
+            .and_then(|(h, p)| {
+                if !h.contains(':') && p.chars().all(|c| c.is_ascii_digit()) {
+                    Some(h)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(trimmed);
+        {
+            let mut pending = self.pending_audio_by_target.write().unwrap();
+            pending.insert(trimmed.to_string(), enabled);
+            if !bare.eq_ignore_ascii_case(trimmed) {
+                pending.insert(bare.to_string(), enabled);
+            }
+        }
+        let streams = self.streams.read().unwrap();
+        let mut matched_any = false;
+        for stream in streams.values() {
+            if stream.matches_target(trimmed) {
+                stream.audio_enabled.store(enabled, Ordering::Release);
+                matched_any = true;
+            }
+        }
+        if !matched_any || streams.len() <= 1 {
+            self.default_audio_enabled.store(enabled, Ordering::Release);
+        }
+    }
+
+    /// 查询指定设备当前是否允许在电脑端解码播放投屏音频。
+    pub fn is_audio_enabled_for(&self, target: &str) -> bool {
+        let trimmed = target.trim();
+        if !trimmed.is_empty() {
+            let streams = self.streams.read().unwrap();
+            if let Some(stream) = streams
+                .values()
+                .find(|s| s.matches_target(trimmed) && s.streaming.load(Ordering::Acquire))
+                .or_else(|| streams.values().find(|s| s.matches_target(trimmed)))
+            {
+                return stream.audio_enabled.load(Ordering::Acquire);
+            }
+            if let Some(&pending) = self.pending_audio_by_target.read().unwrap().get(trimmed) {
+                return pending;
+            }
+        }
+        self.default_audio_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_video_window_enabled(&self, enabled: bool) {
+        self.video_window_enabled.store(enabled, Ordering::Release);
+    }
+
+    pub fn set_frame_callback(&self, cb: MediaFrameCallback) {
+        *self.frame_callback.lock().unwrap() = Some(cb);
+    }
+
+    pub fn set_screen_aspect_ratio(&self, ratio: f32) {
+        if ratio > 0.0 {
+            *self.default_screen_aspect_ratio.write().unwrap() = Some(ratio);
+            if let Some(ep) = self.last_endpoint.read().unwrap().as_deref() {
+                if let Some(s) = self.streams.read().unwrap().get(ep) {
+                    *s.screen_aspect_ratio.write().unwrap() = Some(ratio);
+                }
+            }
+        }
+    }
+
+    /// 为指定设备（`peer_id`、IP 或 `ip:port`）设置屏幕宽高比，不覆盖其他设备的宽高比状态。
+    pub fn set_screen_aspect_ratio_for(&self, target: &str, ratio: f32) {
+        if ratio <= 0.0 {
+            return;
+        }
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            self.set_screen_aspect_ratio(ratio);
+            return;
+        }
+        *self.default_screen_aspect_ratio.write().unwrap() = Some(ratio);
+        self.pending_ratio_by_target
+            .write()
+            .unwrap()
+            .insert(trimmed.to_string(), ratio);
+        for stream in self.streams.read().unwrap().values() {
+            if stream.matches_target(trimmed) {
+                *stream.screen_aspect_ratio.write().unwrap() = Some(ratio);
+            }
+        }
+    }
+
+    pub fn set_auth_params(
+        &self,
+        params: Option<crate::services::mirror::protocol::MiPlayCallKey>,
+    ) {
+        *self.default_auth_params.write().unwrap() = params;
+    }
+
+    /// 为指定设备（`peer_id`、IP 或 `ip:port`）配置 MiPlay RTSP 鉴权与 AES 流解密密钥。
+    pub fn set_auth_params_for(
+        &self,
+        target: &str,
+        params: Option<crate::services::mirror::protocol::MiPlayCallKey>,
+    ) {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            self.set_auth_params(params);
+            return;
+        }
+        *self.default_auth_params.write().unwrap() = params.clone();
+        let mut pending = self.pending_auth_by_target.write().unwrap();
+        if let Some(p) = &params {
+            pending.insert(trimmed.to_string(), p.clone());
+        } else {
+            pending.remove(trimmed);
+        }
+        drop(pending);
+        for stream in self.streams.read().unwrap().values() {
+            if stream.matches_target(trimmed) {
+                *stream.auth_params.write().unwrap() = params.clone();
+            }
+        }
+    }
+
+    /// 请求所有活跃手机的 `WifiDisplaySource` 立即编码 IDR 关键帧。
+    pub fn request_idr(&self) {
+        for stream in self.streams.read().unwrap().values() {
+            if stream.streaming.load(Ordering::Acquire) {
+                stream.idr_requested.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// 请求指定设备（`peer_id`、IP 或 `ip:port`）立即编码 IDR 关键帧。
+    pub fn request_idr_for(&self, target: &str) {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            self.request_idr();
+            return;
+        }
+        let mut matched = false;
+        for stream in self.streams.read().unwrap().values() {
+            if stream.matches_target(trimmed) && stream.streaming.load(Ordering::Acquire) {
+                stream.idr_requested.store(true, Ordering::Release);
+                matched = true;
+            }
+        }
+        if !matched {
+            self.request_idr();
+        }
+    }
+
+    /// 返回主活跃流（或最近启动流）的统计快照，视频帧与字节数汇总所有并发活跃流。
+    pub fn stats(&self) -> MiPlayStreamStats {
+        let streams = self.streams.read().unwrap();
+        let last_ep = self.last_endpoint.read().unwrap().clone();
+        let primary = last_ep
+            .as_deref()
+            .and_then(|ep| streams.get(ep))
+            .filter(|s| s.streaming.load(Ordering::Acquire))
+            .or_else(|| {
+                streams
+                    .values()
+                    .find(|s| s.streaming.load(Ordering::Acquire))
+            })
+            .or_else(|| last_ep.as_deref().and_then(|ep| streams.get(ep)))
+            .or_else(|| streams.values().next());
+
+        let Some(primary) = primary else {
+            return MiPlayStreamStats {
+                screen_aspect_ratio: *self.default_screen_aspect_ratio.read().unwrap(),
+                audio_enabled: self.default_audio_enabled.load(Ordering::Acquire),
+                ..Default::default()
+            };
+        };
+        primary.stats()
+    }
+
+    /// 查询指定设备（`peer_id`、IP 或 `ip:port`）的 RTSP / MPEG-TS 流统计信息。
+    pub fn stats_for(&self, target: &str) -> Option<MiPlayStreamStats> {
+        let streams = self.streams.read().unwrap();
+        streams
+            .values()
+            .find(|s| s.matches_target(target) && s.streaming.load(Ordering::Acquire))
+            .or_else(|| streams.values().find(|s| s.matches_target(target)))
+            .map(|s| s.stats())
+    }
+
+    /// 返回全部活跃或最近投屏流的统计信息列表（键为 `endpoint`，同时包含关联的 `peer_id` 键）。
+    pub fn all_stats(&self) -> HashMap<String, MiPlayStreamStats> {
+        let streams = self.streams.read().unwrap();
+        let mut out = HashMap::new();
+        for (ep, stream) in streams.iter() {
+            let st = stream.stats();
+            out.insert(ep.clone(), st.clone());
+            out.insert(stream.source_ip.clone(), st.clone());
+            if let Some(pid) = stream.peer_id.read().unwrap().as_deref() {
+                if !pid.is_empty() {
+                    out.insert(pid.to_string(), st);
+                }
+            }
+        }
+        out
+    }
+
+    /// 判断指定设备是否正在接收 RTSP 投屏流。
+    pub fn is_device_streaming(&self, target: &str) -> bool {
+        let streams = self.streams.read().unwrap();
+        streams
+            .values()
+            .any(|s| s.matches_target(target) && s.streaming.load(Ordering::Acquire))
+    }
+
+    /// 停止指定设备（`peer_id`、IP 或 `ip:port`）的 RTSP 投屏流与窗口，不影响其他在线投屏设备。
+    pub fn stop_device(&self, target: &str) -> bool {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            let _ = self.stop();
+            return true;
+        }
+        let mut stopped_any = false;
+        for stream in self.streams.read().unwrap().values() {
+            if stream.matches_target(trimmed) {
+                stream.stop_flag.store(true, Ordering::Release);
+                stream.streaming.store(false, Ordering::Release);
+                stopped_any = true;
+            }
+        }
+        stopped_any
+    }
+
+    /// 返回当前所有处于活跃推流状态的设备标识（含 `peer_id`、IP 与 `endpoint`）。
+    pub fn active_identifiers(&self) -> Vec<String> {
+        let streams = self.streams.read().unwrap();
+        let mut ids = Vec::new();
+        let mut push_unique = |s: &str| {
+            if !s.is_empty()
+                && !ids
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(s))
+            {
+                ids.push(s.to_string());
+            }
+        };
+        for stream in streams.values() {
+            if stream.streaming.load(Ordering::Acquire) {
+                if let Some(pid) = stream.peer_id.read().unwrap().as_deref() {
+                    push_unique(pid);
+                }
+                push_unique(&stream.source_ip);
+                push_unique(&stream.endpoint);
+            }
+        }
+        ids
+    }
+
+    fn parse_target_addr(device_key: &str) -> Result<(String, SocketAddr), CastError> {
+        let trimmed = device_key.trim();
+        if trimmed.is_empty() {
+            return Err(CastError::Sink("empty target device endpoint".to_string()));
+        }
+        let addr_str = if trimmed.contains(':') {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}:{DEFAULT_MIRROR_RTSP_PORT}")
+        };
+        let sock_addr: SocketAddr = addr_str.parse().map_err(|e| {
+            CastError::Sink(format!("invalid mirror RTSP endpoint '{addr_str}': {e}"))
+        })?;
+        let ip_only = sock_addr.ip().to_string();
+        Ok((ip_only, sock_addr))
+    }
+
+    /// 启动指定对端（可选携带 `peer_id`）的 RTSP 投屏接收线程；与其它设备的现有投屏流并行运行。
+    pub fn start_for_peer(&self, peer_id: Option<&str>, device_key: &str) -> Result<(), CastError> {
+        let (ip_str, sock_addr) = Self::parse_target_addr(device_key)?;
+        let endpoint_key = sock_addr.to_string();
+        let clean_peer_id = peer_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        if let Some(existing) = self.streams.read().unwrap().get(&endpoint_key).cloned() {
+            if existing.streaming.load(Ordering::Acquire)
+                && existing.video_frames.load(Ordering::Relaxed) > 0
+            {
+                if let Some(pid) = clean_peer_id {
+                    *existing.peer_id.write().unwrap() = Some(pid);
+                }
+                info!(%sock_addr, "MiPlayCastSink already streaming from endpoint; ignoring duplicate start");
+                return Ok(());
+            }
+            // 仅停止同一 `ip:port` 端点的旧连接，保留其它设备的并发投屏流
+            existing.stop_flag.store(true, Ordering::Release);
+            existing.streaming.store(false, Ordering::Release);
+        }
+
+        let stream = TcpStream::connect_timeout(&sock_addr, self.connect_timeout)
+            .map_err(|e| CastError::Sink(format!("RTSP connect to {sock_addr} failed: {e}")))?;
+        let sock2 = socket2::Socket::from(stream);
+        // 1 MiB 接收缓冲足以容纳突发 IDR 关键帧，同时避免过大内核队列造成数帧的缓冲区膨胀延迟。
+        let _ = sock2.set_recv_buffer_size(1024 * 1024);
+        let _ = sock2.set_tcp_nodelay(true);
+        let stream: TcpStream = sock2.into();
+        enable_tcp_quickack(&stream);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(10)));
+
+        let ratio = {
+            let pending = self.pending_ratio_by_target.read().unwrap();
+            pending
+                .get(&endpoint_key)
+                .or_else(|| pending.get(&ip_str))
+                .or_else(|| clean_peer_id.as_deref().and_then(|pid| pending.get(pid)))
+                .copied()
+                .or_else(|| *self.default_screen_aspect_ratio.read().unwrap())
+        };
+        let auth_params = {
+            let pending = self.pending_auth_by_target.read().unwrap();
+            pending
+                .get(&endpoint_key)
+                .or_else(|| pending.get(&ip_str))
+                .or_else(|| clean_peer_id.as_deref().and_then(|pid| pending.get(pid)))
+                .cloned()
+                .or_else(|| self.default_auth_params.read().unwrap().clone())
+        };
+
+        let initial_audio_enabled = {
+            let pending = self.pending_audio_by_target.read().unwrap();
+            pending
+                .get(&endpoint_key)
+                .or_else(|| pending.get(&ip_str))
+                .or_else(|| clean_peer_id.as_deref().and_then(|pid| pending.get(pid)))
+                .copied()
+                .unwrap_or_else(|| self.default_audio_enabled.load(Ordering::Acquire))
+        };
+
+        let ep_stream = Arc::new(MiPlayEndpointStream::new(
+            endpoint_key.clone(),
+            ip_str.clone(),
+            clean_peer_id,
+            ratio,
+            auth_params.clone(),
+            initial_audio_enabled,
+        ));
+        self.streams
+            .write()
+            .unwrap()
+            .insert(endpoint_key.clone(), Arc::clone(&ep_stream));
+        *self.last_endpoint.write().unwrap() = Some(endpoint_key);
+
+        let streaming = Arc::clone(&ep_stream.streaming);
+        let stop_flag = Arc::clone(&ep_stream.stop_flag);
+        let idr_requested = Arc::clone(&ep_stream.idr_requested);
+        let audio_enabled = Arc::clone(&ep_stream.audio_enabled);
+        let rtsp_phase = Arc::clone(&ep_stream.rtsp_phase);
+        let negotiated = Arc::clone(&ep_stream.negotiated);
+        let video_frames = Arc::clone(&ep_stream.video_frames);
+        let audio_frames = Arc::clone(&ep_stream.audio_frames);
+        let keyframes = Arc::clone(&ep_stream.keyframes);
+        let bytes_received = Arc::clone(&ep_stream.bytes_received);
+        let packet_loss_count = Arc::clone(&ep_stream.packet_loss_count);
+        let frame_cb = self.frame_callback.lock().unwrap().clone();
+        let video_window_enabled = self.video_window_enabled.load(Ordering::Acquire);
+        let window_context = self.window_context.read().unwrap().clone();
+
+        std::thread::Builder::new()
+            .name(format!("xiaomi-miplay-rtsp-{ip_str}"))
+            .spawn(move || {
+                run_rtsp_sink_loop(
+                    stream,
+                    ip_str,
+                    streaming,
+                    stop_flag,
+                    idr_requested,
+                    audio_enabled,
+                    rtsp_phase,
+                    negotiated,
+                    video_frames,
+                    audio_frames,
+                    keyframes,
+                    bytes_received,
+                    packet_loss_count,
+                    frame_cb,
+                    video_window_enabled,
+                    auth_params,
+                    window_context,
+                );
+            })
+            .map_err(|e| CastError::Sink(format!("failed to spawn RTSP sink worker: {e}")))?;
+
+        Ok(())
+    }
+}
+
+impl CastSink for MiPlayCastSink {
+    fn protocol(&self) -> CastProtocol {
+        CastProtocol::LyraLan
+    }
+
+    fn start(&self, device_key: &str) -> Result<(), CastError> {
+        self.start_for_peer(None, device_key)
+    }
+
+    fn stop(&self) -> Result<(), CastError> {
+        for stream in self.streams.read().unwrap().values() {
+            stream.stop_flag.store(true, Ordering::Release);
+            stream.streaming.store(false, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn is_streaming(&self) -> bool {
+        self.streams
+            .read()
+            .unwrap()
+            .values()
+            .any(|s| s.streaming.load(Ordering::Acquire))
+    }
+}

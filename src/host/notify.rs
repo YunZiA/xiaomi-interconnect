@@ -21,9 +21,7 @@ fn show_notification(
     notification.show()
 }
 
-/// Emits a desktop notification for a text clipboard item received from a
-/// Xiaomi device. Truncates long or multiline content to keep notifications
-/// clean and readable. Never fails: notification delivery problems are ignored.
+/// 为来自小米设备的文本剪贴板条目发送桌面通知；会截断过长或多行内容以保持简洁，投递失败静默忽略。
 pub fn text_received(text: &str, source_device: Option<&str>) {
     let preview = summarize_text(text, 60);
     if preview.is_empty() {
@@ -32,20 +30,17 @@ pub fn text_received(text: &str, source_device: Option<&str>) {
     notify_desktop("收到剪贴板", &preview, source_device);
 }
 
-/// Emits a desktop notification for a media/file clipboard item received from a
-/// Xiaomi device. Never fails: notification delivery problems are ignored.
+/// 为来自小米设备的媒体或文件剪贴板条目发送桌面通知，投递失败静默忽略。
 pub fn media_received(media_kind: &str, file_name: &str, source_device: Option<&str>) {
     notify_desktop(&format!("收到{media_kind}"), file_name, source_device);
 }
 
-/// Emits a desktop notification when a media/file clipboard item starts receiving
-/// from a Xiaomi device. Never fails: notification delivery problems are
-/// ignored.
+/// 当开始从小米设备接收媒体或文件剪贴板条目时发送桌面通知，投递失败静默忽略。
 pub fn media_receiving(media_kind: &str, file_name: &str, source_device: Option<&str>) {
     notify_desktop(&format!("正在接收{media_kind}"), file_name, source_device);
 }
 
-/// Emits a desktop notification when MiShare file transfer starts receiving.
+/// 当小米互传（MiShare）开始接收文件时发送桌面通知。
 pub fn mishare_receiving(file_name: &str, size_str: &str, source_device: Option<&str>) {
     notify_mishare_desktop(
         "隔空互传 · 正在接收",
@@ -54,9 +49,20 @@ pub fn mishare_receiving(file_name: &str, size_str: &str, source_device: Option<
     );
 }
 
-/// Emits a desktop notification when MiShare file transfer completes receiving.
-pub fn mishare_received(file_name: &str, source_device: Option<&str>) {
-    let dl_path = crate::continuity::channel_rpc::resolve_download_dir().join(file_name);
+static NOTIFICATION_POLICY: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = std::sync::OnceLock::new();
+
+/// 应用启动时注入桌面通知策略，宿主模块不读取应用运行时。
+pub(crate) fn install_notification_policy(policy: Box<dyn Fn() -> bool + Send + Sync>) {
+    let _ = NOTIFICATION_POLICY.set(policy);
+}
+
+/// 所有桌面通知共用宿主注入的开关策略。
+pub(crate) fn desktop_notifications_allowed() -> bool {
+    NOTIFICATION_POLICY.get().is_none_or(|policy| policy())
+}
+
+/// 当小米互传（MiShare）接收文件完成时发送桌面通知（附带打开文件动作）。
+pub fn mishare_received(file_name: &str, source_device: Option<&str>, dl_path: std::path::PathBuf) {
     notify_mishare_desktop_with_open(
         "隔空互传 · 接收完成",
         &format!("{file_name} 已保存至「下载」目录"),
@@ -65,7 +71,7 @@ pub fn mishare_received(file_name: &str, source_device: Option<&str>) {
     );
 }
 
-/// Emits a desktop notification when MiShare file transfer starts sending.
+/// 当小米互传（MiShare）开始发送文件时发送桌面通知。
 pub fn mishare_sending(
     file_name: &str,
     size_str: &str,
@@ -80,7 +86,7 @@ pub fn mishare_sending(
     );
 }
 
-/// Emits a desktop notification when MiShare file transfer completes sending.
+/// 当小米互传（MiShare）发送文件完成时发送桌面通知。
 pub fn mishare_sent(
     file_name: &str,
     target_device: Option<&str>,
@@ -93,7 +99,7 @@ pub fn mishare_sent(
         file_path,
     );
 }
-/// Emits a critical desktop notification when a remote RingFind request triggers this device.
+/// 当远端设备发起查找响铃（RingFind）触发本机响铃时发送桌面提示通知。
 pub fn ringfind_alert(device_name: &str) {
     let caller = if device_name.trim().is_empty() {
         "小米互联设备"
@@ -140,7 +146,7 @@ fn notify_mishare_send_popup(
     target_device: Option<&str>,
     file_path: Option<&std::path::Path>,
 ) {
-    if !session_has_desktop() {
+    if !session_has_desktop() || !desktop_notifications_allowed() {
         return;
     }
     let body = match target_device {
@@ -196,7 +202,7 @@ fn notify_mishare_desktop_with_open(
     source_device: Option<&str>,
     open_path: Option<std::path::PathBuf>,
 ) {
-    if !session_has_desktop() {
+    if !session_has_desktop() || !desktop_notifications_allowed() {
         return;
     }
     let body = match source_device {
@@ -230,7 +236,7 @@ fn notify_mishare_desktop_with_open(
                             let target = if path.exists() {
                                 path
                             } else {
-                                crate::continuity::channel_rpc::resolve_download_dir()
+                                path.parent().map(std::path::Path::to_path_buf).unwrap_or(path)
                             };
                             if let Err(err) = super::file_manager::open_path(&target) {
                                 tracing::debug!(?err, "failed to open MiShare notification target");
@@ -249,7 +255,7 @@ fn notify_mishare_desktop(summary: &str, content: &str, source_device: Option<&s
 }
 
 fn notify_desktop(summary: &str, content: &str, source_device: Option<&str>) {
-    if !session_has_desktop() {
+    if !session_has_desktop() || !desktop_notifications_allowed() {
         return;
     }
     show_desktop_notification(&desktop_notification(summary, content, source_device));
@@ -306,14 +312,4 @@ pub(crate) fn summarize_text(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// A desktop session exists only when at least one display server is present.
-fn session_has_desktop() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        true
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
-    }
-}
+use crate::host::desktop_session::has_desktop as session_has_desktop;

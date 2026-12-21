@@ -1,0 +1,59 @@
+//! 应用选择目标平台驱动；SDK 本身不依赖任何具体硬件库。
+
+use interconnect_core::driver_api::{BleAdapterInfo, BleDriver, BoxFuture, wifi_p2p::WifiP2pDriver};
+use interconnect_core::sdk::{InterconnectEngine, ble::BleDriverFactory};
+use std::sync::Arc;
+
+struct PlatformBleDriverFactory;
+
+impl BleDriverFactory for PlatformBleDriverFactory {
+    fn open(&self) -> BoxFuture<'_, anyhow::Result<Arc<dyn BleDriver>>> {
+        Box::pin(open_ble_driver())
+    }
+}
+
+/// 业务只注入驱动工厂和额外 GATT 服务定义；不注册或启停任何原生 BLE 角色。
+pub(super) fn register_ble_extensions(engine: &InterconnectEngine, wifi: Arc<dyn WifiP2pDriver>) -> anyhow::Result<()> {
+    engine.register_ble_driver_factory(Arc::new(PlatformBleDriverFactory))?;
+    engine.register_ble_peripheral_factory(Arc::new(move || {
+        let wifi = wifi.clone();
+        crate::services::file_transfer::ble_peripheral::peripheral_services(
+            || crate::paths::default_device_name().to_string(),
+            move || {
+                let info = wifi.local_wifi_info().unwrap_or_default();
+                (info.mac_addr, info.frequency_mhz)
+            },
+        )
+    }))?;
+    Ok(())
+}
+
+pub(super) async fn open_ble_driver() -> anyhow::Result<Arc<dyn BleDriver>> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Arc::new(interconnect_driver_linux::ble::LinuxBleDriver::new().await?))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Ok(Arc::new(interconnect_driver_windows::ble::WindowsBleDriver::new().await?))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        anyhow::bail!("该平台未实现 BLE 驱动")
+    }
+}
+
+pub(super) async fn probe_ble_adapter() -> anyhow::Result<BleAdapterInfo> {
+    #[cfg(target_os = "linux")]
+    {
+        interconnect_driver_linux::ble::probe_adapter_info().await
+    }
+    #[cfg(target_os = "windows")]
+    {
+        interconnect_driver_windows::ble::probe_adapter_info().await
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        anyhow::bail!("该平台未实现 BLE 驱动")
+    }
+}

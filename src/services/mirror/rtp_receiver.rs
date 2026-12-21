@@ -1,11 +1,11 @@
-//! RTP media stream receiver, MPEG-2 TS demuxer (`TSPacketizer` / `ATSParser`),
-//! and H.264/HEVC NALU reassembly pipeline.
+//! RTP 媒体流接收器、MPEG-2 TS 解复用器（`TSPacketizer` / `ATSParser`）
+//! 与 H.264/HEVC NALU 重组管线。
 //!
-//! Supports both:
-//! 1. Xiaomi MiPlay / WFD MPEG-2 Transport Stream over RTP (`PT = 33` or dynamic,
-//!    188-byte TS packets carrying PAT/PMT and PES-encapsulated H.264/HEVC Annex-B
-//!    video + ADTS AAC / LPCM audio, matching `libmirror-jni.so` `TSPacketizer` & `ATSParser`).
-//! 2. RFC 6184 bare H.264 single-NALU and FU-A fragmented RTP payloads.
+//! 同时支持：
+//! 1. 小米 MiPlay / WFD 基于 RTP 的 MPEG-2 传输流（`PT = 33` 或动态载荷类型，
+//!    188 字节 TS 分组承载 PAT/PMT 及 PES 封装的 H.264/HEVC Annex-B 视频与
+//!    ADTS AAC / LPCM 音频，匹配 `libmirror-jni.so` `TSPacketizer` 与 `ATSParser`）。
+//! 2. RFC 6184 裸 H.264 单 NALU 与 FU-A 分片 RTP 载荷。
 
 use aes::cipher::{Block, BlockCipherDecrypt, KeyInit};
 use aes::Aes128;
@@ -13,14 +13,14 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-/// MPEG-2 TS packet size in bytes.
+/// MPEG-2 TS 分组字节长度。
 pub const MPEG_TS_PACKET_LEN: usize = 188;
-/// MPEG-2 TS sync byte (`'G'`).
+/// MPEG-2 TS 同步字节（`'G'`）。
 pub const MPEG_TS_SYNC_BYTE: u8 = 0x47;
-/// Standard RTP payload type for MPEG-2 Transport Stream (RFC 2250).
+/// MPEG-2 传输流的标准 RTP 载荷类型（RFC 2250）。
 pub const RTP_PT_MP2T: u8 = 33;
 
-/// Video codec negotiated or detected in PMT / Annex-B stream.
+/// 在 PMT 或 Annex-B 流中协商/检测到的视频编解码器。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoCodec {
@@ -28,7 +28,7 @@ pub enum VideoCodec {
     Hevc,
 }
 
-/// Audio codec negotiated or detected in PMT / PES stream.
+/// 在 PMT 或 PES 流中协商/检测到的音频编解码器。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioCodec {
@@ -36,7 +36,7 @@ pub enum AudioCodec {
     Pcm,
 }
 
-/// Common H.264 NALU types.
+/// 常见 H.264 NALU 类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NaluType {
     SliceNonIdr = 1,
@@ -64,7 +64,7 @@ impl From<u8> for NaluType {
     }
 }
 
-/// Parsed standard RTP packet header (RFC 3550).
+/// 已解析的标准 RTP 报文头（RFC 3550）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RtpHeader {
     pub payload_type: u8,
@@ -74,7 +74,7 @@ pub struct RtpHeader {
     pub marker: bool,
 }
 
-/// Reassembled complete NALU packet ready for hardware/software decoding.
+/// 重组完成的 NALU 数据包，可直接送入硬件或软件解码器。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NaluPacket {
     pub nalu_type: NaluType,
@@ -83,27 +83,27 @@ pub struct NaluPacket {
     pub is_keyframe: bool,
 }
 
-/// Demuxed elementary stream frame produced by [`MpegTsDemuxer`].
+/// 由 [`MpegTsDemuxer`] 解复用产出的基本流媒体帧。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DemuxedMediaFrame {
     Video {
         codec: VideoCodec,
-        /// Complete Annex-B access unit (with `00 00 00 01` start codes).
+        /// 完整 Annex-B 访问单元（含 `00 00 00 01` 起始码）。
         annex_b: Vec<u8>,
-        /// Individual stripped NALUs extracted from the Annex-B access unit.
+        /// 从 Annex-B 访问单元剥离起始码后的单个 NALU 列表。
         nalus: Vec<NaluPacket>,
         pts_us: u64,
         is_keyframe: bool,
     },
     Audio {
         codec: AudioCodec,
-        /// ADTS AAC frame(s) or raw PCM samples.
+        /// ADTS AAC 帧或原始 PCM 采样。
         data: Vec<u8>,
         pts_us: u64,
     },
 }
 
-/// RTP packet parser and RFC 6184 H.264 NALU reassembly engine.
+/// RTP 报文解析器与 RFC 6184 H.264 NALU 重组引擎。
 pub struct RtpReceiver {
     fu_buffer: Vec<u8>,
     fu_in_progress: bool,
@@ -125,7 +125,7 @@ impl RtpReceiver {
         }
     }
 
-    /// Parse an RFC 3550 RTP packet header (handling CSRC list, extension header, and padding).
+    /// 解析 RFC 3550 RTP 报文头（处理 CSRC 列表、扩展头与尾部填充）。
     pub fn parse_rtp_header(packet: &[u8]) -> Result<(RtpHeader, &[u8])> {
         if packet.len() < 12 {
             bail!("RTP packet too short: {} < 12 bytes", packet.len());
@@ -180,7 +180,7 @@ impl RtpReceiver {
         Ok((header, &packet[offset..end]))
     }
 
-    /// Ingest an incoming RFC 6184 H.264 RTP packet and yield a complete NALU when ready.
+    /// 输入 RFC 6184 H.264 RTP 报文，并在分片集齐时产出完整 NALU。
     pub fn ingest_packet(&mut self, packet: &[u8]) -> Result<Option<NaluPacket>> {
         let (header, payload) = Self::parse_rtp_header(packet)?;
         if payload.is_empty() {
@@ -199,7 +199,7 @@ impl RtpReceiver {
         }
         self.expected_seq = Some(header.sequence_number.wrapping_add(1));
 
-        let timestamp_us = ((header.timestamp as u64) * 1000) / 90; // Standard 90kHz video clock
+        let timestamp_us = ((header.timestamp as u64) * 1000) / 90; // 标准 90kHz 视频时钟
         let nalu_type = NaluType::from(payload[0]);
 
         match nalu_type {
@@ -253,7 +253,7 @@ impl RtpReceiver {
     }
 }
 
-/// Split an Annex-B byte buffer (`00 00 01` or `00 00 00 01` start codes) into raw NAL units.
+/// 将 Annex-B 字节缓冲（`00 00 01` 或 `00 00 00 01` 起始码）拆分为裸 NAL 单元切片。
 pub fn split_annex_b_nalus(annex_b: &[u8]) -> Vec<&[u8]> {
     let mut nalus = Vec::new();
     let mut current_start: Option<usize> = None;
@@ -295,7 +295,7 @@ pub fn split_annex_b_nalus(annex_b: &[u8]) -> Vec<&[u8]> {
     nalus
 }
 
-/// Detect whether a single NALU is a keyframe / parameter set for `codec`.
+/// 判断单个 NALU 是否为指定 `codec` 的关键帧或参数集。
 pub fn is_nalu_keyframe(codec: VideoCodec, nalu: &[u8]) -> bool {
     let Some(&first) = nalu.first() else {
         return false;
@@ -307,7 +307,7 @@ pub fn is_nalu_keyframe(codec: VideoCodec, nalu: &[u8]) -> bool {
         }
         VideoCodec::Hevc => {
             let t = (first >> 1) & 0x3F;
-            // BLA_W_LP (16) .. CRA_NUT (21) or VPS (32), SPS (33), PPS (34)
+            // BLA_W_LP (16) .. CRA_NUT (21) 或 VPS (32)、SPS (33)、PPS (34)
             (16..=21).contains(&t) || (32..=34).contains(&t)
         }
     }
@@ -405,10 +405,10 @@ impl PesAssembler {
     }
 }
 
-/// MPEG-2 Transport Stream (TS) demuxer matching `ATSParser` in `libmirror-jni.so`.
+/// 对应 `libmirror-jni.so` `ATSParser` 的 MPEG-2 传输流（TS）解复用器。
 ///
-/// Extracts H.264 (`stream_type = 0x1B`), HEVC (`0x24`), ADTS AAC (`0x0F`), and
-/// LPCM (`0x83`/`0x80`/`0x06`) elementary streams from 188-byte TS packets.
+/// 从 188 字节 TS 分组中提取 H.264（`stream_type = 0x1B`）、HEVC（`0x24`）、
+/// ADTS AAC（`0x0F`）及 LPCM（`0x83`/`0x80`/`0x06`）基本流。
 pub struct MpegTsDemuxer {
     pmt_pid: Option<u16>,
     video_pid: Option<u16>,
@@ -495,7 +495,7 @@ impl MpegTsDemuxer {
         self.cached_pps.as_deref()
     }
 
-    /// Ingest an RTP packet carrying MPEG-2 TS packets (typically 1..7 × 188B TS packets per RTP packet).
+    /// 输入承载 MPEG-2 TS 分组的 RTP 报文（通常每包携带 1..7 个 188B TS 分组）。
     pub fn ingest_rtp_packet(&mut self, rtp_packet: &[u8]) -> Result<Vec<DemuxedMediaFrame>> {
         let (header, payload) = RtpReceiver::parse_rtp_header(rtp_packet)?;
         if let Some(expected) = self.expected_rtp_seq {
@@ -584,7 +584,7 @@ impl MpegTsDemuxer {
         Ok(frames)
     }
 
-    /// Flush any buffered PES packets into `DemuxedMediaFrame`s.
+    /// 将缓冲区中尚未提交的 PES 包冲刷为 [`DemuxedMediaFrame`]。
     pub fn flush(&mut self) -> Vec<DemuxedMediaFrame> {
         let mut out = Vec::new();
         if let Some((pes, is_corrupt)) = self.video_pes.flush() {
@@ -676,13 +676,13 @@ impl MpegTsDemuxer {
                 }
             }
             if !has_vcl_slice {
-                // Standalone CSD (VPS/SPS/PPS/SEI/AUD) without a VCL slice: parameters are now cached
-                // and will be prepended onto the next keyframe slice (including mid-stream portrait/landscape resize).
+                // 不含 VCL 切片的独立 CSD（VPS/SPS/PPS/SEI/AUD）：参数集已缓存，
+                // 将前置拼接到下一条关键帧切片上（含中途横竖屏切换后的分辨率变化）。
                 self.awaiting_keyframe = true;
                 return;
             } else if *is_keyframe {
-                // Prepend cached VPS/SPS/PPS to keyframes when not already present in the Access Unit
-                // so hardware/software decoders never fail with "non-existing PPS referenced".
+                // 若当前访问单元未内联 VPS/SPS/PPS，则把缓存的参数集前置拼接到关键帧前，
+                // 避免硬/软解码器因缺少参数集报错（"non-existing PPS referenced"）。
                 if !has_sps || !has_pps {
                     let mut prefix = Vec::new();
                     if *codec == VideoCodec::Hevc {
@@ -735,7 +735,7 @@ impl MpegTsDemuxer {
         let pid = (u16::from(pkt[1] & 0x1F) << 8) | u16::from(pkt[2]);
         let afc = (pkt[3] >> 4) & 0x03;
 
-        // Null packet
+        // 空分组（Null packet）
         if pid == 0x1FFF || (afc & 0x01) == 0 {
             return;
         }
@@ -769,7 +769,7 @@ impl MpegTsDemuxer {
             return;
         }
 
-        // Heuristic PID discovery if stream started before PAT/PMT arrived
+        // 若媒体流在 PAT/PMT 到达前已开始发送，按 PES stream_id 启发式识别音视频 PID
         if self.video_pid.is_none() && self.audio_pid.is_none() && pusi && payload.len() >= 4 {
             if payload[0] == 0x00 && payload[1] == 0x00 && payload[2] == 0x01 {
                 let stream_id = payload[3];
@@ -787,7 +787,7 @@ impl MpegTsDemuxer {
                 if let Some(expected_cc) = self.video_cc {
                     if cc != expected_cc {
                         if (expected_cc.wrapping_sub(1) & 0x0F) == cc {
-                            // Duplicate TS packet per ISO/IEC 13818-1; ignore duplicate payload.
+                            // 按 ISO/IEC 13818-1 规范忽略重复 TS 分组。
                             return;
                         }
                         self.video_pes.mark_corrupted();
@@ -853,7 +853,7 @@ impl MpegTsDemuxer {
         if end < 12 {
             return;
         }
-        let entries = &payload[8..end - 4]; // exclude 4-byte CRC32
+        let entries = &payload[8..end - 4]; // 跳过末尾 4 字节 CRC32
         for chunk in entries.chunks_exact(4) {
             let program_num = u16::from_be_bytes([chunk[0], chunk[1]]);
             let pid = (u16::from(chunk[2] & 0x1F) << 8) | u16::from(chunk[3]);
@@ -885,7 +885,7 @@ impl MpegTsDemuxer {
         }
         let prog_info_len = (usize::from(payload[10] & 0x0F) << 8) | usize::from(payload[11]);
         let mut pos = 12 + prog_info_len;
-        let streams_end = end.saturating_sub(4); // exclude 4-byte CRC32
+        let streams_end = end.saturating_sub(4); // 跳过末尾 4 字节 CRC32
 
         while pos + 5 <= streams_end {
             let stream_type = payload[pos];
@@ -996,7 +996,7 @@ impl MpegTsDemuxer {
                 return None;
             }
             if !has_idr_slice && (has_non_idr_slice || any_keyframe) {
-                // Parameter-set-only (SPS/PPS) or P/B-slice PES packets are only keyframes if an IDR slice is present.
+                // 仅含参数集（SPS/PPS）或 P/B 帧的 PES 包不算关键帧，必须包含 IDR 切片。
                 any_keyframe = false;
             }
             Some(DemuxedMediaFrame::Video {
@@ -1051,10 +1051,10 @@ mod tests {
         pkt[1] = (if pusi { 0x40 } else { 0x00 }) | ((pid >> 8) as u8 & 0x1F);
         pkt[2] = (pid & 0xFF) as u8;
         if payload.len() >= 184 {
-            pkt[3] = 0x10 | (cc & 0x0F); // payload only
+            pkt[3] = 0x10 | (cc & 0x0F); // 仅含载荷
             pkt[4..].copy_from_slice(&payload[..184]);
         } else {
-            pkt[3] = 0x30 | (cc & 0x0F); // adaptation field + payload
+            pkt[3] = 0x30 | (cc & 0x0F); // 适配域 + 载荷
             let stuff_total = 184 - payload.len();
             let af_len = stuff_total - 1;
             pkt[4] = af_len as u8;
@@ -1095,7 +1095,7 @@ mod tests {
     fn mpeg_ts_demuxer_parses_pat_pmt_and_reassembles_h264_and_aac_pes() {
         let mut demux = MpegTsDemuxer::new();
 
-        // 1. PAT: program 1 -> PMT PID 0x0100
+        // 1. PAT：节目 1 -> PMT PID 0x0100
         let pat_section = [
             0x00, // pointer_field
             0x00, 0xB0, 0x0D, // table_id=0, section_length=13
@@ -1105,7 +1105,7 @@ mod tests {
         ];
         let pat_pkt = build_ts_packet(0x0000, true, 0, &pat_section);
 
-        // 2. PMT: video PID 0x0101 (0x1B = H.264), audio PID 0x0102 (0x0F = AAC)
+        // 2. PMT：视频 PID 0x0101 (0x1B = H.264)，音频 PID 0x0102 (0x0F = AAC)
         let pmt_section = [
             0x00, // pointer_field
             0x02, 0xB0, 0x17, // table_id=2, section_length=23
@@ -1118,7 +1118,7 @@ mod tests {
         ];
         let pmt_pkt = build_ts_packet(0x0100, true, 0, &pmt_section);
 
-        // 3. Video PES: SPS (0x67) + PPS (0x68) + IDR (0x65) at PTS = 90000 (1_000_000 us)
+        // 3. 视频 PES：SPS (0x67) + PPS (0x68) + IDR (0x65)，PTS = 90000 (1_000_000 us)
         let annex_b = [
             0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1F,
             0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
@@ -1127,12 +1127,12 @@ mod tests {
         let video_pes = build_pes_with_pts(0xE0, 90_000, &annex_b);
         let video_pkt = build_ts_packet(0x0101, true, 0, &video_pes);
 
-        // 4. Audio PES: ADTS AAC frame at PTS = 90000
+        // 4. 音频 PES：ADTS AAC 帧，PTS = 90000
         let adts_aac = [0xFF, 0xF9, 0x4C, 0x80, 0x01, 0x3F, 0xFC, 0xAA, 0xBB];
         let audio_pes = build_pes_with_pts(0xC0, 90_000, &adts_aac);
         let audio_pkt = build_ts_packet(0x0102, true, 0, &audio_pes);
 
-        // Pack all 4 TS packets into a single RTP packet (PT = 33)
+        // 将全部 4 个 TS 分组打入单个 RTP 包（PT = 33）
         let mut rtp = vec![0x80, RTP_PT_MP2T, 0x00, 0x01, 0, 1, 0x5F, 0x90, 0x12, 0x34, 0x56, 0x78];
         rtp.extend_from_slice(&pat_pkt);
         rtp.extend_from_slice(&pmt_pkt);
@@ -1179,7 +1179,7 @@ mod tests {
     fn mpeg_ts_demuxer_gates_p_frames_after_inter_frame_loss_and_prepends_cached_sps_pps() {
         let mut demux = MpegTsDemuxer::new();
 
-        // 1. Initial keyframe with SPS + PPS + IDR (cc = 0, rtp seq = 10)
+        // 1. 初始关键帧含 SPS + PPS + IDR（cc = 0, rtp seq = 10）
         let kf_annex_b = [
             0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1F,
             0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
@@ -1193,9 +1193,8 @@ mod tests {
         assert_eq!(out1.len(), 1);
         assert!(!demux.awaiting_keyframe());
 
-        // 2. Simulate P-frame #1 (rtp seq = 11, cc = 1) lost completely in transit.
-        //    P-frame #2 arrives (rtp seq = 12, cc = 2). Because P-frame #1 was lost,
-        //    P-frame #2's reference frame is missing and MUST be dropped to prevent artifacts.
+        // 2. 模拟 P 帧 #1（rtp seq = 11, cc = 1）在途中彻底丢失。
+        //    P 帧 #2 到达（rtp seq = 12, cc = 2）；因参考帧丢失，必须丢弃以防花屏。
         let p2_annex_b = [0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22, 0x33];
         let p2_pes = build_pes_with_pts(0xE0, 93_000, &p2_annex_b);
         let p2_ts = build_ts_packet(0x0101, true, 2, &p2_pes);
@@ -1205,8 +1204,8 @@ mod tests {
         assert!(out2.is_empty(), "P-frame after lost reference frame must be dropped");
         assert!(demux.awaiting_keyframe());
 
-        // 3. Recovery IDR keyframe arrives WITHOUT inline SPS/PPS (rtp seq = 13, cc = 3).
-        //    Demuxer must prepend cached SPS+PPS and clear awaiting_keyframe.
+        // 3. 恢复用的 IDR 关键帧到达且未内联 SPS/PPS（rtp seq = 13, cc = 3）。
+        //    解复用器必须前置拼接缓存的 SPS+PPS 并清除 awaiting_keyframe。
         let idr_only = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x99];
         let idr_pes = build_pes_with_pts(0xE0, 96_000, &idr_only);
         let idr_ts = build_ts_packet(0x0101, true, 3, &idr_pes);
@@ -1231,8 +1230,8 @@ mod tests {
     fn mpeg_ts_demuxer_reassembles_large_idr_pes_with_u16_wrapped_pes_length() {
         let mut demux = MpegTsDemuxer::new();
 
-        // Build a 70,000-byte IDR Annex-B frame (> 65,535 bytes so TSPacketizer sets
-        // PES_packet_length = 0 and RTPSender marks the final RTP packet with Marker = 1).
+        // 构造 70,000 字节的 IDR Annex-B 帧（超过 65,535 字节，因此 TSPacketizer 将
+        // PES_packet_length 设为 0，由 RTPSender 在末个 RTP 包置 Marker = 1）。
         let mut large_annex_b = vec![
             0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1F,
             0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,

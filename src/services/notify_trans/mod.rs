@@ -1,30 +1,32 @@
-//! `notifi_trans` MessageCenter topic — cross-device notification forwarding.
+//! `notifi_trans` MessageCenter 主题：跨设备通知流转服务。
 //!
-//! Mirrors `com.xiaomi.dist.notification.trans`:
-//! * Named dynamic topic `notifi_trans` published with
-//!   `MessageOptionsV3{dstDeviceList=[device], sendType}` and
-//!   `MessageDataV2{extendData=UTF-8 JSON}`.
-//! * Payload is a Gson `MessageEntity{className, methodName, data}`.
-//! * Server side (`NotifTransSvcMessage.handleOnServerSubscribe`) handles
-//!   `exc_key`, `handle`, `ack_key`, `un_sub`, `sub`, `query`; `post`
-//!   (`noti_post`) delivers a `NotificationMessage`.
-//! * Replies:
-//!   - `sub_callback` / `un_sub_callback` / `query_callback`:
-//!     `methodName="result"`, `data={code, result:[…]}`.
-//!   - `key_callback` success: `methodName="success"`,
-//!     `data={result:{encryptionKey, encryptionNumber}}`; failure:
-//!     `methodName="error"`, `data={code, error}`.
-//!   - `handle`, `ack_key` and `trans` are fire-and-forget.
+//! 对齐 `com.xiaomi.dist.notification.trans`：
+//! * 通过 `MessageOptionsV3{dstDeviceList=[device], sendType}` 与
+//!   `MessageDataV2{extendData=UTF-8 JSON}` 发布动态命名主题 `notifi_trans`。
+//! * 载荷为 Gson `MessageEntity{className, methodName, data}` JSON。
+//! * 服务端（`NotifTransSvcMessage.handleOnServerSubscribe`）处理
+//!   `exc_key`、`handle`、`ack_key`、`un_sub`、`sub`、`query`；`post`
+//!   （`noti_post`）投递 `NotificationMessage`。
+//! * 响应格式：
+//!   - `sub_callback` / `un_sub_callback` / `query_callback`：
+//!     `methodName="result"`，`data={code, result:[…]}`。
+//!   - `key_callback` 成功：`methodName="success"`，
+//!     `data={result:{encryptionKey, encryptionNumber}}`；失败：
+//!     `methodName="error"`，`data={code, error}`。
+//!   - `handle`、`ack_key` 与 `trans` 为单向消息，无回包。
 //!
-//! Key exchange (`exc_key` → `key_callback`) provisions a symmetric key that
-//! protects forwarded notification contents (`AesCrypto`: AES-256-GCM with
-//! 12-byte IV + ciphertext + 16-byte tag, Base64-encoded). Keys stay pending
-//! until confirmed by `ack_key` with matching `encryptionNumber`.
+//! 密钥协商（`exc_key` → `key_callback`）下发用于保护转发通知正文的对称密钥
+//! （`AesCrypto`：AES-256-GCM，格式为 Base64 编码的 12 字节 IV + 密文 + 16 字节 tag）。
+//! 密钥在收到匹配的 `encryptionNumber` 的 `ack_key` 确认前保持挂起状态。
 
 mod client;
 mod delivery;
 pub use client::{ClientPhase, ClientRouteGuard, ClientStatus};
 pub mod mipush_cloud;
+pub(crate) mod channel_adapter;
+pub(crate) mod rpc_handler;
+pub(crate) mod topic_handler;
+pub(crate) mod session_activity;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -34,18 +36,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::services::{service_mask, InterconnectService};
 
-/// MessageCenter topic name (`NotifTransConstants.TOPIC`).
+/// MessageCenter 主题名（对应 `NotifTransConstants.TOPIC`）。
 pub const TOPIC: &str = "notifi_trans";
 
-/// Result codes from `NotificationTransServiceImpl.java:30-37` and
-/// `SubscriptionManager.java:33-34`.
+/// 通知流转结果状态码（对应 `NotificationTransServiceImpl` 与 `SubscriptionManager`）。
 pub const RESULT_FAIL: i32 = 0;
 pub const RESULT_SUCCESS: i32 = 1;
 pub const CODE_SWITCH_OFF: i32 = -1;
 pub const CODE_NO_PERMISSION: i32 = -2;
 pub const CODE_NO_ENCRYPTION_KEY: i32 = -3;
 
-/// `NotifTransConstants` method/class/parameter names.
+/// `NotifTransConstants` 方法名、类名与参数名常量。
 pub mod constants {
     pub const METHOD_SUB: &str = "sub";
     pub const METHOD_UN_SUB: &str = "un_sub";
@@ -55,9 +56,9 @@ pub mod constants {
     pub const METHOD_EXC_KEY: &str = "exc_key";
     pub const METHOD_ACK_KEY: &str = "ack_key";
     pub const METHOD_RESULT: &str = "result";
-    /// `key_callback` success uses `methodName="success"`.
+    /// `key_callback` 成功时使用 `methodName="success"`。
     pub const METHOD_SUCCESS: &str = "success";
-    /// `key_callback` failure uses `methodName="error"`.
+    /// `key_callback` 失败时使用 `methodName="error"`。
     pub const METHOD_ERROR: &str = "error";
 
     pub const CLASS_TRANS: &str = "noti_trans";
@@ -74,7 +75,7 @@ pub mod constants {
     pub const PARAM_RESULT: &str = "result";
 }
 
-/// Gson `MessageEntity` — `@Expose` field names are the JSON keys.
+/// 对应 Gson `MessageEntity`（JSON 键名对齐 `@Expose` 字段名）。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MessageEntity {
     #[serde(rename = "className")]
@@ -110,9 +111,8 @@ impl MessageEntity {
         Ok(serde_json::from_slice(bytes)?)
     }
 
-    /// `getAppList`: `app_list` carries `SubscriptionAppInfo` objects
-    /// (`{packageName, firstInstallTime}`). Older senders may still send bare
-    /// package strings, which are accepted.
+    /// 读取 `app_list` 列表：包含 `SubscriptionAppInfo` 对象（`{packageName, firstInstallTime}`），
+    /// 同时兼容旧发送端直接传入包名字符串的格式。
     pub fn app_list(&self) -> Vec<SubscriptionAppInfo> {
         self.get(constants::PARAM_APP_LIST)
             .and_then(|value| value.as_array())
@@ -140,14 +140,14 @@ impl MessageEntity {
             .and_then(|value| i32::try_from(value).ok())
     }
 
-    /// `data.message` parsed as a `NotificationMessage`.
+    /// 将 `data.message` 解析为 [`NotificationMessage`]。
     pub fn notification(&self) -> Option<NotificationMessage> {
         self.get(constants::PARAM_MESSAGE)
             .and_then(|value| serde_json::from_value(value.clone()).ok())
     }
 }
 
-/// `DeviceSubInfo.SubscriptionAppInfo`.
+/// 订阅应用元数据（对应 `DeviceSubInfo.SubscriptionAppInfo`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionAppInfo {
     #[serde(rename = "packageName", default)]
@@ -156,7 +156,7 @@ pub struct SubscriptionAppInfo {
     pub first_install_time: i64,
 }
 
-/// `SubscriptionResult` — per-app reply inside `sub_callback.result`.
+/// `sub_callback.result` 中的单应用订阅结果（对应 `SubscriptionResult`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionResult {
     #[serde(rename = "appInfo")]
@@ -167,7 +167,7 @@ pub struct SubscriptionResult {
     pub reason: String,
 }
 
-/// `EncryptionInfo` — `key_callback` success payload.
+/// `key_callback` 成功响应中的加密密钥信息（对应 `EncryptionInfo`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptionInfo {
     #[serde(rename = "encryptionKey")]
@@ -176,7 +176,7 @@ pub struct EncryptionInfo {
     pub encryption_number: i32,
 }
 
-/// `NotificationMessage` — payload of `trans` / `handle`.
+/// `trans` / `handle` 投递的跨设备通知载荷（对应 `NotificationMessage`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationMessage {
     #[serde(default)]
@@ -208,8 +208,7 @@ pub struct NotificationMessage {
 }
 
 fn is_media_playback_category(category: &str) -> bool {
-    // Android Notification.CATEGORY_TRANSPORT identifies playback controls.
-    // Match the category, so other notifications from video/music apps pass.
+    // Android `Notification.CATEGORY_TRANSPORT` 标识媒体播控通知，按 category 精确过滤以放行音视频应用的其他普通通知。
     category.trim().eq_ignore_ascii_case("transport")
 }
 
@@ -219,20 +218,19 @@ impl NotificationMessage {
     }
 }
 
-/// Callback code `onResult` values observed in `NotifTransClient` and
-/// `NotificationTransServiceImpl`.
+/// 预留回调状态码模块（对应 `NotifTransClient` 与 `NotificationTransServiceImpl` 的 `onResult` 回调码）。
 pub mod result_code {
 }
 
-/// `com.xiaomi.dist.notification.trans.encryption.AesCrypto` — AES-256-GCM
-/// (`AES/GCM/NoPadding`, 12-byte random IV, 128-bit tag).
+/// 通知正文对称加解密（对应 `com.xiaomi.dist.notification.trans.encryption.AesCrypto`，
+/// 采用 `AES/GCM/NoPadding`、12 字节随机 IV 与 128 位认证标签）。
 pub struct AesCrypto;
 
 impl AesCrypto {
     pub const GCM_IV_LENGTH: usize = 12;
     pub const GCM_TAG_LENGTH: usize = 16;
 
-    /// `AesCrypto.aesGcmEncrypt`: returns `12-byte IV || ciphertext || 16-byte tag`.
+    /// 加密通知明文：返回 `12 字节 IV || 密文 || 16 字节 tag`（对应 `AesCrypto.aesGcmEncrypt`）。
 #[cfg(target_os = "linux")]
     pub fn aes_gcm_encrypt(plaintext: &[u8], key: &[u8; 32]) -> anyhow::Result<Vec<u8>> {
         use aes_gcm::{
@@ -254,7 +252,7 @@ impl AesCrypto {
         Ok(out)
     }
 
-    /// `AesCrypto.aesGcmDecrypt`: expects `12-byte IV || ciphertext || 16-byte tag` (`>= 28` bytes).
+    /// 解密通知载荷：期望格式为 `12 字节 IV || 密文 || 16 字节 tag`（不少于 28 字节，对应 `AesCrypto.aesGcmDecrypt`）。
     pub fn aes_gcm_decrypt(encrypted: &[u8], key: &[u8; 32]) -> anyhow::Result<Vec<u8>> {
         use aes_gcm::{
             aead::{Aead, KeyInit},
@@ -273,10 +271,9 @@ impl AesCrypto {
     }
 }
 
-/// HyperOS messages can mix plain metadata (for example the app title) with
-/// encrypted fields. The outer authenticated D2D session already protects the
-/// message. Only a field with an AES-GCM envelope is passed to field decryption;
-/// a present but invalid GCM envelope still fails closed.
+/// HyperOS 通知可能混合明文元数据（如应用标题）与加密字段，外层已认证 D2D 会话本身
+/// 已提供传输保护。仅对具备合法 AES-GCM 信封长度的 Base64 字段执行解密；格式看似
+/// 密文但校验失败时仍按 fail-closed 拒绝。
 fn decode_received_field(value: &str, key: &[u8; 32]) -> anyhow::Result<String> {
     use base64::Engine;
     let compact: String = value.chars().filter(|c| !c.is_ascii_whitespace()).collect();
@@ -289,8 +286,7 @@ fn decode_received_field(value: &str, key: &[u8; 32]) -> anyhow::Result<String> 
     Ok(value.to_owned())
 }
 
-/// Decode a 32-byte `encryptionKey` from Base64 (`EncryptionKeyManager.java:201`)
-/// with a 64-character hex fallback.
+/// 从 Base64（对应 `EncryptionKeyManager`）或 64 位十六进制回退格式解码 32 字节 `encryptionKey`。
 pub fn decode_encryption_key(encoded: &str) -> anyhow::Result<[u8; 32]> {
     use base64::Engine;
     let trimmed = encoded.trim();
@@ -307,19 +303,19 @@ pub fn decode_encryption_key(encoded: &str) -> anyhow::Result<[u8; 32]> {
     anyhow::bail!("encryptionKey is not a valid 32-byte Base64 or hex key")
 }
 
-/// Per-peer subscription state (`ISubscribeCallback` replies reflect it).
+/// 按对端设备维护的通知订阅与密钥状态。
 #[derive(Debug, Clone, Default)]
 struct PeerState {
     client: Option<client::ClientHandshake>,
-    /// Subscribed Android packages (`PARAM_APP_LIST`).
+    /// 已订阅的 Android 应用包名集合（对应 `PARAM_APP_LIST`）。
     apps: HashSet<String>,
-    /// Pending key issued by `exc_key`, awaiting `ack_key` confirmation.
+    /// `exc_key` 已下发、等待 `ack_key` 确认的挂起密钥。
     pending_key: Option<([u8; 32], i32)>,
-    /// Key established by `exc_key` and activated by `ack_key`.
+    /// 经 `exc_key` 协商并由 `ack_key` 激活的当前密钥。
     encryption_key: Option<[u8; 32]>,
     encryption_number: Option<i32>,
 }
-/// One persisted cross-device notification history item.
+/// 单条持久化的跨设备通知历史记录。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationHistoryItem {
     pub id: i64,
@@ -341,7 +337,7 @@ pub trait NotificationSink: Send + Sync {
     fn on_status(&self, _status: &ClientStatus) {}
 }
 
-/// `notifi_trans` service.
+/// `notifi_trans` 跨设备通知流转服务。
 pub struct NotifyTransService {
     peers: Mutex<HashMap<String, PeerState>>,
     sink: Mutex<Option<Arc<dyn NotificationSink>>>,
@@ -351,6 +347,8 @@ pub struct NotifyTransService {
     reported_statuses: Mutex<HashMap<String, ClientStatus>>,
     /// 跨设备通知流转有效开关（由运行时总开关与通知流转分项开关共同决定）。
     relay_enabled: std::sync::atomic::AtomicBool,
+    /// 账号切换后，旧会话的路由句柄不再影响同 ID 的新会话。
+    route_generation: std::sync::atomic::AtomicU64,
 }
 
 impl Default for NotifyTransService {
@@ -399,8 +397,7 @@ impl NotifyTransService {
         }
     }
 
-    /// Sessions and tests keep history in memory. Only the daemon owns the
-    /// persistent history, avoiding competing helper/daemon file writers.
+    /// 临时会话与测试仅在内存中保存历史；仅守护进程绑定持久化文件路径，避免多进程竞争写入。
     pub fn new() -> Self {
         Self {
             peers: Mutex::new(HashMap::new()),
@@ -410,6 +407,7 @@ impl NotifyTransService {
             recent: Mutex::new(delivery::ReplayCache::default()),
             reported_statuses: Mutex::new(HashMap::new()),
             relay_enabled: std::sync::atomic::AtomicBool::new(true),
+            route_generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -484,6 +482,15 @@ impl NotifyTransService {
         self.save_persisted_history(&guard);
     }
 
+    /// 账号切换时释放所有通知会话密钥与状态，不能供新账号复用。
+    pub(crate) fn clear_account_peers(&self) {
+        let mut peers = self.peers.lock().unwrap();
+        self.route_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        peers.clear();
+        drop(peers);
+        self.clear_reported_statuses();
+    }
+
     pub fn set_notification_sink(&self, sink: Arc<dyn NotificationSink>) {
         *self.sink.lock().unwrap() = Some(sink);
     }
@@ -552,8 +559,8 @@ impl NotifyTransService {
         drop(peers);
         mipush_cloud::persist_peer_encryption_key(&norm, key, number);
     }
-    /// Transport entry point: a successful key callback yields both ack and
-    /// subscribe, in that order. Failure callbacks never trigger a subscription.
+    /// 命名主题传输入口：成功收到 `key_callback` 时按顺序返回 `ack_key` 与 `sub` 报文；
+    /// 失败回调绝不触发订阅。
     pub fn handle_named_topic_packets(&self, peer_id: &str, payload: &[u8]) -> Vec<Vec<u8>> {
         if !self.is_relay_enabled() {
             return Vec::new();
@@ -568,15 +575,13 @@ impl NotifyTransService {
         }
     }
 
-    /// Entity-level dispatch shared by the named-topic router and direct
-    /// `publish` calls.
+    /// 命名主题路由与直连 `publish` 共用的实体分派入口。
     pub fn handle_entity(&self, peer_id: &str, entity: &MessageEntity) -> Option<MessageEntity> {
         let normalized = client::peer_key(peer_id);
         let peer_id = normalized.as_str();
         match entity.class_name.as_str() {
             constants::CLASS_POST => {
-                // `handleOnNotificationPost`: only `trans` is meaningful, and
-                // the delivery is fire-and-forget.
+                // `handleOnNotificationPost`：仅 `trans` / `handle` 有效，投递均为单向无应答。
                 if entity.method_name == constants::METHOD_TRANS {
                     self.deliver(peer_id, entity);
                 } else if entity.method_name == constants::METHOD_HANDLE {
@@ -709,7 +714,7 @@ impl NotifyTransService {
                     Some(reply)
                 }
                 constants::METHOD_ACK_KEY => {
-                    // `ackEncryptionKey`: activate the pending key if `enc_number` matches.
+                    // `ackEncryptionKey`：仅当 `enc_number` 与挂起密钥编号匹配时才激活密钥。
                     let number = entity.enc_number();
                     let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
                     let matched = peers
@@ -741,8 +746,7 @@ impl NotifyTransService {
                 }
             },
             other => {
-                // Callback classes sent by the peer are consumed by its
-                // client; a server-side receive is unexpected.
+                // 对端发来的回调类消息本应由发起方客户端消费，服务端收到属异常情形。
                 tracing::debug!(%peer_id, class = other, "ignoring non-request notifi_trans class");
                 None
             }
@@ -775,8 +779,7 @@ impl NotifyTransService {
     }
 
 
-    /// Builds the initial client handshake packets (`exc_key` + default `sub`)
-    /// sent when a PC connects to a phone's `notifi_trans` topic.
+    /// 构造 PC 连接手机 `notifi_trans` 主题时默认订阅的应用列表。
     pub fn default_subscription_app_list() -> Vec<serde_json::Value> {
         let default_packages = [
             "com.android.incallui",
@@ -790,6 +793,8 @@ impl NotifyTransService {
             "com.coolapk.market",
             "com.xingin.xhs",
             "com.eg.android.AlipayGphone",
+            "com.sankuai.meituan",
+            "com.taobao.taobao",
             "tv.danmaku.bili",
         ];
         default_packages
@@ -803,7 +808,7 @@ impl NotifyTransService {
         query.encode()
     }
 
-    /// Builds `notificationTrans.exchangeEncryptionKey(local_device_id, callback)` JSON-RPC 2.0 request.
+    /// 构造 `notificationTrans.exchangeEncryptionKey(local_device_id, callback)` JSON-RPC 2.0 请求。
     pub fn build_jsonrpc_exchange_key(local_device_id: &str) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
             "jsonrpc": "2.0",
@@ -821,7 +826,7 @@ impl NotifyTransService {
         .unwrap_or_default()
     }
 
-    /// Builds `notificationTrans.ackEncryptionKey(local_device_id, enc_number)` JSON-RPC 2.0 request.
+    /// 构造 `notificationTrans.ackEncryptionKey(local_device_id, enc_number)` JSON-RPC 2.0 请求。
     pub fn build_jsonrpc_ack_key(local_device_id: &str, enc_number: i32) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
             "jsonrpc": "2.0",
@@ -832,7 +837,7 @@ impl NotifyTransService {
         .unwrap_or_default()
     }
 
-    /// Builds `notificationTrans.subscribe(local_device_id, app_list, callback, "sub_remote")` JSON-RPC 2.0 request.
+    /// 构造 `notificationTrans.subscribe(local_device_id, app_list, callback, "sub_remote")` JSON-RPC 2.0 请求。
     pub fn build_jsonrpc_subscribe(local_device_id: &str) -> Vec<u8> {
         let app_list = Self::default_subscription_app_list();
         serde_json::to_vec(&serde_json::json!({
@@ -874,8 +879,7 @@ fn random_encryption_key() -> [u8; 32] {
 }
 
 fn next_encryption_number() -> i32 {
-    // Xiaomi uses a `SecureRandom` number; a monotonic counter gives the same
-    // "fresh key generation" semantics (the key itself is random).
+    // 上游使用 `SecureRandom` 生成密钥编号；此处用单调计数器提供同等“每次握手生成新编号”语义（密钥本身仍随机生成）。
     use std::sync::atomic::{AtomicI32, Ordering};
     static COUNTER: AtomicI32 = AtomicI32::new(1);
     COUNTER.fetch_add(1, Ordering::Relaxed)

@@ -1,6 +1,6 @@
 # gpui-pre-windows 交叉编译补丁
 
-本目录是 `gpui-pre-windows`（crates.io `0.3.11`）的本地补丁副本，通过
+本目录是 `gpui-pre-windows`（crates.io `0.3.14`）的本地补丁副本，通过
 workspace 根 `Cargo.toml` 的 `[patch.crates-io]` 接管该依赖。
 
 ## 为什么存在
@@ -15,7 +15,7 @@ Windows 目标时 build.rs 的着色器步骤被整体跳过，但 crate 源码�
 - `build.rs`：非 Windows 宿主机时改为写出 `shaders_bytes.rs`（内容为
   `include!("src/shaders_bytes.generated.rs")`）；Windows 宿主机仍走上游
   fxc.exe 编译路径，行为不变。
-- `src/shaders_bytes.generated.rs`：预生成的 18 个着色器常量
+- `src/shaders_bytes.generated.rs`：预生成的 16 个着色器常量
   （`*_VERTEX_BYTES` / `*_FRAGMENT_BYTES`），由仓库脚本
   `scripts/gen_gpui_shaders.sh` 用 Wine 包装的 `fxc.exe`
   （`GPUI_FXC_PATH`，见 `~/.local/opt/winsdk-bin/fxc`）生成。

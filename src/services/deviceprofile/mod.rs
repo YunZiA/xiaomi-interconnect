@@ -1,17 +1,14 @@
-//! Device profile sharing over `shared_channel` (ServiceType 128).
+//! 基于 `shared_channel` 的设备信息共享（`ServiceType = 128`）。
 //!
-//! Mirrors `com.milink.deviceprofile` from `com.milink.service`:
-//! * `SharedChannelReceiver` routes `EXTRA_SHARE_CHANNEL_DATA` to the profile
-//!   service; the first byte is the command
-//!   (`0x00` request / `0x01` response — `z9.a.f51992a`/`f51993b`).
-//! * Request: `[0x00, serviceType]`.
-//! * Response: `[0x01, serviceType, battery, chargingState]`; the battery
-//!   bytes are only present when `serviceType & 0x80` is set, which is true
-//!   for the only confirmed type, `DEVICE_INFO_SERVICE_TYPE = 128`
-//!   (`DeviceProfileManagerProxy.i`).
-//! * `RemoteDeviceInfo{devId, battery, chargingState, updateTime}` is cached
-//!   per peer; `InitialSync` gates callers until the first sync completes or
-//!   its timeout elapses (`api/InitialSync.java`).
+//! 对齐 `com.milink.service` 中的 `com.milink.deviceprofile`：
+//! * `SharedChannelReceiver` 将 `EXTRA_SHARE_CHANNEL_DATA` 路由给 profile 服务，
+//!   首字节为命令字（`0x00` 请求 / `0x01` 响应，对应 `z9.a.f51992a` / `f51993b`）。
+//! * 请求格式：`[0x00, serviceType]`。
+//! * 响应格式：`[0x01, serviceType, battery, chargingState]`；仅当 `serviceType & 0x80`
+//!   置位时才携带电量与充电状态字节（目前已确认的类型仅 `DEVICE_INFO_SERVICE_TYPE = 128`，
+//!   对应 `DeviceProfileManagerProxy.i`）。
+//! * 按对端缓存 `RemoteDeviceInfo{devId, battery, chargingState, updateTime}`；
+//!   `InitialSync` 门控会记录首次同步完成状态。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
@@ -19,18 +16,18 @@ use std::sync::{Arc, Condvar, Mutex};
 use crate::services::shared_channel::router::SharedChannelHandler;
 use crate::services::{service_mask, InterconnectService};
 
-/// `Constants.ServiceType.DEVICE_INFO_SERVICE_TYPE`.
+/// 对应 `Constants.ServiceType.DEVICE_INFO_SERVICE_TYPE`。
 pub const DEVICE_INFO_SERVICE_TYPE: u8 = 128;
 
-/// `Constants.Code` results.
+/// 预留状态码模块（对应 `Constants.Code`）。
 pub mod code {
 }
 
-/// Command bytes (`z9.a`).
+/// 命令字节（对应 `z9.a`）。
 pub const CMD_REQUEST: u8 = 0;
 pub const CMD_RESPONSE: u8 = 1;
 
-/// `api/RemoteDeviceInfo`.
+/// 对端设备信息快照（对应 `api/RemoteDeviceInfo`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemoteDeviceInfo {
     pub dev_id: String,
@@ -45,12 +42,12 @@ impl RemoteDeviceInfo {
     }
 }
 
-/// One deviceprofile shared-channel frame.
+/// 单帧 deviceprofile 共享通道报文。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceProfilePacket {
-    /// `[0x00, serviceType]`.
+    /// `[0x00, serviceType]` 请求帧。
     Request { service_type: u8 },
-    /// `[0x01, serviceType, battery, chargingState]`.
+    /// `[0x01, serviceType, battery, chargingState]` 响应帧。
     Response {
         service_type: u8,
         battery: Option<u8>,
@@ -144,10 +141,10 @@ impl DeviceProfilePacket {
     }
 }
 
-/// Host hook reporting the local battery: `(percentage, charging_state)`.
+/// 宿主注入的本机电量提供钩子：返回 `(百分比, 充电状态)`。
 pub type BatteryProvider = Arc<dyn Fn() -> Option<(u8, u8)> + Send + Sync>;
 
-/// `api/InitialSync` — one-shot gate with timeout.
+/// 首次同步完成门控（对应 `api/InitialSync`）。
 #[derive(Debug)]
 struct InitialSyncGate {
     state: Mutex<InitialSyncState>,
@@ -181,7 +178,7 @@ impl InitialSyncGate {
     }
 }
 
-/// Device profile service.
+/// 设备信息共享服务。
 pub struct DeviceProfileService {
     battery: Mutex<Option<BatteryProvider>>,
     remote: Mutex<HashMap<String, RemoteDeviceInfo>>,
@@ -206,7 +203,7 @@ impl DeviceProfileService {
             .and_then(|provider| provider())
     }
 
-    /// `DeviceProfileManager.getRemoteDeviceInfo(devId)`.
+    /// 查询指定对端的缓存设备信息（对应 `DeviceProfileManager.getRemoteDeviceInfo(devId)`）。
     pub fn remote_device_info(&self, device_id: &str) -> Option<RemoteDeviceInfo> {
         self.remote.lock().unwrap().get(device_id).cloned()
     }
@@ -219,7 +216,7 @@ impl DeviceProfileService {
         self.initial_sync.is_done()
     }
 
-    /// Handle one inbound shared-channel payload for this business.
+    /// 处理来自 `shared_channel` 的单条入站设备信息载荷。
     pub fn handle_data(
         &self,
         device_id: &str,

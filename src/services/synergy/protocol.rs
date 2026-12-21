@@ -1,18 +1,17 @@
-//! Synergy cross-screen input sharing protocol and evdev/Android mapping.
+//! Synergy 跨屏键鼠协同协议模型与 evdev/Android 按键映射。
 //!
-//! Service: `com.xiaomi.mirror:synergy`
-//! Implements low-latency pointer motion, button clicks, key injection, and edge crossing RPC.
+//! 服务名：`com.xiaomi.mirror:synergy`，覆盖指针移动、按键点击、键盘注入与跨屏边缘切换。
 
 use prost::Message;
 
 
-/// Android KeyEvent action codes from <android/keycodes.h>.
+/// Android `KeyEvent` 动作码（来自 `<android/keycodes.h>`）。
 pub mod android_action {
     pub const ACTION_DOWN: i32 = 0;
     pub const ACTION_MULTIPLE: i32 = 2;
 }
 
-/// Common Android KeyEvent codes.
+/// 常用 Android `KeyEvent` 键码。
 pub mod android_keycode {
     pub const KEYCODE_HOME: i32 = 3;
     pub const KEYCODE_A: i32 = 29;
@@ -33,15 +32,15 @@ pub mod android_keycode {
     pub const KEYCODE_Z: i32 = 54;
     pub const KEYCODE_SPACE: i32 = 62;
     pub const KEYCODE_ENTER: i32 = 66;
-    pub const KEYCODE_DEL: i32 = 67; // Backspace
+    pub const KEYCODE_DEL: i32 = 67; // 退格键 Backspace
     pub const KEYCODE_ESCAPE: i32 = 111;
-    pub const KEYCODE_FORWARD_DEL: i32 = 112; // Delete
+    pub const KEYCODE_FORWARD_DEL: i32 = 112; // 删除键 Delete
     pub const KEYCODE_CTRL_LEFT: i32 = 113;
     pub const KEYCODE_CAPS_LOCK: i32 = 115;
-    pub const KEYCODE_META_LEFT: i32 = 117; // Super/Windows key
+    pub const KEYCODE_META_LEFT: i32 = 117; // Super / Windows 键
 }
 
-/// Map Android `KeyEvent` code back to Linux evdev scan code.
+/// 将 Android `KeyEvent` 键码映射为 Linux evdev 扫描码（未收录键码返回 `0`）。
 pub fn android_to_evdev_keycode(android_code: i32) -> u16 {
     match android_code {
         android_keycode::KEYCODE_ESCAPE => 1,
@@ -76,7 +75,7 @@ pub fn android_to_evdev_keycode(android_code: i32) -> u16 {
     }
 }
 
-/// Pointer motion and button event packet for Synergy.
+/// Synergy 指针移动与鼠标按键事件报文。
 #[derive(Clone, PartialEq, Message)]
 pub struct SynergyPointerEvent {
     #[prost(int32, tag = "1")]
@@ -84,22 +83,22 @@ pub struct SynergyPointerEvent {
     #[prost(int32, tag = "2")]
     pub dy: i32,
     #[prost(float, tag = "3")]
-    pub abs_x_normalized: f32, // [0.0, 1.0]
+    pub abs_x_normalized: f32, // 归一化范围 [0.0, 1.0]
     #[prost(float, tag = "4")]
-    pub abs_y_normalized: f32, // [0.0, 1.0]
+    pub abs_y_normalized: f32, // 归一化范围 [0.0, 1.0]
     #[prost(int32, tag = "5")]
-    pub buttons_mask: i32, // 1=Left, 2=Right, 4=Middle
+    pub buttons_mask: i32, // 按键位掩码：1=左键，2=右键，4=中键
     #[prost(float, tag = "6")]
     pub wheel_delta: f32,
 }
 
-/// Keyboard key event packet for Synergy.
+/// Synergy 键盘按键事件报文。
 #[derive(Clone, PartialEq, Message)]
 pub struct SynergyKeyEvent {
     #[prost(int32, tag = "1")]
     pub android_keycode: i32,
     #[prost(int32, tag = "2")]
-    pub action: i32, // 0=down, 1=up
+    pub action: i32, // 0=按下，1=抬起
     #[prost(int32, tag = "3")]
     pub meta_state: i32,
 }
@@ -121,13 +120,11 @@ impl SynergyPointerEvent {
 impl SynergyKeyEvent {
 }
 
-/// Host-side input injection for cross-screen control.
+/// 宿主侧跨屏输入注入服务。
 ///
-/// Xiaomi's Android synergy path is a Binder service
-/// (`SynergyController`/`MiuiSynergySdk`) with no LAN wire format in the
-/// decompiled APK, so this type is *not* an `InterconnectService`: it decodes
-/// the host API's pointer/key events into `/dev/uinput`. A future real synergy
-/// transport can feed these same events.
+/// 小米 Android 端的 synergy 通路为 Binder 服务（`SynergyController` / `MiuiSynergySdk`），
+/// 反编译 APK 中未见对应局域网线缆格式，因此本类型不实现 `InterconnectService`：
+/// 目前仅将宿主 API 传入的指针与按键事件注入 `/dev/uinput`，后续若接入真实传输层可直接复用。
 pub struct SynergyService {
     input: std::sync::RwLock<Option<crate::platform::uinput::VirtualInputDevice>>,
 }
@@ -157,17 +154,17 @@ impl SynergyService {
         }
     }
 
-    /// Inject a pointer event decoded from the host API.
+    /// 将从宿主 API 解码的指针事件注入虚拟输入设备。
     pub fn handle_pointer(&self, event: &SynergyPointerEvent) {
         self.inject_pointer(event);
     }
 
-    /// Inject a key event decoded from the host API.
+    /// 将从宿主 API 解码的按键事件注入虚拟输入设备。
     pub fn handle_key(&self, event: &SynergyKeyEvent) {
         self.inject_key(event);
     }
 
-    /// Whether `/dev/uinput` was available at start-up.
+    /// 启动时是否成功打开并创建 `/dev/uinput` 虚拟输入设备。
     pub fn has_input_device(&self) -> bool {
         self.input.read().unwrap().is_some()
     }

@@ -1,0 +1,305 @@
+//! 出站命令、定向队列与最近应用查询。
+
+use super::*;
+
+impl MirrorCastChannelService {
+    /// 将 `MirrorCastMessage` 入队到通用出站队列。
+    pub fn queue_message(&self, message: &MirrorCastMessage) -> Vec<u8> {
+        let encoded = message.encode();
+        self.outbound.lock().unwrap().push_back(encoded.clone());
+        encoded
+    }
+
+    /// 通过 `com.xiaomi.mirror:cast` 发送 `ProtocolV1.TYPE_REMOTE_BROADCAST (38)`，
+    /// 以手机端 `SYSTEM_UID (1000)` 唤醒 `com.milink.service/com.xiaomi.dist.file.service.SystemSettingReceiver`
+    /// 并启用 `NotifyService`。
+    pub fn queue_enable_dist_file_broadcast(&self) {
+        #[derive(Clone, PartialEq, Message)]
+        struct ProtoAndroidComponentName {
+            #[prost(string, tag = "1")]
+            package_name: String,
+            #[prost(string, tag = "2")]
+            class_name: String,
+        }
+        #[derive(Clone, PartialEq, Message)]
+        struct ProtoAndroidIntent {
+            #[prost(string, tag = "1")]
+            action: String,
+            #[prost(string, tag = "5")]
+            package_name: String,
+            #[prost(message, optional, tag = "6")]
+            component: Option<ProtoAndroidComponentName>,
+        }
+        #[derive(Clone, PartialEq, Message)]
+        struct ProtoRemoteBroadcast {
+            #[prost(string, tag = "1")]
+            sender: String,
+            #[prost(message, optional, tag = "2")]
+            intent: Option<ProtoAndroidIntent>,
+        }
+        let pb = ProtoRemoteBroadcast {
+            sender: "com.milink.service".to_string(),
+            intent: Some(ProtoAndroidIntent {
+                action: "com.milink.service.connectivity.SHARE_FILE_STATE_CHANGED_ON".to_string(),
+                package_name: "com.milink.service".to_string(),
+                component: Some(ProtoAndroidComponentName {
+                    package_name: "com.milink.service".to_string(),
+                    class_name: "com.xiaomi.dist.file.service.SystemSettingReceiver".to_string(),
+                }),
+            }),
+        };
+        let _ = self.queue_message(&MirrorCastMessage::Raw {
+            msg_type: 38,
+            payload: pb.encode_to_vec(),
+        });
+    }
+
+    /// 将 `MirrorCastMessage` 入队到指定设备（`peer_id` 或对端 IP）的专属出站队列。
+    pub fn queue_message_for(&self, target: &str, message: &MirrorCastMessage) -> Vec<u8> {
+        let trimmed = Self::strip_port(target);
+        if trimmed.is_empty() {
+            return self.queue_message(message);
+        }
+        let encoded = message.encode();
+        self.outbound_by_peer
+            .lock()
+            .unwrap()
+            .entry(
+                self.canonical_peer_for_target(trimmed)
+                    .unwrap_or_else(|| trimmed.to_string()),
+            )
+            .or_default()
+            .push_back(encoded.clone());
+        encoded
+    }
+
+    /// 入队实时指针拖拽产生的单指 `ACTION_MOVE (2)` 事件；若目标设备出站队列末尾仍滞留有尚未发出的
+    /// 同屏同指 `ACTION_MOVE` 帧，则直接覆盖为最新坐标，避免传输抖动时积压过期拖拽轨迹导致跟手延迟。
+    pub fn queue_coalesced_finger_move_for(
+        &self,
+        target: &str,
+        screen_id: u32,
+        x: i32,
+        y: i32,
+        pointer_id: i32,
+    ) -> Vec<u8> {
+        let msg = MirrorCastMessage::Finger(ProtoFinger {
+            session_id: 0,
+            screen_id,
+            action: 2,
+            coords: vec![FingerCoord { x, y, pointer_id }],
+            x_precision: 1.0,
+            y_precision: 1.0,
+            pointer_count: 1,
+        });
+        let encoded = msg.encode();
+        let can_replace = |prev: &[u8]| -> bool {
+            prev.first() == Some(&msg_type::FINGER)
+                && matches!(
+                    MirrorCastMessage::decode(prev),
+                    Ok(MirrorCastMessage::Finger(ref f))
+                        if f.action == 2
+                            && f.screen_id == screen_id
+                            && f.coords.len() == 1
+                            && f.coords[0].pointer_id == pointer_id
+                )
+        };
+        let trimmed = Self::strip_port(target);
+        if trimmed.is_empty() {
+            let mut q = self.outbound.lock().unwrap();
+            if let Some(last) = q.back_mut() {
+                if can_replace(last) {
+                    *last = encoded.clone();
+                    return encoded;
+                }
+            }
+            q.push_back(encoded.clone());
+            return encoded;
+        }
+        let mut by_peer = self.outbound_by_peer.lock().unwrap();
+        let q = by_peer
+            .entry(
+                self.canonical_peer_for_target(trimmed)
+                    .unwrap_or_else(|| trimmed.to_string()),
+            )
+            .or_default();
+        if let Some(last) = q.back_mut() {
+            if can_replace(last) {
+                *last = encoded.clone();
+                return encoded;
+            }
+        }
+        q.push_back(encoded.clone());
+        encoded
+    }
+
+    /// 仅取出指定设备的定向帧；全局消息由宿主按已注册通道广播。
+    pub fn drain_targeted_outbound_for(&self, peer_id: &str) -> Vec<Vec<u8>> {
+        let keys = self.candidate_keys_for(peer_id);
+        let mut out = Vec::new();
+        if !keys.is_empty() {
+            let mut by_peer = self.outbound_by_peer.lock().unwrap();
+            let matched_map_keys: Vec<String> = by_peer
+                .keys()
+                .filter(|map_k| {
+                    keys.iter().any(|k| {
+                        map_k.eq_ignore_ascii_case(k)
+                            || crate::continuity::netbus::peer::canonical_peer_key(map_k)
+                                == crate::continuity::netbus::peer::canonical_peer_key(k)
+                    })
+                })
+                .cloned()
+                .collect();
+            for mk in matched_map_keys {
+                if let Some(mut q) = by_peer.remove(&mk) {
+                    out.extend(q.drain(..));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn drain_broadcast_outbound(&self) -> Vec<Vec<u8>> {
+        self.outbound.lock().unwrap().drain(..).collect()
+    }
+
+    pub(crate) fn requeue_broadcast_outbound(&self, packets: Vec<Vec<u8>>) {
+        let mut queue = self.outbound.lock().unwrap();
+        for packet in packets.into_iter().rev() {
+            queue.push_front(packet);
+        }
+    }
+
+    pub(crate) fn requeue_targeted_outbound_for(&self, peer_id: &str, packets: Vec<Vec<u8>>) {
+        if packets.is_empty() { return; }
+        let peer = self.canonical_peer_for_target(peer_id)
+            .unwrap_or_else(|| crate::continuity::netbus::peer::canonical_peer_key(peer_id));
+        let mut queues = self.outbound_by_peer.lock().unwrap();
+        let queue = queues.entry(peer).or_default();
+        for packet in packets.into_iter().rev() {
+            queue.push_front(packet);
+        }
+    }
+
+    /// 兼容未接入宿主邮箱的通道，只有无多设备歧义时才消费全局消息。
+    pub fn drain_outbound_for(&self, peer_id: &str) -> Vec<Vec<u8>> {
+        let mut out = self.drain_targeted_outbound_for(peer_id);
+        let keys = self.candidate_keys_for(peer_id);
+        let single_or_empty = self.sessions.read().unwrap().len() <= 1 || keys.is_empty();
+        if single_or_empty {
+            out.extend(self.drain_broadcast_outbound());
+        }
+        out
+    }
+
+    /// 取出全部待发送的 `MessageConvert` 帧（供单会话或测试使用）。
+    pub fn drain_outbound(&self) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = self.outbound.lock().unwrap().drain(..).collect();
+        let mut by_peer = self.outbound_by_peer.lock().unwrap();
+        for (_, mut q) in by_peer.drain() {
+            out.extend(q.drain(..));
+        }
+        out
+    }
+
+    /// 构造并入队 `com.xiaomi.mirror:cast` 连接建立时的两条初始化消息（对应 Mac `LiveScreenConnectionSession.connected(to:)`）：
+    /// 1. `ProtoScreenAction` (`openMirrorScrren`: `session_id = now_ms`, `action = OPEN_MIRROR_SCREEN(4)`)
+    /// 2. `ProtoTrust` (`queryPhoneAuthStatus`: `statusAction { authFeatures: [1] }`)
+    pub fn queue_initiate_mirror(&self, session_id: u64) -> Vec<Vec<u8>> {
+        let effective_session_id = if session_id <= 1 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(1)
+        } else {
+            session_id
+        };
+        let open_mirror = MirrorCastMessage::ScreenAction(ProtoScreenAction::open_mirror_screen(
+            effective_session_id,
+            0,
+            0,
+            0,
+        ));
+        let trust_query = MirrorCastMessage::Trust(ProtoTrust::query_phone_auth_status());
+        let frames = vec![open_mirror.encode(), trust_query.encode()];
+        let mut q = self.outbound.lock().unwrap();
+        for f in &frames {
+            q.push_back(f.clone());
+        }
+        frames
+    }
+
+    /// 入队 `ProtoRecentApps` 查询请求（`type = 72`，`action = 1`），对应 `-[HCRecentApps queryRecentAppsWithDevice:]`。
+    pub fn queue_query_recent_apps(&self) -> Vec<u8> {
+        self.queue_message(&MirrorCastMessage::RecentApps(ProtoRecentApps::request()))
+    }
+
+    /// 向指定设备入队 `ProtoRecentApps` 查询请求。
+    pub fn queue_query_recent_apps_for(&self, target: &str) -> Vec<u8> {
+        self.queue_message_for(
+            target,
+            &MirrorCastMessage::RecentApps(ProtoRecentApps::request()),
+        )
+    }
+
+    /// 入队 `OPEN_OUTBOUND_APP` 请求，在桌面独立副屏窗口中拉起指定手机应用。
+    pub fn queue_open_recent_app(&self, session_id: u64, package_name: &str) -> Vec<u8> {
+        let msg = MirrorCastMessage::ScreenAction(ProtoScreenAction::open_outbound_app(
+            session_id,
+            package_name,
+            self.default_sink_width,
+            self.default_sink_height,
+            self.default_sink_density,
+        ));
+        self.queue_message(&msg)
+    }
+
+    /// 向指定设备入队 `OPEN_OUTBOUND_APP` 请求。
+    pub fn queue_open_recent_app_for(
+        &self,
+        target: &str,
+        session_id: u64,
+        package_name: &str,
+    ) -> Vec<u8> {
+        let msg = MirrorCastMessage::ScreenAction(ProtoScreenAction::open_outbound_app(
+            session_id,
+            package_name,
+            self.default_sink_width,
+            self.default_sink_height,
+            self.default_sink_density,
+        ));
+        self.queue_message_for(target, &msg)
+    }
+    /// 返回指定对端 `peer_id` 最近一次缓存的手机最近应用列表；忽略大小写匹配，若 `peer_id` 为空则返回首个非空会话结果。
+    pub fn recent_apps(&self, peer_id: &str) -> Vec<RecentAppEntry> {
+        let sessions = self.sessions.read().unwrap();
+        if let Some(s) = sessions.get(peer_id) {
+            return s.recent_apps.clone();
+        }
+        if !peer_id.is_empty() {
+            if let Some((_, s)) = sessions
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(peer_id))
+            {
+                return s.recent_apps.clone();
+            }
+        }
+        sessions
+            .values()
+            .find(|s| !s.recent_apps.is_empty())
+            .map(|s| s.recent_apps.clone())
+            .unwrap_or_default()
+    }
+
+    /// 返回所有会话缓存的 `(peer_id, RecentAppEntry)` 列表，供 UI 快照聚合展示。
+    pub fn all_recent_apps(&self) -> Vec<(String, RecentAppEntry)> {
+        let sessions = self.sessions.read().unwrap();
+        let mut out = Vec::new();
+        for (peer_id, session) in sessions.iter() {
+            for app in &session.recent_apps {
+                out.push((peer_id.clone(), app.clone()));
+            }
+        }
+        out
+    }
+}

@@ -1,6 +1,6 @@
 use gpui::{
     App, BoxShadow, ClickEvent, Div, ElementId, InteractiveElement, ParentElement, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, point, prelude::*, px, rgba,
+    StatefulInteractiveElement, Styled, Window, div, point, prelude::*, px,
 };
 
 use super::tokens::{FONT_MD, row_divider_color};
@@ -29,7 +29,7 @@ fn switch_track(checked: bool, palette: ThemePalette) -> Div {
                 .rounded_full()
                 .bg(gpui::white())
                 .shadow(vec![BoxShadow {
-                    color: rgba(0x00000026).into(),
+                    color: palette.shadow_md,
                     blur_radius: px(3.0),
                     spread_radius: px(0.0),
                     offset: point(px(0.0), px(1.0)),

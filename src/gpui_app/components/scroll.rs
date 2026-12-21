@@ -6,9 +6,10 @@ use std::ops::Range;
 
 use gpui::{
     App, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollHandle, Stateful,
-    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, div, point, px, rgba,
+    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, div, point, px,
     uniform_list,
 };
+use crate::gpui_app::theme::{ThemePalette, current_theme_mode};
 
 thread_local! {
     static SCROLL_HANDLES: RefCell<BTreeMap<&'static str, ScrollHandle>> =
@@ -92,8 +93,11 @@ fn render_scrollbar_track(id: &'static str, handle: ScrollHandle) -> Stateful<Di
                         point(bounds.origin.x + px(1.5), px(thumb_top)),
                         gpui::size(px(5.0), px(thumb_h)),
                     );
+                    let thumb_col =
+                        ThemePalette::resolve(current_theme_mode(), window.appearance())
+                            .scrollbar_thumb;
                     window.paint_quad(
-                        gpui::fill(thumb_bounds, rgba(0x8E8E936E)).corner_radii(px(2.5)),
+                        gpui::fill(thumb_bounds, thumb_col).corner_radii(px(2.5)),
                     );
                 },
             )

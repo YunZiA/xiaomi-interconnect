@@ -1,9 +1,7 @@
-//! Linux V4L2loopback virtual camera driver interface.
+//! Linux V4L2loopback 虚拟摄像头驱动接口。
 //!
-//! Provides:
-//! - Virtual video input device `/dev/videoX` creation & format configuration.
-//! - Ingestion of phone Camera2 YUV420P / NV12 video stream.
-//! - Seamless exposure to desktop video conferencing applications (OBS, Teams, etc.).
+//! 负责打开并配置 `/dev/videoX` 虚拟视频设备格式，写入手机 Camera2 的 YUV420P / NV12 视频帧，
+//! 供桌面视频会议应用（OBS、Teams 等）直接采集。
 
 use anyhow::{bail, Context, Result};
 use std::fs::{File, OpenOptions};
@@ -13,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
-/// Video frame format for virtual camera.
+/// 虚拟摄像头输出的视频像素格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CameraPixelFormat {
     Yuv420p,
@@ -21,7 +19,7 @@ pub enum CameraPixelFormat {
     Nv12,
 }
 
-/// Camera resolution and frame rate capability.
+/// 虚拟摄像头分辨率、帧率与设备节点配置。
 #[derive(Debug, Clone)]
 pub struct CameraConfig {
     pub width: u32,
@@ -43,18 +41,18 @@ impl Default for CameraConfig {
     }
 }
 
-/// Linux V4L2 virtual camera manager.
+/// Linux V4L2 虚拟摄像头管理器。
 pub struct V4l2VirtualCamera {
     config: CameraConfig,
     is_streaming: Arc<AtomicBool>,
-    /// Holds the open `/dev/videoX` descriptor for the lifetime of the sink.
+    /// 持有打开的 `/dev/videoX` 文件描述符，生命周期与当前节点实例绑定。
     device_file: Option<File>,
 }
 
 impl V4l2VirtualCamera {
-    /// Detect if a v4l2loopback virtual device exists on the system.
+    /// 检测系统中是否存在 `/dev/video*`（v4l2loopback）设备节点。
     pub fn is_v4l2loopback_available() -> bool {
-        // Look for any /dev/video* devices
+        // 扫描 `/dev/video*` 设备节点
         if let Ok(entries) = std::fs::read_dir("/dev") {
             for entry in entries.flatten() {
                 let name = entry.file_name();
@@ -75,10 +73,7 @@ impl V4l2VirtualCamera {
         u32::from_le_bytes(*bytes)
     }
 
-    /// Open and configure the V4L2 virtual camera node.
-    ///
-    /// This issues a real `VIDIOC_S_FMT` against the device so the negotiated
-    /// pixel format is visible to consumers (v4l2loopback or a real device).
+    /// 打开并配置 V4L2 虚拟摄像头节点；通过真实 `VIDIOC_S_FMT` ioctl 使消费端可见协商后的像素格式。
     pub fn open(config: CameraConfig) -> Result<Self> {
         if !Self::is_v4l2loopback_available() {
             bail!("No /dev/video* nodes detected; ensure v4l2loopback kernel module is loaded");
@@ -93,8 +88,7 @@ impl V4l2VirtualCamera {
                 config.device_node
             ))?;
 
-        // VIDIOC_S_FMT: struct v4l2_format { type; fmt.pix { width, height,
-        // pixelformat, field, bytesperline, sizeimage, colorspace } }
+        // `VIDIOC_S_FMT` 对应 `struct v4l2_format`（type + fmt.pix，含宽高、像素格式、步幅等）
         const VIDIOC_S_FMT: libc::c_ulong = 0xc0cc5605;
         const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
         const V4L2_FIELD_NONE: u32 = 1;
@@ -173,7 +167,7 @@ impl V4l2VirtualCamera {
         })
     }
 
-    /// Write decoded YUV frame into the virtual video device buffer.
+    /// 将解码后的 YUV 视频帧写入虚拟视频设备缓冲区。
     pub fn push_frame(&mut self, yuv_data: &[u8]) -> Result<()> {
         let expected_size = (self.config.width * self.config.height * 3 / 2) as usize;
         if yuv_data.len() < expected_size {

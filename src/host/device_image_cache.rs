@@ -1,27 +1,23 @@
-//! Xiaomi cloud device model image lookup and 30-day local disk cache.
+//! 小米云端设备型号外观图查询与 30 天本地磁盘缓存。
 //!
-//! When a Xiaomi phone/tablet connects or appears in the same-account device
-//! list, we query Xiaomi's model metadata endpoint:
-//! `https://api.device.xiaomi.net/modelinfos?models=["Xiaomi 15"]`
+//! 当小米手机/平板连接或出现在同账号设备列表中时，向小米型号元数据接口查询：
+//! `https://api.device.xiaomi.net/modelinfos?models=["<model>"]`
 //!
-//! - URL mappings are persisted in `<data_dir>/interconnect/interconnect-device-image-cache.json`
-//!   with a 30-day TTL (`720 * 60 * 60 * 1000` ms).
-//! - Downloaded PNG binaries are stored under `<data_dir>/Cache/Cache_Data/<16_hex>_0`
-//!   (plus a `.png` sibling for extension-sensitive image decoders) so subsequent
-//!   launches read directly from local cache without network requests.
+//! - URL 映射持久化于 `<data_dir>/interconnect/interconnect-device-image-cache.json`，有效期 30 天（`720 * 60 * 60 * 1000` ms）。
+//! - 下载的 PNG 图片存放在 `<data_dir>/Cache/Cache_Data/<16_hex>_0`（并生成 `.png` 副本以兼容对扩展名敏感的解码器），后续启动直接命中本地缓存。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub const MODELINFOS_API_URL: &str = "https://api.device.xiaomi.net/modelinfos";
-/// 30 days in milliseconds (`720 * 60 * 60 * 1000` ms).
+/// 30 天缓存有效期（毫秒，`720 * 60 * 60 * 1000`）。
 pub const DEVICE_IMAGE_CACHE_TTL_MS: i64 = 720 * 60 * 60 * 1000;
 const NEGATIVE_CACHE_COOLDOWN_MS: i64 = 10 * 60 * 1000;
 pub const CACHE_JSON_REL_PATH: &str = "interconnect/interconnect-device-image-cache.json";
@@ -83,16 +79,13 @@ fn default_ttl_ms() -> i64 {
     DEVICE_IMAGE_CACHE_TTL_MS
 }
 
-static MEMORY_CACHE: Mutex<BTreeMap<String, CachedDeviceModelEntry>> = Mutex::new(BTreeMap::new());
-static NEGATIVE_CACHE: Mutex<BTreeMap<String, i64>> = Mutex::new(BTreeMap::new());
-static IN_FLIGHT_MODELS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static DISK_CACHE_LOCK: Mutex<()> = Mutex::new(());
+static MEMORY_CACHE: Mutex<BTreeMap<(PathBuf, String), CachedDeviceModelEntry>> =
+    Mutex::new(BTreeMap::new());
+static NEGATIVE_CACHE: Mutex<BTreeMap<(PathBuf, String), i64>> = Mutex::new(BTreeMap::new());
+static IN_FLIGHT_MODELS: Mutex<BTreeSet<(PathBuf, String)>> = Mutex::new(BTreeSet::new());
 
-fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
-}
+use crate::host::clock::unix_ms_i64 as now_unix_ms;
 
 pub fn cache_json_path(data_dir: &Path) -> PathBuf {
     data_dir.join(CACHE_JSON_REL_PATH)
@@ -102,19 +95,12 @@ pub fn cache_data_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(CACHE_DATA_REL_DIR)
 }
 
-/// Computes the HyperConnect-style cache key `<16_hex_sha256>_0` for a CDN image URL.
+/// 为 CDN 图片 URL 计算 HyperConnect 风格的缓存键 `<16位十六进制_sha256>_0`。
 pub fn cache_key_for_url(url: &str) -> String {
     let digest = Sha256::digest(url.trim().as_bytes());
     format!(
         "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}_0",
-        digest[0],
-        digest[1],
-        digest[2],
-        digest[3],
-        digest[4],
-        digest[5],
-        digest[6],
-        digest[7]
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]
     )
 }
 
@@ -168,8 +154,7 @@ fn push_candidate(out: &mut Vec<String>, raw: &str) {
     }
 }
 
-/// Extracts ordered candidate model identifiers (e.g. `["Xiaomi 15"]`)
-/// from a device's reported `model_name`, `market_name`, and `device_name`.
+/// 从设备上报的 `model_name`、`market_name` 和 `device_name` 中提取按优先级排序的候选型号标识列表。
 pub fn candidate_models_for_device(
     model_name: &str,
     market_name: &str,
@@ -239,8 +224,7 @@ fn write_exact_canvas_lanczos_png(
         return false;
     }
 
-    // Premultiply RGB by Alpha before Lanczos3 convolution so transparent background
-    // pixels (0,0,0,0) never bleed dark fringes into the phone's titanium bezel.
+    // 在 Lanczos3 卷积前先做 Alpha 预乘，防止全透明背景像素 `(0,0,0,0)` 在机身钛金属边框处渗出黑边。
     for pixel in cropped.pixels_mut() {
         let a = u16::from(pixel[3]);
         pixel[0] = ((u16::from(pixel[0]) * a + 127) / 255) as u8;
@@ -262,7 +246,7 @@ fn write_exact_canvas_lanczos_png(
         image::imageops::FilterType::Lanczos3,
     );
 
-    // Un-premultiply back to straight RGBA for PNG storage.
+    // 还原为非预乘 RGBA 以便写入标准 PNG。
     for pixel in resized.pixels_mut() {
         let a = u16::from(pixel[3]);
         if a > 0 && a < 255 {
@@ -294,13 +278,8 @@ fn raw_cache_file_from_any_path(path: &Path) -> PathBuf {
     path.with_file_name(base)
 }
 
-/// Generates (or returns if already cached) a 1:1 pixel-exact PNG canvas of `canvas_w × canvas_h`
-/// using premultiplied Lanczos3 downsampling from the pristine raw CDN image `<cache_key>`.
-pub fn ensure_exact_canvas_png(
-    cached_or_raw_path: &Path,
-    canvas_w: u32,
-    canvas_h: u32,
-) -> PathBuf {
+/// 从原始 CDN 缓存图 `<cache_key>` 使用预乘 Lanczos3 下采样生成（或复用已缓存的）`canvas_w × canvas_h` 1:1 像素对齐 PNG 画布。
+pub fn ensure_exact_canvas_png(cached_or_raw_path: &Path, canvas_w: u32, canvas_h: u32) -> PathBuf {
     static CANVAS_MEM_CACHE: Mutex<BTreeMap<(PathBuf, u32, u32), PathBuf>> =
         Mutex::new(BTreeMap::new());
     let cache_key = (cached_or_raw_path.to_path_buf(), canvas_w, canvas_h);
@@ -337,12 +316,10 @@ pub fn ensure_exact_canvas_png(
     cached_or_raw_path.to_path_buf()
 }
 
-/// Generates (or returns if already cached) a 1:1 pixel-exact circular avatar PNG of `diameter_px × diameter_px`
-/// using Lanczos3 downsampling and an anti-aliased circular alpha mask so GPUI's 1-mip texture sampler
-/// renders a razor-sharp circular avatar with zero mipmap aliasing or square corners.
+/// 使用 Lanczos3 下采样与抗锯齿圆形 Alpha 遮罩生成（或复用已缓存的）`diameter_px × diameter_px` 圆形头像 PNG，
+/// 以确保 GPUI 单级 mipmap 采样器渲染边缘锐利且无锯齿或方角残留。
 pub fn ensure_circular_avatar_png(raw_avatar_path: &Path, diameter_px: u32) -> PathBuf {
-    static AVATAR_MEM_CACHE: Mutex<BTreeMap<(PathBuf, u32), PathBuf>> =
-        Mutex::new(BTreeMap::new());
+    static AVATAR_MEM_CACHE: Mutex<BTreeMap<(PathBuf, u32), PathBuf>> = Mutex::new(BTreeMap::new());
     let d = diameter_px.max(16);
     let cache_key = (raw_avatar_path.to_path_buf(), d);
     if let Ok(guard) = AVATAR_MEM_CACHE.lock() {
@@ -376,8 +353,7 @@ pub fn ensure_circular_avatar_png(raw_avatar_path: &Path, diameter_px: u32) -> P
     let x0 = (w - side) / 2;
     let y0 = (h - side) / 2;
     let cropped = image::imageops::crop_imm(&rgba, x0, y0, side, side).to_image();
-    let resized =
-        image::imageops::resize(&cropped, d, d, image::imageops::FilterType::Lanczos3);
+    let resized = image::imageops::resize(&cropped, d, d, image::imageops::FilterType::Lanczos3);
     let mut resized = image::imageops::unsharpen(&resized, 0.75, 2);
     let r = d as f32 * 0.5;
     for y in 0..d {
@@ -444,12 +420,11 @@ fn save_disk_cache(data_dir: &Path, cache: &DeviceImageCacheFile) {
         let _ = fs::create_dir_all(parent);
     }
     if let Ok(serialized) = serde_json::to_string_pretty(cache) {
-        let _ = fs::write(&path, serialized);
+        let _ = crate::host::atomic_file::write(&path, serialized.as_bytes());
     }
 }
 
-/// Checks memory and local disk cache (`interconnect-device-image-cache.json` + `Cache_Data`)
-/// without making any network requests.
+/// 仅检查内存与本地磁盘缓存（`interconnect-device-image-cache.json` 与 `Cache_Data`），不发起网络请求。
 pub fn lookup_cached_device_model(
     data_dir: &Path,
     model_name: &str,
@@ -464,7 +439,7 @@ pub fn lookup_cached_device_model(
 
     if let Ok(mem) = MEMORY_CACHE.lock() {
         for candidate in &candidates {
-            if let Some(entry) = mem.get(candidate) {
+            if let Some(entry) = mem.get(&(data_dir.to_path_buf(), candidate.clone())) {
                 if entry.is_valid_at(now_ms) {
                     return Some(entry.clone());
                 }
@@ -482,7 +457,7 @@ pub fn lookup_cached_device_model(
                 if let Some(usable_path) = ensure_png_alias(&raw_path, &png_path) {
                     entry.local_image_path = usable_path.to_string_lossy().into_owned();
                     if let Ok(mut mem) = MEMORY_CACHE.lock() {
-                        mem.insert(candidate.clone(), entry.clone());
+                        mem.insert((data_dir.to_path_buf(), candidate.clone()), entry.clone());
                     }
                     return Some(entry);
                 }
@@ -494,7 +469,7 @@ pub fn lookup_cached_device_model(
     None
 }
 
-/// Parses Xiaomi's `modelinfos` response payload and extracts `(model, model_code, market_name, device_type, list_url, list_off_url, detail_url, detail_off_url, full_url)`.
+/// 解析小米 `modelinfos` 响应载荷，提取 `(model, model_code, market_name, device_type, list_url, list_off_url, detail_url, detail_off_url, full_url)`。
 pub fn parse_modelinfos_response(
     body: &str,
     requested_models: &[String],
@@ -512,7 +487,7 @@ pub fn parse_modelinfos_response(
     let root: Value = serde_json::from_str(body.trim()).ok()?;
     let data = root.get("data")?.as_object()?;
 
-    let mut matched_obj: Option<(&str, & serde_json::Map<String, Value>)> = None;
+    let mut matched_obj: Option<(&str, &serde_json::Map<String, Value>)> = None;
     for req in requested_models {
         if let Some(obj) = data.get(req).and_then(Value::as_object) {
             matched_obj = Some((req.as_str(), obj));
@@ -621,90 +596,90 @@ fn fetch_and_cache_from_cloud(
     let data_dir_owned = data_dir.to_path_buf();
     let candidates_owned = candidates.to_vec();
 
-    let result = crate::runtime::async_rt::block_on(async move {
+    let result = crate::host::async_rt::block_on(async move {
         let client = crate::tls::client_builder()
             .timeout(Duration::from_secs(6))
             .build()?;
-            let resp = client
-                .get(MODELINFOS_API_URL)
-                .query(&[("models", models_json.as_str())])
-                .send()
-                .await?;
-            if !resp.status().is_success() {
+        let resp = client
+            .get(MODELINFOS_API_URL)
+            .query(&[("models", models_json.as_str())])
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        let body = resp.text().await?;
+        let Some((
+            model,
+            model_code,
+            market_name,
+            device_type,
+            list_image_url,
+            list_offline_image_url,
+            detail_image_url,
+            detail_offline_image_url,
+            full_image_url,
+        )) = parse_modelinfos_response(&body, &candidates_owned)
+        else {
+            return Ok(None);
+        };
+
+        let cache_key = cache_key_for_url(&list_image_url);
+        let cache_dir = cache_data_dir(&data_dir_owned);
+        fs::create_dir_all(&cache_dir)?;
+        let raw_file_path = cache_dir.join(&cache_key);
+        let png_file_path = cache_dir.join(format!("{cache_key}.png"));
+
+        if ensure_png_alias(&raw_file_path, &png_file_path).is_none() {
+            let img_resp = client.get(&list_image_url).send().await?;
+            if !img_resp.status().is_success() {
                 return Ok(None);
             }
-            let body = resp.text().await?;
-            let Some((
-                model,
-                model_code,
-                market_name,
-                device_type,
-                list_image_url,
-                list_offline_image_url,
-                detail_image_url,
-                detail_offline_image_url,
-                full_image_url,
-            )) = parse_modelinfos_response(&body, &candidates_owned)
-            else {
+            let bytes = img_resp.bytes().await?;
+            if bytes.is_empty() {
                 return Ok(None);
-            };
-
-            let cache_key = cache_key_for_url(&list_image_url);
-            let cache_dir = cache_data_dir(&data_dir_owned);
-            fs::create_dir_all(&cache_dir)?;
-            let raw_file_path = cache_dir.join(&cache_key);
-            let png_file_path = cache_dir.join(format!("{cache_key}.png"));
-
-            if ensure_png_alias(&raw_file_path, &png_file_path).is_none() {
-                let img_resp = client.get(&list_image_url).send().await?;
-                if !img_resp.status().is_success() {
-                    return Ok(None);
-                }
-                let bytes = img_resp.bytes().await?;
-                if bytes.is_empty() {
-                    return Ok(None);
-                }
-                fs::write(&raw_file_path, &bytes)?;
             }
+            fs::write(&raw_file_path, &bytes)?;
+        }
 
-            let usable_path = ensure_png_alias(&raw_file_path, &png_file_path)
-                .unwrap_or(raw_file_path);
-            let now_ms = now_unix_ms();
-            let entry = CachedDeviceModelEntry {
-                model,
-                model_code: model_code.clone(),
-                market_name: market_name.clone(),
-                device_type,
-                list_image_url,
-                list_offline_image_url,
-                detail_image_url,
-                detail_offline_image_url,
-                full_image_url,
-                cache_key,
-                local_image_path: usable_path.to_string_lossy().into_owned(),
-                updated_at_ms: now_ms,
-                expires_at_ms: now_ms + DEVICE_IMAGE_CACHE_TTL_MS,
-            };
+        let usable_path = ensure_png_alias(&raw_file_path, &png_file_path).unwrap_or(raw_file_path);
+        let now_ms = now_unix_ms();
+        let entry = CachedDeviceModelEntry {
+            model,
+            model_code: model_code.clone(),
+            market_name: market_name.clone(),
+            device_type,
+            list_image_url,
+            list_offline_image_url,
+            detail_image_url,
+            detail_offline_image_url,
+            full_image_url,
+            cache_key,
+            local_image_path: usable_path.to_string_lossy().into_owned(),
+            updated_at_ms: now_ms,
+            expires_at_ms: now_ms + DEVICE_IMAGE_CACHE_TTL_MS,
+        };
 
-            let mut disk = load_disk_cache(&data_dir_owned);
-            let mut keys_to_store = candidates_owned.clone();
-            if !model_code.is_empty() && !keys_to_store.contains(&model_code) {
-                keys_to_store.push(model_code);
-            }
-            if !market_name.is_empty() && !keys_to_store.contains(&market_name) {
-                keys_to_store.push(market_name);
-            }
-            for key in &keys_to_store {
-                disk.entries.insert(key.clone(), entry.clone());
-            }
-            save_disk_cache(&data_dir_owned, &disk);
+        let _disk_guard = DISK_CACHE_LOCK.lock().unwrap();
+        let mut disk = load_disk_cache(&data_dir_owned);
+        let mut keys_to_store = candidates_owned.clone();
+        if !model_code.is_empty() && !keys_to_store.contains(&model_code) {
+            keys_to_store.push(model_code);
+        }
+        if !market_name.is_empty() && !keys_to_store.contains(&market_name) {
+            keys_to_store.push(market_name);
+        }
+        for key in &keys_to_store {
+            disk.entries.insert(key.clone(), entry.clone());
+        }
+        save_disk_cache(&data_dir_owned, &disk);
 
-            if let Ok(mut mem) = MEMORY_CACHE.lock() {
-                for key in keys_to_store {
-                    mem.insert(key, entry.clone());
-                }
+        if let Ok(mut mem) = MEMORY_CACHE.lock() {
+            for key in keys_to_store {
+                mem.insert((data_dir_owned.clone(), key), entry.clone());
             }
-            Ok::<_, anyhow::Error>(Some(entry))
+        }
+        Ok::<_, anyhow::Error>(Some(entry))
     })
     .ok()
     .flatten();
@@ -713,20 +688,17 @@ fn fetch_and_cache_from_cloud(
         let now_ms = now_unix_ms();
         if let Ok(mut neg) = NEGATIVE_CACHE.lock() {
             for candidate in candidates {
-                neg.insert(candidate.clone(), now_ms);
+                neg.insert((data_dir.to_path_buf(), candidate.clone()), now_ms);
             }
         }
     }
     result
 }
 
-/// Resolves a device's model metadata and cached local image path.
+/// 解析设备的型号元数据与本地缓存图片路径。
 ///
-/// - Always checks the 30-day local cache (`interconnect-device-image-cache.json` + `Cache_Data`) first.
-/// - On cache miss:
-///   - If `blocking` is `true`, queries `https://api.device.xiaomi.net/modelinfos?models=[...]`,
-///     downloads the CDN PNG into `Cache/Cache_Data/<hash>_0`, persists the JSON mapping, and returns it.
-///   - If `blocking` is `false`, triggers a deduplicated background fetch so the caller never blocks.
+/// 优先查询 30 天本地缓存；未命中时，若 `blocking` 为 `true` 则同步请求云端接口并下载落盘，
+/// 若为 `false` 则触发去重后的后台拉取任务，避免阻塞调用方。
 pub fn resolve_or_fetch_device_model(
     data_dir: &Path,
     model_name: &str,
@@ -749,7 +721,7 @@ pub fn resolve_or_fetch_device_model(
         candidates
             .into_iter()
             .filter(|c| {
-                neg.get(c)
+                neg.get(&(data_dir.to_path_buf(), c.clone()))
                     .is_none_or(|ts| now_ms.saturating_sub(*ts) >= NEGATIVE_CACHE_COOLDOWN_MS)
             })
             .collect()
@@ -765,11 +737,14 @@ pub fn resolve_or_fetch_device_model(
     }
 
     let should_spawn = if let Ok(mut inflight) = IN_FLIGHT_MODELS.lock() {
-        if actionable.iter().any(|c| inflight.contains(c)) {
+        if actionable
+            .iter()
+            .any(|c| inflight.contains(&(data_dir.to_path_buf(), c.clone())))
+        {
             false
         } else {
             for c in &actionable {
-                inflight.insert(c.clone());
+                inflight.insert((data_dir.to_path_buf(), c.clone()));
             }
             true
         }
@@ -783,11 +758,10 @@ pub fn resolve_or_fetch_device_model(
             let _ = fetch_and_cache_from_cloud(&data_dir_owned, &actionable);
             if let Ok(mut inflight) = IN_FLIGHT_MODELS.lock() {
                 for c in &actionable {
-                    inflight.remove(c);
+                    inflight.remove(&(data_dir_owned.clone(), c.clone()));
                 }
             }
         });
     }
     None
 }
-

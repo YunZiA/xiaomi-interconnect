@@ -1,0 +1,329 @@
+//! 控制通道请求队列、授权回调与数据通道接收。
+
+use super::*;
+
+impl RemoteFileService {
+    pub fn enqueue_rpc(&self, raw_device_id: &str, packet: Vec<u8>) {
+        let device_id = canonical_peer_key(raw_device_id);
+        if device_id.is_empty() {
+            return;
+        }
+        let mut guard = self.outbound_rpc.lock().unwrap();
+        guard.entry(device_id).or_default().push_back(packet);
+    }
+
+    pub fn drain_outbound_rpc(&self, raw_device_id: &str) -> Vec<Vec<u8>> {
+        let device_id = canonical_peer_key(raw_device_id);
+        let mut guard = self.outbound_rpc.lock().unwrap();
+        guard
+            .get_mut(&device_id)
+            .map(|q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn requeue_outbound_rpc(&self, raw_device_id: &str, packets: Vec<Vec<u8>>) {
+        if packets.is_empty() { return; }
+        let device_id = canonical_peer_key(raw_device_id);
+        let mut guard = self.outbound_rpc.lock().unwrap();
+        let queue = guard.entry(device_id).or_default();
+        for packet in packets.into_iter().rev() {
+            queue.push_front(packet);
+        }
+    }
+
+    /// 构造控制通道刚建连时发送的前置 RPC（不依赖 `DistributedFileServer` 数据通道）：
+    /// `getPathInfo` 查询存储容量 + `init` 初始化 `FSServer`。
+    pub fn build_initial_control_rpcs(&self) -> Vec<Vec<u8>> {
+        let local_id = self.local_device_id();
+        vec![
+            build_rpc_get_path_info(self.next_request_id(), &local_id),
+            build_rpc_init(self.next_request_id(), &local_id),
+        ]
+    }
+
+    /// 构造请求手机生成并推送 MediaStore SQLite 快照的 `generateDb` RPC。
+    pub fn build_generate_db_rpc(&self) -> Vec<u8> {
+        let local_id = self.local_device_id();
+        build_rpc_generate_db(self.next_request_id(), &local_id)
+    }
+
+    /// 构造会话建连时的初始化握手序列：
+    /// 1. `getPathInfo` 获取 `/sdcard` 容量；
+    /// 2. `init` 请求拉起手机端 `IMiDfs` (`smbd`) 并获取 `SambaUserInfo`；
+    /// 3. `generateDb` 请求手机推送 MediaStore SQLite 数据库快照；
+    /// 4. `queryTypeDb(1..=5)` 请求手机推送图片/视频/文档/音频/压缩包分类清单。
+    pub fn build_session_bootstrap_rpcs(&self) -> Vec<Vec<u8>> {
+        let local_id = self.local_device_id();
+        vec![
+            build_rpc_get_path_info(self.next_request_id(), &local_id),
+            build_rpc_init(self.next_request_id(), &local_id),
+            build_rpc_generate_db(self.next_request_id(), &local_id),
+        ]
+    }
+    /// 处理 `com.milink.service:DistributedFile` 控制通道收到的 JSON-RPC 响应或反向回调。
+    /// 若收到手机发来的 `serverstatuslistener@1.*` 回调请求，返回必须立刻回发的 JSON-RPC `result: null` 应答帧。
+    pub fn handle_rpc_packet(&self, raw_device_id: &str, payload: &[u8]) -> Option<Vec<u8>> {
+        let device_id_owned = canonical_peer_key(raw_device_id);
+        let device_id = device_id_owned.as_str();
+        let val: Value = serde_json::from_slice(payload).ok()?;
+        // 1. 手机调用客户端注册的回调接口（带有 `method` 字段）
+        if let Some(method) = val.get("method").and_then(Value::as_str) {
+            let req_id = val.get("id").cloned().unwrap_or(Value::Null);
+            let params = val.get("params");
+            self.handle_server_callback(device_id, method, params);
+            if !req_id.is_null() {
+                return serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": Value::Null,
+                }))
+                .ok();
+            }
+            return None;
+        }
+
+        // 2. 手机返回 JSON-RPC error 响应
+        if let Some(err_val) = val.get("error") {
+            let code = err_val.get("code").and_then(Value::as_i64).unwrap_or(-1);
+            let msg = err_val
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("未知 RPC 错误");
+            warn!(%device_id, code, msg, "DistributedFile RPC 返回错误");
+            self.record_channel_error(device_id, format!("远程文件服务 RPC 错误 ({code}): {msg}"));
+            return None;
+        }
+
+        // 3. 手机对客户端请求的响应（带有 `result` 字段）
+        if let Some(result) = val.get("result") {
+            if let Ok(paths) = serde_json::from_value::<Vec<RemoteStoragePathInfo>>(result.clone())
+            {
+                if !paths.is_empty() {
+                    let _cache = self.cache_lock.lock().unwrap();
+                    let mut guard = self.devices.write().unwrap();
+                    let state = guard.entry(device_id.to_string()).or_insert_with(|| {
+                        RemoteDeviceFileState {
+                            device_id: device_id.to_string(),
+                            ..Default::default()
+                        }
+                    });
+                    state.storage_info = paths.clone();
+                    state.updated_at_ms = unix_ms_i64();
+                    info!(
+                        %device_id,
+                        volumes = state.storage_info.len(),
+                        "Updated remote storage PathInfo from DistributedFile RPC"
+                    );
+                    drop(guard);
+                    let cache_dir = &self.cache_dir;
+                    if std::fs::create_dir_all(&cache_dir).is_ok() {
+                        if let Ok(bytes) = serde_json::to_vec(&paths) {
+                            let _ = crate::host::atomic_file::write(
+                                &cache_dir.join(format!("storage_{device_id}.json")),
+                                &bytes,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn handle_server_callback(
+        &self,
+        device_id: &str,
+        method: &str,
+        params: Option<&Value>,
+    ) {
+        let short_method = method.rsplit('.').next().unwrap_or(method);
+        let arr = params.and_then(Value::as_array);
+        match short_method {
+            "onInitResult" => {
+                let code = arr
+                    .and_then(|a| a.get(1))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(-1);
+                let samba_val = arr.and_then(|a| a.get(2)).cloned().unwrap_or(Value::Null);
+                let samba_info: Option<RemoteSambaUserInfo> = serde_json::from_value(samba_val)
+                    .ok()
+                    .filter(|s: &RemoteSambaUserInfo| {
+                        !s.user_name.is_empty() && !s.password.is_empty()
+                    });
+                let mut peer_ip = String::new();
+                {
+                    let mut guard = self.devices.write().unwrap();
+                    let state = guard.entry(device_id.to_string()).or_insert_with(|| {
+                        RemoteDeviceFileState {
+                            device_id: device_id.to_string(),
+                            ..Default::default()
+                        }
+                    });
+                    if code == 0 && samba_info.is_some() {
+                        state.local_mount_path = None;
+                        state.auth_status = "authorized".to_string();
+                        state.samba_info = samba_info.clone();
+                        state.active_engine = Some(RemoteFileEngineKind::MiDfsSmb);
+                        state.last_error = None;
+                        peer_ip = state.peer_ip.clone();
+                    } else {
+                        state.local_mount_path = None;
+                        state.samba_info = None;
+                        // 若本次连接周期中 `onNotifyEvent` 已记录更具体原因（如 `authGuide` / `authReject`），保留该原因。
+                        let has_specific_notify_error = state.last_error.is_some()
+                            && matches!(
+                                state.auth_status.as_str(),
+                                "rejected" | "waiting_phone_confirm" | "error"
+                            );
+                        if !has_specific_notify_error {
+                            state.auth_status = format!("rejected({code})");
+                            state.last_error = Some(format!(
+                                "手机端 SMB 文件服务未就绪 (code={code})，已自动使用索引通道"
+                            ));
+                        }
+                        warn!(%device_id, code, auth_status = %state.auth_status, "DistributedFile onInitResult 返回非成功状态");
+                    }
+                    Self::recompute_engines(state);
+                    state.updated_at_ms = unix_ms_i64();
+                }
+                if let Some(info) = &samba_info {
+                    info!(
+                        %device_id,
+                        user = %info.user_name,
+                        port = info.effective_port(),
+                        share = %info.effective_share_name(),
+                        "Received MiDFS SambaUserInfo from phone!"
+                    );
+                    if !peer_ip.is_empty() {
+                        if let Ok(mount_path) = Self::try_mount_smb_native(&peer_ip, info) {
+                            let mut guard = self.devices.write().unwrap();
+                            if let Some(state) = guard.get_mut(device_id) {
+                                if state.peer_ip == peer_ip
+                                    && state.samba_info.as_ref() == Some(info)
+                                {
+                                    state.local_mount_path = Some(mount_path);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "onDiskConnect" => {
+                if let Some(paths_val) = arr.and_then(|a| a.get(1)) {
+                    if let Ok(paths) =
+                        serde_json::from_value::<Vec<RemoteStoragePathInfo>>(paths_val.clone())
+                    {
+                        let mut guard = self.devices.write().unwrap();
+                        if let Some(state) = guard.get_mut(device_id) {
+                            state.storage_info = paths;
+                            state.updated_at_ms = unix_ms_i64();
+                        }
+                    }
+                }
+            }
+            "onNotifyEvent" => {
+                let event = arr
+                    .and_then(|a| a.get(1))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                info!(%device_id, %event, "收到手机 DistributedFile onNotifyEvent 回调");
+                let mut guard = self.devices.write().unwrap();
+                let state =
+                    guard
+                        .entry(device_id.to_string())
+                        .or_insert_with(|| RemoteDeviceFileState {
+                            device_id: device_id.to_string(),
+                            ..Default::default()
+                        });
+                match event {
+                    "authing" => {
+                        state.auth_status = "waiting_phone_confirm".to_string();
+                        state.last_error =
+                            Some("手机端需要确认文件访问，请在手机上点击允许".to_string());
+                    }
+                    "authBind" | "authPcBind" | "authPcPin" => {
+                        state.auth_status = "waiting_phone_confirm".to_string();
+                        state.last_error =
+                            Some("手机端正在校验跨设备信任绑定，请按手机提示完成确认".to_string());
+                    }
+                    "authGuide" => {
+                        state.auth_status = "rejected".to_string();
+                        state.samba_info = None;
+                        state.last_error = Some(
+                            "请在手机「设置 → 更多连接 → 小米互联互通」中开启互联服务与隐私权限"
+                                .to_string(),
+                        );
+                        Self::recompute_engines(state);
+                    }
+                    "authReject" | "userReject" => {
+                        state.auth_status = "rejected".to_string();
+                        state.samba_info = None;
+                        state.last_error =
+                            Some("手机端拒绝了文件访问，请检查手机端互联权限设置".to_string());
+                        Self::recompute_engines(state);
+                    }
+                    "authFail" | "authFailPin" => {
+                        state.auth_status = "rejected".to_string();
+                        state.samba_info = None;
+                        state.last_error = Some("手机端跨设备信任校验失败，请重试连接".to_string());
+                        Self::recompute_engines(state);
+                    }
+                    "serverDead" => {
+                        state.samba_info = None;
+                        Self::recompute_engines(state);
+                    }
+                    _ => {}
+                }
+                state.updated_at_ms = unix_ms_i64();
+            }
+            _ => {
+                debug!(%device_id, %method, "Unhandled DistributedFile ServerStatusListener callback");
+            }
+        }
+    }
+
+    /// 处理 `com.milink.service:DistributedFileServer` 数据通道收到的文件包：
+    /// - `android_DB`：手机端推送的完整 MediaStore SQLite 数据库文件；
+    /// - `android_type_DB`：`MediaTools.cursor2Json` 生成的分类文件 JSON 数组；
+    /// - `search_result_type`：跨端搜索结果 JSON；
+    /// - `android_type_media_change`：实时文件增删通知 JSON 数组。
+    pub fn handle_data_channel_packet(
+        &self,
+        raw_device_id: &str,
+        tag_json: &str,
+        data: &[u8],
+    ) -> usize {
+        let device_id_owned = canonical_peer_key(raw_device_id);
+        let device_id = device_id_owned.as_str();
+        let tag_val: Value = serde_json::from_str(tag_json).unwrap_or(Value::Null);
+        let file_type = tag_val
+            .get("file_type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match file_type {
+            "android_DB" => self.ingest_sqlite_media_db(device_id, data).unwrap_or(0),
+            "android_type_DB" => {
+                let text = String::from_utf8_lossy(data);
+                self.ingest_type_db_json(device_id, &text).unwrap_or(0)
+            }
+            "search_result_type" => {
+                let text = String::from_utf8_lossy(data);
+                self.ingest_search_result_json(device_id, &text)
+                    .unwrap_or(0)
+            }
+            "android_type_media_change" => {
+                let text = String::from_utf8_lossy(data);
+                self.ingest_media_change_json(device_id, &text).unwrap_or(0)
+            }
+            _ => {
+                // 如果无 tag 但头部是 SQLite 格式 ("SQLite format 3\0")，按 SQLite 解析
+                if data.starts_with(b"SQLite format 3") {
+                    self.ingest_sqlite_media_db(device_id, data).unwrap_or(0)
+                } else {
+                    let text = String::from_utf8_lossy(data);
+                    self.ingest_type_db_json(device_id, &text).unwrap_or(0)
+                }
+            }
+        }
+    }
+}
