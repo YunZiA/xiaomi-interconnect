@@ -186,7 +186,7 @@ pub(super) fn realtime_outbound_manager_loop(
                     .as_millis() as i64;
                 for val in map.values() {
                     let updated_at = val.get("updated_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
-                    if now_ms.saturating_sub(updated_at) > 180_000 {
+                    if now_ms.saturating_sub(updated_at) > 86_400_000 {
                         continue;
                     }
                     if let (Some(did), Some(name), Some(ip), Some(port)) = (
@@ -381,28 +381,7 @@ pub(super) fn realtime_outbound_manager_loop(
                             Err(error) => emit_xiaomi_service_diagnostic(error.diagnostic_code()),
                         }
                     }
-                    if !any_ok {
-                        let endpoints_path =
-                            config.data_dir.join("xiaomi").join("ble-wlan-endpoints.json");
-                        if let Ok(bytes) = std::fs::read(&endpoints_path) {
-                            if let Ok(mut map) =
-                                serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(
-                                    &bytes,
-                                )
-                            {
-                                let id_upper = device_id_for_worker.to_ascii_uppercase();
-                                if let Some(entry) =
-                                    map.get_mut(&id_upper).and_then(|v| v.as_object_mut())
-                                {
-                                    entry.insert("ip".to_string(), serde_json::Value::String(String::new()));
-                                    entry.insert("kcp_port".to_string(), serde_json::Value::from(0));
-                                    if let Ok(out) = serde_json::to_vec(&map) {
-                                        let _ = std::fs::write(&endpoints_path, out);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let _ = any_ok;
                     if let Ok(mut active) = active_devices_for_worker.lock() {
                         active.remove(&device_id_for_worker);
                     }

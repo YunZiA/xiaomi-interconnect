@@ -505,30 +505,7 @@ impl Runtime {
                     devices.len()
                 };
                 if !event.connected {
-                    if let Ok(guard) = self.transport.discovery.lock() {
-                        if let Some(disc) = guard.as_ref() {
-                            disc.clear_device_wlan_endpoint(&id_upper);
-                        }
-                    }
-                    let endpoints_path =
-                        self.config.data_dir.join("xiaomi").join("ble-wlan-endpoints.json");
-                    if let Ok(bytes) = std::fs::read(&endpoints_path) {
-                        if let Ok(mut map) =
-                            serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(
-                                &bytes,
-                            )
-                        {
-                            if let Some(entry) =
-                                map.get_mut(&id_upper).and_then(|v| v.as_object_mut())
-                            {
-                                entry.insert("ip".to_string(), serde_json::Value::String(String::new()));
-                                entry.insert("kcp_port".to_string(), serde_json::Value::from(0));
-                                if let Ok(out) = serde_json::to_vec(&map) {
-                                    let _ = std::fs::write(&endpoints_path, out);
-                                }
-                            }
-                        }
-                    }
+                    tracing::debug!(%id_upper, "Xiaomi helper route disconnected; retaining cached WLAN endpoint for reconnect");
                 }
                 if active_devices == 0 {
                     self.transport

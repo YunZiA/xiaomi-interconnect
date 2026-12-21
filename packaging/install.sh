@@ -171,7 +171,7 @@ for candidate in \
     break
   fi
 done
-desktop_contents=$(render_desktop_entry "$templates/application.desktop.in" "$exec_path" "$bundled_icon" "$mishare_path")
+desktop_contents=$(render_desktop_entry "$templates/application.desktop.in" "$exec_path" "xiaomi-interconnect" "$mishare_path")
 write_atomic "$APP_DESKTOP" "$desktop_contents"$'\n'
 dbus_service_contents="[D-BUS Service]
 Name=com.xiaomi.interconnect
@@ -180,10 +180,30 @@ Exec=$(shell_exec "$exec_path")
 write_atomic "$DBUS_SERVICE" "$dbus_service_contents"
 rm -f -- "$LEGACY_APP_DESKTOP"
 
-mkdir -p "$ICON_CACHE_DIR"
-cp -f -- "$bundled_icon" "$icon_cache"
-mkdir -p "$DATA_HOME/icons/hicolor/512x512/apps"
+for size in 16 24 32 48 64 128 256 512; do
+  mkdir -p "$DATA_HOME/icons/hicolor/${size}x${size}/apps"
+done
+cp -f -- "$bundled_icon" "$DATA_HOME/icons/hicolor/256x256/apps/xiaomi-interconnect.png"
 cp -f -- "$bundled_icon" "$DATA_HOME/icons/hicolor/512x512/apps/xiaomi-interconnect.png"
+if command -v python3 >/dev/null 2>&1; then
+  python3 -c '
+from PIL import Image
+import os, sys
+src_p = sys.argv[1]
+base_d = sys.argv[2]
+try:
+    img = Image.open(src_p)
+    for s in [16, 24, 32, 48, 64, 128]:
+        d = os.path.join(base_d, f"{s}x{s}/apps")
+        os.makedirs(d, exist_ok=True)
+        img.resize((s, s), Image.Resampling.LANCZOS).save(os.path.join(d, "xiaomi-interconnect.png"))
+except Exception:
+    pass
+' "$bundled_icon" "$DATA_HOME/icons/hicolor" 2>/dev/null || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -f -t "$DATA_HOME/icons/hicolor" >/dev/null 2>&1 || true
+fi
 
 if [[ -f "$mishare_path" ]]; then
   mkdir -p "$HOME/.local/bin"
@@ -199,7 +219,7 @@ fi
 
 rm -f -- "$LEGACY_AUTOSTART_DESKTOP"
 if "$enable_autostart"; then
-  autostart_contents=$(render_desktop_entry "$templates/autostart.desktop.in" "$daemon_path" "$bundled_icon")
+  autostart_contents=$(render_desktop_entry "$templates/autostart.desktop.in" "$daemon_path" "xiaomi-interconnect")
   write_atomic "$AUTOSTART_DESKTOP" "$autostart_contents"$'\n'
 else
   rm -f -- "$AUTOSTART_DESKTOP"

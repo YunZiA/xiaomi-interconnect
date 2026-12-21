@@ -27,7 +27,7 @@ pub(super) fn make_physical_request(
             field7_unknown: 0,
             field8_unknown: String::new(),
             group_id: 0,
-            wifi_capabilities: Some(WifiCapabilites { value: 0x0000_1000 }),
+            wifi_capabilities: Some(WifiCapabilites { value: 0x0078_bcef }),
             field11_unknown: None,
             field12_unknown: None,
             field13_unknown: 0,
@@ -38,12 +38,20 @@ pub(super) fn make_physical_request(
         local_medium_type: WIFI_LAN1_MEDIUM_TYPE,
         conn_private_data: private_data.to_vec(),
         request_medium_group: WIFI_LAN_MEDIUM_GROUP,
-        network_infos: vec![NetworkInfo {
-            medium_type: WIFI_LAN1_MEDIUM_TYPE,
-            state: 0,
-            connected: true,
-            is_owner: Some(OptionalBool { value: false }),
-        }],
+        network_infos: vec![
+            NetworkInfo {
+                medium_type: WIFI_LAN1_MEDIUM_TYPE,
+                state: 0,
+                connected: true,
+                is_owner: Some(OptionalBool { value: false }),
+            },
+            NetworkInfo {
+                medium_type: 32,
+                state: 0,
+                connected: true,
+                is_owner: Some(OptionalBool { value: false }),
+            },
+        ],
         ext_options: Some(PhysConnExtOptions {
             exclusive_conn: Some(OptionalBool { value: false }),
         }),
@@ -187,12 +195,26 @@ pub(super) fn build_linux_trusted_device_info(
         config.device_name.chars().take(128).collect()
     };
     let same_account_credential = build_same_account_certificate_credential(identity)?;
+    let state_ver = 30000
+        + ((std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            % 2700) as u32);
+    let (wifi_mac, _) = crate::platform::wifi_p2p::local_wifi_mac_and_freq();
+    let bt_mac = crate::platform::wifi_p2p::local_bluetooth_mac();
+    let mut online_codes = std::collections::HashMap::new();
+    for medium in [256_u32, 128, 32, 16384, 2] {
+        online_codes.insert(medium, state_ver);
+    }
     Ok(TrustedDeviceInfoFrame {
         device_name,
-        device_type: 4,
+        device_type: 2,
         device_id: profile.device_id_short_hex(),
         device_id_short: profile.device_id_short_hex(),
-
+        br_mac: bt_mac.clone(),
+        wifi_mac,
+        softbus_features: 0xbfef,
         account_id,
         business_services: sync_frame::linux_pc_business_services(),
         adv_key: local_adv_key.to_vec(),
@@ -206,16 +228,19 @@ pub(super) fn build_linux_trusted_device_info(
         // a zero/reused state version can leave an older region cached forever.
         // A fresh positive int16-compatible value forces the native merge, which
         // then copies BuildRegion together with the rest of the device record.
-        state_version: current_lyra_state_version()? as u32,
+        state_version: state_ver,
+        mdns_online_code: state_ver,
+        online_codes,
         build_region: "cn".to_owned(),
         market_name: "Linux PC".to_owned(),
-        medium_types: WIFI_LAN_MEDIUM_GROUP,
+        medium_types: WIFI_LAN_MEDIUM_GROUP | 32 | 2,
         model_name: "Linux PC".to_owned(),
         wifi_switch: 1,
         wifi_connect_status: 1,
+        ble_switch: 1,
         lyra_switch: 1,
         os_version: std::env::consts::OS.to_owned(),
-        bond_ble_mac: String::new(),
+        bond_ble_mac: bt_mac,
         origin_account_id: identity.uid.clone(),
         // The phone's channel layer resolves the peer address from these
         // fields; without them its channel request fails with 15011

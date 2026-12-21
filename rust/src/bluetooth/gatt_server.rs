@@ -25,15 +25,30 @@ use super::constants::{
     MISHARE_GATT_CHAR_STATUS_UUID, MISHARE_GATT_SERVICE_UUID, XIAOMI_BLE_SERVICE_UUID,
     XIAOMI_BLE_SERVICE_UUID_FCC0,
 };
-use super::gatt_client::GattFrameReassembler;
+use super::gatt_client::{encode_fdaa_payload, GattFrameReassembler};
+use std::sync::atomic::{AtomicU16, Ordering};
+
 /// Active GATT Server handle serving the Xiaomi Continuity service.
 #[cfg(target_os = "linux")]
 pub struct GattServer {
     handle: Option<ApplicationHandle>,
+    outbound_notify_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
+    fcc0_seq: Arc<AtomicU16>,
 }
 
 #[cfg(target_os = "linux")]
 impl GattServer {
+    /// Reset the `0xFCC0` `0x55AA` message sequence counter to `0` at the start of a new
+    /// physical connection (`PhysConnSyncDeviceInfoRequestFrame`).
+    pub fn reset_notify_seq(&self) {
+        self.fcc0_seq.store(0, Ordering::SeqCst);
+    }
+
+    /// Send a raw `TransPacket` / `MiConnectFrame` payload to any subscribed phone over GATT Notify
+    /// (`0xFCC0` `0x55AA` fragments and `0xFDAA` fragments).
+    pub fn send_notify(&self, payload: &[u8]) {
+        let _ = self.outbound_notify_tx.send(payload.to_vec());
+    }
     /// Register the Xiaomi GATT application with BlueZ.
     pub async fn start(
         adapter: &Adapter,
@@ -43,7 +58,8 @@ impl GattServer {
         let fdaa_reassembler = Arc::new(Mutex::new(GattFrameReassembler::new()));
         let mishare_secret = Arc::new(p256::SecretKey::random(&mut rand::rngs::OsRng));
         let mishare_spki_b64 = Arc::new(build_spki_public_key_b64(&mishare_secret));
-
+        let (outbound_notify_tx, _) = tokio::sync::broadcast::channel::<Vec<u8>>(64);
+        let fcc0_seq = Arc::new(AtomicU16::new(0));
         let app = Application {
             services: vec![
                 // Service 0xFCC0 for HyperOS 4.0
@@ -63,10 +79,17 @@ impl GattServer {
                                         let tx = tx.clone();
                                         let reasm = Arc::clone(&reasm);
                                         Box::pin(async move {
+                                            let hdr_hex = hex::encode(&new_value[..new_value.len().min(8)]);
                                             let completed = {
                                                 let mut guard = reasm.lock().await;
                                                 guard.feed(&new_value)
                                             };
+                                            info!(
+                                                chunk_len = new_value.len(),
+                                                %hdr_hex,
+                                                completed_len = completed.as_ref().map(|v| v.len()).unwrap_or(0),
+                                                "Received 0xFCC0 GATT write chunk"
+                                            );
                                             if let Some(payload) = completed {
                                                 let _ = tx.send(payload).await;
                                             }
@@ -82,7 +105,45 @@ impl GattServer {
                             uuid: GATT_CHAR_FCC0_NOTIFY_UUID,
                             notify: Some(CharacteristicNotify {
                                 notify: true,
-                                method: CharacteristicNotifyMethod::Io,
+                                method: CharacteristicNotifyMethod::Fun(Box::new({
+                                    let notify_tx = outbound_notify_tx.clone();
+                                    let seq_gen = Arc::clone(&fcc0_seq);
+                                    move |mut notifier| {
+                                        let mut rx = notify_tx.subscribe();
+                                        let seq_gen = Arc::clone(&seq_gen);
+                                        seq_gen.store(0, Ordering::SeqCst);
+                                        Box::pin(async move {
+                                            while let Ok(payload) = rx.recv().await {
+                                                let seq = seq_gen.fetch_add(1, Ordering::SeqCst);
+                                                let chunks: Vec<&[u8]> = payload.chunks(400).collect();
+                                                let total = chunks.len();
+                                                for (idx, chunk) in chunks.into_iter().enumerate() {
+                                                    let mut flags = 0u8;
+                                                    if idx == 0 {
+                                                        flags |= 0x80;
+                                                    }
+                                                    if idx + 1 == total {
+                                                        flags |= 0x40;
+                                                    }
+                                                    let total_len = 8 + chunk.len();
+                                                    let mut buf = Vec::with_capacity(total_len);
+                                                    buf.push(0x55);
+                                                    buf.push(0xAA);
+                                                    buf.push(((total_len >> 4) & 0xFF) as u8);
+                                                    buf.push((((total_len & 0x0F) << 4) | 0x08) as u8);
+                                                    buf.push((seq >> 8) as u8);
+                                                    buf.push((seq & 0xFF) as u8);
+                                                    buf.push(idx as u8);
+                                                    buf.push(flags);
+                                                    buf.extend_from_slice(chunk);
+                                                    if notifier.notify(buf).await.is_err() {
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                        })
+                                    }
+                                })),
                                 ..Default::default()
                             }),
                             ..Default::default()
@@ -131,7 +192,22 @@ impl GattServer {
                             uuid: GATT_CHAR_NOTIFY_UUID,
                             notify: Some(CharacteristicNotify {
                                 notify: true,
-                                method: CharacteristicNotifyMethod::Io,
+                                method: CharacteristicNotifyMethod::Fun(Box::new({
+                                    let notify_tx = outbound_notify_tx.clone();
+                                    move |mut notifier| {
+                                        let mut rx = notify_tx.subscribe();
+                                        Box::pin(async move {
+                                            while let Ok(payload) = rx.recv().await {
+                                                let framed = encode_fdaa_payload(&payload);
+                                                for chunk in framed.chunks(400) {
+                                                    if notifier.notify(chunk.to_vec()).await.is_err() {
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                        })
+                                    }
+                                })),
                                 ..Default::default()
                             }),
                             ..Default::default()
@@ -171,10 +247,12 @@ impl GattServer {
                                     move |_req| {
                                         let spki_b64 = Arc::clone(&spki_b64);
                                         Box::pin(async move {
+                                            let (wifi_mac, wifi_freq) =
+                                                crate::platform::wifi_p2p::local_wifi_mac_and_freq();
                                             let status = serde_json::json!({
                                                 "state": 0,
-                                                "mac": "02:00:00:00:00:01",
-                                                "frequency": 5240,
+                                                "mac": wifi_mac,
+                                                "frequency": wifi_freq,
                                                 "port": crate::services::file_transfer::protocol::DEFAULT_FILE_TRANSFER_PORT,
                                                 "key": spki_b64.as_str(),
                                             });
@@ -234,10 +312,12 @@ impl GattServer {
                                     move |_req| {
                                         let spki_b64 = Arc::clone(&spki_b64);
                                         Box::pin(async move {
+                                            let (wifi_mac, wifi_freq) =
+                                                crate::platform::wifi_p2p::local_wifi_mac_and_freq();
                                             let status = serde_json::json!({
                                                 "state": 0,
-                                                "mac": "02:00:00:00:00:01",
-                                                "frequency": 5240,
+                                                "mac": wifi_mac,
+                                                "frequency": wifi_freq,
                                                 "port": crate::services::file_transfer::protocol::DEFAULT_FILE_TRANSFER_PORT,
                                                 "key": spki_b64.as_str(),
                                             });
@@ -301,6 +381,8 @@ impl GattServer {
 
         Ok(Self {
             handle: Some(handle),
+            outbound_notify_tx,
+            fcc0_seq,
         })
     }
 

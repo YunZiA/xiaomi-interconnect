@@ -311,6 +311,74 @@ impl Runtime {
                 );
                 service_api_success(serde_json::json!({ "ok": true }))
             }
+            "notify_trans.report" => {
+                let peer_id = request
+                    .params
+                    .get("peer_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("小米手机");
+                let msg = crate::services::notify_trans::NotificationMessage {
+                    package_name: request
+                        .params
+                        .get("package_name")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    category: request
+                        .params
+                        .get("category")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    title: request
+                        .params
+                        .get("title")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    content: request
+                        .params
+                        .get("content")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    verify_code: request
+                        .params
+                        .get("verify_code")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    device_name: request
+                        .params
+                        .get("device_name")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    timestamp: request
+                        .params
+                        .get("timestamp")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0),
+                    ..Default::default()
+                };
+                let item = self.plugin_host.notify_trans.record_notification(peer_id, &msg);
+                service_api_success(serde_json::json!({ "ok": true, "item": item }))
+            }
+            "notify_trans.history" => {
+                let list = self.plugin_host.notify_trans.list_history();
+                service_api_success(serde_json::json!({ "notifications": list }))
+            }
+            "notify_trans.delete" => {
+                let Some(id) = request.params.get("id").and_then(serde_json::Value::as_i64) else {
+                    return service_api_failure("invalid_params", "Notification id is required");
+                };
+                let deleted = self.plugin_host.notify_trans.delete_history_item(id);
+                service_api_success(serde_json::json!({ "deleted": deleted }))
+            }
+            "notify_trans.clear" => {
+                self.plugin_host.notify_trans.clear_history();
+                service_api_success(serde_json::json!({ "cleared": true }))
+            }
             "synergy.status" => {
                 // Host-side input injection only; the Android synergy path is
                 // Binder-based with no confirmed LAN protocol.
@@ -1328,6 +1396,7 @@ impl Runtime {
                 let mut snap = self.service_api_snapshot();
                 let history = self.daemon_history_records().unwrap_or_default();
                 let transfers = self.file_transfer.list_transfers();
+                let notifications = self.plugin_host.notify_trans.list_history();
                 let profiles: Vec<serde_json::Value> = self
                     .plugin_host
                     .deviceprofile
@@ -1362,6 +1431,7 @@ impl Runtime {
                     );
                     obj.insert("history".to_string(), serde_json::json!(history));
                     obj.insert("transfers".to_string(), serde_json::json!(transfers));
+                    obj.insert("notifications".to_string(), serde_json::json!(notifications));
                     obj.insert("device_profiles".to_string(), serde_json::json!(profiles));
                     obj.insert(
                         "ringfind_active".to_string(),

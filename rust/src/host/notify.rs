@@ -324,8 +324,8 @@ fn notify_args(summary: &str, body: &str) -> Vec<String> {
         "小米互联".to_owned(),
         "--icon".to_owned(),
         "xiaomi-interconnect".to_owned(),
-        "--hint".to_owned(),
-        "string:desktop-entry:com.xiaomi.interconnect".to_owned(),
+        "--urgency=critical".to_owned(),
+        "--expire-time=3500".to_owned(),
         summary.to_owned(),
         body.to_owned(),
     ]
@@ -350,8 +350,8 @@ mod tests {
                 "小米互联",
                 "--icon",
                 "xiaomi-interconnect",
-                "--hint",
-                "string:desktop-entry:com.xiaomi.interconnect",
+                "--urgency=critical",
+                "--expire-time=3500",
                 "收到图片",
                 "Xiaomi 13 · photo.png",
             ]

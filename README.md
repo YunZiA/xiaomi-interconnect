@@ -199,20 +199,31 @@ xiaomi-interconnect/
 
 ## 功能与协议支持状态
 
+### 已就绪并端到端可用
+
 | 模块 | 状态 | 说明 |
 | :--- | :---: | :--- |
-| **GPUI 原生桌面 UI** | ✅ | 主工作台、紧凑登录窗、设置中心、独立互传弹窗与提取式组件库 (`components.rs`) |
+| **GPUI 原生桌面 UI** | ✅ | 主工作台、紧凑登录窗、设置中心、独立互传弹窗与模块化组件库 (`components/`) |
 | **Xiaomi Account 登录与 2FA** | ✅ | Passport/STS 令牌签发、记住密码、二次验证 `wt` 冷却同步与在线重发 |
 | **设备证书注册与同账号信任** | ✅ | CSR 证书签发、X.509 链验证、AccountPair / TrustedAuth 与 D2D 密钥落盘 |
-| **mDNS 与 BLE 双模发现** | ✅ | `_lyra-mdns._udp.local.` 局域网发现 + `0xFDAA` / `0xFE95` 蓝牙广播解析 |
+| **mDNS 与 BLE 双模发现** | ✅ | `_lyra-mdns._udp.local.` 局域网发现 + `0xFCC0` / `0xFDAA` 蓝牙广播解析 |
 | **双向文本/HTML 剪贴板同步** | ✅ | WLAN `MessageCenter` 实时推送 + BLE GATT 加密剪贴板拉取/推送 |
 | **双向图片/文件剪贴板同步** | ✅ | 243 项 MIME 映射、`pcmanager:universalClipboard` Channel RPC 传输 |
-| **小米互传 (MiShare)** | ✅ | 拖拽/选文件隔空投送、手机投送接收、进度追踪与传输记录管理 |
-| **共享通道与设备状态同步** | ✅ | `shared_channel`、`deviceprofile`（屏幕亮灭状态同步）与 `ringfind`（双向响铃查找） |
-| **跨端通知流转与消息路由** | ✅ | `notifi_trans` 手机通知桌面弹窗、`miMessenger` 消息路由 |
+| **小米互传 (MiShare)** | ✅ | 拖拽/选文件隔空投送、手机投送接收、三级通道（KCP / Express TCP / BLE GATT）自适应与进度追踪 |
+| **共享通道与双向响铃查找** | ✅ | `shared_channel`、`deviceprofile`（屏幕亮灭状态同步）与 `ringfind`（双向响铃查找） |
+| **跨端通知流转 (`notifi_trans`)** | ✅ | 主动密钥协商 (`exc_key`/`ack_key`)、应用通知订阅 (`sub`)、AES-256-GCM 解密与桌面弹窗 |
 | **本地历史与生命周期管理** | ✅ | SQLite 持久化、收藏置顶、过期自动清理周期与仅本次运行模式 |
 
----
+### 暂不可用 / 仅协议桩（手机端宣告但 Linux 端未完整实现）
+
+| 能力名称 | 对应协议 / 服务 | 当前状态 | 未可用原因说明 |
+| :--- | :--- | :---: | :--- |
+| **应用接续** | `miHandoff` | ❌ | `services/handoff/` 仅实现 Protobuf 消息路由，默认挂载 `UnsupportedExecutor`，收到接续请求返回 `ERR_UNSUPPORTED (16)` |
+| **妙享投屏** | `cast` (`lyra_lan` / `miplay`) | ❌ | `services/mirror/` 仅包含会话状态机与 RTP 分片解析，未接入投屏窗口渲染后端（`CastError::NoSink`） |
+| **键鼠共享** | `synergy` | ❌ | `services/synergy/` 仅实现 Android KeyEvent 与 `/dev/uinput` 映射，未挂载到运行时会话路由或实现屏幕边缘穿越捕获 |
+| **跨端相机** | `cameraCommand` / `cameraPreviewService` | ❌ | `platform/v4l2_camera.rs` 仅封装 `v4l2loopback` 设备节点写入，未实现相机控制信令与视频流接收 |
+| **通话流转** | `relayPhoneCall` | ❌ | 仅识别静态 Topic ID `3` 与服务名映射，无通话信令与双向音频流路由实现 |
+| **网络协同** | `networkRelay` | ❌ | 仅包含服务名识别，Linux 端未实现热点自动开启或移动网络共享同步 |
 
 ## 协议研究与回归测试
 

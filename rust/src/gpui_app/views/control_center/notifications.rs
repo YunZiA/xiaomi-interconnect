@@ -101,31 +101,28 @@ impl InterconnectWorkspace {
                                     div()
                                         .text_size(px(14.5))
                                         .text_color(palette.text_primary)
-                                        .child("手机通知流转桌面弹窗"),
+                                        .child("接收手机流转通知"),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.0))
                                         .text_color(palette.text_secondary)
-                                        .child("已监听 notifi_trans 通道，可点击右侧按钮验证系统通知弹窗"),
+                                        .child("当连接的手机收到短信、验证码或应用通知时，自动流转至本机桌面弹窗并记录到「通知流转」页"),
                                 ),
                         )
                         .child(
                             ui_button(
-                                "ctrl-test-notify-btn",
-                                "发送测试通知",
+                                "ctrl-open-notify-history-btn",
+                                "查看通知历史",
                                 ButtonVariant::AccentTint,
                                 ButtonSize::Md,
                                 palette,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                crate::host::notify::phone_notification_received(
-                                    "手机通知流转测试",
-                                    "当手机推送跨端通知或短信时，将在电脑桌面右上角弹出此卡片",
-                                    "849201",
-                                    Some("小米手机"),
+                                this.select_sidebar_item(
+                                    crate::gpui_app::workspace::SidebarNavItem::Notifications,
+                                    cx,
                                 );
-                                this.show_toast("已发送桌面测试通知", cx);
                             })),
                         ),
                 ),

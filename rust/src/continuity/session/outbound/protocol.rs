@@ -174,17 +174,30 @@ pub(super) fn persist_outbound_adv_key(
 }
 
 pub(super) fn decode_authenticated_request(bytes: &[u8]) -> Result<LogiConnRequestFrame, AttemptFailure> {
+    let (req, _) = decode_authenticated_request_with_upgrade(bytes)?;
+    Ok(req)
+}
+
+pub(super) fn decode_authenticated_request_with_upgrade(
+    bytes: &[u8],
+) -> Result<
+    (
+        LogiConnRequestFrame,
+        Option<crate::continuity::wire::netbus_frame::LogiConnUpgradeFrame>,
+    ),
+    AttemptFailure,
+> {
     if let Ok(inner) = decode_logi_conn_inner_frame(bytes) {
         let Some(logi_conn_inner_frame::Frame::Request(request)) = inner.frame else {
             return Err(AttemptFailure::DecodeLogical);
         };
         validate_message_center_request(&request)?;
-        return Ok(request);
+        return Ok((request, inner.upgrade));
     }
 
     let request = LogiConnRequestFrame::decode(bytes).map_err(|_| AttemptFailure::DecodeLogical)?;
     validate_message_center_request(&request)?;
-    Ok(request)
+    Ok((request, None))
 }
 
 pub(super) fn connected_payload_destination(trans_data_type: u8, bytes: &[u8]) -> Result<u8, AttemptFailure> {

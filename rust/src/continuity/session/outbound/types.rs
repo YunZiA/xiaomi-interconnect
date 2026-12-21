@@ -495,12 +495,15 @@ pub(super) struct PostAuthState {
     pub(super) received_clipboard_texts: VecDeque<String>,
     pub(super) received_clipboard_fetches: VecDeque<ClipboardFetchTarget>,
     pub(super) realtime_capture: Option<RealtimeCaptureSession>,
+    pub(super) notify_sub_retry_at: Option<Instant>,
+    pub(super) notify_sub_retries_left: u8,
 }
 
 /// Human-readable metadata learned only after the physical/authenticated
 /// device-info exchanges. The certificate DID remains the source identity.
 #[derive(Clone, Default)]
 pub(super) struct RealtimePeerDisplayInfo {
+    pub(super) device_id: Option<String>,
     pub(super) device_name: Option<String>,
     pub(super) name_rank: u8,
     pub(super) device_type: Option<u32>,
@@ -508,11 +511,24 @@ pub(super) struct RealtimePeerDisplayInfo {
 
 impl RealtimePeerDisplayInfo {
     pub(super) fn update_from_physical(&mut self, device: &DeviceInfo) {
+        let trimmed = device.device_id.trim();
+        if !trimmed.is_empty() {
+            self.device_id = Some(trimmed.chars().take(8).collect());
+        }
         self.update_name(&device.device_name, 3);
         self.update_device_type(device.device_type);
     }
 
     pub(super) fn update_from_trusted(&mut self, device: &TrustedDeviceInfoFrame) {
+        let short = device.device_id_short.trim();
+        if !short.is_empty() {
+            self.device_id = Some(short.to_string());
+        } else {
+            let trimmed = device.device_id.trim();
+            if !trimmed.is_empty() {
+                self.device_id = Some(trimmed.chars().take(8).collect());
+            }
+        }
         self.update_name(&device.device_name, 4);
         self.update_name(&device.market_name, 2);
         self.update_name(&device.model_name, 1);
@@ -520,7 +536,6 @@ impl RealtimePeerDisplayInfo {
             self.update_device_type(device.device_type as u32);
         }
     }
-
     pub(super) fn update_name(&mut self, value: &str, rank: u8) {
         let Some(value) = sanitize_realtime_device_name(value) else {
             return;

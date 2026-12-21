@@ -282,14 +282,35 @@ impl MessageCenterRoute {
                             return Err(AttemptFailure::AdvKeyRejected(result));
                         }
                         Err(_) => {
-                            tracing::info!(
-                                len = body.len(),
-                                hex = %hex::encode(body),
-                                "Outbound MessageCenter received other Networking payload"
-                            );
-                            post_auth.other_networking_payloads_received = post_auth
-                                .other_networking_payloads_received
-                                .saturating_add(1);
+                            if let Ok(change) =
+                                crate::continuity::wire::sync_frame::parse_change_notify(body)
+                            {
+                                if let crate::continuity::wire::sync_frame::ParsedChangeNotification::DeviceInfo(device) = change {
+                                    peer_display.update_from_trusted(&device);
+                                    crate::continuity::session::ipc_bus::emit_xiaomi_service_device_metadata(
+                                        &device.device_id,
+                                        &device,
+                                    );
+                                    post_auth.remote_device_info_received = true;
+                                    if let Ok(advertised_key) =
+                                        <[u8; ADV_KEY_LEN]>::try_from(device.adv_key.as_slice())
+                                    {
+                                        post_auth.remote_adv_key.get_or_insert(advertised_key);
+                                        post_auth
+                                            .remote_adv_key_received_at
+                                            .get_or_insert_with(Instant::now);
+                                    }
+                                }
+                            } else {
+                                tracing::info!(
+                                    len = body.len(),
+                                    hex = %hex::encode(body),
+                                    "Outbound MessageCenter received other Networking payload"
+                                );
+                                post_auth.other_networking_payloads_received = post_auth
+                                    .other_networking_payloads_received
+                                    .saturating_add(1);
+                            }
                         }
                     }
                 }
@@ -374,6 +395,11 @@ impl MessageCenterRoute {
                 } else if let Ok(topic_data) =
                     crate::continuity::wire::sync_frame::parse_message_center_sync(body)
                 {
+                    tracing::info!(
+                        topic_len = topic_data.len(),
+                        topic_hex = %hex::encode(&topic_data),
+                        "Received non-clipboard MessageCenter sync frame"
+                    );
                     if let Ok(records) =
                         crate::services::clipboard::message_center::decode_topic_records(
                             &topic_data,
@@ -383,8 +409,19 @@ impl MessageCenterRoute {
                             .device_name
                             .as_deref()
                             .unwrap_or("xiaomi-peer");
+                        let dst_ids: Vec<String> = peer_display
+                            .device_id
+                            .iter()
+                            .cloned()
+                            .collect();
                         for rec in records {
                             if let crate::services::clipboard::message_center::TopicRecord::Dynamic(dyn_rec) = rec {
+                                tracing::info!(
+                                    topic = %dyn_rec.topic_name,
+                                    seq = dyn_rec.sequence,
+                                    utf8 = %String::from_utf8_lossy(&dyn_rec.extend_data),
+                                    "Received dynamic MessageCenter topic record"
+                                );
                                 for reply in crate::runtime::plugins::dispatch_plugin_payload(
                                     &dyn_rec.topic_name,
                                     peer_key,
@@ -395,7 +432,11 @@ impl MessageCenterRoute {
                                         topic_name: dyn_rec.topic_name.clone(),
                                         extend_data: reply,
                                     };
-                                    if let Ok(encoded_topic) = crate::services::clipboard::message_center::encode_dynamic_topic_message(&out_rec) {
+                                    if let Ok(encoded_topic) = crate::services::clipboard::message_center::encode_addressed_dynamic_topic_message(
+                                        &out_rec,
+                                        &local_device_info.device_id,
+                                        &dst_ids,
+                                    ) {
                                         if let Ok(sync_out) = crate::continuity::wire::sync_frame::build_message_center_sync(&encoded_topic) {
                                             let _ = self.send_connected_module(
                                                 session,
@@ -406,9 +447,79 @@ impl MessageCenterRoute {
                                         }
                                     }
                                 }
+                                if dyn_rec.topic_name == crate::services::notify_trans::TOPIC {
+                                    if let Ok(entity) = crate::services::notify_trans::MessageEntity::decode(&dyn_rec.extend_data) {
+                                        if entity.class_name == crate::services::notify_trans::constants::CLASS_KEY_CALLBACK {
+                                            if let Some(sub_pkt) = crate::services::notify_trans::NotifyTransService::build_client_init_packets().into_iter().nth(1) {
+                                                let sub_rec = crate::services::clipboard::message_center::DynamicTopicRecord {
+                                                    sequence: dyn_rec.sequence.wrapping_add(2) & 0x0f,
+                                                    topic_name: crate::services::notify_trans::TOPIC.to_string(),
+                                                    extend_data: sub_pkt,
+                                                };
+                                                if let Ok(encoded_topic) = crate::services::clipboard::message_center::encode_addressed_dynamic_topic_message(
+                                                    &sub_rec,
+                                                    &local_device_info.device_id,
+                                                    &dst_ids,
+                                                ) {
+                                                    if let Ok(sync_out) = crate::continuity::wire::sync_frame::build_message_center_sync(&encoded_topic) {
+                                                        let _ = self.send_connected_module(
+                                                            session,
+                                                            PayloadModule::MessageCenter,
+                                                            &sync_out,
+                                                            keys,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        } else if entity.class_name == crate::services::notify_trans::constants::CLASS_SUB_CALLBACK {
+                                            let code = entity.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+                                            if code == -2 {
+                                                if post_auth.notify_sub_retries_left > 0 {
+                                                    post_auth.notify_sub_retry_at = Some(Instant::now() + Duration::from_secs(3));
+                                                    tracing::info!(
+                                                        retries_left = post_auth.notify_sub_retries_left,
+                                                        "Phone returned code=-2 (waiting for notification permission dialog on phone); scheduling retry in 3s"
+                                                    );
+                                                }
+                                            } else if code == 1 {
+                                                if let Some(first_dst) = dst_ids.first() {
+                                                    crate::services::notify_trans::NotifyTransService::mark_device_type_migrated(first_dst);
+                                                }
+                                                post_auth.notify_sub_retry_at = None;
+                                                post_auth.notify_sub_retries_left = 0;
+                                                tracing::info!("Phone NotificationTrans subscription succeeded (code=1)!");
+                                                let query_rec = crate::services::clipboard::message_center::DynamicTopicRecord {
+                                                    sequence: dyn_rec.sequence.wrapping_add(1) & 0x0f,
+                                                    topic_name: crate::services::notify_trans::TOPIC.to_string(),
+                                                    extend_data: crate::services::notify_trans::NotifyTransService::build_client_query_packet(),
+                                                };
+                                                if let Ok(encoded_topic) = crate::services::clipboard::message_center::encode_addressed_dynamic_topic_message(
+                                                    &query_rec,
+                                                    &local_device_info.device_id,
+                                                    &dst_ids,
+                                                ) {
+                                                    if let Ok(sync_out) = crate::continuity::wire::sync_frame::build_message_center_sync(&encoded_topic) {
+                                                        let _ = self.send_connected_module(
+                                                            session,
+                                                            PayloadModule::MessageCenter,
+                                                            &sync_out,
+                                                            keys,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
+                } else {
+                    tracing::info!(
+                        body_len = body.len(),
+                        body_hex = %hex::encode(body),
+                        "Received unrecognized MessageCenter payload"
+                    );
                 }
             }
         }

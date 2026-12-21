@@ -29,10 +29,11 @@ use crate::continuity::wire::logical_channel::{
     encode_typed_module_payload, PayloadModule,
 };
 use crate::continuity::wire::netbus_frame::{
-    auth_handshake_inner_frame, build_miconnect_physical_sync_request, decode_miconnect_frame,
-    decode_phys_reuse_payload_v2, disconnect_inner_frame, encode_logi_conn_inner_frame,
-    encode_phys_reuse_payload_v2, logi_conn_inner_frame, request_inner_frame,
-    response_ack_inner_frame, sync_info_inner_frame, AuthHandshakeFrame, DeviceInfo,
+    auth_handshake_inner_frame, build_miconnect_physical_sync_request,
+    decode_logi_conn_inner_frame, decode_miconnect_frame, decode_phys_reuse_payload_v2,
+    disconnect_inner_frame, encode_logi_conn_inner_frame, encode_phys_reuse_payload_v2,
+    logi_conn_inner_frame, request_inner_frame, response_ack_inner_frame, sync_info_inner_frame,
+    AuthHandshakeFrame, DeviceInfo,
     LogiConnDisconnectFrame, LogiConnRequestFrame, LogiConnResponseAckFrame,
     LogiConnSyncInfoFrame, NetworkInfo, OptionalBool, PhysConnExtOptions, PhysConnFrameType,
     PhysConnSyncDeviceInfoRequestFrame, UidFeatureInfo, WifiCapabilites,
@@ -105,7 +106,7 @@ impl GattClient {
             .to_string();
         let device_name = local_device_name
             .filter(|s| !s.is_empty())
-            .unwrap_or("Linux")
+            .unwrap_or("Linux PC")
             .to_string();
         let uid_hash_hex = local_cred
             .map(|(uid, _)| uid.as_str())
@@ -128,7 +129,7 @@ impl GattClient {
                 field7_unknown: 0,
                 field8_unknown: String::new(),
                 group_id: 0,
-                wifi_capabilities: Some(WifiCapabilites { value: 0x0000_1000 }),
+                wifi_capabilities: Some(WifiCapabilites { value: 0x0078_bcef }),
                 field11_unknown: None,
                 field12_unknown: None,
                 field13_unknown: 0,
@@ -148,6 +149,12 @@ impl GattClient {
                 },
                 NetworkInfo {
                     medium_type: 128, // WIFI_LAN = 128
+                    state: 0,
+                    connected: true,
+                    is_owner: Some(OptionalBool { value: false }),
+                },
+                NetworkInfo {
+                    medium_type: 32, // WIFI_P2P = 32
                     state: 0,
                     connected: true,
                     is_owner: Some(OptionalBool { value: false }),
@@ -690,6 +697,186 @@ impl GattClient {
                         for logi in &v0.logi_conn_frames {
                             if logi.local_id != 0 && logi.remote_id == 1 {
                                 peer_logical_id = logi.local_id as u8;
+                            }
+                            // Handle phone-initiated inbound logical routes over BLE GATT (e.g. MiShare P2P upgrade)
+                            if (logi.remote_id == 0 || logi.remote_id == 3)
+                                && logi.logi_conn_id != logi_conn_id
+                                && logi.logi_conn_id != logi_conn_id_mc
+                            {
+                                if let (Some(keys), Some((account_uid, cred))) =
+                                    (active_d2d_keys.as_ref(), local_cred)
+                                {
+                                    let in_peer_id = (logi.local_id as u8).max(1);
+                                    let in_conn_id = logi.logi_conn_id;
+                                    let local_ip = local_device_info
+                                        .map(|d| d.ip.as_str())
+                                        .unwrap_or("");
+                                    if let Ok(in_frame) =
+                                        decode_protocol_logical_frame(logi, Some(keys))
+                                    {
+                                        match &in_frame.frame {
+                                            Some(logi_conn_inner_frame::Frame::SyncInfo(si)) => {
+                                                info!(
+                                                    %self.address,
+                                                    in_conn_id,
+                                                    svc = %si.service_name,
+                                                    "Accepted phone-initiated SyncInfo over BLE GATT"
+                                                );
+                                                if let Ok(recip) =
+                                                    crate::continuity::session::shared_routes::encode_quick_reciprocal_sync_info(
+                                                        3,
+                                                        in_peer_id,
+                                                        in_conn_id,
+                                                        account_uid,
+                                                        &si.service_name,
+                                                        learned_peer_key_index.max(1),
+                                                        cred,
+                                                        keys,
+                                                        si.timeout,
+                                                        si.trust_level,
+                                                    )
+                                                {
+                                                    if let Ok(pkt) = encode_trans_packet(
+                                                        TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
+                                                        &recip,
+                                                    ) {
+                                                        let _ = self.write_payload(&pkt).await;
+                                                    }
+                                                }
+                                                if let Ok(pt) = keys.open_inbound(&si.field8_unknown) {
+                                                    if let Ok(emb_inner) =
+                                                        decode_logi_conn_inner_frame(&pt)
+                                                    {
+                                                        if let Some(
+                                                            logi_conn_inner_frame::Frame::Request(
+                                                                req,
+                                                            ),
+                                                        ) = emb_inner.frame
+                                                        {
+                                                            crate::platform::wifi_p2p::register_pending_p2p_channel_server(
+                                                                in_conn_id,
+                                                                &req.private_data,
+                                                                &req.service_name,
+                                                            );
+                                                            let needs_p2p =
+                                                                req.request_conn_type == 32
+                                                                    || emb_inner
+                                                                        .upgrade
+                                                                        .as_ref()
+                                                                        .is_some_and(|u| {
+                                                                            u.server_query.is_some()
+                                                                        });
+                                                            let mut resp = crate::continuity::wire::netbus_frame::response_inner_frame(
+                                                                crate::continuity::wire::netbus_frame::LogiConnResponseFrame {
+                                                                    status: 0,
+                                                                    private_data: Vec::new(),
+                                                                    field3_enabled: true,
+                                                                    tunnel_capacity: None,
+                                                                    description: String::new(),
+                                                                },
+                                                            );
+                                                            if needs_p2p {
+                                                                resp.upgrade = Some(crate::platform::wifi_p2p::build_p2p_upgrade_reply_for_query(
+                                                                    emb_inner.upgrade.as_ref().and_then(|u| u.server_query.as_ref()),
+                                                                    local_ip,
+                                                                ));
+                                                            }
+                                                            if let Ok(outer) =
+                                                                encode_protocol_miconnect_frame(
+                                                                    3,
+                                                                    in_peer_id,
+                                                                    in_conn_id,
+                                                                    &resp,
+                                                                    Some(keys),
+                                                                )
+                                                            {
+                                                                if let Ok(pkt) = encode_trans_packet(
+                                                                    TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
+                                                                    &outer,
+                                                                ) {
+                                                                    let _ = self
+                                                                        .write_payload(&pkt)
+                                                                        .await;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Some(logi_conn_inner_frame::Frame::Request(req)) => {
+                                                crate::platform::wifi_p2p::register_pending_p2p_channel_server(
+                                                    in_conn_id,
+                                                    &req.private_data,
+                                                    &req.service_name,
+                                                );
+                                                let needs_p2p = req.request_conn_type == 32
+                                                    || in_frame
+                                                        .upgrade
+                                                        .as_ref()
+                                                        .is_some_and(|u| u.server_query.is_some());
+                                                let mut resp = crate::continuity::wire::netbus_frame::response_inner_frame(
+                                                    crate::continuity::wire::netbus_frame::LogiConnResponseFrame {
+                                                        status: 0,
+                                                        private_data: Vec::new(),
+                                                        field3_enabled: true,
+                                                        tunnel_capacity: None,
+                                                        description: String::new(),
+                                                    },
+                                                );
+                                                if needs_p2p {
+                                                    resp.upgrade = Some(crate::platform::wifi_p2p::build_p2p_upgrade_reply_for_query(
+                                                        in_frame.upgrade.as_ref().and_then(|u| u.server_query.as_ref()),
+                                                        local_ip,
+                                                    ));
+                                                }
+                                                if let Ok(outer) = encode_protocol_miconnect_frame(
+                                                    3,
+                                                    in_peer_id,
+                                                    in_conn_id,
+                                                    &resp,
+                                                    Some(keys),
+                                                ) {
+                                                    if let Ok(pkt) = encode_trans_packet(
+                                                        TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
+                                                        &outer,
+                                                    ) {
+                                                        let _ = self.write_payload(&pkt).await;
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                        if let Some(ref upg) = in_frame.upgrade {
+                                            if let Some(ref avail) = upg.server_available {
+                                                info!(
+                                                    %self.address,
+                                                    in_conn_id,
+                                                    "Received P2P ServerAvailable over BLE GATT; spawning P2P client worker"
+                                                );
+                                                crate::platform::wifi_p2p::spawn_p2p_client_upgrade_worker(
+                                                    avail.clone(),
+                                                    3,
+                                                    in_peer_id,
+                                                    in_conn_id,
+                                                    local_short_id
+                                                        .clone()
+                                                        .unwrap_or_else(|| "442F39E7".to_string()),
+                                                    local_device_info
+                                                        .map(|d| d.device_id.clone())
+                                                        .unwrap_or_default(),
+                                                    local_device_info
+                                                        .map(|d| d.device_name.clone())
+                                                        .unwrap_or_else(|| "Linux PC".to_string()),
+                                                    account_uid.clone(),
+                                                    keys.clone(),
+                                                    None,
+                                                    crate::continuity::channel_rpc::OutboundClipboardHistory::new(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
                             }
                             if let Ok(inner) = decode_protocol_logical_frame(logi, active_d2d_keys.as_ref()) {
                                 match &inner.frame {

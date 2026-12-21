@@ -447,6 +447,11 @@ pub(super) fn observe_established_session(
                     emit_xiaomi_service_diagnostic("message_center_ready");
                     connection_guard =
                         Some(connection_tracker.register_inbound_device(peer_discovery_device_id));
+                    logical_session.send_notify_trans_init(
+                        session,
+                        &current_device_info.device_id,
+                        peer_discovery_device_id,
+                    );
                 }
                 (true, false) => connection_guard = None,
                 _ => {}

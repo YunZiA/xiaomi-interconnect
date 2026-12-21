@@ -314,14 +314,21 @@ impl SyncDeviceView {
     }
 
     pub fn effective_capabilities(&self) -> Vec<String> {
-        if !self.capabilities.is_empty() {
-            self.capabilities.clone()
+        const SUPPORTED: &[&str] = &["跨端剪贴板", "小米互传", "通知流转", "响铃查找"];
+        let filtered: Vec<String> = self
+            .capabilities
+            .iter()
+            .filter(|c| SUPPORTED.contains(&c.as_str()))
+            .cloned()
+            .collect();
+        if !filtered.is_empty() {
+            filtered
         } else if self.connected() {
             vec![
                 "跨端剪贴板".to_string(),
                 "小米互传".to_string(),
-                "应用接续".to_string(),
                 "通知流转".to_string(),
+                "响铃查找".to_string(),
             ]
         } else {
             Vec::new()
@@ -744,6 +751,107 @@ impl MiShareTransferView {
         }
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotificationHistoryView {
+    pub id: i64,
+    pub package_name: String,
+    pub app_label: String,
+    pub category: String,
+    pub title: String,
+    pub content: String,
+    pub verify_code: String,
+    pub device_name: String,
+    pub timestamp_ms: i64,
+    pub time_label: String,
+}
+
+impl NotificationHistoryView {
+    pub fn app_display_name(package_name: &str) -> String {
+        match package_name {
+            "com.android.mms" | "com.miui.mms" => "短信".to_string(),
+            "com.tencent.mm" => "微信".to_string(),
+            "com.tencent.mobileqq" => "QQ".to_string(),
+            "com.alibaba.android.rimet" => "钉钉".to_string(),
+            "com.ss.android.lark" => "飞书".to_string(),
+            "com.xingin.xhs" => "小红书".to_string(),
+            "com.Coolapk.market" => "酷安".to_string(),
+            "com.eg.android.AlipayGphone" => "支付宝".to_string(),
+            "com.sankuai.meituan" => "美团".to_string(),
+            "com.jingdong.app.mall" => "京东".to_string(),
+            "com.taobao.taobao" => "淘宝".to_string(),
+            "tv.danmaku.bili" => "哔哩哔哩".to_string(),
+            "" => "系统通知".to_string(),
+            other => other.rsplit('.').next().unwrap_or(other).to_string(),
+        }
+    }
+
+    pub fn from_json(val: &Value) -> Self {
+        let id = val.get("id").and_then(Value::as_i64).unwrap_or(0);
+        let package_name = val
+            .get("package_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let app_label = Self::app_display_name(&package_name);
+        let category = val
+            .get("category")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let title = val
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let content = val
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let verify_code = val
+            .get("verify_code")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let raw_dev = val
+            .get("device_name")
+            .and_then(Value::as_str)
+            .unwrap_or("小米手机")
+            .trim();
+        let device_name = raw_dev
+            .strip_prefix("Demo的")
+            .unwrap_or(raw_dev)
+            .to_string();
+        let timestamp_ms = val
+            .get("timestamp_ms")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let time_label = format_local_transfer_time(timestamp_ms);
+        let resolved_title = if title.is_empty() {
+            app_label.clone()
+        } else {
+            title
+        };
+        Self {
+            id,
+            package_name,
+            app_label,
+            category,
+            title: resolved_title,
+            content,
+            verify_code,
+            device_name,
+            timestamp_ms,
+            time_label,
+        }
+    }
+}
+
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppSnapshot {
@@ -765,6 +873,7 @@ pub struct AppSnapshot {
     pub devices: Vec<SyncDeviceView>,
     pub history: Vec<ClipboardItemView>,
     pub transfers: Vec<MiShareTransferView>,
+    pub notifications: Vec<NotificationHistoryView>,
     pub notifications_enabled: bool,
     pub tray_flash_enabled: bool,
     pub history_persistence_enabled: bool,
@@ -799,6 +908,7 @@ impl Default for AppSnapshot {
             devices: Vec::new(),
             history: Vec::new(),
             transfers: Vec::new(),
+            notifications: Vec::new(),
             notifications_enabled: true,
             tray_flash_enabled: true,
             history_persistence_enabled: true,

@@ -429,14 +429,158 @@ pub mod logi_conn_inner_frame {
 pub struct LogiConnUpgradeFrame {
     #[prost(int32, tag = "1")]
     pub frame_type: i32,
+    #[prost(message, optional, tag = "2")]
+    pub server_available: Option<LogiConnServerAvailableFrame>,
+    #[prost(message, optional, tag = "3")]
+    pub server_query: Option<LogiConnServerQueryFrame>,
+    #[prost(message, optional, tag = "4")]
+    pub client_introduction: Option<LogiConnClientIntroductionFrame>,
     #[prost(message, optional, tag = "5")]
     pub client_introduction_ack: Option<LogiConnClientIntroductionAckFrame>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct LogiConnServerQueryFrame {
+    #[prost(message, optional, tag = "1")]
+    pub client_config: Option<ConnectMediumClientConfig>,
+    #[prost(bool, tag = "2")]
+    pub can_be_client: bool,
+    #[prost(bool, optional, tag = "3")]
+    pub can_be_server: Option<bool>,
+    #[prost(uint32, tag = "4")]
+    pub role_select_type: u32,
+    #[prost(message, optional, tag = "5")]
+    pub p2p_role_pair: Option<LogiConnQueryP2pRolePairFrame>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct LogiConnServerAvailableFrame {
+    #[prost(message, optional, tag = "1")]
+    pub server_config: Option<ConnectMediumServerConfig>,
+    #[prost(bool, tag = "2")]
+    pub can_be_server: bool,
+    #[prost(bytes = "vec", tag = "3")]
+    pub private_data: Vec<u8>,
+    #[prost(uint32, tag = "4")]
+    pub role_select_type: u32,
+    #[prost(message, optional, tag = "5")]
+    pub p2p_role_pair: Option<LogiConnAvailableP2pRolePairFrame>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct LogiConnClientIntroductionFrame {
+    #[prost(string, tag = "1")]
+    pub device_id: String,
+    #[prost(bytes = "vec", tag = "2")]
+    pub private_data: Vec<u8>,
+    #[prost(bool, tag = "3")]
+    pub need_ack: bool,
+    #[prost(string, tag = "4")]
+    pub ip_addr: String,
+    #[prost(message, optional, tag = "5")]
+    pub client_config: Option<ConnectMediumClientConfig>,
 }
 
 #[derive(Clone, PartialEq, Message)]
 pub struct LogiConnClientIntroductionAckFrame {
     #[prost(string, tag = "1")]
     pub device_id: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ConnectMediumClientConfig {
+    #[prost(uint32, tag = "1")]
+    pub medium_type: u32,
+    #[prost(uint32, tag = "2")]
+    pub frequency: u32,
+    #[prost(uint32, tag = "3")]
+    pub band_or_cap: u32,
+    #[prost(string, tag = "4")]
+    pub mac_addr: String,
+    #[prost(string, tag = "5")]
+    pub ip_addr: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ConnectMediumServerConfig {
+    #[prost(uint32, tag = "1")]
+    pub medium_type: u32,
+    #[prost(message, optional, tag = "4")]
+    pub kcp_config: Option<KcpConfig>,
+    #[prost(message, optional, tag = "5")]
+    pub wifi_p2p_config: Option<WifiP2pConfig>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct KcpConfig {
+    #[prost(string, tag = "1")]
+    pub ip_addr: String,
+    #[prost(uint32, tag = "2")]
+    pub port: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct WifiP2pConfig {
+    #[prost(string, tag = "1")]
+    pub ssid: String,
+    #[prost(string, tag = "2")]
+    pub pwd: String,
+    #[prost(uint32, tag = "3")]
+    pub auth_type: u32,
+    #[prost(uint32, tag = "4")]
+    pub band_type: u32,
+    #[prost(uint32, tag = "5")]
+    pub device_type: u32,
+    #[prost(uint32, tag = "6")]
+    pub channel: u32,
+    #[prost(message, optional, tag = "7")]
+    pub wifi_capabilities: Option<WifiCapabilites>,
+    #[prost(message, optional, tag = "8")]
+    pub kcp_server: Option<KcpConfig>,
+    #[prost(string, tag = "9")]
+    pub local_ip: String,
+    #[prost(string, tag = "10")]
+    pub mac_addr: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct LogiConnQueryP2pRolePairFrame {
+    #[prost(uint32, tag = "1")]
+    pub medium_type: u32,
+    #[prost(uint32, tag = "2")]
+    pub sub_medium_type: u32,
+    #[prost(message, repeated, tag = "3")]
+    pub role_pairs: Vec<LogiConnP2pRolePairInfo>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct LogiConnAvailableP2pRolePairFrame {
+    #[prost(uint32, tag = "1")]
+    pub medium_type: u32,
+    #[prost(uint32, tag = "2")]
+    pub sub_medium_type: u32,
+    #[prost(message, optional, tag = "3")]
+    pub role_pair_info: Option<LogiConnP2pRolePairInfo>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct LogiConnP2pRolePairInfo {
+    #[prost(int32, tag = "1")]
+    pub role_pair_type: i32,
+    #[prost(uint32, tag = "2")]
+    pub priority: u32,
+    #[prost(bool, tag = "3")]
+    pub can_be_client: bool,
+    #[prost(bool, tag = "4")]
+    pub can_be_server: bool,
+    #[prost(uint32, tag = "5")]
+    pub local_score: u32,
+    #[prost(uint32, tag = "6")]
+    pub remote_score: u32,
+    #[prost(uint32, tag = "7")]
+    pub channel: u32,
+    #[prost(uint32, tag = "8")]
+    pub flags: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]

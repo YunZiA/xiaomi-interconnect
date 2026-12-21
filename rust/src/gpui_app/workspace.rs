@@ -59,6 +59,7 @@ pub enum SidebarNavItem {
     Interconnect,
     Clipboard,
     MiShare,
+    Notifications,
 }
 
 impl SidebarNavItem {
@@ -67,6 +68,7 @@ impl SidebarNavItem {
             Self::Interconnect => "设备互联",
             Self::Clipboard => "剪贴板",
             Self::MiShare => "小米互传",
+            Self::Notifications => "通知流转",
         }
     }
 
@@ -84,6 +86,10 @@ impl SidebarNavItem {
             (Self::MiShare, true, true) => "mishare_dark.png",
             (Self::MiShare, false, false) => "mishare_muted.png",
             (Self::MiShare, false, true) => "mishare_muted_dark.png",
+            (Self::Notifications, true, false) => "notifications.png",
+            (Self::Notifications, true, true) => "notifications_dark.png",
+            (Self::Notifications, false, false) => "notifications_muted.png",
+            (Self::Notifications, false, true) => "notifications_muted_dark.png",
         }
     }
 }
@@ -93,6 +99,7 @@ pub enum MainViewMode {
     Clipboard,
     MiShare,
     FindDevice,
+    Notifications,
     Settings,
     Diagnostics,
 }
@@ -821,6 +828,7 @@ impl InterconnectWorkspace {
             SidebarNavItem::Interconnect => MainViewMode::FindDevice,
             SidebarNavItem::Clipboard => MainViewMode::Clipboard,
             SidebarNavItem::MiShare => MainViewMode::MiShare,
+            SidebarNavItem::Notifications => MainViewMode::Notifications,
         };
         cx.notify();
     }
@@ -837,6 +845,9 @@ impl InterconnectWorkspace {
             }
             SidebarNavItem::MiShare => {
                 self.view_mode = MainViewMode::MiShare;
+            }
+            SidebarNavItem::Notifications => {
+                self.view_mode = MainViewMode::Notifications;
             }
         }
         cx.notify();
@@ -871,6 +882,7 @@ impl InterconnectWorkspace {
                 SidebarNavItem::Interconnect => MainViewMode::FindDevice,
                 SidebarNavItem::Clipboard => MainViewMode::Clipboard,
                 SidebarNavItem::MiShare => MainViewMode::MiShare,
+                SidebarNavItem::Notifications => MainViewMode::Notifications,
             };
             cx.notify();
             return;
@@ -1136,6 +1148,9 @@ impl Render for InterconnectWorkspace {
                     .into_any_element(),
                 MainViewMode::FindDevice => self
                     .render_find_device_view(palette, cx)
+                    .into_any_element(),
+                MainViewMode::Notifications => self
+                    .render_notifications_view(palette, cx)
                     .into_any_element(),
                 _ => self
                     .render_clipboard_view(palette, cx)

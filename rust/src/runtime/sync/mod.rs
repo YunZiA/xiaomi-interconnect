@@ -352,11 +352,26 @@ impl Runtime {
             use sha2::Sha256;
             hex::encode(Sha256::digest(id.uid.as_bytes()))
         };
+        let state_ver = 30000
+            + ((std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                % 2700) as u32);
+        let (wifi_mac, _) = crate::platform::wifi_p2p::local_wifi_mac_and_freq();
+        let bt_mac = crate::platform::wifi_p2p::local_bluetooth_mac();
+        let mut online_codes = std::collections::HashMap::new();
+        for medium in [256_u32, 128, 32, 16384, 2] {
+            online_codes.insert(medium, state_ver);
+        }
         crate::continuity::wire::sync_frame::TrustedDeviceInfoFrame {
             device_name: self.config.device_name.clone(),
-            device_type: 4,
+            device_type: 2,
             device_id: short_hex.clone(),
             device_id_short: short_hex,
+            br_mac: bt_mac.clone(),
+            wifi_mac,
+            softbus_features: 0xbfef,
             account_id,
             business_services: crate::continuity::wire::sync_frame::linux_pc_business_services(),
             adv_key: local_adv_key,
@@ -365,19 +380,18 @@ impl Runtime {
                 same_account_credential: same_account_cred,
                 ..Default::default()
             }),
-            state_version: ((std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-                % (i16::MAX as u64)) as u32)
-                .max(1),
+            state_version: state_ver,
+            mdns_online_code: state_ver,
+            online_codes,
             build_region: "cn".to_string(),
             market_name: "Linux PC".to_string(),
-            medium_types: 128 | 2,
+            medium_types: 256 | 128 | 32 | 2,
             model_name: "Linux PC".to_string(),
             wifi_switch: 1,
             wifi_connect_status: 1,
+            ble_switch: 1,
             lyra_switch: 1,
+            bond_ble_mac: bt_mac,
             os_version: std::env::consts::OS.to_string(),
             origin_account_id: id.uid.clone(),
             kcp_port: u32::from(crate::continuity::discovery::mdns::FIXED_INBOUND_KCP_PORT),

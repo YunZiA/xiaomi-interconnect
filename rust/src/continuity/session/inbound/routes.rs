@@ -5,7 +5,7 @@ use super::constants::SAME_ACCOUNT_TRUST_LEVEL;
 use super::constants::WIFI_LAN_MEDIUM_GROUP;
 use super::diagnostics::capture_message;
 use super::identity::IdentityStores;
-use super::protocol::decode_authenticated_request_frame;
+use super::protocol::decode_authenticated_request_with_upgrade;
 use super::protocol::peer_initial_sync_info;
 use super::protocol::random_nonzero_u32;
 use super::protocol::supported_logical_service;
@@ -71,8 +71,8 @@ pub(super) enum ClientClipboardRoutePhase {
 
 pub(super) use crate::continuity::session::shared_routes::{
     encode_auth_reciprocal_sync_info, encode_quick_reciprocal_sync_info,
-    send_subroute_accept_response, send_subroute_disconnect,
-    spawn_reverse_clipboard_receiver, ClipboardFetchTarget,
+    send_subroute_accept_response_with_upgrade,
+    send_subroute_disconnect, spawn_reverse_clipboard_receiver, ClipboardFetchTarget,
 };
 
 /// Reverse universalClipboard route opened after a phone publishes image/file
@@ -102,6 +102,8 @@ pub(super) struct PeerClipboardRoute {
     pub(super) peer_id: u8,
     pub(super) logi_conn_id: u32,
     pub(super) phase: PeerClipboardRoutePhase,
+    pub(super) service: SupportedLogicalService,
+    pub(super) service_name: String,
     pub(super) channel_server: Option<UniversalClipboardChannelServer>,
     pub(super) channel_server_opened: bool,
     pub(super) identity: DeviceIdentity,
@@ -151,10 +153,14 @@ impl PeerClipboardRoute {
         let _ = peer_key_index;
         let mut channel_server = None;
         let mut has_embedded_request = false;
+        let mut embedded_upgrade = None;
+        let mut embedded_conn_type = 0_u32;
         let (further_confirm, service_name) = match keys.open_inbound(&sync_info.field8_unknown) {
             Ok(plaintext) => {
-                if let Ok(request) = decode_authenticated_request_frame(&plaintext) {
+                if let Ok((request, req_upgrade)) = decode_authenticated_request_with_upgrade(&plaintext) {
                     has_embedded_request = true;
+                    embedded_upgrade = req_upgrade;
+                    embedded_conn_type = request.request_conn_type;
                     let req_svc = supported_logical_service(&request.service_name);
                     if !request.private_data.is_empty()
                         && req_svc != Some(SupportedLogicalService::MessageCenter)
@@ -179,18 +185,27 @@ impl PeerClipboardRoute {
             }
             Err(_) => (false, sync_info.service_name.clone()),
         };
+        let needs_p2p_upgrade = embedded_conn_type == 32
+            || embedded_upgrade
+                .as_ref()
+                .is_some_and(|u| u.server_query.is_some());
 
         let peer_id = u8::try_from(logical.local_id)
             .context("Xiaomi peer clipboard-route id does not fit one byte")?;
+        let initial_service = supported_logical_service(&service_name)
+            .or_else(|| supported_logical_service(&sync_info.service_name))
+            .unwrap_or(SupportedLogicalService::UniversalClipboard);
         let mut route = Self {
             local_id,
             peer_id,
             logi_conn_id: logical.logi_conn_id,
-            phase: if further_confirm {
+            phase: if further_confirm || needs_p2p_upgrade {
                 PeerClipboardRoutePhase::AwaitingResponseAck
             } else {
                 PeerClipboardRoutePhase::Connected
             },
+            service: initial_service,
+            service_name: service_name.clone(),
             channel_server,
             channel_server_opened: false,
             identity: identity.clone(),
@@ -222,7 +237,13 @@ impl PeerClipboardRoute {
             .send_message(&packet)
             .context("send Xiaomi clipboard-route reciprocal sync-info")?;
         if has_embedded_request {
-            route.send_accept_response(session, keys)?;
+            let upgrade_reply = needs_p2p_upgrade.then(|| {
+                crate::platform::wifi_p2p::build_p2p_upgrade_reply_for_query(
+                    embedded_upgrade.as_ref().and_then(|u| u.server_query.as_ref()),
+                    &local_device_info.ip,
+                )
+            });
+            route.send_accept_response_with_upgrade(session, keys, upgrade_reply)?;
             if route.is_connected() && route.channel_server.is_some() {
                 route.send_clipboard_channel_open(session, keys, outbound_clipboards)?;
             }
@@ -235,13 +256,23 @@ impl PeerClipboardRoute {
         session: &mut XiaomiKcpSession,
         keys: &DirectionalD2dKeys,
     ) -> anyhow::Result<()> {
+        self.send_accept_response_with_upgrade(session, keys, None)
+    }
+
+    pub(super) fn send_accept_response_with_upgrade(
+        &self,
+        session: &mut XiaomiKcpSession,
+        keys: &DirectionalD2dKeys,
+        upgrade: Option<crate::continuity::wire::netbus_frame::LogiConnUpgradeFrame>,
+    ) -> anyhow::Result<()> {
         let effective_keys = self.derived_keys.as_ref().unwrap_or(keys);
-        send_subroute_accept_response(
+        send_subroute_accept_response_with_upgrade(
             session,
             self.local_id,
             self.peer_id,
             self.logi_conn_id,
             effective_keys,
+            upgrade,
         )
     }
 
@@ -276,6 +307,7 @@ impl PeerClipboardRoute {
         &mut self,
         session: &mut XiaomiKcpSession,
         logical: &LogiConnFrame,
+        local_device_info: &TrustedDeviceInfoFrame,
         outbound_clipboards: &OutboundClipboardHistory,
         keys: &DirectionalD2dKeys,
     ) -> anyhow::Result<bool> {
@@ -287,15 +319,6 @@ impl PeerClipboardRoute {
         }
         let effective_keys = self.derived_keys.clone().unwrap_or_else(|| keys.clone());
         let inner = decode_protocol_logical_frame(logical, Some(&effective_keys))?;
-        if let Some(ref upgrade) = inner.upgrade {
-            tracing::info!(logi_conn_id = self.logi_conn_id, frame_type = upgrade.frame_type, "Received inbound LOGICAL_CONN_UPGRADE request");
-            let _ = self.send_upgrade_client_introduction_ack(session, &effective_keys);
-            self.phase = PeerClipboardRoutePhase::Connected;
-            if self.channel_server.is_some() {
-                self.send_clipboard_channel_open(session, &effective_keys, outbound_clipboards)?;
-            }
-            return Ok(true);
-        }
         match inner.frame {
             Some(logi_conn_inner_frame::Frame::Request(request)) => {
                 if let Some(hs) = self.server_handshake.as_mut() {
@@ -303,6 +326,12 @@ impl PeerClipboardRoute {
                 }
                 validate_message_center_request(&request)?;
                 let req_svc = supported_logical_service(&request.service_name);
+                if let Some(svc) = req_svc {
+                    self.service = svc;
+                }
+                if !request.service_name.is_empty() {
+                    self.service_name = request.service_name.clone();
+                }
                 if !request.private_data.is_empty()
                     && req_svc != Some(SupportedLogicalService::MessageCenter)
                 {
@@ -320,8 +349,19 @@ impl PeerClipboardRoute {
                         .ok();
                     self.channel_server_opened = false;
                 }
-                self.send_accept_response(session, &effective_keys)?;
-                self.phase = if request.further_confirm {
+                let needs_p2p_upgrade = request.request_conn_type == 32
+                    || inner
+                        .upgrade
+                        .as_ref()
+                        .is_some_and(|u| u.server_query.is_some());
+                let upgrade_reply = needs_p2p_upgrade.then(|| {
+                    crate::platform::wifi_p2p::build_p2p_upgrade_reply_for_query(
+                        inner.upgrade.as_ref().and_then(|u| u.server_query.as_ref()),
+                        &local_device_info.ip,
+                    )
+                });
+                self.send_accept_response_with_upgrade(session, &effective_keys, upgrade_reply)?;
+                self.phase = if request.further_confirm || needs_p2p_upgrade {
                     PeerClipboardRoutePhase::AwaitingResponseAck
                 } else {
                     PeerClipboardRoutePhase::Connected
@@ -329,26 +369,101 @@ impl PeerClipboardRoute {
                 if self.is_connected() && self.channel_server.is_some() {
                     self.send_clipboard_channel_open(session, &effective_keys, outbound_clipboards)?;
                 }
-                Ok(true)
+                return Ok(true);
             }
             Some(logi_conn_inner_frame::Frame::ResponseAck(ack)) => {
-                if self.phase != PeerClipboardRoutePhase::AwaitingResponseAck {
-                    bail!(
-                        "Xiaomi clipboard route received an unsolicited response acknowledgement"
-                    );
-                }
                 if ack.status != 0 {
                     bail!(
                         "phone rejected the Xiaomi clipboard logical connection (status={})",
                         ack.status
                     );
                 }
+                if let Some(ref upgrade) = inner.upgrade {
+                    if let Some(ref avail) = upgrade.server_available {
+                        tracing::info!(
+                            logi_conn_id = self.logi_conn_id,
+                            "Received P2P ServerAvailable in ResponseAck on inbound route; connecting to phone P2P GO"
+                        );
+                        crate::platform::wifi_p2p::spawn_p2p_client_upgrade_worker(
+                            avail.clone(),
+                            self.local_id,
+                            self.peer_id,
+                            self.logi_conn_id,
+                            local_device_info.device_id_short.clone(),
+                            self.identity.did.clone(),
+                            local_device_info.device_name.clone(),
+                            self.identity.uid.clone(),
+                            effective_keys.clone(),
+                            self.channel_server.take(),
+                            outbound_clipboards.clone(),
+                        );
+                        self.channel_server_opened = true;
+                        self.phase = PeerClipboardRoutePhase::Connected;
+                        return Ok(true);
+                    }
+                }
                 self.phase = PeerClipboardRoutePhase::Connected;
                 if self.channel_server.is_some() {
                     self.send_clipboard_channel_open(session, &effective_keys, outbound_clipboards)?;
                 }
-                Ok(true)
+                return Ok(true);
             }
+            _ => {}
+        }
+        if let Some(ref upgrade) = inner.upgrade {
+            tracing::info!(
+                logi_conn_id = self.logi_conn_id,
+                frame_type = upgrade.frame_type,
+                has_available = upgrade.server_available.is_some(),
+                has_query = upgrade.server_query.is_some(),
+                has_intro = upgrade.client_introduction.is_some(),
+                "Received inbound LOGICAL_CONN_UPGRADE frame"
+            );
+            if let Some(ref avail) = upgrade.server_available {
+                crate::platform::wifi_p2p::spawn_p2p_client_upgrade_worker(
+                    avail.clone(),
+                    self.local_id,
+                    self.peer_id,
+                    self.logi_conn_id,
+                    local_device_info.device_id_short.clone(),
+                    self.identity.did.clone(),
+                    local_device_info.device_name.clone(),
+                    self.identity.uid.clone(),
+                    effective_keys.clone(),
+                    self.channel_server.take(),
+                    outbound_clipboards.clone(),
+                );
+                self.channel_server_opened = true;
+                self.phase = PeerClipboardRoutePhase::Connected;
+                return Ok(true);
+            }
+            if upgrade.server_query.is_some() {
+                let reply = crate::platform::wifi_p2p::build_p2p_upgrade_reply_for_query(
+                    upgrade.server_query.as_ref(),
+                    &local_device_info.ip,
+                );
+                let reply_inner = crate::continuity::wire::netbus_frame::upgrade_inner_frame(reply);
+                let outer = encode_protocol_miconnect_frame(
+                    self.local_id,
+                    self.peer_id,
+                    self.logi_conn_id,
+                    &reply_inner,
+                    Some(&effective_keys),
+                )?;
+                let packet = encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)?;
+                session.send_message(&packet)?;
+                return Ok(true);
+            }
+            let _ = self.send_upgrade_client_introduction_ack(session, &effective_keys);
+            self.phase = PeerClipboardRoutePhase::Connected;
+            if self.channel_server.is_some() {
+                self.send_clipboard_channel_open(session, &effective_keys, outbound_clipboards)?;
+            }
+            return Ok(true);
+        }
+        match inner.frame {
+            Some(logi_conn_inner_frame::Frame::Request(_))
+            | Some(logi_conn_inner_frame::Frame::ResponseAck(_)) => Ok(true),
             Some(logi_conn_inner_frame::Frame::AuthHandshake(auth)) => {
                 let handshake = match self.server_handshake.as_mut() {
                     Some(existing) => existing,
@@ -403,6 +518,9 @@ impl PeerClipboardRoute {
     ) -> anyhow::Result<()> {
         let ack = crate::continuity::wire::netbus_frame::LogiConnUpgradeFrame {
             frame_type: 4,
+            server_available: None,
+            server_query: None,
+            client_introduction: None,
             client_introduction_ack: Some(
                 crate::continuity::wire::netbus_frame::LogiConnClientIntroductionAckFrame {
                     device_id: self.identity.did.clone(),

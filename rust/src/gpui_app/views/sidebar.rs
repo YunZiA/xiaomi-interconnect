@@ -110,6 +110,12 @@ impl InterconnectWorkspace {
                                 SidebarNavItem::MiShare,
                                 palette,
                                 cx,
+                            ))
+                            .child(self.render_sidebar_item_row(
+                                "sb-notifications",
+                                SidebarNavItem::Notifications,
+                                palette,
+                                cx,
                             )),
                     ),
             )
@@ -219,6 +225,27 @@ impl InterconnectWorkspace {
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(palette.text_secondary)
                             .child(format!("{online_count}")),
+                    )
+                },
+            )
+            .when(
+                item == SidebarNavItem::Notifications && !self.snapshot.notifications.is_empty(),
+                |el| {
+                    let n_count = self.snapshot.notifications.len();
+                    el.child(
+                        div()
+                            .min_w(px(20.0))
+                            .h(px(20.0))
+                            .px_1p5()
+                            .rounded_full()
+                            .bg(palette.surface_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(palette.text_secondary)
+                            .child(format!("{n_count}")),
                     )
                 },
             )

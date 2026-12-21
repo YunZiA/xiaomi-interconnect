@@ -309,7 +309,7 @@ impl ConnectedLogicalSession {
             .position(|route| route.matches_route(logical))
         {
             let keep = self.peer_clipboard_routes[index]
-                .handle_protocol_frame(session, logical, outbound_clipboards, &self.keys)?;
+                .handle_protocol_frame(session, logical, local_device_info, outbound_clipboards, &self.keys)?;
             if !keep {
                 self.peer_clipboard_routes.remove(index);
             }
@@ -821,6 +821,9 @@ impl ConnectedLogicalSession {
             None if inner.upgrade.is_some() => {
                 let ack = crate::continuity::wire::netbus_frame::LogiConnUpgradeFrame {
                     frame_type: 4,
+                    server_available: None,
+                    server_query: None,
+                    client_introduction: None,
                     client_introduction_ack: Some(
                         crate::continuity::wire::netbus_frame::LogiConnClientIntroductionAckFrame {
                             device_id: identity.did.clone(),
@@ -983,6 +986,38 @@ impl ConnectedLogicalSession {
                     }
                 }
                 route.send_connected_bytes(session, trans_data_type, &resp_packet, &self.keys)?;
+                return Ok(());
+            }
+            if matches!(
+                self.peer_clipboard_routes[route_idx].service,
+                SupportedLogicalService::Plugin | SupportedLogicalService::DistDatabase
+            ) {
+                let route_svc = self.peer_clipboard_routes[route_idx].service_name.clone();
+                let peer_key = self.peer_display.source_name(&self.peer);
+                let replies = crate::runtime::plugins::dispatch_plugin_payload(
+                    &route_svc,
+                    &peer_key,
+                    &payload_to_handle,
+                );
+                let route = &self.peer_clipboard_routes[route_idx];
+                for reply in replies {
+                    if is_proxy_external_data {
+                        if let Some(server) = route.channel_server.as_ref() {
+                            if let Ok(packets) = server.encode_external_data_packets(&reply) {
+                                for pkt in packets {
+                                    route.send_connected_bytes(
+                                        session,
+                                        trans_data_type,
+                                        &pkt,
+                                        &self.keys,
+                                    )?;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    route.send_connected_bytes(session, trans_data_type, &reply, &self.keys)?;
+                }
                 return Ok(());
             }
 
@@ -1237,6 +1272,23 @@ impl ConnectedLogicalSession {
                         crate::continuity::wire::sync_frame::ParsedChangeNotification::ServiceInfo { service_name, is_online } => {
                             tracing::info!(%service_name, is_online, "Peer service online state changed via ChangeNotify");
                         }
+                        crate::continuity::wire::sync_frame::ParsedChangeNotification::DeviceInfo(device) => {
+                            if device.adv_key.len() == ADV_KEY_LEN {
+                                if let Ok(key) = <[u8; ADV_KEY_LEN]>::try_from(device.adv_key.as_slice()) {
+                                    let _ = stores.adv_keys.record_authenticated_remote(&self.peer, key);
+                                    if !observation.remote_adv_key_received {
+                                        observation.remote_adv_key_received = true;
+                                        emit_xiaomi_service_diagnostic("adv_key_received");
+                                    }
+                                }
+                            }
+                            observation.local_device_info_accepted = true;
+                            self.peer_display.update_from_trusted(&device);
+                            crate::continuity::session::ipc_bus::emit_xiaomi_service_device_metadata(
+                                &self.peer.subject.did,
+                                &device,
+                            );
+                        }
                         crate::continuity::wire::sync_frame::ParsedChangeNotification::Raw { .. } => {}
                     }
                 } else {
@@ -1254,11 +1306,27 @@ impl ConnectedLogicalSession {
                             &topic_data,
                         )
                     {
+                        let dst_ids: Vec<String> = self
+                            .peer_display
+                            .device_id
+                            .iter()
+                            .cloned()
+                            .collect();
                         for rec in records {
                             if let crate::services::clipboard::message_center::TopicRecord::Dynamic(dyn_rec) = rec {
+                                tracing::info!(
+                                    topic = %dyn_rec.topic_name,
+                                    seq = dyn_rec.sequence,
+                                    utf8 = %String::from_utf8_lossy(&dyn_rec.extend_data),
+                                    "Received dynamic MessageCenter topic record (inbound)"
+                                );
+                                let peer_id_str = dst_ids
+                                    .first()
+                                    .map(String::as_str)
+                                    .unwrap_or(&self.peer.subject.did);
                                 for reply in crate::runtime::plugins::dispatch_plugin_payload(
                                     &dyn_rec.topic_name,
-                                    &self.peer.subject.did,
+                                    peer_id_str,
                                     &dyn_rec.extend_data,
                                 ) {
                                     let out_rec = crate::services::clipboard::message_center::DynamicTopicRecord {
@@ -1266,13 +1334,71 @@ impl ConnectedLogicalSession {
                                         topic_name: dyn_rec.topic_name.clone(),
                                         extend_data: reply,
                                     };
-                                    if let Ok(encoded_topic) = crate::services::clipboard::message_center::encode_dynamic_topic_message(&out_rec) {
+                                    if let Ok(encoded_topic) = crate::services::clipboard::message_center::encode_addressed_dynamic_topic_message(
+                                        &out_rec,
+                                        &local_device_info.device_id,
+                                        &dst_ids,
+                                    ) {
                                         if let Ok(sync_out) = crate::continuity::wire::sync_frame::build_message_center_sync(&encoded_topic) {
                                             let _ = self.send_connected_module(
                                                 session,
                                                 PayloadModule::MessageCenter,
                                                 &sync_out,
                                             );
+                                        }
+                                    }
+                                }
+                                if dyn_rec.topic_name == crate::services::notify_trans::TOPIC {
+                                    if let Ok(entity) = crate::services::notify_trans::MessageEntity::decode(&dyn_rec.extend_data) {
+                                        if entity.class_name == crate::services::notify_trans::constants::CLASS_KEY_CALLBACK {
+                                            let mut follow_pkts = Vec::new();
+                                            if let Some(sub_pkt) = crate::services::notify_trans::NotifyTransService::build_client_init_packets().into_iter().nth(1) {
+                                                follow_pkts.push(sub_pkt);
+                                            }
+                                            for (idx, pkt) in follow_pkts.into_iter().enumerate() {
+                                                let sub_rec = crate::services::clipboard::message_center::DynamicTopicRecord {
+                                                    sequence: dyn_rec.sequence.wrapping_add(2 + idx as u8) & 0x0f,
+                                                    topic_name: crate::services::notify_trans::TOPIC.to_string(),
+                                                    extend_data: pkt,
+                                                };
+                                                if let Ok(encoded_topic) = crate::services::clipboard::message_center::encode_addressed_dynamic_topic_message(
+                                                    &sub_rec,
+                                                    &local_device_info.device_id,
+                                                    &dst_ids,
+                                                ) {
+                                                    if let Ok(sync_out) = crate::continuity::wire::sync_frame::build_message_center_sync(&encoded_topic) {
+                                                        let _ = self.send_connected_module(
+                                                            session,
+                                                            PayloadModule::MessageCenter,
+                                                            &sync_out,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        } else if entity.class_name == crate::services::notify_trans::constants::CLASS_SUB_CALLBACK {
+                                            let code = entity.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+                                            if code == 1 {
+                                                crate::services::notify_trans::NotifyTransService::mark_device_type_migrated(peer_id_str);
+                                                tracing::info!("Phone NotificationTrans subscription succeeded on inbound session (code=1)!");
+                                                let query_rec = crate::services::clipboard::message_center::DynamicTopicRecord {
+                                                    sequence: dyn_rec.sequence.wrapping_add(1) & 0x0f,
+                                                    topic_name: crate::services::notify_trans::TOPIC.to_string(),
+                                                    extend_data: crate::services::notify_trans::NotifyTransService::build_client_query_packet(),
+                                                };
+                                                if let Ok(encoded_topic) = crate::services::clipboard::message_center::encode_addressed_dynamic_topic_message(
+                                                    &query_rec,
+                                                    &local_device_info.device_id,
+                                                    &dst_ids,
+                                                ) {
+                                                    if let Ok(sync_out) = crate::continuity::wire::sync_frame::build_message_center_sync(&encoded_topic) {
+                                                        let _ = self.send_connected_module(
+                                                            session,
+                                                            PayloadModule::MessageCenter,
+                                                            &sync_out,
+                                                        );
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }

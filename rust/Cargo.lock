@@ -7612,6 +7612,7 @@ dependencies = [
  "chrono",
  "ctr",
  "directories",
+ "flate2",
  "ghash",
  "gpui-pre",
  "gpui-pre-platform",

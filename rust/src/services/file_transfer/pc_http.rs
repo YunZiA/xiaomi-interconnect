@@ -2064,10 +2064,14 @@ mod tests {
         assert_eq!(json["fileCount"], 1);
         assert_eq!(json["thumbnail"], "/thumbnail?taskId=task-1");
         assert_eq!(json["thumbnail_width"], 16);
-        assert_eq!(
-            String::from_utf8(ws_status("t", ws_status_type::ERROR, "boom")).unwrap(),
-            "action:2:status?{\"reason\":\"boom\",\"taskId\":\"t\",\"type\":2}"
-        );
+        let status_frame =
+            String::from_utf8(ws_status("t", ws_status_type::ERROR, "boom")).unwrap();
+        assert!(status_frame.starts_with("action:2:status?"));
+        let status_json: serde_json::Value =
+            serde_json::from_str(status_frame.split_once('?').unwrap().1).unwrap();
+        assert_eq!(status_json["taskId"], "t");
+        assert_eq!(status_json["type"], 2);
+        assert_eq!(status_json["reason"], "boom");
     }
 
     #[test]

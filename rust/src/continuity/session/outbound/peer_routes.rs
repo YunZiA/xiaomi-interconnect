@@ -202,10 +202,14 @@ impl PeerInitiatedMessageCenterRoute {
                 let auth_local_key_index = random_nonzero_u32();
                 let mut embedded_auth_reply: Option<(u32, Vec<u8>)> = None;
                 let mut server_handshake: Option<SameAccountServerHandshake> = None;
+                let mut embedded_upgrade = None;
+                let mut embedded_conn_type = 0_u32;
                 let (service, service_name, phase) = if let Some(request_plaintext) = decrypted_field8 {
-                    if let Ok(request) = decode_authenticated_request(&request_plaintext) {
+                    if let Ok((request, req_upgrade)) = decode_authenticated_request_with_upgrade(&request_plaintext) {
                         if let Some(service) = supported_logical_service(&request.service_name) {
                             has_embedded_request = true;
+                            embedded_upgrade = req_upgrade;
+                            embedded_conn_type = request.request_conn_type;
                             if service != SupportedLogicalService::MessageCenter
                                 && !request.private_data.is_empty()
                             {
@@ -220,7 +224,9 @@ impl PeerInitiatedMessageCenterRoute {
                                     )
                                     .ok();
                             }
-                            let phase = if request.further_confirm {
+                            let needs_p2p = embedded_conn_type == 32
+                                || embedded_upgrade.as_ref().is_some_and(|u| u.server_query.is_some());
+                            let phase = if request.further_confirm || needs_p2p {
                                 PeerInitiatedRoutePhase::AwaitingResponseAck
                             } else {
                                 PeerInitiatedRoutePhase::Connected
@@ -338,7 +344,15 @@ impl PeerInitiatedMessageCenterRoute {
                     send_protocol_packet(session, &outer)?;
                 }
                 if has_embedded_request {
-                    route.send_accept_response(session, &effective_keys)?;
+                    let needs_p2p = embedded_conn_type == 32
+                        || embedded_upgrade.as_ref().is_some_and(|u| u.server_query.is_some());
+                    let upgrade_reply = needs_p2p.then(|| {
+                        crate::platform::wifi_p2p::build_p2p_upgrade_reply_for_query(
+                            embedded_upgrade.as_ref().and_then(|u| u.server_query.as_ref()),
+                            &local_device_info.ip,
+                        )
+                    });
+                    route.send_accept_response_with_upgrade(session, &effective_keys, upgrade_reply)?;
                     if route.is_connected() && route.service == SupportedLogicalService::MessageCenter {
                         route.send_initial_networking(session, local_device_info, &effective_keys)?;
                     }
@@ -453,14 +467,24 @@ impl PeerInitiatedMessageCenterRoute {
         session: &mut XiaomiKcpSession,
         keys: &DirectionalD2dKeys,
     ) -> Result<(), AttemptFailure> {
+        self.send_accept_response_with_upgrade(session, keys, None)
+    }
+
+    pub(super) fn send_accept_response_with_upgrade(
+        &self,
+        session: &mut XiaomiKcpSession,
+        keys: &DirectionalD2dKeys,
+        upgrade: Option<crate::continuity::wire::netbus_frame::LogiConnUpgradeFrame>,
+    ) -> Result<(), AttemptFailure> {
         let effective_keys = self.derived_keys.as_ref().unwrap_or(keys);
-        let response = response_inner_frame(LogiConnResponseFrame {
+        let mut response = response_inner_frame(LogiConnResponseFrame {
             status: 0,
             private_data: Vec::new(),
             field3_enabled: true,
             tunnel_capacity: None,
             description: String::new(),
         });
+        response.upgrade = upgrade;
         let outer = encode_protocol_miconnect_frame(
             self.local_id,
             self.peer_id,
@@ -597,36 +621,6 @@ impl PeerInitiatedMessageCenterRoute {
             encrypted = logical.encrypt,
             "Outbound KCP peer route received logical protocol frame"
         );
-        if inner.upgrade.is_some() {
-            tracing::info!(
-                logi_conn_id = self.logi_conn_id,
-                device_id = %self.identity.did,
-                "Received LOGICAL_CONN_UPGRADE on outbound KCP peer route; sending CLIENT_INTRODUCTION_ACK"
-            );
-            let ack = crate::continuity::wire::netbus_frame::LogiConnUpgradeFrame {
-                frame_type: 4,
-                client_introduction_ack: Some(
-                    crate::continuity::wire::netbus_frame::LogiConnClientIntroductionAckFrame {
-                        device_id: self.identity.did.clone(),
-                    },
-                ),
-            };
-            let ack_inner = crate::continuity::wire::netbus_frame::upgrade_inner_frame(ack);
-            let outer = encode_protocol_miconnect_frame(
-                self.local_id,
-                self.peer_id,
-                self.logi_conn_id,
-                &ack_inner,
-                Some(&effective_keys),
-            )
-            .map_err(|_| AttemptFailure::EncodeLogicalOpen)?;
-            send_protocol_packet(session, &outer)?;
-            self.phase = PeerInitiatedRoutePhase::Connected;
-            if self.clipboard_channel.is_some() {
-                self.send_clipboard_channel_open(session, outbound_clipboards, &effective_keys)?;
-            }
-            return Ok(true);
-        }
         match inner.frame {
             Some(logi_conn_inner_frame::Frame::Request(request)) => {
                 if let Some(hs) = self.server_handshake.as_mut() {
@@ -651,8 +645,19 @@ impl PeerInitiatedMessageCenterRoute {
                     .ok();
                     self.clipboard_channel_opened = false;
                 }
-                self.send_accept_response(session, &effective_keys)?;
-                self.phase = if request.further_confirm {
+                let needs_p2p = request.request_conn_type == 32
+                    || inner
+                        .upgrade
+                        .as_ref()
+                        .is_some_and(|u| u.server_query.is_some());
+                let upgrade_reply = needs_p2p.then(|| {
+                    crate::platform::wifi_p2p::build_p2p_upgrade_reply_for_query(
+                        inner.upgrade.as_ref().and_then(|u| u.server_query.as_ref()),
+                        &local_device_info.ip,
+                    )
+                });
+                self.send_accept_response_with_upgrade(session, &effective_keys, upgrade_reply)?;
+                self.phase = if request.further_confirm || needs_p2p {
                     PeerInitiatedRoutePhase::AwaitingResponseAck
                 } else {
                     PeerInitiatedRoutePhase::Connected
@@ -663,7 +668,7 @@ impl PeerInitiatedMessageCenterRoute {
                 if self.is_connected() && self.clipboard_channel.is_some() {
                     self.send_clipboard_channel_open(session, outbound_clipboards, &effective_keys)?;
                 }
-                Ok(true)
+                return Ok(true);
             }
             Some(logi_conn_inner_frame::Frame::Disconnect(disc)) => {
                 tracing::info!(
@@ -672,14 +677,35 @@ impl PeerInitiatedMessageCenterRoute {
                     reason = %disc.reason,
                     "Outbound KCP peer route received Disconnect frame"
                 );
-                Ok(false)
+                return Ok(false);
             }
             Some(logi_conn_inner_frame::Frame::ResponseAck(ack)) => {
-                if self.phase != PeerInitiatedRoutePhase::AwaitingResponseAck {
-                    return Err(AttemptFailure::LogicalRouteMismatch);
-                }
                 if ack.status != 0 {
                     return Err(AttemptFailure::LogicalOpenRejected(ack.status));
+                }
+                if let Some(ref upgrade) = inner.upgrade {
+                    if let Some(ref avail) = upgrade.server_available {
+                        tracing::info!(
+                            logi_conn_id = self.logi_conn_id,
+                            "Received P2P ServerAvailable in ResponseAck on outbound peer route; connecting to phone P2P GO"
+                        );
+                        crate::platform::wifi_p2p::spawn_p2p_client_upgrade_worker(
+                            avail.clone(),
+                            self.local_id,
+                            self.peer_id,
+                            self.logi_conn_id,
+                            local_device_info.device_id_short.clone(),
+                            self.identity.did.clone(),
+                            local_device_info.device_name.clone(),
+                            self.identity.uid.clone(),
+                            effective_keys.clone(),
+                            self.clipboard_channel.take(),
+                            outbound_clipboards.clone(),
+                        );
+                        self.clipboard_channel_opened = true;
+                        self.phase = PeerInitiatedRoutePhase::Connected;
+                        return Ok(true);
+                    }
                 }
                 self.phase = PeerInitiatedRoutePhase::Connected;
                 if self.service == SupportedLogicalService::MessageCenter {
@@ -687,8 +713,85 @@ impl PeerInitiatedMessageCenterRoute {
                 } else if self.clipboard_channel.is_some() {
                     self.send_clipboard_channel_open(session, outbound_clipboards, &effective_keys)?;
                 }
-                Ok(true)
+                return Ok(true);
             }
+            _ => {}
+        }
+        if let Some(ref upgrade) = inner.upgrade {
+            tracing::info!(
+                logi_conn_id = self.logi_conn_id,
+                frame_type = upgrade.frame_type,
+                has_available = upgrade.server_available.is_some(),
+                has_query = upgrade.server_query.is_some(),
+                has_intro = upgrade.client_introduction.is_some(),
+                "Received LOGICAL_CONN_UPGRADE on outbound KCP peer route"
+            );
+            if let Some(ref avail) = upgrade.server_available {
+                crate::platform::wifi_p2p::spawn_p2p_client_upgrade_worker(
+                    avail.clone(),
+                    self.local_id,
+                    self.peer_id,
+                    self.logi_conn_id,
+                    local_device_info.device_id_short.clone(),
+                    self.identity.did.clone(),
+                    local_device_info.device_name.clone(),
+                    self.identity.uid.clone(),
+                    effective_keys.clone(),
+                    self.clipboard_channel.take(),
+                    outbound_clipboards.clone(),
+                );
+                self.clipboard_channel_opened = true;
+                self.phase = PeerInitiatedRoutePhase::Connected;
+                return Ok(true);
+            }
+            if upgrade.server_query.is_some() {
+                let reply = crate::platform::wifi_p2p::build_p2p_upgrade_reply_for_query(
+                    upgrade.server_query.as_ref(),
+                    &local_device_info.ip,
+                );
+                let reply_inner = crate::continuity::wire::netbus_frame::upgrade_inner_frame(reply);
+                let outer = encode_protocol_miconnect_frame(
+                    self.local_id,
+                    self.peer_id,
+                    self.logi_conn_id,
+                    &reply_inner,
+                    Some(&effective_keys),
+                )
+                .map_err(|_| AttemptFailure::EncodeLogicalOpen)?;
+                send_protocol_packet(session, &outer)?;
+                return Ok(true);
+            }
+            let ack = crate::continuity::wire::netbus_frame::LogiConnUpgradeFrame {
+                frame_type: 4,
+                server_available: None,
+                server_query: None,
+                client_introduction: None,
+                client_introduction_ack: Some(
+                    crate::continuity::wire::netbus_frame::LogiConnClientIntroductionAckFrame {
+                        device_id: self.identity.did.clone(),
+                    },
+                ),
+            };
+            let ack_inner = crate::continuity::wire::netbus_frame::upgrade_inner_frame(ack);
+            let outer = encode_protocol_miconnect_frame(
+                self.local_id,
+                self.peer_id,
+                self.logi_conn_id,
+                &ack_inner,
+                Some(&effective_keys),
+            )
+            .map_err(|_| AttemptFailure::EncodeLogicalOpen)?;
+            send_protocol_packet(session, &outer)?;
+            self.phase = PeerInitiatedRoutePhase::Connected;
+            if self.clipboard_channel.is_some() {
+                self.send_clipboard_channel_open(session, outbound_clipboards, &effective_keys)?;
+            }
+            return Ok(true);
+        }
+        match inner.frame {
+            Some(logi_conn_inner_frame::Frame::Request(_))
+            | Some(logi_conn_inner_frame::Frame::Disconnect(_))
+            | Some(logi_conn_inner_frame::Frame::ResponseAck(_)) => Ok(true),
             Some(logi_conn_inner_frame::Frame::AuthHandshake(auth)) => {
                 let handshake = match self.server_handshake.as_mut() {
                     Some(existing) => existing,

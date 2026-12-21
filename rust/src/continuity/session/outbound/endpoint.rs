@@ -441,8 +441,115 @@ pub(super) fn probe_endpoint(
                             .connection_tracker
                             .register_outbound_device(context.discovery_device_id),
                     );
+                    post_auth.notify_sub_retries_left = 20;
+                    post_auth.notify_sub_retry_at = Some(Instant::now() + Duration::from_secs(3));
+                    if let (Some(route), Some(keys)) =
+                        (message_center.as_ref(), logical.keys.as_ref())
+                    {
+                        let dst_id: String = peer_display
+                            .device_id
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(context.discovery_device_id)
+                            .chars()
+                            .take(8)
+                            .collect();
+                        let init_seq =
+                            crate::services::notify_trans::NotifyTransService::build_client_init_packets();
+                        for (idx, payload) in init_seq.into_iter().enumerate() {
+                            let rec = crate::services::clipboard::message_center::DynamicTopicRecord {
+                                sequence: ((idx + 1) as u8) & 0x0f,
+                                topic_name: crate::services::notify_trans::TOPIC.to_string(),
+                                extend_data: payload,
+                            };
+                            if let Ok(encoded_topic) =
+                                crate::services::clipboard::message_center::encode_addressed_dynamic_topic_message(
+                                    &rec,
+                                    &local_device_info.device_id,
+                                    std::slice::from_ref(&dst_id),
+                                )
+                            {
+                                if let Ok(sync_out) =
+                                    crate::continuity::wire::sync_frame::build_message_center_sync(&encoded_topic)
+                                {
+                                    tracing::info!(
+                                        src_id = %local_device_info.device_id,
+                                        dst_id = %dst_id,
+                                        seq = rec.sequence,
+                                        "Sending addressed 0xFF+0xFE notifi_trans init packet to phone"
+                                    );
+                                    let _ = route.send_connected_module(
+                                        &mut session,
+                                        PayloadModule::MessageCenter,
+                                        &sync_out,
+                                        keys,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     if let Some(capture) = post_auth.realtime_capture {
                         capture.capture_note("route_connected");
+                    }
+                }
+                (true, true) => {
+                    if let Some(retry_at) = post_auth.notify_sub_retry_at {
+                        if Instant::now() >= retry_at {
+                            post_auth.notify_sub_retries_left = post_auth.notify_sub_retries_left.saturating_sub(1);
+                            post_auth.notify_sub_retry_at = (post_auth.notify_sub_retries_left > 0)
+                                .then(|| Instant::now() + Duration::from_secs(3));
+                            if let (Some(route), Some(keys)) = (message_center.as_ref(), logical.keys.as_ref()) {
+                                let dst_id: String = peer_display
+                                    .device_id
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(context.discovery_device_id)
+                                    .chars()
+                                    .take(8)
+                                    .collect();
+                                let has_key = crate::runtime::plugins::plugin_host()
+                                    .is_some_and(|h| h.notify_trans.encryption_key(&dst_id).is_some());
+                                let init_pkts = crate::services::notify_trans::NotifyTransService::build_client_init_packets();
+                                let pkts_to_send: Vec<Vec<u8>> = if has_key {
+                                    init_pkts.into_iter().skip(1).collect()
+                                } else {
+                                    init_pkts
+                                };
+                                let base_seq = (22u8.wrapping_sub(post_auth.notify_sub_retries_left)).wrapping_mul(2);
+                                for (idx, pkt) in pkts_to_send.into_iter().enumerate() {
+                                    let rec = crate::services::clipboard::message_center::DynamicTopicRecord {
+                                        sequence: base_seq.wrapping_add(idx as u8) & 0x0f,
+                                        topic_name: crate::services::notify_trans::TOPIC.to_string(),
+                                        extend_data: pkt,
+                                    };
+                                    if let Ok(encoded_topic) =
+                                        crate::services::clipboard::message_center::encode_addressed_dynamic_topic_message(
+                                            &rec,
+                                            &local_device_info.device_id,
+                                            std::slice::from_ref(&dst_id),
+                                        )
+                                    {
+                                        if let Ok(sync_out) =
+                                            crate::continuity::wire::sync_frame::build_message_center_sync(&encoded_topic)
+                                        {
+                                            tracing::info!(
+                                                src_id = %local_device_info.device_id,
+                                                dst_id = %dst_id,
+                                                seq = rec.sequence,
+                                                has_key,
+                                                "Retrying addressed 0xFF+0xFE notifi_trans packet to phone"
+                                            );
+                                            let _ = route.send_connected_module(
+                                                &mut session,
+                                                PayloadModule::MessageCenter,
+                                                &sync_out,
+                                                keys,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 (true, false) => {
@@ -679,7 +786,7 @@ pub(super) fn probe_endpoint(
                                         &ring_pkt.encode(),
                                     );
                                     for (svc_name, tr) in [
-                                        ("com.milink.service:shared_channel", 0x10_u32),
+                                        ("com.milink.service:shared_channel", 0x30_u32),
                                     ] {
                                         let local_id = next_peer_route_local_id(
                                             &logical,

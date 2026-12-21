@@ -155,8 +155,9 @@ pub fn decode_fdaa_payload(data: &[u8]) -> Vec<u8> {
 /// or `0xFDAA` (`[0xFF, len_hi, len_lo]` + byte stuffing).
 #[derive(Default)]
 pub struct GattFrameReassembler {
-    fcc0_buf: Vec<u8>,
+    fcc0_chunks: std::collections::BTreeMap<u8, Vec<u8>>,
     fcc0_seq: Option<u16>,
+    fcc0_total_chunks: Option<usize>,
     fdaa_buf: Vec<u8>,
     fdaa_remaining: usize,
 }
@@ -167,12 +168,12 @@ impl GattFrameReassembler {
     }
 
     pub fn clear(&mut self) {
-        self.fcc0_buf.clear();
+        self.fcc0_chunks.clear();
         self.fcc0_seq = None;
+        self.fcc0_total_chunks = None;
         self.fdaa_buf.clear();
         self.fdaa_remaining = 0;
     }
-
     /// Feed a single GATT notification or write chunk; returns `Some(payload)` once a complete
     /// frame has been reassembled and unframed.
     pub fn feed(&mut self, data: &[u8]) -> Option<Vec<u8>> {
@@ -229,6 +230,7 @@ impl GattFrameReassembler {
         if stripped.len() >= 8 && stripped[0] == 0x55 && stripped[1] == 0xAA {
             let header_len = (stripped[3] & 0x0F) as usize;
             let seq = u16::from_be_bytes([stripped[4], stripped[5]]);
+            let chunk_idx = stripped[6];
             let flags = stripped[7];
             let is_first = (flags & 0x80) != 0;
             let is_last = (flags & 0x40) != 0;
@@ -242,25 +244,47 @@ impl GattFrameReassembler {
             let chunk_data = &stripped[payload_start..payload_end];
 
             if is_first && is_last {
-                self.fcc0_buf.clear();
+                self.fcc0_chunks.clear();
                 self.fcc0_seq = None;
+                self.fcc0_total_chunks = None;
                 return Some(chunk_data.to_vec());
-            } else if is_first {
-                self.fcc0_buf.clear();
-                self.fcc0_seq = Some(seq);
-                self.fcc0_buf.extend_from_slice(chunk_data);
-                return None;
-            } else if self.fcc0_seq == Some(seq) {
-                self.fcc0_buf.extend_from_slice(chunk_data);
-                if is_last {
-                    self.fcc0_seq = None;
-                    return Some(std::mem::take(&mut self.fcc0_buf));
-                } else {
-                    return None;
-                }
-            } else {
-                return None;
             }
+
+            if is_first {
+                let matches_inflight = self
+                    .fcc0_seq
+                    .is_some_and(|s| s == seq || s == seq.wrapping_add(1));
+                if !matches_inflight {
+                    self.fcc0_chunks.clear();
+                    self.fcc0_total_chunks = None;
+                }
+                self.fcc0_seq = Some(seq);
+                self.fcc0_chunks.insert(0, chunk_data.to_vec());
+            } else {
+                if self.fcc0_seq.is_none() {
+                    self.fcc0_seq = Some(seq);
+                }
+                self.fcc0_chunks.insert(chunk_idx, chunk_data.to_vec());
+                if is_last {
+                    self.fcc0_total_chunks = Some((chunk_idx as usize) + 1);
+                }
+            }
+
+            if let Some(total) = self.fcc0_total_chunks {
+                if (0..total as u8).all(|i| self.fcc0_chunks.contains_key(&i)) {
+                    let mut out = Vec::new();
+                    for i in 0..total as u8 {
+                        if let Some(part) = self.fcc0_chunks.get(&i) {
+                            out.extend_from_slice(part);
+                        }
+                    }
+                    self.fcc0_chunks.clear();
+                    self.fcc0_seq = None;
+                    self.fcc0_total_chunks = None;
+                    return Some(out);
+                }
+            }
+            return None;
         }
 
         Some(stripped.to_vec())

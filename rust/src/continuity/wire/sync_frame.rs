@@ -227,6 +227,34 @@ pub fn linux_pc_business_services() -> Vec<BusinessServiceInfoFrame> {
             flag: 0,
             customized_app_name: String::new(),
         },
+        BusinessServiceInfoFrame {
+            service_name: "notifi_trans".into(),
+            package_name: "com.milink.service".into(),
+            service_data: vec![0x35, 0x01, 0x01, 0x03],
+            flag: 1,
+            customized_app_name: String::new(),
+        },
+        BusinessServiceInfoFrame {
+            service_name: "NotificationTrans".into(),
+            package_name: "com.milink.service".into(),
+            service_data: vec![0x35, 0x01, 0x01, 0x03],
+            flag: 1,
+            customized_app_name: String::new(),
+        },
+        BusinessServiceInfoFrame {
+            service_name: "NotificationTrans".into(),
+            package_name: "pcmanager".into(),
+            service_data: vec![0x35, 0x01, 0x01, 0x03],
+            flag: 1,
+            customized_app_name: String::new(),
+        },
+        BusinessServiceInfoFrame {
+            service_name: "UpgradeContinuityService".into(),
+            package_name: "com.milink.service".into(),
+            service_data: Vec::new(),
+            flag: 0,
+            customized_app_name: String::new(),
+        },
     ]
 }
 
@@ -505,15 +533,27 @@ pub struct ServiceInfoChangeFrame {
     pub is_online: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ParsedChangeNotification {
     ScreenState { is_on: bool, is_locked: bool },
     NameChange(String),
     ServiceInfo { service_name: String, is_online: bool },
+    DeviceInfo(TrustedDeviceInfoFrame),
     Raw { command: i32 },
 }
 
 pub fn parse_change_notify(bytes: &[u8]) -> anyhow::Result<ParsedChangeNotification> {
+    if let Ok(outer) = DeviceChangeNotifyOuterWireFrame::decode(bytes) {
+        if outer.command == SyncCommand::ChangeNotify as i32 {
+            if let Some(inner) = outer.change_notify {
+                if let Some(dev) = inner.dev {
+                    if !dev.device_id.is_empty() || !dev.device_id_short.is_empty() {
+                        return Ok(ParsedChangeNotification::DeviceInfo(dev));
+                    }
+                }
+            }
+        }
+    }
     let sync = SyncNetworkingFrame::decode(bytes).context("decode SyncNetworkingFrame")?;
     if sync.command != SyncCommand::ChangeNotify as i32 {
         bail!("expected ChangeNotify command 3, got {}", sync.command);
@@ -705,7 +745,7 @@ struct DeviceChangeNotifyOuterWireFrame {
 pub fn build_device_offline_notify(device: &TrustedDeviceInfoFrame) -> anyhow::Result<Vec<u8>> {
     validate_outgoing_device_info(device)?;
     let mut dev = device.clone();
-    dev.medium_types = 128 | 2;
+    dev.medium_types = 256 | 128 | 32 | 2;
     Ok(DeviceChangeNotifyOuterWireFrame {
         command: SyncCommand::ChangeNotify as i32,
         change_notify: Some(DeviceChangeNotifyInnerWireFrame {

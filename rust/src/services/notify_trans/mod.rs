@@ -314,6 +314,20 @@ struct PeerState {
     encryption_key: Option<[u8; 32]>,
     encryption_number: Option<i32>,
 }
+/// One persisted cross-device notification history item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationHistoryItem {
+    pub id: i64,
+    pub package_name: String,
+    pub category: String,
+    pub title: String,
+    pub content: String,
+    pub verify_code: String,
+    pub device_name: String,
+    pub peer_id: String,
+    pub timestamp_ms: i64,
+}
+
 /// Host hook for forwarded notifications (`NotificationController` side).
 pub trait NotificationSink: Send + Sync {
     /// Deliver one forwarded `NotificationMessage`.
@@ -324,6 +338,7 @@ pub trait NotificationSink: Send + Sync {
 pub struct NotifyTransService {
     peers: Mutex<HashMap<String, PeerState>>,
     sink: Mutex<Option<Arc<dyn NotificationSink>>>,
+    history: Mutex<Vec<NotificationHistoryItem>>,
     /// Outbound publish hook: `(device_id, encoded MessageEntity)`.
     publisher: Mutex<Option<Arc<dyn Fn(&str, Vec<u8>) + Send + Sync>>>,
 }
@@ -335,12 +350,87 @@ impl Default for NotifyTransService {
 }
 
 impl NotifyTransService {
+    fn persisted_history_path() -> std::path::PathBuf {
+        crate::daemon::default_data_directory().join("notification_history.json")
+    }
+
+    fn load_persisted_history() -> Vec<NotificationHistoryItem> {
+        let Ok(bytes) = std::fs::read(Self::persisted_history_path()) else {
+            return Vec::new();
+        };
+        serde_json::from_slice::<Vec<NotificationHistoryItem>>(&bytes).unwrap_or_default()
+    }
+
+    fn save_persisted_history(items: &[NotificationHistoryItem]) {
+        if let Ok(bytes) = serde_json::to_vec(items) {
+            let _ = std::fs::write(Self::persisted_history_path(), bytes);
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             peers: Mutex::new(HashMap::new()),
             sink: Mutex::new(None),
+            history: Mutex::new(Self::load_persisted_history()),
             publisher: Mutex::new(None),
         }
+    }
+
+    pub fn record_notification(&self, peer_id: &str, message: &NotificationMessage) -> NotificationHistoryItem {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        static NEXT_ID: AtomicI64 = AtomicI64::new(1);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let ts = if message.timestamp > 1_000_000_000_000 {
+            message.timestamp
+        } else if message.timestamp > 1_000_000_000 {
+            message.timestamp * 1000
+        } else {
+            now_ms
+        };
+        let id = now_ms.saturating_mul(1000) + (NEXT_ID.fetch_add(1, Ordering::Relaxed) % 1000);
+        let item = NotificationHistoryItem {
+            id,
+            package_name: message.package_name.trim().to_string(),
+            category: message.category.trim().to_string(),
+            title: message.title.trim().to_string(),
+            content: message.content.trim().to_string(),
+            verify_code: message.verify_code.trim().to_string(),
+            device_name: if !message.device_name.trim().is_empty() {
+                message.device_name.trim().to_string()
+            } else {
+                peer_id.trim().to_string()
+            },
+            peer_id: peer_id.trim().to_string(),
+            timestamp_ms: ts,
+        };
+        let mut guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(0, item.clone());
+        if guard.len() > 100 {
+            guard.truncate(100);
+        }
+        Self::save_persisted_history(&guard);
+        item
+    }
+
+    pub fn list_history(&self) -> Vec<NotificationHistoryItem> {
+        self.history.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn delete_history_item(&self, id: i64) -> bool {
+        let mut guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        let before = guard.len();
+        guard.retain(|item| item.id != id);
+        let changed = guard.len() != before;
+        if changed {
+            Self::save_persisted_history(&guard);
+        }
+        changed
+    }
+
+    pub fn clear_history(&self) {
+        let mut guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+        Self::save_persisted_history(&guard);
     }
 
     pub fn set_notification_sink(&self, sink: Arc<dyn NotificationSink>) {
@@ -379,15 +469,21 @@ impl NotifyTransService {
             .map(|state| state.pending_key.is_some())
             .unwrap_or(false)
     }
-
     pub fn encryption_key(&self, peer_id: &str) -> Option<[u8; 32]> {
-        self.peers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let guard = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        guard
             .get(peer_id)
             .and_then(|state| state.encryption_key)
+            .or_else(|| guard.values().find_map(|state| state.encryption_key))
     }
 
+    pub fn install_peer_encryption_key(&self, peer_id: &str, key: [u8; 32], number: i32) {
+        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let state = peers.entry(peer_id.to_string()).or_default();
+        state.encryption_key = Some(key);
+        state.encryption_number = Some(number);
+        state.pending_key = None;
+    }
     /// Handle one inbound named-topic payload and return the response bytes
     /// to publish back (or `None` for fire-and-forget methods).
     pub fn handle_named_topic(
@@ -425,6 +521,43 @@ impl NotifyTransService {
                 // the delivery is fire-and-forget.
                 if entity.method_name == constants::METHOD_TRANS {
                     self.deliver(peer_id, entity);
+                } else if entity.method_name == constants::METHOD_HANDLE {
+                    self.deliver(peer_id, entity);
+                }
+                None
+            }
+            constants::CLASS_KEY_CALLBACK => {
+                if entity.method_name == constants::METHOD_SUCCESS {
+                    if let Some(result_val) = entity.get(constants::PARAM_RESULT) {
+                        if let Ok(info) =
+                            serde_json::from_value::<EncryptionInfo>(result_val.clone())
+                        {
+                            if let Ok(key) = decode_encryption_key(&info.encryption_key) {
+                                {
+                                    let mut peers =
+                                        self.peers.lock().unwrap_or_else(|e| e.into_inner());
+                                    let state = peers.entry(peer_id.to_string()).or_default();
+                                    state.encryption_key = Some(key);
+                                    state.encryption_number = Some(info.encryption_number);
+                                    state.pending_key = None;
+                                }
+                                tracing::info!(
+                                    %peer_id,
+                                    enc_number = info.encryption_number,
+                                    "notifi_trans client received key_callback and installed encryption key"
+                                );
+                                let mut ack = MessageEntity::new(
+                                    constants::CLASS_TRANS,
+                                    constants::METHOD_ACK_KEY,
+                                );
+                                ack.put(
+                                    constants::PARAM_ENC_NUMBER,
+                                    serde_json::json!(info.encryption_number),
+                                );
+                                return Some(ack);
+                            }
+                        }
+                    }
                 }
                 None
             }
@@ -570,6 +703,7 @@ impl NotifyTransService {
                 message.verify_code = plain;
             }
         }
+        let _ = self.record_notification(peer_id, &message);
         if let Some(sink) = self.sink.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             sink.on_notification(peer_id, &message);
         }
@@ -585,6 +719,144 @@ impl NotifyTransService {
             .ok_or_else(|| anyhow::anyhow!("notifi_trans publisher is not wired"))?;
         publisher(peer_id, entity.encode());
         Ok(())
+    }
+
+    /// Builds the initial client handshake packets (`exc_key` + default `sub`)
+    /// sent when a PC connects to a phone's `notifi_trans` topic.
+    pub fn default_subscription_app_list() -> Vec<serde_json::Value> {
+        let default_packages = [
+            "com.android.incallui",
+            "com.android.mms",
+            "com.miui.mms",
+            "com.tencent.mm",
+            "com.tencent.mobileqq",
+            "com.tencent.wework",
+            "com.alibaba.android.rimet",
+            "com.ss.android.lark",
+            "com.coolapk.market",
+            "com.xingin.xhs",
+            "com.eg.android.AlipayGphone",
+            "tv.danmaku.bili",
+        ];
+        default_packages
+            .iter()
+            .map(|pkg| serde_json::json!({ "packageName": *pkg, "firstInstallTime": 0 }))
+            .collect()
+    }
+
+    /// Builds an `un_sub` packet for all default packages so the phone clears
+    /// any stale `DeviceSubInfo` (e.g. with an outdated `deviceType`) before
+    /// re-creating it on the following `sub` call.
+    pub fn build_client_unsubscribe_packet() -> Vec<u8> {
+        let mut un_sub = MessageEntity::new(constants::CLASS_TRANS, constants::METHOD_UN_SUB);
+        un_sub.put(
+            constants::PARAM_APP_LIST,
+            serde_json::json!(Self::default_subscription_app_list()),
+        );
+        un_sub.encode()
+    }
+
+    pub fn build_client_query_packet() -> Vec<u8> {
+        let query = MessageEntity::new(constants::CLASS_TRANS, constants::METHOD_QUERY);
+        query.encode()
+    }
+
+    fn migrated_peers() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+        static MIGRATED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+            std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        &MIGRATED
+    }
+
+    pub fn needs_device_type_migration(peer_id: &str) -> bool {
+        !Self::migrated_peers()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&peer_id.trim().to_ascii_uppercase())
+    }
+
+    pub fn mark_device_type_migrated(peer_id: &str) {
+        Self::migrated_peers()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(peer_id.trim().to_ascii_uppercase());
+    }
+
+    pub fn build_client_init_packets() -> Vec<Vec<u8>> {
+        let exc_key = MessageEntity::new(constants::CLASS_TRANS, constants::METHOD_EXC_KEY);
+        let mut sub = MessageEntity::new(constants::CLASS_TRANS, constants::METHOD_SUB);
+        sub.put(
+            constants::PARAM_APP_LIST,
+            serde_json::json!(Self::default_subscription_app_list()),
+        );
+        vec![exc_key.encode(), sub.encode()]
+    }
+
+    /// Builds `notificationTrans.exchangeEncryptionKey(local_device_id, callback)` JSON-RPC 2.0 request.
+    pub fn build_jsonrpc_exchange_key(local_device_id: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "notificationTrans.exchangeEncryptionKey",
+            "params": [
+                local_device_id,
+                {
+                    "packageName": "com.milink.service",
+                    "name": "EncryptionKeyCallback",
+                    "handleName": "encryptionKeyCallback@1"
+                }
+            ]
+        }))
+        .unwrap_or_default()
+    }
+
+    /// Builds `notificationTrans.ackEncryptionKey(local_device_id, enc_number)` JSON-RPC 2.0 request.
+    pub fn build_jsonrpc_ack_key(local_device_id: &str, enc_number: i32) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "notificationTrans.ackEncryptionKey",
+            "params": [local_device_id, enc_number]
+        }))
+        .unwrap_or_default()
+    }
+
+    /// Builds `notificationTrans.subscribe(local_device_id, app_list, callback, "sub_remote")` JSON-RPC 2.0 request.
+    pub fn build_jsonrpc_subscribe(local_device_id: &str) -> Vec<u8> {
+        let default_packages = [
+            "com.android.mms",
+            "com.miui.mms",
+            "com.tencent.mm",
+            "com.tencent.mobileqq",
+            "com.alibaba.android.rimet",
+            "com.ss.android.lark",
+            "com.xingin.xhs",
+            "com.Coolapk.market",
+            "com.eg.android.AlipayGphone",
+            "com.sankuai.meituan",
+            "com.jingdong.app.mall",
+            "com.taobao.taobao",
+            "tv.danmaku.bili",
+        ];
+        let app_list: Vec<serde_json::Value> = default_packages
+            .iter()
+            .map(|pkg| serde_json::json!({ "packageName": *pkg, "firstInstallTime": 0 }))
+            .collect();
+        serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "notificationTrans.subscribe",
+            "params": [
+                local_device_id,
+                app_list,
+                {
+                    "packageName": "com.milink.service",
+                    "name": "SubscribeCallback",
+                    "handleName": "subscribeCallback@1"
+                },
+                "sub_remote"
+            ]
+        }))
+        .unwrap_or_default()
     }
 
     /// Drop all state for a peer (connection teardown).
@@ -837,5 +1109,32 @@ mod tests {
         assert!(service
             .handle_named_topic("peer-1", TOPIC, &[], &callback_class.encode())
             .is_none());
+    }
+
+    #[test]
+    fn client_key_callback_installs_key_and_emits_ack_key() {
+        use base64::Engine;
+
+        let service = NotifyTransService::new();
+        let init_packets = NotifyTransService::build_client_init_packets();
+        assert_eq!(init_packets.len(), 2);
+
+        let key = [0x42u8; 32];
+        let mut key_cb = MessageEntity::new(constants::CLASS_KEY_CALLBACK, constants::METHOD_SUCCESS);
+        key_cb.put(
+            constants::PARAM_RESULT,
+            serde_json::json!(EncryptionInfo {
+                encryption_key: base64::engine::general_purpose::STANDARD.encode(key),
+                encryption_number: 77,
+            }),
+        );
+        let ack_bytes = service
+            .handle_named_topic("phone-peer", TOPIC, &[], &key_cb.encode())
+            .expect("client must emit ack_key on key_callback");
+        let ack_entity = MessageEntity::decode(&ack_bytes).unwrap();
+        assert_eq!(ack_entity.class_name, constants::CLASS_TRANS);
+        assert_eq!(ack_entity.method_name, constants::METHOD_ACK_KEY);
+        assert_eq!(ack_entity.enc_number(), Some(77));
+        assert_eq!(service.encryption_key("phone-peer"), Some(key));
     }
 }

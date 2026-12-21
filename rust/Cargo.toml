@@ -172,6 +172,7 @@ serde_json = "1"
 sha1 = "0.10"
 urlencoding = "2"
 
+flate2 = "1.1.9"
 # 工具
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }

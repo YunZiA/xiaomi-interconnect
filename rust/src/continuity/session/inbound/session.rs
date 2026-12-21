@@ -114,6 +114,53 @@ impl InboundLogicalSession {
         matches!(self, Self::Connected(route) if route.connected)
     }
 
+    pub(super) fn send_notify_trans_init(
+        &mut self,
+        session: &mut XiaomiKcpSession,
+        local_device_id: &str,
+        fallback_peer_id: &str,
+    ) {
+        if let Self::Connected(route) = self {
+            let dst_id: String = route
+                .peer_display
+                .device_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_peer_id)
+                .chars()
+                .take(8)
+                .collect();
+            for (idx, payload) in
+                crate::services::notify_trans::NotifyTransService::build_client_init_packets()
+                    .into_iter()
+                    .enumerate()
+            {
+                let rec = crate::services::clipboard::message_center::DynamicTopicRecord {
+                    sequence: ((idx + 1) as u8) & 0x0f,
+                    topic_name: crate::services::notify_trans::TOPIC.to_string(),
+                    extend_data: payload,
+                };
+                if let Ok(encoded_topic) =
+                    crate::services::clipboard::message_center::encode_addressed_dynamic_topic_message(
+                        &rec,
+                        local_device_id,
+                        std::slice::from_ref(&dst_id),
+                    )
+                {
+                    if let Ok(sync_out) =
+                        crate::continuity::wire::sync_frame::build_message_center_sync(&encoded_topic)
+                    {
+                        let _ = route.send_connected_module(
+                            session,
+                            crate::continuity::wire::logical_channel::PayloadModule::MessageCenter,
+                            &sync_out,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn send_clipboard_text(
         &mut self,
         session: &mut XiaomiKcpSession,

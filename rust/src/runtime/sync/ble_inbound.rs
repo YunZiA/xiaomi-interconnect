@@ -537,7 +537,7 @@ impl Runtime {
                                                         && elapsed
                                                             > std::time::Duration::from_millis(120))
                                                         || elapsed
-                                                            > std::time::Duration::from_secs(6)
+                                                            > std::time::Duration::from_secs(45)
                                                 }
                                                 None => true,
                                             };
@@ -586,6 +586,13 @@ impl Runtime {
                                     &inbound_bytes[..]
                                 };
                                 let raw = crate::bluetooth::gatt_client::decode_ble_data_formatter(raw);
+                                let inner_tp = crate::continuity::wire::trans_packet::decode_trans_packet(raw)
+                                    .map(|tp| tp.payload)
+                                    .unwrap_or(raw);
+                                if let Ok(mc) = crate::continuity::wire::netbus_frame::decode_miconnect_frame(inner_tp) {
+                                    handle_inbound_gatt_miconnect_frame(&runtime, mc).await;
+                                    continue;
+                                }
                                 let text_opt = if let Ok(Some(text)) = crate::continuity::channel_rpc::decode_clipboard_response_text(raw) {
                                     Some(text)
                                 } else if let Ok((_dest, encrypted, payload)) = crate::continuity::wire::netbus_frame::decode_phys_reuse_payload_v2(raw) {
@@ -680,7 +687,7 @@ impl Runtime {
                                         .get(&device_id)
                                         .map_or(true, |(_, pulled_at)| {
                                             now.duration_since(*pulled_at)
-                                                > std::time::Duration::from_secs(6)
+                                                > std::time::Duration::from_secs(45)
                                         });
                                     if should_pull {
                                         let prev_sig = last_latest_pull
@@ -797,13 +804,9 @@ fn spawn_ble_clipboard_pull(
                                                                 .get(&device_id)
                                                                 .map_or(true, |t| t.elapsed() > std::time::Duration::from_secs(60))
                                                         };
-                                                        let local_device_info = if need_device_info_sync {
-                                                            identity.as_ref().zip(raw_cred).map(|(id, cred)| {
-                                                                runtime.build_local_trusted_device_info(id, cred)
-                                                            })
-                                                        } else {
-                                                            None
-                                                        };
+                                                        let local_device_info = identity.as_ref().zip(raw_cred).map(|(id, cred)| {
+                                                            runtime.build_local_trusted_device_info(id, cred)
+                                                        });
                                                         let keys = cached_keys.lock().await.clone();
                                                         tracing::info!(%target_addr, need_device_info_sync, "Pulling current Xiaomi clipboard over BLE GATT");
                                                         let raw_result = crate::bluetooth::gatt_client::GattClient::fetch_long_text_with_key_and_device_info(
@@ -858,8 +861,15 @@ fn spawn_ble_clipboard_pull(
                                                                         }
                                                                     }
                                                                     let caps = crate::continuity::session::ipc_bus::extract_human_capabilities(&peer_info.business_services);
+                                                                    let actual_id = if !peer_info.device_id_short.trim().is_empty() {
+                                                                        peer_info.device_id_short.trim().to_ascii_uppercase()
+                                                                    } else if !peer_info.device_id.trim().is_empty() {
+                                                                        peer_info.device_id.trim().chars().take(8).collect::<String>().to_ascii_uppercase()
+                                                                    } else {
+                                                                        device_id.to_ascii_uppercase()
+                                                                    };
                                                                     runtime.record_peer_device_metadata(
-                                                                        &device_id,
+                                                                        &actual_id,
                                                                         &peer_info.device_name,
                                                                         &peer_info.model_name,
                                                                         &peer_info.market_name,
@@ -884,17 +894,17 @@ fn spawn_ble_clipboard_pull(
                                                                     if valid_wlan {
                                                                         if let Some(disc) = runtime.transport.discovery.lock().unwrap().as_ref() {
                                                                             disc.update_device_wlan_endpoint(
-                                                                                &device_id,
+                                                                                &actual_id,
                                                                                 &peer_info.device_name,
                                                                                 &peer_info.ip,
                                                                                 peer_info.kcp_port as u16,
                                                                             );
                                                                         }
                                                                         let entry = map
-                                                                            .entry(device_id.to_ascii_uppercase())
-                                                                            .or_insert_with(|| serde_json::json!({ "device_id": device_id.to_ascii_uppercase() }));
+                                                                            .entry(actual_id.clone())
+                                                                            .or_insert_with(|| serde_json::json!({ "device_id": actual_id }));
                                                                         if let Some(obj) = entry.as_object_mut() {
-                                                                            obj.insert("device_id".to_string(), serde_json::Value::String(device_id.to_ascii_uppercase()));
+                                                                            obj.insert("device_id".to_string(), serde_json::Value::String(actual_id.clone()));
                                                                             obj.insert("device_name".to_string(), serde_json::Value::String(if peer_info.device_name.is_empty() { device_name.clone() } else { peer_info.device_name.clone() }));
                                                                             obj.insert("ip".to_string(), serde_json::Value::String(peer_info.ip.clone()));
                                                                             obj.insert("kcp_port".to_string(), serde_json::Value::from(peer_info.kcp_port));
@@ -922,12 +932,12 @@ fn spawn_ble_clipboard_pull(
                                                                             .connected_xiaomi_devices
                                                                             .lock()
                                                                             .unwrap()
-                                                                            .remove(&device_id.to_ascii_uppercase());
+                                                                            .remove(&actual_id);
                                                                         let entry = map
-                                                                            .entry(device_id.to_ascii_uppercase())
-                                                                            .or_insert_with(|| serde_json::json!({ "device_id": device_id.to_ascii_uppercase() }));
+                                                                            .entry(actual_id.clone())
+                                                                            .or_insert_with(|| serde_json::json!({ "device_id": actual_id }));
                                                                         if let Some(obj) = entry.as_object_mut() {
-                                                                            obj.insert("device_id".to_string(), serde_json::Value::String(device_id.to_ascii_uppercase()));
+                                                                            obj.insert("device_id".to_string(), serde_json::Value::String(actual_id));
                                                                             obj.insert("device_name".to_string(), serde_json::Value::String(if peer_info.device_name.is_empty() { device_name.clone() } else { peer_info.device_name.clone() }));
                                                                             obj.insert("ip".to_string(), serde_json::Value::String(String::new()));
                                                                             obj.insert("kcp_port".to_string(), serde_json::Value::from(0));
@@ -1023,5 +1033,518 @@ fn spawn_ble_clipboard_pull(
                                                             Err(error) => tracing::info!(%target_addr, ?error, "BLE GATT clipboard pull failed"),
                                                         }
     });
+}
+
+static GATT_SERVER_HANDSHAKES: std::sync::LazyLock<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            u32,
+            (
+                crate::continuity::auth::chain::SameAccountServerHandshake,
+                u32,
+            ),
+        >,
+    >,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Handle an inbound `MiConnectFrame` written by a Xiaomi phone to our BlueZ `GattServer`
+/// (`0xFCC0` / `0xFDAA`), answering physical device-info syncs and logical P2P medium upgrades.
+async fn handle_inbound_gatt_miconnect_frame(
+    runtime: &Arc<Runtime>,
+    mc: crate::continuity::wire::netbus_frame::MiConnectFrame,
+) {
+    use crate::continuity::wire::logical_channel::{
+        decode_protocol_logical_frame, encode_protocol_miconnect_frame,
+    };
+    use crate::continuity::wire::netbus_frame::{
+        auth_handshake_inner_frame, build_miconnect_physical_sync_response,
+        decode_logi_conn_inner_frame, decode_miconnect_frame, logi_conn_inner_frame,
+        phys_conn_frame, response_inner_frame, AuthHandshakeFrame, DeviceInfo,
+        LogiConnResponseFrame, NetworkInfo, OptionalBool, PhysConnSyncDeviceInfoResponseFrame,
+        WifiCapabilites, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, TRANS_DATA_TYPE_PHYSICAL_PROTOCOL,
+    };
+    use crate::continuity::wire::trans_packet::encode_trans_packet;
+    use prost::Message as _;
+    let Some(v0) = mc.frame_v0 else {
+        return;
+    };
+    let data_dir = runtime.config.data_dir.clone();
+    let identity =
+        crate::continuity::identity::bootstrap::load_enrolled_identity(&data_dir).ok();
+    let raw_cred = identity.as_ref().and_then(|id| {
+        crate::continuity::wire::sync_frame::build_same_account_certificate_credential(id).ok()
+    });
+    let local_device_info = identity
+        .as_ref()
+        .zip(raw_cred.clone())
+        .map(|(id, cred)| runtime.build_local_trusted_device_info(id, cred));
+    let local_short_id = hex::encode_upper(runtime.local_ble_short_id());
+    let uid_str = identity.as_ref().map(|i| i.uid.as_str()).unwrap_or("");
+    let uid_hash_hex = if !uid_str.is_empty() {
+        hex::encode_upper(crate::continuity::identity::profile::account_hash_for_uid(uid_str))
+    } else {
+        String::new()
+    };
+    let reset_and_send_gatt_notify = |pkt: &[u8], reset_seq: bool| {
+        if let Ok(guard) = runtime.transport.ble_gatt_server.lock() {
+            if let Some(srv) = guard.as_ref() {
+                if reset_seq {
+                    srv.reset_notify_seq();
+                }
+                srv.send_notify(pkt);
+            }
+        }
+    };
+    let send_gatt_notify = |pkt: &[u8]| reset_and_send_gatt_notify(pkt, false);
+
+    let mut all_logi_frames = v0.logi_conn_frames;
+    if let Some(phys) = v0.phys_conn_frame {
+        if let Some(phys_conn_frame::Frame::SyncDeviceInfoRequest(req)) = phys.frame {
+            tracing::info!("Received inbound PhysConnSyncDeviceInfoRequestFrame on GATT Server");
+            if !req.conn_private_data.is_empty() {
+                if let Ok(inner_mc) = decode_miconnect_frame(&req.conn_private_data) {
+                    if let Some(in_v0) = inner_mc.frame_v0 {
+                        all_logi_frames.extend(in_v0.logi_conn_frames);
+                    }
+                } else if let Ok(si) =
+                    crate::continuity::wire::netbus_frame::LogiConnSyncInfoFrame::decode(
+                        &req.conn_private_data[..],
+                    )
+                {
+                    let inner = crate::continuity::wire::netbus_frame::sync_info_inner_frame(si);
+                    if let Ok(data) =
+                        crate::continuity::wire::netbus_frame::encode_logi_conn_inner_frame(&inner)
+                    {
+                        all_logi_frames.push(crate::continuity::wire::netbus_frame::LogiConnFrame {
+                            local_id: 1,
+                            remote_id: 0,
+                            logi_conn_id: 1,
+                            encrypt: false,
+                            data,
+                        });
+                    }
+                }
+            }
+            let phys_resp = PhysConnSyncDeviceInfoResponseFrame {
+                timestamp_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(1),
+                device_info: Some(DeviceInfo {
+                    field1_unknown: 0,
+                    device_id: local_short_id.clone(),
+                    has_temp_device_id: !uid_hash_hex.is_empty(),
+                    temp_device_id: uid_hash_hex,
+                    device_type: 4,
+                    device_name: runtime.config.device_name.clone(),
+                    field7_unknown: 0,
+                    field8_unknown: String::new(),
+                    group_id: 0,
+                    wifi_capabilities: Some(WifiCapabilites { value: 0x0078_bcef }),
+                    field11_unknown: None,
+                    field12_unknown: None,
+                    field13_unknown: 0,
+                    field14_unknown: 0,
+                    field15_unknown: String::new(),
+                    field16_unknown: String::new(),
+                }),
+                local_medium_type: 2,
+                conn_private_data: Vec::new(),
+                result_code: 0,
+                network_infos: vec![
+                    NetworkInfo {
+                        medium_type: 2,
+                        state: 0,
+                        connected: true,
+                        is_owner: Some(OptionalBool { value: false }),
+                    },
+                    NetworkInfo {
+                        medium_type: 32,
+                        state: 0,
+                        connected: true,
+                        is_owner: Some(OptionalBool { value: false }),
+                    },
+                ],
+                field7_unknown: Vec::new(),
+            };
+            if let Ok(resp_frame) = build_miconnect_physical_sync_response(1, phys_resp) {
+                if let Ok(pkt) = encode_trans_packet(TRANS_DATA_TYPE_PHYSICAL_PROTOCOL, &resp_frame)
+                {
+                    reset_and_send_gatt_notify(&pkt, true);
+                }
+            }
+        }
+    }
+
+    // Collect candidate D2D keys for decrypting logical frames
+    let mut candidate_keys = Vec::new();
+    for (sk, idx) in runtime.transport.ble_learned_d2d.lock().unwrap().values() {
+        candidate_keys.push((
+            crate::continuity::auth::d2d_cipher::DirectionalD2dKeys::from_shared_session_key(*sk),
+            *idx,
+        ));
+    }
+    let d2d_path = data_dir.join("xiaomi").join("d2d-keys.json");
+    if let Ok(bytes) = std::fs::read(&d2d_path) {
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if let Some(records) = val.get("records").and_then(|v| v.as_object()) {
+                for rec in records.values() {
+                    if let Some(sk_b64) = rec.get("shared_session_key_b64").and_then(|v| v.as_str())
+                    {
+                        if let Ok(sk) =
+                            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, sk_b64)
+                        {
+                            if sk.len() == 32 {
+                                let mut arr = [0u8; 32];
+                                arr.copy_from_slice(&sk);
+                                let l_idx = rec
+                                    .get("local_key_index")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(1) as u32;
+                                candidate_keys.push((
+                                    crate::continuity::auth::d2d_cipher::DirectionalD2dKeys::from_shared_session_key(arr),
+                                    l_idx,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for logi in all_logi_frames {
+        let in_peer_id = (logi.local_id as u8).max(1);
+        let in_conn_id = logi.logi_conn_id.max(1);
+        let mut matched_key_pair = None;
+        let mut decoded_inner = None;
+        if logi.encrypt {
+            for (cand_k, l_idx) in &candidate_keys {
+                if let Ok(inner) = decode_protocol_logical_frame(&logi, Some(cand_k)) {
+                    matched_key_pair = Some((cand_k.clone(), *l_idx));
+                    decoded_inner = Some(inner);
+                    break;
+                }
+            }
+        } else if let Ok(inner) = decode_protocol_logical_frame(&logi, None) {
+            decoded_inner = Some(inner);
+        }
+        let Some(inner) = decoded_inner else {
+            continue;
+        };
+        let local_ip = local_device_info
+            .as_ref()
+            .map(|d| d.ip.as_str())
+            .unwrap_or("");
+
+        match &inner.frame {
+            Some(logi_conn_inner_frame::Frame::SyncInfo(si)) => {
+                tracing::info!(
+                    in_conn_id,
+                    service_name = %si.service_name,
+                    device_key = si.device_key,
+                    trust_level = si.trust_level,
+                    field8_len = si.field8_unknown.len(),
+                    "Received LogiConnSyncInfoFrame on GATT Server"
+                );
+                if matched_key_pair.is_none() {
+                    for (cand_k, l_idx) in &candidate_keys {
+                        if (!si.field8_unknown.is_empty()
+                            && cand_k.open_inbound(&si.field8_unknown).is_ok())
+                            || (!si.encrypted_cred.is_empty()
+                                && cand_k.open_inbound(&si.encrypted_cred).is_ok())
+                        {
+                            matched_key_pair = Some((cand_k.clone(), *l_idx));
+                            break;
+                        }
+                    }
+                }
+                if let (Some((keys, l_idx)), Some(dev_info)) =
+                    (matched_key_pair.as_ref(), local_device_info.as_ref())
+                {
+                    if let Some(cred) = dev_info.trusted_group.as_ref().map(|g| g.encode_to_vec()) {
+                        if let Ok(recip) =
+                            crate::continuity::session::shared_routes::encode_quick_reciprocal_sync_info(
+                                3,
+                                in_peer_id,
+                                in_conn_id,
+                                uid_str,
+                                &si.service_name,
+                                (*l_idx).max(1),
+                                &cred,
+                                keys,
+                                si.timeout,
+                                si.trust_level,
+                            )
+                        {
+                            if let Ok(pkt) =
+                                encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &recip)
+                            {
+                                send_gatt_notify(&pkt);
+                            }
+                        }
+                    }
+                    if let Ok(pt) = keys.open_inbound(&si.field8_unknown) {
+                        if let Ok(emb_inner) = decode_logi_conn_inner_frame(&pt) {
+                            if let Some(logi_conn_inner_frame::Frame::Request(req)) =
+                                emb_inner.frame
+                            {
+                                crate::platform::wifi_p2p::register_pending_p2p_channel_server(
+                                    in_conn_id,
+                                    &req.private_data,
+                                    &req.service_name,
+                                );
+                                let needs_p2p = req.request_conn_type == 32
+                                    || emb_inner
+                                        .upgrade
+                                        .as_ref()
+                                        .is_some_and(|u| u.server_query.is_some());
+                                let mut resp = response_inner_frame(LogiConnResponseFrame {
+                                    status: 0,
+                                    private_data: Vec::new(),
+                                    field3_enabled: true,
+                                    tunnel_capacity: None,
+                                    description: String::new(),
+                                });
+                                if needs_p2p {
+                                    resp.upgrade = Some(
+                                        crate::platform::wifi_p2p::build_p2p_upgrade_reply_for_query(
+                                            emb_inner
+                                                .upgrade
+                                                .as_ref()
+                                                .and_then(|u| u.server_query.as_ref()),
+                                            local_ip,
+                                        ),
+                                    );
+                                }
+                                if let Ok(outer) = encode_protocol_miconnect_frame(
+                                    3,
+                                    in_peer_id,
+                                    in_conn_id,
+                                    &resp,
+                                    Some(keys),
+                                ) {
+                                    if let Ok(pkt) = encode_trans_packet(
+                                        TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
+                                        &outer,
+                                    ) {
+                                        send_gatt_notify(&pkt);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(ref id) = identity {
+                    if let Ok(recip) =
+                        crate::continuity::session::shared_routes::encode_auth_reciprocal_sync_info(
+                            3,
+                            in_peer_id,
+                            in_conn_id,
+                            uid_str,
+                            &si.service_name,
+                        )
+                    {
+                        if let Ok(pkt) =
+                            encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &recip)
+                        {
+                            send_gatt_notify(&pkt);
+                        }
+                    }
+                    if !si.field8_unknown.is_empty() {
+                        if let Ok(emb_inner) = decode_logi_conn_inner_frame(&si.field8_unknown) {
+                            if let Some(logi_conn_inner_frame::Frame::AuthHandshake(auth)) =
+                                emb_inner.frame
+                            {
+                                let peer_cands = crate::continuity::auth::peer_store::TrustedPeerStore::load(
+                                    &crate::runtime::BootstrapPaths::for_data_dir(&data_dir).trusted_peers,
+                                    id,
+                                )
+                                .map(|s| s.credentials().cloned().collect::<Vec<_>>())
+                                .unwrap_or_default();
+                                let local_k_idx = rand::random::<u32>().max(1);
+                                if let Ok(mut hs) =
+                                    crate::continuity::auth::chain::SameAccountServerHandshake::with_peer_candidates(
+                                        id.clone(),
+                                        Vec::new(),
+                                        None,
+                                        peer_cands,
+                                    )
+                                {
+                                    if let Ok(reply) = hs.handle_client_payload(&auth.data) {
+                                        if let Some(sk) = hs
+                                            .session_key()
+                                            .or_else(|| hs.d2d_key())
+                                            .or_else(|| hs.auth_session_key())
+                                        {
+                                            runtime
+                                                .transport
+                                                .ble_learned_d2d
+                                                .lock()
+                                                .unwrap()
+                                                .insert(
+                                                    format!("GATT_{in_conn_id}"),
+                                                    (*sk, local_k_idx),
+                                                );
+                                        }
+                                        let resp_inner = auth_handshake_inner_frame(
+                                            AuthHandshakeFrame {
+                                                key_index: local_k_idx,
+                                                data: reply,
+                                            },
+                                        );
+                                        if let Ok(outer) = encode_protocol_miconnect_frame(
+                                            3,
+                                            in_peer_id,
+                                            in_conn_id,
+                                            &resp_inner,
+                                            None,
+                                        ) {
+                                            if let Ok(pkt) = encode_trans_packet(
+                                                TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
+                                                &outer,
+                                            ) {
+                                                send_gatt_notify(&pkt);
+                                            }
+                                        }
+                                    }
+                                    GATT_SERVER_HANDSHAKES
+                                        .lock()
+                                        .unwrap()
+                                        .insert(in_conn_id, (hs, local_k_idx));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Some(logi_conn_inner_frame::Frame::AuthHandshake(auth)) => {
+                if let Some(ref id) = identity {
+                    let mut hs_guard = GATT_SERVER_HANDSHAKES.lock().unwrap();
+                    let entry = hs_guard.entry(in_conn_id).or_insert_with(|| {
+                        let peer_cands = crate::continuity::auth::peer_store::TrustedPeerStore::load(
+                            &crate::runtime::BootstrapPaths::for_data_dir(&data_dir).trusted_peers,
+                            id,
+                        )
+                        .map(|s| s.credentials().cloned().collect::<Vec<_>>())
+                        .unwrap_or_default();
+                        let local_k_idx = rand::random::<u32>().max(1);
+                        let hs = crate::continuity::auth::chain::SameAccountServerHandshake::with_peer_candidates(
+                            id.clone(),
+                            Vec::new(),
+                            None,
+                            peer_cands,
+                        )
+                        .expect("SameAccountServerHandshake init");
+                        (hs, local_k_idx)
+                    });
+                    let local_k_idx = entry.1;
+                    if let Ok(reply) = entry.0.handle_client_payload(&auth.data) {
+                        if let Some(sk) = entry
+                            .0
+                            .session_key()
+                            .or_else(|| entry.0.d2d_key())
+                            .or_else(|| entry.0.auth_session_key())
+                        {
+                            runtime
+                                .transport
+                                .ble_learned_d2d
+                                .lock()
+                                .unwrap()
+                                .insert(format!("GATT_{in_conn_id}"), (*sk, local_k_idx));
+                        }
+                        let resp_inner = auth_handshake_inner_frame(AuthHandshakeFrame {
+                            key_index: local_k_idx,
+                            data: reply,
+                        });
+                        if let Ok(outer) = encode_protocol_miconnect_frame(
+                            3,
+                            in_peer_id,
+                            in_conn_id,
+                            &resp_inner,
+                            None,
+                        ) {
+                            if let Ok(pkt) =
+                                encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)
+                            {
+                                send_gatt_notify(&pkt);
+                            }
+                        }
+                    }
+                }
+            }
+            Some(logi_conn_inner_frame::Frame::Request(req)) => {
+                let needs_p2p = req.request_conn_type == 32
+                    || inner
+                        .upgrade
+                        .as_ref()
+                        .is_some_and(|u| u.server_query.is_some());
+                tracing::info!(
+                    in_conn_id,
+                    service_name = %req.service_name,
+                    request_conn_type = req.request_conn_type,
+                    needs_p2p,
+                    has_keys = matched_key_pair.is_some(),
+                    "Received LogiConnRequestFrame on GATT Server"
+                );
+                if let Some((keys, _)) = matched_key_pair.as_ref() {
+                    crate::platform::wifi_p2p::register_pending_p2p_channel_server(
+                        in_conn_id,
+                        &req.private_data,
+                        &req.service_name,
+                    );
+                    let mut resp = response_inner_frame(LogiConnResponseFrame {
+                        status: 0,
+                        private_data: Vec::new(),
+                        field3_enabled: true,
+                        tunnel_capacity: None,
+                        description: String::new(),
+                    });
+                    if needs_p2p {
+                        resp.upgrade = Some(
+                            crate::platform::wifi_p2p::build_p2p_upgrade_reply_for_query(
+                                inner.upgrade.as_ref().and_then(|u| u.server_query.as_ref()),
+                                local_ip,
+                            ),
+                        );
+                    }
+                    if let Ok(outer) = encode_protocol_miconnect_frame(
+                        3,
+                        in_peer_id,
+                        in_conn_id,
+                        &resp,
+                        Some(keys),
+                    ) {
+                        if let Ok(pkt) =
+                            encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)
+                        {
+                            send_gatt_notify(&pkt);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let (Some(upg), Some((keys, _))) = (inner.upgrade.as_ref(), matched_key_pair.as_ref()) {
+            if let Some(ref avail) = upg.server_available {
+                tracing::info!(
+                    in_conn_id,
+                    "Received P2P ServerAvailable on GATT Server; spawning P2P client upgrade worker"
+                );
+                crate::platform::wifi_p2p::spawn_p2p_client_upgrade_worker(
+                    avail.clone(),
+                    3,
+                    in_peer_id,
+                    in_conn_id,
+                    local_short_id.clone(),
+                    identity.as_ref().map(|i| i.did.clone()).unwrap_or_default(),
+                    runtime.config.device_name.clone(),
+                    uid_str.to_string(),
+                    keys.clone(),
+                    None,
+                    crate::continuity::channel_rpc::OutboundClipboardHistory::new(),
+                );
+            }
+        }
+    }
 }
 

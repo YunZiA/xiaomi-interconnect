@@ -150,7 +150,12 @@ pub(super) fn run() -> anyhow::Result<()> {
             };
             adv_index = adv_index.wrapping_add(1);
             if let Ok(mut info) = device_info_guard.lock() {
-                info.state_version = u32::from(next_version.unsigned_abs());
+                let ver = u32::from(next_version.unsigned_abs());
+                info.state_version = ver;
+                info.mdns_online_code = ver;
+                for val in info.online_codes.values_mut() {
+                    *val = ver;
+                }
             }
             let next_config = match LyraAdvertisementConfig::from_profile_and_enrolled_identity(
                 &profile,

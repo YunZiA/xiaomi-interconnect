@@ -9,7 +9,9 @@ use anyhow::{Context, bail};
 use reqwest::header::USER_AGENT;
 use serde_json::{Value, json};
 
-use super::models::{AppSnapshot, ClipboardItemView, MiShareTransferView, SyncDeviceView};
+use super::models::{
+    AppSnapshot, ClipboardItemView, MiShareTransferView, NotificationHistoryView, SyncDeviceView,
+};
 use super::passport::{PASSPORT_UA, XiaomiLoginCredential};
 use crate::daemon::{default_socket_path, request_at, socket_path_from_environment};
 use crate::service_api::VERSION;
@@ -390,6 +392,9 @@ impl DaemonClient {
             if let Some(arr) = service.get("transfers").and_then(Value::as_array) {
                 snap.transfers = arr.iter().map(MiShareTransferView::from_json).collect();
             }
+            if let Some(arr) = service.get("notifications").and_then(Value::as_array) {
+                snap.notifications = arr.iter().map(NotificationHistoryView::from_json).collect();
+            }
             snap.history_persistence_enabled = service
                 .get("history_persistence_enabled")
                 .and_then(Value::as_bool)
@@ -456,6 +461,16 @@ impl DaemonClient {
                     snap.transfers = arr.iter().map(MiShareTransferView::from_json).collect();
                 }
             }
+            if let Ok(notifs) = self.call("notify_trans.history", json!({})) {
+                if let Some(arr) = notifs
+                    .get("notifications")
+                    .and_then(Value::as_array)
+                    .or_else(|| notifs.as_array())
+                {
+                    snap.notifications =
+                        arr.iter().map(NotificationHistoryView::from_json).collect();
+                }
+            }
             if snap.logged_in {
                 if !snap.service_running {
                     let _ = self.call("service.start", json!({}));
@@ -497,6 +512,15 @@ impl DaemonClient {
         Ok(())
     }
 
+    pub fn delete_notification(&self, id: i64) -> anyhow::Result<()> {
+        self.call("notify_trans.delete", json!({ "id": id }))?;
+        Ok(())
+    }
+
+    pub fn clear_notifications(&self) -> anyhow::Result<()> {
+        self.call("notify_trans.clear", json!({}))?;
+        Ok(())
+    }
     pub fn start_ringfind(&self, device_id: &str, device_name: &str) -> anyhow::Result<()> {
         self.call(
             "ringfind.start",

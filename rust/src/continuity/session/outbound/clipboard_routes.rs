@@ -390,6 +390,8 @@ impl ClientInitiatedClipboardRoute {
                     );
                     if sync_info.timeout != LOGICAL_SYNC_TIMEOUT_MS
                         || (sync_info.trust_level != self.trust_level
+                            && sync_info.trust_level != 0x10
+                            && sync_info.trust_level != 0x20
                             && sync_info.trust_level != 0x30)
                         || !sync_info
                             .uid_feature
@@ -549,6 +551,8 @@ impl ClientInitiatedClipboardRoute {
                                         let _ = sock.send_message(&crate::continuity::channel_rpc::build_negotiation_request(resp.server_channel_id));
                                         if let Ok(neg_reply) = sock.receive_message(std::time::Duration::from_secs(5)) {
                                             if crate::continuity::channel_rpc::parse_negotiation_response(&neg_reply, resp.server_channel_id).is_ok() {
+                                                let is_notify_trans = sc_payload.starts_with(b"{\"jsonrpc\"");
+                                                let local_dev_id = dev_id.clone();
                                                 if let Ok(wrapped) = crate::continuity::channel_rpc::wrap_packet_bytes(&sc_payload) {
                                                     if let Ok(frags) = crate::continuity::channel_rpc::encode_encrypted_fragments(
                                                         &wrapped,
@@ -559,33 +563,121 @@ impl ClientInitiatedClipboardRoute {
                                                             let _ = sock.send_message(&frag);
                                                         }
                                                         let _ = sock.wait_send_drained(std::time::Duration::from_secs(3));
-                                                        tracing::info!(%dev_id, %addr, "Sent shared_channel payload over KCP socket, waiting for response...");
-                                                        if let Ok(reply_pkt) = crate::continuity::channel_rpc::receive_encrypted_business_packet(
-                                                            &mut sock,
-                                                            &channel.transport_key(),
-                                                            std::time::Duration::from_secs(5),
-                                                        ) {
-                                                            if let Ok(inner) = crate::continuity::channel_rpc::unwrap_packet_bytes(&reply_pkt) {
-                                                                tracing::info!(
-                                                                    %dev_id,
-                                                                    reply_len = inner.len(),
-                                                                    reply_hex = %hex::encode(inner),
-                                                                    "Received shared_channel response from phone!"
-                                                                );
+                                                        tracing::info!(%dev_id, %addr, is_notify_trans, "Sent subroute payload over KCP socket, waiting for response...");
+                                                        if is_notify_trans {
+                                                            let mut sent_ack_and_sub = false;
+                                                            let mut installed_enc_num: Option<i32> = None;
+                                                            for _ in 0..8 {
+                                                                let Ok(pkt) = crate::continuity::channel_rpc::receive_encrypted_business_packet(
+                                                                    &mut sock,
+                                                                    &channel.transport_key(),
+                                                                    std::time::Duration::from_secs(4),
+                                                                ) else {
+                                                                    break;
+                                                                };
+                                                                let Ok(inner) = crate::continuity::channel_rpc::unwrap_packet_bytes(&pkt) else {
+                                                                    continue;
+                                                                };
+                                                                let text = String::from_utf8_lossy(inner);
+                                                                tracing::info!(%dev_id, rpc_msg = %text, "NotificationTrans JSON-RPC recv");
+                                                                let Ok(val) = serde_json::from_slice::<serde_json::Value>(inner) else {
+                                                                    continue;
+                                                                };
+                                                                if let Some(method) = val.get("method").and_then(|v| v.as_str()) {
+                                                                    if let Some(req_id) = val.get("id").and_then(|v| v.as_i64()) {
+                                                                        let ack_resp = serde_json::to_vec(&serde_json::json!({
+                                                                            "jsonrpc": "2.0",
+                                                                            "id": req_id,
+                                                                            "result": serde_json::Value::Null
+                                                                        }))
+                                                                        .unwrap_or_default();
+                                                                        if let Ok(w_ack) = crate::continuity::channel_rpc::wrap_packet_bytes(&ack_resp) {
+                                                                            if let Ok(f_ack) = crate::continuity::channel_rpc::encode_encrypted_fragments(
+                                                                                &w_ack,
+                                                                                &channel.transport_key(),
+                                                                                crate::continuity::channel_rpc::CHANNEL_FRAGMENT_PLAINTEXT_LEN,
+                                                                            ) {
+                                                                                for frag in f_ack {
+                                                                                    let _ = sock.send_message(&frag);
+                                                                                }
+                                                                                let _ = sock.wait_send_drained(std::time::Duration::from_secs(2));
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    if method.ends_with(".onSuccess") {
+                                                                        let param_obj = val.get("params").and_then(|p| {
+                                                                            if p.is_array() {
+                                                                                p.as_array().and_then(|a| a.first())
+                                                                            } else {
+                                                                                Some(p)
+                                                                            }
+                                                                        });
+                                                                        if let Some(p) = param_obj {
+                                                                            let key_b64 = p.get("encryptionKey").and_then(|v| v.as_str()).unwrap_or("");
+                                                                            let enc_num = p.get("encryptionNumber").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                                                                            if let Ok(key) = crate::services::notify_trans::decode_encryption_key(key_b64) {
+                                                                                if let Some(host) = crate::runtime::plugins::plugin_host() {
+                                                                                    host.notify_trans.install_peer_encryption_key(&dev_id, key, enc_num);
+                                                                                }
+                                                                                installed_enc_num = Some(enc_num);
+                                                                                tracing::info!(%dev_id, enc_num, "Installed NotificationTrans AES-256-GCM key from phone!");
+                                                                            }
+                                                                        }
+                                                                    } else if method.ends_with(".onResult") {
+                                                                        break;
+                                                                    }
+                                                                }
+                                                                if !sent_ack_and_sub {
+                                                                    if let Some(enc_num) = installed_enc_num {
+                                                                        sent_ack_and_sub = true;
+                                                                        for next_rpc in [
+                                                                            crate::services::notify_trans::NotifyTransService::build_jsonrpc_ack_key(&local_dev_id, enc_num),
+                                                                            crate::services::notify_trans::NotifyTransService::build_jsonrpc_subscribe(&local_dev_id),
+                                                                        ] {
+                                                                            if let Ok(w_next) = crate::continuity::channel_rpc::wrap_packet_bytes(&next_rpc) {
+                                                                                if let Ok(f_next) = crate::continuity::channel_rpc::encode_encrypted_fragments(
+                                                                                    &w_next,
+                                                                                    &channel.transport_key(),
+                                                                                    crate::continuity::channel_rpc::CHANNEL_FRAGMENT_PLAINTEXT_LEN,
+                                                                                ) {
+                                                                                    for frag in f_next {
+                                                                                        let _ = sock.send_message(&frag);
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                        let _ = sock.wait_send_drained(std::time::Duration::from_secs(3));
+                                                                    }
+                                                                }
                                                             }
-                                                        }
-                                                        if let Ok(notify_pkt) = crate::continuity::channel_rpc::receive_encrypted_business_packet(
-                                                            &mut sock,
-                                                            &channel.transport_key(),
-                                                            std::time::Duration::from_millis(600),
-                                                        ) {
-                                                            if let Ok(inner) = crate::continuity::channel_rpc::unwrap_packet_bytes(&notify_pkt) {
-                                                                tracing::info!(
-                                                                    %dev_id,
-                                                                    notify_len = inner.len(),
-                                                                    notify_hex = %hex::encode(inner),
-                                                                    "Received shared_channel notify from phone!"
-                                                                );
+                                                        } else {
+                                                            if let Ok(reply_pkt) = crate::continuity::channel_rpc::receive_encrypted_business_packet(
+                                                                &mut sock,
+                                                                &channel.transport_key(),
+                                                                std::time::Duration::from_secs(5),
+                                                            ) {
+                                                                if let Ok(inner) = crate::continuity::channel_rpc::unwrap_packet_bytes(&reply_pkt) {
+                                                                    tracing::info!(
+                                                                        %dev_id,
+                                                                        reply_len = inner.len(),
+                                                                        reply_utf8 = %String::from_utf8_lossy(inner),
+                                                                        "Received subroute response from phone!"
+                                                                    );
+                                                                }
+                                                            }
+                                                            if let Ok(notify_pkt) = crate::continuity::channel_rpc::receive_encrypted_business_packet(
+                                                                &mut sock,
+                                                                &channel.transport_key(),
+                                                                std::time::Duration::from_millis(800),
+                                                            ) {
+                                                                if let Ok(inner) = crate::continuity::channel_rpc::unwrap_packet_bytes(&notify_pkt) {
+                                                                    tracing::info!(
+                                                                        %dev_id,
+                                                                        notify_len = inner.len(),
+                                                                        notify_utf8 = %String::from_utf8_lossy(inner),
+                                                                        "Received subroute second packet from phone!"
+                                                                    );
+                                                                }
                                                             }
                                                         }
                                                     }

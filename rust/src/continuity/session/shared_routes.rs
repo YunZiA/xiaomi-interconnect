@@ -122,13 +122,25 @@ pub fn send_subroute_accept_response(
     logi_conn_id: u32,
     keys: &DirectionalD2dKeys,
 ) -> anyhow::Result<()> {
-    let response = response_inner_frame(LogiConnResponseFrame {
+    send_subroute_accept_response_with_upgrade(session, local_id, peer_id, logi_conn_id, keys, None)
+}
+
+pub fn send_subroute_accept_response_with_upgrade(
+    session: &mut XiaomiKcpSession,
+    local_id: u8,
+    peer_id: u8,
+    logi_conn_id: u32,
+    keys: &DirectionalD2dKeys,
+    upgrade: Option<crate::continuity::wire::netbus_frame::LogiConnUpgradeFrame>,
+) -> anyhow::Result<()> {
+    let mut response = response_inner_frame(LogiConnResponseFrame {
         status: 0,
         private_data: Vec::new(),
         field3_enabled: true,
         tunnel_capacity: None,
         description: String::new(),
     });
+    response.upgrade = upgrade;
     let outer = encode_protocol_miconnect_frame(
         local_id,
         peer_id,

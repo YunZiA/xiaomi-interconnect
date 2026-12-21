@@ -239,7 +239,7 @@ impl GattClient {
                 field7_unknown: 0,
                 field8_unknown: String::new(),
                 group_id: 0,
-                wifi_capabilities: Some(WifiCapabilites { value: 0x0000_1000 }),
+                wifi_capabilities: Some(WifiCapabilites { value: 0x0078_bcef }),
                 field11_unknown: None,
                 field12_unknown: None,
                 field13_unknown: 0,

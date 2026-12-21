@@ -381,6 +381,45 @@ impl crate::services::notify_trans::NotificationSink for DesktopNotificationSink
             &message.verify_code,
             src,
         );
+        report_notification_to_daemon(peer_id, message);
+    }
+}
+
+fn report_notification_to_daemon(
+    peer_id: &str,
+    message: &crate::services::notify_trans::NotificationMessage,
+) {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let sock = crate::daemon::socket_path_from_environment();
+    let Ok(mut stream) = UnixStream::connect(&sock) else {
+        return;
+    };
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(150)));
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(150)));
+    let req = serde_json::json!({
+        "version": crate::service_api::VERSION,
+        "id": "notify-trans-report",
+        "method": "notify_trans.report",
+        "params": {
+            "peer_id": peer_id,
+            "package_name": message.package_name,
+            "category": message.category,
+            "title": message.title,
+            "content": message.content,
+            "verify_code": message.verify_code,
+            "device_name": message.device_name,
+            "timestamp": message.timestamp,
+        }
+    });
+    if let Ok(mut line) = serde_json::to_string(&req) {
+        line.push('\n');
+        if stream.write_all(line.as_bytes()).is_ok() {
+            let _ = stream.flush();
+            let mut ack = [0u8; 256];
+            let _ = stream.read(&mut ack);
+        }
     }
 }
 

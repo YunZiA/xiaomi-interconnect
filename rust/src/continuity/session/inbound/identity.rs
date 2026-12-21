@@ -114,6 +114,7 @@ pub(super) fn lock_identity_stores(
 /// record is only the human-readable label attached to clipboard history.
 #[derive(Clone)]
 pub(super) struct PeerDisplayInfo {
+    pub(super) device_id: Option<String>,
     pub(super) device_name: Option<String>,
     pub(super) name_rank: u8,
     pub(super) device_type: Option<u32>,
@@ -121,7 +122,9 @@ pub(super) struct PeerDisplayInfo {
 
 impl PeerDisplayInfo {
     pub(super) fn from_physical(device: &DeviceInfo) -> Self {
+        let trimmed = device.device_id.trim();
         let mut display = Self {
+            device_id: (!trimmed.is_empty()).then(|| trimmed.chars().take(8).collect()),
             device_name: None,
             name_rank: 0,
             device_type: None,
@@ -132,6 +135,15 @@ impl PeerDisplayInfo {
     }
 
     pub(super) fn update_from_trusted(&mut self, device: &TrustedDeviceInfoFrame) {
+        let short = device.device_id_short.trim();
+        if !short.is_empty() {
+            self.device_id = Some(short.to_string());
+        } else {
+            let trimmed = device.device_id.trim();
+            if !trimmed.is_empty() {
+                self.device_id = Some(trimmed.chars().take(8).collect());
+            }
+        }
         self.update_name(&device.device_name, 4);
         self.update_name(&device.market_name, 2);
         self.update_name(&device.model_name, 1);
@@ -240,12 +252,26 @@ pub(super) fn build_local_trusted_device_info(
         config.device_name.chars().take(128).collect()
     };
     let same_account_credential = build_same_account_certificate_credential(identity)?;
+    let state_ver = 30000
+        + ((std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            % 2700) as u32);
+    let (wifi_mac, _) = crate::platform::wifi_p2p::local_wifi_mac_and_freq();
+    let bt_mac = crate::platform::wifi_p2p::local_bluetooth_mac();
+    let mut online_codes = std::collections::HashMap::new();
+    for medium in [256_u32, 128, 32, 16384, 2] {
+        online_codes.insert(medium, state_ver);
+    }
     Ok(TrustedDeviceInfoFrame {
         device_name,
-        device_type: 4,
+        device_type: 2,
         device_id: profile.device_id_short_hex(),
         device_id_short: profile.device_id_short_hex(),
-
+        br_mac: bt_mac.clone(),
+        wifi_mac,
+        softbus_features: 0xbfef,
         account_id,
         business_services: crate::continuity::wire::sync_frame::linux_pc_business_services(),
         adv_key: local_adv_key.to_vec(),
@@ -254,16 +280,19 @@ pub(super) fn build_local_trusted_device_info(
             same_account_credential,
             ..Default::default()
         }),
-        state_version: current_lyra_state_version()? as u32,
+        state_version: state_ver,
+        mdns_online_code: state_ver,
+        online_codes,
         build_region: "cn".to_owned(),
         market_name: "Linux PC".to_owned(),
-        medium_types: WIFI_LAN_MEDIUM_GROUP,
+        medium_types: WIFI_LAN_MEDIUM_GROUP | 32 | 2,
         model_name: "Linux PC".to_owned(),
         wifi_switch: 1,
         wifi_connect_status: 1,
+        ble_switch: 1,
         lyra_switch: 1,
         os_version: std::env::consts::OS.to_owned(),
-        bond_ble_mac: String::new(),
+        bond_ble_mac: bt_mac,
         origin_account_id: identity.uid.clone(),
         // The phone's channel layer resolves the peer address from these
         // fields; without them its channel request fails with 15011
@@ -314,7 +343,7 @@ pub(super) fn local_device_info_with_uid(
         field7_unknown: 0,
         field8_unknown: String::new(),
         group_id: 0,
-        wifi_capabilities: Some(WifiCapabilites { value: 0x0000_1000 }),
+        wifi_capabilities: Some(WifiCapabilites { value: 0x0078_bcef }),
         field11_unknown: None,
         field12_unknown: None,
         field13_unknown: 0,
@@ -325,10 +354,18 @@ pub(super) fn local_device_info_with_uid(
 }
 
 pub(super) fn local_network_infos() -> Vec<NetworkInfo> {
-    vec![NetworkInfo {
-        medium_type: WIFI_LAN1_MEDIUM_TYPE,
-        state: 0,
-        connected: true,
-        is_owner: Some(OptionalBool { value: false }),
-    }]
+    vec![
+        NetworkInfo {
+            medium_type: WIFI_LAN1_MEDIUM_TYPE,
+            state: 0,
+            connected: true,
+            is_owner: Some(OptionalBool { value: false }),
+        },
+        NetworkInfo {
+            medium_type: 32,
+            state: 0,
+            connected: true,
+            is_owner: Some(OptionalBool { value: false }),
+        },
+    ]
 }

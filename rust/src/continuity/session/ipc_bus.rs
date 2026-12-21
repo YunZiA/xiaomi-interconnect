@@ -492,20 +492,10 @@ pub fn extract_human_capabilities(
             "miShareBasic" | "miLyraShare" | "miLyraShareTransfer" | "miOneHopShareBasic"
         ) {
             push_unique("小米互传");
-        } else if name == "miHandoff" {
-            push_unique("应用接续");
         } else if name == "NotificationTrans" || name == "notifi_trans" {
             push_unique("通知流转");
-        } else if name == "cast" {
-            push_unique("妙享投屏");
-        } else if name == "synergy" {
-            push_unique("键鼠共享");
-        } else if name == "cameraCommand" || name == "cameraPreviewService" {
-            push_unique("跨端相机");
-        } else if name == "relayPhoneCall" {
-            push_unique("通话流转");
-        } else if name == "networkRelay" {
-            push_unique("网络协同");
+        } else if name == "shared_channel" || name == "ringfind" {
+            push_unique("响铃查找");
         }
     }
     out
@@ -544,6 +534,37 @@ pub fn emit_xiaomi_service_device_metadata(
     let mut stdout = std::io::stdout().lock();
     let _ = writeln!(stdout, "{XIAOMI_SERVICE_ROUTE_PREFIX}{encoded}");
     let _ = stdout.flush();
+    if !device.ip.trim().is_empty() && device.kcp_port > 0 {
+        let endpoints_path = crate::daemon::default_data_directory()
+            .join("xiaomi")
+            .join("ble-wlan-endpoints.json");
+        let mut map = std::fs::read(&endpoints_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&b).ok())
+            .unwrap_or_default();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let entry = map
+            .entry(device_id.clone())
+            .or_insert_with(|| serde_json::json!({ "device_id": device_id }));
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("device_id".to_string(), serde_json::Value::String(device_id));
+            if !device.device_name.trim().is_empty() {
+                obj.insert("device_name".to_string(), serde_json::Value::String(device.device_name.trim().to_string()));
+            }
+            obj.insert("ip".to_string(), serde_json::Value::String(device.ip.trim().to_string()));
+            obj.insert("kcp_port".to_string(), serde_json::Value::from(device.kcp_port));
+            obj.insert("updated_at_ms".to_string(), serde_json::Value::from(now_ms));
+            if !device.ssid.trim().is_empty() {
+                obj.insert("ssid".to_string(), serde_json::Value::String(device.ssid.trim().to_string()));
+            }
+        }
+        if let Ok(out) = serde_json::to_vec(&map) {
+            let _ = std::fs::write(&endpoints_path, out);
+        }
+    }
 }
 
 /// Emits an intentionally data-free connection-progress code to the frontend.

@@ -33,6 +33,7 @@ use prost::Message;
 pub const UNIVERSAL_CLIPBOARD_TOPIC_ID: u8 = 2;
 pub const RELAY_TOPIC_ID: u8 = 3;
 pub const DYNAMIC_TOPIC_ID: u8 = 0xFE;
+pub const HEADER_TOPIC_ID: u8 = 0xFF;
 pub const MAX_STATIC_BASE_DATA_LEN: usize = 15;
 pub const MAX_TOPIC_SEQUENCE: u8 = 15;
 pub const NORMAL_MESSAGE_DATA_TYPE: u8 = 0;
@@ -164,6 +165,8 @@ fn decode_topic_records_inner(bytes: &[u8]) -> anyhow::Result<Vec<TopicRecord>> 
 
     let mut records = Vec::new();
     let mut offset = 1usize;
+    let mut pending_header_topic_name: Option<String> = None;
+    let mut has_header_topic = false;
     while offset < bytes.len() {
         if bytes.len() - offset < 2 {
             bail!("truncated Xiaomi MessageCenter topic-record header");
@@ -176,7 +179,7 @@ fn decode_topic_records_inner(bytes: &[u8]) -> anyhow::Result<Vec<TopicRecord>> 
         validate_static_topic_id(topic_id)?;
         let base_len = (flags >> 4) as usize;
         let sequence = flags & 0x0F;
-        if base_len == 0 || base_len > MAX_STATIC_BASE_DATA_LEN {
+        if (topic_id != HEADER_TOPIC_ID && base_len == 0) || base_len > MAX_STATIC_BASE_DATA_LEN {
             bail!("Xiaomi static topic baseData length {base_len} is invalid");
         }
         let base_end = offset
@@ -202,12 +205,41 @@ fn decode_topic_records_inner(bytes: &[u8]) -> anyhow::Result<Vec<TopicRecord>> 
         let extend_data = bytes[offset..extend_end].to_vec();
         offset = extend_end;
 
+        if topic_id == HEADER_TOPIC_ID {
+            has_header_topic = true;
+            if extend_data.len() < 3 {
+                bail!("truncated Xiaomi 0xFF HeaderTopic extendData");
+            }
+            let hdr_len = extend_data[1] as usize;
+            if hdr_len < 2 || hdr_len >= extend_data.len() {
+                bail!("invalid Xiaomi 0xFF HeaderTopic header length {hdr_len}");
+            }
+            let name_len = extend_data[hdr_len] as usize;
+            let name_start = hdr_len + 1;
+            let name_end = name_start
+                .checked_add(name_len)
+                .context("Xiaomi 0xFF HeaderTopic topic_name length overflow")?;
+            if name_end > extend_data.len() {
+                bail!("truncated Xiaomi 0xFF HeaderTopic topic_name");
+            }
+            validate_dynamic_topic_name(&extend_data[name_start..name_end])?;
+            let topic_name = std::str::from_utf8(&extend_data[name_start..name_end])
+                .unwrap()
+                .to_string();
+            pending_header_topic_name = Some(topic_name);
+            continue;
+        }
+
         let record = if topic_id == DYNAMIC_TOPIC_ID {
-            validate_dynamic_topic_name(&base_data)?;
-            let topic_name = std::str::from_utf8(&base_data).unwrap();
+            let topic_name = if let Some(name) = pending_header_topic_name.take() {
+                name
+            } else {
+                validate_dynamic_topic_name(&base_data)?;
+                std::str::from_utf8(&base_data).unwrap().to_string()
+            };
             TopicRecord::Dynamic(DynamicTopicRecord {
                 sequence,
-                topic_name: topic_name.to_owned(),
+                topic_name,
                 extend_data,
             })
         } else {
@@ -227,25 +259,26 @@ fn decode_topic_records_inner(bytes: &[u8]) -> anyhow::Result<Vec<TopicRecord>> 
         bail!("Xiaomi MessageCenter message contains no topic records");
     }
 
-    // Re-encode for the canonical roundtrip check; dynamic records keep the
-    // identical on-wire record layout (name in baseData, topic id 0xFE).
-    let canonical: Vec<StaticTopicRecord> = records
-        .iter()
-        .map(|record| match record {
-            TopicRecord::Static(r) => r.clone(),
-            TopicRecord::Dynamic(d) => StaticTopicRecord {
-                topic_id: DYNAMIC_TOPIC_ID,
-                sequence: d.sequence,
-                base_data: d.topic_name.as_bytes().to_vec(),
-                extend_data: d.extend_data.clone(),
-            },
-        })
-        .collect();
-    if bytes.len() <= MAX_MESSAGE_CENTER_DATA_LEN
-        && canonical.iter().all(|r| r.extend_data.len() <= MAX_COMPACT_LENGTH)
-        && encode_static_topic_message(&canonical)? != bytes
-    {
-        bail!("Xiaomi MessageCenter topic data is not canonical");
+    // Re-encode for the canonical roundtrip check when no 0xFF header topic was present.
+    if !has_header_topic {
+        let canonical: Vec<StaticTopicRecord> = records
+            .iter()
+            .map(|record| match record {
+                TopicRecord::Static(r) => r.clone(),
+                TopicRecord::Dynamic(d) => StaticTopicRecord {
+                    topic_id: DYNAMIC_TOPIC_ID,
+                    sequence: d.sequence,
+                    base_data: d.topic_name.as_bytes().to_vec(),
+                    extend_data: d.extend_data.clone(),
+                },
+            })
+            .collect();
+        if bytes.len() <= MAX_MESSAGE_CENTER_DATA_LEN
+            && canonical.iter().all(|r| r.extend_data.len() <= MAX_COMPACT_LENGTH)
+            && encode_static_topic_message(&canonical)? != bytes
+        {
+            bail!("Xiaomi MessageCenter topic data is not canonical");
+        }
     }
 
     Ok(records)
@@ -378,12 +411,11 @@ fn validate_record_fields(record: &StaticTopicRecord) -> anyhow::Result<()> {
 }
 
 fn validate_static_topic_id(topic_id: u8) -> anyhow::Result<()> {
-    if topic_id == 0 || topic_id > DYNAMIC_TOPIC_ID {
+    if topic_id == 0 {
         bail!("unsupported Xiaomi static topic ID 0x{topic_id:02X}");
     }
     Ok(())
 }
-
 /// Encode one dynamic (named) topic record into a MessageCenter module message.
 ///
 /// The topic name is published in `base_data` with `topic_id = 0xFE`.
@@ -404,6 +436,57 @@ pub fn encode_dynamic_topic_message(record: &DynamicTopicRecord) -> anyhow::Resu
         extend_data: record.extend_data.clone(),
     };
     encode_static_topic_message(&[static_like])
+}
+
+/// Encode one dynamic (named) topic record using Xiaomi's native `0xFF`
+/// (`HeaderTopicConfig`) + `0xFE` (`DynamicTopic`) two-record wire format.
+///
+/// Native `libmicontinuity.so` (`MessageProtocolParser::PrependHeaderTopic` +
+/// `TopicFormatProtocolToByteBuffer` / `AnalysisProtocolDataEx` /
+/// `NeedNotifyHyperDevice`) requires:
+/// 1. Record `0xFF` (`base_len = 0`) carrying `MessageTopicHeaderFrame`:
+///    `[0x00, 0x02, topic_len, topic_bytes.., src_len, src_bytes.., dst_count, (dst_len, dst_bytes..)*]`
+/// 2. Record `0xFE` (`base_data = [0x00]`) carrying the payload in `extend_data`.
+pub fn encode_addressed_dynamic_topic_message(
+    record: &DynamicTopicRecord,
+    src_device_id: &str,
+    dst_device_ids: &[String],
+) -> anyhow::Result<Vec<u8>> {
+    validate_dynamic_topic_name(record.topic_name.as_bytes())?;
+    if record.sequence > MAX_TOPIC_SEQUENCE {
+        bail!("Xiaomi MessageCenter topic sequence exceeds {MAX_TOPIC_SEQUENCE}");
+    }
+    let mut header_payload = Vec::with_capacity(32);
+    header_payload.push(0x00);
+    header_payload.push(0x02);
+    header_payload.push(record.topic_name.len() as u8);
+    header_payload.extend_from_slice(record.topic_name.as_bytes());
+    header_payload.push(src_device_id.len() as u8);
+    header_payload.extend_from_slice(src_device_id.as_bytes());
+    header_payload.push(dst_device_ids.len() as u8);
+    for dst in dst_device_ids {
+        header_payload.push(dst.len() as u8);
+        header_payload.extend_from_slice(dst.as_bytes());
+    }
+    let hdr_extend_len = encode_compact_length(header_payload.len())?;
+    let body_extend_len = encode_compact_length(record.extend_data.len())?;
+
+    let mut message = Vec::with_capacity(
+        1 + 2 + hdr_extend_len.len() + header_payload.len() + 3 + body_extend_len.len() + record.extend_data.len(),
+    );
+    message.push(NORMAL_MESSAGE_DATA_TYPE);
+    // Record 1: 0xFF HeaderTopic (base_len = 0)
+    message.push(HEADER_TOPIC_ID);
+    message.push(record.sequence & 0x0F);
+    message.extend_from_slice(&hdr_extend_len);
+    message.extend_from_slice(&header_payload);
+    // Record 2: 0xFE DynamicTopic (base_data = [0x00])
+    message.push(DYNAMIC_TOPIC_ID);
+    message.push((1u8 << 4) | (record.sequence & 0x0F));
+    message.push(0x00);
+    message.extend_from_slice(&body_extend_len);
+    message.extend_from_slice(&record.extend_data);
+    Ok(message)
 }
 
 /// Xiaomi's current MessageCenter encoder uses one byte for values below 127

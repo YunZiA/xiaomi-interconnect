@@ -128,13 +128,25 @@ pub(super) fn decode_authenticated_request(bytes: &[u8]) -> anyhow::Result<LogiC
 pub(super) fn decode_authenticated_request_frame(
     bytes: &[u8],
 ) -> anyhow::Result<LogiConnRequestFrame> {
+    let (req, _) = decode_authenticated_request_with_upgrade(bytes)?;
+    Ok(req)
+}
+
+pub(super) fn decode_authenticated_request_with_upgrade(
+    bytes: &[u8],
+) -> anyhow::Result<(
+    LogiConnRequestFrame,
+    Option<crate::continuity::wire::netbus_frame::LogiConnUpgradeFrame>,
+)> {
     // Probe-only capture is private (0700 directory / 0600 file) and lets the
     // offline decoder distinguish native wrapper variants without logging any
     // service payload or identity material.
     capture_message("authenticated_request_plaintext", bytes, 9_000);
     if let Ok(inner) = decode_logi_conn_inner_frame(bytes) {
         match inner.frame {
-            Some(logi_conn_inner_frame::Frame::Request(request)) => return Ok(request),
+            Some(logi_conn_inner_frame::Frame::Request(request)) => {
+                return Ok((request, inner.upgrade));
+            }
             Some(_) => bail!("authenticated Xiaomi private data is not a logical Request"),
             None => bail!("authenticated Xiaomi logical wrapper omitted its inner frame"),
         }
@@ -143,7 +155,7 @@ pub(super) fn decode_authenticated_request_frame(
     // Older native paths pass the request body without LogiConnInnerFrame.
     let request = LogiConnRequestFrame::decode(bytes)
         .context("decode authenticated Xiaomi logical request private data")?;
-    Ok(request)
+    Ok((request, None))
 }
 
 pub(super) fn validate_message_center_request(
@@ -189,14 +201,16 @@ pub(super) fn validate_message_center_request(
 
 /// Business services mounted by [`crate::runtime::plugins`].
 pub(super) fn is_plugin_service(service_name: &str) -> bool {
+    let bare = service_name.rsplit(':').next().unwrap_or(service_name);
     matches!(
-        service_name,
+        bare,
         "shared_channel"
             | "deviceprofile"
             | "ringfind"
             | "miMessenger"
             | "miHandoff"
             | "notifi_trans"
+            | "NotificationTrans"
             | "aiAction"
     )
 }
@@ -261,12 +275,8 @@ pub(super) fn current_lyra_state_version() -> anyhow::Result<i16> {
     if seconds <= 0 {
         bail!("system clock is invalid for Xiaomi Lyra state version");
     }
-    // HyperOS caches the MessageCenter service state carried by Lyra mDNS.
-    // Reusing a process-lifetime constant can leave a restarted listener
-    // pointing at an obsolete KCP port until the phone cache expires. Keep the
-    // advertised version positive and change it at least once per second.
-    let version = (seconds % i64::from(i16::MAX)) as i16;
-    Ok(version.max(1))
+    let version = (30000 + (seconds % 2700)) as i16;
+    Ok(version)
 }
 
 pub(super) fn unix_timestamp_ms() -> anyhow::Result<u64> {
