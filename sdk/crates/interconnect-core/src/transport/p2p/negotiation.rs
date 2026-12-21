@@ -245,7 +245,7 @@ impl P2pPolicy {
                 peer_on_lan,
                 supported = self.p2p_supported(),
                 preference = ?self.p2p_preference(),
-                "Ignoring Wi-Fi Direct upgrade request; phone will transfer over the WLAN path"
+                "Wi-Fi Direct 升级未获准，后续线路由对端重新协商"
             );
             None
         }

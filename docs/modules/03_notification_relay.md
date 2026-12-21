@@ -230,7 +230,7 @@ com.xingin.xhs, com.eg.android.AlipayGphone, tv.danmaku.bili
 
 ### Linux 系统通知的连接生命周期
 
-Linux 的手机通知、剪贴板与互传提示共用一条进程持有的会话 D-Bus 连接，每条通知仍创建独立 ID。通知发送返回后释放临时句柄，不会关闭发送连接；互传通知的点击及关闭信号按通知 ID 分发，避免其他通知触发错误的打开动作。Windows 继续使用 notify-rust 后端。
+Linux 的手机通知、剪贴板与互传提示共用一条进程持有的会话 D-Bus 连接，每条通知仍创建独立 ID。通知发送返回后释放临时句柄，不会关闭发送连接；互传通知的点击及关闭信号按通知 ID 分发，避免其他通知触发错误的打开动作。由于 GNOME Shell 会忽略 `Notify` 请求的 `expire_timeout` 参数且在键鼠空闲超过 1 秒时不会自动隐藏横幅，客户端会在 `Notify` 返回 ID 后按 `Timeout::Milliseconds`（如 3500 ms / 8000 ms）在共享异步运行时上定时调用 `CloseNotification(id)` 自动关闭通知（同时收起横幅、移除通知中心条目并结束未点击的 `wait_for_action` 监听）。Windows 继续使用 notify-rust 后端。
 
 本机 GNOME 46 的 `FdoNotificationDaemonSource._onNameVanished` 会在识别到应用的通知发送者离线时销毁来源。因此，通知方法返回成功不等于用户看到了横幅：若每次发送后立即关闭连接，横幅和通知中心记录仍可能立即消失。该行为已与本机安装的 Shell 代码核对，来源见 [GNOME 46 通知守护实现](https://gitlab.gnome.org/GNOME/gnome-shell/-/blob/gnome-46/js/ui/notificationDaemon.js)。发送格式遵守 [freedesktop 通知规范](https://specifications.freedesktop.org/notification/latest-single/)，不改变系统免打扰或用户通知开关。
 
@@ -247,11 +247,11 @@ Linux 的手机通知、剪贴板与互传提示共用一条进程持有的会�
 - 有设备处于 `ready` 时显示「N 台手机通知流转已就绪」；
 - 否则显示首个非 `disconnected` 状态的中文描述（例如「正在与手机协商通知密钥」「等待手机授予通知流转权限」）。
 
-完整逐设备状态可通过 `notify_trans.status` 读取：`{peer_id, phase, attempts, error_code, apps}`。
+完整逐设备状态可通过 `notify_trans.status` 读取：`{peer_id, phase, attempts, error_code, apps, channel_ready, subscription_delivery}`。通道就绪由实际租约决定；订阅请求自有交付凭据，密钥安装或请求提交不代表手机接受订阅。
 
 典型阶段解读：
 
-- `ready`：握手完成，已就绪接收通知。
+- `ready`：已有密钥且真实订阅回调确认至少一个已请求应用；单纯的密钥回调、已保存密钥、任意 JSON-RPC `onResult` 均不能宣布就绪。
 - `permission_denied`：手机端正等待用户在系统弹窗中点击「允许流转」（最多重试 20 次 × 3 秒）。
 - `switch_off`：手机设置中「跨设备通知流转」总开关处于关闭状态。
 - `timed_out`：`ExchangingKey` 阶段 5 次 × 3 秒后仍未拿到密钥。

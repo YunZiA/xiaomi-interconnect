@@ -2,35 +2,51 @@
 //!
 //! 线路协商只负责准入及数据 Socket 交接，不在物理连接线程调用业务 Handler。
 
+mod inbound_auth;
+mod subroute_auth;
+use subroute_auth::{
+    latest_outbound_d2d, resolve_inbound_sync, validate_reciprocal_sync, FallbackAuthState,
+    FallbackProgress, SubrouteAuthContext,
+};
+
 use super::{
-    constants::{HEARTBEAT_INTERVAL, WIFI_LAN_MEDIUM_GROUP},
+    constants::{HEARTBEAT_INTERVAL, LOGICAL_SYNC_TIMEOUT_MS, WIFI_LAN_MEDIUM_GROUP},
     physical::{encode_disconnect_response, encode_keepalive_request, encode_keepalive_response},
     protocol::random_nonzero_u32,
     route_validation::{decode_request, validate_request},
-    shared_routes::{encode_client_subroute_open, encode_quick_reciprocal_sync_info,
-        send_subroute_accept_response_with_upgrade, send_subroute_disconnect},
+    shared_routes::{
+        encode_client_subroute_open, encode_quick_reciprocal_sync_info,
+        is_accepted_subroute_trust_level, send_subroute_accept_response_with_upgrade,
+        send_subroute_disconnect,
+    },
     wlan_auth::AuthenticatedWlan,
     wlan_topic::WlanTopicSession,
 };
 use crate::{
+    auth::d2d_cipher::DirectionalD2dKeys,
     channel_rpc::{ChannelRpcClient, ChannelRpcServer, ChannelSocketConnection, ChannelSocketJob},
     driver_api::StopToken,
+    identity::{bootstrap::BootstrapPaths, cert_enrol::DeviceIdentity},
     message_center::{TopicEnvelope, TopicRegistry},
     netbus::session_registry::{PendingPluginChannel, PluginRouteGuard},
-    sdk::{
+    service_contract::{
         context::{AuthenticatedTrust, ChannelDirection, MediumKind},
-        registry::ServiceRegistry,
-        ChannelLeaseId, EngineEvent,
+        registry::{ServiceRegistry, WlanChannelProfile},
+        ChannelLeaseId,
     },
+    events::EngineEvent,
+    transport::p2p::P2P_MEDIUM_TYPE,
     wire::{
         logical_channel::{decode_protocol_logical_frame, encode_protocol_miconnect_frame,
             encode_connected_payload_v2},
         netbus_frame::{
             decode_miconnect_frame,
             decode_phys_reuse_payload, decode_phys_reuse_payload_v2,
-            logi_conn_inner_frame::Frame, phys_conn_frame, response_ack_inner_frame,
+            decode_sync_info_embedded_frame,
+            logi_conn_inner_frame::Frame, phys_conn_frame, request_inner_frame,
+            response_ack_inner_frame,
             LogiConnFrame, LogiConnRequestFrame, LogiConnResponseAckFrame, LogiConnSyncInfoFrame,
-            TRANS_DATA_TYPE_LOGICAL_PAYLOAD,
+            LogiConnUpgradeFrame, TRANS_DATA_TYPE_LOGICAL_PAYLOAD,
             TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
             TRANS_DATA_TYPE_PHYSICAL_PROTOCOL,
         },
@@ -99,10 +115,47 @@ impl RpcSocketJob {
 
 enum RouteStage {
     AwaitingReciprocal(ChannelRpcClient),
+    FallbackAuth(ChannelRpcClient, Box<FallbackAuthState>),
     AwaitingResponse(ChannelRpcClient),
     AwaitingPort(ChannelRpcClient),
     AwaitingAck(ChannelRpcServer),
+    InboundAuth(ChannelRpcServer, Box<inbound_auth::InboundAuth>),
     Socket,
+}
+
+/// 返回子路由协商阶段名称，用于拒绝日志排障。
+fn stage_name(stage: &RouteStage) -> &'static str {
+    match stage {
+        RouteStage::AwaitingReciprocal(_) => "AwaitingReciprocal",
+        RouteStage::FallbackAuth(..) => "FallbackAuth",
+        RouteStage::AwaitingResponse(_) => "AwaitingResponse",
+        RouteStage::AwaitingPort(_) => "AwaitingPort",
+        RouteStage::AwaitingAck(_) => "AwaitingAck",
+        RouteStage::InboundAuth(..) => "InboundAuth",
+        RouteStage::Socket => "Socket",
+    }
+}
+
+fn open_timeout(registry: &ServiceRegistry, service: &str, direction: ChannelDirection) -> Duration {
+    if direction == ChannelDirection::Outbound {
+        registry.wlan_profile(service).map_or(OPEN_TIMEOUT, |profile| profile.outbound_open_timeout)
+    } else {
+        OPEN_TIMEOUT
+    }
+}
+
+/// 返回逻辑控制帧类型名称，用于拒绝日志排障。
+fn frame_name(frame: &Frame) -> &'static str {
+    match frame {
+        Frame::SyncInfo(_) => "SyncInfo",
+        Frame::Request(_) => "Request",
+        Frame::Response(_) => "Response",
+        Frame::ResponseAck(_) => "ResponseAck",
+        Frame::AuthHandshake(_) => "AuthHandshake",
+        Frame::Disconnect(_) => "Disconnect",
+        Frame::ClientIntroduction(_) => "ClientIntroduction",
+        Frame::ClientIntroductionAck(_) => "ClientIntroductionAck",
+    }
 }
 
 struct Route {
@@ -114,10 +167,14 @@ struct Route {
     trust_level: u32,
     wire_timeout_ms: u32,
     compatible_socket_response: bool,
+    accept_p2p_upgrade_fallback: bool,
+    keys: DirectionalD2dKeys,
+    request: Option<LogiConnRequestFrame>,
+    used_fallback_auth: bool,
     stage: RouteStage,
     sender: Option<PluginRouteGuard>,
     /// 数据协商任务接管 Guard 后仍保留只读租约，取消请求能中止未完成的 Socket 等待。
-    lease: Option<crate::sdk::ChannelSender>,
+    lease: Option<crate::netbus::session_registry::ChannelSender>,
     alive: Arc<AtomicBool>,
     opened_at: Instant,
 }
@@ -132,6 +189,7 @@ impl Drop for Route {
 pub struct WlanRpcSession {
     root_ids: (u8, u8, u32),
     topic: WlanTopicSession,
+    auth_ctx: Option<SubrouteAuthContext>,
     direct_root: bool,
     routes: HashMap<u32, Route>,
     route_events: Vec<EngineEvent>,
@@ -141,10 +199,23 @@ pub struct WlanRpcSession {
 
 impl WlanRpcSession {
     pub fn new(auth: &AuthenticatedWlan) -> Self {
+        Self::new_inner(auth, None)
+    }
+
+    pub(crate) fn with_auth_context(
+        auth: &AuthenticatedWlan,
+        identity: DeviceIdentity,
+        paths: BootstrapPaths,
+    ) -> Self {
+        Self::new_inner(auth, Some(SubrouteAuthContext { identity, paths }))
+    }
+
+    fn new_inner(auth: &AuthenticatedWlan, auth_ctx: Option<SubrouteAuthContext>) -> Self {
         let now = Instant::now();
         Self {
             root_ids: auth.route_ids(),
             topic: WlanTopicSession::new(auth),
+            auth_ctx,
             direct_root: false,
             routes: HashMap::new(),
             route_events: Vec::new(),
@@ -161,20 +232,36 @@ impl WlanRpcSession {
         let spec = registry.admitted_spec(&request.service_name, AuthenticatedTrust::SameAccount, MediumKind::Wlan)?;
         let profile = registry.wlan_profile(&request.service_name).context("直接业务根缺少线路配置")?;
         profile.wire_trust(Some(request.trust_level))?;
-        ensure!(request.timeout == profile.wire_timeout_ms && request.request_conn_type == WIFI_LAN_MEDIUM_GROUP
-            && request.field7_enabled && request.options.is_empty(), "直接业务根线路参数不匹配");
+        ensure!(
+            is_accepted_wire_timeout(request.timeout, profile.wire_timeout_ms)
+                && is_accepted_route_request_params(&request, &None, &profile, true),
+            "直接业务根线路参数不匹配 (service={}, conn_type={}, timeout={}, trust={}, options={})",
+            request.service_name,
+            request.request_conn_type,
+            request.timeout,
+            request.trust_level,
+            request.options.len()
+        );
         let server = ChannelRpcServer::from_connection_private_data(&request.private_data)?;
         ensure!(server.listener.is_some(), "直接业务根请求没有独立数据 Socket");
         let (local_id, peer_id, id) = auth.route_ids();
+        let further_confirm = request.further_confirm;
+        tracing::info!(service = %spec.canonical_name, logi_conn_id = id, further_confirm,
+            "WLAN RPC 已应答入站直接业务请求");
         let mut route = Route {
             local_id, peer_id: Some(peer_id),
-            service: spec.canonical_name, wire_service: request.service_name,
+            service: spec.canonical_name, wire_service: request.service_name.clone(),
             direction: ChannelDirection::Inbound,
             trust_level: request.trust_level, wire_timeout_ms: request.timeout,
-            compatible_socket_response: false, stage: RouteStage::AwaitingAck(server),
+            compatible_socket_response: false,
+            accept_p2p_upgrade_fallback: profile.accept_p2p_upgrade_fallback,
+            keys: auth.keys().clone(),
+            request: (auth.reused_d2d() && further_confirm).then_some(request),
+            used_fallback_auth: false,
+            stage: RouteStage::AwaitingAck(server),
             sender: None, lease: None, alive: Arc::new(AtomicBool::new(true)), opened_at: Instant::now(),
         };
-        let job = if request.further_confirm { None } else { Some(start_accept_job(auth, &mut route)?) };
+        let job = if further_confirm { None } else { Some(start_accept_job(auth, &mut route)?) };
         self.direct_root = true;
         self.routes.insert(id, route);
         Ok(job)
@@ -189,6 +276,7 @@ impl WlanRpcSession {
     }
 
     fn route_failed(&mut self, auth: &AuthenticatedWlan, service_name: String, trust_level: u32, status: Option<u32>, detail: String, lease_id: ChannelLeaseId) {
+        lease_id.failed(status, detail.clone());
         if let Some(peer) = auth.peer_identity() {
             self.route_events.push(EngineEvent::LogicalChannelFailed { peer, service_name, trust_level, status, detail, lease_id });
         }
@@ -225,7 +313,7 @@ impl WlanRpcSession {
         registry: &ServiceRegistry,
         requests: Vec<PendingPluginChannel>,
         topics: &TopicRegistry,
-        publications: Vec<TopicEnvelope>,
+        publications: Vec<crate::sdk::ClaimedDelivery<TopicEnvelope>>,
         stop: &StopToken,
     ) -> Result<Vec<NegotiatedRpc>> {
         self.poll_inner(auth, account_uid, local_info, registry, requests, Some(topics), publications, stop)
@@ -240,7 +328,7 @@ impl WlanRpcSession {
         registry: &ServiceRegistry,
         requests: Vec<PendingPluginChannel>,
         topics: Option<&TopicRegistry>,
-        publications: Vec<TopicEnvelope>,
+        publications: Vec<crate::sdk::ClaimedDelivery<TopicEnvelope>>,
         stop: &StopToken,
     ) -> Result<Vec<NegotiatedRpc>> {
         stop.check()?;
@@ -259,19 +347,25 @@ impl WlanRpcSession {
                 || route.lease.as_ref().is_some_and(|lease| !lease.is_open())
                 || registry.admitted_spec(&route.service, AuthenticatedTrust::SameAccount, MediumKind::Wlan).is_err()
                 || (!matches!(route.stage, RouteStage::Socket)
-                    && (now.duration_since(route.opened_at) >= OPEN_TIMEOUT
+                    && (now.duration_since(route.opened_at) >= open_timeout(registry, &route.service, route.direction)
                         || route.sender.as_ref().is_some_and(|sender| !sender.is_current()))))
                 .then_some(id)
         }).collect();
         for id in expired {
+            if let Some(route) = self.routes.get(&id).filter(|route|
+                route.direction == ChannelDirection::Inbound && !matches!(route.stage, RouteStage::Socket)) {
+                tracing::warn!(service = %route.service, stage = stage_name(&route.stage),
+                    logi_conn_id = id, "WLAN RPC 入站协商未完成，路由超时或被撤销");
+            }
             let failure = self.routes.get(&id).filter(|route| route.direction == ChannelDirection::Outbound
                 && !matches!(route.stage, RouteStage::Socket)
                 && route.sender.as_ref().is_some_and(PluginRouteGuard::is_current))
                 .map(|route| (route.service.clone(), route.trust_level, route.sender.as_ref().unwrap().sender().lease_id()));
-            self.close_route(auth, id)?;
             if let Some((service, trust_level, lease_id)) = failure {
+                tracing::warn!(%service, trust_level, logi_conn_id = id, "WLAN RPC 出站子路由协商超时或被禁用");
                 self.route_failed(auth, service, trust_level, None, "WLAN 逻辑路由协商超时或被禁用".into(), lease_id);
             }
+            self.close_route(auth, id)?;
         }
 
         if now >= self.next_heartbeat {
@@ -286,7 +380,8 @@ impl WlanRpcSession {
             let service = request.service_name.clone();
             let lease_id = request.sender.sender().lease_id();
             let trust = request.wire_trust.or_else(|| registry.wlan_profile(&service).map(|profile| profile.default_wire_trust)).unwrap_or(0x10);
-            if let Err(error) = self.begin_route(auth, account_uid, local_info, registry, request) {
+            let mut pending = Some(request);
+            if let Err(error) = self.begin_route(auth, account_uid, local_info, registry, &mut pending, stop) {
                 self.route_failed(auth, service, trust, None, error.to_string(), lease_id);
                 tracing::warn!("WLAN RPC 出站子路由未开通: {error:#}");
             }
@@ -311,10 +406,20 @@ impl WlanRpcSession {
                             }
                             continue;
                         }
-                        match self.handle_logical(auth, account_uid, local_info, registry, logical) {
+                        let logi_conn_id = logical.logi_conn_id;
+                        let local_id = logical.local_id;
+                        let remote_id = logical.remote_id;
+                        let encrypted = logical.encrypt;
+                        match self.handle_logical(auth, account_uid, local_info, registry, logical, stop) {
                             Ok(Some(job)) => jobs.push(job),
                             Ok(None) => {}
-                            Err(error) => tracing::warn!("WLAN RPC 路由协商被拒绝: {error:#}"),
+                            Err(error) => tracing::warn!(
+                                logi_conn_id,
+                                local_id,
+                                remote_id,
+                                encrypted,
+                                "WLAN RPC 路由协商被拒绝: {error:#}"
+                            ),
                         }
                     }
                 }
@@ -332,7 +437,7 @@ impl WlanRpcSession {
                     match self.handle_payload(auth, packet.data_type, packet.payload) {
                         Ok(Some(job)) => jobs.push(job),
                         Ok(None) => {}
-                        Err(error) => tracing::warn!("WLAN RPC 端口协商被拒绝: {error:#}"),
+                        Err(error) => tracing::warn!(data_type = packet.data_type, "WLAN RPC 端口协商被拒绝: {error:#}"),
                     }
                 }
                 _ => {}
@@ -342,11 +447,11 @@ impl WlanRpcSession {
             if !self.topic.ready() {
                 continue;
             }
-            if !topics.is_some_and(|topics| topics.is_enabled(&envelope.key)) {
+            if stop.is_stopped() || !topics.is_some_and(|topics| topics.is_enabled(&envelope.payload().key)) {
                 continue;
             }
-            if let Err(error) = self.topic.send(auth, local_info, &envelope, stop) {
-                tracing::warn!("WLAN MessageCenter 发布未发送: {error:#}");
+            if let Err(error) = envelope.submit_with(|envelope| self.topic.send(auth, local_info, envelope, stop)) {
+                tracing::warn!("WLAN MessageCenter 发布结果未知: {error:#}");
             }
         }
         Ok(jobs)
@@ -375,13 +480,16 @@ impl WlanRpcSession {
     fn begin_route(
         &mut self, auth: &mut AuthenticatedWlan, account_uid: &str,
         local_info: &TrustedDeviceInfoFrame, registry: &ServiceRegistry,
-        pending: PendingPluginChannel,
+        pending: &mut Option<PendingPluginChannel>,
+        stop: &StopToken,
     ) -> Result<()> {
-        ensure!(pending.sender.is_current(), "出站发送队列已失效");
+        let pending_ref = pending.as_ref().context("缺少待协商通道请求")?;
+        ensure!(pending_ref.sender.is_current(), "出站发送队列已失效");
+        ensure!(pending_ref.sender.mark_negotiating(), "出站发送租约已关闭");
         ensure!(self.routes.len() < MAX_RPC_ROUTES, "逻辑子路由数量达到上限");
-        let spec = registry.admitted_spec(&pending.service_name, AuthenticatedTrust::SameAccount, MediumKind::Wlan)?;
-        let profile = registry.wlan_profile(&pending.service_name).context("缺少 WLAN 线路配置")?;
-        let trust_level = profile.wire_trust(pending.wire_trust)?;
+        let spec = registry.admitted_spec(&pending_ref.service_name, AuthenticatedTrust::SameAccount, MediumKind::Wlan)?;
+        let profile = registry.wlan_profile(&pending_ref.service_name).context("缺少 WLAN 线路配置")?;
+        let trust_level = profile.wire_trust(pending_ref.wire_trust)?;
         let client = ChannelRpcClient::new();
         let local_id = self.local_id()?;
         let connection_id = loop {
@@ -390,10 +498,10 @@ impl WlanRpcSession {
                 break id;
             }
         };
-        let app_id = profile.app_id.as_deref().unwrap_or_else(|| pending.service_name.split(':').next().unwrap_or(&pending.service_name));
+        let app_id = profile.app_id.as_deref().unwrap_or_else(|| pending_ref.service_name.split(':').next().unwrap_or(&pending_ref.service_name));
         let request = LogiConnRequestFrame {
             further_confirm: profile.further_confirm,
-            service_name: pending.service_name.clone(),
+            service_name: pending_ref.service_name.clone(),
             private_data: client.connection_private_data(app_id, profile.platform_type, profile.proxy_conn_type),
             trust_level,
             timeout: profile.wire_timeout_ms,
@@ -401,16 +509,22 @@ impl WlanRpcSession {
             field7_enabled: true,
             options: Vec::new(),
         };
+        let (peer_key_index, route_keys) = latest_outbound_d2d(auth, self.auth_ctx.as_ref(), stop)?;
         let outer = encode_client_subroute_open(
-            local_id, connection_id, auth.key_indices().1, account_uid,
-            local_info, request, auth.keys(),
+            local_id, connection_id, peer_key_index, account_uid,
+            local_info, request.clone(), &route_keys,
         )?;
         send_packet(auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)?;
+        let pending = pending.take().expect("待协商请求仍属于当前工作者");
         self.routes.insert(connection_id, Route {
             local_id, peer_id: None, service: spec.canonical_name,
             wire_service: pending.service_name, direction: ChannelDirection::Outbound,
             trust_level, compatible_socket_response: profile.compatible_socket_response,
+            accept_p2p_upgrade_fallback: profile.accept_p2p_upgrade_fallback,
             wire_timeout_ms: profile.wire_timeout_ms,
+            keys: route_keys,
+            request: Some(request),
+            used_fallback_auth: false,
             stage: RouteStage::AwaitingReciprocal(client), sender: Some(pending.sender),
             lease: None,
             alive: Arc::new(AtomicBool::new(true)), opened_at: Instant::now(),
@@ -418,82 +532,319 @@ impl WlanRpcSession {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_logical(
         &mut self, auth: &mut AuthenticatedWlan, account_uid: &str,
         local_info: &TrustedDeviceInfoFrame, registry: &ServiceRegistry,
         logical: LogiConnFrame,
+        stop: &StopToken,
     ) -> Result<Option<NegotiatedRpc>> {
         let peer_id = u8::try_from(logical.local_id)?;
         ensure!(peer_id != 0 && logical.logi_conn_id != 0, "无效逻辑路由 ID");
         let id = logical.logi_conn_id;
         ensure!(!self.direct_root || id == self.root_ids.2, "直接业务根不接受其他逻辑路由");
-        let inner = decode_protocol_logical_frame(&logical, Some(auth.keys()))?;
-        ensure!(inner.upgrade.is_none(), "WLAN RPC 路由不得隐式切换介质");
-        if let Some(existing) = self.routes.get(&id) {
-            ensure!(logical.remote_id == u32::from(existing.local_id), "逻辑线路目的 ID 不匹配");
-            ensure!(existing.peer_id.map_or_else(|| self.peer_id_available(peer_id), |expected| expected == peer_id),
-                "逻辑线路对端 ID 不匹配");
+        let inner = if let Some(existing) = self.routes.get(&id) {
+            ensure!(
+                logical.remote_id == u32::from(existing.local_id)
+                    || (matches!(
+                        existing.stage,
+                        RouteStage::AwaitingReciprocal(_) | RouteStage::FallbackAuth(..)
+                    ) && logical.remote_id == 0),
+                "逻辑线路目的 ID 不匹配 (service={}, stage={})",
+                existing.service, stage_name(&existing.stage)
+            );
+            if !existing.peer_id.map_or_else(|| self.peer_id_available(peer_id), |expected| expected == peer_id) {
+                let control = decode_protocol_logical_frame(&logical, Some(&existing.keys)).ok();
+                let frame = control.as_ref().and_then(|inner| inner.frame.as_ref());
+                let status = match frame {
+                    Some(Frame::Disconnect(disconnect)) => Some(disconnect.status),
+                    _ => None,
+                };
+                bail!(
+                    "逻辑线路对端 ID 不匹配 (service={}, stage={}, frame={}, status={:?}, expected={:?})",
+                    existing.service, stage_name(&existing.stage), frame.map_or("unknown", frame_name),
+                    status, existing.peer_id
+                );
+            }
+            let route_keys = existing.keys.clone();
+            let outbound_pending = existing.direction == ChannelDirection::Outbound
+                && matches!(
+                    existing.stage,
+                    RouteStage::AwaitingReciprocal(_)
+                        | RouteStage::FallbackAuth(..)
+                        | RouteStage::AwaitingResponse(_)
+                );
+            let accept_p2p_upgrade_fallback = existing.accept_p2p_upgrade_fallback;
+            let inner = match decode_protocol_logical_frame(&logical, Some(&route_keys)) {
+                Ok(inner) => inner,
+                Err(decode_err) => {
+                    if !logical.encrypt && outbound_pending {
+                        if let Ok(plain) = decode_protocol_logical_frame(&logical, None) {
+                            if plain.upgrade.is_none()
+                                && matches!(plain.frame, Some(Frame::Response(ref resp)) if resp.status != 0)
+                            {
+                                plain
+                            } else {
+                                // 明文 Response(status == 0) 等降级帧立即失败并回收路由，不悬空等待 30s 超时。
+                                let route = self.routes.remove(&id).expect("已检查路由存在");
+                                if let Some(lease_id) =
+                                    route.sender.as_ref().map(|sender| sender.sender().lease_id())
+                                {
+                                    self.route_failed(
+                                        auth,
+                                        route.service.clone(),
+                                        route.trust_level,
+                                        None,
+                                        decode_err.to_string(),
+                                        lease_id,
+                                    );
+                                }
+                                return Err(decode_err);
+                            }
+                        } else {
+                            return Err(decode_err);
+                        }
+                    } else {
+                        return Err(decode_err);
+                    }
+                }
+            };
+            if inner.upgrade.is_some() {
+                ensure!(
+                    accept_p2p_upgrade_fallback && is_benign_p2p_server_query(&inner.upgrade),
+                    "WLAN RPC 路由不得隐式切换介质"
+                );
+            }
+            inner
         } else {
+            let inner = decode_protocol_logical_frame(&logical, Some(auth.keys()))?;
+            if inner.upgrade.is_some() {
+                let allow_upgrade_fallback = if let Some(Frame::SyncInfo(sync)) = &inner.frame {
+                    registry
+                        .wlan_profile(&sync.service_name)
+                        .is_some_and(|profile| profile.accept_p2p_upgrade_fallback)
+                } else {
+                    false
+                };
+                ensure!(
+                    allow_upgrade_fallback && is_benign_p2p_server_query(&inner.upgrade),
+                    "WLAN RPC 路由不得隐式切换介质"
+                );
+            }
+            if matches!(inner.frame, Some(Frame::Disconnect(_))) {
+                // 忽略已移除或协商超时路由的迟到断开帧，避免触发误报冲突。
+                return Ok(None);
+            }
             ensure!(logical.remote_id == 0 && self.peer_id_available(peer_id), "新建逻辑线路 ID 冲突");
             ensure!(self.routes.len() < MAX_RPC_ROUTES, "逻辑子路由数量达到上限");
             let Some(Frame::SyncInfo(sync)) = inner.frame else { bail!("新建路由缺少 SyncInfo") };
-            return self.accept_route(auth, account_uid, local_info, registry, peer_id, id, sync);
-        }
+            return self.accept_route(auth, account_uid, local_info, registry, peer_id, id, sync, stop);
+        };
 
+        if inner.frame.is_none() && inner.upgrade.is_some() {
+            // 对端在已允许降级的路由上单独补发 P2P ServerQuery 时保持 WLAN 通道不断开。
+            return Ok(None);
+        }
         let mut route = self.routes.remove(&id).expect("已检查路由存在");
         let lease_id = route.sender.as_ref().map(|sender| sender.sender().lease_id());
         let frame = inner.frame.context("逻辑协议帧缺少正文")?;
         if let Frame::Disconnect(disconnect) = &frame {
+            tracing::warn!(
+                service = %route.service,
+                trust = route.trust_level,
+                logi_conn_id = id,
+                encrypted = logical.encrypt,
+                status = disconnect.status,
+                reason = %disconnect.reason,
+                "WLAN RPC 对端断开逻辑路由"
+            );
             if let Some(lease_id) = lease_id {
-                self.route_failed(auth, route.service.clone(), route.trust_level,
-                    logical.encrypt.then_some(disconnect.status),
-                    "对端拒绝逻辑路由".into(), lease_id);
+                let detail = if disconnect.reason.is_empty() {
+                    format!("对端拒绝逻辑路由 (status={})", disconnect.status)
+                } else {
+                    format!("对端拒绝逻辑路由 (status={}): {}", disconnect.status, disconnect.reason)
+                };
+                self.route_failed(
+                    auth,
+                    route.service.clone(),
+                    route.trust_level,
+                    (logical.encrypt || disconnect.status != 0).then_some(disconnect.status),
+                    detail,
+                    lease_id,
+                );
             }
             return Ok(None);
         }
         let mut rejection = None;
+        let auth_ctx = self.auth_ctx.clone();
         let result = (|| -> Result<Option<NegotiatedRpc>> {
             let mut job = None;
             registry.admitted_spec(&route.service, AuthenticatedTrust::SameAccount, MediumKind::Wlan)?;
-            match (&route.stage, frame) {
+            let stage = std::mem::replace(&mut route.stage, RouteStage::Socket);
+            match (stage, frame) {
             (RouteStage::AwaitingReciprocal(client), Frame::SyncInfo(sync)) => {
-                validate_sync(auth, account_uid, &sync, auth.key_indices().1)?;
-                ensure!(sync.service_name == route.wire_service
-                    && sync.trust_level == route.trust_level
-                    && sync.timeout == route.wire_timeout_ms
-                    && sync.field8_unknown.is_empty(), "回传 SyncInfo 服务或方向不匹配");
+                let service_matches = sync.service_name == route.wire_service
+                    || (!sync.service_name.is_empty()
+                        && registry
+                            .admitted_spec(
+                                &sync.service_name,
+                                AuthenticatedTrust::SameAccount,
+                                MediumKind::Wlan,
+                            )
+                            .is_ok_and(|spec| spec.canonical_name == route.service));
                 route.peer_id = Some(peer_id);
-                route.stage = RouteStage::AwaitingResponse(client.clone());
+                if sync.device_key == 0 && sync.encrypted_cred.is_empty() {
+                    ensure!(
+                        sync.uid_feature
+                            .as_ref()
+                            .is_some_and(|uid| uid.matches_account_uid(account_uid)),
+                        "逻辑 SyncInfo 账号不匹配"
+                    );
+                    ensure!(
+                        sync.service_name.is_empty() || service_matches,
+                        "回传 SyncInfo 服务或方向不匹配"
+                    );
+                    let ctx = auth_ctx
+                        .as_ref()
+                        .context("逻辑 SyncInfo 请求回退认证但缺少本机认证上下文")?;
+                    let (fallback, first_outer) =
+                        FallbackAuthState::start(&ctx.identity, route.local_id, peer_id, id)?;
+                    send_packet(auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &first_outer)?;
+                    if let Some(embedded) = decode_sync_info_embedded_frame(&sync)? {
+                        let Some(Frame::AuthHandshake(embedded_auth)) = embedded.frame else {
+                            bail!("回退 SyncInfo 携带了未知内嵌帧");
+                        };
+                        route.stage = advance_fallback_auth(
+                            auth,
+                            &mut route,
+                            client,
+                            fallback,
+                            embedded_auth,
+                            peer_id,
+                            id,
+                            ctx,
+                            stop,
+                        )?;
+                    } else {
+                        route.stage = RouteStage::FallbackAuth(client, Box::new(fallback));
+                    }
+                } else {
+                    validate_reciprocal_sync(&route.keys, auth.peer(), account_uid, &sync)?;
+                    let service_ok = sync.service_name.is_empty() || service_matches;
+                    let trust_ok = sync.trust_level == 0
+                        || is_accepted_subroute_trust_level(sync.trust_level, route.trust_level);
+                    let timeout_ok = sync.timeout == 0
+                        || is_accepted_wire_timeout(sync.timeout, route.wire_timeout_ms);
+                    ensure!(
+                        service_ok && trust_ok && timeout_ok && sync.field8_unknown.is_empty(),
+                        "回传 SyncInfo 服务或方向不匹配 (route_svc={}, sync_svc={}, sync_trust={}, route_trust={}, sync_timeout={}, f8_len={})",
+                        route.service,
+                        sync.service_name,
+                        sync.trust_level,
+                        route.trust_level,
+                        sync.timeout,
+                        sync.field8_unknown.len()
+                    );
+                    route.stage = RouteStage::AwaitingResponse(client);
+                }
+            }
+            (RouteStage::FallbackAuth(client, fallback), Frame::AuthHandshake(auth_frame)) => {
+                let ctx = auth_ctx
+                    .as_ref()
+                    .context("子路由回退认证缺少本机认证上下文")?;
+                route.peer_id.get_or_insert(peer_id);
+                route.stage = advance_fallback_auth(
+                    auth,
+                    &mut route,
+                    client,
+                    *fallback,
+                    auth_frame,
+                    peer_id,
+                    id,
+                    ctx,
+                    stop,
+                )?;
             }
             (RouteStage::AwaitingResponse(client), Frame::Response(response)) => {
-                ensure!(logical.encrypt, "拒绝未认证逻辑路由应答");
                 if response.status != 0 {
+                    // HyperOS 在信任等级不匹配等拒绝场景（如 52019）可能返回明文非零 Response，保留错误码供上层回退重试。
                     rejection = Some(response.status);
-                    bail!("对端拒绝逻辑路由应答");
+                    bail!("对端拒绝逻辑路由应答 (status={}): {}", response.status, response.description);
                 }
+                ensure!(logical.encrypt, "拒绝未认证逻辑路由应答");
                 let ack = response_ack_inner_frame(LogiConnResponseAckFrame {
                     status: 0, private_data: Vec::new(), first_sequence: 0, options: None,
                 });
                 let outer = encode_protocol_miconnect_frame(
-                    route.local_id, peer_id, id, &ack, Some(auth.keys()),
+                    route.local_id, peer_id, id, &ack, Some(&route.keys),
                 )?;
                 send_packet(auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)?;
-                route.stage = RouteStage::AwaitingPort(client.clone());
+                if route.used_fallback_auth {
+                    let req_port = client.peer_port_request_protocol()?;
+                    let connected = encode_connected_payload_v2(peer_id, &req_port, &route.keys)?;
+                    send_packet(auth, TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, &connected)?;
+                }
+                route.stage = RouteStage::AwaitingPort(client);
                 if let (Some(peer), Some(lease_id)) = (auth.peer_identity(), lease_id.clone()) {
+                    lease_id.confirmed();
                     self.route_events.push(EngineEvent::LogicalChannelConfirmed { peer, service_name: route.service.clone(), trust_level: route.trust_level, lease_id });
                 }
             }
-            (RouteStage::AwaitingReciprocal(_), Frame::Response(response)) if logical.encrypt && response.status != 0 => {
-                // 拒绝应答可以先于对端回传 SyncInfo，但成功应答仍须通过完整的凭据检查。
+            (RouteStage::AwaitingReciprocal(_) | RouteStage::FallbackAuth(..), Frame::Response(response)) if response.status != 0 => {
+                // 拒绝应答（含明文 52019 等错误码）可以先于对端回传 SyncInfo 或认证完成；成功应答仍须通过完整的加密与凭据检查。
                 rejection = Some(response.status);
-                bail!("对端拒绝逻辑路由请求");
+                bail!("对端拒绝逻辑路由请求 (status={}): {}", response.status, response.description);
             }
-            (RouteStage::AwaitingAck(_), Frame::ResponseAck(ack)) => {
+            (RouteStage::AwaitingAck(server), Frame::AuthHandshake(first))
+                if route.request.is_some() && route.direction == ChannelDirection::Inbound =>
+            {
+                let ctx = auth_ctx.as_ref().context("入站快速连接回退缺少认证上下文")?;
+                let mut state = Box::new(inbound_auth::InboundAuth::new(ctx, auth.peer())?);
+                state.advance(auth, &mut route, id, first)?;
+                route.stage = RouteStage::InboundAuth(server, state);
+            }
+            (RouteStage::InboundAuth(server, mut state), Frame::AuthHandshake(next)) => {
+                state.advance(auth, &mut route, id, next)?;
+                route.stage = RouteStage::InboundAuth(server, state);
+            }
+            (RouteStage::InboundAuth(server, state), Frame::Request(request)) => {
+                let ctx = auth_ctx.as_ref().context("入站快速连接回退缺少认证上下文")?;
+                ensure!(logical.encrypt, "拒绝未加密的入站认证后续请求");
+                let original = route.request.take().context("入站认证缺少原始请求")?;
+                ensure!(request == original, "入站回退认证后请求发生变化");
+                state.finish(auth.peer(), &original, ctx, stop)?;
+                send_subroute_accept_response_with_upgrade(auth.transport(), route.local_id, peer_id, id, &route.keys, None)?;
+                tracing::info!(service = %route.service, "WLAN 入站设备认证完成，已应答重发请求，等待确认");
+                route.stage = RouteStage::AwaitingAck(server);
+            }
+            (RouteStage::InboundAuth(server, state), Frame::ResponseAck(ack)) => {
+                let ctx = auth_ctx.as_ref().context("入站快速连接回退缺少认证上下文")?;
                 ensure!(logical.encrypt && ack.status == 0, "对端拒绝或未认证逻辑路由确认");
+                let original = route.request.take().context("入站认证缺少原始请求")?;
+                state.finish(auth.peer(), &original, ctx, stop)?;
+                tracing::info!(service = %route.service, "WLAN 入站设备认证完成，收到加密确认");
+                route.stage = RouteStage::AwaitingAck(server);
                 job = Some(start_accept_job(auth, &mut route)?);
             }
-            (RouteStage::Socket, Frame::ResponseAck(ack)) if logical.encrypt && ack.status == 0 => {}
-            _ => bail!("逻辑子路由协商阶段不匹配"),
+            (RouteStage::AwaitingAck(server), Frame::ResponseAck(ack)) => {
+                ensure!(logical.encrypt && ack.status == 0, "对端拒绝或未认证逻辑路由确认");
+                route.stage = RouteStage::AwaitingAck(server);
+                job = Some(start_accept_job(auth, &mut route)?);
+            }
+            (RouteStage::Socket, Frame::ResponseAck(ack)) if logical.encrypt && ack.status == 0 => {
+                route.stage = RouteStage::Socket;
+            }
+            (unexpected_stage, unexpected_frame) => {
+                // 不能把未知或迟到的认证帧当成已认证确认；仅记录可公开的拒绝类型，便于区分对端拒绝与本端阶段错误。
+                let auth_alert = match &unexpected_frame {
+                    Frame::AuthHandshake(frame) => super::client_auth::handshake_alert(&frame.data),
+                    _ => None,
+                };
+                bail!(
+                    "逻辑子路由协商阶段不匹配 (service={}, stage={}, frame={}, encrypted={}, auth_alert={:?})",
+                    route.service, stage_name(&unexpected_stage), frame_name(&unexpected_frame), logical.encrypt, auth_alert
+                );
+            }
             }
             Ok(job)
         })();
@@ -516,21 +867,59 @@ impl WlanRpcSession {
         &mut self, auth: &mut AuthenticatedWlan, account_uid: &str,
         local_info: &TrustedDeviceInfoFrame, registry: &ServiceRegistry,
         peer_id: u8, id: u32, sync: LogiConnSyncInfoFrame,
+        stop: &StopToken,
     ) -> Result<Option<NegotiatedRpc>> {
-        validate_sync(auth, account_uid, &sync, auth.key_indices().0)?;
-        let spec = registry.admitted_spec(&sync.service_name, AuthenticatedTrust::SameAccount, MediumKind::Wlan)?;
-        let profile = registry.wlan_profile(&sync.service_name).context("缺少 WLAN 线路配置")?;
-        profile.wire_trust(Some(sync.trust_level))?;
-        ensure!(sync.timeout == profile.wire_timeout_ms, "逻辑 SyncInfo 超时不匹配");
-        let clear = auth.keys().open_inbound(&sync.field8_unknown)?;
+        let (local_key_index, route_keys, clear) =
+            resolve_inbound_sync(auth, account_uid, &sync, self.auth_ctx.as_ref(), stop)?;
+        let spec = registry
+            .admitted_spec(&sync.service_name, AuthenticatedTrust::SameAccount, MediumKind::Wlan)
+            .with_context(|| format!("服务未准入: {}", sync.service_name))?;
+        let profile = registry
+            .wlan_profile(&sync.service_name)
+            .with_context(|| format!("缺少 WLAN 线路配置: {}", sync.service_name))?;
+        profile
+            .wire_trust(Some(sync.trust_level))
+            .with_context(|| format!("SyncInfo 信任等级不被允许: service={} sync_trust={}", sync.service_name, sync.trust_level))?;
+        ensure!(
+            is_accepted_wire_timeout(sync.timeout, profile.wire_timeout_ms),
+            "逻辑 SyncInfo 超时不匹配 (service={}, sync_timeout={}, profile_timeout={})",
+            sync.service_name,
+            sync.timeout,
+            profile.wire_timeout_ms
+        );
         let (request, upgrade) = decode_request(&clear)
             .map_err(|_| anyhow::anyhow!("解密后的逻辑 Request 无效"))?;
-        validate_request(&request, true, |service| service == sync.service_name)
-            .map_err(|_| anyhow::anyhow!("逻辑 Request 与 SyncInfo 不匹配"))?;
-        ensure!(upgrade.is_none() && request.request_conn_type == WIFI_LAN_MEDIUM_GROUP
-            && request.timeout == sync.timeout && request.trust_level == sync.trust_level
-            && request.field7_enabled && request.options.is_empty(),
-            "逻辑 Request 参数不符合已声明 WLAN 策略");
+        validate_request(&request, false, |service| {
+            service == sync.service_name
+                || registry
+                    .admitted_spec(service, AuthenticatedTrust::SameAccount, MediumKind::Wlan)
+                    .is_ok_and(|matched| matched.canonical_name == spec.canonical_name)
+        })
+        .map_err(|_| anyhow::anyhow!(
+            "逻辑 Request 与 SyncInfo 不匹配 (sync_svc={}, req_svc={})",
+            sync.service_name,
+            request.service_name
+        ))?;
+        profile
+            .wire_trust(Some(request.trust_level))
+            .with_context(|| format!(
+                "Request 信任等级不被允许: service={} req_trust={}",
+                request.service_name,
+                request.trust_level
+            ))?;
+        ensure!(
+            is_accepted_wire_timeout(request.timeout, profile.wire_timeout_ms)
+                && is_accepted_route_request_params(&request, &upgrade, &profile, false),
+            "逻辑 Request 参数不符合已声明 WLAN 策略 (service={}, conn_type={}, sync_timeout={}, req_timeout={}, sync_trust={}, req_trust={}, has_upgrade={}, options_len={})",
+            request.service_name,
+            request.request_conn_type,
+            sync.timeout,
+            request.timeout,
+            sync.trust_level,
+            request.trust_level,
+            upgrade.is_some(),
+            request.options.len()
+        );
         let server = ChannelRpcServer::from_connection_private_data(&request.private_data)?;
         // 只交付真实 KCP Socket，不将代理通道误当成独立数据连接。
         ensure!(server.listener.is_some(), "WLAN RPC 请求没有独立数据 Socket");
@@ -540,21 +929,30 @@ impl WlanRpcSession {
             .context("缺少本机可信设备凭据")?.encode_to_vec();
         let reciprocal = encode_quick_reciprocal_sync_info(
             local_id, peer_id, id, account_uid, &sync.service_name,
-            auth.key_indices().0, &credential, auth.keys(), sync.timeout, sync.trust_level,
+            local_key_index, &credential, &route_keys, sync.timeout, sync.trust_level,
         )?;
         send_packet(auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &reciprocal)?;
-        let keys = auth.keys().clone();
-        send_subroute_accept_response_with_upgrade(auth.transport(), local_id, peer_id, id, &keys, None)?;
+        send_subroute_accept_response_with_upgrade(auth.transport(), local_id, peer_id, id, &route_keys, None)?;
+        let further_confirm = request.further_confirm;
+        tracing::info!(service = %spec.canonical_name, logi_conn_id = id, further_confirm,
+            conn_type = request.request_conn_type, has_server_query = upgrade.is_some(),
+            "WLAN RPC 已应答入站子路由请求");
         let mut route = Route {
             local_id, peer_id: Some(peer_id),
             service: spec.canonical_name, wire_service: sync.service_name,
-            direction: ChannelDirection::Inbound, stage: RouteStage::AwaitingAck(server),
-            trust_level: sync.trust_level, compatible_socket_response: false,
-            wire_timeout_ms: sync.timeout,
+            direction: ChannelDirection::Inbound,
+            trust_level: request.trust_level, compatible_socket_response: false,
+            accept_p2p_upgrade_fallback: profile.accept_p2p_upgrade_fallback,
+            wire_timeout_ms: request.timeout,
+            keys: route_keys,
+            // 快速连接在确认前可能改走 DeviceAuth，此时必须绑定最初已准入的请求。
+            request: further_confirm.then_some(request),
+            used_fallback_auth: false,
+            stage: RouteStage::AwaitingAck(server),
             sender: None, alive: Arc::new(AtomicBool::new(true)), opened_at: Instant::now(),
             lease: None,
         };
-        let job = if request.further_confirm { None } else { Some(start_accept_job(auth, &mut route)?) };
+        let job = if further_confirm { None } else { Some(start_accept_job(auth, &mut route)?) };
         self.routes.insert(id, route);
         Ok(job)
     }
@@ -576,8 +974,17 @@ impl WlanRpcSession {
         let RouteStage::AwaitingPort(client) = &route.stage else { return Ok(None); };
         let client = client.clone();
         let result = (|| -> Result<NegotiatedRpc> {
-            ensure!(encrypted, "拒绝未加密的 RPC 数据端口应答");
-            let clear = auth.keys().open_inbound(body)?;
+            let clear = if encrypted {
+                route.keys.open_inbound(body)?
+            } else {
+                // HyperOS Channel SDK 在 payload-v2 控制面会以 encrypted=0 下发 ResponseOfPeerPort；
+                // 物理会话已过证书认证且子路由已完成 D2D 密钥校验，后续数据 Socket 仍使用随机 transport_key。
+                ensure!(
+                    data_type == TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
+                    "拒绝未加密的 RPC 数据端口应答"
+                );
+                body.to_vec()
+            };
             let peer_ip = auth.transport().peer_addr()?.ip();
             if route.compatible_socket_response {
                 client.validate_compatible_open_response(&clear)?;
@@ -602,25 +1009,61 @@ impl WlanRpcSession {
     }
 }
 
-fn validate_sync(
-    auth: &AuthenticatedWlan, account_uid: &str, sync: &LogiConnSyncInfoFrame, key_index: u32,
-) -> Result<()> {
-    ensure!(key_index != 0 && sync.device_key == key_index, "逻辑 SyncInfo 密钥索引不匹配");
-    ensure!(sync.uid_feature.as_ref().is_some_and(|uid| uid.matches_account_uid(account_uid)),
-        "逻辑 SyncInfo 账号不匹配");
-    let credential = auth.keys().open_inbound(&sync.encrypted_cred)?;
-    super::quick_auth::validate_peer_credential(&credential, auth.peer(), !auth.reused_d2d())
+#[allow(clippy::too_many_arguments)]
+fn advance_fallback_auth(
+    auth: &mut AuthenticatedWlan,
+    route: &mut Route,
+    client: ChannelRpcClient,
+    mut fallback: FallbackAuthState,
+    auth_frame: crate::wire::netbus_frame::AuthHandshakeFrame,
+    peer_id: u8,
+    connection_id: u32,
+    auth_ctx: &SubrouteAuthContext,
+    stop: &StopToken,
+) -> Result<RouteStage> {
+    let (reply_outer, progress) = fallback.advance(
+        auth_frame,
+        auth.peer(),
+        (route.local_id, peer_id, connection_id),
+        auth_ctx,
+        stop,
+    )?;
+    if let Some(outer) = reply_outer {
+        send_packet(auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)?;
+    }
+    match progress {
+        FallbackProgress::InProgress => Ok(RouteStage::FallbackAuth(client, Box::new(fallback))),
+        FallbackProgress::Completed(new_keys) => {
+            route.keys = new_keys;
+            route.used_fallback_auth = true;
+            let req = route
+                .request
+                .clone()
+                .context("子路由回退认证缺少原始请求")?;
+            let outer = encode_protocol_miconnect_frame(
+                route.local_id,
+                peer_id,
+                connection_id,
+                &request_inner_frame(req),
+                Some(&route.keys),
+            )?;
+            send_packet(auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)?;
+            Ok(RouteStage::AwaitingResponse(client))
+        }
+    }
 }
 
 fn start_accept_job(auth: &mut AuthenticatedWlan, route: &mut Route) -> Result<NegotiatedRpc> {
+    route.request = None;
     let RouteStage::AwaitingAck(server) = &mut route.stage else {
         bail!("入站逻辑路由未就绪");
     };
     let response = server.open_response()?;
     let peer_id = route.peer_id.context("缺少对端逻辑路由 ID")?;
-    let payload = encode_connected_payload_v2(peer_id, &response, auth.keys())?;
+    let payload = encode_connected_payload_v2(peer_id, &response, &route.keys)?;
     let socket = server.take_socket_job().context("数据 Socket 已交付")?;
     send_packet(auth, TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, &payload)?;
+    tracing::info!(service = %route.service, "WLAN RPC 已发送入站数据端口");
     let peer_ip = auth.transport().peer_addr()?.ip();
     Ok(complete_route(route, peer_ip, SocketJobKind::Accept(socket)))
 }
@@ -660,3 +1103,50 @@ fn handle_physical(auth: &mut AuthenticatedWlan, payload: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+/// 判断线路超时值是否满足当前 WLAN 配置文件或 HyperOS 客户端常规协商超时（10s/15s/20s）。
+pub(super) fn is_accepted_wire_timeout(timeout: u32, profile_timeout: u32) -> bool {
+    timeout == profile_timeout || matches!(timeout, LOGICAL_SYNC_TIMEOUT_MS | 15_000 | 20_000)
+}
+
+/// 检查升级帧是否仅为可安全忽略的 P2P `ServerQuery` 试探，拒绝已包含切网凭证或地址的帧。
+fn is_benign_p2p_server_query(upgrade: &Option<LogiConnUpgradeFrame>) -> bool {
+    match upgrade {
+        None => true,
+        Some(frame) => {
+            frame.server_query.is_some()
+                && frame.server_available.is_none()
+                && frame.client_introduction.is_none()
+                && frame.client_introduction_ack.is_none()
+        }
+    }
+}
+
+/// 按服务声明的 WLAN 策略校验 `LogiConnRequestFrame` 的介质位掩码、升级帧及选项。
+pub(super) fn is_accepted_route_request_params(
+    request: &LogiConnRequestFrame,
+    upgrade: &Option<LogiConnUpgradeFrame>,
+    profile: &WlanChannelProfile,
+    exact_direct_root_medium: bool,
+) -> bool {
+    if !request.field7_enabled {
+        return false;
+    }
+    if profile.accept_p2p_upgrade_fallback {
+        let medium_ok = if exact_direct_root_medium {
+            (request.request_conn_type & (WIFI_LAN_MEDIUM_GROUP | P2P_MEDIUM_TYPE)) != 0
+        } else {
+            // 已认证 WLAN 物理会话上的子路由，HyperOS 可能传 0 表示复用当前物理连接。
+            request.request_conn_type == 0
+                || (request.request_conn_type & (WIFI_LAN_MEDIUM_GROUP | P2P_MEDIUM_TYPE)) != 0
+        };
+        medium_ok && is_benign_p2p_server_query(upgrade)
+    } else {
+        let medium_ok = if exact_direct_root_medium {
+            request.request_conn_type == WIFI_LAN_MEDIUM_GROUP
+        } else {
+            request.request_conn_type == 0 || (request.request_conn_type & WIFI_LAN_MEDIUM_GROUP) != 0
+        };
+        medium_ok && upgrade.is_none() && request.options.is_empty()
+    }
+}

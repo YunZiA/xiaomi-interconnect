@@ -24,8 +24,8 @@ impl ReplayCache {
         fingerprint.sender_device_id.clear();
         fingerprint.target_device_id.clear();
         fingerprint.focus_param.clear();
-        if (1_000_000_001..=1_000_000_000_000).contains(&fingerprint.timestamp) {
-            fingerprint.timestamp *= 1000;
+        if let Some(normalized) = super::normalize_wire_timestamp_ms(fingerprint.timestamp) {
+            fingerprint.timestamp = normalized;
         }
         if self
             .entries
@@ -305,5 +305,154 @@ mod tests {
             exc_entity.method_name,
             crate::services::notify_trans::constants::METHOD_EXC_KEY
         );
+    }
+
+    #[test]
+    fn wire_timestamp_normalization_handles_units_and_rejects_uptime_millis() {
+        use crate::services::notify_trans::normalize_wire_timestamp_ms;
+
+        let expected_ms = 1_750_000_123_000_i64;
+        assert_eq!(
+            normalize_wire_timestamp_ms(1_750_000_123),
+            Some(expected_ms)
+        );
+        assert_eq!(
+            normalize_wire_timestamp_ms(expected_ms + 456),
+            Some(expected_ms + 456)
+        );
+        assert_eq!(
+            normalize_wire_timestamp_ms((expected_ms + 456) * 1_000),
+            Some(expected_ms + 456)
+        );
+        assert_eq!(
+            normalize_wire_timestamp_ms((expected_ms + 456) * 1_000_000),
+            Some(expected_ms + 456)
+        );
+        // Android uptimeMillis（如连续开机 14 天 = 1_209_600_000ms）与 0/负数不得当作 Unix 时间戳。
+        assert_eq!(normalize_wire_timestamp_ms(0), None);
+        assert_eq!(normalize_wire_timestamp_ms(-1), None);
+        assert_eq!(normalize_wire_timestamp_ms(1_209_600_000), None);
+    }
+
+    #[test]
+    fn replay_cache_collapses_microseconds_and_milliseconds_of_same_notification() {
+        let mut recent = ReplayCache::default();
+        let now = Instant::now();
+        let mut msg = message();
+        msg.timestamp = 1_750_000_123_456;
+        assert!(recent.remember("AABBCCDD", &msg, now));
+        msg.timestamp = 1_750_000_123_456_789;
+        assert!(!recent.remember("AABBCCDD", &msg, now));
+        msg.timestamp = 1_750_000_123;
+        let mut msg_sec_base = message();
+        msg_sec_base.timestamp = 1_750_000_123;
+        assert!(recent.remember("AABBCCDD", &msg_sec_base, now));
+        msg_sec_base.timestamp = 1_750_000_123_000_000;
+        assert!(!recent.remember("AABBCCDD", &msg_sec_base, now));
+    }
+
+    #[test]
+    fn recorded_notification_uses_local_receipt_time_against_skew_and_bad_units() {
+        let (service, _) = service();
+        let before = chrono::Utc::now().timestamp_millis();
+        for (idx, bad_ts) in [
+            0,
+            1_209_600_000,               // Android uptimeMillis
+            before - 72 * 3600 * 1000,   // 陈旧会话 Notification.when
+            before + 300 * 1000,         // 超前时钟偏移
+            before * 1_000,              // 微秒单位
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut msg = message();
+            msg.message_number += idx as i32 + 1;
+            msg.timestamp = bad_ts;
+            service.publish_notification("AABBCCDD", &msg);
+        }
+        let after = chrono::Utc::now().timestamp_millis();
+        let history = service.list_history();
+        assert_eq!(history.len(), 5);
+        for item in history {
+            assert!(
+                item.timestamp_ms >= before && item.timestamp_ms <= after,
+                "应使用本机接收时间戳而非异常端侧时间: got={}, range=[{}, {}]",
+                item.timestamp_ms,
+                before,
+                after
+            );
+        }
+    }
+
+    #[test]
+    fn persisted_history_repairs_legacy_units_and_recovers_from_receipt_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "notify-history-repair-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notification_history.json");
+        let receipt_ms = 1_750_000_555_000_i64;
+        let items = vec![
+            NotificationHistoryItem {
+                id: receipt_ms * 1000 + 1,
+                package_name: "org.example.chat".into(),
+                category: String::new(),
+                title: "秒级记录".into(),
+                content: "内容".into(),
+                verify_code: String::new(),
+                device_name: "示例手机".into(),
+                peer_id: "AABBCCDD".into(),
+                timestamp_ms: 1_750_000_555,
+            },
+            NotificationHistoryItem {
+                id: receipt_ms * 1000 + 2,
+                package_name: "org.example.chat".into(),
+                category: String::new(),
+                title: "微秒级记录".into(),
+                content: "内容".into(),
+                verify_code: String::new(),
+                device_name: "示例手机".into(),
+                peer_id: "AABBCCDD".into(),
+                timestamp_ms: receipt_ms * 1000,
+            },
+            NotificationHistoryItem {
+                id: receipt_ms * 1000 + 3,
+                package_name: "org.example.chat".into(),
+                category: String::new(),
+                title: "异常开机时间".into(),
+                content: "内容".into(),
+                verify_code: String::new(),
+                device_name: "示例手机".into(),
+                peer_id: "AABBCCDD".into(),
+                timestamp_ms: 1_209_600_000,
+            },
+        ];
+        std::fs::write(&path, serde_json::to_vec(&items).unwrap()).unwrap();
+        let service = NotifyTransService::with_history_path(path);
+        let loaded = service.list_history();
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded[0].timestamp_ms, receipt_ms);
+        assert_eq!(loaded[1].timestamp_ms, receipt_ms);
+        assert_eq!(loaded[2].timestamp_ms, receipt_ms);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn notification_message_deserializes_string_and_integer_timestamps() {
+        let msg_str: NotificationMessage = serde_json::from_value(serde_json::json!({
+            "packageName": "org.example.chat",
+            "title": "测试",
+            "timestamp": "1750000123456"
+        }))
+        .unwrap();
+        assert_eq!(msg_str.timestamp, 1_750_000_123_456);
+        let msg_empty: NotificationMessage = serde_json::from_value(serde_json::json!({
+            "packageName": "org.example.chat",
+            "title": "测试",
+            "timestamp": ""
+        }))
+        .unwrap();
+        assert_eq!(msg_empty.timestamp, 0);
     }
 }

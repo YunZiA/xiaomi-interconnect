@@ -1,6 +1,9 @@
 //! MiPlay 接收器、对端媒体流与会话统计。
 
+use super::operation::MediaTicket;
 use super::rtsp_receiver::enable_tcp_quickack;
+use crate::services::mirror::protocol::MirrorScreenKey;
+type StreamKey = (String, Option<MirrorScreenKey>);
 use super::*;
 
 fn default_audio_enabled_true() -> bool {
@@ -50,6 +53,8 @@ struct MiPlayEndpointStream {
     peer_id: RwLock<Option<String>>,
     streaming: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    operation: Option<Arc<CastOperation>>,
+    media_ticket: Option<MediaTicket>,
     idr_requested: Arc<AtomicBool>,
     audio_enabled: Arc<AtomicBool>,
     rtsp_phase: Arc<RwLock<Option<RtspPhase>>>,
@@ -78,6 +83,8 @@ impl MiPlayEndpointStream {
             peer_id: RwLock::new(peer_id),
             streaming: Arc::new(AtomicBool::new(true)),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            operation: None,
+            media_ticket: None,
             idr_requested: Arc::new(AtomicBool::new(false)),
             audio_enabled: Arc::new(AtomicBool::new(audio_enabled)),
             rtsp_phase: Arc::new(RwLock::new(Some(RtspPhase::Init))),
@@ -97,25 +104,14 @@ impl MiPlayEndpointStream {
         if t.is_empty() {
             return false;
         }
-        let bare_ip = t
-            .rsplit_once(':')
-            .and_then(|(h, p)| {
-                if !h.contains(':') && p.chars().all(|c| c.is_ascii_digit()) {
-                    Some(h)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(t);
         self.endpoint.eq_ignore_ascii_case(t)
             || self.source_ip.eq_ignore_ascii_case(t)
-            || self.source_ip.eq_ignore_ascii_case(bare_ip)
             || self
                 .peer_id
                 .read()
                 .unwrap()
                 .as_deref()
-                .is_some_and(|pid| pid.eq_ignore_ascii_case(t) || pid.eq_ignore_ascii_case(bare_ip))
+                .is_some_and(|pid| pid.eq_ignore_ascii_case(t))
     }
 
     fn stats(&self) -> MiPlayStreamStats {
@@ -132,15 +128,44 @@ impl MiPlayEndpointStream {
             packet_loss_count: self.packet_loss_count.load(Ordering::Relaxed),
         }
     }
+
+    fn cast_state(&self) -> CastSessionState {
+        if let Some(ticket) = &self.media_ticket {
+            return ticket.phase();
+        }
+        if !self.streaming.load(Ordering::Acquire) {
+            return CastSessionState::Terminated;
+        }
+        match *self.rtsp_phase.read().unwrap() {
+            Some(RtspPhase::Playing) => CastSessionState::Streaming,
+            Some(RtspPhase::Paused) => CastSessionState::Paused,
+            Some(RtspPhase::Teardown) => CastSessionState::Terminated,
+            _ => CastSessionState::Negotiating,
+        }
+    }
+}
+
+struct MediaWorkerGuard {
+    ticket: Option<MediaTicket>,
+    streaming: Arc<AtomicBool>,
+}
+
+impl Drop for MediaWorkerGuard {
+    fn drop(&mut self) {
+        self.streaming.store(false, Ordering::Release);
+        if let Some(ticket) = &self.ticket {
+            ticket.finish();
+        }
+    }
 }
 
 /// 内置小米 Lyra / MiPlay WFD RTSP + MPEG-2 TS 投屏接收器（支持多台设备并发接收与独立渲染窗口）。
 pub struct MiPlayCastSink {
     window_context: RwLock<Arc<crate::services::mirror::wgpu_window::MirrorSessionContext>>,
-    /// 按 `ip:port` 索引的多路并发投屏流。
-    streams: RwLock<HashMap<String, Arc<MiPlayEndpointStream>>>,
+    /// 同一端点也可能承载多个屏幕。旧版 MiPlay 没有屏幕标识。
+    streams: RwLock<HashMap<StreamKey, Arc<MiPlayEndpointStream>>>,
     /// 最近一次启动的端点键，用于兼容无参查询。
-    last_endpoint: RwLock<Option<String>>,
+    last_endpoint: RwLock<Option<StreamKey>>,
     default_screen_aspect_ratio: RwLock<Option<f32>>,
     default_auth_params: RwLock<Option<crate::services::mirror::protocol::MiPlayCallKey>>,
     default_audio_enabled: AtomicBool,
@@ -160,12 +185,64 @@ impl Default for MiPlayCastSink {
 }
 
 impl MiPlayCastSink {
+    pub(crate) fn operation_for_stream(
+        &self,
+        target: &str,
+        stop: &Arc<AtomicBool>,
+    ) -> Option<(String, MediaTicket)> {
+        self.streams
+            .read()
+            .unwrap()
+            .values()
+            .find(|stream| stream.matches_target(target) && Arc::ptr_eq(&stream.stop_flag, stop))
+            .filter(|stream| {
+                stream
+                    .media_ticket
+                    .as_ref()
+                    .is_some_and(MediaTicket::is_current)
+            })
+            .and_then(|stream| {
+                Some((
+                    stream
+                        .peer_id
+                        .read()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(|| stream.endpoint.clone()),
+                    stream.media_ticket.clone()?,
+                ))
+            })
+    }
+
+    pub(super) fn stop_operation(&self, operation: &Arc<interconnect_core::driver_api::StopToken>) {
+        for stream in self.streams.read().unwrap().values().filter(|stream| {
+            stream
+                .operation
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(&current.token, operation))
+        }) {
+            stream.stop_flag.store(true, Ordering::Release);
+            stream.streaming.store(false, Ordering::Release);
+        }
+    }
+
     pub(crate) fn set_window_context(
         &self,
         context: Arc<crate::services::mirror::wgpu_window::MirrorSessionContext>,
     ) {
         *self.window_context.write().unwrap() = context;
     }
+
+    /// 返回当前投屏接收器所属宿主实例的活跃窗口地址。
+    pub(crate) fn active_window_ips(&self) -> Vec<String> {
+        let context = self
+            .window_context
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        context.active_window_ips()
+    }
+
     pub fn new() -> Self {
         Self {
             window_context: RwLock::new(Arc::new(Default::default())),
@@ -258,7 +335,7 @@ impl MiPlayCastSink {
     pub fn set_screen_aspect_ratio(&self, ratio: f32) {
         if ratio > 0.0 {
             *self.default_screen_aspect_ratio.write().unwrap() = Some(ratio);
-            if let Some(ep) = self.last_endpoint.read().unwrap().as_deref() {
+            if let Some(ep) = self.last_endpoint.read().unwrap().as_ref() {
                 if let Some(s) = self.streams.read().unwrap().get(ep) {
                     *s.screen_aspect_ratio.write().unwrap() = Some(ratio);
                 }
@@ -306,7 +383,6 @@ impl MiPlayCastSink {
             self.set_auth_params(params);
             return;
         }
-        *self.default_auth_params.write().unwrap() = params.clone();
         let mut pending = self.pending_auth_by_target.write().unwrap();
         if let Some(p) = &params {
             pending.insert(trimmed.to_string(), p.clone());
@@ -321,6 +397,23 @@ impl MiPlayCastSink {
         }
     }
 
+    fn take_auth_params_for_start(
+        &self,
+        peer: Option<&str>,
+        endpoint: &str,
+        ip: &str,
+    ) -> Option<crate::services::mirror::protocol::MiPlayCallKey> {
+        let mut pending = self.pending_auth_by_target.write().unwrap();
+        // 已知认证对端时不得回退到其他设备或旧 IP 的密钥；每次启动消费本轮信令参数。
+        match peer {
+            Some(peer) => pending.remove(peer),
+            None => pending
+                .remove(endpoint)
+                .or_else(|| pending.remove(ip))
+                .or_else(|| self.default_auth_params.read().unwrap().clone()),
+        }
+    }
+
     /// 请求所有活跃手机的 `WifiDisplaySource` 立即编码 IDR 关键帧。
     pub fn request_idr(&self) {
         for stream in self.streams.read().unwrap().values() {
@@ -330,7 +423,24 @@ impl MiPlayCastSink {
         }
     }
 
-    /// 请求指定设备（`peer_id`、IP 或 `ip:port`）立即编码 IDR 关键帧。
+    /// 仅通知同一屏幕当前媒体代次请求关键帧，尺寸变化时同步更新画面比例。
+    pub(crate) fn update_screen(&self, key: &MirrorScreenKey, ratio: Option<f32>) {
+        for stream in self.streams.read().unwrap().values() {
+            if !stream
+                .media_ticket
+                .as_ref()
+                .is_some_and(|t| t.screen() == Some(key) && t.is_current())
+            {
+                continue;
+            }
+            if let Some(ratio) = ratio.filter(|v| *v > 0.0) {
+                *stream.screen_aspect_ratio.write().unwrap() = Some(ratio);
+            }
+            stream.idr_requested.store(true, Ordering::Release);
+        }
+    }
+
+    /// 按设备或端点请求关键帧。指定端点不存在时不能广播到其他屏幕。
     pub fn request_idr_for(&self, target: &str) {
         let trimmed = target.trim();
         if trimmed.is_empty() {
@@ -344,7 +454,7 @@ impl MiPlayCastSink {
                 matched = true;
             }
         }
-        if !matched {
+        if !matched && !trimmed.contains(':') {
             self.request_idr();
         }
     }
@@ -354,7 +464,7 @@ impl MiPlayCastSink {
         let streams = self.streams.read().unwrap();
         let last_ep = self.last_endpoint.read().unwrap().clone();
         let primary = last_ep
-            .as_deref()
+            .as_ref()
             .and_then(|ep| streams.get(ep))
             .filter(|s| s.streaming.load(Ordering::Acquire))
             .or_else(|| {
@@ -362,7 +472,7 @@ impl MiPlayCastSink {
                     .values()
                     .find(|s| s.streaming.load(Ordering::Acquire))
             })
-            .or_else(|| last_ep.as_deref().and_then(|ep| streams.get(ep)))
+            .or_else(|| last_ep.as_ref().and_then(|ep| streams.get(ep)))
             .or_else(|| streams.values().next());
 
         let Some(primary) = primary else {
@@ -391,7 +501,7 @@ impl MiPlayCastSink {
         let mut out = HashMap::new();
         for (ep, stream) in streams.iter() {
             let st = stream.stats();
-            out.insert(ep.clone(), st.clone());
+            out.insert(ep.0.clone(), st.clone());
             out.insert(stream.source_ip.clone(), st.clone());
             if let Some(pid) = stream.peer_id.read().unwrap().as_deref() {
                 if !pid.is_empty() {
@@ -402,55 +512,20 @@ impl MiPlayCastSink {
         out
     }
 
-    /// 判断指定设备是否正在接收 RTSP 投屏流。
-    pub fn is_device_streaming(&self, target: &str) -> bool {
+    /// 接收器兼容查询：已绑定流读取操作凭据；独立接收器使用 RTSP 自身阶段。
+    pub(super) fn media_state(&self, target: Option<&str>) -> Option<CastSessionState> {
         let streams = self.streams.read().unwrap();
         streams
             .values()
-            .any(|s| s.matches_target(target) && s.streaming.load(Ordering::Acquire))
-    }
-
-    /// 停止指定设备（`peer_id`、IP 或 `ip:port`）的 RTSP 投屏流与窗口，不影响其他在线投屏设备。
-    pub fn stop_device(&self, target: &str) -> bool {
-        let trimmed = target.trim();
-        if trimmed.is_empty() {
-            let _ = self.stop();
-            return true;
-        }
-        let mut stopped_any = false;
-        for stream in self.streams.read().unwrap().values() {
-            if stream.matches_target(trimmed) {
-                stream.stop_flag.store(true, Ordering::Release);
-                stream.streaming.store(false, Ordering::Release);
-                stopped_any = true;
-            }
-        }
-        stopped_any
-    }
-
-    /// 返回当前所有处于活跃推流状态的设备标识（含 `peer_id`、IP 与 `endpoint`）。
-    pub fn active_identifiers(&self) -> Vec<String> {
-        let streams = self.streams.read().unwrap();
-        let mut ids = Vec::new();
-        let mut push_unique = |s: &str| {
-            if !s.is_empty()
-                && !ids
-                    .iter()
-                    .any(|existing: &String| existing.eq_ignore_ascii_case(s))
-            {
-                ids.push(s.to_string());
-            }
-        };
-        for stream in streams.values() {
-            if stream.streaming.load(Ordering::Acquire) {
-                if let Some(pid) = stream.peer_id.read().unwrap().as_deref() {
-                    push_unique(pid);
-                }
-                push_unique(&stream.source_ip);
-                push_unique(&stream.endpoint);
-            }
-        }
-        ids
+            .filter(|stream| target.is_none_or(|target| stream.matches_target(target)))
+            .map(|stream| stream.cast_state())
+            .max_by_key(|state| match state {
+                CastSessionState::Streaming => 4,
+                CastSessionState::Paused => 3,
+                CastSessionState::Negotiating => 2,
+                CastSessionState::Terminated => 1,
+                CastSessionState::Idle => 0,
+            })
     }
 
     fn parse_target_addr(device_key: &str) -> Result<(String, SocketAddr), CastError> {
@@ -472,6 +547,20 @@ impl MiPlayCastSink {
 
     /// 启动指定对端（可选携带 `peer_id`）的 RTSP 投屏接收线程；与其它设备的现有投屏流并行运行。
     pub fn start_for_peer(&self, peer_id: Option<&str>, device_key: &str) -> Result<(), CastError> {
+        self.start_for_peer_admitted(peer_id, device_key, None, None)
+    }
+
+    pub(super) fn start_for_peer_admitted(
+        &self,
+        peer_id: Option<&str>,
+        device_key: &str,
+        operation: Option<&Arc<CastOperation>>,
+        auth: Option<Option<crate::services::mirror::protocol::MiPlayCallKey>>,
+    ) -> Result<(), CastError> {
+        let admitted = || operation.is_none_or(|operation| operation.is_active());
+        if !admitted() {
+            return Err(CastError::Sink("投屏操作已撤销".into()));
+        }
         let (ip_str, sock_addr) = Self::parse_target_addr(device_key)?;
         let endpoint_key = sock_addr.to_string();
         let clean_peer_id = peer_id
@@ -479,9 +568,22 @@ impl MiPlayCastSink {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        if let Some(existing) = self.streams.read().unwrap().get(&endpoint_key).cloned() {
+        let stream_key = (
+            endpoint_key.clone(),
+            operation.and_then(|op| op.screen.get()).cloned(),
+        );
+        if let Some(existing) = self.streams.read().unwrap().get(&stream_key).cloned() {
             if existing.streaming.load(Ordering::Acquire)
-                && existing.video_frames.load(Ordering::Relaxed) > 0
+                && existing
+                    .media_ticket
+                    .as_ref()
+                    .is_none_or(MediaTicket::is_current)
+                && operation.is_none_or(|operation| {
+                    existing
+                        .operation
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, operation))
+                })
             {
                 if let Some(pid) = clean_peer_id {
                     *existing.peer_id.write().unwrap() = Some(pid);
@@ -489,13 +591,13 @@ impl MiPlayCastSink {
                 info!(%sock_addr, "MiPlayCastSink already streaming from endpoint; ignoring duplicate start");
                 return Ok(());
             }
-            // 仅停止同一 `ip:port` 端点的旧连接，保留其它设备的并发投屏流
-            existing.stop_flag.store(true, Ordering::Release);
-            existing.streaming.store(false, Ordering::Release);
         }
 
         let stream = TcpStream::connect_timeout(&sock_addr, self.connect_timeout)
             .map_err(|e| CastError::Sink(format!("RTSP connect to {sock_addr} failed: {e}")))?;
+        if !admitted() {
+            return Err(CastError::Sink("投屏操作已撤销".into()));
+        }
         let sock2 = socket2::Socket::from(stream);
         // 1 MiB 接收缓冲足以容纳突发 IDR 关键帧，同时避免过大内核队列造成数帧的缓冲区膨胀延迟。
         let _ = sock2.set_recv_buffer_size(1024 * 1024);
@@ -504,7 +606,9 @@ impl MiPlayCastSink {
         enable_tcp_quickack(&stream);
         let _ = stream.set_read_timeout(Some(Duration::from_millis(10)));
 
-        let ratio = {
+        let ratio = if let Some(op) = operation.filter(|op| op.screen.get().is_some()) {
+            *op.aspect_ratio.lock().unwrap()
+        } else {
             let pending = self.pending_ratio_by_target.read().unwrap();
             pending
                 .get(&endpoint_key)
@@ -513,15 +617,9 @@ impl MiPlayCastSink {
                 .copied()
                 .or_else(|| *self.default_screen_aspect_ratio.read().unwrap())
         };
-        let auth_params = {
-            let pending = self.pending_auth_by_target.read().unwrap();
-            pending
-                .get(&endpoint_key)
-                .or_else(|| pending.get(&ip_str))
-                .or_else(|| clean_peer_id.as_deref().and_then(|pid| pending.get(pid)))
-                .cloned()
-                .or_else(|| self.default_auth_params.read().unwrap().clone())
-        };
+        let auth_params = auth.unwrap_or_else(|| {
+            self.take_auth_params_for_start(clean_peer_id.as_deref(), &endpoint_key, &ip_str)
+        });
 
         let initial_audio_enabled = {
             let pending = self.pending_audio_by_target.read().unwrap();
@@ -533,19 +631,60 @@ impl MiPlayCastSink {
                 .unwrap_or_else(|| self.default_audio_enabled.load(Ordering::Acquire))
         };
 
-        let ep_stream = Arc::new(MiPlayEndpointStream::new(
+        let mut ep_stream = MiPlayEndpointStream::new(
             endpoint_key.clone(),
             ip_str.clone(),
             clean_peer_id,
             ratio,
             auth_params.clone(),
             initial_audio_enabled,
-        ));
-        self.streams
-            .write()
-            .unwrap()
-            .insert(endpoint_key.clone(), Arc::clone(&ep_stream));
-        *self.last_endpoint.write().unwrap() = Some(endpoint_key);
+        );
+        ep_stream.operation = operation.cloned();
+        let (ep_stream, retired) = {
+            let mut streams = self.streams.write().unwrap();
+            if !admitted() {
+                return Err(CastError::Sink("投屏操作已撤销".into()));
+            }
+            if let Some(operation) = operation {
+                ep_stream.media_ticket = Some(
+                    operation
+                        .attach_media(&endpoint_key)
+                        .ok_or_else(|| CastError::Sink("投屏操作已撤销".into()))?,
+                );
+            }
+            let ep_stream = Arc::new(ep_stream);
+            let mut retired = Vec::new();
+            // 同一操作换端点时撤销旧媒体工作者；新凭据已接管，旧工作者的完成回调无权结算。
+            for previous in streams.values().filter(|stream| {
+                operation.is_some_and(|operation| {
+                    stream
+                        .operation
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, operation))
+                })
+            }) {
+                previous.stop_flag.store(true, Ordering::Release);
+                previous.streaming.store(false, Ordering::Release);
+            }
+            streams.retain(|_, stream| {
+                stream
+                    .media_ticket
+                    .as_ref()
+                    .is_none_or(MediaTicket::is_current)
+            });
+            if let Some(existing) = streams.insert(stream_key.clone(), Arc::clone(&ep_stream)) {
+                existing.stop_flag.store(true, Ordering::Release);
+                existing.streaming.store(false, Ordering::Release);
+                if let Some(ticket) = &existing.media_ticket {
+                    retired.push(ticket.clone());
+                }
+            }
+            (ep_stream, retired)
+        };
+        for ticket in retired {
+            ticket.finish();
+        }
+        *self.last_endpoint.write().unwrap() = Some(stream_key);
 
         let streaming = Arc::clone(&ep_stream.streaming);
         let stop_flag = Arc::clone(&ep_stream.stop_flag);
@@ -560,11 +699,20 @@ impl MiPlayCastSink {
         let packet_loss_count = Arc::clone(&ep_stream.packet_loss_count);
         let frame_cb = self.frame_callback.lock().unwrap().clone();
         let video_window_enabled = self.video_window_enabled.load(Ordering::Acquire);
-        let window_context = self.window_context.read().unwrap().clone();
+        let window_context = self
+            .window_context
+            .read()
+            .unwrap()
+            .for_media(ep_stream.media_ticket.clone());
+        let guard = MediaWorkerGuard {
+            ticket: ep_stream.media_ticket.clone(),
+            streaming: streaming.clone(),
+        };
 
         std::thread::Builder::new()
             .name(format!("xiaomi-miplay-rtsp-{ip_str}"))
             .spawn(move || {
+                let _guard = guard;
                 run_rtsp_sink_loop(
                     stream,
                     ip_str,
@@ -583,6 +731,7 @@ impl MiPlayCastSink {
                     video_window_enabled,
                     auth_params,
                     window_context,
+                    _guard.ticket.as_ref(),
                 );
             })
             .map_err(|e| CastError::Sink(format!("failed to spawn RTSP sink worker: {e}")))?;
@@ -601,18 +750,82 @@ impl CastSink for MiPlayCastSink {
     }
 
     fn stop(&self) -> Result<(), CastError> {
+        self.pending_auth_by_target.write().unwrap().clear();
+        *self.default_auth_params.write().unwrap() = None;
         for stream in self.streams.read().unwrap().values() {
             stream.stop_flag.store(true, Ordering::Release);
             stream.streaming.store(false, Ordering::Release);
+            if let Some(ticket) = &stream.media_ticket {
+                ticket.finish();
+            }
         }
         Ok(())
     }
 
     fn is_streaming(&self) -> bool {
-        self.streams
-            .read()
+        self.media_state(None) == Some(CastSessionState::Streaming)
+    }
+}
+
+#[cfg(test)]
+mod auth_scope_tests {
+    use super::*;
+    use crate::services::mirror::protocol::MiPlayCallKey;
+
+    #[test]
+    fn pending_miplay_auth_is_peer_scoped_and_consumed_once() {
+        let sink = MiPlayCastSink::new();
+        let key = MiPlayCallKey {
+            auth_key: "fixture-auth".into(),
+            ..Default::default()
+        };
+        sink.set_auth_params_for("FIXTURE_A", Some(key.clone()));
+        assert!(sink
+            .take_auth_params_for_start(Some("FIXTURE_B"), "192.0.2.1:7236", "192.0.2.1")
+            .is_none());
+        assert!(sink
+            .take_auth_params_for_start(None, "192.0.2.1:7236", "192.0.2.1")
+            .is_none());
+        assert_eq!(
+            sink.take_auth_params_for_start(Some("FIXTURE_A"), "192.0.2.1:7236", "192.0.2.1"),
+            Some(key)
+        );
+        assert!(sink
+            .take_auth_params_for_start(Some("FIXTURE_A"), "192.0.2.1:7236", "192.0.2.1")
+            .is_none());
+    }
+
+    #[test]
+    fn rtsp_worker_start_is_not_media_success_and_failure_is_terminal() {
+        let sink = MiPlayCastSink::new();
+        let endpoint = "192.0.2.1:7236";
+        let stream = Arc::new(MiPlayEndpointStream::new(
+            endpoint.into(),
+            "192.0.2.1".into(),
+            Some("FIXTURE_A".into()),
+            None,
+            None,
+            true,
+        ));
+        sink.streams
+            .write()
             .unwrap()
-            .values()
-            .any(|s| s.streaming.load(Ordering::Acquire))
+            .insert((endpoint.into(), None), stream.clone());
+        assert_eq!(
+            sink.media_state(Some("FIXTURE_A")),
+            Some(CastSessionState::Negotiating)
+        );
+        assert!(!sink.is_streaming());
+        *stream.rtsp_phase.write().unwrap() = Some(RtspPhase::OptionsExchanged);
+        assert_eq!(sink.media_state(None), Some(CastSessionState::Negotiating));
+        *stream.rtsp_phase.write().unwrap() = Some(RtspPhase::Playing);
+        assert_eq!(sink.media_state(None), Some(CastSessionState::Streaming));
+        assert!(sink.is_streaming());
+        *stream.rtsp_phase.write().unwrap() = Some(RtspPhase::Paused);
+        assert_eq!(sink.media_state(None), Some(CastSessionState::Paused));
+        stream.streaming.store(false, Ordering::Release);
+        assert_eq!(sink.media_state(None), Some(CastSessionState::Terminated));
+        assert!(!sink.is_streaming());
+        assert_eq!(sink.media_state(Some("FIXTURE_B")), None);
     }
 }

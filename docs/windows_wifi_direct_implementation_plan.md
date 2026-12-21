@@ -8,12 +8,14 @@
 > **不采用** WinRT `Windows.Devices.WiFiDirect` 作为接入手段：它绕开手机给出的
 > SSID/口令自己做 GO 协商，与协议模型不符（其能力另作诊断展示，见 §2.2）。
 
+> - 2026-12-06 后续迁出：`src/platform/wifi_p2p/` 原生后端（Linux NetworkManager / Windows `wlanapi`）已迁入 `sdk/crates/interconnect-driver-{linux,windows}/src/wifi_p2p/`，P2P 协商与会话已迁入 `sdk/crates/interconnect-core/src/transport/p2p/`，主仓 `src/platform/wifi_p2p/mod.rs` 与 `src/continuity/transport/p2p/` 保留桥接/重导出。以下保留设计原文与历史实测证据。
+
 ## 实施状态（2026-11-06）
 
 | 阶段 | 状态 | 证据 |
 | --- | --- | --- |
 | Phase 0 决策门（手工 `netsh` 加入手机组） | 未执行（需要手机现场建组） | — |
-| Phase 1 后端 `src/platform/wifi_p2p_windows.rs` | 已实现 | 当前 `cargo test` 覆盖接口探测、profile 编码等单测；本机 AX201 `probe()` 返回 `ready`。此前缺失 SSID 的手动失败路径在 12.04 s 内记录 `ConnectTimeout` 并清理 profile；手机 GO 成功关联仍待验证 |
+| Phase 1 后端 `src/platform/wifi_p2p/windows.rs` | 已实现 | 当前 `cargo test` 覆盖接口探测、profile 编码等单测；此前适配器探测返回 `ready`。缺失 SSID 的手动失败路径记录 `ConnectTimeout` 并清理 profile；手机 GO 成功关联仍待验证 |
 | Phase 2 诊断界面 | 已实现 | 设置 →「诊断」页显示 P2P 卡片；`ready` 文案为「后端可用」，不会声称 GO 入组已成功；`复制诊断` 输出 `p2p.*` |
 | Phase 3 文档 | 已落地 | 本文、`docs/service_api.md`、`docs/modules/README.md` |
 | 真机加入 GO 组（成功路径） | **待验证** | 需手机建组后用 `MISHARE_P2P=always` 实测一次 MiShare |
@@ -131,29 +133,23 @@ DeviceInformation::FindAllAsyncAqsFilter(...)    -> Ok（耗时 5.27 s）
 ### 3.1 模块划分
 
 ```
-src/platform/mod.rs               # 新增 #[cfg(windows)] pub mod wifi_p2p_windows;
-src/platform/wifi_p2p.rs          # 平台无关：preference / medium / query response / worker
-src/platform/wifi_p2p_windows.rs  # Windows 后端：probe / join / guard / mac / freq（新增）
+src/platform/wifi_p2p/mod.rs        # 平台能力、入组契约、诊断与恢复守卫
+src/platform/wifi_p2p/linux.rs      # NetworkManager 后端
+src/platform/wifi_p2p/windows.rs    # Windows WLAN 后端
+src/continuity/transport/p2p/      # 升级策略、NetBus 协商、KCP 会话及业务通道交接
 ```
 
-`wifi_p2p.rs` 里三个函数改为按平台分派，其余逻辑不动：
+`platform/wifi_p2p/mod.rs` 提供平台无关入口。协议层将 WifiP2pConfig 转换为 P2pJoinConfig 后调用：
 
 ```rust
-pub fn p2p_supported() -> bool {
-    #[cfg(target_os = "linux")] { /* nmcli 探测，保持现状 */ }
-    #[cfg(target_os = "windows")] { crate::platform::wifi_p2p_windows::probe().is_ready() }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))] { false }
-}
-
-pub fn connect_to_phone_p2p_group(cfg: &WifiP2pConfig) -> anyhow::Result<(String, Option<JoinGuard>)>
-// linux: 现 nmcli 实现；windows: wifi_p2p_windows::join(cfg)
-
-pub fn local_wifi_mac_and_freq() -> (String, u32)
-// windows: wifi_p2p_windows::wifi_mac_and_freq()
+pub fn p2p_supported() -> bool;
+pub fn join_group(cfg: &P2pJoinConfig) -> anyhow::Result<(String, Option<JoinGuard>)>;
+pub fn local_wifi_mac_and_freq() -> (String, u32);
 ```
 
 `JoinGuard` 把现在的 `P2pNmConnectionGuard` 泛化（Linux 包 nmcli guard，Windows 包 WLAN
-句柄 + profile 名）。返回值语义不变，`spawn_p2p_client_upgrade_worker` **一行都不改**。
+句柄 + profile 名）。协议升级工作线程位于 `continuity/transport/p2p/session.rs`，
+持有守卫直至业务传输结束。
 
 ### 3.2 能力探测
 
@@ -322,7 +318,7 @@ sequenceDiagram
 
 #### 3.8.2 运行时记录
 
-`src/platform/wifi_p2p.rs` 新增（进程内、`LazyLock<Mutex<…>>`，不落盘）：
+`src/platform/wifi_p2p/mod.rs` 维护运行记录（进程内、`LazyLock<Mutex<…>>`，不落盘）：
 
 ```rust
 pub struct P2pJoinRecord {
@@ -422,8 +418,9 @@ p2p.last_ssid="-" p2p.error="-"
 
 | 文件 | 职责 |
 |---|---|
-| `src/platform/wifi_p2p.rs` | `P2pJoinRecord` / `P2pJoinResult`、计数、`record_join*` 与跨平台 P2P 升级调度 |
-| `src/platform/wifi_p2p_windows.rs` | Windows `wlanapi` 探测、临时 profile 关联、DHCP 网段等待与 `P2pWlanGuard` 清理 |
+| `src/platform/wifi_p2p/mod.rs` | `P2pJoinRecord` / `P2pJoinResult`、计数与接入接口 |
+| `src/platform/wifi_p2p/windows.rs` | Windows `wlanapi` 探测、临时 profile 关联、DHCP 网段等待与 `P2pWlanGuard` 清理 |
+| `src/continuity/transport/p2p/` | P2P 介质升级协商、KCP 会话、业务通道交接 |
 | `src/runtime/control_plane/` | `service.snapshot` 输出 `p2p` 诊断段 |
 | `src/gpui_app/backend/models.rs` | `P2pView` / `P2pJoinView` 快照解析与诊断行格式化 |
 | `src/gpui_app/views/control_center/diagnostics.rs` | 设置中心「诊断」页 P2P 状态卡片与一键复制诊断 |

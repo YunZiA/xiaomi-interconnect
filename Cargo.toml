@@ -4,6 +4,11 @@ version = "0.1.10"
 edition = "2021"
 description = "Xiaomi Interconnect (Continuity & MiShare) native runtime and GPUI desktop client for Linux and Windows"
 
+[features]
+default = ["linux-bluer"]
+linux-bluer = ["interconnect-driver-linux/bluer-backend"]
+linux-zbus = ["interconnect-driver-linux/zbus-backend"]
+linux-acquire-notify = []
 
 [dependencies]
 interconnect-core = { path = "sdk/crates/interconnect-core", features = ["account-enrol"] }
@@ -14,9 +19,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"
 # 图片解码/编码：剪贴板图片、应用图标、机型渲染图
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff"] }
 
-# 网络发现 (mDNS)
-mdns-sd = "0.21"  # Lyra mDNS 服务发现与广告
-
 # 数据库
 rusqlite = { version = "0.41", features = ["bundled"] }  # SQLite 历史与状态持久化
 
@@ -24,13 +26,13 @@ rusqlite = { version = "0.41", features = ["bundled"] }  # SQLite 历史与状�
 aes-gcm = "0.11"  # 标准 AES-GCM（D2D/通道/通知）
 # 手工 GCM (小米封套用 2 字节 IV + 4 字节截断 tag, aes-gcm 高层 API 不支持)
 aes = "0.9"  # AES 块加密；小米 2 字节 IV GCM 与 MiPush CBC
-ctr = "0.10"  # AES-CTR；MiShare BLE P2P 信息加密
 p256 = { version = "0.14", features = ["ecdh"] }  # P-256 ECDH/ECDSA；证书与握手
 rand = "0.10"  # CSPRNG；nonce/密钥生成
 sha2 = "0.11"  # SHA-256；哈希、证书与 HKDF
 hmac = "0.13"  # HMAC-SHA256；HKDF
 base64 = "0.23"  # 小米协议字段 Base64
 sha1 = "0.11"  # SHA-1；Passport 签名与账号哈希
+md-5 = "0.10.6"  # 仅用于既有协议要求的 MD5/校验值，不用于新增认证机制
 urlencoding = "2"  # URI/表单百分号编码
 
 # 序列化
@@ -47,8 +49,7 @@ tracing = "0.1"  # 结构化日志
 
 # HTTP 客户端 (小米云 API)
 reqwest = { version = "0.13", features = ["json", "query", "form", "http2", "rustls-no-provider"], default-features = false }  # 小米云 API / MiPush HTTPS
-# reqwest 0.13 默认使用 aws-lc-rs（需要 cmake/nasm）；这里固定用 ring provider。
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }  # rustls ring 加密后端
+# ring 加密提供器由 interconnect-core 的 account-enrol 特性统一安装与选择。
 
 # Protobuf 序列化
 prost = "0.14"  # 小米协议 Protobuf 编解码
@@ -58,13 +59,9 @@ flate2 = "1"  # gzip/zlib 解压
 
 # 底层 socket 控制 (组播接口绑定, 绕过 TUN 代理)
 socket2 = "0.6"  # UDP SO_REUSEADDR / 组播 socket 控制
-kcp = "0.6.0"  # KCP 可靠传输
-# Enumerate active LAN interfaces without relying on a public-route probe.
-tokio-stream = "0.1.19"  # StreamExt；BlueZ/mDNS 流适配
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }  # 日志输出与 RUST_LOG 过滤
 # 跨平台系统托盘与系统通知
 notify-rust = "4.11"  # 桌面通知
-if-addrs = "0.15"  # 网卡枚举
 auto-launch = "0.6"  # 开机自启
 unicode-segmentation = "1.11"  # 字素分割（密码掩码与光标）
 
@@ -84,7 +81,7 @@ pollster = "0.4"  # wgpu 异步初始化同步等待
 libloading = "0.8"  # 动态库符号检查与句柄生命周期管理
 
 [target.'cfg(target_os = "linux")'.dependencies]
-interconnect-driver-linux = { path = "sdk/crates/interconnect-driver-linux" }
+interconnect-driver-linux = { path = "sdk/crates/interconnect-driver-linux", default-features = false }
 zbus = "5.19"  # 保持桌面通知的会话连接，避免发送后立即断开导致通知消失
 libc = "0.2"  # Linux getifaddrs / mallopt / uinput / ioctl
 tray-icon = { version = "0.26", default-features = false, features = ["ksni"] }
@@ -113,6 +110,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_System_Power",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi",
     "Win32_Media_MediaFoundation",
@@ -123,6 +121,7 @@ windows = { version = "0.62", features = [
 ] }
 
 [dev-dependencies]
+interconnect-core = { path = "sdk/crates/interconnect-core", features = ["test-support"] }
 gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }
 
 # gpui-pre-windows 交叉编译补丁：让 gpui-pre-windows 的 build.rs 在非 Windows

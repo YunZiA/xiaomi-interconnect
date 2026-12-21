@@ -1,3 +1,4 @@
+use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT, FONT_BODY_SM, FONT_CAPTION, FONT_CAPTION_COMPACT, RADIUS_CARD, RADIUS_CARD_SM, RADIUS_MD};
 use gpui::{
     Context, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div, prelude::*, px,
 };
@@ -47,8 +48,8 @@ impl InterconnectView {
         let dev_name_hotspot = device.name.clone();
         let dev_id_recent = device.id.clone();
         let dev_name_recent = device.name.clone();
-        let is_ringing_this = self.snapshot(cx).ringfind_active
-            && self.runtime.read(cx).ringing_device_id() == Some(device.id.as_str());
+        let is_ringing_this = self.snapshot(cx).ringfind_operations.iter()
+            .any(|operation| operation.target.eq_ignore_ascii_case(&device.id) && operation.wants_ringing());
         let is_mirroring_this = self.is_device_mirroring(&device.id, &device.ip_addresses, cx);
         let hotspot_state = self.snapshot(cx).hotspot_for_device(&device.id).cloned();
         let is_hotspot_active = hotspot_state
@@ -124,7 +125,7 @@ impl InterconnectView {
                         .w_full()
                         .px_4()
                         .py_3p5()
-                        .rounded(px(12.0))
+                        .rounded(px(RADIUS_CARD))
                         .bg(palette.surface)
                         .flex()
                         .items_center()
@@ -183,7 +184,7 @@ impl InterconnectView {
                                                         .flex_1()
                                                         .min_w_0()
                                                         .truncate()
-                                                        .text_size(px(12.0))
+                                                        .text_size(px(FONT_CAPTION))
                                                         .text_color(palette.text_secondary)
                                                         .child(hero_meta),
                                                 ),
@@ -192,7 +193,7 @@ impl InterconnectView {
                                             div()
                                                 .w_full()
                                                 .truncate()
-                                                .text_size(px(11.5))
+                                                .text_size(px(FONT_CAPTION_COMPACT))
                                                 .text_color(palette.text_muted)
                                                 .child(network_line),
                                         ),
@@ -312,7 +313,7 @@ impl InterconnectView {
                             .w_full()
                             .px_4()
                             .py_2p5()
-                            .rounded(px(10.0))
+                            .rounded(px(RADIUS_CARD_SM))
                             .bg(palette.surface)
                             .flex()
                             .items_center()
@@ -332,7 +333,7 @@ impl InterconnectView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(13.0))
+                                            .text_size(px(FONT_BODY_COMPACT))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(palette.text_primary)
                                             .child(if mirror_frames > 0 {
@@ -488,7 +489,7 @@ impl InterconnectView {
                                 .w_full()
                                 .px_4()
                                 .py_3()
-                                .rounded(px(10.0))
+                                .rounded(px(RADIUS_CARD_SM))
                                 .bg(palette.surface)
                                 .flex()
                                 .flex_col()
@@ -513,7 +514,7 @@ impl InterconnectView {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(13.0))
+                                                        .text_size(px(FONT_BODY_COMPACT))
                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                                         .text_color(palette.text_primary)
                                                         .child(status_text),
@@ -543,7 +544,7 @@ impl InterconnectView {
                                         div()
                                             .w_full()
                                             .truncate()
-                                            .text_size(px(12.0))
+                                            .text_size(px(FONT_CAPTION))
                                             .text_color(palette.text_secondary)
                                             .child(detail_line),
                                     )
@@ -556,7 +557,7 @@ impl InterconnectView {
                     div()
                         .w_full()
                         .p_4()
-                        .rounded(px(10.0))
+                        .rounded(px(RADIUS_CARD_SM))
                         .bg(palette.surface)
                         .flex()
                         .flex_col()
@@ -569,7 +570,7 @@ impl InterconnectView {
                                 .justify_between()
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
+                                        .text_size(px(FONT_BODY_COMPACT))
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(palette.text_secondary)
                                         .child("最近应用"),
@@ -598,7 +599,7 @@ impl InterconnectView {
                         .when(recent_apps.is_empty(), |card| {
                             card.child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(FONT_CAPTION))
                                     .text_color(palette.text_muted)
                                     .child("点击「刷新」获取手机最近任务"),
                             )
@@ -620,7 +621,7 @@ impl InterconnectView {
                                             .id(("dev-detail-open-recent-app-btn", idx))
                                             .px_3()
                                             .py_1p5()
-                                            .rounded(px(8.0))
+                                            .rounded(px(RADIUS_MD))
                                             .bg(palette.surface_subtle)
                                             .cursor_pointer()
                                             .hover(move |s| {
@@ -634,7 +635,7 @@ impl InterconnectView {
                                                     cx,
                                                 );
                                             }))
-                                            .text_size(px(12.5))
+                                            .text_size(px(FONT_BODY_SM))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(palette.text_primary)
                                             .child(label)
@@ -652,7 +653,7 @@ impl InterconnectView {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(FONT_BODY_COMPACT))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(palette.text_secondary)
                                     .child("最近剪贴板"),

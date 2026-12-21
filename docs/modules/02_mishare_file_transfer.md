@@ -6,8 +6,9 @@
 > - `src/services/file_transfer/protocol.rs`：`MiShareFileSendProtocol` 信封、`MiShareFileSendRequest`、Express TLV 帧编解码与 SHA-256 校验
 > - `src/services/file_transfer/engine/`：双向传输引擎（`mod.rs` 状态与分块、`inbound_tcp.rs` 入站监听、`outbound_express.rs` Express 通道、`outbound_kcp.rs` Continuity KCP 通道）
 > - `src/runtime/sync/mishare.rs`：路由调度器（KCP → Express TCP → BLE GATT；P2P KCP 为 GATT 内升级）
-> - `src/bluetooth/gatt_client/mishare_gatt.rs`：BLE GATT 流式分块传输与 ATT WriteRequest 硬件确认流控
-> - `src/platform/wifi_p2p.rs`：NetworkManager 瞬态 Wi-Fi P2P Group Owner 热点握手与连接守卫，以及「局域网优先」的升级策略判定
+> - `src/services/file_transfer/ble_gatt.rs`：BLE GATT 流式分块传输与 ATT WriteRequest 硬件确认流控
+> - `src/platform/wifi_p2p/` 与 `sdk/crates/interconnect-driver-{linux,windows}/src/wifi_p2p/`：NetworkManager / Windows WLAN 临时网络关联、能力探测及恢复守卫（平台桥接位于 `src/platform/wifi_p2p/mod.rs`，原生实现位于 SDK 驱动 crate）
+> - SDK Core 的 `transport/p2p/` 负责介质协商，`session/p2p/` 负责 KCP 会话与通道交接，应用 `src/runtime/p2p_services.rs` 提供准入与保活策略
 > - `src/gpui_app/views/mishare.rs`：主工作台设备卡片、拖拽投送与历史列表视图
 > - `src/gpui_app/views/mishare_window/`：入站接收确认窗 (`confirm_window.rs`)，支持进程内直接弹出与独立子进程回退
 
@@ -35,11 +36,11 @@ graph TD
 
 1. **Wi-Fi KCP（一级通道）**：
    - 入站监听广播端口固定为 UDP **52117**（`discovery::mdns::FIXED_INBOUND_KCP_PORT`），手机缓存该端口并会持续重试；
-   - 会话级 KCP 监听器按 `52118..=52160` 依次尝试并回绕（`channel_rpc::server`）；
+   - 会话级 KCP 监听器在 `52118..=52160` 内轮转申请物理 UDP 端口租约，区间耗尽时沿用内核动态分配回退，通过 `ResponseOfPeerPort` 通告端口（`interconnect-core::channel_rpc`）；已连接数据会话继续持有租约。原固定区间循环在启用 `SO_REUSEADDR` 时可能使并发监听器共享端口，现已由本地并发协商测试覆盖；手机真机兼容性仍待复验；
    - 出站时遍历对端 mDNS 广播的 `kcp_socket_addresses()`。
 2. **ExpressChannel TCP（二级通道）**：
    - 默认端口 `14930`（`file_transfer::protocol::DEFAULT_FILE_TRANSFER_PORT`）；
-   - 入站 Express 监听器使用 `14931..=14960` 并在末尾回绕（`channel_rpc::mishare_inbound`）；
+   - 入站 Express 监听器使用 `14931..=14960` 并在末尾回绕（`services::file_transfer::channel_inbound`）；
    - `14929` 是剪贴板兼容 TCP 端口（`host::config::sync_port`），**不是** ExpressChannel。
 3. **BLE GATT（三级通道）**：
    - 通过 BlueZ/WinRT 写入手机 `miShareBasic` GATT 服务，采用 ATT `WriteOp::Request` 逐包确认，收发进度 1:1 对齐；
@@ -57,29 +58,25 @@ graph TD
    - 在 `J1/q.java` 的 `onChannelCreateFailed` 回调中，回退 `M(dVar)`（`wlanConnect()`，`connectMediumType = 128`）的条件是目标包名 `f1354b.equals("com.miui.mishare.connectivity")`。对于 `"pcmanager"`（电脑模式），`J1/q.java` **不存在 WLAN 回退分支**（`J1/M.java` 表项亦标注 `"miLyraShareTransfer": "wlan（仅苹果） p2p"`）；应按收到的完整服务名区分，不能仅因接收端是电脑就套用同一种策略。
    - 若桌面端在物理 KCP 握手阶段因对端处于同一局域网而剥离 `PhysicalDeviceInfo.wifi_capabilities` 中的 P2P 能力位（`0x0060_0C00`），手机侧 `libmicontinuity.so` 的 `ServerClientSelectorP2P::ExecuteByLocal` 会在发送 `Request` 前直接以 **`status = 36018`（`p2p nego wifi capability not supported`）** 终止逻辑通道，连续重试 9 次后由 `M1/a.java` 与 `p021d2/H.java` 映射为 `-3001` 并弹出 **「PC正忙」**（`R.string.error_self_busy`）。
 2. **剪贴板同步（`com.milink.service:universalClipboard`）支持同网保持 WLAN**：
-   - 剪贴板大文件/图片通道在同处局域网时无需切换网卡；当 `is_mishare == false` 且对端已在局域网内时，不响应 P2P 升级并复用 WLAN 路由开放剪贴板服务端（`poll_failed_p2p_upgrades`）。
-3. **原生互传服务（`com.miui.mishare.connectivity:miLyraShareTransfer`）允许快速回退 WLAN**：
-   - 已认证请求的控制连接地址和通告 KCP 地址均由物理 LAN 网卡及实际掩码证明同网，且未设置 `MISHARE_P2P=always` 时，`session/lan_preference.rs` 对 medium 32 子路由回复 `Response.status=52020`，手机随即重试 medium 128。未知端点、覆盖网络和其他服务不适用。
-   - 此策略不会拒绝 `pcmanager:miLyraShareTransfer`，也不会修改设备级 P2P 能力。只结束被拒绝的子路由，保留父会话和现有的文件接收界面及确认策略。
+   - 已有 WLAN 认证路由可独立开通剪贴板 Stream。P2P 失败后没有跨介质复用的通道服务端。
+3. **主动互传的回退边界**。已通过 BLE 获取入组参数后，SDK 建链失败可由互传业务继续 BLE 传输。取消、停止或进入文件业务阶段后失败，均终止本次操作，避免重复请求手机确认。
 
 ```mermaid
 graph TD
-    Req[手机 SyncInfo / Request<br/>request_conn_type=32 或 server_query] --> LAN{原生互传服务且已认证<br/>物理网卡证明同网且未强制 P2P?}
-    LAN -->|是| Reject[Response.status=52020<br/>手机立即重试 WLAN]
-    LAN -->|否| Q{平台能加入 P2P 组?}
-    Q -->|否| Silent[不发任何 upgrade 帧<br/>直接按 WLAN 接受，phase=Connected]
-    Q -->|是| Q2{是否互传服务<br/>MiShare / CrossFileShare?}
-    Q2 -->|是| Accept[回 can_be_client=true<br/>手机建组并升级 P2P]
-    Q2 -->|否| Q3{已在本机局域网?}
-    Q3 -->|是| Silent
-    Q3 -->|否| Accept
-    Silent --> WLAN[剪贴板等服务走 WLAN]
+    Req[BLE 收到手机业务请求] --> Q{服务已启用且可升级?}
+    Q -->|否| Skip[不启动 P2P]
+    Q -->|是| Pending[回复并在当前 GATT 连接保存请求]
+    Pending -->|过期、换钥或断开| Drop[丢弃请求]
+    Pending -->|匹配的 ServerAvailable| Join[消费请求并入组]
+    Join -->|失败| End[释放本次资源]
+    Join -->|成功| KCP[SDK 建立控制连接并按逻辑地址分派]
+    KCP -->|最后一个共享业务退出| End
 ```
 
 - **设备级能力宣告（`p2p_advertise_medium` / `wifi_capabilities`）**：只要平台 P2P 后端可用（`p2p_supported()`）且 `MISHARE_P2P != never`，物理同步帧始终宣告完整能力值 `0x0078_BCEF`（`WIFI_CAPABILITIES_BASE | WIFI_CAPABILITIES_P2P_BITS`）与 medium `32`，确保手机在电脑模式下发起互传时通过 `36018` 校验。
-- **路由级升级判定（`p2p_upgrade_allowed_for_service(is_mishare, peer_on_lan)`）**：除上述原生互传服务的严格同网回退条件外，互传路由（`MiShare` / `CrossFileShare`）在 `Auto` 与 `Always` 下均允许升级；非互传路由（如剪贴板）在 `Auto` 下仅当 `!peer_on_lan` 时升级。
-- **P2P 升级会话内的 `ChannelProtocol` 协商与退出恢复**：手机在 `pcmanager:miLyraShareTransfer` 的 `LogiConnRequestFrame.private_data` 中仅携带 `NfcShareClientInfo` JSON，待 P2P KCP 链路完成 `ClientIntroduction -> ClientIntroductionAck` 后才通过 `TRANS_DATA_TYPE_LOGICAL_PAYLOAD` / `V2` 发送 `ChannelProtocol`（`RequestOfPeerPort` 或 `RequestOfCreateProxyChannel`）。`spawn_p2p_client_upgrade_worker` 解析该请求并回发 `ResponseOfPeerPort` 启动数据端口；待收到手机 `Disconnect` 帧后立即跳出外层 `'keep_alive` 循环，通过 `JoinGuard` 恢复原局域网 Wi-Fi。
-- **Linux 临时连接生命周期**：`platform/wifi_p2p/linux.rs` 为每次协商使用独立 profile，直接对已知 SSID 定向探测，并在配置提供有效单播 BSSID 和 2.4/5 GHz 频道时限定目标与频段。一次配置只激活一次，`nmcli` 等待 18 秒，子进程另有 20 秒上限，给首次扫描和随后认证保留余量。失败时主动停止该 profile 的激活并删除它，再恢复原连接；如果 NetworkManager 已自动恢复则不重复切网。网卡独占令牌在清理结束后释放，不修改原 Wi-Fi profile 或 Windows 后端。
+- **路由级升级判定**由 `P2pPolicy` 结合平台能力、偏好和当前路由的同网证据决定。独立的 BLE 被动升级没有已认证 WLAN 父路由，不能承诺失败后自动恢复 WLAN 业务。
+- **端口协商与退出恢复**。手机可以在 `LogiConnRequestFrame.private_data` 中仅携带 `NfcShareClientInfo` JSON，完成引入后再通过逻辑载荷发送 `RequestOfPeerPort` 或 `RequestOfCreateProxyChannel`。SDK 在识别到请求后创建通道。断开时撤销对应逻辑路由，若同一对端仍在共享网络投屏则继续保活。会话结束后入组守卫负责恢复原网络。
+- **Linux 临时连接生命周期**：Linux P2P 原生驱动（原 `platform/wifi_p2p/linux.rs`，现迁入 `sdk/crates/interconnect-driver-linux/src/wifi_p2p/native.rs`）为每次协商使用独立 profile，直接对已知 SSID 定向探测，并在配置提供有效单播 BSSID 和 2.4/5 GHz 频道时限定目标与频段。一次配置只激活一次，`nmcli` 等待 18 秒，子进程另有 20 秒上限，给首次扫描和随后认证保留余量。失败时主动停止该 profile 的激活并删除它，再恢复原连接；如果 NetworkManager 已自动恢复则不重复切网。网卡独占令牌在清理结束后释放，不修改原 Wi-Fi profile 或 Windows 后端。
 
 2026-11-10，REDMI K90 Pro Max / HyperOS 4 的 Linux 现场诊断：电脑模式已完成认证并收到 `ServerAvailable`，多次关联被手机以 `ASSOC-REJECT status_code=1` 拒绝；旧流程在同一 SSID 上连续重试，使后续请求遭遇会话占用。首轮修复试用中首次激活在刚结束扫描时被 8 秒上限中断，第二次约 8.6 秒成功入组并完整接收图片。
 
@@ -216,17 +213,17 @@ sequenceDiagram
 ```
 
 - 进度通过 `mishare.transfers` 的 `TransferProgress` 暴露（`total_bytes`/`transferred_bytes`/
-  `total_chunks`/`received_chunks`/`is_complete`/`transport_channel`）。
+  `total_chunks`/`received_chunks`/`is_complete`/`phase`/`transport_channel`）。同一个任务 ID 贯穿 WLAN、Express 或 BLE 介质选择，`phase` 区分连接、等待许可、传输、等待完成确认、完成、失败、取消和结果未知。出站完成必须关联本任务的真实完成应答，不能只凭字节进度、超时或断连宣布成功。
+- **介质回退白名单**：WLAN 建连阶段仅 `NotFound`、`NotSupported`、`ServiceUnavailable`、`Timeout`、`Transport` 允许尝试备用介质。认证失败、取消、非法参数/状态、代次断开、背压、内部错误和未来未识别分类均终止本任务；缺少认证对端或结构化失败原因也不能回退。等待期限到达时必须成功撤销未就绪任务，若终态并发到达则读取真实失败。Express 仅明确的 TCP 建连不可用错误允许回退，协议握手、文件 IO、权限及已进入业务阶段的失败均不允许。
 - 桌面通知只覆盖**开始**（`mishare_sending`）与**结束**（`mishare_sent`）两个时刻；没有逐百分比、
   逐速率的通知推送。
-- 取消进行中/等待中的传输：行内 ✕ 调 `mishare.cancel_transfer`，id 写进
-  `file_transfer::protocol` 的**进程级**取消集合（`request_mishare_cancel`），记录立刻从列表移除。
-  `file_transfer::engine` 与 `continuity::channel_rpc::server` 两条入站实现都在分块/读取边界检查
-  同一集合，取消后立即停止落盘并关闭数据连接。
+- 取消进行中/等待中的传输：行内 ✕ 调 `mishare.cancel_transfer`，id 写进本
+  `FileTransferEngine` 的**实例级**取消集合（`request_cancel`），记录保留为已取消终态。
+  直连、已注册 Stream 及 Express 数据线程共享所属实例的取消状态，在分块/读取边界
+  停止落盘并关闭数据连接；不同宿主的同名任务互不影响。
 - 取消后的迟到上报会被 `report_mishare_progress` / `report_external_progress` 丢弃——否则一次
   `is_complete=true` 会把刚移除的记录重新插回列表、显示成「传输完成」（曾经的真实 bug）。
-- 删除已完成/失败的记录走 `mishare.remove_transfer`（行尾 🗑），同时清掉取消标记，避免同一 id
-  复用时被误判为已取消。
+- 删除记录走 `mishare.remove_transfer`（行尾 🗑）；先撤销任务、再删除记录，保留实例内取消标记，避免延迟确认把已经删除的记录重新插回。新的出站任务使用新 ID。
 - `MISHARE_TAG_FILE_SEND_CANCEL`（`mishare.cancel`）是**协议级**的取消通知，与本地取消按钮是两回事。
 - **对端取消也要留痕**：手机取消发送时通常只是关掉数据连接，`TCP EOF` 与「正常收完」无法区分，
   因此以字节数为准（`inbound_stream_complete`）——未达到 `FileSendRequest`/`STREAM_SND` 声明的长度时：
@@ -258,9 +255,11 @@ sequenceDiagram
 ### 4.2 入站确认与通知
 
 - **入站弹窗策略 (`MiShareConfirmWindow`)**：
-  - **同账号认证通道**（`Continuity Channel`：KCP / Wi-Fi P2P / BLE GATT）：协议层免确认自动接收（`reject_reason = 0`），同时向 GPUI 主循环投递进程内接收浮窗（`show_mishare_inbound_receiving_window`），直接展示实时接收进度与完成后的「打开文件夹 / 打开文件 / 完成」操作；
-  - **非同账号 / 未认证局域网通道**（`inbound_tcp.rs`）：弹出 25 秒倒计时的「拒绝 / 接受」确认窗（`prompt_mishare_inbound_confirmation`），仅在用户点击「接受」后开始接收；
-  - 设置 `CLIPBOARD_SYNC_MISHARE_AUTO_ACCEPT` 或 Linux 无 `DISPLAY`/`WAYLAND_DISPLAY` 时自动接受。
+  - **同账号认证通道**：仅当上游实际验证的账号主体与当前宿主账号一致、宿主明确安装同账号自动接收策略且接收处理器存在时，才返回免确认接收（`reject_reason = 0`），并展示接收浮窗；发现哈希、IP、本机持有证书不构成对端身份凭据。
+  - **未满足自动接收授权**（包含旧直连局域网与未取得完整证书证明的 BLE/P2P 兼容路径）：仅允许用户对本次请求人工确认。
+  - 未注册处理器、用户拒绝、连接断开、代次失效、超时均拒绝；28 秒确认窗口内继续推进控制连接，迟到应答不能复活请求。无桌面环境或环境变量本身不授予自动接收许可。
+  - 已认证 MiShare 与 CrossFileShare Socket 由 SDK Stream 注册表按明确服务别名准入。控制循环仍属于业务；KCP 文件流使用 `EncryptedChannelStream`，ExpressDataSocket 保留同次协商的传输密钥、独立 TCP 端口及一次性接收闸门，仅在确认且发出 `STREAM_RCV_BEGIN` 后创建或写入数据文件。
+  - 2026-12-06 Linux 本地 KCP 回环测试：通过已注册 MiShare Handler 发送控制请求，缺少确认处理器时收到拒绝，迟到文件元数据也收到流拒绝；测试历史兼容 fallback 未被调用，下载目录没有数据文件。该测试与模拟的确认断开/超时、双实例取消隔离测试不等同于真机互传验证。
 - **可交互桌面通知 (`host/notify.rs`)**：`mishare_sending` / `mishare_sent` /
   `mishare_receiving` / `mishare_received` 四个自由函数；点击完成通知会打开文件所在目录
   （Linux `xdg-open` / Windows Explorer）。

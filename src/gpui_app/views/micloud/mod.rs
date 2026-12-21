@@ -9,6 +9,7 @@ pub(crate) use self::{
     find::CloudFindView, gallery::CloudGalleryView, notes::CloudNotesView, todos::CloudTodosView,
 };
 
+use crate::gpui_app::components::tokens::{FONT_CAPTION, RADIUS_CARD_SM};
 use chrono::{Datelike, Local, TimeZone, Timelike};
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -137,10 +138,8 @@ pub(super) fn render_cloud_error_banner<T: 'static>(
             .w_full()
             .px_3()
             .py_2()
-            .rounded(px(10.0))
+            .rounded(px(RADIUS_CARD_SM))
             .bg(palette.danger_bg)
-            .border_1()
-            .border_color(palette.danger.opacity(0.28))
             .flex()
             .items_center()
             .justify_between()
@@ -150,7 +149,7 @@ pub(super) fn render_cloud_error_banner<T: 'static>(
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(12.0))
+                    .text_size(px(FONT_CAPTION))
                     .text_color(palette.danger)
                     .child(format!("同步异常：{err_msg}")),
             )

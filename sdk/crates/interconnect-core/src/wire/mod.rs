@@ -6,3 +6,4 @@ pub mod netbus_frame;
 pub mod logical_channel;
 pub mod sync_frame;
 pub mod trans_packet;
+pub(crate) mod ble_constants;

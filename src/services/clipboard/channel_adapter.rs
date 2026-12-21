@@ -7,7 +7,7 @@ use crate::continuity::channel_rpc::{
     ClipboardSessionSink, ChannelRpcClient, ClipboardFetchTarget, ReceivedClipboardFile,
     BUSINESS_PACKET_TIMEOUT, CHANNEL_FILE_BLOCK_TIMEOUT,
 };
-use crate::continuity::session::inline_business::{
+use interconnect_core::sdk::{
     InlineBusinessHandler, InlineBusinessRegistry, InlineRouteContext, InlineTrustPolicy,
 };
 use interconnect_core::{
@@ -128,11 +128,21 @@ impl ClipboardChannelAdapter {
         history: Arc<dyn ClipboardSessionSink>,
         stop: StopToken,
     ) {
-        let mut generation = self.generation.write().unwrap_or_else(|e| e.into_inner());
-        let mut pending = self.pending_fetches.lock().unwrap_or_else(|e| e.into_inner());
-        for fetch in pending.values() { fetch.lease.close(); }
-        pending.clear();
-        *generation = Some(GenerationHistory { history, stop });
+        self.replace_generation(Some(GenerationHistory { history, stop }));
+    }
+
+    pub(crate) fn clear_generation(&self) {
+        self.replace_generation(None);
+    }
+
+    fn replace_generation(&self, next: Option<GenerationHistory>) {
+        let pending = {
+            let mut generation = self.generation.write().unwrap_or_else(|e| e.into_inner());
+            let mut pending = self.pending_fetches.lock().unwrap_or_else(|e| e.into_inner());
+            *generation = next;
+            std::mem::take(&mut *pending)
+        };
+        for fetch in pending.into_values() { fetch.lease.close(); }
     }
 
     pub(crate) fn expire_fetches(&self) {

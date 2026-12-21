@@ -25,6 +25,9 @@ pub trait SharedChannelHandler: Send + Sync {
     /// 检查并处理 `data`；属于本业务且需要应答时返回 `Some(response_bytes)`，
     /// 否则返回 `None`。
     fn handle_data(&self, device_id: &str, channel_id: i32, data: &[u8]) -> Option<Vec<u8>>;
+    fn handle_leased_data(&self, device_id: &str, channel_id: i32, _lease: Option<&interconnect_core::sdk::ChannelLeaseId>, data: &[u8]) -> Option<Vec<u8>> {
+        self.handle_data(device_id, channel_id, data)
+    }
 }
 
 /// 基于有序处理器列表的默认共享通道路由器。
@@ -54,13 +57,17 @@ impl SharedChannelRouter {
 
     /// 将单条 `EXTRA_SHARE_CHANNEL_DATA` 载荷分派给子业务处理器，必要时返回待回传字节。
     pub fn dispatch(&self, device_id: &str, channel_id: i32, data: &[u8]) -> Option<Vec<u8>> {
+        self.dispatch_leased(device_id, channel_id, None, data)
+    }
+
+    pub fn dispatch_leased(&self, device_id: &str, channel_id: i32, lease: Option<&interconnect_core::sdk::ChannelLeaseId>, data: &[u8]) -> Option<Vec<u8>> {
         if let Some((caller_id, inner)) = unwrap_caller_payload(data) {
             if let Some(target_name) = caller_handler_name(caller_id) {
                 let mut matched_handler = false;
                 for handler in &self.handlers {
                     if handler.handler_name() == target_name {
                         matched_handler = true;
-                        if let Some(response) = handler.handle_data(device_id, channel_id, inner) {
+                        if let Some(response) = handler.handle_leased_data(device_id, channel_id, lease, inner) {
                             let resp_caller = response_caller_id(caller_id).unwrap_or(caller_id);
                             debug!(
                                 handler = handler.handler_name(),
@@ -79,7 +86,7 @@ impl SharedChannelRouter {
                 }
             } else {
                 for handler in &self.handlers {
-                    if let Some(response) = handler.handle_data(device_id, channel_id, inner) {
+                    if let Some(response) = handler.handle_leased_data(device_id, channel_id, lease, inner) {
                         let resp_caller = response_caller_id(caller_id).unwrap_or(caller_id);
                         debug!(
                             handler = handler.handler_name(),
@@ -95,7 +102,7 @@ impl SharedChannelRouter {
             }
         }
         for handler in &self.handlers {
-            if let Some(response) = handler.handle_data(device_id, channel_id, data) {
+            if let Some(response) = handler.handle_leased_data(device_id, channel_id, lease, data) {
                 debug!(
                     handler = handler.handler_name(),
                     channel_id,

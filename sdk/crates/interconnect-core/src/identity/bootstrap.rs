@@ -20,7 +20,7 @@ use super::{
     bootstrap_epoch::BootstrapTicket,
     cert_enrol::{IdmCertClient, XIAOMI_DEVICE_TYPE_PC},
     idm_http::{is_refreshable_auth_error, PassportAuth},
-    profile::{LinuxDeviceProfile, LinuxHardwareDescriptor},
+    profile::{LinuxDeviceProfile, HardwareDescriptor},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,7 +73,7 @@ pub async fn bootstrap_account<F>(
     token: &ServiceToken,
     data_dir: &Path,
     device_name: &str,
-    descriptor: &LinuxHardwareDescriptor,
+    descriptor: &HardwareDescriptor,
     ticket: &BootstrapTicket,
     mut progress: F,
 ) -> anyhow::Result<BootstrapResult>

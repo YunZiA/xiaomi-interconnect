@@ -20,7 +20,7 @@ struct LoopbackLink {
 }
 
 impl GattLink for LoopbackLink {
-    fn frame_payload_capacity(&self, requested: usize) -> usize { requested.min(240) }
+    fn frame_payload_capacity(&self, requested: usize, _overhead: usize) -> usize { requested.min(240) }
     fn fragment_capacity(&self, requested: usize) -> usize { requested.min(248) }
     fn invalidate(&self) {
         self.peripheral.lifetime.disconnect(&self.connection.id);
@@ -55,14 +55,14 @@ impl GattConnector for LoopbackCentralDriver {
     fn endpoint_for_address(&self, address: BleAddress) -> Option<BleEndpoint> { Some(self.scope.address_endpoint(address, BleAddressKind::Unknown)) }
     fn owns_endpoint(&self, endpoint: &BleEndpoint) -> bool { self.scope.native_id(endpoint).is_some() }
     fn is_connected<'a>(&'a self, _: &'a BleEndpoint) -> BoxFuture<'a, bool> { Box::pin(async { false }) }
-    fn open<'a>(&'a self, endpoint: BleEndpoint, admission: ConnectionAdmission<'a>) -> BoxFuture<'a, Result<GattConnection>> {
+    fn open<'a>(&'a self, endpoint: BleEndpoint, admission: ConnectionAdmission<'a>, _: &'a dyn crate::driver_api::BlePeerPolicy) -> BoxFuture<'a, Result<GattConnection>> {
         Box::pin(async move {
             ensure!(self.owns_endpoint(&endpoint) && admission(), "模拟端点准入失效");
             let peripheral = self.remote.peripheral.lock().unwrap().clone().context("模拟对端尚未启动外设")?;
             let remote_view = self.remote.scope.issue(b"fixture-central".to_vec(), None, BleAddressKind::Unknown);
             let connection = peripheral.connect(remote_view);
             let link = LoopbackLink { peripheral, connection };
-            Ok(GattConnection { endpoint, is_fdaa: false, link: Box::new(link) })
+            Ok(GattConnection { endpoint, profile_index: 0, link: Box::new(link) })
         })
     }
 }
@@ -73,9 +73,12 @@ impl BleDriver for LoopbackCentralDriver {
     fn start_scanner(&self, config: BleScanConfig) -> BoxFuture<'_, Result<Box<dyn BleScanSession>>> {
         Box::pin(async move {
             let bytes = self.remote.adv_config.lock().unwrap().as_ref().context("模拟对端尚未开始广播")?.manufacturer_data.clone();
-            let mut advertisement = XiaomiBleAdvertisement::parse(BleAddress::default(), Some(-40), &bytes).context("模拟广播解析失败")?;
             // 此驱动没有六字节物理地址，观察仍必须交付本驱动签发的 opaque endpoint。
-            advertisement.endpoint = Some(self.scope.issue(b"fixture-server".to_vec(), None, BleAddressKind::Unknown));
+            let advertisement = crate::driver_api::BleScanObservation {
+                rssi: Some(-40), endpoint: Some(self.scope.issue(b"fixture-server".to_vec(), None, BleAddressKind::Unknown)),
+                manufacturer_data: [(crate::wire::ble_constants::XIAOMI_MANUFACTURER_ID, bytes)].into_iter().collect(),
+                ..Default::default()
+            };
             config.observations.send(advertisement).await?;
             let scanner: Box<dyn BleScanSession> = Box::new(LoopbackScanner);
             Ok(scanner)
@@ -107,7 +110,7 @@ impl TopicHandler for TopicProbe {
 }
 
 fn fixture_engine(root: std::path::PathBuf, profile: &LinuxDeviceProfile, identity: DeviceIdentity,
-    driver: Arc<dyn BleDriver>, direction: ChannelDirection, respond: bool,
+    driver: Arc<dyn BleDriver>, direction: ChannelDirection, respond: bool, manage_wlan: bool,
 ) -> (InterconnectEngine, std_mpsc::Receiver<TopicEnvelope>) {
     profile.save(&BootstrapPaths::for_data_dir(&root).profile).unwrap();
     let short_id = ShortDeviceId::from_cert_did(&identity.did).unwrap();
@@ -122,6 +125,7 @@ fn fixture_engine(root: std::path::PathBuf, profile: &LinuxDeviceProfile, identi
     });
     let mut config = EngineConfig::new(root);
     config.network.discovery_enabled = false;
+    config.network.manage_wlan = manage_wlan;
     config.network.bind_port = 0;
     config.network.accept_timeout = Duration::from_millis(50);
     let engine = InterconnectEngine::new(config, Arc::new(host), Arc::new(TestIdentity(identity)), DriverSet { ble: Some(driver), wifi_p2p: None }).unwrap();
@@ -150,6 +154,15 @@ fn wait_endpoint(engine: &InterconnectEngine, peer: ShortDeviceId) -> BleEndpoin
 
 #[test]
 fn two_engines_use_native_ble_central_certificate_and_quick_topic_routes() {
+    exercise_native_ble_topic_routes(true);
+}
+
+#[test]
+fn native_ble_authentication_and_topics_do_not_require_wlan() {
+    exercise_native_ble_topic_routes(false);
+}
+
+fn exercise_native_ble_topic_routes(manage_wlan: bool) {
     let authority = TestAuthority::new();
     let (client_profile, client_identity) = authority.identity("fixture-account");
     let (server_profile, server_identity) = authority.identity("fixture-account");
@@ -164,17 +177,32 @@ fn two_engines_use_native_ble_central_certificate_and_quick_topic_routes() {
         adv_config: Arc::new(Mutex::new(None)), advertiser_stopped: Arc::new(AtomicBool::new(false)), notifications });
     let client_driver = Arc::new(LoopbackCentralDriver { scope: BleEndpointScope::default(), remote: server_driver.clone() });
     let endpoint = client_driver.scope.issue(b"fixture-server".to_vec(), None, BleAddressKind::Unknown);
-    let (client, client_rx) = fixture_engine(root.join("client"), &client_profile, client_identity, client_driver.clone(), ChannelDirection::Outbound, false);
-    let (server, server_rx) = fixture_engine(root.join("server"), &server_profile, server_identity, server_driver.clone(), ChannelDirection::Inbound, true);
+    let (client, client_rx) = fixture_engine(root.join("client"), &client_profile, client_identity, client_driver.clone(), ChannelDirection::Outbound, false, manage_wlan);
+    let (server, server_rx) = fixture_engine(root.join("server"), &server_profile, server_identity, server_driver.clone(), ChannelDirection::Inbound, true, manage_wlan);
     let client_events = client.subscribe(64);
     let server_events = server.subscribe(64);
     let mut observations = client.subscribe_ble_observations(2);
     let mut second_observations = client.subscribe_ble_observations(2);
     server.start().unwrap();
     client.start().unwrap();
+    for engine in [&client, &server] {
+        assert_eq!(engine.snapshot().wlan_endpoint.is_some(), manage_wlan);
+        assert!(engine.snapshot().wlan_listener_error.is_none());
+        assert!(engine.sessions().is_none());
+        assert_eq!(engine.restart_transport_sessions().err().unwrap().code(), crate::sdk::SdkErrorCode::NotSupported);
+        let lifecycle = engine.inner.lifecycle.lock().unwrap();
+        let run = lifecycle.run.as_ref().unwrap();
+        let info = run.authenticated.as_ref().unwrap().published.lock().unwrap();
+        assert_eq!(info.1.kcp_port != 0, manage_wlan);
+    }
     assert_eq!(wait_endpoint(&client, server_short), endpoint);
-    let first = observations.try_recv().unwrap();
-    let second = second_observations.try_recv().unwrap();
+    // 端点缓存与观察订阅由同一工作者先后发布，不能假设缓存可见时通知已经入队。
+    let first = crate::util::async_rt::block_on_borrowed(async {
+        tokio::time::timeout(Duration::from_secs(2), observations.recv()).await.unwrap().unwrap()
+    });
+    let second = crate::util::async_rt::block_on_borrowed(async {
+        tokio::time::timeout(Duration::from_secs(2), second_observations.recv()).await.unwrap().unwrap()
+    });
     assert_eq!(first.generation, second.generation);
     assert_eq!(first.observed_at, second.observed_at);
     assert_eq!(first.advertisement.endpoint, Some(endpoint.clone()));
@@ -197,7 +225,11 @@ fn two_engines_use_native_ble_central_certificate_and_quick_topic_routes() {
     assert!(server.snapshot().authenticated_peers.is_empty());
     let static_key = TopicKey::Static(42);
     let dynamic_key = TopicKey::Dynamic("fixture.topic".into());
-    client.connect_ble_peer(server_short).unwrap();
+    let task = client.connect_ble_peer(server_short).unwrap();
+    let ready = task.wait_ready(Duration::from_secs(15));
+    assert_eq!(ready.state, crate::sdk::ConnectionTaskState::Ready);
+    assert_eq!(ready.medium, crate::sdk::MediumKind::Ble);
+    assert_eq!(ready.peer.unwrap().short_id, server_short);
     assert_eq!(authenticated(&client_events).short_id, server_short);
     assert_eq!(authenticated(&server_events).short_id, client_short);
     for key in [static_key.clone(), dynamic_key.clone()] {

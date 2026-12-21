@@ -83,20 +83,20 @@ impl GattConnector for WindowsBleDriver {
                 .is_some_and(|address| self.adapter.cache.is_connected(address))
         })
     }
-    fn open<'a>(&'a self, endpoint: BleEndpoint, admission: ConnectionAdmission<'a>) -> BoxFuture<'a, Result<GattConnection>> {
+    fn open<'a>(&'a self, endpoint: BleEndpoint, admission: ConnectionAdmission<'a>, policy: &'a dyn interconnect_core::driver_api::BlePeerPolicy) -> BoxFuture<'a, Result<GattConnection>> {
         Box::pin(async move {
             anyhow::ensure!(admission(), "BLE 候选端点已失效");
             let address = self.endpoints.resolve_address(&endpoint)
                 .filter(|address| *address != BleAddress::default())
                 .ok_or_else(|| anyhow::anyhow!("BLE 端点不属于此 WinRT 驱动"))?;
-            let (link, address, is_fdaa) = gatt_client::Link::open(&self.adapter, address, admission).await?;
+            let (link, address, profile_index) = gatt_client::Link::open(&self.adapter, address, admission, policy.gatt_profiles()).await?;
             if !admission() {
                 link.invalidate();
                 anyhow::bail!("BLE 连接期间准入已撤销");
             }
             let actual = if endpoint.address == Some(address) { endpoint }
                 else { self.endpoints.address_endpoint(address, BleAddressKind::Unknown) };
-            Ok(GattConnection { endpoint: actual, is_fdaa, link: Box::new(link) })
+            Ok(GattConnection { endpoint: actual, profile_index, link: Box::new(link) })
         })
     }
 }

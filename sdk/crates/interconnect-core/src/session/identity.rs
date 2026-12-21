@@ -16,7 +16,7 @@ use crate::wire::sync_frame::build_same_account_certificate_credential;
 use crate::wire::sync_frame::TrustedDeviceInfoFrame;
 use crate::wire::sync_frame::TrustedGroupInfoFrame;
 use crate::wire::sync_frame::SAME_ACCOUNT_TRUSTED_TYPE;
-use crate::sdk::host_adapter::{HostAdapter, HostSnapshot};
+use crate::host_api::{HostAdapter, HostSnapshot};
 use anyhow::bail;
 use anyhow::Context;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -172,7 +172,7 @@ mod store_tests {
         let (_, second) = authority.identity("fixture-account");
         let verified = |identity: &DeviceIdentity| {
             verify_xiaomi_leaf_at(&identity.leaf_certificate_der().unwrap(),
-                &identity.level2_certificate_der().unwrap(), chrono::Utc::now().timestamp()).unwrap()
+                &identity.level2_certificate_der().unwrap(), crate::util::clock::unix_seconds()).unwrap()
         };
         let first = verified(&first);
         let second = verified(&second);
@@ -198,6 +198,25 @@ mod store_tests {
         stop.request_stop();
         assert!(snapshot_a.record_device_auth(&local, &first, 31, 32, [9; 32]).is_err());
         assert!(snapshot_b.record_authenticated_adv_key(&local, &second, [19; 32]).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stale_d2d_snapshot_preserves_other_commits() {
+        let authority = TestAuthority::new();
+        let (_, local) = authority.identity("fixture-account");
+        let (_, remote) = authority.identity("fixture-account");
+        let peer = verify_xiaomi_leaf_at(&remote.leaf_certificate_der().unwrap(),
+            &remote.level2_certificate_der().unwrap(), crate::util::clock::unix_seconds()).unwrap();
+        let root = std::env::temp_dir().join(format!("d2d-transaction-fixture-{}", uuid::Uuid::new_v4()));
+        let paths = BootstrapPaths::for_data_dir(&root);
+        let mut stores = IdentityStores::load(paths.clone(), &local).unwrap();
+        stores.record_device_auth(&local, &peer, 11, 12, [7; 32]).unwrap();
+        let mut stale = D2dKeyStore::load(&paths.d2d_keys, &local, &stores.trusted_peers).unwrap();
+        assert!(D2dKeyStore::update_peer_key(&paths.d2d_keys, &peer.subject.did, [8; 32], 22, Some(21)));
+        stale.record_device_auth(&peer, 31, 32, [9; 32], &stores.trusted_peers).unwrap();
+        let committed = D2dKeyStore::load(&paths.d2d_keys, &local, &stores.trusted_peers).unwrap();
+        assert_eq!(committed.len(), 3, "旧快照不得覆盖同一存储中其他已提交记录");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -386,7 +405,7 @@ pub fn build_local_trusted_device_info(
         wifi_mac: network.wifi_mac,
         softbus_features: 0xbfef,
         account_id,
-        business_services: local_device.capabilities.business_services.clone(),
+        business_services: local_device.capabilities.business_services.iter().cloned().map(Into::into).collect(),
         adv_key: local_adv_key.to_vec(),
         trusted_group: Some(TrustedGroupInfoFrame {
             trusted_types: SAME_ACCOUNT_TRUSTED_TYPE,

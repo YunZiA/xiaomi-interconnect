@@ -1,31 +1,47 @@
 //! BlueZ 外设连接观察：用原生设备连接状态撤销该次物理会话。
 
-use bluer::{Adapter, DeviceEvent, DeviceProperty};
+use super::backend::{DeviceChange, DiscoveryBackend};
 use interconnect_core::driver_api::{
     BleAddress, BleAddressKind, BleEndpointScope, GattConnectionContext, GattConnectionId,
     GattPeripheralHandler, GattPeripheralLifetime, GattResult,
 };
-use std::{sync::{Arc, Mutex}, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::task::JoinSet;
 use tokio_stream::StreamExt;
 
 #[derive(Clone)]
 pub(super) struct ConnectionTracker {
-    adapter: Arc<Adapter>,
+    adapter: Arc<dyn DiscoveryBackend>,
     endpoints: BleEndpointScope,
     lifetime: GattPeripheralLifetime,
     workers: Arc<Mutex<JoinSet<()>>>,
 }
 
 impl ConnectionTracker {
-    pub(super) fn new(adapter: Arc<Adapter>, endpoints: BleEndpointScope, lifetime: GattPeripheralLifetime) -> Self {
-        Self { adapter, endpoints, lifetime, workers: Default::default() }
+    pub(super) fn new(
+        adapter: Arc<dyn DiscoveryBackend>,
+        endpoints: BleEndpointScope,
+        lifetime: GattPeripheralLifetime,
+    ) -> Self {
+        Self {
+            adapter,
+            endpoints,
+            lifetime,
+            workers: Default::default(),
+        }
     }
 
     pub(super) fn observe(
-        &self, address: bluer::Address, handler: Arc<dyn GattPeripheralHandler>,
+        &self,
+        address: BleAddress,
+        handler: Arc<dyn GattPeripheralHandler>,
     ) -> GattResult<GattConnectionContext> {
-        let endpoint = self.endpoints.address_endpoint(BleAddress(address.0), BleAddressKind::Unknown);
+        let endpoint = self
+            .endpoints
+            .address_endpoint(address, BleAddressKind::Unknown);
         let (connection, new) = self.lifetime.observe_connection(endpoint, handler)?;
         if new {
             let mut workers = self.workers.lock().unwrap();
@@ -45,7 +61,9 @@ impl ConnectionTracker {
 }
 
 async fn watch_connection(
-    adapter: Arc<Adapter>, address: bluer::Address, lifetime: GattPeripheralLifetime,
+    adapter: Arc<dyn DiscoveryBackend>,
+    address: BleAddress,
+    lifetime: GattPeripheralLifetime,
     id: GattConnectionId,
 ) {
     let Ok(device) = adapter.device(address) else {
@@ -61,7 +79,7 @@ async fn watch_connection(
                 biased;
                 _ = lifetime.stopped() => return,
                 event = events.next() => match event {
-                    Some(DeviceEvent::PropertyChanged(DeviceProperty::Connected(false))) => {
+                    Some(DeviceChange::Connected(false)) => {
                         lifetime.disconnect(&id);
                         return;
                     }

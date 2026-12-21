@@ -2,6 +2,7 @@
 
 mod scope;
 
+use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT, FONT_BODY_LG, FONT_CAPTION, FONT_CAPTION_COMPACT, FONT_XS, RADIUS_CARD, RADIUS_CARD_LG, RADIUS_CARD_SM, RADIUS_SM};
 use std::collections::HashSet;
 
 use gpui::{
@@ -15,6 +16,7 @@ use crate::gpui_app::components::{
     ButtonSize, ButtonVariant, HEADER_HEIGHT_PX, WIN_CONTROLS_SAFE_RIGHT_PX, WindowDragExt,
     card_bg as comp_card_bg, render_popover_menu_row, reset_scroll, scroll_view, ui_button,
     ui_empty_state_card, ui_icon_button, ui_popover_backdrop, ui_popover_surface,
+    ui_search_box, ui_search_clear_button, SearchBoxSize, ui_scope_button,
 };
 use crate::gpui_app::store::{ConfirmGuard, Confirmable, ViewServices};
 use crate::gpui_app::text_input::{TextInput, TextInputEvent};
@@ -108,7 +110,7 @@ impl WorkspacePage for NotificationsView {
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_now(cx);
-        self.show_toast("已刷新状态", cx);
+        self.show_toast("正在刷新状态", cx);
     }
 }
 impl Render for NotificationsView {
@@ -214,45 +216,18 @@ impl NotificationsView {
                             .items_center()
                             .gap_1p5()
                             .child(
-                                div()
-                                    .id("notif-device-scope-btn")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(px(8.0))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(palette.surface_hover))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                ui_scope_button("notif-device-scope-btn", scope_label, 160.0, false, palette,
+                                    cx.listener(|this, _, _, cx| {
                                         this.device_menu_open = !this.device_menu_open;
                                         cx.notify();
-                                    }))
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .max_w(px(160.0))
-                                            .truncate()
-                                            .text_size(px(15.0))
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(palette.text_primary)
-                                            .child(scope_label),
-                                    )
-                                    .child(
-                                        svg()
-                                            .path("icons/chevron_down.svg")
-                                            .size(px(13.5))
-                                            .flex_shrink_0()
-                                            .text_color(palette.text_secondary),
-                                    ),
+                                    }),
+                                ),
                             )
                             .when(scoped_count > 0, |row| {
                                 row.child(
                                     div()
                                         .whitespace_nowrap()
-                                        .text_size(px(11.5))
+                                        .text_size(px(FONT_CAPTION_COMPACT))
                                         .text_color(palette.text_muted)
                                         .child(format!("{scoped_count} 条")),
                                 )
@@ -266,53 +241,18 @@ impl NotificationsView {
                             .items_center()
                             .gap_1p5()
                             .child(
-                                div()
+                                ui_search_box(self.notification_search_input.clone(), SearchBoxSize::Compact, palette)
                                     .w(px(if compact { 160.0 } else { 200.0 }))
-                                    .h(px(28.0))
-                                    .px_2p5()
-                                    .rounded(px(7.0))
-                                    .bg(palette.input_bg)
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        svg()
-                                            .path("icons/search.svg")
-                                            .size(px(13.0))
-                                            .flex_shrink_0()
-                                            .text_color(palette.text_muted),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .text_size(px(12.5))
-                                            .text_color(palette.text_primary)
-                                            .child(self.notification_search_input.clone()),
-                                    )
                                     .when(!query.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .id("notif-search-clear-btn")
-                                                .w(px(18.0))
-                                                .h(px(18.0))
-                                                .rounded_full()
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(palette.surface_subtle))
-                                                .on_click(cx.listener(|this, _, _, cx| {
+                                        el.child(ui_search_clear_button(
+                                            "notif-search-clear-btn", palette,
+                                            cx.listener(|this, _, _, cx| {
                                                     this.notification_search_input
                                                         .update(cx, |i, cx| i.clear(cx));
                                                     reset_scroll("notifications-view-scroll");
                                                     cx.notify();
-                                                }))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_size(px(12.0))
-                                                .text_color(palette.text_muted)
-                                                .child("×"),
-                                        )
+                                            }),
+                                        ))
                                     }),
                             )
                             .when(scoped_count > 0, |row| {
@@ -349,23 +289,33 @@ impl NotificationsView {
                                             }
                                         });
                                         cx.notify();
+                                        let command = this.begin_snapshot_command(cx);
                                         cx.spawn(async move |this, cx| {
-                                            let snap = cx
+                                            let (result, snap) = cx
                                                 .background_executor()
                                                 .spawn(async move {
-                                                    if clear_all {
-                                                        let _ = client.clear_notifications();
+                                                    let result = if clear_all {
+                                                        client.clear_notifications()
                                                     } else {
+                                                        let mut errors = 0;
                                                         for id in ids {
-                                                            let _ = client.delete_notification(id);
+                                                            if client.delete_notification(id).is_err() {
+                                                                errors += 1;
+                                                            }
                                                         }
-                                                    }
-                                                    client.fetch_snapshot()
+                                                        if errors == 0 { Ok(()) } else {
+                                                            Err(anyhow::anyhow!("{errors} 条通知删除失败"))
+                                                        }
+                                                    };
+                                                    (result, client.fetch_snapshot())
                                                 })
                                                 .await;
                                             let _ = this.update(cx, |this, cx| {
-                                                this.replace_snapshot(snap, cx);
-                                                this.show_toast(toast_msg, cx);
+                                                this.replace_snapshot(&command, snap, cx);
+                                                match result {
+                                                    Ok(()) => this.show_toast(toast_msg, cx),
+                                                    Err(err) => this.show_toast(format!("清理通知失败：{err}"), cx),
+                                                }
                                                 cx.notify();
                                             });
                                         })
@@ -408,7 +358,7 @@ impl NotificationsView {
                                         .w_full()
                                         .px_3p5()
                                         .py_2()
-                                        .rounded(px(10.0))
+                                        .rounded(px(RADIUS_CARD_SM))
                                         .bg(palette.warning_bg)
                                         .flex()
                                         .items_center()
@@ -418,7 +368,7 @@ impl NotificationsView {
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .text_size(px(12.0))
+                                                .text_size(px(FONT_CAPTION))
                                                 .text_color(palette.warning)
                                                 .child(format!("{title}，不再接收新的手机通知")),
                                         )
@@ -502,7 +452,7 @@ impl NotificationsView {
                             .left(outer_px)
                             .w(px(230.0))
                             .p_2p5()
-                            .rounded(px(14.0))
+                            .rounded(px(RADIUS_CARD_LG))
                                 .gap_1()
                                 .child(render_popover_menu_row(
                                     "notif-dev-pop-all",
@@ -518,9 +468,7 @@ impl NotificationsView {
                                     }),
                                 ))
                                 .when(has_devices, |menu| {
-                                    menu.child(
-                                        div().w_full().h(px(1.0)).my_0p5().bg(palette.row_divider),
-                                    )
+                                    menu.child(div().w_full().h(px(6.0)))
                                     .children(device_options.into_iter().enumerate().map(
                                         |(idx, opt)| {
                                             let is_sel = opt.scope.matches_option(&effective_scope);
@@ -546,7 +494,7 @@ impl NotificationsView {
                                         div()
                                             .px_3()
                                             .py_1p5()
-                                            .text_size(px(12.0))
+                                            .text_size(px(FONT_CAPTION))
                                             .text_color(palette.text_muted)
                                             .child("暂无已发现设备"),
                                     )
@@ -586,7 +534,7 @@ impl NotificationsView {
             .w_full()
             .px(if compact { px(14.0) } else { px(16.0) })
             .py_3()
-            .rounded(px(12.0))
+            .rounded(px(RADIUS_CARD))
             .bg(card_bg)
             .cursor_pointer()
             .hover(move |s| s.bg(palette.surface_hover))
@@ -611,7 +559,7 @@ impl NotificationsView {
                     .when(!is_single_line, |el| el.mt(px(3.0)))
                     .w(px(40.0))
                     .h(px(40.0))
-                    .rounded(px(10.0))
+                    .rounded(px(RADIUS_CARD_SM))
                     .overflow_hidden()
                     .flex_shrink_0()
                     .flex()
@@ -669,7 +617,7 @@ impl NotificationsView {
                                             .min_w_0()
                                             .max_w_full()
                                             .truncate()
-                                            .text_size(px(14.0))
+                                            .text_size(px(FONT_BODY_LG))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(palette.text_primary)
                                             .child(item.title.clone()),
@@ -684,7 +632,7 @@ impl NotificationsView {
                                                 .py(px(1.5))
                                                 .rounded(px(5.0))
                                                 .bg(palette.surface_subtle)
-                                                .text_size(px(11.0))
+                                                .text_size(px(FONT_XS))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(palette.text_secondary)
                                                 .child(app_tag),
@@ -703,7 +651,7 @@ impl NotificationsView {
                                             .flex()
                                             .items_center()
                                             .gap_1()
-                                            .text_size(px(12.0))
+                                            .text_size(px(FONT_CAPTION))
                                             .text_color(palette.text_muted)
                                             .when_some(
                                                 meta.device_label.filter(|_| show_device_name),
@@ -735,7 +683,7 @@ impl NotificationsView {
                                             .w(px(24.0))
                                             .h(px(24.0))
                                             .flex_shrink_0()
-                                            .rounded(px(6.0))
+                                            .rounded(px(RADIUS_SM))
                                             .cursor_pointer()
                                             .opacity(0.55)
                                             .group_hover("notif-card", |s| s.opacity(1.0))
@@ -752,17 +700,21 @@ impl NotificationsView {
                                                         .retain(|n| n.id != item_id);
                                                 });
                                                 cx.notify();
+                                                let command = this.begin_snapshot_command(cx);
                                                 cx.spawn(async move |this, cx| {
-                                                    let snap = cx
+                                                    let (result, snap) = cx
                                                         .background_executor()
                                                         .spawn(async move {
-                                                            let _ = client
+                                                            let result = client
                                                                 .delete_notification(item_id);
-                                                            client.fetch_snapshot()
+                                                            (result, client.fetch_snapshot())
                                                         })
                                                         .await;
                                                     let _ = this.update(cx, |this, cx| {
-                                                        this.replace_snapshot(snap, cx);
+                                                        this.replace_snapshot(&command, snap, cx);
+                                                        if let Err(err) = result {
+                                                            this.show_toast(format!("删除通知失败：{err}"), cx);
+                                                        }
                                                         cx.notify();
                                                     });
                                                 })
@@ -790,7 +742,7 @@ impl NotificationsView {
                                 .pr_1()
                                 .text_ellipsis()
                                 .line_clamp(2)
-                                .text_size(px(13.0))
+                                .text_size(px(FONT_BODY_COMPACT))
                                 .line_height(px(19.5))
                                 .text_color(palette.text_secondary)
                                 .child(item.content.clone()),

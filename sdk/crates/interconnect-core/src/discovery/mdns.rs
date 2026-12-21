@@ -14,13 +14,12 @@
 use anyhow::{bail, Context};
 use base64::Engine;
 use mdns_sd::{ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
-use crate::sdk::host_adapter::HostAdapter;
+use crate::host_api::HostAdapter;
 
 pub const LYRA_SERVICE: &str = "_lyra-mdns._udp.local.";
 
@@ -33,6 +32,8 @@ pub const FIXED_INBOUND_KCP_PORT: u16 = 52117;
 pub const LYRA_MESSAGE_CENTER_TYPE_FLAG: u8 = 0x23;
 pub const LYRA_PC_DEVICE_TYPE: u8 = 0x04;
 
+/// BLE 发现条目无新观测后的保留窗口（毫秒），避免息屏降频广播导致条目过早过期闪烁。
+const BLE_DISCOVERY_RETENTION_MS: i64 = 120_000;
 const LYRA_MAX_DEVICE_ID_BYTES: usize = 512;
 const LYRA_MAX_DEVICE_NAME_BYTES: usize = 64;
 const LYRA_COMMON_FLAGS_HIGH: u8 = 0x02;
@@ -217,69 +218,7 @@ impl Drop for ContinuityAdvertiser {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiscoveryProtocol {
-    XiaomiLyraMdns,
-    XiaomiBle,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TrustState {
-    /// mDNS 本身不包含任何对端信任本机 Linux 设备的证明。
-    Unknown,
-    /// 已建立同账号且经过认证的 MessageCenter 路由。
-    Authenticated,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConnectionState {
-    /// 仅在 mDNS 中观测到，尚未建立经认证的小米传输。
-    NotConnected,
-    /// 已具备经认证且授权剪贴板能力的 MessageCenter 路由。
-    Connected,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DiscoveredXiaomiDevice {
-    /// Lyra mDNS 实例标签。可用作发现标识，但不可与经认证的完整小米设备 ID 混淆。
-    pub device_id: String,
-    /// 仅解析用于同账号候选过滤；短账号哈希绝不跨守护进程 IPC 边界，也不授予信任。
-    #[serde(skip)]
-    pub account_hash: Option<[u8; 2]>,
-    pub device_name: String,
-    pub name_source: String,
-    /// mDNS 广播不暴露经校验的 Android 设备类型。
-    pub device_type: String,
-    #[serde(default)]
-    pub model_name: String,
-    #[serde(default)]
-    pub market_name: String,
-    pub ip_addresses: Vec<String>,
-    pub hostname: String,
-    /// Lyra 发现使用的 UDP SRV 端口，绝不可作为数据端点使用。
-    pub discovery_port: u16,
-    /// 从 TXT `AppData` 的 `wifi_lan1` 链路地址解码得到的动态 UDP/KCP 服务端端口。
-    /// 在完成小米物理、逻辑与身份握手前，仅作为传输候选端点。
-    pub kcp_port: Option<u16>,
-    pub kcp_endpoint_source: Option<String>,
-    pub service_type: String,
-    pub service_fullname: String,
-    pub protocol: DiscoveryProtocol,
-    pub transport: String,
-    pub medium_type: Option<u32>,
-    pub wifi_channel: Option<u16>,
-    pub advertised_at_ms: Option<i64>,
-    pub observed_at_ms: i64,
-    pub app_data_len: Option<usize>,
-    /// 仅记录摘要；原始 AppData 可能包含用户可见的设备信息。
-    pub app_data_sha256: Option<String>,
-    pub trust_state: TrustState,
-    pub connection_state: ConnectionState,
-    pub sync_capable: bool,
-}
+pub use crate::domain::discovery::{DiscoveryProtocol, TrustState, ConnectionState, DiscoveredDevice as DiscoveredXiaomiDevice};
 
 impl DiscoveredXiaomiDevice {
     pub fn matches_account_hash(&self, expected: [u8; 2]) -> bool {
@@ -315,7 +254,7 @@ impl DiscoveredXiaomiDevice {
     }
 
     pub fn from_ble_advertisement(
-        adv: &crate::sdk::ble::XiaomiBleAdvertisement,
+        adv: &crate::ble_proto::XiaomiBleAdvertisement,
     ) -> Option<Self> {
         let id_hex = adv
             .id_hash
@@ -349,7 +288,7 @@ impl DiscoveredXiaomiDevice {
             service_fullname: format!("{id_hex}._xiaomi-ble._ble.local."),
             protocol: DiscoveryProtocol::XiaomiBle,
             transport: "ble".to_string(),
-            medium_type: Some(crate::driver_api::ble_constants::medium_type::BLE),
+            medium_type: Some(crate::wire::ble_constants::medium_type::BLE),
             wifi_channel: None,
             advertised_at_ms: None,
             observed_at_ms: now,
@@ -386,7 +325,7 @@ fn build_lyra_service_info(config: &LyraAdvertisementConfig, host: &dyn HostAdap
     config.validate()?;
     let app_data = build_lyra_app_data(config)?;
     let app_data_b64 = base64::engine::general_purpose::STANDARD.encode(app_data);
-    let timestamp_ms = chrono::Utc::now().timestamp_millis();
+    let timestamp_ms = crate::util::clock::unix_signed_ms();
     if timestamp_ms <= 0 {
         bail!("system clock is invalid for Lyra advertising");
     }
@@ -656,11 +595,16 @@ impl ContinuityDiscovery {
                 return;
             }
         }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
         let mut map = self.discovered.lock().unwrap();
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
         if let Some(existing) = map.values_mut().find(|d| super::endpoint_cache::same_device_id(&d.device_id, device_id)) {
+            existing.observed_at_ms = now_ms;
             if !existing.ip_addresses.iter().any(|existing_ip| existing_ip == ip) {
                 existing.ip_addresses.push(ip.to_string());
             }
@@ -814,7 +758,7 @@ impl ContinuityDiscovery {
         map.retain(|_, d| {
             d.protocol != DiscoveryProtocol::XiaomiBle
                 || d.observed_at_ms <= 0
-                || now_ms.saturating_sub(d.observed_at_ms) <= 60_000
+                || now_ms.saturating_sub(d.observed_at_ms) <= BLE_DISCOVERY_RETENTION_MS
         });
         map.values().cloned().collect()
     }
@@ -959,7 +903,7 @@ fn parse_service(info: &ResolvedService) -> Option<DiscoveredXiaomiDevice> {
         medium_type: parse_property(info, "MediumType"),
         wifi_channel: parse_property(info, "CH"),
         advertised_at_ms: parse_property(info, "TS"),
-        observed_at_ms: chrono::Utc::now().timestamp_millis(),
+        observed_at_ms: crate::util::clock::unix_signed_ms(),
         app_data_len,
         app_data_sha256,
         trust_state: TrustState::Unknown,
@@ -1005,7 +949,7 @@ fn b64_decode_lenient(value: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod ble_advertisement_tests {
     use super::DiscoveredXiaomiDevice;
-    use crate::sdk::ble::XiaomiBleAdvertisement;
+    use crate::ble_proto::XiaomiBleAdvertisement;
     use std::str::FromStr;
 
     #[test]
@@ -1085,5 +1029,83 @@ mod ble_advertisement_tests {
             assert_eq!(device.supports_automatic_session(), allowed);
             assert_eq!(super::supports_automatic_session_type(u32::from(kind.unwrap_or(0))), allowed);
         }
+    }
+
+    #[test]
+    fn update_device_wlan_endpoint_refreshes_observed_timestamp_beyond_eviction_window() {
+        use crate::domain::{hardware::HardwareDescriptor, peer::ShortDeviceId};
+        use crate::host_api::{
+            HostAdapter, HostSnapshot, LocalCapabilities, LocalDeviceDescriptor,
+            LocalInterfaceInfo, LocalNetworkIdentity,
+        };
+        use std::sync::Arc;
+
+        struct EmptyHost;
+        impl HostAdapter for EmptyHost {
+            fn snapshot(&self) -> HostSnapshot {
+                HostSnapshot {
+                    revision: 1,
+                    identity_revision: 1,
+                    local_device: LocalDeviceDescriptor {
+                        device_id: "11223344".into(),
+                        device_name: "Test PC".into(),
+                        device_type: 4,
+                        local_ble_short_id: ShortDeviceId::from_hex("11223344").unwrap(),
+                        model_name: String::new(),
+                        capabilities: LocalCapabilities {
+                            business_services: Vec::new(),
+                            mdns_extensions: Vec::new(),
+                        },
+                    },
+                    account: None,
+                }
+            }
+            fn hardware_descriptor(&self) -> HardwareDescriptor {
+                ["fixture", "fixture", "fixture", "fixture"]
+                    .map(String::from)
+                    .into()
+            }
+            fn local_interfaces(&self) -> Vec<LocalInterfaceInfo> {
+                Vec::new()
+            }
+            fn local_network_identity(&self) -> LocalNetworkIdentity {
+                LocalNetworkIdentity::default()
+            }
+        }
+
+        let discovery = super::ContinuityDiscovery::passive(
+            Arc::new(crate::transport::p2p::P2pPolicy::default()),
+            Arc::new(EmptyHost),
+        );
+        let mut stale_updated =
+            DiscoveredXiaomiDevice::from_ble_advertisement(&advertisement(
+                vec![0xF1, 0xF2, 0xF3, 0xF4],
+                Some("示例手机A"),
+            ))
+            .unwrap();
+        let mut stale_untouched =
+            DiscoveredXiaomiDevice::from_ble_advertisement(&advertisement(
+                vec![0xAA, 0xBB, 0xCC, 0xDD],
+                Some("示例手机B"),
+            ))
+            .unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        // 两台设备均超过保留淘汰阈值；更新过 WLAN 端点的设备应刷新时间戳并保留，未更新的应被淘汰。
+        let stale_ts = now_ms - (super::BLE_DISCOVERY_RETENTION_MS + 30_000);
+        stale_updated.observed_at_ms = stale_ts;
+        stale_untouched.observed_at_ms = stale_ts;
+        discovery.record_ble_device(stale_updated);
+        discovery.record_ble_device(stale_untouched);
+
+        discovery.update_device_wlan_endpoint("F1F2F3F4", "示例手机A", "192.0.2.10", 52117);
+        let visible = discovery.get_discovered();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].device_id, "F1F2F3F4");
+        assert_eq!(visible[0].ip_addresses, vec!["192.0.2.10".to_string()]);
+        assert_eq!(visible[0].kcp_port, Some(52117));
+        assert!(visible[0].observed_at_ms >= now_ms);
     }
 }

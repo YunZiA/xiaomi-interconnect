@@ -12,11 +12,11 @@
 
 | 字段 / 位置 | 必须取值 | 手机侧强制者 | 使用 `21`（`0x15`）的后果 |
 |---|---|---|---|
-| `X.509` 叶子 CSR 主题（`identity/cert_enrol.rs`） | `CN=lyra.<uidHash>.<did>.4` | `IConnectionAuth::CheckDeviceCred`（`libmicontinuity.so`） | 证书链主体/类型不匹配 |
+| `X.509` 叶子 CSR 主题（`interconnect-core/src/identity/cert_enrol.rs`） | `CN=lyra.<uidHash>.<did>.4` | `IConnectionAuth::CheckDeviceCred`（`libmicontinuity.so`） | 证书链主体/类型不匹配 |
 | `PhysConnSyncDeviceInfoRequestFrame.device_info.device_type` | `4` | `PhysConnServerHandler::OnPhysConnConnected` | 手机把物理链路对端记为 `OTHER_PC`（`21`） |
 | `TrustedDeviceInfoFrame.device_type`（`sync/mod.rs`、`inbound/identity.rs`、`outbound/helpers.rs`） | `4` | `FilterHelper.java:56-64` 与 `SharedChannelImpl.java:990` | `SharedChannelImpl` 按 `device_type in (1, 2, 4, 16777280)` 过滤 `onServiceOnline`；`21` 被静默丢弃，导致 `activeSharedServices.get(deviceId) == null`，`shared_channel`（响铃查找）永久挂起 |
-| `ChannelUserInfo.system_data` 的字节 `[14..=15]`（`channel_rpc/client.rs:147`） | `0x00, 0x04` | `ChannelServerHandler::HandleServerConnect` | `ConfirmInfoV2` 中平台/设备类型不匹配 |
-| BLE `0x038F` / `0xFCC0` 广播 Tag 5（`ble_advertiser.rs`） | `4`（`(4 << 4) \| 5 = 0x45`） | `XiaomiBleAdvertisement` 解析器 | 手机忽略 PC 广播 |
+| `ChannelUserInfo.system_data` 的字节 `[14..=15]`（`channel_rpc/client.rs`） | `0x00, 0x04` | `ChannelServerHandler::HandleServerConnect` | `ConfirmInfoV2` 中平台/设备类型不匹配 |
+| BLE `0x038F` 广播 Tag 5 与当前 `0xFCC0` 固定头格式（`ble_proto/advertisement.rs`） | `4`（`0x038F` 为 `0x45`；`0xFCC0` 为 `bytes[2]`） | `XiaomiBleAdvertisement` 解析器 | 手机忽略 PC 广播 |
 
 ### 1.2 `device_id` 与 `device_id_short` 格式（8 位大写十六进制）
 
@@ -98,7 +98,7 @@ message TrustedGroupInfoFrame {
   2. 次级逻辑路由（`local_id = 2`，`com.milink.service:shared_channel`）在 `ChannelServer::HandleConfirmRequired`（`0x65432c`）处失败，返回 **`LogiConnResponse.status = 52019`（`"channel mismatch trust_level"`）**。
 
 ### 3.3 强制构造方式
-所有构造 `local_cred` 与 `local_device_info` 的调用方（`src/runtime/sync/{ble_inbound.rs, mishare.rs, ringfind.rs}`）必须遵循：
+所有构造 `local_cred` 与 `local_device_info` 的调用方（`src/runtime/sync/{ble_inbound/, mishare.rs, ringfind.rs}`）必须遵循：
 1. `raw_cred = build_same_account_certificate_credential(id)`（内层 `CredentialFeatureFrame`）。
 2. `local_cred`（用于 `LogiConnSyncInfoFrame.encrypted_cred`）= `TrustedGroupInfoFrame { trusted_types: SAME_ACCOUNT_TRUSTED_TYPE (1), same_account_credential: raw_cred.clone(), ..Default::default() }.encode_to_vec()`。
 3. `local_device_info`（用于 `TrustedDeviceInfoFrame`）= `build_local_trusted_device_info(id, raw_cred)`（它把 `raw_cred` 包进 `TrustedDeviceInfoFrame.trusted_group`）。
@@ -121,7 +121,7 @@ message TrustedGroupInfoFrame {
 
 ### 4.2 逻辑通道 ID（`logi_conn_id`）必须每次会话全新
 - **绝不**为 `logi_conn_id_mc` 或 `logi_conn_id` 使用硬编码常量（如 `200`/`201` 或 `210`/`211`）。
-- 每个 GATT 会话都必须生成全新的随机 `u32`（`OsRng.next_u32() & 0x7FFF_FFFF`，`> 100`），见 `src/bluetooth/gatt_client/{clipboard,mishare,ringfind}_gatt.rs`。复用硬编码的 `logi_conn_id` 会与手机 `LogiConnManager` 中的历史会话冲突。
+- 每个 GATT 会话都必须生成全新的随机 `u32`（`OsRng.next_u32() & 0x7FFF_FFFF`，`> 100`），见 `src/services/{clipboard,file_transfer,ringfind}/ble_gatt.rs` 与公共 `continuity/netbus/routes.rs`。复用硬编码的 `logi_conn_id` 会与手机 `LogiConnManager` 中的历史会话冲突。
 
 ### 4.3 多路由 `LogiConnFrame` 分发（`local_id` 与 `remote_id`）
 在 `MiConnectProto.LogiConnFrame` 中：
@@ -167,7 +167,7 @@ message TrustedGroupInfoFrame {
 `shared_channel` 上的完整出站帧：`[0x03][0x00][method]["user/device/ts"]`。
 
 **KCP 进程内命令路径**：走 WLAN KCP 时，桌面端向进程内 `XiaomiServiceCommandBus` 投递强类型枚举
-`XiaomiClipboardCommand::RingFind { target_device_id, start }`，由活跃的 KCP 会话线程消费后，才编码为上文的响铃查找业务帧。
+`XiaomiServiceCommand::RingFind { target_device_id, start }`，由活跃的 KCP 会话线程消费后，才编码为上文的响铃查找业务帧。
 
 **抓包参考（观测到的入站帧，caller `6`）：**
 
@@ -189,7 +189,8 @@ message TrustedGroupInfoFrame {
    - 小米手机会同时广播 `0xFCC0` 与 `0xFDAA`，并周期性轮换 BLE 可解析私有地址（RPA）。
    - 当收到 `adv.address` 与 `ble_device_addresses[device_id]` 不同的 `0xFCC0` 广播时，先检查现有地址在 BlueZ 中是否处于连接态（`adapter.device(prev).is_connected()`）。绝不能用未连接的地址覆盖正活跃连接的 RPA。
 2. **同族 RPA 兜底（`gatt_client/mod.rs`）**：
-   - `GattClient::connect` 中若 `preferred_addr` 连接失败，扫描 BlueZ `adapter.device_addresses()`，寻找同 `alias()` 且已连接或可连接的兄弟设备。
+   - Linux 后端按广播短 ID 关联兄弟地址；若目标提供账号哈希、设备类型，候选也必须一致。名称或系统 `Connected` 状态不能证明设备身份，也不能证明 public 地址当前使用 LE。
+   - 随机地址可走 `Device1.Connect()`；public 地址须有小米 BLE 服务数据证据，并通过显式 LE 地址类型的 `Adapter1.ConnectDevice` 建链。该 API 不可用或返回 `AlreadyExists` 时安全失败，允许同设备随机地址兜底，禁止降级到通用 `Device1.Connect()`。参见 [BlueZ Device API](https://bluez.readthedocs.io/en/latest/device-api/) 与 [Adapter API](https://bluez.readthedocs.io/en/latest/adapter-api/)。
 3. **互斥与优先级守卫（`GATT_SESSION_MUTEX` 与 `HighPriorityGattGuard`）**：
    - 交互式 BLE GATT 操作（`send_ringfind_command`、`send_mishare_file`）必须先取得 `HighPriorityGattGuard`，再等待 `GATT_SESSION_MUTEX`，使后台剪贴板拉取立即让路。
 4. **不要重复下发 WLAN + BLE 响铃（`sync/ringfind.rs`）**：
@@ -201,6 +202,17 @@ message TrustedGroupInfoFrame {
    - 同一设备的广播拉取须限流；空响应或传输失败不得永久封禁可回绕的序列号。
    - WLAN 已送达一个条目不能证明随后收到的 BLE 公告是同一条目，不得仅凭 WLAN 连接或近期投递时间屏蔽 BLE。
    - Windows 扫描同一广播同时包含 `0x038F` 厂商数据和 `0xFCC0` 服务数据时，优先解析后者的剪贴板载荷。
+6. **后台自动建链准入（BLE / WLAN）**：
+   - 仅原生设备类型 `1`（手机）或 `2`（平板）具备自动建链资格；设备类型缺失或其他值不影响发现及显式业务操作，但不能自动建链。
+   - BLE 的短 ID、类型及账号哈希从当前地址的发现记录获取；当前登录账号的已认证广播密钥记录或两字节账号哈希严格匹配仅用于候选筛选，仍须执行应用层认证。拒绝本机、未知地址及过期端点证据（有效期 600 秒；同设备认证信息交换可续期）。周期轮询、广播拉取、重试和强制刷新共用准入。
+   - 对端主动终止物理会话（尚未完成正文接收的 `PhysConn DisconnectRequest`）不作为链路闪断立即重试，同设备的后台拉取冷却 120 秒。新广告、RPA 轮换或强制刷新不能绕过冷却。
+   - WLAN 缓存端点须属于当前账号并保留认证设备信息中的原生设备类型；缺失类型的旧缓存不再假定为手机，应等待新发现或设备信息交换。以上规则有代码级回归测试，平台连接与配对行为仍待真机验证。
+   - BLE 候选地址表仅由已准入发现写入，失效即清理；读取者仍复核账号代次与端点有效性，候选不等于认证路由。现有已认证连接的地址不得因未经认证的新广告被替换。
+   - 设备发现、缓存合并、元数据更新以设备 ID 为键。名称仅用于展示或无歧义的显式目标查询。MiShare 默认目标及远程文件自动连接与 WLAN 使用同一设备类型白名单，不能凭缓存或 `default` 构造目标。
+   - 所有 GATT 客户端共用主动断开错误类型；不把 `PhysConn DisconnectRequest` 当传输错误重连。Linux RSSI / Connected 兜底属性轮询对所有设备使用 10 秒间隔，每次查询都更新时间戳，ServiceData / ManufacturerData 更新仍即时处理。
+7. **GATT 入站认证与类型不变量**：
+   - `gatt_auth.rs` 只为当前账号已认证的对端建立逻辑路由绑定。业务正文必须通过 D2D 消息认证或当前账号可信广告密钥校验；只有绑定路由的 Networking 控制帧允许原生明文形式。剪贴板静态主题的来源取自认证的设备身份，不允许裸正文回退。
+   - 原生设备类型映射集中在 `continuity/device_type.rs`：`2` 是平板，`3` 是电视；发现标签、业务来源标签和自动建链能力从同一映射派生。
 
 ---
 

@@ -1,5 +1,6 @@
 //! 通用分段选择控件原语（支持紧密与标准两种尺寸及等宽拉伸模式）。
 
+use crate::gpui_app::components::tokens::{FONT_CAPTION, RADIUS_CONTROL, RADIUS_MD, RADIUS_SM};
 use crate::gpui_app::theme::ThemePalette;
 use gpui::{
     App, BoxShadow, ClickEvent, Div, ElementId, InteractiveElement, ParentElement, SharedString,
@@ -34,8 +35,8 @@ pub fn ui_segmented_control(
     options: Vec<SegmentedOption>,
 ) -> Div {
     let (track_h, track_r, item_r) = match size {
-        SegmentedSize::Sm => (px(28.0), px(7.0), px(5.0)),
-        SegmentedSize::Md => (px(30.0), px(8.0), px(6.0)),
+        SegmentedSize::Sm => (px(28.0), px(RADIUS_CONTROL), px(5.0)),
+        SegmentedSize::Md => (px(30.0), px(RADIUS_MD), px(RADIUS_SM)),
     };
 
     div()
@@ -83,7 +84,7 @@ pub fn ui_segmented_control(
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(12.0))
+                .text_size(px(FONT_CAPTION))
                 .font_weight(if selected {
                     gpui::FontWeight::SEMIBOLD
                 } else {

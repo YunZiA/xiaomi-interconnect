@@ -11,7 +11,7 @@ use super::{
 use crate::{
     driver_api::StopToken,
     message_center::{decode_compatible_topic_sync_records, TopicEnvelope, TopicRegistry, TopicRouteContext},
-    sdk::{AuthenticatedTrust, ChannelDirection, MediumKind},
+    domain::channel::{AuthenticatedTrust, ChannelDirection, MediumKind},
     wire::{
         logical_channel::{decode_protocol_logical_frame, decode_typed_module_payload, encode_connected_module_payload_v2, encode_protocol_miconnect_frame, encode_typed_module_payload, PayloadModule},
         netbus_frame::{decode_phys_reuse_payload, decode_phys_reuse_payload_v2, logi_conn_inner_frame::Frame, request_inner_frame, LogiConnFrame, TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, TRANS_DATA_TYPE_LOGICAL_PROTOCOL},
@@ -25,7 +25,7 @@ mod networking;
 pub(crate) use networking::NetworkingUpdate;
 use networking::Networking;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     New,
     RequestSent,
@@ -87,6 +87,8 @@ impl WlanTopicSession {
                 send_subroute_accept_response_with_upgrade(auth.transport(), local_id, peer_id, connection_id, &keys, None)?;
                 self.phase = Phase::Connected;
             }
+            (Phase::Connected, _, Frame::ResponseAck(ack))
+                if logical.encrypt && ack.status == 0 => {}
             (Phase::RequestSent, ChannelDirection::Outbound, Frame::Response(response)) => {
                 ensure!(logical.encrypt, "MessageCenter 主线路应答未加密");
                 if response.status != 0 {
@@ -96,7 +98,12 @@ impl WlanTopicSession {
                 self.phase = Phase::Connected;
             }
             (_, _, Frame::Disconnect(_)) => self.phase = Phase::Closed,
-            _ => bail!("MessageCenter 主线路协商阶段不匹配"),
+            _ => bail!(
+                "MessageCenter 主线路协商阶段不匹配 (phase={:?}, direction={:?}, frame_type={})",
+                self.phase,
+                self.direction,
+                inner.frame_type
+            ),
         }
         Ok(())
     }
@@ -129,9 +136,9 @@ impl WlanTopicSession {
         };
         for record in decode_compatible_topic_sync_records(body)? {
             stop.check()?;
-            for reply in topics.dispatch_authenticated(&route, record.into(), || stop.check().is_ok())? {
-                if topics.is_enabled(&reply.key) {
-                    self.send(auth, local_info, &reply, stop)?;
+            for reply in topics.dispatch_authenticated_tracked(&route, record.into(), || stop.check().is_ok())? {
+                if topics.is_enabled(&reply.payload().key) {
+                    reply.submit_with(|envelope| self.send(auth, local_info, envelope, stop))?;
                 }
             }
         }
@@ -152,5 +159,151 @@ impl WlanTopicSession {
         let module = encode_typed_module_payload(PayloadModule::MessageCenter, &sync)?;
         let frame = encode_connected_module_payload_v2(self.root_ids.1, &module, auth.keys())?;
         auth.transport().send_message(&encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, &frame)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        driver_api::StopToken,
+        identity::{bootstrap::BootstrapPaths, cert_enrol::local_test_identity::TestAuthority},
+        session::{
+            identity::IdentityStores,
+            wlan_auth::{accept_authenticated, connect_authenticated},
+        },
+        transport::p2p::P2pPolicy,
+        wire::{
+            kcp::XiaomiKcpListener,
+            netbus_frame::{
+                decode_miconnect_frame, response_ack_inner_frame, LogiConnResponseAckFrame,
+                TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
+            },
+            trans_packet::decode_trans_packet,
+        },
+    };
+    use std::collections::VecDeque;
+    use std::time::{Duration, Instant};
+
+    fn recv_logical_frame(
+        auth: &mut AuthenticatedWlan,
+        queue: &mut VecDeque<LogiConnFrame>,
+    ) -> LogiConnFrame {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(frame) = queue.pop_front() {
+                return frame;
+            }
+            for msg in auth.poll_messages().unwrap() {
+                let pkt = decode_trans_packet(&msg).unwrap();
+                if pkt.data_type == TRANS_DATA_TYPE_LOGICAL_PROTOCOL {
+                    queue.extend(
+                        decode_miconnect_frame(pkt.payload)
+                            .unwrap()
+                            .frame_v0
+                            .unwrap()
+                            .logi_conn_frames,
+                    );
+                }
+            }
+            if let Some(frame) = queue.pop_front() {
+                return frame;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("等待逻辑帧超时");
+    }
+
+    #[test]
+    fn inbound_message_center_accepts_encrypted_zero_response_ack_and_rejects_invalid() {
+        let authority = TestAuthority::new();
+        let (server_profile, server_identity) = authority.identity("fixture-account");
+        let (client_profile, client_identity) = authority.identity("fixture-account");
+        let root = std::env::temp_dir().join(format!("sdk-topic-ack-{}", uuid::Uuid::new_v4()));
+        let server_root = root.clone();
+        let listener = XiaomiKcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let endpoint = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let stop = StopToken::default();
+            let mut stores = IdentityStores::load_for_generation(
+                BootstrapPaths::for_data_dir(&server_root.join("server")),
+                &server_identity,
+                stop.clone(),
+            )
+            .unwrap();
+            let socket = listener.accept(Duration::from_secs(5)).unwrap();
+            let mut auth = accept_authenticated(
+                socket,
+                &server_identity,
+                &server_profile,
+                "测试服务端",
+                &mut stores,
+                &P2pPolicy::default(),
+                &stop,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let mut topic = WlanTopicSession::new(&auth);
+            let mut server_queue = VecDeque::new();
+            let req = recv_logical_frame(&mut auth, &mut server_queue);
+            topic.handle_logical(&mut auth, &req).unwrap();
+            let valid_ack = recv_logical_frame(&mut auth, &mut server_queue);
+            topic.handle_logical(&mut auth, &valid_ack).unwrap();
+            let plain_ack = recv_logical_frame(&mut auth, &mut server_queue);
+            assert!(topic.handle_logical(&mut auth, &plain_ack).is_err());
+            let bad_status_ack = recv_logical_frame(&mut auth, &mut server_queue);
+            assert!(topic.handle_logical(&mut auth, &bad_status_ack).is_err());
+        });
+
+        let stop = StopToken::default();
+        let mut stores = IdentityStores::load_for_generation(
+            BootstrapPaths::for_data_dir(&root.join("client")),
+            &client_identity,
+            stop.clone(),
+        )
+        .unwrap();
+        let mut client = connect_authenticated(
+            endpoint,
+            &client_identity,
+            &client_profile,
+            "测试客户端",
+            &mut stores,
+            &P2pPolicy::default(),
+            &stop,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let (local_id, peer_id, conn_id) = client.route_ids();
+
+        let req = request_inner_frame(master_message_center_request());
+        let req_pkt = encode_protocol_miconnect_frame(local_id, peer_id, conn_id, &req, Some(client.keys())).unwrap();
+        client.transport().send_message(&encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &req_pkt).unwrap()).unwrap();
+        let mut client_queue = VecDeque::new();
+        let _resp = recv_logical_frame(&mut client, &mut client_queue);
+
+        let ack_ok = response_ack_inner_frame(LogiConnResponseAckFrame {
+            status: 0,
+            private_data: Vec::new(),
+            first_sequence: 0,
+            options: None,
+        });
+        let ack_ok_pkt = encode_protocol_miconnect_frame(local_id, peer_id, conn_id, &ack_ok, Some(client.keys())).unwrap();
+        client.transport().send_message(&encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &ack_ok_pkt).unwrap()).unwrap();
+
+        let ack_plain_pkt = encode_protocol_miconnect_frame(local_id, peer_id, conn_id, &ack_ok, None).unwrap();
+        client.transport().send_message(&encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &ack_plain_pkt).unwrap()).unwrap();
+
+        let ack_bad = response_ack_inner_frame(LogiConnResponseAckFrame {
+            status: 1,
+            private_data: Vec::new(),
+            first_sequence: 0,
+            options: None,
+        });
+        let ack_bad_pkt = encode_protocol_miconnect_frame(local_id, peer_id, conn_id, &ack_bad, Some(client.keys())).unwrap();
+        client.transport().send_message(&encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &ack_bad_pkt).unwrap()).unwrap();
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(root);
     }
 }

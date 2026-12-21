@@ -4,7 +4,7 @@
 use super::{BleSessionManager, XiaomiAdvPayloadBuilder, XiaomiBleAdvertisement, continuity_gatt_notifications};
 use crate::driver_api::{
     BleAdapterInfo, BleAdvertiseSession, BleCapabilities, BleDriver, BleScanConfig,
-    BleScanSession, BleStatus, GattConnectionId, GattNotificationTarget,
+    BleScanObservation, BleScanSession, BleStatus, GattConnectionId, GattNotificationTarget,
     GattPeripheralSession, GattServiceConfig,
 };
 use std::sync::{Arc, Mutex};
@@ -27,7 +27,7 @@ struct RoleState {
     resources: RoleResources,
     failure: Option<BleStatus>,
     last_capabilities: BleCapabilities,
-    advertiser_updating: bool,
+    advertiser_updating: Option<bool>,
 }
 
 #[derive(Default)]
@@ -62,11 +62,16 @@ impl RoleState {
             observe: self.resources.scanner.is_some(),
             connect: self.sessions.is_some() && driver.connect,
             serve: self.resources.peripheral.is_some(),
-            advertise_manufacturer: self.resources.advertiser.is_some() || self.advertiser_updating,
+            advertise_manufacturer: self.resources.advertiser.is_some() || self.advertiser_updating.is_some(),
             advertise_connectable: self.resources.peripheral.is_some(),
-            extended_advertising: self.resources.advertiser.as_ref().is_some_and(|role| role.extended_supported()),
+            extended_advertising: self.extended_advertising(),
             mtu_hint: driver.mtu_hint,
         }
+    }
+
+    fn extended_advertising(&self) -> bool {
+        self.resources.advertiser.as_ref().map(|role| role.extended_supported())
+            .or(self.advertiser_updating).unwrap_or(false)
     }
 
     fn drain(&mut self) -> RoleResources {
@@ -75,7 +80,7 @@ impl RoleState {
             self.last_capabilities = capabilities;
         }
         self.generation = None;
-        self.advertiser_updating = false;
+        self.advertiser_updating = None;
         self.driver = None;
         if let Some(sessions) = self.sessions.take() {
             sessions.deactivate();
@@ -100,6 +105,24 @@ impl BleRoles {
     pub fn finish(&self, generation: u64) -> Option<RoleResources> {
         let mut state = self.state.lock().unwrap();
         (state.generation == Some(generation)).then(|| state.drain())
+    }
+
+    /// 只用于尚未提交的启动代次。丢弃可能因为原生回调 panic 而毒化的角色状态，不读取其中的能力声明。
+    pub(crate) fn abort_start(&self, generation: u64) -> Option<RoleResources> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.generation != Some(generation) { return None; }
+        let old = std::mem::take(&mut *state);
+        self.state.clear_poison();
+        drop(state);
+        let mut resources = old.resources;
+        if let Some(manager) = old.sessions { resources.sessions = Some(manager); }
+        if let Some(manager) = &resources.sessions { manager.deactivate(); }
+        if let Some(peripheral) = &resources.peripheral {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| peripheral.deactivate())).is_err() {
+                tracing::error!("启动失败后撤销 BLE 外设异常");
+            }
+        }
+        Some(resources)
     }
 
     pub fn stop(&self) -> RoleResources {
@@ -156,7 +179,12 @@ impl BleRoles {
 
     pub(crate) fn manufacturer_active(&self, generation: u64) -> bool {
         let state = self.state.lock().unwrap();
-        state.generation == Some(generation) && (state.resources.advertiser.is_some() || state.advertiser_updating)
+        state.generation == Some(generation) && (state.resources.advertiser.is_some() || state.advertiser_updating.is_some())
+    }
+
+    pub(crate) fn extended_advertising_active(&self, generation: u64) -> bool {
+        let state = self.state.lock().unwrap();
+        state.generation == Some(generation) && state.extended_advertising()
     }
 
     pub fn update_info(&self, expected_generation: Option<u64>, info: Option<BleAdapterInfo>) {
@@ -216,12 +244,14 @@ impl BleRoles {
     pub async fn observe(
         &self,
         generation: u64,
-        tx: mpsc::Sender<XiaomiBleAdvertisement>,
+        tx: mpsc::Sender<BleScanObservation>,
     ) -> anyhow::Result<()> {
         let _operation = self.scan_operation.lock().await;
         let driver = self.driver_for(generation)?;
         anyhow::ensure!(self.state.lock().unwrap().resources.scanner.is_none(), "BLE 扫描已启动");
-        let mut scanner = driver.start_scanner(BleScanConfig {mode: Default::default(), observations: tx}).await?;
+        let mut scanner = driver.start_scanner(BleScanConfig {
+            mode: Default::default(), filter: XiaomiBleAdvertisement::scan_filter(), observations: tx,
+        }).await?;
         {
             let mut state = self.state.lock().unwrap();
             if state.generation == Some(generation) {
@@ -247,7 +277,7 @@ impl BleRoles {
             anyhow::ensure!(state.generation == Some(generation), "BLE 运行代次已失效");
             let existing = state.resources.advertiser.take();
             // 更新期间仍保持原广播能力，避免暂时借出的角色令业务发布句柄失效。
-            state.advertiser_updating = existing.is_some();
+            state.advertiser_updating = existing.as_ref().map(|role| role.extended_supported());
             existing
         };
         let (mut advertiser, result) = match existing {
@@ -260,7 +290,7 @@ impl BleRoles {
         if let Err(err) = result {
             {
                 let mut state = self.state.lock().unwrap();
-                if state.generation == Some(generation) { state.advertiser_updating = false; }
+                if state.generation == Some(generation) { state.advertiser_updating = None; }
             }
             advertiser.stop().await;
             return Err(err);
@@ -268,7 +298,7 @@ impl BleRoles {
         {
             let mut state = self.state.lock().unwrap();
             if state.generation == Some(generation) {
-                state.advertiser_updating = false;
+                state.advertiser_updating = None;
                 state.resources.advertiser = Some(advertiser);
                 return Ok(());
             }

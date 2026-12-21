@@ -1,6 +1,6 @@
 //! 投屏会话生命周期与接收器接口。媒体流、窗口回退和 RTSP 数据循环分属独立模块。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -92,10 +92,17 @@ pub trait CastSink: Send + Sync {
 }
 
 mod miplay_sink;
+mod operation;
+mod screens;
+mod standby;
+pub(crate) use standby::advertises_cast;
+pub(crate) use operation::MediaTicket;
+pub(crate) mod display_ready;
 mod rtp_reorder;
 mod rtsp_receiver;
 mod video_window;
 pub use miplay_sink::{MediaFrameCallback, MiPlayCastSink, MiPlayStreamStats};
+use operation::{CastOperation, OperationBook};
 use rtp_reorder::RtpReorderBuffer;
 use rtsp_receiver::run_rtsp_sink_loop;
 use video_window::VideoWindowProcess;
@@ -113,15 +120,10 @@ pub enum CastSessionState {
 
 /// 投屏会话协调器（支持多设备并发投屏状态跟踪与单设备/全局控制）。
 pub struct CastSession {
-    state: RwLock<CastSessionState>,
     sink: RwLock<Option<Arc<dyn CastSink>>>,
     miplay_sink: RwLock<Option<Arc<MiPlayCastSink>>>,
-    active_device: RwLock<Option<String>>,
-    /// 按设备标识（`peer_id`、IP 或 `ip:port`）记录的会话状态。
-    device_states: RwLock<HashMap<String, CastSessionState>>,
-    /// 已显式请求停止投屏的设备集合。
-    stop_requested_devices: RwLock<HashSet<String>>,
-    stop_requested: AtomicBool,
+    operations: Mutex<OperationBook>,
+    pub(crate) standby: standby::RelayStandby,
 }
 
 impl Default for CastSession {
@@ -133,13 +135,10 @@ impl Default for CastSession {
 impl CastSession {
     pub fn new() -> Self {
         Self {
-            state: RwLock::new(CastSessionState::Idle),
             sink: RwLock::new(None),
             miplay_sink: RwLock::new(None),
-            active_device: RwLock::new(None),
-            device_states: RwLock::new(HashMap::new()),
-            stop_requested_devices: RwLock::new(HashSet::new()),
-            stop_requested: AtomicBool::new(false),
+            operations: Mutex::new(OperationBook::default()),
+            standby: standby::RelayStandby::default(),
         }
     }
 
@@ -147,13 +146,9 @@ impl CastSession {
     pub fn with_miplay_sink() -> (Self, Arc<MiPlayCastSink>) {
         let miplay = Arc::new(MiPlayCastSink::new());
         let session = Self {
-            state: RwLock::new(CastSessionState::Idle),
             sink: RwLock::new(Some(miplay.clone() as Arc<dyn CastSink>)),
             miplay_sink: RwLock::new(Some(miplay.clone())),
-            active_device: RwLock::new(None),
-            device_states: RwLock::new(HashMap::new()),
-            stop_requested_devices: RwLock::new(HashSet::new()),
-            stop_requested: AtomicBool::new(false),
+            ..Self::new()
         };
         (session, miplay)
     }
@@ -166,6 +161,138 @@ impl CastSession {
             }
         }
         trimmed
+    }
+
+    pub(crate) fn begin_operation(
+        &self,
+        targets: &[&str],
+        parent: &interconnect_core::driver_api::StopToken,
+    ) -> Arc<interconnect_core::driver_api::StopToken> {
+        let mut operations = self.operations.lock().unwrap();
+        let (operation, replaced) = operations.begin(targets, parent);
+        for old in replaced {
+            old.stop();
+            if let Some(sink) = self.miplay_sink() {
+                sink.stop_operation(&old.token);
+            }
+        }
+        operation.token.clone()
+    }
+
+    pub(crate) fn operation_for(
+        &self,
+        target: &str,
+    ) -> Option<Arc<interconnect_core::driver_api::StopToken>> {
+        self.operations
+            .lock()
+            .unwrap()
+            .get(target)
+            .map(|operation| operation.token.clone())
+    }
+
+    pub(crate) fn is_operation_active(&self, target: &str) -> bool {
+        self.is_device_active(target)
+    }
+
+    /// 按发起操作的令牌读取阶段，而不是按可能已被新操作接管的设备别名读取。
+    pub(crate) fn state_for_operation(
+        &self,
+        token: &Arc<interconnect_core::driver_api::StopToken>,
+    ) -> CastSessionState {
+        let book = self.operations.lock().unwrap();
+        let Some(record) = book.by_token(token) else {
+            return CastSessionState::Terminated;
+        };
+        book.screens
+            .values()
+            .filter(|screen| {
+                screen
+                    .parent
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, &record))
+            })
+            .map(|screen| screen.operation.phase())
+            .max_by_key(|phase| operation::rank(*phase))
+            .unwrap_or_else(|| record.phase())
+    }
+
+    /// 关闭指定操作实际拥有的别名和接收流，不按设备名误关已经接管的下一次操作。
+    pub(crate) fn finish_operation(
+        &self,
+        operation: &Arc<interconnect_core::driver_api::StopToken>,
+    ) {
+        let operations = self.operations.lock().unwrap();
+        if let Some(record) = operations.by_token(operation) {
+            record.stop();
+        } else {
+            operation.request_stop();
+        }
+        if let Some(sink) = self.miplay_sink() {
+            sink.stop_operation(operation);
+        }
+    }
+
+    pub(crate) fn finish_current_operation(
+        &self,
+        target: &str,
+        ticket: &operation::MediaTicket,
+        before_stop: impl FnOnce(),
+    ) -> bool {
+        let operations = self.operations.lock().unwrap();
+        let Some(record) = ticket
+            .screen()
+            .and_then(|key| operations.screens.get(key).map(|s| s.operation.clone()))
+            .or_else(|| operations.get(target))
+            .filter(|current| ticket.belongs_to(current))
+        else {
+            return false;
+        };
+        if !ticket.finish_with(before_stop) {
+            return false;
+        }
+        if let Some(sink) = self.miplay_sink() {
+            sink.stop_operation(&record.token);
+        }
+        true
+    }
+
+    pub(crate) fn bind_operation_alias(
+        &self,
+        operation: &Arc<interconnect_core::driver_api::StopToken>,
+        target: &str,
+    ) {
+        if target.trim().is_empty() || operation.is_stopped() {
+            return;
+        }
+        let mut operations = self.operations.lock().unwrap();
+        if operation.is_stopped() {
+            return;
+        }
+        if let Some(record) = operations.by_token(operation) {
+            operations.bind(&record, target);
+        }
+    }
+
+    /// 只有新建立的认证入站或流转待机租约可以解除旧操作的停止门禁，周期轮询不得调用。
+    /// 此处只允许新信令到达，仍需实际显示配置和鉴权才能启动接收器。
+    pub(crate) fn prepare_for_inbound_lease(&self, peer: &str, endpoint: Option<&str>) -> bool {
+        self.operations
+            .lock()
+            .unwrap()
+            .prepare_inbound(peer, endpoint)
+    }
+
+    /// 收到实际显示配置时捕获操作实例；已经撤销的操作不能被延迟信令重新激活。
+    pub(crate) fn admit_display(
+        &self,
+        peer: &str,
+        endpoint: &str,
+    ) -> Option<Arc<interconnect_core::driver_api::StopToken>> {
+        self.operations
+            .lock()
+            .unwrap()
+            .admit_display(peer, endpoint)
+            .map(|operation| operation.token.clone())
     }
 
     pub fn set_sink(&self, sink: Option<Arc<dyn CastSink>>) {
@@ -196,128 +323,72 @@ impl CastSession {
         peer_id: Option<&str>,
         device_key: &str,
     ) -> Result<(), CastError> {
-        let sink = self.sink().ok_or(CastError::NoSink)?;
-        let bare_ip = Self::strip_port(device_key).to_string();
-        {
-            let mut state = self.state.write().unwrap();
-            if !matches!(*state, CastSessionState::Streaming) {
-                *state = CastSessionState::Negotiating;
+        let target = peer_id.unwrap_or(device_key);
+        let operation = self
+            .operation_for(target)
+            .filter(|token| !token.is_stopped())
+            .unwrap_or_else(|| {
+                self.begin_operation(
+                    &[target, device_key],
+                    &interconnect_core::driver_api::StopToken::default(),
+                )
+            });
+        self.start_cast_for_operation(peer_id, device_key, &operation)
+    }
+
+    pub(crate) fn start_cast_for_operation(
+        &self,
+        peer_id: Option<&str>,
+        device_key: &str,
+        operation: &Arc<interconnect_core::driver_api::StopToken>,
+    ) -> Result<(), CastError> {
+        self.start_cast_for_operation_with_auth(peer_id, device_key, operation, None)
+    }
+
+    pub(crate) fn start_cast_for_operation_with_auth(
+        &self,
+        peer_id: Option<&str>,
+        device_key: &str,
+        operation: &Arc<interconnect_core::driver_api::StopToken>,
+        auth: Option<Option<super::protocol::MiPlayCallKey>>,
+    ) -> Result<(), CastError> {
+        let record = {
+            let mut operations = self.operations.lock().unwrap();
+            let record = operations
+                .by_token(operation)
+                .filter(|record| record.is_active())
+                .ok_or_else(|| CastError::Sink("投屏操作已撤销".into()))?;
+            if let Some(peer) = peer_id {
+                operations.bind(&record, peer);
             }
+            operations.bind(&record, device_key);
+            record
+        };
+        let _start = record.media_start.lock().unwrap();
+        if !record.is_active() {
+            return Err(CastError::Sink("投屏操作已撤销".into()));
         }
-        {
-            let mut dev_states = self.device_states.write().unwrap();
-            dev_states.insert(device_key.trim().to_string(), CastSessionState::Negotiating);
-            if !bare_ip.is_empty() {
-                dev_states.insert(bare_ip.clone(), CastSessionState::Negotiating);
-            }
-            if let Some(pid) = peer_id.map(str::trim).filter(|s| !s.is_empty()) {
-                dev_states.insert(pid.to_string(), CastSessionState::Negotiating);
-            }
-        }
+        let Some(sink) = self.sink() else {
+            record.stop();
+            return Err(CastError::NoSink);
+        };
         let start_res = if let Some(miplay) = self.miplay_sink() {
-            miplay.start_for_peer(peer_id, device_key)
+            miplay.start_for_peer_admitted(peer_id, device_key, Some(&record), auth)
         } else {
             sink.start(device_key)
+                .map(|()| record.report_synchronous_sink(device_key, sink.is_streaming()))
         };
-        match start_res {
-            Ok(()) => {
-                *self.active_device.write().unwrap() = Some(device_key.to_string());
-                *self.state.write().unwrap() = CastSessionState::Streaming;
-                self.stop_requested.store(false, Ordering::SeqCst);
-                let mut stop_set = self.stop_requested_devices.write().unwrap();
-                stop_set.remove(device_key.trim());
-                stop_set.remove(bare_ip.as_str());
-                if let Some(pid) = peer_id.map(str::trim).filter(|s| !s.is_empty()) {
-                    stop_set.remove(pid);
-                }
-                drop(stop_set);
-                let mut dev_states = self.device_states.write().unwrap();
-                dev_states.insert(device_key.trim().to_string(), CastSessionState::Streaming);
-                if !bare_ip.is_empty() {
-                    dev_states.insert(bare_ip, CastSessionState::Streaming);
-                }
-                if let Some(pid) = peer_id.map(str::trim).filter(|s| !s.is_empty()) {
-                    dev_states.insert(pid.to_string(), CastSessionState::Streaming);
-                }
-                Ok(())
-            }
-            Err(error) => {
-                let mut dev_states = self.device_states.write().unwrap();
-                dev_states.insert(device_key.trim().to_string(), CastSessionState::Idle);
-                if !bare_ip.is_empty() {
-                    dev_states.insert(bare_ip, CastSessionState::Idle);
-                }
-                if let Some(pid) = peer_id.map(str::trim).filter(|s| !s.is_empty()) {
-                    dev_states.insert(pid.to_string(), CastSessionState::Idle);
-                }
-                drop(dev_states);
-                if !self.sink().is_some_and(|s| s.is_streaming()) {
-                    *self.state.write().unwrap() = CastSessionState::Idle;
-                }
-                Err(error)
-            }
+        if start_res.is_err() {
+            self.finish_operation(operation);
+        } else if let Some(endpoint) = record.endpoint() {
+            self.operations.lock().unwrap().bind(&record, &endpoint);
         }
-    }
-
-    pub fn prepare_for_new_session(&self) {
-        self.stop_requested.store(false, Ordering::SeqCst);
-        self.stop_requested_devices.write().unwrap().clear();
-        let mut state = self.state.write().unwrap();
-        if *state == CastSessionState::Terminated {
-            *state = CastSessionState::Idle;
-        }
-    }
-
-    /// 重置指定设备的停止标志与终止状态，准备为该设备发起新投屏会话而不打断其他在线投屏设备。
-    pub fn prepare_for_device(&self, target: &str) {
-        self.stop_requested.store(false, Ordering::SeqCst);
-        let trimmed = target.trim();
-        if trimmed.is_empty() {
-            self.prepare_for_new_session();
-            return;
-        }
-        let bare = Self::strip_port(trimmed);
-        {
-            let mut stop_set = self.stop_requested_devices.write().unwrap();
-            stop_set.retain(|item| {
-                !item.eq_ignore_ascii_case(trimmed) && !item.eq_ignore_ascii_case(bare)
-            });
-        }
-        {
-            let mut dev_states = self.device_states.write().unwrap();
-            for (k, st) in dev_states.iter_mut() {
-                if (k.eq_ignore_ascii_case(trimmed) || k.eq_ignore_ascii_case(bare))
-                    && *st == CastSessionState::Terminated
-                {
-                    *st = CastSessionState::Idle;
-                }
-            }
-        }
-        let mut state = self.state.write().unwrap();
-        if *state == CastSessionState::Terminated {
-            *state = CastSessionState::Idle;
-        }
-    }
-
-    pub fn is_stop_requested(&self) -> bool {
-        self.stop_requested.load(Ordering::Acquire)
+        start_res
     }
 
     /// 判断指定设备是否已被请求停止投屏。
     pub fn is_stop_requested_for(&self, target: &str) -> bool {
-        if self.stop_requested.load(Ordering::Acquire) {
-            return true;
-        }
-        let trimmed = target.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        let bare = Self::strip_port(trimmed);
-        self.stop_requested_devices
-            .read()
-            .unwrap()
-            .iter()
-            .any(|item| item.eq_ignore_ascii_case(trimmed) || item.eq_ignore_ascii_case(bare))
+        self.operations.lock().unwrap().stopped_for(target)
     }
 
     /// 停止指定设备的投屏流；若仍有其他设备在投屏，则保持全局会话为 `Streaming`。
@@ -327,61 +398,49 @@ impl CastSession {
             self.stop();
             return;
         }
-        let bare = Self::strip_port(trimmed);
-        {
-            let mut stop_set = self.stop_requested_devices.write().unwrap();
-            stop_set.insert(trimmed.to_string());
-            if !bare.is_empty() {
-                stop_set.insert(bare.to_string());
-            }
-        }
+        let mut operations = self.operations.lock().unwrap();
+        let operation = operations.stop_device(trimmed);
+        self.stop_matching_screens(&mut operations, |key, screen| {
+            key.peer_id.eq_ignore_ascii_case(trimmed)
+                || screen.ip == trimmed
+                || format!("{}:{}", screen.ip, screen.port) == trimmed
+        });
         if let Some(miplay) = self.miplay_sink() {
-            miplay.stop_device(trimmed);
+            miplay.stop_operation(&operation.token);
         } else if let Some(sink) = self.sink() {
             let _ = sink.stop();
-        }
-        {
-            let mut dev_states = self.device_states.write().unwrap();
-            dev_states.insert(trimmed.to_string(), CastSessionState::Terminated);
-            if !bare.is_empty() {
-                dev_states.insert(bare.to_string(), CastSessionState::Terminated);
-            }
-        }
-        let remaining = self.active_devices();
-        if let Some(first_remaining) = remaining.first() {
-            *self.active_device.write().unwrap() = Some(first_remaining.clone());
-            *self.state.write().unwrap() = CastSessionState::Streaming;
-        } else {
-            *self.active_device.write().unwrap() = None;
-            *self.state.write().unwrap() = CastSessionState::Terminated;
         }
     }
 
     pub fn stop(&self) {
-        self.stop_requested.store(true, Ordering::SeqCst);
+        let mut operations = self.operations.lock().unwrap();
+        operations.admission_closed = true;
+        self.stop_matching_screens(&mut operations, |_, _| true);
+        for operation in operations.aliases.values() {
+            operation.stop();
+        }
         if let Some(sink) = self.sink() {
             let _ = sink.stop();
         }
-        for st in self.device_states.write().unwrap().values_mut() {
-            *st = CastSessionState::Terminated;
+    }
+
+    /// 上一运行代次已关闭，允许新认证通道发起投屏；旧操作令牌仍保持撤销。
+    pub(crate) fn reset_for_service_generation(&self) {
+        self.standby.clear();
+        let mut operations = self.operations.lock().unwrap();
+        self.stop_matching_screens(&mut operations, |_, _| true);
+        for operation in operations.aliases.values() {
+            operation.stop();
         }
-        *self.active_device.write().unwrap() = None;
-        *self.state.write().unwrap() = CastSessionState::Terminated;
+        if let Some(sink) = self.sink() {
+            let _ = sink.stop();
+        }
+        operations.aliases.clear();
+        operations.admission_closed = false;
     }
 
     pub fn current_state(&self) -> CastSessionState {
-        let observed = *self.state.read().unwrap();
-        if observed == CastSessionState::Streaming {
-            if let Some(sink) = self.sink() {
-                if !sink.is_streaming() {
-                    if self.miplay_sink().is_some() {
-                        return CastSessionState::Terminated;
-                    }
-                    return CastSessionState::Paused;
-                }
-            }
-        }
-        observed
+        self.operations.lock().unwrap().aggregate()
     }
 
     /// 查询指定设备的投屏会话状态。
@@ -390,76 +449,57 @@ impl CastSession {
         if trimmed.is_empty() {
             return self.current_state();
         }
-        if let Some(miplay) = self.miplay_sink() {
-            if miplay.is_device_streaming(trimmed) {
-                return CastSessionState::Streaming;
-            }
-            let bare = Self::strip_port(trimmed);
-            let recorded = self
-                .device_states
-                .read()
-                .unwrap()
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(trimmed) || k.eq_ignore_ascii_case(bare))
-                .map(|(_, v)| *v);
-            if let Some(CastSessionState::Streaming | CastSessionState::Terminated) = recorded {
-                return CastSessionState::Terminated;
-            }
-            if let Some(st) = recorded {
-                return st;
-            }
-            return CastSessionState::Idle;
-        }
-        self.current_state()
+        self.operations
+            .lock()
+            .unwrap()
+            .phases()
+            .get(&trimmed.to_ascii_uppercase())
+            .copied()
+            .unwrap_or(CastSessionState::Idle)
     }
 
     pub fn active_device(&self) -> Option<String> {
-        if let Some(miplay) = self.miplay_sink() {
-            let active_ids = miplay.active_identifiers();
-            if let Some(cur) = self.active_device.read().unwrap().clone() {
-                let bare = Self::strip_port(&cur);
-                if active_ids
-                    .iter()
-                    .any(|id| id.eq_ignore_ascii_case(&cur) || id.eq_ignore_ascii_case(bare))
-                {
-                    return Some(cur);
-                }
-            }
-            if let Some(first) = active_ids.into_iter().next() {
-                return Some(first);
-            }
-        }
-        self.active_device.read().unwrap().clone()
+        self.active_devices().into_iter().next()
     }
 
     /// 返回当前所有处于活跃投屏状态的设备标识列表（包含 `peer_id`、IP 及 `ip:port`）。
     pub fn active_devices(&self) -> Vec<String> {
-        if let Some(miplay) = self.miplay_sink() {
-            let ids = miplay.active_identifiers();
-            if !ids.is_empty() {
-                return ids;
-            }
-        }
-        if self.is_active() {
-            if let Some(dev) = self.active_device.read().unwrap().clone() {
-                return vec![dev];
-            }
-        }
-        Vec::new()
+        self.operations.lock().unwrap().active_identifiers()
     }
 
     pub fn is_active(&self) -> bool {
         matches!(
             self.current_state(),
-            CastSessionState::Streaming | CastSessionState::Paused
+            CastSessionState::Negotiating | CastSessionState::Streaming | CastSessionState::Paused
         )
     }
 
-    /// 判断指定设备当前是否处于活跃投屏状态。
+    /// 判断指定设备是否已有正在建立或已就绪的投屏会话，避免协商阶段重复发起连接。
     pub fn is_device_active(&self, target: &str) -> bool {
         matches!(
             self.current_state_for(target),
-            CastSessionState::Streaming | CastSessionState::Paused
+            CastSessionState::Negotiating | CastSessionState::Streaming | CastSessionState::Paused
+        )
+    }
+
+    /// 宿主读取具体设备的业务状态，窗口列表只用于展示实际窗口。
+    pub(crate) fn operation_states(&self) -> HashMap<String, CastSessionState> {
+        self.operations.lock().unwrap().phases()
+    }
+
+    pub(crate) fn status_snapshot(
+        &self,
+    ) -> (
+        CastSessionState,
+        Vec<String>,
+        HashMap<String, CastSessionState>,
+    ) {
+        let operations = self.operations.lock().unwrap();
+        let states = operations.phases();
+        (
+            operations.aggregate_phases(&states),
+            OperationBook::active_from_phases(&states),
+            states,
         )
     }
 }
@@ -476,21 +516,39 @@ mod tests {
 
         // 在回环地址模拟手机 WifiDisplaySource。
         let server_thread = std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
+            use crate::services::mirror::rtsp_sink::{compute_rtsp_hmac_hex, gen_ip_port_auth_key};
+
+            let (mut sock, client) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut deframer = RtspStreamDeframer::new();
             let mut buf = [0u8; 4096];
 
-            // 发送 M1 OPTIONS。
-            sock.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\n\r\n")
+            // 从模拟手机一侧观察实际端口，验证接收线程没有混用监听端口和临时端口。
+            let key = gen_ip_port_auth_key(
+                &client.ip().to_string(),
+                client.port(),
+                &addr.ip().to_string(),
+                addr.port(),
+            );
+            let expected = compute_rtsp_hmac_hex(4, "fixture-loopback", key.as_bytes()).unwrap();
+            sock.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\nauthMsg:fixture-loopback\r\nauthKeyType:1\r\nauthAlgorithmTypes:7\r\n\r\n")
                 .unwrap();
 
-            // 读取 M1 响应和 M2 OPTIONS 请求。
+            // 只有确认 M1 应答后才接受 M2。
+            let mut authenticated = false;
             let mut seen_m2 = false;
             while !seen_m2 {
                 let n = sock.read(&mut buf).unwrap();
+                assert_ne!(n, 0, "OPTIONS 协商期间连接已关闭");
                 deframer.push_bytes(&buf[..n]);
                 while let Some(RtspStreamFrame::Message(m)) = deframer.next_frame().unwrap() {
-                    if m.method() == Some("OPTIONS") {
+                    if m.is_response() {
+                        assert_eq!(m.status_code(), Some(200));
+                        assert_eq!(m.cseq(), Some(1));
+                        assert_eq!(m.header("authMsgAck"), Some(expected.as_str()));
+                        authenticated = true;
+                    } else if m.method() == Some("OPTIONS") {
+                        assert!(authenticated);
                         let cseq = m.cseq().unwrap();
                         let resp = format!(
                             "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nPublic: org.wfa.wfd1.0, SETUP, TEARDOWN, PLAY, PAUSE, GET_PARAMETER, SET_PARAMETER\r\n\r\n"
@@ -514,6 +572,7 @@ mod tests {
             let mut playing = false;
             while !playing {
                 let n = sock.read(&mut buf).unwrap();
+                assert_ne!(n, 0, "进入播放前连接已关闭");
                 deframer.push_bytes(&buf[..n]);
                 while let Some(RtspStreamFrame::Message(m)) = deframer.next_frame().unwrap() {
                     match m.method() {
@@ -577,9 +636,21 @@ mod tests {
         assert_eq!(stats.video_frames, 1);
         assert_eq!(stats.keyframes, 1);
         assert_eq!(stats.rtsp_phase, Some(RtspPhase::Playing));
+        assert_eq!(session.current_state(), CastSessionState::Streaming);
 
-        session.stop();
         server_thread.join().unwrap();
+        // 手机先结束 TCP 且没有窗口回调时，媒体工作者仍必须结算唯一操作记录。
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while session.current_state() != CastSessionState::Terminated
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        let (state, active, states) = session.status_snapshot();
+        assert_eq!(state, CastSessionState::Terminated);
+        assert!(active.is_empty());
+        assert_eq!(states[&addr.to_string()], CastSessionState::Terminated);
+        session.stop();
     }
 
     #[test]

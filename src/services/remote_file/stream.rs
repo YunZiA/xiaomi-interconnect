@@ -2,11 +2,11 @@
 
 use super::{RemoteFileService, DISTRIBUTED_FILE_DATA_SERVICE_NAME};
 use crate::continuity::channel_rpc::{
-    is_kcp_timeout, parse_file_stream_data, parse_tlv_bytes, parse_tlv_u32, parse_tlv_u64,
+    is_kcp_timeout, parse_file_stream_data,
     unwrap_packet_bytes, wrap_file_stream_state, BUSINESS_PACKET_TIMEOUT,
-    CHANNEL_FILE_DATA_CHUNK_LEN, FILE_PACKET_SECURITY_ENABLED, FILE_PACKET_TYPE,
+    CHANNEL_FILE_DATA_CHUNK_LEN,
 };
-use anyhow::{bail, Context};
+use interconnect_core::sdk::protocol::channel_rpc::decode_file_packet_fields;
 use interconnect_core::sdk::{
     ChannelProfile, EncryptedChannelStream, MediumPolicy, ServiceRegistry, ServiceSpec,
     StreamChannelHandler, StreamContext, TrustPolicy,
@@ -31,70 +31,19 @@ pub(crate) struct ReceivedDistributedFileMetadata {
 pub(crate) fn parse_distributed_file_packet_metadata(
     bytes: &[u8],
 ) -> anyhow::Result<ReceivedDistributedFileMetadata> {
-    if bytes.len() < 80 || bytes.len() > 100 + 255 + 1024 + 1024 {
-        bail!("invalid Xiaomi DistributedFile Packet::FromFile length");
-    }
-    let root_len = usize::try_from(u32::from_be_bytes(bytes[4..8].try_into().unwrap()))?;
-    let node_len = usize::try_from(u32::from_be_bytes(bytes[14..18].try_into().unwrap()))?;
-    if bytes[..4] != [0x01, 0x01, 0xff, 0xff]
-        || root_len != bytes.len() - 8
-        || bytes[8..10] != FILE_PACKET_TYPE.to_be_bytes()
-        || bytes[10..14] != [0x01, 0x00, 0x00, FILE_PACKET_TYPE as u8]
-        || node_len != bytes.len() - 18
-    {
-        bail!("invalid Xiaomi DistributedFile Packet::FromFile envelope");
-    }
-    let mut offset = 18usize;
-    let packet_id = parse_tlv_u32(bytes, &mut offset, 0)?;
-    if parse_tlv_u32(bytes, &mut offset, 1)? != FILE_PACKET_SECURITY_ENABLED {
-        bail!("invalid Xiaomi DistributedFile security marker");
-    }
-    if bytes.get(offset..offset + 4) != Some(&[0x01, 0x01, 0, 2][..]) {
-        bail!("invalid Xiaomi DistributedFile payload choice");
-    }
-    let choice_len = usize::try_from(u32::from_be_bytes(
-        bytes
-            .get(offset + 4..offset + 8)
-            .context("truncated Xiaomi DistributedFile choice length")?
-            .try_into()
-            .unwrap(),
-    ))?;
-    if choice_len != bytes.len().saturating_sub(offset + 8) {
-        bail!("invalid Xiaomi DistributedFile choice length");
-    }
-    offset += 8;
-    if bytes.get(offset..offset + 6) != Some(&[0, 0, 0x01, 0, 0, 0][..]) {
-        bail!("invalid Xiaomi DistributedFile choice alternative");
-    }
-    offset += 6;
-    let fields_len = usize::try_from(u32::from_be_bytes(
-        bytes
-            .get(offset..offset + 4)
-            .context("truncated Xiaomi DistributedFile fields length")?
-            .try_into()
-            .unwrap(),
-    ))?;
-    offset += 4;
-    if fields_len != bytes.len().saturating_sub(offset) {
-        bail!("invalid Xiaomi DistributedFile fields length");
-    }
-    let raw_content_len = parse_tlv_u64(bytes, &mut offset, 0)?;
+    let fields = decode_file_packet_fields(bytes, 1024)?;
+    let raw_content_len = fields.raw_content_len;
     let content_len = if raw_content_len == u64::MAX || raw_content_len == 0 {
         None
     } else {
         usize::try_from(raw_content_len).ok()
     };
-    let content_type = String::from_utf8(parse_tlv_bytes(bytes, &mut offset, 1, 255)?.to_vec())
-        .unwrap_or_default();
-    let file_name = String::from_utf8(parse_tlv_bytes(bytes, &mut offset, 2, 1024)?.to_vec())
-        .unwrap_or_default();
-    let tag = String::from_utf8(parse_tlv_bytes(bytes, &mut offset, 3, 1024)?.to_vec())
-        .unwrap_or_default();
-    if offset != bytes.len() {
-        bail!("invalid Xiaomi DistributedFile trailing file metadata");
-    }
+    // 保留远程索引的历史兼容规则：非法 UTF-8 文本按缺失字段解释。
+    let content_type = String::from_utf8(fields.content_type.to_vec()).unwrap_or_default();
+    let file_name = String::from_utf8(fields.file_name.to_vec()).unwrap_or_default();
+    let tag = String::from_utf8(fields.tag.to_vec()).unwrap_or_default();
     Ok(ReceivedDistributedFileMetadata {
-        packet_id,
+        packet_id: fields.packet_id,
         content_len,
         content_type,
         file_name,

@@ -101,12 +101,7 @@ fn feed_video_frame_to_player(
         if !player.write_video_frame(annex_b, is_keyframe) {
             info!(%source_ip, "Mirror video window closed by user; stopping RTSP stream for device");
             stop_flag.store(true, Ordering::Release);
-            if let Some(host) = context.handles() {
-                let destroy = crate::services::mirror::protocol::MirrorCastMessage::ScreenAction(
-                    crate::services::mirror::protocol::ProtoScreenAction::destroy_screen(0),
-                );
-                host.mirror_cast.queue_message_for(source_ip, &destroy);
-            }
+            // 统一由接收循环退出路径按媒体代次关闭对应屏幕。
         }
     }
 }
@@ -180,6 +175,7 @@ pub(super) fn run_rtsp_sink_loop(
     video_window_enabled: bool,
     auth_params: Option<crate::services::mirror::protocol::MiPlayCallKey>,
     context: Arc<MirrorSessionContext>,
+    media_ticket: Option<&super::operation::MediaTicket>,
 ) {
     let mut deframer = RtspStreamDeframer::new();
     let udp_pair: Option<(UdpSocket, Option<UdpSocket>, u16)> = None;
@@ -196,6 +192,9 @@ pub(super) fn run_rtsp_sink_loop(
             .map(|a| a.port())
             .unwrap_or(DEFAULT_MIRROR_RTSP_PORT),
     );
+    let has_signaled_auth = auth_params
+        .as_ref()
+        .is_some_and(|params| !params.auth_key.is_empty());
     rtsp.set_auth_params(auth_params);
     let mut ts_demux = MpegTsDemuxer::new();
     let mut reorder = RtpReorderBuffer::new();
@@ -215,8 +214,16 @@ pub(super) fn run_rtsp_sink_loop(
         .checked_sub(Duration::from_secs(5))
         .unwrap_or_else(std::time::Instant::now);
 
-    info!(%source_ip, ?transport_mode, "MiPlay WFD RTSP sink worker started");
-    while !stop_flag.load(Ordering::Acquire) {
+    let connecting = std::time::Instant::now();
+    let mut played = false;
+    info!(screen_id=?media_ticket.and_then(|t|t.screen()).map(|s|s.screen_id), ?transport_mode, "投屏 RTSP 接收线程启动");
+    while !stop_flag.load(Ordering::Acquire)
+        && media_ticket.is_none_or(super::operation::MediaTicket::is_current)
+    {
+        if !played && connecting.elapsed() > Duration::from_secs(25) {
+            warn!("投屏 RTSP 协商超时");
+            break;
+        }
         if let Some(player) = video_player.as_ref() {
             if !player.is_alive() {
                 info!(%source_ip, "Mirror sub-window closed; stopping RTSP stream");
@@ -332,13 +339,23 @@ pub(super) fn run_rtsp_sink_loop(
                         Ok(Some(RtspStreamFrame::Message(msg))) => {
                             info!(
                                 start_line = %msg.start_line,
-                                body = %msg.body.trim(),
+                                body_len = msg.body.len(),
                                 "RTSP message received"
                             );
                             match rtsp.handle_message(&msg) {
                                 Ok(replies) => {
                                     *rtsp_phase.write().unwrap() = Some(rtsp.phase());
-                                    *negotiated.write().unwrap() = Some(rtsp.negotiated().clone());
+                                    played |= rtsp.phase() == RtspPhase::Playing;
+                                    if rtsp.phase() != RtspPhase::Teardown {
+                                        if let Some(ticket) = media_ticket {
+                                            ticket.report_rtsp(rtsp.phase());
+                                        }
+                                    }
+                                    let mut stats_params = rtsp.negotiated().clone();
+                                    // 统计快照不持有实际解密所需的密钥或 IV。
+                                    stats_params.aes_key = None;
+                                    stats_params.aes_iv = None;
+                                    *negotiated.write().unwrap() = Some(stats_params);
                                     ts_demux.set_default_video_codec(rtsp.negotiated().video_codec);
                                     let neg_audio_codec = if rtsp
                                         .negotiated()
@@ -362,10 +379,9 @@ pub(super) fn run_rtsp_sink_loop(
                                         }
                                     }
                                     for pkt in replies {
-                                        info!(
-                                            reply = %String::from_utf8_lossy(&pkt).trim(),
-                                            "RTSP message sent"
-                                        );
+                                        // 鉴权头及媒体参数可能携带敏感材料，只记录消息首行。
+                                        let reply = String::from_utf8_lossy(&pkt);
+                                        info!(reply = %reply.lines().next().unwrap_or_default(), "RTSP message sent");
                                         if let Err(err) = stream.write_all(&pkt) {
                                             warn!(?err, "RTSP socket write failed");
                                             stop_flag.store(true, Ordering::Release);
@@ -400,7 +416,9 @@ pub(super) fn run_rtsp_sink_loop(
                                     }
                                 }
                                 Err(err) => {
-                                    warn!(?err, "RTSP handshake error");
+                                    warn!(?err, phase = ?rtsp.phase(), status = ?msg.status_code(), has_signaled_auth,
+                                        has_standard_challenge = msg.header("WWW-Authenticate").is_some(),
+                                        "RTSP handshake error");
                                     stop_flag.store(true, Ordering::Release);
                                     break;
                                 }
@@ -463,6 +481,8 @@ pub(super) fn run_rtsp_sink_loop(
     }
     *rtsp_phase.write().unwrap() = Some(RtspPhase::Teardown);
     streaming.store(false, Ordering::Release);
-    crate::services::mirror::wgpu_window::notify_mirror_window_closed(&context, &source_ip);
+    crate::services::mirror::wgpu_window::notify_mirror_window_closed(
+        &context, &source_ip, &stop_flag,
+    );
     info!(%source_ip, "MiPlay WFD RTSP sink worker stopped");
 }

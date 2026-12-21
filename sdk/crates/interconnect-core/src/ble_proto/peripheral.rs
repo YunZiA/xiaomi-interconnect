@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-use crate::driver_api::ble_constants::*;
+use crate::wire::ble_constants::*;
 
 const FCC0: u128 = XIAOMI_BLE_SERVICE_UUID_FCC0.as_u128();
 const FDAA: u128 = XIAOMI_BLE_SERVICE_UUID.as_u128();

@@ -17,8 +17,9 @@ use crate::{
     driver_api::{BleEndpoint, GattNotifications, StopToken},
     identity::{cert_enrol::DeviceIdentity, x509::VerifiedXiaomiPeer},
     message_center::{TopicEnvelope, TopicRegistry, TopicRouteContext},
-    netbus::{ble_session::{message_center_request, BlePhysicalBootstrap}, peer::{PeerIdentity, ShortDeviceId}},
-    sdk::{AuthenticatedTrust, ChannelDirection, MediumKind, PeerMetadata},
+    netbus::peer::{PeerIdentity, ShortDeviceId},
+    session::ble_business::{message_center_request, BlePhysicalBootstrap},
+    domain::{channel::{AuthenticatedTrust, ChannelDirection, MediumKind}, metadata::PeerMetadata},
     transport::p2p::P2pPolicy,
     wire::{
         logical_channel::{decode_protocol_logical_frame, encode_connected_module_payload_v2,
@@ -49,7 +50,7 @@ async fn cancellable_step<T>(stop: &StopToken, timeout: Duration, operation: &'s
     loop {
         stop.check()?;
         let remaining = deadline.saturating_duration_since(Instant::now());
-        ensure!(!remaining.is_zero(), "{operation}超时");
+        ensure!(!remaining.is_zero(), std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{operation}超时")));
         tokio::select! {
             biased;
             result = &mut future => return result,
@@ -129,7 +130,7 @@ impl AuthenticatedBle {
     /// 每轮消费同一 GATT 连接的通知、注册 Topic 回复、主动发布及保活。
     /// 业务回调不会直接获得链路，外部运行代次或信任检查失败后立即结束线路。
     pub async fn poll_with_topics(&mut self, local_info: &TrustedDeviceInfoFrame, topics: &TopicRegistry,
-        publications: Vec<TopicEnvelope>, active: impl Fn() -> bool) -> Result<Option<PeerMetadata>> {
+        publications: Vec<crate::sdk::ClaimedDelivery<TopicEnvelope>>, active: impl Fn() -> bool) -> Result<Option<PeerMetadata>> {
         let bound_stop = self.stop.clone();
         let stop = &bound_stop;
         stop.check()?;
@@ -150,8 +151,12 @@ impl AuthenticatedBle {
         }
         let peer = self.peer_identity().context("BLE 已认证身份缺少路由键")?;
         for publication in publications {
-            if !active() || !topics.is_enabled(&publication.key) { continue; }
-            self.send_topic(&publication, &peer, local_info, stop).await?;
+            if !active() || !topics.is_enabled(&publication.payload().key) { continue; }
+            let connection = &*self;
+            let peer = &peer;
+            publication.submit_async(|publication| async move {
+                connection.send_topic(&publication, peer, local_info, stop).await
+            }).await?;
         }
         let Some(packet) = self.transport.receive(RECEIVE_WAIT, stop).await? else { return Ok(None); };
         ensure!(active(), "BLE 已认证线路失效");
@@ -203,7 +208,13 @@ impl AuthenticatedBle {
                                     ensure!(active(), "BLE 已认证线路失效");
                                     match reply {
                                         BleModuleReply::Networking(body) => self.send_module(PayloadModule::Networking, &body, stop).await?,
-                                        BleModuleReply::Topic(reply) if topics.is_enabled(&reply.key) => self.send_topic(&reply, &peer, local_info, stop).await?,
+                                        BleModuleReply::Topic(reply) if topics.is_enabled(&reply.payload().key) => {
+                                            let endpoint = &self;
+                                            let peer = &peer;
+                                            reply.submit_async(|envelope| async move {
+                                                endpoint.send_topic(&envelope, peer, local_info, stop).await
+                                            }).await?
+                                        },
                                         BleModuleReply::Topic(_) => {}
                                     }
                                 }
@@ -243,9 +254,16 @@ impl AuthenticatedBle {
 pub async fn connect_authenticated_ble(manager: &BleSessionManager, endpoint: BleEndpoint, identity: &DeviceIdentity,
     local_info: &TrustedDeviceInfoFrame, stores: &mut IdentityStores, p2p: &P2pPolicy, stop: &StopToken,
     expected: Option<ShortDeviceId>, timeout: Duration) -> Result<AuthenticatedBle> {
+    connect_authenticated_ble_tracked(manager, endpoint, identity, local_info, stores, p2p, stop, expected, timeout, &|| {}).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn connect_authenticated_ble_tracked(manager: &BleSessionManager, endpoint: BleEndpoint, identity: &DeviceIdentity,
+    local_info: &TrustedDeviceInfoFrame, stores: &mut IdentityStores, p2p: &P2pPolicy, stop: &StopToken,
+    expected: Option<ShortDeviceId>, timeout: Duration, authenticating: &impl Fn()) -> Result<AuthenticatedBle> {
     stop.check()?;
     ensure!(local_info.origin_account_id.is_empty() || local_info.origin_account_id == identity.uid, "本机 BLE 属性与证书账号不一致");
-    ensure!(!timeout.is_zero(), "BLE 认证超时");
+    ensure!(!timeout.is_zero(), std::io::Error::new(std::io::ErrorKind::TimedOut, "BLE 认证超时"));
     let deadline = Instant::now() + timeout;
     let guard = cancellable_step(stop, timeout, "BLE 设备序列锁等待", manager.acquire_endpoint(&endpoint)).await?;
     stop.check()?;
@@ -254,20 +272,20 @@ pub async fn connect_authenticated_ble(manager: &BleSessionManager, endpoint: Bl
     let connected = if quick.is_some() {
         let quick_deadline = deadline.min(Instant::now() + Duration::from_secs(8));
         match connect_attempt(manager, endpoint.clone(), identity, local_info, stores, p2p, stop,
-            quick, expected, expected_did.as_deref(), quick_deadline).await {
+            quick, expected, expected_did.as_deref(), quick_deadline, authenticating).await {
             Ok(connected) => connected,
             Err(error) => {
                 stop.check()?;
                 if crate::ble_proto::is_gatt_peer_disconnected(&error) { return Err(error); }
                 ensure!(manager.is_active(), "BLE 运行代次已结束");
-                tracing::debug!(%error, "BLE 快连未完成，重新建立物理链路执行证书认证");
+                tracing::warn!(%error, "BLE 快连未完成，重新建立物理链路执行证书认证");
                 connect_attempt(manager, endpoint, identity, local_info, stores, p2p, stop,
-                    None, expected, expected_did.as_deref(), deadline).await?
+                    None, expected, expected_did.as_deref(), deadline, authenticating).await?
             }
         }
     } else {
         connect_attempt(manager, endpoint, identity, local_info, stores, p2p, stop,
-            None, expected, expected_did.as_deref(), deadline).await?
+            None, expected, expected_did.as_deref(), deadline, authenticating).await?
     };
     stop.check()?;
     let now = Instant::now();
@@ -279,12 +297,14 @@ pub async fn connect_authenticated_ble(manager: &BleSessionManager, endpoint: Bl
 async fn connect_attempt(manager: &BleSessionManager, endpoint: BleEndpoint, identity: &DeviceIdentity,
     local_info: &TrustedDeviceInfoFrame, stores: &mut IdentityStores, p2p: &P2pPolicy, stop: &StopToken,
     mut quick: Option<OutboundQuick>, expected: Option<ShortDeviceId>, expected_did: Option<&str>, deadline: Instant,
+    authenticating: &impl Fn(),
 ) -> Result<(BleTransport, RouteMaterial)> {
     let remaining = || deadline.saturating_duration_since(Instant::now());
     stop.check()?;
-    ensure!(!remaining().is_zero(), "BLE 认证超时");
+    ensure!(!remaining().is_zero(), std::io::Error::new(std::io::ErrorKind::TimedOut, "BLE 认证超时"));
     let admitted = || !stop.is_stopped();
     let client = cancellable_step(stop, remaining(), "BLE 物理连接", manager.connect_endpoint(endpoint, &admitted)).await?;
+    authenticating();
     let notifications = match cancellable_step(stop, remaining(), "BLE 通知订阅", client.subscribe_notifications()).await {
         Ok(stream) => stream,
         Err(error) => { client.invalidate_link(); return Err(error); }
@@ -305,8 +325,8 @@ async fn connect_attempt(manager: &BleSessionManager, endpoint: BleEndpoint, ide
     transport.send(&bootstrap.sync_packet()?, stop, remaining()).await?;
     let mut physical_confirmed = false;
     loop {
-        ensure!(!remaining().is_zero(), "BLE 认证超时");
-        let packet = transport.receive(remaining(), stop).await?.context("BLE 认证超时")?;
+        ensure!(!remaining().is_zero(), std::io::Error::new(std::io::ErrorKind::TimedOut, "BLE 认证超时"));
+        let packet = transport.receive(remaining(), stop).await?.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "BLE 认证超时"))?;
         let packet = decode_trans_packet(&packet)?;
         let frames = match packet.data_type {
             TRANS_DATA_TYPE_PHYSICAL_PROTOCOL => {
@@ -339,11 +359,25 @@ async fn connect_attempt(manager: &BleSessionManager, endpoint: BleEndpoint, ide
             if let Some(candidate) = quick.as_mut() {
                 match candidate.handle(&auth, &logical, &identity.uid)? {
                     QuickProgress::AwaitingResponse => {}
-                    QuickProgress::Rejected(peer_id) => {
+                    QuickProgress::Rejected {
+                        peer_id,
+                        embedded_auth,
+                    } => {
                         quick = None;
                         auth.peer_id = Some(peer_id);
                         let first = auth.handshake.start()?;
+                        auth.client_auth_payloads = auth.client_auth_payloads.saturating_add(1);
                         transport.send(&auth.encode_auth_payload(&first)?, stop, remaining()).await?;
+                        if let Some(auth_frame) = embedded_auth {
+                            let mut outgoing = Vec::new();
+                            auth.handle_auth_with_sender(auth_frame, &mut |packet| {
+                                outgoing.push(packet.to_vec());
+                                Ok(())
+                            })?;
+                            for packet in outgoing {
+                                transport.send(&packet, stop, remaining()).await?;
+                            }
+                        }
                     }
                     QuickProgress::Connected(peer_id) => {
                         let candidate = quick.take().expect("快速认证候选已校验");

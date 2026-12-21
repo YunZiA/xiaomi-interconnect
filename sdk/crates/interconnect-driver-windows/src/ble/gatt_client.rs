@@ -5,12 +5,11 @@
 //! - BlueZ 的通知是 D-Bus 流，WinRT 是 `ValueChanged` 事件 + CCCD 写入；
 //! - WinRT 需要 `GattSession.MaintainConnection` 才能让链路在空闲时保持。
 
-use anyhow::{bail, Context, Result};
-use std::sync::Mutex;
+use anyhow::{Context, Result, bail};
+use std::sync::{Mutex, MutexGuard};
 
 use tokio::sync::mpsc;
 use tracing::{debug, info};
-use windows::core::{Ref, GUID};
 use windows::Devices::Bluetooth::GenericAttributeProfile::{
     GattCharacteristic, GattClientCharacteristicConfigurationDescriptorValue,
     GattCommunicationStatus, GattDeviceService, GattSession, GattValueChangedEventArgs,
@@ -18,13 +17,14 @@ use windows::Devices::Bluetooth::GenericAttributeProfile::{
 };
 use windows::Devices::Bluetooth::{BluetoothCacheMode, BluetoothLEDevice};
 use windows::Foundation::TypedEventHandler;
+use windows::core::{GUID, Ref};
 
-use interconnect_core::driver_api::{BoxFuture, GattLink};
-use interconnect_core::driver_api::GattNotifications;
 use super::adapter::Adapter;
-use interconnect_core::driver_api::BleAddress as Address;
-use interconnect_core::driver_api::ble_constants::{XIAOMI_BLE_SERVICE_UUID, XIAOMI_BLE_SERVICE_UUID_FCC0};
 use super::winrt;
+use interconnect_core::driver_api::BleAddress as Address;
+use interconnect_core::driver_api::GattClientProfile;
+use interconnect_core::driver_api::GattNotifications;
+use interconnect_core::driver_api::{BoxFuture, GattLink};
 
 /// 一个已定位到 Xiaomi 主写/通知特征的 WinRT 连接。
 pub struct Link {
@@ -40,12 +40,13 @@ pub struct Link {
 }
 
 impl Link {
-    /// 打开至指定蓝牙地址的 WinRT BLE 设备连接，定位 `0xFCC0`（优先）或 `0xFDAA` 的写与通知特征并保持连接租约。
+    /// 打开指定蓝牙地址，按调用方特征组优先级定位写与通知特征并持有连接租约。
     pub async fn open(
         adapter: &Adapter,
         addr: Address,
         can_connect: &(dyn Fn() -> bool + Send + Sync),
-    ) -> Result<(Self, Address, bool)> {
+        profiles: &[GattClientProfile],
+    ) -> Result<(Self, Address, usize)> {
         if !can_connect() {
             bail!("BLE peer admission expired before opening WinRT device");
         }
@@ -54,32 +55,20 @@ impl Link {
             bail!("BLE peer admission expired before GATT discovery");
         }
 
-        let mut is_fdaa = false;
-        let pair = match Self::discover(device.device()).await {
-            Ok(Some((chars, fdaa))) => {
-                is_fdaa = fdaa;
-                Some(chars)
-            }
-            Ok(None) => None,
-            Err(err) => {
-                return Err(err).context("discover Xiaomi GATT characteristics");
-            }
-        };
-
-        let (primary, notify) = match pair {
-            Some(pair) => pair,
-            None => {
-                // 句柄可能指向一个已经断开的旧连接，丢掉它下次重开。
-                return Err(anyhow::anyhow!("Xiaomi GATT service not found on {addr}"));
-            }
-        };
+        let ((primary, notify), profile_index) = Self::discover(device.device(), profiles)
+            .await?
+            .context("未找到完整 GATT 特征组")?;
 
         if !can_connect() {
             bail!("BLE peer admission expired during GATT discovery");
         }
         let session = match device.device().BluetoothDeviceId() {
             Ok(id) => match GattSession::FromDeviceIdAsync(&id) {
-                Ok(op) => match op.join() {
+                Ok(op) => match winrt::wait_operation(op, |op| {
+                    let _ = op.Cancel();
+                })
+                .await
+                {
                     Ok(session) => Some(session),
                     Err(err) => {
                         debug!(%addr, ?err, "GattSession unavailable, MTU falls back to default");
@@ -110,7 +99,7 @@ impl Link {
 
         info!(
             %addr,
-            is_fdaa,
+            profile_index,
             max_write,
             "Located Xiaomi GATT characteristics over WinRT"
         );
@@ -125,35 +114,26 @@ impl Link {
                 handler_token: Mutex::new(None),
             },
             addr,
-            is_fdaa,
+            profile_index,
         ))
     }
 
-    /// 依次尝试 0xFCC0（HyperOS 4）与 0xFDAA（MIUI），返回 `(写, 通知, 是否 FDAA)`。
+    /// 依次尝试调用方声明的候选特征组，只有写与通知均存在才接受。
     async fn discover(
         device: &BluetoothLEDevice,
-    ) -> Result<Option<((GattCharacteristic, GattCharacteristic), bool)>> {
-        let fcc0 = GUID::from_u128(XIAOMI_BLE_SERVICE_UUID_FCC0.as_u128());
-        if let Some(pair) = Self::find_pair(
-            device,
-            fcc0,
-            winrt::FCC0_WRITE_CHAR,
-            winrt::FCC0_NOTIFY_CHAR,
-        )
-        .await?
-        {
-            return Ok(Some((pair, false)));
-        }
-        let fdaa = GUID::from_u128(XIAOMI_BLE_SERVICE_UUID.as_u128());
-        if let Some(pair) = Self::find_pair(
-            device,
-            fdaa,
-            winrt::FDAA_WRITE_CHAR,
-            winrt::FDAA_NOTIFY_CHAR,
-        )
-        .await?
-        {
-            return Ok(Some((pair, true)));
+        profiles: &[GattClientProfile],
+    ) -> Result<Option<((GattCharacteristic, GattCharacteristic), usize)>> {
+        for (index, profile) in profiles.iter().enumerate() {
+            if let Some(pair) = Self::find_pair(
+                device,
+                GUID::from_u128(profile.service_uuid.as_u128()),
+                GUID::from_u128(profile.write_uuid.as_u128()),
+                GUID::from_u128(profile.notify_uuid.as_u128()),
+            )
+            .await?
+            {
+                return Ok(Some((pair, index)));
+            }
         }
         Ok(None)
     }
@@ -164,18 +144,24 @@ impl Link {
         write_uuid: GUID,
         notify_uuid: GUID,
     ) -> Result<Option<(GattCharacteristic, GattCharacteristic)>> {
-        // WinRT 的 `IVectorView` 不是 `Send`，必须在 await 前把它丢掉。
+        crate::com::ensure_com_initialized();
+        // WinRT 的 `IVectorView` 不是 `Send`，只在当前轮询内取出服务对象。
         // Uncached 强制重新枚举：链路掉线后 WinRT 缓存的特征对象会失效
         // （写入报「对象已关闭」），Cached 模式会把失效对象原样返回。
         let service = {
-            let result = device
-                .GetGattServicesForUuidWithCacheModeAsync(
-                    service_uuid,
-                    BluetoothCacheMode::Uncached,
-                )
-                .context("GetGattServicesForUuidAsync failed")?
-                .join()
-                .context("GATT service discovery failed")?;
+            let result = winrt::wait_operation(
+                device
+                    .GetGattServicesForUuidWithCacheModeAsync(
+                        service_uuid,
+                        BluetoothCacheMode::Uncached,
+                    )
+                    .context("GetGattServicesForUuidAsync failed")?,
+                |op| {
+                    let _ = op.Cancel();
+                },
+            )
+            .await
+            .context("GATT service discovery failed")?;
             if result
                 .Status()
                 .unwrap_or(GattCommunicationStatus::Unreachable)
@@ -205,11 +191,17 @@ impl Link {
         service: &GattDeviceService,
         uuid: GUID,
     ) -> Result<Option<GattCharacteristic>> {
-        let result = service
-            .GetCharacteristicsForUuidAsync(uuid)
-            .context("GetCharacteristicsForUuidAsync failed")?
-            .join()
-            .context("GATT characteristic discovery failed")?;
+        crate::com::ensure_com_initialized();
+        let result = winrt::wait_operation(
+            service
+                .GetCharacteristicsForUuidAsync(uuid)
+                .context("GetCharacteristicsForUuidAsync failed")?,
+            |op| {
+                let _ = op.Cancel();
+            },
+        )
+        .await
+        .context("GATT characteristic discovery failed")?;
         if result
             .Status()
             .unwrap_or(GattCommunicationStatus::Unreachable)
@@ -232,17 +224,20 @@ impl Link {
 }
 
 impl GattLink for Link {
-    /// 0x55AA 帧头的 8 字节开销要扣掉，避免 ATT 层再分片。
-    fn frame_payload_capacity(&self, requested: usize) -> usize {
-        requested.min(self.max_write.saturating_sub(8)).max(1)
+    /// WinRT 单次写入上限包含上层帧封装开销。
+    fn frame_payload_capacity(&self, requested: usize, overhead: usize) -> usize {
+        requested
+            .min(self.max_write.saturating_sub(overhead))
+            .max(1)
     }
 
-    /// 0xFDAA 是裸字节流（3 字节总长头 +  stuffing），按 ATT 上限切即可。
+    /// 无额外帧封装时按原生写入上限切分。
     fn fragment_capacity(&self, requested: usize) -> usize {
         requested.min(self.max_write).max(1)
     }
 
     fn invalidate(&self) {
+        crate::com::ensure_com_initialized();
         if let Some(session) = &self.session {
             let _ = session.SetMaintainConnection(false);
             let _ = session.Close();
@@ -250,87 +245,130 @@ impl GattLink for Link {
         self.device.invalidate();
     }
 
-    fn write_fragment<'a>(&'a self, chunk: &'a [u8], with_response: bool) -> BoxFuture<'a, Result<()>> {
+    fn write_fragment<'a>(
+        &'a self,
+        chunk: &'a [u8],
+        with_response: bool,
+    ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-        let buffer = winrt::vec_to_buffer(chunk)?;
-        let option = if with_response {
-            GattWriteOption::WriteWithResponse
-        } else {
-            GattWriteOption::WriteWithoutResponse
-        };
-        let status = self
-            .primary
-            .WriteValueWithOptionAsync(&buffer, option)
-            .context("WriteValueWithOptionAsync failed")?
-            .join()
+            crate::com::ensure_com_initialized();
+            let option = if with_response {
+                GattWriteOption::WriteWithResponse
+            } else {
+                GattWriteOption::WriteWithoutResponse
+            };
+            let operation = {
+                let buffer = winrt::vec_to_buffer(chunk)?;
+                self.primary
+                    .WriteValueWithOptionAsync(&buffer, option)
+                    .context("WriteValueWithOptionAsync failed")?
+            };
+            let status = winrt::wait_operation(operation, |op| {
+                let _ = op.Cancel();
+            })
+            .await
             .context("GATT write did not complete")?;
-        if status != GattCommunicationStatus::Success {
-            bail!("GATT write failed (status {status:?})");
-        }
-        Ok(())
+            if status != GattCommunicationStatus::Success {
+                bail!("GATT write failed (status {status:?})");
+            }
+            Ok(())
         })
     }
 
     /// 订阅通知特征：先挂 `ValueChanged` 事件，再写 CCCD 开启 Notify。
     fn subscribe(&self) -> BoxFuture<'_, Result<GattNotifications>> {
         Box::pin(async move {
-        {
-            let guard = self.handler_token.lock().unwrap();
-            if guard.is_some() {
-                bail!("already subscribed to GATT notifications");
-            }
-        }
-        let (tx, rx) = mpsc::channel(64);
-        let token = match self.notify.ValueChanged(&TypedEventHandler::new(
-            move |_sender, args: Ref<GattValueChangedEventArgs>| {
-                if let Some(args) = args.as_ref() {
-                    if let Ok(buffer) = args.CharacteristicValue() {
-                        if let Ok(bytes) = winrt::buffer_to_vec(&buffer) {
-                            let _ = tx.try_send(bytes);
-                        }
-                    }
+            crate::com::ensure_com_initialized();
+            let (tx, rx) = mpsc::channel(64);
+            let token = {
+                let mut guard = self.handler_token.lock().unwrap();
+                if guard.is_some() {
+                    bail!("already subscribed to GATT notifications");
                 }
-                Ok(())
-            },
-        )) {
-            Ok(token) => token,
-            Err(err) => {
-                self.invalidate();
-                return Err(err).context("GattCharacteristic::ValueChanged failed");
-            }
-        };
+                let token = match self.notify.ValueChanged(&TypedEventHandler::new(
+                    move |_sender, args: Ref<GattValueChangedEventArgs>| {
+                        if let Some(args) = args.as_ref() {
+                            if let Ok(buffer) = args.CharacteristicValue() {
+                                if let Ok(bytes) = winrt::buffer_to_vec(&buffer) {
+                                    let _ = tx.try_send(bytes);
+                                }
+                            }
+                        }
+                        Ok(())
+                    },
+                )) {
+                    Ok(token) => token,
+                    Err(err) => {
+                        self.invalidate();
+                        return Err(err).context("GattCharacteristic::ValueChanged failed");
+                    }
+                };
+                // 注册与占有事件令牌是一个同步操作，异步 CCCD 等待期间禁止重复订阅。
+                *guard = Some(token);
+                token
+            };
 
-        let result = (|| -> Result<()> {
-            let result = self
-                .notify
-                .WriteClientCharacteristicConfigurationDescriptorWithResultAsync(
-                    GattClientCharacteristicConfigurationDescriptorValue::Notify,
-                )
-                .context("WriteClientCharacteristicConfigurationDescriptor failed")?
-                .join()
-                .context("CCCD write did not complete")?;
+            let mut pending = PendingSubscription {
+                link: self,
+                token: Some(token),
+            };
+            let result = winrt::wait_operation(
+                self.notify
+                    .WriteClientCharacteristicConfigurationDescriptorWithResultAsync(
+                        GattClientCharacteristicConfigurationDescriptorValue::Notify,
+                    )
+                    .context("WriteClientCharacteristicConfigurationDescriptor failed")?,
+                |op| {
+                    let _ = op.Cancel();
+                },
+            )
+            .await
+            .context("CCCD write did not complete")?;
             let status = result
                 .Status()
                 .context("reading CCCD write status failed")?;
             if status != GattCommunicationStatus::Success {
                 bail!("phone rejected GATT notification subscription (status {status:?})");
             }
-            Ok(())
-        })();
-        if let Err(err) = result {
-            let _ = self.notify.RemoveValueChanged(token);
-            self.invalidate();
-            return Err(err);
-        }
-        *self.handler_token.lock().unwrap() = Some(token);
-        Ok(GattNotifications::new(rx, None))
+            pending.token = None;
+            Ok(GattNotifications::new(rx, None))
         })
+    }
+}
+
+/// CCCD 写入尚未确认时持有事件注册的临时租约；错误或任务取消都会撤销订阅并关闭旧连接。
+struct PendingSubscription<'a> {
+    link: &'a Link,
+    token: Option<i64>,
+}
+
+/// 清理事件注册时，即使令牌锁已中毒，也必须继续撤销原生回调与连接租约。
+fn cleanup_handler_token(token: &Mutex<Option<i64>>) -> MutexGuard<'_, Option<i64>> {
+    token
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Drop for PendingSubscription<'_> {
+    fn drop(&mut self) {
+        let Some(token) = self.token.take() else {
+            return;
+        };
+        crate::com::ensure_com_initialized();
+        let mut current = cleanup_handler_token(&self.link.handler_token);
+        if *current == Some(token) {
+            let _ = self.link.notify.RemoveValueChanged(token);
+            *current = None;
+        }
+        drop(current);
+        self.link.invalidate();
     }
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
-        if let Some(token) = self.handler_token.lock().unwrap().take() {
+        crate::com::ensure_com_initialized();
+        if let Some(token) = cleanup_handler_token(&self.handler_token).take() {
             let _ = self.notify.RemoveValueChanged(token);
         }
         // 每次释放都解除保活并清理所属设备 lease。手机不响应复用旧 GATT
@@ -340,5 +378,22 @@ impl Drop for Link {
             let _ = session.Close();
         }
         self.device.invalidate();
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_handler_token_remains_available_for_cleanup() {
+        let token = Mutex::new(Some(42));
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = token.lock().unwrap();
+            panic!("测试令牌锁中毒");
+        });
+        assert!(token.is_poisoned());
+        assert_eq!(cleanup_handler_token(&token).take(), Some(42));
+        assert_eq!(*cleanup_handler_token(&token), None);
     }
 }

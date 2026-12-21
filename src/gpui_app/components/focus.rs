@@ -24,10 +24,15 @@ pub fn bind_keys(cx: &mut App) {
 /// 子元素 `tab_index` 仅在组内有效，各表单无需协调全局编号。
 pub trait FocusScopeExt: Sized {
     fn focus_scope<T: 'static>(self, group_index: isize, cx: &mut Context<T>) -> Self;
+    fn focus_scope_with_context<T: 'static>(self, group_index: isize, context: &str, cx: &mut Context<T>) -> Self;
 }
 
 impl FocusScopeExt for Stateful<Div> {
     fn focus_scope<T: 'static>(self, group_index: isize, cx: &mut Context<T>) -> Self {
+        self.focus_scope_with_context(group_index, "", cx)
+    }
+
+    fn focus_scope_with_context<T: 'static>(self, group_index: isize, context: &str, cx: &mut Context<T>) -> Self {
         // 移动焦点后主动通知所属视图刷新，以便条件焦点样式（如登录框边框）同步重绘；
         // GPUI 虽会在焦点变化时重绘，但不会自动重新执行 `render`。
         let next = cx.listener(
@@ -43,7 +48,8 @@ impl FocusScopeExt for Stateful<Div> {
             },
         );
 
-        self.key_context("FocusScope")
+        // GPUI 同一元素的 key_context 会互相覆盖，因而必须一次设置完整上下文。
+        self.key_context(format!("FocusScope {context}").as_str())
             .tab_index(group_index)
             .tab_group()
             .tab_stop(false)

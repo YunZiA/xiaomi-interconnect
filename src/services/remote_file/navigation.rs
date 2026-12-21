@@ -3,10 +3,8 @@
 use super::*;
 
 impl RemoteFileService {
-    /// 列出指定设备、指定远端路径下的文件与子目录（多引擎互补 + 级联兜底）：
-    /// 1. **优先引擎一B (`MiDfsSmb`)**：若已挂载到本地 GVFS/UNC 路径或已有 `SambaUserInfo`，直接实时读取手机目录；
-    /// 2. **次选引擎二 (`MirrorContentResolver`)**：若探测到开启了 `65538` 通道，查询远程 `ExternalStorageProvider`；
-    /// 3. **次选引擎一A (`MilinkDistributedRpc`)**：从已同步的 MediaStore SQLite / `queryTypeDb` 索引树中即时合成目录项（零等待），并补齐标准 Android 常用根目录（`DCIM`, `Download`, `Pictures`, `Movies`, `Music`, `Documents`, `MIUI`）；
+    /// 先从挂载目录或 SMB 读取，再按需从 MediaStore 索引和常用根目录合成结果。
+    /// 缓存和预设目录不能作为妙享远程内容服务的可用性证据。
     pub fn list_directory(
         &self,
         raw_device_id: &str,
@@ -90,8 +88,6 @@ impl RemoteFileService {
         }
 
         // 3. 根目录默认常用文件夹兜底
-
-        // 4. 根目录默认常用文件夹兜底
         if norm_dir == "/sdcard" {
             for std_folder in [
                 "DCIM",

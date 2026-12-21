@@ -1,7 +1,7 @@
 //! 显式绑定到单个 [`Runtime`] 实例的剪贴板监听与转发状态操作。
 
 use super::sync::inferred_clipboard_file_mime;
-use super::RecentXiaomiClipboardEvent;
+use super::clipboard_delivery::ClipboardDeliveryBook;
 use super::Runtime;
 use crate::host::clipboard::ClipboardMonitor;
 use crate::host::storage::ClipboardRecord;
@@ -20,6 +20,38 @@ pub const REMOTE_CLIPBOARD_RESTORE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// 对齐 macOS `dist_clipboard`：本机处于锁屏状态时暂存远端剪贴板事件的有界队列容量。
 pub const MAX_SCREEN_LOCK_PENDING_ITEMS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ClipboardSinkState {
+    Pending,
+    Applied,
+    Persisted,
+    MemoryOnly,
+    Failed,
+}
+
+/// 本地两个落点独立结算；不保存剪贴板正文或文件路径到诊断快照。
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct ClipboardApplyOutcome {
+    pub source_device_id: String,
+    pub sequence: Option<u8>,
+    pub system: ClipboardSinkState,
+    pub history: ClipboardSinkState,
+}
+
+impl ClipboardApplyOutcome {
+    pub(super) fn is_pending(&self) -> bool {
+        self.system == ClipboardSinkState::Pending || self.history == ClipboardSinkState::Pending
+    }
+}
+
+impl Runtime {
+    pub(crate) fn clipboard_apply_outcomes(&self) -> Vec<ClipboardApplyOutcome> {
+        self.clipboard.recent_xiaomi_events.lock().unwrap().outcomes()
+    }
+
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardDataSource {
@@ -56,7 +88,8 @@ pub(super) struct ClipboardState {
     pub(super) clipboard_monitor_running: AtomicBool,
     pub(super) clipboard_monitor_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     pub(super) clipboard_polling_suspended: AtomicBool,
-    pub(super) recent_xiaomi_events: Mutex<VecDeque<RecentXiaomiClipboardEvent>>,
+    pub(super) recent_xiaomi_events: Mutex<ClipboardDeliveryBook>,
+    pub(super) outbound: super::clipboard_publication::ClipboardPublisher,
     pub(super) tray_flash_requested: AtomicBool,
     pub(super) restore_state: Mutex<RemoteRestoreState>,
     pub(super) screen_locked: AtomicBool,
@@ -430,7 +463,7 @@ impl Runtime {
             }
             (None, Some(image)) => {
                 let path = self
-                    .persist_local_clipboard_image(&image)
+                    .history.persist_local_clipboard_image(&image)
                     .context("store local clipboard image")?;
                 self.record_local_clipboard_backup(LocalClipboardBackup::ImagePath(path.clone()));
                 path.to_string_lossy().into_owned()
@@ -455,7 +488,7 @@ impl Runtime {
     /// 由运行时而非前端 UI 负责自动转发本机剪贴板变更，保证主窗口关闭常驻托盘时出站同步仍持续生效。
     pub(crate) fn forward_local_clipboard_record(self: &Arc<Self>, record: &ClipboardRecord) {
         let message_center_ready = matches!(
-            self.transport.client.lock().unwrap().state(),
+            self.transport.client.state(),
             crate::runtime::sync_state::SyncState::MessageCenterReady { .. }
         );
         let has_ble = self.has_ble_central()
@@ -491,20 +524,20 @@ impl Runtime {
             return Ok(());
         }
         let interval = Duration::from_millis(runtime.config.poll_interval_ms.clamp(100, 5_000));
-        let owner = Arc::clone(self);
+        let weak_owner = Arc::downgrade(self);
         let spawn = std::thread::Builder::new()
             .name("clipboard-monitor".into())
             .spawn(move || {
                 let wait_handle = {
+                    let Some(owner) = weak_owner.upgrade() else { return; };
                     let monitor = owner.clipboard.monitor.lock().unwrap();
                     monitor.prime();
                     monitor.wait_handle()
                 };
-                while owner
-                    .clipboard
-                    .clipboard_monitor_running
-                    .load(Ordering::Acquire)
-                {
+                while let Some(owner) = weak_owner.upgrade() {
+                    if !owner.clipboard.clipboard_monitor_running.load(Ordering::Acquire) {
+                        break;
+                    }
                     if !owner
                         .clipboard
                         .clipboard_polling_suspended
@@ -533,6 +566,7 @@ impl Runtime {
                             }
                         }
                     }
+                    drop(owner);
                     wait_handle.wait_for_change(interval);
                 }
             });

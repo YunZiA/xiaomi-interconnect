@@ -1,0 +1,155 @@
+//! MiShare 批量发送任务准备与后台执行；外部控制面和 GPUI 共用相同入口。
+use super::{CommandError, CommandResult, Runtime};
+use std::{path::PathBuf, sync::Arc};
+
+pub(crate) struct MishareSendBatch {
+    pub(crate) transfer_id: String,
+    pub(crate) transfer_ids: Vec<String>,
+    pub(crate) file_name: String,
+    pub(crate) file_size: i64,
+    pub(crate) target: String,
+    pub(crate) is_ble_only: bool,
+}
+
+impl Runtime {
+    /// 为整批文件登记传输任务并启动串行发送线程，返回已登记的任务，不表示发送完成。
+    pub(crate) fn send_mishare_files(
+        self: &Arc<Self>,
+        paths: &[PathBuf],
+        target: &str,
+    ) -> CommandResult<MishareSendBatch> {
+        self.require_cross_device_flow()?;
+        if paths.is_empty() {
+            return Err(CommandError::new(
+                "invalid_params",
+                "Missing 'path' or 'paths' parameter",
+            ));
+        }
+        let mut tasks = Vec::with_capacity(paths.len());
+        for path in paths {
+            let path = path.clone();
+            let transfer_id = uuid::Uuid::new_v4().to_string();
+            let meta =
+                match crate::services::file_transfer::FileTransferEngine::prepare_outbound_meta(
+                    &path,
+                    &transfer_id,
+                ) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        return Err(CommandError::new(
+                            "meta_failed",
+                            format!("准备互传文件失败：{err}"),
+                        ));
+                    }
+                };
+            tasks.push((path, meta));
+        }
+        let visible = self.current_visible_discovered_devices();
+        let matched_dev = match crate::runtime::sync::select_mishare_target(&visible, target) {
+            Ok(Some(device)) => Some(device.clone()),
+            Ok(None) if target.trim().is_empty() => {
+                return Err(CommandError::new(
+                    "no_eligible_device",
+                    "没有可自动选择的手机或平板",
+                ));
+            }
+            Ok(None) => None,
+            Err(error) => return Err(CommandError::new("ambiguous_device", error.to_string())),
+        };
+        let is_ble_only = matched_dev
+            .as_ref()
+            .is_some_and(|d| d.ip_addresses.is_empty() || d.kcp_port.is_none());
+        let target_display = matched_dev
+            .as_ref()
+            .map(|d| d.device_name.clone())
+            .unwrap_or_else(|| target.to_string());
+        let tgt = matched_dev
+            .as_ref()
+            .map(|d| d.device_id.clone())
+            .unwrap_or_else(|| target.to_owned());
+        // 先把记录登记上：传输在建立连接前就被取消或失败时，列表里也要能看到。
+        for (path, meta) in &tasks {
+            self.file_transfer.begin_outbound_progress(meta);
+            self.file_transfer.set_transfer_context(
+                &meta.transfer_id,
+                &target_display,
+                "",
+                Some(path),
+            );
+        }
+        let first = tasks[0].1.clone();
+        let transfer_ids: Vec<_> = tasks
+            .iter()
+            .map(|(_, meta)| meta.transfer_id.clone())
+            .collect();
+        let display = target_display.clone();
+        let owner = Arc::clone(self);
+        let account_generation = self.account_session_generation();
+        let ft = Arc::clone(&self.file_transfer);
+        let spawned = std::thread::Builder::new()
+            .name("mishare-send-batch".into())
+            .spawn(move || {
+                let _serial = owner.mishare_send_lock.lock().unwrap();
+                for (path_buf, meta) in tasks {
+                    let tid = meta.transfer_id;
+                    let fname = meta.file_name;
+                    if ft.is_cancelled(&tid) {
+                        continue;
+                    }
+                    if !owner.cross_device_flow_enabled() || owner.account_session_generation() != account_generation {
+                        ft.request_cancel(&tid);
+                        continue;
+                    }
+                    let size_str = crate::services::file_transfer::engine::format_bytes_human(meta.file_size);
+                    let size_with_hint = if is_ble_only { format!("{size_str} · 连接同一 Wi-Fi 更快") } else { size_str };
+                    crate::host::notify::mishare_sending(&fname, &size_with_hint, (!display.is_empty()).then_some(display.as_str()), Some(&path_buf));
+                    match owner.send_mishare_to_device(&path_buf, &tid, &tgt) {
+                Ok((target_name, transport)) => {
+                    if ft.is_cancelled(&tid) || owner.account_session_generation() != account_generation { continue; }
+                    if !ft.get_progress(&tid).is_some_and(|p| p.phase == crate::services::file_transfer::engine::TransferPhase::Completed) {
+                        ft.mark_outcome_unknown(&tid, "传输已退出，但尚未获得业务完成确认");
+                        continue;
+                    }
+                    tracing::info!(%tid, %target_name, %transport, "MiShare background transfer completed");
+                    crate::host::notify::mishare_sent(
+                        &fname,
+                        (!target_name.is_empty()).then_some(target_name.as_str()),
+                        Some(&path_buf),
+                    );
+                }
+                Err(err) => {
+                    if ft.is_cancelled(&tid) {
+                        tracing::info!(%tid, "MiShare transfer cancelled by user");
+                    } else {
+                        tracing::warn!(%tid, ?err, "MiShare background transfer failed");
+                        owner.set_last_error(format!("隔空互传发送失败: {err}"));
+                        if ft.get_progress(&tid).is_some_and(|p| matches!(p.phase,
+                            crate::services::file_transfer::engine::TransferPhase::AwaitingAcceptance
+                            | crate::services::file_transfer::engine::TransferPhase::Transferring
+                            | crate::services::file_transfer::engine::TransferPhase::AwaitingConfirmation)) {
+                            ft.mark_outcome_unknown(&tid, format!("远端结果未确认：{err:#}"));
+                        } else {
+                            ft.mark_failed(&tid, format!("{err:#}"));
+                        }
+                    }
+                }
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            for id in &transfer_ids {
+                self.file_transfer
+                    .mark_failed(id, format!("无法启动发送任务：{error}"));
+            }
+            return Err(CommandError::new("send_failed", "无法启动互传任务"));
+        }
+        Ok(MishareSendBatch {
+            transfer_id: first.transfer_id,
+            transfer_ids,
+            file_name: first.file_name,
+            file_size: first.file_size,
+            target: target_display,
+            is_ble_only,
+        })
+    }
+}

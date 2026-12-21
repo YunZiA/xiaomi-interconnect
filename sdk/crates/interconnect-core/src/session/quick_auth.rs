@@ -124,7 +124,7 @@ pub(crate) fn validate_peer_credential(bytes: &[u8], peer: &VerifiedXiaomiPeer, 
     ensure!(cert.challenge.len() == CERTIFICATE_CHALLENGE_LEN, "快速证书挑战长度不匹配");
     let certificate = XiaomiCertificate::from_der(&cert.certificate_der)?;
     ensure!(certificate.matches_verified_peer(peer)?
-        && certificate.is_valid_at(chrono::Utc::now().timestamp()),
+        && certificate.is_valid_at(crate::util::clock::unix_seconds()),
         "子路由凭据不匹配已认证证书");
     let key = VerifyingKey::from_sec1_bytes(&peer.public_key)?;
     let signature = Signature::from_der(&cert.signature_der)?;

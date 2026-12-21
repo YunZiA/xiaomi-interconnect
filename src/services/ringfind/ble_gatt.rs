@@ -1,39 +1,35 @@
 //! BLE GATT 响铃查找业务（`com.milink.service:shared_channel`）。
 
 use interconnect_core::driver_api::BleAddress as Address;
-use interconnect_core::sdk::ble::{BleSessionManager, GattClient, GattFrameReassembler};
+use interconnect_core::sdk::ble::{BleSessionManager, GattClient};
 use crate::continuity::auth::d2d_cipher::DirectionalD2dKeys;
 use crate::continuity::channel_rpc::{
-    decode_channel_protocol, decode_proxy_channel_business_packet, derive_proxy_channel_secret_key,
-    encode_proxy_channel_business_packets, ChannelRpcClient, CHANNEL_PROTOCOL_EXTERNAL_DATA,
+    decode_channel_protocol, decode_proxy_channel_business_packet,
+    ChannelRpcClient, CHANNEL_PROTOCOL_EXTERNAL_DATA,
     CHANNEL_PROTOCOL_RESPONSE_CREATE_PROXY_CHANNEL, CHANNEL_PROTOCOL_RESPONSE_PEER_PORT,
 };
 use crate::continuity::identity::cert_enrol::DeviceIdentity;
 use crate::continuity::netbus::ble_session::{
-    encrypted_sync_info, optional_encrypted_sync_info, BlePhysicalBootstrap, BleAuthentication, BlePayloadMode,
+    encrypted_sync_info, BlePhysicalBootstrap, BleAuthentication, BlePayloadMode,
+    business_request, encode_logical_packet, BleBusinessLink, BleOpening, BleProxyChannel, BleBusinessFrame, run_interactive_gatt_retry, BleInteractiveRetryPolicy,
 };
 use crate::continuity::wire::logical_channel::{
-    decode_protocol_logical_frame, decode_typed_module_payload, encode_protocol_miconnect_frame,
-    PayloadModule,
+    decode_protocol_logical_frame, decode_typed_module_payload, PayloadModule,
 };
 use crate::continuity::wire::netbus_frame::{
-    decode_miconnect_frame, disconnect_inner_frame,
-    encode_logi_conn_inner_frame, encode_phys_reuse_payload_v2, logi_conn_inner_frame,
-    request_inner_frame, sync_info_inner_frame, LogiConnDisconnectFrame, LogiConnRequestFrame,
-    PhysConnFrameType, TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
+    disconnect_inner_frame,
+    encode_logi_conn_inner_frame, logi_conn_inner_frame,
+    request_inner_frame, sync_info_inner_frame, LogiConnDisconnectFrame,
 };
 use crate::continuity::wire::sync_frame::{
-    build_device_info_reply, build_device_info_sync, parse_device_info_exchange,
+    build_device_info_reply, parse_device_info_exchange,
     DeviceInfoExchange, TrustedDeviceInfoFrame,
 };
-use crate::continuity::wire::trans_packet::encode_trans_packet;
 use crate::services::ringfind::packet::{ring_state, RingFindPacket};
 use crate::services::shared_channel::protocol::{unwrap_caller_payload, CALLER_RINGFIND_RESPONSE};
 use anyhow::{bail, Context, Result};
-use prost::Message;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::{sleep, timeout};
 use tracing::info;
 
 fn decode_ringfind_response(data: &[u8]) -> Option<RingFindPacket> {
@@ -55,9 +51,26 @@ fn is_stop_or_abort_response(packet: &RingFindPacket) -> bool {
         )
 }
 
+fn should_send_followup_stop(
+    is_start: bool,
+    payload_sent: bool,
+    is_ringing: bool,
+    stop_sent: bool,
+) -> bool {
+    is_start && payload_sent && !is_ringing && !stop_sent
+}
+
+/// BLE 响铃会话中新完成同账号证书认证的持久化材料。
+pub(crate) struct RingfindLearnedAuth {
+    pub(crate) session_key: [u8; 32],
+    pub(crate) local_key_index: u32,
+    pub(crate) peer_key_index: u32,
+    pub(crate) verified_peer: interconnect_core::sdk::protocol::identity::x509::VerifiedXiaomiPeer,
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{decode_ringfind_response, is_stop_or_abort_response};
+    use super::{decode_ringfind_response, is_stop_or_abort_response, should_send_followup_stop};
 
     #[test]
     fn stop_and_error_responses_close_the_ble_session() {
@@ -75,9 +88,20 @@ mod tests {
         assert!(!is_stop_or_abort_response(&ringing));
         assert!(decode_ringfind_response(&[0x03, 0x01, 0x02, 0x65]).is_none());
     }
+
+    #[test]
+    fn stop_command_does_not_retrigger_followup_stop_in_wait_loop() {
+        // 开始响铃后，一旦本地取消响铃且尚未发过 StopRing，应立即补发一次停止包并锁存 stop_sent。
+        assert!(should_send_followup_stop(true, true, false, false));
+        assert!(!should_send_followup_stop(true, true, false, true));
+        assert!(!should_send_followup_stop(true, true, true, false));
+        // 本次指令本身就是 StopRing 时，禁止再从循环中重发第二个 StopRing。
+        assert!(!should_send_followup_stop(false, true, false, false));
+        assert!(!should_send_followup_stop(false, true, false, true));
+    }
 }
 
-pub(crate) struct RingfindGattSession(GattClient);
+pub(crate) struct RingfindGattSession(Arc<GattClient>);
 
 impl std::ops::Deref for RingfindGattSession {
     type Target = GattClient;
@@ -89,85 +113,118 @@ impl std::ops::Deref for RingfindGattSession {
 
 impl RingfindGattSession {
     /// 通过认证后的 BLE 共享通道向手机发送开始/停止响铃命令。
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_ringfind_command(
         adapter: Arc<BleSessionManager>,
         addr: Address,
         fallback_short_id: [u8; 4],
         local_device_name: &str,
         ring_payload: Vec<u8>,
+        is_start: bool,
+        attempt: Arc<super::remote_state::BleRingAttempt>,
         d2d_keys: Option<DirectionalD2dKeys>,
         peer_key_index: Option<u32>,
         local_cred: Option<(String, Vec<u8>)>,
         identity: Option<DeviceIdentity>,
         local_device_info: Option<TrustedDeviceInfoFrame>,
-        ringfind_impl: Arc<crate::services::ringfind::service::RingFindShareChannelImpl>,
         can_connect: &(dyn Fn() -> bool + Send + Sync),
         p2p: &crate::continuity::transport::p2p::P2pPolicy,
-    ) -> Result<Option<([u8; 32], u32)>> {
-        let _prio_guard = adapter.enter_interactive()?;
-        let _session_guard = adapter.acquire(addr).await?;
-        let mut last_err = None;
-        for attempt in 0..2 {
-            if !can_connect() {
-                bail!("BLE RingFind endpoint admission expired");
-            }
-            let client = match adapter.connect(addr, can_connect).await {
-                Ok(c) => Self(c),
-                Err(err) => {
-                    last_err = Some(err);
-                    if attempt == 0 {
-                        sleep(Duration::from_millis(300)).await;
-                        continue;
-                    }
-                    break;
+    ) -> Result<Option<RingfindLearnedAuth>> {
+        let keys = d2d_keys.as_ref();
+        let credential = local_cred.as_ref();
+        let local_info = local_device_info.as_ref();
+        let ring_payload = &ring_payload;
+        run_interactive_gatt_retry(
+            &adapter,
+            addr,
+            can_connect,
+            BleInteractiveRetryPolicy {
+                operation: "RingFind",
+                delay: Duration::from_millis(300),
+                retry_timeout: true,
+            },
+            |client| {
+                let identity = identity.clone();
+                let attempt = attempt.clone();
+                async move {
+                    Self(client).send_ringfind_command_inner(
+                        fallback_short_id,
+                        local_device_name,
+                        ring_payload,
+                        is_start,
+                        attempt,
+                        keys,
+                        peer_key_index,
+                        credential,
+                        identity,
+                        local_info,
+                        p2p,
+                    ).await
                 }
-            };
-            if !can_connect() {
-                bail!("BLE RingFind endpoint admission changed");
-            }
-            let res = client
-                .send_ringfind_command_inner(
-                    fallback_short_id,
-                    local_device_name,
-                    &ring_payload,
-                    d2d_keys.as_ref(),
-                    peer_key_index,
-                    local_cred.as_ref(),
-                    identity.clone(),
-                    local_device_info.as_ref(),
-                    Arc::clone(&ringfind_impl),
-                    p2p,
-                )
-                .await;
-            match res {
-                Ok(val) => return Ok(val),
-                Err(err) => {
-                    let retry = attempt == 0 && interconnect_core::sdk::ble::retry_gatt_transport_error(&err, true);
-                    last_err = Some(err);
-                    if retry {
-                        sleep(Duration::from_millis(300)).await;
-                        continue;
-                    }
-                    break;
-                }
-            }
-        }
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("BLE GATT RingFind command failed")))
+            },
+        ).await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn maybe_complete_ringfind_auth(
+        &self,
+        auth_state: &mut BleAuthentication,
+        learned_auth: &mut Option<RingfindLearnedAuth>,
+        open_mc_first: bool,
+        logi: &crate::continuity::wire::netbus_frame::LogiConnFrame,
+        is_mc_frame: bool,
+        sc_local_id: u8,
+        service_name: &str,
+        channel: &ChannelRpcClient,
+        awaiting_sc_confirm_since: &mut Option<std::time::Instant>,
+    ) -> Result<()> {
+        if auth_state.pending_open_key().is_none() {
+            return Ok(());
+        }
+        let Some((verified_peer, session_key, local_key_index, peer_key_index)) =
+            auth_state.completed_auth()
+        else {
+            return Ok(());
+        };
+        *learned_auth = Some(RingfindLearnedAuth {
+            session_key,
+            local_key_index,
+            peer_key_index,
+            verified_peer,
+        });
+        let (route_local_id, route_peer_id, route_conn_id) =
+            crate::continuity::netbus::ble_session::reply_route(logi, is_mc_frame, sc_local_id);
+        let req_in = if open_mc_first && route_local_id == 1 {
+            crate::continuity::netbus::ble_session::message_center_request(true)
+        } else {
+            *awaiting_sc_confirm_since = Some(std::time::Instant::now());
+            request_inner_frame(business_request(
+                true,
+                service_name.to_string(),
+                channel.ble_connection_private_data_for_app("com.milink.service"),
+                0x10,
+                10_000,
+                2,
+            ))
+        };
+        auth_state.open_authenticated(self, (route_local_id, route_peer_id, route_conn_id), &req_in).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn send_ringfind_command_inner(
         &self,
         fallback_short_id: [u8; 4],
         local_device_name: &str,
         ring_payload: &[u8],
+        is_start: bool,
+        attempt: Arc<super::remote_state::BleRingAttempt>,
         d2d_keys: Option<&DirectionalD2dKeys>,
         peer_key_index: Option<u32>,
         local_cred: Option<&(String, Vec<u8>)>,
         identity: Option<DeviceIdentity>,
         local_device_info: Option<&TrustedDeviceInfoFrame>,
-        ringfind_impl: Arc<crate::services::ringfind::service::RingFindShareChannelImpl>,
         p2p: &crate::continuity::transport::p2p::P2pPolicy,
-    ) -> Result<Option<([u8; 32], u32)>> {
+    ) -> Result<Option<RingfindLearnedAuth>> {
         let mut notify_stream = self
             .subscribe_notifications()
             .await
@@ -179,33 +236,34 @@ impl RingfindGattSession {
             fallback_short_id,
         );
         let channel = ChannelRpcClient::new();
-        let mut active_proxy_key = channel.user_security_key();
+        let mut proxy = BleProxyChannel::new(channel.user_security_key());
         let service_name = "com.milink.service:shared_channel".to_string();
-        let mc_service_name = "00150323".to_string();
-        let request_frame = LogiConnRequestFrame {
-            further_confirm: true,
-            service_name: service_name.clone(),
-            private_data: channel.ble_connection_private_data_for_app("com.milink.service"),
-            trust_level: 0x10,
-            timeout: 10_000,
-            request_conn_type: 2,
-            field7_enabled: true,
-            options: Vec::new(),
-        };
+        let request_frame = business_request(
+            true,
+            service_name.clone(),
+            channel.ble_connection_private_data_for_app("com.milink.service"),
+            0x10,
+            10_000,
+            2,
+        );
         let request_inner = request_inner_frame(request_frame);
         let request_inner_bytes = encode_logi_conn_inner_frame(&request_inner)?;
         let mc_request_inner =
             crate::continuity::netbus::ble_session::message_center_request(false);
-        let mc_request_inner_bytes = encode_logi_conn_inner_frame(&mc_request_inner)?;
         let open_mc_first = local_device_info.is_some();
-        let (first_svc, first_req_bytes) = if open_mc_first {
-            (mc_service_name.clone(), &mc_request_inner_bytes)
+        let logi_conn_id_mc = crate::continuity::netbus::routes::NetBusSessionEngine::new_ble_connection_id();
+        let mut logi_conn_id = logi_conn_id_mc.wrapping_add(1).max(101);
+        let mut sc_local_id = 2_u8;
+        let (local_id, connection_id, first) = if open_mc_first {
+            (1, logi_conn_id_mc, &mc_request_inner)
         } else {
-            (service_name.clone(), &request_inner_bytes)
+            (sc_local_id, logi_conn_id, &request_inner)
         };
-        let conn_private_data = optional_encrypted_sync_info(10_000, 0x10, first_svc,
-            first_req_bytes, d2d_keys, peer_key_index, local_cred)?
-            .map(|sync| sync.encode_to_vec()).unwrap_or_default();
+        let mut auth_state = BleAuthentication::new(identity.clone(), d2d_keys, peer_key_index);
+        let mut link = BleBusinessLink::prepare(
+            &mut auth_state, local_id, connection_id, first,
+            10_000, peer_key_index, local_cred, BleOpening::InlineAuth,
+        )?;
         let account_uid = identity
             .as_ref()
             .map(|id| id.uid.as_str())
@@ -215,34 +273,26 @@ impl RingfindGattSession {
             local_short_id,
             crate::paths::device_name_or_default(local_device_name),
             account_uid,
-            conn_private_data,
+            link.take_private_data(),
             false,
             p2p.wifi_capabilities(Some(false)),
         ).sync_packet()?;
         self.write_payload(&phys_packet).await?;
 
-        let mut auth_state = BleAuthentication::new(identity, d2d_keys, peer_key_index);
-        let mut learned_session_key: Option<([u8; 32], u32)> = None;
-        use crate::continuity::netbus::routes::NetBusSessionEngine;
-        let logi_conn_id_mc = NetBusSessionEngine::new_ble_connection_id();
-        let mut logi_conn_id = logi_conn_id_mc.wrapping_add(1).max(101);
-        let mut sc_local_id = 2_u8;
+        let mut learned_auth: Option<RingfindLearnedAuth> = None;
         let mut mc_peer_logical_id = 1_u8;
         let mut peer_logical_id = 1_u8;
-        let mut engine = NetBusSessionEngine::default();
         let mut sc_route_requested = !open_mc_first;
         let mut sc_confirmed = false;
         let mut sc_retry_sent = false;
         let mut awaiting_sc_confirm_since: Option<std::time::Instant> = None;
-        let mut frame_reassembler = GattFrameReassembler::new();
         let mut payload_sent_at: Option<std::time::Instant> = None;
         let mut stop_sent_at: Option<std::time::Instant> = None;
-        let mut active_server_channel_id: u32 = 0;
+
 
         loop {
-            let wait_dur = if engine.awaiting_physical_sync() {
-                NetBusSessionEngine::BLE_PHYSICAL_SYNC_TIMEOUT
-            } else if stop_sent_at.is_some() {
+            if !attempt.active() { return Ok(learned_auth); }
+            let wait_dur = link.wait_duration(|| if stop_sent_at.is_some() {
                 Duration::from_millis(350)
             } else if payload_sent_at.is_some() {
                 Duration::from_millis(80)
@@ -250,49 +300,23 @@ impl RingfindGattSession {
                 Duration::from_millis(1600)
             } else {
                 Duration::from_secs(6)
+            });
+            let raw_payload = if is_start && payload_sent_at.is_some() && stop_sent_at.is_none() {
+                    tokio::select! {
+                        biased;
+                        _ = attempt.notify.notified() => BleBusinessFrame::Timeout,
+                        frame = link.reader.receive(&mut notify_stream, wait_dur, |_| {}) => frame,
+                    }
+            } else {
+                link.reader.receive(&mut notify_stream, wait_dur, |_| {}).await
             };
-            let Some(data) = (match timeout(wait_dur, notify_stream.recv()).await {
-                Ok(Some(d)) => Some(d),
-                Ok(None) => None,
-                Err(_) => {
-                    if engine.on_physical_sync_timeout() {
-                        info!(%self.endpoint, "PhysConn already in InitialConnectedState; sending logical SyncInfo directly");
-                        let (
-                            first_local_id,
-                            first_conn_id,
-                            first_svc,
-                            first_trust,
-                            first_req_inner,
-                        ) = if open_mc_first {
-                            (
-                                1_u8,
-                                logi_conn_id_mc,
-                                &mc_service_name,
-                                0x10,
-                                &mc_request_inner,
-                            )
-                        } else {
-                            (
-                                sc_local_id,
-                                logi_conn_id,
-                                &service_name,
-                                0x10,
-                                &request_inner,
-                            )
-                        };
-                        if let Ok(packet) = NetBusSessionEngine::encode_ble_logical_open(
-                            first_local_id,
-                            first_conn_id,
-                            first_svc,
-                            first_trust,
-                            10_000,
-                            first_req_inner,
-                            d2d_keys,
-                            peer_key_index,
-                            local_cred,
-                        ) {
-                            let _ = self.write_payload(&packet).await;
-                        }
+            let raw_payload = match raw_payload {
+                BleBusinessFrame::Frame(payload) => payload,
+                BleBusinessFrame::Partial => continue,
+                BleBusinessFrame::Closed => break,
+                BleBusinessFrame::Timeout => {
+                    if link.on_timeout() {
+                        if let Some(packet) = link.opening() { self.write_payload(packet).await?; }
                         continue;
                     }
                     if stop_sent_at.is_some()
@@ -302,23 +326,18 @@ impl RingfindGattSession {
                             status: 0,
                             reason: String::new(),
                         });
-                        if let Ok(fb) = encode_protocol_miconnect_frame(
-                            sc_local_id,
-                            peer_logical_id,
-                            logi_conn_id,
-                            &disc,
-                            None,
-                        ) {
-                            if let Ok(pkt) =
-                                encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &fb)
-                            {
-                                let _ = self.write_payload(&pkt).await;
-                            }
+                        if let Ok(pkt) = encode_logical_packet(sc_local_id, peer_logical_id, logi_conn_id, &disc, None) {
+                            let _ = self.write_payload(&pkt).await;
                         }
-                        return Ok(learned_session_key);
+                        return Ok(learned_auth);
                     }
                     if payload_sent_at.is_some() {
-                        if !ringfind_impl.is_ringing() && stop_sent_at.is_none() {
+                        if should_send_followup_stop(
+                            is_start,
+                            true,
+                            !attempt.has_stop_request(),
+                            stop_sent_at.is_some(),
+                        ) {
                             let ts = chrono::Utc::now().timestamp_millis().to_string();
                             let stop_pkt =
                                 crate::services::shared_channel::protocol::wrap_caller_payload(
@@ -328,20 +347,13 @@ impl RingfindGattSession {
                                     }
                                     .encode(),
                                 );
-                            info!(%self.endpoint, active_server_channel_id, "Sending StopRing over active BLE shared_channel");
-                            for pkt in encode_proxy_channel_business_packets(
-                                active_server_channel_id,
-                                &active_proxy_key,
-                                &stop_pkt,
-                            )? {
-                                let reuse =
-                                    encode_phys_reuse_payload_v2(peer_logical_id, false, &pkt)?;
-                                let tp = encode_trans_packet(
-                                    TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
-                                    &reuse,
-                                )?;
+                            info!(%self.endpoint, active_server_channel_id = proxy.channel_id(), "Sending StopRing over active BLE shared_channel");
+                            if !attempt.begin_send(true) { return Ok(learned_auth); }
+                            for packet in proxy.business_packets(peer_logical_id, &stop_pkt)? {
+                                let tp = packet?;
                                 self.write_payload(&tp).await?;
                             }
+                            attempt.submitted(true);
                             stop_sent_at = Some(std::time::Instant::now());
                         }
                         continue;
@@ -365,31 +377,15 @@ impl RingfindGattSession {
                                 &request_inner_bytes,
                             ) {
                                 let sync_info = sync_info_inner_frame(sync_info);
-                                if let Ok(outer) = encode_protocol_miconnect_frame(
-                                    sc_local_id,
-                                    0,
-                                    logi_conn_id,
-                                    &sync_info,
-                                    None,
-                                ) {
-                                    if let Ok(packet) = encode_trans_packet(
-                                        TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
-                                        &outer,
-                                    ) {
-                                        let _ = self.write_payload(&packet).await;
-                                    }
+                                if let Ok(packet) = encode_logical_packet(sc_local_id, 0, logi_conn_id, &sync_info, None) {
+                                    let _ = self.write_payload(&packet).await;
                                 }
                             }
                         }
                         continue;
                     }
-                    None
+                    break;
                 }
-            }) else {
-                break;
-            };
-            let Some(raw_payload) = frame_reassembler.feed(&data) else {
-                continue;
             };
             let payload_mode = BlePayloadMode::Channel;
             let payload = payload_mode.unwrap(&raw_payload);
@@ -439,19 +435,8 @@ impl RingfindGattSession {
                                 &request_inner_bytes,
                             ) {
                                 let sync_info = sync_info_inner_frame(sync_info);
-                                if let Ok(outer) = encode_protocol_miconnect_frame(
-                                    sc_local_id,
-                                    0,
-                                    logi_conn_id,
-                                    &sync_info,
-                                    None,
-                                ) {
-                                    if let Ok(packet) = encode_trans_packet(
-                                        TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
-                                        &outer,
-                                    ) {
-                                        let _ = self.write_payload(&packet).await;
-                                    }
+                                if let Ok(packet) = encode_logical_packet(sc_local_id, 0, logi_conn_id, &sync_info, None) {
+                                    let _ = self.write_payload(&packet).await;
                                 }
                             }
                         }
@@ -463,118 +448,52 @@ impl RingfindGattSession {
                 if proto.protocol_type == CHANNEL_PROTOCOL_RESPONSE_CREATE_PROXY_CHANNEL
                     || proto.protocol_type == CHANNEL_PROTOCOL_RESPONSE_PEER_PORT
                 {
-                    let server_channel_id;
-                    let (channel_id, key) =
-                        crate::continuity::netbus::ble_session::decode_proxy_response(
-                            proto.protocol_type,
-                            proto.payload,
-                        )?;
-                    if key.len() == 32 {
-                        active_proxy_key =
-                            derive_proxy_channel_secret_key(&channel.user_security_key(), &key);
-                    }
-                    server_channel_id = channel_id;
-                    active_server_channel_id = server_channel_id;
+                    let server_channel_id = proxy.accept_response(proto.protocol_type, proto.payload)?;
                     info!(%self.endpoint, server_channel_id, "BLE shared_channel opened by phone! Sending RingFind packet");
-                    for pkt in encode_proxy_channel_business_packets(
-                        server_channel_id,
-                        &active_proxy_key,
-                        ring_payload,
-                    )? {
-                        let reuse = encode_phys_reuse_payload_v2(peer_logical_id, false, &pkt)?;
-                        let tp = encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, &reuse)?;
+                    if !attempt.begin_send(false) { return Ok(learned_auth); }
+                    for packet in proxy.business_packets(peer_logical_id, ring_payload)? {
+                        let tp = packet?;
                         self.write_payload(&tp).await?;
                     }
+                    attempt.submitted(false);
                     payload_sent_at = Some(std::time::Instant::now());
+                    if !is_start {
+                        // 本次发送的就是停止响铃，标记 stop_sent_at 避免等待循环再次触发 StopRing。
+                        stop_sent_at = Some(std::time::Instant::now());
+                    }
                     continue;
                 } else if proto.protocol_type == CHANNEL_PROTOCOL_EXTERNAL_DATA
                     && proto.payload.len() >= 4
                 {
                     let raw_ext = &proto.payload[4..];
-                    let decoded = decode_proxy_channel_business_packet(raw_ext, &active_proxy_key);
+                    let decoded = decode_proxy_channel_business_packet(raw_ext, proxy.key());
                     let business = decoded.as_deref().unwrap_or(raw_ext);
                     info!(%self.endpoint, reply_hex = %hex::encode(business), "Received BLE shared_channel RingFind reply from phone!");
                     let ringfind_response = decode_ringfind_response(business);
                     if let Some(RingFindPacket::Response { method, status }) =
                         ringfind_response.as_ref()
                     {
-                        ringfind_impl.record_peer_response(*method, *status);
+                        attempt.response(*method, *status);
                     }
                     let is_stop_or_abort = ringfind_response
                         .as_ref()
                         .is_some_and(is_stop_or_abort_response);
                     if stop_sent_at.is_some() || is_stop_or_abort {
-                        ringfind_impl.stop_ring();
                         let disc = disconnect_inner_frame(LogiConnDisconnectFrame {
                             status: 0,
                             reason: String::new(),
                         });
-                        if let Ok(fb) = encode_protocol_miconnect_frame(
-                            sc_local_id,
-                            peer_logical_id,
-                            logi_conn_id,
-                            &disc,
-                            None,
-                        ) {
-                            if let Ok(pkt) =
-                                encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &fb)
-                            {
-                                let _ = self.write_payload(&pkt).await;
-                            }
+                        if let Ok(pkt) = encode_logical_packet(sc_local_id, peer_logical_id, logi_conn_id, &disc, None) {
+                            let _ = self.write_payload(&pkt).await;
                         }
-                        return Ok(learned_session_key);
+                        return Ok(learned_auth);
                     }
                 }
             }
 
-            if let Ok(mc) = decode_miconnect_frame(payload) {
-                if let Some(v0) = &mc.frame_v0 {
-                    if let Some(phys) = &v0.phys_conn_frame {
-                        if phys.frame_type == PhysConnFrameType::DisconnectRequest as i32 {
-                            return Err(interconnect_core::sdk::ble::GattPeerDisconnected.into());
-                        }
-                        if phys.frame_type == PhysConnFrameType::SyncDeviceInfoResponse as i32
-                            && engine.on_physical_sync_response()
-                        {
-                            let (
-                                first_local_id,
-                                first_conn_id,
-                                first_svc,
-                                first_trust,
-                                first_req_inner,
-                            ) = if open_mc_first {
-                                (
-                                    1_u8,
-                                    logi_conn_id_mc,
-                                    &mc_service_name,
-                                    0x10,
-                                    &mc_request_inner,
-                                )
-                            } else {
-                                (
-                                    sc_local_id,
-                                    logi_conn_id,
-                                    &service_name,
-                                    0x10,
-                                    &request_inner,
-                                )
-                            };
-                            if let Ok(packet) = NetBusSessionEngine::encode_ble_logical_open(
-                                first_local_id,
-                                first_conn_id,
-                                first_svc,
-                                first_trust,
-                                10_000,
-                                first_req_inner,
-                                d2d_keys,
-                                peer_key_index,
-                                local_cred,
-                            ) {
-                                let _ = self.write_payload(&packet).await;
-                            }
-                        }
-                    }
-                    for logi in &v0.logi_conn_frames {
+            if let Some(control) = link.control(payload)? {
+                if let Some(packet) = control.opening { self.write_payload(packet).await?; }
+                for logi in &control.frames {
                         let is_mc_frame =
                             crate::continuity::netbus::routes::is_ble_message_center_frame(
                                 logi,
@@ -596,165 +515,46 @@ impl RingfindGattSession {
                                 Some(logi_conn_inner_frame::Frame::Response(resp)) => {
                                     info!(%self.endpoint, status = resp.status, remote_id = logi.remote_id, local_id = logi.local_id, "BLE RingFind received LogiConnResponse");
                                     if logi.remote_id == 1 && open_mc_first {
-                                        let ack_inner =
-                                            crate::continuity::netbus::routes::accepted_response_ack();
-                                        if let Ok(frame_bytes) = encode_protocol_miconnect_frame(
-                                            1,
-                                            mc_peer_logical_id,
-                                            logi_conn_id_mc,
-                                            &ack_inner,
-                                            auth_state.active_keys.as_ref(),
-                                        ) {
-                                            if let Ok(packet) = encode_trans_packet(
-                                                TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
-                                                &frame_bytes,
-                                            ) {
-                                                let _ = self.write_payload(&packet).await;
-                                            }
-                                        }
-                                        if resp.status == 0 {
-                                            if let (Some(dev_info), Some(keys)) =
-                                                (local_device_info, auth_state.active_keys.as_ref())
-                                            {
-                                                if let Ok(req_body) =
-                                                    build_device_info_sync(dev_info.clone())
-                                                {
-                                                    if let Ok(tp) = crate::continuity::netbus::ble_session::encode_networking_packet(mc_peer_logical_id, &req_body, keys) {
-    let _ = self.write_payload(&tp).await;
-}
-                                                }
-                                            }
-                                        }
+                                        let info = local_device_info.filter(|_| resp.status == 0);
+                                        let _ = auth_state.acknowledge(self, (1, mc_peer_logical_id, logi_conn_id_mc), info).await;
                                     } else if resp.status == 0 {
                                         sc_confirmed = true;
                                         awaiting_sc_confirm_since = None;
-                                        let ack_inner =
-                                            crate::continuity::netbus::routes::accepted_response_ack();
                                         let route_local_id = (logi.remote_id as u8).max(2);
-                                        if let Ok(frame_bytes) = encode_protocol_miconnect_frame(
-                                            route_local_id,
-                                            peer_logical_id,
-                                            logi.logi_conn_id,
-                                            &ack_inner,
-                                            auth_state.active_keys.as_ref(),
-                                        ) {
-                                            if let Ok(packet) = encode_trans_packet(
-                                                TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
-                                                &frame_bytes,
-                                            ) {
-                                                let _ = self.write_payload(&packet).await;
-                                            }
-                                        }
+                                        let _ = auth_state.acknowledge(self, (route_local_id, peer_logical_id, logi.logi_conn_id), None).await;
                                     }
                                 }
-                                Some(logi_conn_inner_frame::Frame::AuthHandshake(auth)) => {
-                                    if let Some(auth_reply) = auth_state.receive(&auth) {
-                                        let (route_local_id, route_peer_id, route_conn_id) =
-                                            crate::continuity::netbus::ble_session::reply_route(
-                                                &logi,
-                                                is_mc_frame,
-                                                sc_local_id,
-                                            );
-                                        if let Ok(frame_bytes) = encode_protocol_miconnect_frame(
-                                            route_local_id,
-                                            route_peer_id,
-                                            route_conn_id,
-                                            &auth_reply,
-                                            None,
-                                        ) {
-                                            if let Ok(packet) = encode_trans_packet(
-                                                TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
-                                                &frame_bytes,
-                                            ) {
-                                                let _ = self.write_payload(&packet).await;
-                                            }
-                                        }
-                                    }
-                                    if let Some(sk) = auth_state.completed_key() {
-                                        learned_session_key = Some((sk, auth_state.peer_key_index));
-                                        let keys = DirectionalD2dKeys::from_shared_session_key(sk);
-                                        let (route_local_id, route_peer_id, route_conn_id) =
-                                            crate::continuity::netbus::ble_session::reply_route(
-                                                &logi,
-                                                is_mc_frame,
-                                                sc_local_id,
-                                            );
-                                        let req_in = if open_mc_first && route_local_id == 1 {
-                                            crate::continuity::netbus::ble_session::message_center_request(true)
-                                        } else {
-                                            awaiting_sc_confirm_since =
-                                                Some(std::time::Instant::now());
-                                            request_inner_frame(LogiConnRequestFrame {
-                                                further_confirm: true,
-                                                service_name: service_name.clone(),
-                                                private_data: channel
-                                                    .ble_connection_private_data_for_app(
-                                                        "com.milink.service",
-                                                    ),
-                                                trust_level: 0x10,
-                                                timeout: 10_000,
-                                                request_conn_type: 2,
-                                                field7_enabled: true,
-                                                options: Vec::new(),
-                                            })
-                                        };
-                                        if let Ok(frame_bytes) = encode_protocol_miconnect_frame(
-                                            route_local_id,
-                                            route_peer_id,
-                                            route_conn_id,
-                                            &req_in,
-                                            Some(&keys),
-                                        ) {
-                                            if let Ok(packet) = encode_trans_packet(
-                                                TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
-                                                &frame_bytes,
-                                            ) {
-                                                let _ = self.write_payload(&packet).await;
-                                            }
-                                        }
-                                        auth_state.active_keys = Some(keys);
-                                    }
-                                }
-                                Some(logi_conn_inner_frame::Frame::SyncInfo(sync_info)) => {
-                                    info!(%self.endpoint, device_key = sync_info.device_key, svc = %sync_info.service_name, remote_id = logi.remote_id, local_id = logi.local_id, "BLE RingFind received LogiConnSyncInfo");
-                                    if sync_info.device_key == 0 {
+                                Some(frame @ (logi_conn_inner_frame::Frame::AuthHandshake(_) | logi_conn_inner_frame::Frame::SyncInfo(_))) => {
+                                    let route = crate::continuity::netbus::ble_session::reply_route(logi, is_mc_frame, sc_local_id);
+                                    if let Some(packet) = auth_state.handshake_reply(frame, route, true) {
                                         awaiting_sc_confirm_since = None;
-                                        if let Some(auth_frame) = auth_state.start_from_sync(true) {
-                                            let (route_local_id, route_peer_id, route_conn_id) =
-                                                crate::continuity::netbus::ble_session::reply_route(
-                                                    &logi,
-                                                    is_mc_frame,
-                                                    sc_local_id,
-                                                );
-                                            if let Ok(frame_bytes) = encode_protocol_miconnect_frame(
-                                                route_local_id,
-                                                route_peer_id,
-                                                route_conn_id,
-                                                &auth_frame,
-                                                None,
-                                            ) {
-                                                if let Ok(packet) = encode_trans_packet(
-                                                    TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
-                                                    &frame_bytes,
-                                                ) {
-                                                    let _ = self.write_payload(&packet).await;
-                                                }
-                                            }
-                                        }
-                                    } else if logi.remote_id >= 2 && !sc_confirmed {
+                                        self.write_payload(&packet).await?;
+                                    } else if matches!(frame, logi_conn_inner_frame::Frame::SyncInfo(sync) if sync.device_key != 0)
+                                        && logi.remote_id >= 2 && !sc_confirmed {
                                         awaiting_sc_confirm_since = Some(std::time::Instant::now());
                                     }
+                                    self.maybe_complete_ringfind_auth(
+                                        &mut auth_state,
+                                        &mut learned_auth,
+                                        open_mc_first,
+                                        logi,
+                                        is_mc_frame,
+                                        sc_local_id,
+                                        &service_name,
+                                        &channel,
+                                        &mut awaiting_sc_confirm_since,
+                                    )
+                                    .await?;
                                 }
                                 _ => {}
                             }
                         }
-                    }
                 }
             }
         }
         if payload_sent_at.is_none() {
             bail!("BLE GATT RingFind timed out before sending payload");
         }
-        Ok(learned_session_key)
+        Ok(learned_auth)
     }
 }

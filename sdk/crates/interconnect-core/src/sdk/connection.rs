@@ -1,0 +1,269 @@
+//! 主动连接任务的独立状态。任务绑定实际介质和运行代次，不使用设备发现快照推断连接结果。
+
+use crate::{
+    domain::{channel::MediumKind, peer::PeerIdentity},
+    driver_api::StopToken,
+    errors::{SdkError, SdkErrorCode},
+    util::state_watch::StateWatch,
+};
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ConnectionId(u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionTaskState {
+    Connecting,
+    Authenticating,
+    Authenticated,
+    Initializing,
+    Ready,
+    Failed,
+    Cancelled,
+    Closed,
+}
+
+impl ConnectionTaskState {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Failed | Self::Cancelled | Self::Closed)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectionFailure {
+    pub stage: ConnectionTaskState,
+    pub code: SdkErrorCode,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectionSnapshot {
+    pub id: ConnectionId,
+    pub generation: u64,
+    pub medium: MediumKind,
+    pub state: ConnectionTaskState,
+    pub revision: u64,
+    /// 仅在协议认证并通过宿主准入后才提供实际对端身份。
+    pub peer: Option<PeerIdentity>,
+    pub failure: Option<ConnectionFailure>,
+    pub was_ready: bool,
+}
+
+#[derive(Clone)]
+pub struct ConnectionTask {
+    state: Arc<StateWatch<ConnectionSnapshot>>,
+    stop: StopToken,
+}
+
+impl std::fmt::Debug for ConnectionTask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.snapshot().fmt(f)
+    }
+}
+
+impl ConnectionTask {
+    pub(crate) fn new(generation: u64, medium: MediumKind, parent: &StopToken) -> Self {
+        Self {
+            state: Arc::new(StateWatch::new(ConnectionSnapshot {
+                id: ConnectionId(NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed)),
+                generation,
+                medium,
+                state: ConnectionTaskState::Connecting,
+                revision: 0,
+                peer: None,
+                failure: None,
+                was_ready: false,
+            })),
+            stop: parent.child(),
+        }
+    }
+    pub fn snapshot(&self) -> ConnectionSnapshot {
+        self.state.snapshot()
+    }
+    pub fn wait_ready(&self, timeout: Duration) -> ConnectionSnapshot {
+        self.state.wait_until(timeout, |s| {
+            s.state == ConnectionTaskState::Ready || s.state.is_terminal()
+        })
+    }
+    /// 等待指定版本之后的变化；超时返回当前快照。
+    pub fn wait_for_change(&self, revision: u64, timeout: Duration) -> ConnectionSnapshot {
+        self.state
+            .wait_until(timeout, |s| s.revision != revision || s.state.is_terminal())
+    }
+    /// 取消尚未就绪的本次连接，不撤销其他连接或已就绪的会话。
+    pub fn cancel(&self) -> bool {
+        self.state.update(|s| {
+            if s.state.is_terminal() || s.was_ready {
+                return false;
+            }
+            self.stop.signal_stop();
+            let stage = s.state;
+            s.state = ConnectionTaskState::Cancelled;
+            s.revision += 1;
+            s.failure = Some(ConnectionFailure {
+                stage,
+                code: SdkErrorCode::Cancelled,
+                detail: "连接任务已取消".into(),
+            });
+            true
+        })
+    }
+    pub(crate) fn stop_token(&self) -> StopToken {
+        self.stop.clone()
+    }
+    pub(crate) fn authenticating(&self) {
+        self.state.update(|s| {
+            if !self.stop.is_stopped() && s.state == ConnectionTaskState::Connecting {
+                s.state = ConnectionTaskState::Authenticating;
+                s.revision += 1;
+            }
+        });
+    }
+    pub(crate) fn authenticated(&self, peer: &PeerIdentity) {
+        self.state.update(|s| {
+            if !self.stop.is_stopped() && s.state == ConnectionTaskState::Authenticating {
+                s.peer = Some(peer.clone());
+                s.state = ConnectionTaskState::Authenticated;
+                s.revision += 1;
+            }
+        });
+    }
+    pub(crate) fn initializing(&self) {
+        self.state.update(|s| {
+            if !self.stop.is_stopped() && s.state == ConnectionTaskState::Authenticated {
+                s.state = ConnectionTaskState::Initializing;
+                s.revision += 1;
+            }
+        });
+    }
+    /// 与任务取消互斥提交实际就绪注册，不允许已取消任务短暂取得业务邮箱。
+    pub(crate) fn commit_ready<T>(
+        &self,
+        commit: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.state.update(|s| {
+            self.stop.check()?;
+            anyhow::ensure!(
+                s.state == ConnectionTaskState::Initializing,
+                "连接任务未完成认证初始化"
+            );
+            let result = commit()?;
+            s.state = ConnectionTaskState::Ready;
+            s.was_ready = true;
+            s.revision += 1;
+            Ok(result)
+        })
+    }
+    pub(crate) fn finish(&self, result: &anyhow::Result<()>) {
+        self.state.update(|s| {
+            if s.state.is_terminal() {
+                return;
+            }
+            let stage = s.state;
+            let stopped = self.stop.is_stopped();
+            let code = if stopped {
+                SdkErrorCode::Cancelled
+            } else if stage == ConnectionTaskState::Authenticating {
+                SdkErrorCode::AuthenticationFailed
+            } else {
+                SdkErrorCode::Transport
+            };
+            let failure = result.as_ref().err().map(|e| ConnectionFailure {
+                stage,
+                code: if stopped {
+                    code
+                } else {
+                    SdkError::classify(e).unwrap_or(code)
+                },
+                detail: e.to_string(),
+            });
+            s.state = if s.was_ready {
+                ConnectionTaskState::Closed
+            } else if stopped {
+                ConnectionTaskState::Cancelled
+            } else {
+                ConnectionTaskState::Failed
+            };
+            s.revision += 1;
+            s.failure = failure.or_else(|| {
+                (stopped || !s.was_ready).then(|| ConnectionFailure {
+                    stage,
+                    code,
+                    detail: if stopped {
+                        "连接所属代次已停止".into()
+                    } else {
+                        "连接在就绪前结束".into()
+                    },
+                })
+            });
+        });
+    }
+}
+
+/// 工作者异常退出时也结算任务；不允许句柄永久停留在连接中。
+pub(super) struct ConnectionWorker(pub ConnectionTask);
+
+impl Drop for ConnectionWorker {
+    fn drop(&mut self) {
+        self.0.finish(&Err(anyhow::anyhow!("连接工作者退出")));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_is_instance_scoped_and_late_success_cannot_win() {
+        let parent = StopToken::default();
+        let task = ConnectionTask::new(1, MediumKind::Wlan, &parent);
+        let other = ConnectionTask::new(1, MediumKind::Ble, &parent);
+        task.authenticating();
+        assert!(task.cancel());
+        let fixture =
+            PeerIdentity::from_authenticated(Some("F1F2F3F4"), "fixture-cert", None).unwrap();
+        task.authenticated(&fixture);
+        task.initializing();
+        assert!(task.commit_ready(|| Ok(())).is_err());
+        let snapshot = task.wait_ready(Duration::ZERO);
+        assert_eq!(snapshot.state, ConnectionTaskState::Cancelled);
+        assert!(snapshot.peer.is_none());
+        assert_eq!(other.snapshot().state, ConnectionTaskState::Connecting);
+        assert!(!other.stop_token().is_stopped());
+        parent.request_stop();
+        assert!(other.stop_token().is_stopped());
+        other.finish(&Ok(()));
+        assert_eq!(other.snapshot().state, ConnectionTaskState::Cancelled);
+    }
+
+    #[test]
+    fn worker_exit_preserves_ready_history_and_structured_failure() {
+        let parent = StopToken::default();
+        let task = ConnectionTask::new(1, MediumKind::Wlan, &parent);
+        let worker = ConnectionWorker(task.clone());
+        let fixture =
+            PeerIdentity::from_authenticated(Some("F1F2F3F4"), "fixture-cert", None).unwrap();
+        task.authenticating();
+        task.authenticated(&fixture);
+        task.initializing();
+        task.commit_ready(|| Ok(())).unwrap();
+        assert_eq!(
+            task.wait_ready(Duration::ZERO).state,
+            ConnectionTaskState::Ready
+        );
+        assert!(!task.cancel());
+        drop(worker);
+        let snapshot = task.snapshot();
+        assert_eq!(snapshot.state, ConnectionTaskState::Closed);
+        assert!(snapshot.was_ready);
+        assert_eq!(snapshot.failure.unwrap().stage, ConnectionTaskState::Ready);
+    }
+}

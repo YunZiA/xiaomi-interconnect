@@ -1,0 +1,333 @@
+#!/usr/bin/env bash
+# 架构防回退静态门禁脚本（Single Source of Truth & Anti-Drift Gates）。
+# 任何一项违规都会打印具体命中位置并以非零状态退出，供本地检查与 CI 阻塞打包使用。
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+CORE_SRC="sdk/crates/interconnect-core/src"
+LINUX_DRIVER_SRC="sdk/crates/interconnect-driver-linux/src"
+WINDOWS_DRIVER_SRC="sdk/crates/interconnect-driver-windows/src"
+
+if ! command -v rg >/dev/null 2>&1; then
+    echo "错误：未找到 rg (ripgrep)，无法执行架构门禁检查" >&2
+    exit 2
+fi
+
+FAILED=0
+
+check_absent() {
+    local title="$1"
+    shift
+    local output
+    if output="$(rg -n "$@" 2>/dev/null)"; then
+        echo "[门禁失败] $title"
+        echo "$output"
+        echo
+        FAILED=1
+    else
+        local rc=$?
+        if [[ $rc -ne 1 ]]; then
+            echo "[门禁错误] 执行检查 '$title' 失败（退出码 $rc）" >&2
+            exit "$rc"
+        fi
+    fi
+}
+
+# Gate 1: GPUI 色彩统一收口至 theme.rs，禁止在 views/components/workspace 中硬编码 rgb/rgba/hsla
+check_absent \
+    "src/gpui_app/ 除 theme.rs 外禁止硬编码 rgb()/rgba()/hsla()" \
+    '\b(rgb|rgba|hsla)\s*\(' \
+    src/gpui_app/ \
+    --glob '!theme.rs'
+
+# Gate 2: GPUI views 层禁止直接越权调用宿主 API、子进程或未封装的 daemon RPC
+check_absent \
+    "src/gpui_app/views/ 禁止出现 host::file_manager / resolve_download_dir / Command::new / .call(" \
+    'host::file_manager|resolve_download_dir|Command::new|\.call\(' \
+    src/gpui_app/views/
+
+check_absent \
+    "GPUI views 不直接依赖业务服务实现，必须经 backend" \
+    'crate::services::|use[[:space:]]+services::' \
+    src/gpui_app/views/
+
+check_absent \
+    "业务服务不得直接调用 GPUI" \
+    -U 'crate\s*::\s*gpui_app\s*(::|[;,{])|use\s+crate\s*::\s*\{[^;]*\bgpui_app\b' src/services/
+
+check_absent \
+    "业务服务不得依赖应用 Runtime" \
+    -U 'crate\s*::\s*runtime\s*(::|[;,{])|use\s+crate\s*::\s*\{[^;]*\bruntime\b' src/services/
+
+check_absent \
+    "Runtime 装配层不得反向依赖 GPUI" \
+    -U 'crate\s*::\s*gpui_app\s*(::|[;,{])|use\s+crate\s*::\s*\{[^;]*\bgpui_app\b' src/runtime/
+
+check_absent \
+    "Continuity 通用协议层不得依赖 Runtime、业务服务或 GPUI" \
+    -U 'crate\s*::\s*(runtime|services|gpui_app)\s*(::|[;,{])|use\s+crate\s*::\s*\{[^;]*\b(runtime|services|gpui_app)\b' src/continuity/
+
+check_absent \
+    "SDK Core 禁止应用层、配置、凭据及原生驱动依赖" \
+    -U 'crate\s*::\s*(host|runtime|services|gpui_app|platform|bluetooth|paths)\s*(::|[;,{])|use\s+crate\s*::\s*\{[^;]*\b(host|runtime|services|gpui_app|platform|bluetooth|paths)\b|\b(AppConfig|CredentialVault|StoredCredential|DEFAULT_MAX_HISTORY)\b|interconnect_driver_(linux|windows)::|bluer::|windows::Devices::(Bluetooth|WiFiDirect)|gpui::|wgpu::|arboard::' \
+    "$CORE_SRC" --glob '*.rs'
+
+check_absent \
+    "过渡 Continuity 层不允许重新读取桌面配置或凭据" \
+    '\b(AppConfig|CredentialVault|StoredCredential|DEFAULT_MAX_HISTORY)\b' \
+    src/continuity/ --glob '*.rs'
+
+check_absent \
+    "已收口的专用会话端口不得回到过渡协议层" \
+    '\b(MirrorSessionPort|RemoteSessionPort|NotificationSessionPort|NotificationRoute|RemoteFileRouteOrchestrator|RemoteFileRouteAction|mishare_reply|ringfind_payload|notification_rpc_opened)\b' \
+    src/continuity/ --glob '*.rs'
+
+check_absent \
+    "业务服务禁止依赖具体互联平台驱动" \
+    'interconnect_driver_(linux|windows)::|bluer::|windows::Devices::(Bluetooth|WiFiDirect)|crate::platform::wifi_p2p' \
+    src/services/ --glob '*.rs'
+
+check_absent \
+    "驱动不得反向访问主应用或业务" \
+    -U 'crate\s*::\s*(runtime|services|gpui_app|host)\s*(::|[;,{])|xiaomi_interconnect::|use\s+crate\s*::\s*\{[^;]*\b(runtime|services|gpui_app|host)\b' \
+    "$LINUX_DRIVER_SRC" "$WINDOWS_DRIVER_SRC" --glob '*.rs'
+
+check_absent \
+    "禁止恢复已迁出的进程级身份、P2P 或 GATT 业务调度状态" \
+    '\b(PENDING_DEVICE_TYPE_EVICT_COUNT|request_device_type_cache_evict|has_pending_device_type_cache_evict|take_pending_device_type_cache_evict|GATT_SESSION_LOCKS|CLIPBOARD_PRIORITY|HIGH_PRIORITY_GATT_PENDING|PENDING_P2P_CHANNEL_SERVERS|FAILED_P2P_CHANNEL_SERVERS|LAST_LAN_PEER_MS|PLUGIN_HOST|SERVICE_COMMAND_BUS|CANCELLED_MISHARE_TRANSFERS|TRANSFER_POLICY|FORCED_INFO_SYNC)\b' \
+    src/ "$CORE_SRC" "$LINUX_DRIVER_SRC" "$WINDOWS_DRIVER_SRC" --glob '*.rs'
+
+check_absent \
+    "宿主基础设施不得依赖应用 Runtime" \
+    -U 'crate\s*::\s*(runtime|services|continuity|bluetooth|gpui_app|platform)\s*(::|[;,{])|use\s+crate\s*::\s*\{[^;]*\b(runtime|services|continuity|bluetooth|gpui_app|platform)\b' src/host/
+
+check_absent \
+    "平台层不得依赖 BLE 业务及上层模块" \
+    -U 'crate\s*::\s*(bluetooth|continuity|services|runtime|gpui_app)\s*(::|[;,{])|use\s+crate\s*::\s*\{[^;]*\b(bluetooth|continuity|services|runtime|gpui_app)\b' src/platform/
+
+check_absent \
+    "BLE 传输层不得依赖协议、业务、Runtime 或 UI" \
+    -U 'crate\s*::\s*(continuity|services|runtime|gpui_app)\s*(::|[;,{])|use\s+crate\s*::\s*\{[^;]*\b(continuity|services|runtime|gpui_app)\b' src/bluetooth/
+
+check_absent \
+    "不得重新引入进程级全局业务宿主或会话事件/命令总线" \
+    'static\s+(PLUGIN_HOST|SERVICE_EVENT_SINK|SERVICE_COMMAND_BUS)\b' src/
+
+check_absent \
+    "地图组件不直接访问运行时异步执行器或默认目录" \
+    'runtime::async_rt|default_data_directory' \
+    src/gpui_app/components/tile_map/
+
+check_absent \
+    "GPUI 模型转换不得探测默认目录、下载设备图片或猜测用户文件路径" \
+    'default_data_directory|resolve_or_fetch_device_model|lookup_cached_device_model|resolve_download_dir|var_os\("HOME"\)' \
+    src/gpui_app/backend/models.rs src/gpui_app/backend/models/
+
+# 所有者标记与端点缓存必须由同一个事务模块管理。
+check_absent \
+    "account-cache-owner 只能出现在 endpoint_cache.rs" \
+    'account-cache-owner' src/ "$CORE_SRC" --glob '!**/discovery/endpoint_cache.rs'
+
+check_absent \
+    "仅运行时启动入口可初始化 AppConfig；其他读取不得写盘" \
+    'AppConfig::load_or_default\(' src/ \
+    --glob '!**/runtime/mod.rs' --glob '!**/host/config.rs'
+
+check_absent \
+    "业务缓存必须使用所属运行时的数据目录" \
+    'default_data_directory\(' \
+    src/services/ src/continuity/session/ \
+    src/gpui_app/backend/ src/continuity/transport/ src/gpui_app/theme.rs
+
+check_absent \
+    "身份和密钥持久化必须使用公共原子文件写入" \
+    'std::fs::(write|rename)\(' \
+    "$CORE_SRC/identity/cert_enrol.rs" "$CORE_SRC/identity/profile.rs" \
+    "$CORE_SRC/auth/adv_key_store.rs" "$CORE_SRC/auth/d2d_store.rs" \
+    "$CORE_SRC/auth/peer_store.rs"
+
+check_absent \
+    "投屏动态库不得先构造非空函数指针再检查符号" \
+    'transmute\(libc::dlsym|as \*const \(\)\)\.is_null\(' \
+    src/services/mirror/
+
+check_absent \
+    "libav 解码和 X11 投屏窗口使用可空类型的动态符号查询" \
+    'libc::dlsym\(' \
+    src/services/mirror/media/decoder/libav.rs src/services/mirror/wgpu_window/linux.rs
+
+check_absent \
+    "Linux uptime 只由 SDK 公共时间模块读取" \
+    '/proc/uptime' src/ "$CORE_SRC" --glob '!**/util/clock.rs'
+
+check_absent \
+    "BLE 平台角色只能通过统一角色管理器启动" \
+    'BleScanner::start\(|BleAdvertiser::start\(|GattServer::start\(' \
+    src/
+
+check_absent \
+    "BLE 业务与 Runtime 不直接持有平台适配器句柄" \
+    'Arc<([^>]*::)?Adapter>|\bble_adapter\(\)|\bhas_ble_adapter\(' \
+    src/runtime/ src/services/
+
+# Gate 3: 持久化端点/密钥与默认数据目录单源约束
+check_absent \
+    "ble-wlan-endpoints.json 只能出现在 endpoint_cache.rs" \
+    'ble-wlan-endpoints\.json' \
+    src/ "$CORE_SRC" \
+    --glob '!**/discovery/endpoint_cache.rs'
+
+check_absent \
+    "d2d-keys.json 只能出现在 d2d_store.rs 与 identity/bootstrap.rs" \
+    'd2d-keys\.json' \
+    src/ "$CORE_SRC" \
+    --glob '!**/auth/d2d_store.rs' \
+    --glob '!**/identity/bootstrap.rs'
+
+check_absent \
+    "adv-keys.json 只能出现在 adv_key_store.rs 与 identity/bootstrap.rs" \
+    'adv-keys\.json' \
+    src/ "$CORE_SRC" \
+    --glob '!**/auth/adv_key_store.rs' \
+    --glob '!**/identity/bootstrap.rs'
+
+check_absent \
+    "兼容会话层禁止硬编码 \$HOME/.local/share 或 .local/share/clipboard-sync" \
+    '\$HOME/\.local/share|\.local/share/clipboard-sync' \
+    src/continuity/session/
+
+# Gate 4: 协议与共享 UI 原语不变量
+check_absent \
+    "outbound_kcp.rs 禁止硬编码 logi_conn_id = 300/301" \
+    'logi_conn_id.*=\s*30[01]\b' \
+    src/services/file_transfer/engine/outbound_kcp.rs
+
+check_absent \
+    "src/gpui_app/views/ 禁止绕过 ui_switch 直接绘制 switch_track" \
+    'switch_track' \
+    src/gpui_app/views/
+
+check_absent \
+    "mipush_cloud.rs 禁止保留重复的 MICLOUD_AES_IV 或 aes128_cbc_ 实现" \
+    'MICLOUD_AES_IV|aes128_cbc_' \
+    src/services/notify_trans/mipush_cloud.rs
+
+# 传输协议不得反向进入平台接入层。
+check_absent \
+    "Wi-Fi P2P 平台层禁止依赖 NetBus、KCP 或 Channel RPC" \
+    'continuity::|XiaomiKcpSession|ChannelRpc(Server|Client)|LogiConn' \
+    "$LINUX_DRIVER_SRC/wifi_p2p/" "$WINDOWS_DRIVER_SRC/wifi_p2p/"
+
+check_absent \
+    "BLE 业务客户端禁止重复构造物理同步请求或访问平台原生 GATT 句柄" \
+    'PhysConnSyncDeviceInfoRequestFrame\s*\{|on_physical_sync_(timeout|response)\(|backend::Link|bluer::gatt|windows::Devices::Bluetooth' \
+    src/services/ \
+    --glob 'ble_gatt.rs'
+
+check_absent \
+    "不得恢复集中会话装配或缓存已失败的 P2P 通道" \
+    '\b(SessionBindings|session_bindings|P2pHandoffStore|remember_failed_p2p_channel_server|take_failed_p2p_channel_server)\b' \
+    src/ "$CORE_SRC" --glob '*.rs'
+
+check_absent \
+    "应用层不得重新实现 SDK 持有的 P2P 入组或 KCP 控制连接" \
+    'XiaomiKcp(Session|Listener)::(connect|bind|bind_and_connect)\(|\b(connect_control_session|connect_to_phone_p2p_group)\(' \
+    src/ --glob '*.rs'
+
+check_absent \
+    "SDK 底层 P2P 介质不得反向依赖会话、服务注册或业务通道" \
+    '\b(session|service_contract|channel_rpc)::' "$CORE_SRC/transport/p2p/" --glob '*.rs'
+
+check_absent \
+    "业务不可为 SDK GattClient 增加业务 inherent impl" \
+    'impl\s+GattClient\b' src/services/
+
+check_absent \
+    "投屏媒体解码层不得依赖窗口、渲染或运行时协议控制" \
+    'wgpu::|raw_window_handle::|wgpu_window::|runtime::plugins' \
+    src/services/mirror/media/
+
+check_absent \
+    "投屏窗口仅允许 session_control.rs 直接访问运行时协议会话" \
+    'runtime::plugins|runtime::process_runtime|MirrorCastMessage|ProtoFinger|ProtoCommand' \
+    src/services/mirror/wgpu_window/ \
+    --glob '!session_control.rs'
+
+check_absent \
+    "桌面 Runtime 不得重新启用旧 WLAN 监听或兼容会话装配" \
+    'manage_wlan\s*=\s*false|inbound::run_service\(|restart_transport_sessions\(|register_authenticated_peer\(|send_file_via_continuity_kcp\(|connect_mirror_control_and_data\(' \
+    src/runtime/ --glob '*.rs'
+
+check_absent \
+    "应用层不得再次启动 SDK 独占的 BLE 平台角色" \
+    '\.start_(scanner|advertiser|peripheral)\(|\bBleRoles::(observe|advertise|peripheral)\(' \
+    src/runtime/ src/services/ --glob '*.rs'
+
+check_absent \
+    "剪贴板出站不得读取磁盘广播密钥或依赖专用 P2P 装配" \
+    'read_local_key|AdvKeyStore|SessionBindings|\bbindings\.p2p\b' \
+    src/runtime/clipboard_publication.rs src/runtime/sync/clipboard_sync.rs
+
+check_absent \
+    "桌面 Runtime 由启动入口显式注入，禁止恢复进程级 Runtime 查找" \
+    '\b(PROCESS_RUNTIME|process_runtime|set_process_runtime|report_to_owner)\b' \
+    src/ --glob '*.rs'
+
+check_absent \
+    "平台驱动只能依赖 driver_api，不解析 SDK 业务广播或硬编码 Core 特征组" \
+    '\bsdk\s*::|\b(XIAOMI_BLE_SERVICE_UUID|XIAOMI_MANUFACTURER_ID|GATT_CHAR_FCC0_WRITE_UUID|GATT_CHAR_FCC0_NOTIFY_UUID)\b' \
+    "$LINUX_DRIVER_SRC" "$WINDOWS_DRIVER_SRC" --glob '*.rs'
+
+check_absent \
+    "底层领域、宿主及业务契约不得反向依赖 SDK 门面" \
+    '\bsdk\s*::' "$CORE_SRC/domain/" "$CORE_SRC/host_api.rs" "$CORE_SRC/service_contract/" "$CORE_SRC/driver_api/" --glob '*.rs'
+
+check_absent \
+    "驱动契约不得反向依赖 BLE 业务协议或暴露专有线路常量" \
+    '\b(ble_proto|ble_constants)\s*::|\bmod\s+ble_constants\b' "$CORE_SRC/driver_api/" --glob '*.rs'
+
+check_absent \
+    "错误门面不得反向依赖有状态会话、事件或传输实现" \
+    '\b(session|netbus|channel_rpc|ble_proto|events)\s*::' "$CORE_SRC/errors.rs"
+
+check_absent \
+    "认证层不得反向引入线路编码模块" \
+    '\bwire\s*::' "$CORE_SRC/auth/" --glob '*.rs'
+
+check_absent \
+    "NetBus 邮箱与路由原语不得反向依赖高层会话、RPC 或 Topic 注册表" \
+    '\b(channel_rpc|message_center|session)\s*::' "$CORE_SRC/netbus/" --glob '*.rs'
+
+check_absent \
+    "线路编码与 Topic 注册表不得反向依赖 NetBus 会话实现" \
+    '\bnetbus\s*::' "$CORE_SRC/wire/" "$CORE_SRC/message_center/" --glob '*.rs'
+
+check_absent \
+    "Linux BLE 公共工作器必须通过中立后端契约访问平台绑定" \
+    '\bas\s+native\b|\bbackend::native\b' "$LINUX_DRIVER_SRC/ble/" --glob '*.rs'
+
+check_absent \
+    "GPUI 页面必须使用共享搜索组件" \
+    'icons/search\.svg' src/gpui_app/views/
+
+check_absent \
+    "GPUI 常用字号与圆角必须使用设计 Token" \
+    '\.text_size\(px\((11\.?0?|11\.5|12\.?0?|12\.5|13\.?0?|13\.5|14\.?0?|14\.5|15\.?0?)\)\)|\.rounded\(px\((4|6|7|8|10|12|14|16)\.0\)\)' src/gpui_app/
+
+check_absent \
+    "旧 WLAN 会话入口不得重新加入应用模块树" \
+    '\bmod\s+(inbound|outbound|clipboard_subroute|peer_subroute|lan_preference|route_validation)\s*;|\boutbound_manager\b' \
+    src/continuity/session/mod.rs
+
+check_absent \
+    "GPUI 强类型业务命令不得绕回 JSON 控制面" \
+    '\bfn\s+call\s*\(|\b(self|client)\.call\s*\(|serde_json::(Value|json)' \
+    src/gpui_app/backend/client.rs
+
+if [[ "$FAILED" -ne 0 ]]; then
+    echo "架构防回退门禁检查未通过。" >&2
+    exit 1
+fi
+
+echo "所有架构防回退静态门禁检查已通过。"

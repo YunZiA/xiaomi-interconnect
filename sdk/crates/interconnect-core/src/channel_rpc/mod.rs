@@ -60,6 +60,7 @@ pub enum ChannelResponse {
 /// Handler 本轮主动发送数据以及接收等待窗口。停止或路由失效时返回 None。
 pub struct SocketPoll {
     pub outbound: Vec<Vec<u8>>,
+    pub deliveries: Vec<crate::delivery::ClaimedDelivery>,
     pub receive_timeout: Duration,
 }
 
@@ -73,7 +74,7 @@ mod rpc_worker;
 mod server;
 mod stream;
 pub use stream::{ChannelStreamCancelled, ChannelStreamLiveness, EncryptedChannelStream, read_full_chunk};
-pub use rpc_worker::run_rpc_channel;
+pub use rpc_worker::{finish_rpc_channel, run_rpc_channel};
 pub(crate) use rpc_worker::run_rpc_channel_with_poll;
 pub mod wire_packet;
 

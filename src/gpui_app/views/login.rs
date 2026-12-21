@@ -1,15 +1,14 @@
+use crate::gpui_app::components::tokens::{FONT_BODY_LG, FONT_BODY_SM, FONT_CAPTION, FONT_MD, RADIUS_CONTROL, RADIUS_SM};
 use gpui::{
     div, img, prelude::*, px, Context, Focusable, InteractiveElement, IntoElement, MouseButton,
     ParentElement, StatefulInteractiveElement, Styled, Window,
 };
 
 use crate::gpui_app::assets::{app_icon, sidebar_icon};
-use crate::gpui_app::backend::{
-    AppSnapshot, LoginStepOutcome, PassportLoginSession, VerifyChannel,
-};
+use crate::gpui_app::backend::{LoginStepOutcome, PassportLoginSession, VerifyChannel};
 use crate::gpui_app::components::{
     ui_button, ui_checkbox, ui_icon_button, ButtonSize, ButtonVariant, CheckboxShape,
-    FocusScopeExt, WindowDragExt,
+    FocusScopeExt, InputFrameStyle, WindowDragExt, ui_input_frame,
 };
 use crate::gpui_app::store::{ConfirmGuard, ViewServices};
 use crate::gpui_app::text_input::{TextInput, TextInputEvent};
@@ -154,6 +153,7 @@ impl LoginView {
         cx.notify();
         let session_arc = self.login_session.clone();
         let client = self.client.clone();
+        let snapshot_client = client.clone();
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
@@ -171,20 +171,23 @@ impl LoginView {
                             tracing::warn!(%error, "无法在系统密钥环保存登录凭据");
                         }
                     }
-                    let snap = client.fetch_snapshot();
-                    Ok::<(LoginStepOutcome, AppSnapshot, Option<VerifyChannel>), anyhow::Error>((
+                    Ok::<(LoginStepOutcome, Option<VerifyChannel>), anyhow::Error>((
                         step,
-                        snap,
                         guard.channel,
                     ))
                 })
                 .await;
 
+            // 登录网络步骤不占有快照租约；无论成功或失败，完成后重新读取权威状态。
+            let Ok(command) = this.update(cx, |this, cx| this.begin_snapshot_command(cx)) else { return; };
+            let snap = cx.background_executor()
+                .spawn(async move { snapshot_client.fetch_snapshot() })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.set_busy_message(None, cx);
+                this.replace_snapshot(&command, snap, cx);
                 match outcome {
-                    Ok((LoginStepOutcome::Authenticated(_), snap, _)) => {
-                        this.replace_snapshot(snap, cx);
+                    Ok((LoginStepOutcome::Authenticated(_), _)) => {
                         this.password_input.update(cx, |i, cx| i.clear(cx));
                         this.code_input.update(cx, |i, cx| i.clear(cx));
                         this.active = false;
@@ -197,10 +200,8 @@ impl LoginView {
                             cooldown_secs,
                             rate_limited,
                         },
-                        snap,
                         ch,
                     )) => {
-                        this.replace_snapshot(snap, cx);
                         this.login_stage =
                             LoginStage::EnterCode(ch.unwrap_or(VerifyChannel::Sms));
                         this.start_resend_countdown(cooldown_secs, cx);
@@ -361,8 +362,6 @@ impl LoginView {
             LoginStage::Credentials => "登录并连接",
             LoginStage::EnterCode(_) => "验证并登录",
         };
-        let input_bg = palette.login_input_bg;
-
         div()
             .id("compact-login-root")
             .focus_scope(10, cx)
@@ -391,7 +390,7 @@ impl LoginView {
                             .window_drag_area()
                             .child(
                                 div()
-                                    .text_size(px(14.0))
+                                    .text_size(px(FONT_BODY_LG))
                                     .text_color(palette.login_subtle)
                                     .child("小米互联"),
                             ),
@@ -439,7 +438,7 @@ impl LoginView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(FONT_CAPTION))
                                     .text_color(palette.login_subtle)
                                     .child("使用与手机相同的小米账号开启跨端协同"),
                             ),
@@ -462,40 +461,16 @@ impl LoginView {
                                 .flex_col()
                                 .gap_2p5()
                                 .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(38.0))
+                                    ui_input_frame(InputFrameStyle::Login { focused: account_focused }, palette)
                                         .px_3p5()
-                                        .rounded(px(8.0))
-                                        .bg(input_bg)
-                                        .border_1()
-                                        .border_color(if account_focused {
-                                            palette.accent
-                                        } else {
-                                            gpui::transparent_black()
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(13.5))
+                                        .text_size(px(FONT_MD))
                                         .text_color(palette.text_primary)
                                         .child(self.account_input.clone()),
                                 )
                                 .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(38.0))
+                                    ui_input_frame(InputFrameStyle::Login { focused: password_focused }, palette)
                                         .pl_3p5()
                                         .pr_2()
-                                        .rounded(px(8.0))
-                                        .bg(input_bg)
-                                        .border_1()
-                                        .border_color(if password_focused {
-                                            palette.accent
-                                        } else {
-                                            gpui::transparent_black()
-                                        })
-                                        .flex()
-                                        .items_center()
                                         .justify_between()
                                         .gap_2()
                                         .child(
@@ -503,7 +478,7 @@ impl LoginView {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .overflow_hidden()
-                                                .text_size(px(13.5))
+                                                .text_size(px(FONT_MD))
                                                 .text_color(palette.text_primary)
                                                 .child(self.password_input.clone()),
                                         )
@@ -513,7 +488,7 @@ impl LoginView {
                                                 .w(px(26.0))
                                                 .h(px(26.0))
                                                 .flex_shrink_0()
-                                                .rounded(px(6.0))
+                                                .rounded(px(RADIUS_SM))
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(palette.surface_hover))
                                                 .on_mouse_down(
@@ -567,7 +542,7 @@ impl LoginView {
                                         ))
                                         .child(
                                             div()
-                                                .text_size(px(12.5))
+                                                .text_size(px(FONT_BODY_SM))
                                                 .text_color(palette.text_secondary)
                                                 .child("记住密码"),
                                         ),
@@ -582,21 +557,9 @@ impl LoginView {
                             "重新发送".to_owned()
                         };
                         el.child(
-                            div()
-                                .w_full()
-                                .h(px(38.0))
+                            ui_input_frame(InputFrameStyle::Login { focused: code_focused }, palette)
                                 .pl_3p5()
                                 .pr_2p5()
-                                .rounded(px(8.0))
-                                .bg(input_bg)
-                                .border_1()
-                                .border_color(if code_focused {
-                                    palette.accent
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .flex()
-                                .items_center()
                                 .justify_between()
                                 .gap_2()
                                 .child(
@@ -604,7 +567,7 @@ impl LoginView {
                                         .flex_1()
                                         .min_w_0()
                                         .overflow_hidden()
-                                        .text_size(px(13.5))
+                                        .text_size(px(FONT_MD))
                                         .text_color(palette.text_primary)
                                         .child(self.code_input.clone()),
                                 )
@@ -615,7 +578,7 @@ impl LoginView {
                                         .whitespace_nowrap()
                                         .px_2()
                                         .py_1()
-                                        .rounded(px(6.0))
+                                        .rounded(px(RADIUS_SM))
                                         .when(cd == 0, |d| {
                                             d.cursor_pointer()
                                                 .hover(|s| s.bg(palette.surface_hover))
@@ -627,7 +590,7 @@ impl LoginView {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.resend_verification_code(cx);
                                         }))
-                                        .text_size(px(12.0))
+                                        .text_size(px(FONT_CAPTION))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(if cd > 0 {
                                             palette.login_subtle
@@ -644,9 +607,9 @@ impl LoginView {
                                 .w_full()
                                 .px_3()
                                 .py_1p5()
-                                .rounded(px(7.0))
+                                .rounded(px(RADIUS_CONTROL))
                                 .bg(palette.danger_bg)
-                                .text_size(px(12.0))
+                                .text_size(px(FONT_CAPTION))
                                 .text_color(palette.danger)
                                 .child(err),
                         )
@@ -685,7 +648,7 @@ impl LoginView {
                             div()
                                 .id("compact-login-back-credentials")
                                 .cursor_pointer()
-                                .text_size(px(12.5))
+                                .text_size(px(FONT_BODY_SM))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(palette.login_link)
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -701,7 +664,7 @@ impl LoginView {
                         div()
                             .id("compact-login-quit-daemon")
                             .cursor_pointer()
-                            .text_size(px(12.5))
+                            .text_size(px(FONT_BODY_SM))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(palette.login_link)
                             .on_click(cx.listener(|this, _, window, cx| {

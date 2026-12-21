@@ -1,8 +1,9 @@
 //! `小米互传`视图：单层顶栏、在线设备拖拽投送面板与实时传输记录列表。
 
+use crate::gpui_app::components::tokens::{FONT_BODY_LG, FONT_CAPTION, FONT_CAPTION_COMPACT, FONT_MD, FONT_TITLE, RADIUS_CARD_SM};
 use gpui::{
     Context, ExternalPaths, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, div, prelude::*, px, transparent_black,
+    StatefulInteractiveElement, Styled, div, prelude::*, px,
 };
 
 use crate::gpui_app::assets::device_model_image_sized;
@@ -118,19 +119,21 @@ impl MiShareView {
         );
         cx.notify();
         let client = self.client.clone();
+        let snapshot_client = client.clone();
         cx.spawn(async move |this, cx| {
-            let (sent_res, snap) = cx
+            let sent_res = cx
                 .background_executor()
-                .spawn(async move {
-                    let res = client.send_mishare_files(&paths, target_effective.as_deref());
-                    let snap = client.fetch_snapshot();
-                    (res, snap)
-                })
+                .spawn(async move { client.send_mishare_files(&paths, target_effective.as_deref()) })
+                .await;
+            // 文件准备可能耗时很长，只在最终快照读取期间占有修订号租约。
+            let Ok(command) = this.update(cx, |this, cx| this.begin_snapshot_command(cx)) else { return; };
+            let snap = cx.background_executor()
+                .spawn(async move { snapshot_client.fetch_snapshot() })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.mishare_sending_target = None;
                 this.set_busy_message(None, cx);
-                this.replace_snapshot(snap, cx);
+                this.replace_snapshot(&command, snap, cx);
                 match sent_res {
                     Ok(count) if count > 0 => {
                         this.show_toast(format!("已发起 {count} 个文件的隔空互传"), cx);
@@ -152,7 +155,7 @@ impl WorkspacePage for MiShareView {
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_now(cx);
-        self.show_toast("已刷新状态", cx);
+        self.show_toast("正在刷新状态", cx);
     }
 }
 impl Render for MiShareView {
@@ -180,7 +183,6 @@ impl MiShareView {
     ) -> impl IntoElement {
         let devices = &self.snapshot(cx).devices;
         let card_bg = comp_card_bg(palette);
-        let active_border = palette.accent_solid;
         let drag_bg = palette.drag_over_bg;
         let snapshot = self.snapshot(cx);
         let active_transfer = snapshot.transfers.iter().find(|t| !t.is_complete);
@@ -209,7 +211,7 @@ impl MiShareView {
                     .window_drag_area()
                     .child(
                         div()
-                            .text_size(px(15.0))
+                            .text_size(px(FONT_TITLE))
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(palette.text_primary)
                             .child("小米互传"),
@@ -252,17 +254,21 @@ impl MiShareView {
                                             let client = this.client.clone();
                                             this.update_snapshot(cx, |snapshot| { snapshot.transfers.retain(|t| !t.is_complete); });
                                             cx.notify();
+                                            let command = this.begin_snapshot_command(cx);
                                             cx.spawn(async move |this, cx| {
-                                                let snap = cx
+                                                let (result, snap) = cx
                                                     .background_executor()
                                                     .spawn(async move {
-                                                        let _ = client.clear_mishare_transfers();
-                                                        client.fetch_snapshot()
+                                                        let result = client.clear_mishare_transfers();
+                                                        (result, client.fetch_snapshot())
                                                     })
                                                     .await;
                                                 let _ = this.update(cx, |this, cx| {
-                                                    this.replace_snapshot(snap, cx);
-                                                    this.show_toast("已清空互传记录", cx);
+                                                    this.replace_snapshot(&command, snap, cx);
+                                                    match result {
+                                                        Ok(()) => this.show_toast("已清空互传记录", cx),
+                                                        Err(err) => this.show_toast(format!("清空互传记录失败：{err}"), cx),
+                                                    }
                                                     cx.notify();
                                                 });
                                             })
@@ -365,19 +371,17 @@ impl MiShareView {
                                             .w_full()
                                             .px(if compact { px(14.0) } else { px(16.0) })
                                             .py_2p5()
-                                            .rounded(px(10.0))
+                                            .rounded(px(RADIUS_CARD_SM))
                                             .overflow_hidden()
-                                            .bg(card_bg)
-                                            .border_1()
-                                            .border_color(if is_sending_here {
-                                                active_border
+                                            .bg(if is_sending_here {
+                                                palette.accent_bg
                                             } else {
-                                                transparent_black()
+                                                card_bg
                                             })
                                             .cursor_pointer()
                                             .hover(move |s| s.bg(palette.surface_hover))
                                             .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                                                style.bg(drag_bg).border_color(active_border)
+                                                style.bg(drag_bg)
                                             })
                                             .on_drop(cx.listener(
                                                 move |this, paths: &ExternalPaths, _window, cx| {
@@ -427,7 +431,7 @@ impl MiShareView {
                                                             .child(
                                                                 div()
                                                                     .truncate()
-                                                                    .text_size(px(14.0))
+                                                                    .text_size(px(FONT_BODY_LG))
                                                                     .font_weight(
                                                                         gpui::FontWeight::SEMIBOLD,
                                                                     )
@@ -440,7 +444,7 @@ impl MiShareView {
                                                                 div()
                                                                     .w_full()
                                                                     .truncate()
-                                                                    .text_size(px(12.0))
+                                                                    .text_size(px(FONT_CAPTION))
                                                                     .text_color(
                                                                         if is_sending_here {
                                                                             palette.accent
@@ -530,6 +534,11 @@ impl MiShareView {
                                                         ),
                                                     )
                                                 };
+                                                let size_subtitle = if tr.is_complete {
+                                                    size_subtitle
+                                                } else {
+                                                    format!("{size_subtitle} · {}", tr.phase_label())
+                                                };
                                                 let dl_dir =
                                                     PathBuf::from(&snapshot.mishare_save_dir);
                                                 let open_file_path = tr
@@ -548,7 +557,7 @@ impl MiShareView {
                                                     .w_full()
                                                     .px_3p5()
                                                     .py_2p5()
-                                                    .rounded(px(10.0))
+                                                    .rounded(px(RADIUS_CARD_SM))
                                                     .bg(card_bg)
                                                     .overflow_hidden()
                                                     .flex()
@@ -585,7 +594,7 @@ impl MiShareView {
                                                                                 div()
                                                                                     .w_full()
                                                                                     .truncate()
-                                                                                    .text_size(px(13.5))
+                                                                                    .text_size(px(FONT_MD))
                                                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                                                     .text_color(palette.text_primary)
                                                                                     .child(tr.file_name.clone()),
@@ -593,7 +602,7 @@ impl MiShareView {
                                                                             .child(
                                                                                 div()
                                                                                     .truncate()
-                                                                                    .text_size(px(12.0))
+                                                                                    .text_size(px(FONT_CAPTION))
                                                                                     .text_color(palette.text_secondary)
                                                                                     .child(size_subtitle),
                                                                             ),
@@ -607,7 +616,7 @@ impl MiShareView {
                                                                     .gap_1p5()
                                                                     .when(tr.failed, |row| {
                                                                         row.child(ui_danger_pill(
-                                                                            "传输失败",
+                                                                            tr.phase_label(),
                                                                             palette,
                                                                         ))
                                                                     })
@@ -620,9 +629,9 @@ impl MiShareView {
                                                                                 div()
                                                                                     .flex_shrink_0()
                                                                                     .whitespace_nowrap()
-                                                                                    .text_size(px(11.5))
+                                                                                    .text_size(px(FONT_CAPTION_COMPACT))
                                                                                     .text_color(palette.text_muted)
-                                                                                    .child("等待确认…"),
+                                                                                    .child(tr.phase_label()),
                                                                             )
                                                                         },
                                                                     )
@@ -671,7 +680,7 @@ impl MiShareView {
                                                                             div()
                                                                                 .flex_shrink_0()
                                                                                 .whitespace_nowrap()
-                                                                                .text_size(px(11.5))
+                                                                                .text_size(px(FONT_CAPTION_COMPACT))
                                                                                 .text_color(palette.text_muted)
                                                                                 .child("已移除"),
                                                                         )
@@ -698,17 +707,21 @@ impl MiShareView {
                                                                                         },
                                                                                     ); });
                                                                                     cx.notify();
+                                                                                    let command = this.begin_snapshot_command(cx);
                                                                                     cx.spawn(async move |this, cx| {
-                                                                                        let snap = cx
+                                                                                        let (result, snap) = cx
                                                                                             .background_executor()
                                                                                             .spawn(async move {
-                                                                                                let _ = client.cancel_mishare_transfer(&transfer_id);
-                                                                                                client.fetch_snapshot()
+                                                                                                let result = client.cancel_mishare_transfer(&transfer_id);
+                                                                                                (result, client.fetch_snapshot())
                                                                                             })
                                                                                             .await;
                                                                                         let _ = this.update(cx, |this, cx| {
-                                                                                            this.replace_snapshot(snap, cx);
-                                                                                            this.show_toast("已取消互传任务", cx);
+                                                                                            this.replace_snapshot(&command, snap, cx);
+                                                                                            match result {
+                                                                                                Ok(()) => this.show_toast("已取消互传任务", cx),
+                                                                                                Err(err) => this.show_toast(format!("取消互传任务失败：{err}"), cx),
+                                                                                            }
                                                                                             cx.notify();
                                                                                         });
                                                                                     })
@@ -739,17 +752,21 @@ impl MiShareView {
                                                                                         },
                                                                                     ); });
                                                                                     cx.notify();
+                                                                                    let command = this.begin_snapshot_command(cx);
                                                                                     cx.spawn(async move |this, cx| {
-                                                                                        let snap = cx
+                                                                                        let (result, snap) = cx
                                                                                             .background_executor()
                                                                                             .spawn(async move {
-                                                                                                let _ = client.remove_mishare_transfer(&transfer_id);
-                                                                                                client.fetch_snapshot()
+                                                                                                let result = client.remove_mishare_transfer(&transfer_id);
+                                                                                                (result, client.fetch_snapshot())
                                                                                             })
                                                                                             .await;
                                                                                         let _ = this.update(cx, |this, cx| {
-                                                                                            this.replace_snapshot(snap, cx);
-                                                                                            this.show_toast("已删除互传记录", cx);
+                                                                                            this.replace_snapshot(&command, snap, cx);
+                                                                                            match result {
+                                                                                                Ok(()) => this.show_toast("已删除互传记录", cx),
+                                                                                                Err(err) => this.show_toast(format!("删除互传记录失败：{err}"), cx),
+                                                                                            }
                                                                                             cx.notify();
                                                                                         });
                                                                                     })

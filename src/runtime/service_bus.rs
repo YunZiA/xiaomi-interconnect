@@ -42,11 +42,7 @@ impl RuntimeServiceBus {
         let Some((_, bus)) = current.as_ref() else {
             return false;
         };
-        if bus.is_stopped() {
-            return false;
-        }
-        bus.publish_command(command);
-        true
+        bus.publish_command(command)
     }
 }
 
@@ -60,9 +56,12 @@ pub const HUMAN_CAPABILITY_ORDER: [&str; 4] = ["跨端剪贴板", "小米互传"
 pub fn extract_human_capabilities(
     services: &[crate::continuity::wire::sync_frame::BusinessServiceInfoFrame],
 ) -> Vec<String> {
+    human_capabilities_from_names(services.iter().map(|s| s.service_name.as_str()))
+}
+
+pub(super) fn human_capabilities_from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut present = [false; HUMAN_CAPABILITY_ORDER.len()];
-    for s in services {
-        let name = s.service_name.as_str();
+    for name in names {
         if name.eq_ignore_ascii_case("universalClipboard") {
             present[0] = true;
         } else if matches!(
@@ -137,15 +136,4 @@ mod capability_order_tests {
         );
     }
 
-    #[test]
-    fn claim_command_delivery_deduplicates_across_inbound_and_outbound_same_peer() {
-        let tracker = super::XiaomiServiceConnectionTracker::default();
-        assert!(tracker.claim_command_delivery("A1B2C3D4", Some("did-peer-1"), 42));
-        // 同一设备经入站/出站或仅凭短 ID / DID 再次认领同一序号时必须被去重。
-        assert!(!tracker.claim_command_delivery("a1b2c3d4", None, 42));
-        assert!(!tracker.claim_command_delivery("", Some("did-peer-1"), 42));
-        // 不同设备或不同序号不受影响。
-        assert!(tracker.claim_command_delivery("B2C3D4E5", Some("did-peer-2"), 42));
-        assert!(tracker.claim_command_delivery("A1B2C3D4", Some("did-peer-1"), 43));
-    }
 }

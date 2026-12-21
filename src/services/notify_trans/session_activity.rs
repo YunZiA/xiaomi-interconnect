@@ -59,6 +59,27 @@ impl RouteActivity for NotificationRouteActivity {
         if service == SUBSCRIPTION_SERVICE && self.service.is_relay_enabled()
             && self.route.as_ref().is_some_and(ClientRouteGuard::is_current) {
             self.rpc_opened = opened;
+            if let Some(peer) = self.peer_id.as_ref() { self.service.set_channel_ready(peer, opened); }
+        }
+    }
+
+    fn channel_delivery(&mut self, service: &str, receipt: &interconnect_core::sdk::DeliveryReceipt) {
+        if service == SUBSCRIPTION_SERVICE && self.route.as_ref().is_some_and(ClientRouteGuard::is_current) {
+            if let Some(peer) = self.peer_id.as_ref() { self.service.track_subscription(peer, receipt.clone()); }
+        }
+    }
+
+    fn topic_delivery(&mut self, topic: &interconnect_core::sdk::TopicEnvelope, receipt: Option<&interconnect_core::sdk::DeliveryReceipt>) {
+        if topic.key == interconnect_core::sdk::TopicKey::Dynamic(super::TOPIC.into())
+            && super::MessageEntity::decode(&topic.extend_data).is_ok_and(|entity| entity.method_name == super::constants::METHOD_SUB)
+        {
+            if let Some(peer) = self.peer_id.as_ref().filter(|_| self.route.as_ref().is_some_and(ClientRouteGuard::is_current)) {
+                if let Some(receipt) = receipt {
+                    self.service.track_subscription(peer, receipt.clone());
+                } else {
+                    self.service.update_subscription_delivery(peer, interconnect_core::sdk::DeliveryState::NotSent);
+                }
+            }
         }
     }
 }

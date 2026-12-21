@@ -1364,12 +1364,8 @@ fn validate_request(request: &LogiConnRequestFrame) -> anyhow::Result<()> {
 }
 
 fn validate_sync_info(sync_info: &LogiConnSyncInfoFrame) -> anyhow::Result<()> {
-    if sync_info.timeout == 0 {
-        bail!("Xiaomi logical sync-info timeout must not be zero");
-    }
-    if sync_info.trust_level == 0 {
-        bail!("Xiaomi logical sync-info trust level must not be zero");
-    }
+    // 真实 HyperOS 互惠快连与子路由 SyncInfo 可能省略 timeout、trust_level 或 encrypted_cred；
+    // 入站建链与回包方向的严格策略由会话层按角色与信任等级校验。
     if sync_info.service_name.len() > 255 || sync_info.service_name.as_bytes().contains(&0) {
         bail!("Xiaomi logical sync-info service name is invalid");
     }
@@ -1386,9 +1382,9 @@ fn validate_sync_info(sync_info: &LogiConnSyncInfoFrame) -> anyhow::Result<()> {
 
     let has_device_key = sync_info.device_key != 0;
     let has_encrypted_cred = !sync_info.encrypted_cred.is_empty();
-    if has_device_key != has_encrypted_cred {
+    if !has_device_key && has_encrypted_cred {
         bail!(
-            "Xiaomi logical sync-info legacy device key and encrypted credential must appear together"
+            "Xiaomi logical sync-info encrypted credential requires non-zero device key"
         );
     }
     if has_encrypted_cred {
@@ -1398,7 +1394,7 @@ fn validate_sync_info(sync_info: &LogiConnSyncInfoFrame) -> anyhow::Result<()> {
         )?;
     }
 
-    let has_quick_bootstrap = has_device_key && has_encrypted_cred;
+    let has_quick_bootstrap = has_device_key || has_encrypted_cred;
     if has_quick_bootstrap {
         // 原生 DoRequestQuickConnect 复用 tag 8 存放加密后的 Request 封套；此处刻意保持不透明，
         // 须由路由层解析 `device_key` 并完成认证解密后，再对明文调用 `decode_logi_conn_inner_frame`。

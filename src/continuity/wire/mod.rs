@@ -1,4 +1,4 @@
-pub use interconnect_core::sdk::protocol::{adv_crypto, kcp, netbus_frame, trans_packet};
+pub use interconnect_core::sdk::protocol::{adv_crypto, netbus_frame, trans_packet};
 #[cfg(test)]
 mod invariants_tests;
 pub use interconnect_core::sdk::protocol::logical_channel;

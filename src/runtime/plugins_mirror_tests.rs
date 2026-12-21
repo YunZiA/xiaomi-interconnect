@@ -277,8 +277,8 @@ mod tests {
             }
 
             let pes = [
-                0x00, 0x00, 0x01, 0xE0, 0x00, 0x11, 0x80, 0x80, 0x05, 0x21, 0x00, 0x05, 0xBF,
-                0x21, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xFF,
+                0x00, 0x00, 0x01, 0xE0, 0x00, 0x11, 0x80, 0x80, 0x05, 0x21, 0x00, 0x05, 0xBF, 0x21,
+                0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xFF,
             ];
             let mut ts = [0xFFu8; 188];
             ts[0] = 0x47;
@@ -301,7 +301,8 @@ mod tests {
         });
 
         let host = PluginHost::new("442F39E7");
-        host.mirror_cast.set_peer_ip("PHONE_CAST_1", addr.ip().to_string());
+        host.mirror_cast
+            .set_peer_ip("PHONE_CAST_1", addr.ip().to_string());
 
         // 1. 手机端通过 com.xiaomi.mirror:cast 发送 HandshakeMessage（type = 1）
         let phone_hs = MirrorCastMessage::Handshake(ProtoHandshake::default_pc_sink(
@@ -349,6 +350,20 @@ mod tests {
         ))
         .encode();
         let _ = host.dispatch("com.xiaomi.mirror:cast", "PHONE_CAST_1", &on_create);
+        let auth = crate::services::mirror::protocol::ProtoSimpleEvent {
+            session_id: 77,
+            event: 23,
+            value: Some(
+                crate::services::mirror::protocol::proto_simple_event::Value::VStr(
+                    r#"{"authKey":"fixture-auth"}"#.into(),
+                ),
+            ),
+        };
+        host.dispatch(
+            "com.xiaomi.mirror:cast",
+            "PHONE_CAST_1",
+            &MirrorCastMessage::SimpleEvent(auth).encode(),
+        );
 
         // 3. 通过 com.xiaomi.mirror:cast 入队反向触控与导航指令
         let injector = TouchInjector::with_screen(77, 0, 540.0, 1200.0, 1080, 2400);
@@ -377,6 +392,193 @@ mod tests {
         phone_rtsp_server.join().unwrap();
     }
 
+    fn spawn_mock_phone_rtsp(
+        listener: TcpListener,
+        release: Option<std::sync::mpsc::Receiver<()>>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut deframer = RtspStreamDeframer::new();
+            let mut buf = [0u8; 4096];
+            sock.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\n\r\n")
+                .unwrap();
+            let mut m2_done = false;
+            while !m2_done {
+                let n = sock.read(&mut buf).unwrap();
+                deframer.push_bytes(&buf[..n]);
+                while let Some(RtspStreamFrame::Message(m)) = deframer.next_frame().unwrap() {
+                    if m.method() == Some("OPTIONS") {
+                        let cseq = m.cseq().unwrap();
+                        let resp = format!(
+                                "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nPublic: org.wfa.wfd1.0, SETUP, TEARDOWN, PLAY, PAUSE, GET_PARAMETER, SET_PARAMETER\r\n\r\n"
+                            );
+                        sock.write_all(resp.as_bytes()).unwrap();
+                        m2_done = true;
+                    }
+                }
+            }
+            let m5_body = "wfd_trigger_method: SETUP\r\n";
+            let m5 = format!(
+                    "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 2\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{}",
+                    m5_body.len(),
+                    m5_body
+                );
+            sock.write_all(m5.as_bytes()).unwrap();
+
+            let mut playing = false;
+            while !playing {
+                let n = sock.read(&mut buf).unwrap();
+                deframer.push_bytes(&buf[..n]);
+                while let Some(RtspStreamFrame::Message(m)) = deframer.next_frame().unwrap() {
+                    match m.method() {
+                        Some("SETUP") => {
+                            let cseq = m.cseq().unwrap();
+                            let resp = format!(
+                                    "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: 889900;timeout=30\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n"
+                                );
+                            sock.write_all(resp.as_bytes()).unwrap();
+                        }
+                        Some("PLAY") => {
+                            let cseq = m.cseq().unwrap();
+                            let resp = format!(
+                                "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: 889900\r\n\r\n"
+                            );
+                            sock.write_all(resp.as_bytes()).unwrap();
+                            playing = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let pes = [
+                0x00, 0x00, 0x01, 0xE0, 0x00, 0x11, 0x80, 0x80, 0x05, 0x21, 0x00, 0x05, 0xBF, 0x21,
+                0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xFF,
+            ];
+            let mut ts = [0xFFu8; 188];
+            ts[0] = 0x47;
+            ts[1] = 0x41;
+            ts[2] = 0x01;
+            ts[3] = 0x30;
+            let stuff = 184 - pes.len();
+            ts[4] = (stuff - 1) as u8;
+            ts[5] = 0x00;
+            ts[188 - pes.len()..].copy_from_slice(&pes);
+
+            let mut rtp = vec![0x80, 33, 0x00, 0x01, 0, 1, 0x5F, 0x90, 1, 2, 3, 4];
+            rtp.extend_from_slice(&ts);
+
+            let mut interleaved = vec![b'$', 0];
+            interleaved.extend_from_slice(&(rtp.len() as u16).to_be_bytes());
+            interleaved.extend_from_slice(&rtp);
+            sock.write_all(&interleaved).unwrap();
+            if let Some(release) = release {
+                let _ = release.recv_timeout(Duration::from_secs(5));
+            } else {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        })
+    }
+
+    #[test]
+    fn phone_app_relay_alone_and_beside_mirror_uses_independent_rtsp() {
+        use crate::services::mirror::protocol::*;
+        for with_main in [false, true] {
+            let host = PluginHost::new("FIXTURE_HOST");
+            let peer = "FIXTURE_PHONE";
+            host.mirror_cast.set_peer_ip(peer, "127.0.0.1");
+            let sink = host.cast.miplay_sink().unwrap();
+            let mut servers = Vec::new();
+            let mut endpoints = Vec::new();
+            let send = |msg: MirrorCastMessage| host.dispatch("cast", peer, &msg.encode());
+            for screen_id in (if with_main { 0 } else { 1 })..=2u32 {
+                let session_id = 100 + u64::from(screen_id);
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let (release, rx) = std::sync::mpsc::channel();
+                servers.push((release, spawn_mock_phone_rtsp(listener, Some(rx))));
+                if screen_id != 0 {
+                    let event = MirrorCastMessage::SimpleEvent(ProtoSimpleEvent {
+                        event: 16,
+                        session_id: session_id + 200,
+                        value: Some(proto_simple_event::Value::VUint32(1)),
+                    });
+                    let replies = send(event.clone());
+                    assert!(
+                        matches!(MirrorCastMessage::decode(replies.last().unwrap()).unwrap(),
+                        MirrorCastMessage::ScreenAction(a) if a.action==screen_action::OPEN_MIRROR_SCREEN && a.open_mirror_screen_from==create_screen_reason::SEND_APP)
+                    );
+                    assert_eq!(send(event).len(), 1);
+                }
+                let create = MirrorCastMessage::ScreenConfigurationChanged(Box::new(
+                    ProtoScreenConfigurationChanged {
+                        session_id,
+                        screen_id,
+                        port: addr.port().into(),
+                        configuration: screen_config::ON_CREATE,
+                        on_create_from: if screen_id == 0 {
+                            0
+                        } else {
+                            create_screen_reason::SEND_APP
+                        },
+                        ..Default::default()
+                    },
+                ));
+                send(create.clone());
+                send(create);
+                send(MirrorCastMessage::SimpleEvent(ProtoSimpleEvent {
+                    event: 23,
+                    session_id,
+                    value: Some(proto_simple_event::Value::VStr(
+                        serde_json::json!({"authKey":format!("fixture-{screen_id}")}).to_string(),
+                    )),
+                }));
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                while sink
+                    .stats_for(&addr.to_string())
+                    .is_none_or(|s| s.video_frames == 0)
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "等待屏幕 {screen_id} 播放超时"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                endpoints.push(addr.to_string());
+                for target in &endpoints {
+                    assert_eq!(
+                        host.cast.current_state_for(target),
+                        CastSessionState::Streaming
+                    );
+                }
+            }
+            send(MirrorCastMessage::ScreenConfigurationChanged(Box::new(
+                ProtoScreenConfigurationChanged {
+                    session_id: 101,
+                    screen_id: 1,
+                    configuration: screen_config::ON_HIDE,
+                    ..Default::default()
+                },
+            )));
+            assert!(host.mirror_cast.screen_config(peer, 1).is_none());
+            assert_eq!(
+                host.cast.current_state_for(endpoints.last().unwrap()),
+                CastSessionState::Streaming
+            );
+            if with_main {
+                assert_eq!(
+                    host.cast.current_state_for(&endpoints[0]),
+                    CastSessionState::Streaming
+                );
+            }
+            host.cast.stop();
+            for (release, server) in servers {
+                let _ = release.send(());
+                server.join().unwrap();
+            }
+        }
+    }
+
     #[test]
     fn multi_device_concurrent_mirror_sessions_and_isolated_reverse_control() {
         use crate::services::mirror::protocol::{
@@ -385,94 +587,13 @@ mod tests {
         };
         use crate::services::mirror::touch_injector::{MotionAction, TouchInjector};
 
-        let spawn_mock_phone_rtsp = |listener: TcpListener| {
-            std::thread::spawn(move || {
-                let (mut sock, _) = listener.accept().unwrap();
-                let mut deframer = RtspStreamDeframer::new();
-                let mut buf = [0u8; 4096];
-                sock.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\n\r\n")
-                    .unwrap();
-                let mut m2_done = false;
-                while !m2_done {
-                    let n = sock.read(&mut buf).unwrap();
-                    deframer.push_bytes(&buf[..n]);
-                    while let Some(RtspStreamFrame::Message(m)) = deframer.next_frame().unwrap() {
-                        if m.method() == Some("OPTIONS") {
-                            let cseq = m.cseq().unwrap();
-                            let resp = format!(
-                                "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nPublic: org.wfa.wfd1.0, SETUP, TEARDOWN, PLAY, PAUSE, GET_PARAMETER, SET_PARAMETER\r\n\r\n"
-                            );
-                            sock.write_all(resp.as_bytes()).unwrap();
-                            m2_done = true;
-                        }
-                    }
-                }
-                let m5_body = "wfd_trigger_method: SETUP\r\n";
-                let m5 = format!(
-                    "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 2\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{}",
-                    m5_body.len(),
-                    m5_body
-                );
-                sock.write_all(m5.as_bytes()).unwrap();
-
-                let mut playing = false;
-                while !playing {
-                    let n = sock.read(&mut buf).unwrap();
-                    deframer.push_bytes(&buf[..n]);
-                    while let Some(RtspStreamFrame::Message(m)) = deframer.next_frame().unwrap() {
-                        match m.method() {
-                            Some("SETUP") => {
-                                let cseq = m.cseq().unwrap();
-                                let resp = format!(
-                                    "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: 889900;timeout=30\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n"
-                                );
-                                sock.write_all(resp.as_bytes()).unwrap();
-                            }
-                            Some("PLAY") => {
-                                let cseq = m.cseq().unwrap();
-                                let resp = format!(
-                                    "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: 889900\r\n\r\n"
-                                );
-                                sock.write_all(resp.as_bytes()).unwrap();
-                                playing = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-
-                let pes = [
-                    0x00, 0x00, 0x01, 0xE0, 0x00, 0x11, 0x80, 0x80, 0x05, 0x21, 0x00, 0x05, 0xBF,
-                    0x21, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xFF,
-                ];
-                let mut ts = [0xFFu8; 188];
-                ts[0] = 0x47;
-                ts[1] = 0x41;
-                ts[2] = 0x01;
-                ts[3] = 0x30;
-                let stuff = 184 - pes.len();
-                ts[4] = (stuff - 1) as u8;
-                ts[5] = 0x00;
-                ts[188 - pes.len()..].copy_from_slice(&pes);
-
-                let mut rtp = vec![0x80, 33, 0x00, 0x01, 0, 1, 0x5F, 0x90, 1, 2, 3, 4];
-                rtp.extend_from_slice(&ts);
-
-                let mut interleaved = vec![b'$', 0];
-                interleaved.extend_from_slice(&(rtp.len() as u16).to_be_bytes());
-                interleaved.extend_from_slice(&rtp);
-                sock.write_all(&interleaved).unwrap();
-                std::thread::sleep(Duration::from_millis(250));
-            })
-        };
-
         let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr_a = listener_a.local_addr().unwrap();
         let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr_b = listener_b.local_addr().unwrap();
 
-        let server_a = spawn_mock_phone_rtsp(listener_a);
-        let server_b = spawn_mock_phone_rtsp(listener_b);
+        let server_a = spawn_mock_phone_rtsp(listener_a, None);
+        let server_b = spawn_mock_phone_rtsp(listener_b, None);
 
         let host = PluginHost::new("TEST_HOST_01");
         host.mirror_cast.set_peer_ip("TEST_PHONE_A", "127.0.0.1");
@@ -518,6 +639,20 @@ mod tests {
             ))
             .encode();
             let _ = host.dispatch("com.xiaomi.mirror:cast", peer_id, &on_create);
+            let auth = crate::services::mirror::protocol::ProtoSimpleEvent {
+                session_id: 100,
+                event: 23,
+                value: Some(
+                    crate::services::mirror::protocol::proto_simple_event::Value::VStr(
+                        r#"{"authKey":"fixture-auth"}"#.into(),
+                    ),
+                ),
+            };
+            host.dispatch(
+                "com.xiaomi.mirror:cast",
+                peer_id,
+                &MirrorCastMessage::SimpleEvent(auth).encode(),
+            );
         }
 
         let sink = host.cast.miplay_sink().unwrap();
@@ -532,20 +667,15 @@ mod tests {
         // 验证两台设备同时处于活跃推流状态，且各自接收到了 IDR 视频帧
         assert!(host.cast.is_device_active("TEST_PHONE_A"));
         assert!(host.cast.is_device_active("TEST_PHONE_B"));
-        assert_eq!(
-            sink.stats_for("TEST_PHONE_A").unwrap().video_frames,
-            1
-        );
-        assert_eq!(
-            sink.stats_for("TEST_PHONE_B").unwrap().video_frames,
-            1
-        );
+        assert_eq!(sink.stats_for("TEST_PHONE_A").unwrap().video_frames, 1);
+        assert_eq!(sink.stats_for("TEST_PHONE_B").unwrap().video_frames, 1);
 
         // 验证反向控制队列按设备隔离，不会串流
         let injector = TouchInjector::with_screen(100, 0, 540.0, 1200.0, 1080, 2400);
         let finger_a = injector.build_proto_finger(MotionAction::Down, 100.0, 200.0, 0);
         let cmd_b = injector.build_proto_command(command_type::BACK, true);
-        host.mirror_cast.queue_message_for("TEST_PHONE_A", &finger_a);
+        host.mirror_cast
+            .queue_message_for("TEST_PHONE_A", &finger_a);
         host.mirror_cast.queue_message_for("TEST_PHONE_B", &cmd_b);
 
         let out_a = host.mirror_cast.drain_outbound_for("TEST_PHONE_A");

@@ -7,7 +7,7 @@ use crate::driver_api::BleEndpoint;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XiaomiBleAdvertisement {
     pub address: Address,
-    /// 纯字节解码器不签发外设标识；实际扫描驱动在转交观察事件前填充。
+    /// 原生扫描驱动签发的端点；纯字节解码不创建端点。
     pub endpoint: Option<BleEndpoint>,
     pub rssi: Option<i16>,
     pub version: Option<(u8, u8)>,
@@ -21,7 +21,61 @@ pub struct XiaomiBleAdvertisement {
     pub fcc0_a2_payload: Option<Vec<u8>>,
 }
 
+pub(super) struct XiaomiPeerPolicy;
+
+impl crate::driver_api::BlePeerPolicy for XiaomiPeerPolicy {
+    fn gatt_profiles(&self) -> &[crate::driver_api::GattClientProfile] {
+        use crate::{wire::ble_constants::*, driver_api::GattClientProfile};
+        const PROFILES: [GattClientProfile; 2] = [
+            GattClientProfile { service_uuid: XIAOMI_BLE_SERVICE_UUID_FCC0, write_uuid: GATT_CHAR_FCC0_WRITE_UUID, notify_uuid: GATT_CHAR_FCC0_NOTIFY_UUID },
+            GattClientProfile { service_uuid: XIAOMI_BLE_SERVICE_UUID, write_uuid: GATT_CHAR_PRIMARY_UUID, notify_uuid: GATT_CHAR_NOTIFY_UUID },
+        ];
+        &PROFILES
+    }
+    fn has_le_evidence(&self, observation: &crate::driver_api::BleScanObservation) -> bool {
+        use crate::wire::ble_constants::*;
+        observation.service_data.get(&XIAOMI_BLE_SERVICE_UUID_FCC0)
+            .is_some_and(|bytes| XiaomiBleAdvertisement::parse_fcc0(observation.address, None, bytes).is_some())
+            || observation.service_data.get(&XIAOMI_BLE_SERVICE_UUID).is_some_and(|bytes| !bytes.is_empty())
+    }
+
+    fn has_peer_hint(&self, observation: &crate::driver_api::BleScanObservation) -> bool {
+        XiaomiBleAdvertisement::from_observation(observation.clone())
+            .and_then(|adv| adv.id_hash).is_some_and(|id| id.len() == 4)
+    }
+
+    fn same_observed_peer(&self, target: &crate::driver_api::BleScanObservation, candidate: &crate::driver_api::BleScanObservation) -> bool {
+        let (Some(target), Some(candidate)) = (XiaomiBleAdvertisement::from_observation(target.clone()), XiaomiBleAdvertisement::from_observation(candidate.clone())) else { return false; };
+        target.id_hash.as_deref().is_some_and(|id| id.len() == 4 && candidate.id_hash.as_deref() == Some(id))
+            && target.uid_hash.is_none_or(|hash| candidate.uid_hash == Some(hash))
+            && target.device_type.is_none_or(|kind| candidate.device_type == Some(kind))
+    }
+}
+
 impl XiaomiBleAdvertisement {
+    pub(crate) fn scan_filter() -> crate::driver_api::BleScanFilter {
+        use crate::wire::ble_constants::*;
+        crate::driver_api::BleScanFilter {
+            manufacturer_ids: vec![XIAOMI_MANUFACTURER_ID],
+            service_uuids: vec![XIAOMI_BLE_SERVICE_UUID_FCC0, XIAOMI_BLE_SERVICE_UUID],
+        }
+    }
+
+    /// 统一解释平台观察；有效扩展服务数据优先，随后才回退原有厂商数据及服务数据。
+    pub(crate) fn from_observation(observation: crate::driver_api::BleScanObservation) -> Option<Self> {
+        use crate::wire::ble_constants::*;
+        let mut parsed = observation.service_data.get(&XIAOMI_BLE_SERVICE_UUID_FCC0)
+            .and_then(|bytes| Self::parse_fcc0(observation.address, observation.rssi, bytes));
+        if parsed.is_none() {
+            let mut data = observation.manufacturer_data.get(&XIAOMI_MANUFACTURER_ID).cloned().unwrap_or_default();
+            if let Some(bytes) = observation.service_data.get(&XIAOMI_BLE_SERVICE_UUID) { data.extend_from_slice(bytes); }
+            parsed = Self::parse(observation.address, observation.rssi, &data);
+        }
+        let mut parsed = parsed?;
+        parsed.endpoint = observation.endpoint;
+        if parsed.name.is_none() { parsed.name = observation.local_name; }
+        Some(parsed)
+    }
     /// 解析小米厂商数据（0x038F）的 TLV 字节。
     pub fn parse(address: Address, rssi: Option<i16>, bytes: &[u8]) -> Option<Self> {
         if bytes.is_empty() {
@@ -330,6 +384,28 @@ impl XiaomiBleAdvertisement {
 #[cfg(test)]
 mod device_type_tests {
     use super::*;
+
+    #[test]
+    fn observation_policy_preserves_extension_priority_and_rejects_mismatched_siblings() {
+        use crate::{driver_api::{BlePeerPolicy, BleScanObservation}, wire::ble_constants::*};
+        let observation = |id: [u8; 4], hash: [u8; 2], kind: u8| {
+            let mut data = super::build_fcc0_service_data(id, hash, "示例设备", &[3, 4, 5]);
+            data[2] = kind;
+            BleScanObservation {
+                service_data: [(XIAOMI_BLE_SERVICE_UUID_FCC0, data)].into_iter().collect(),
+                manufacturer_data: [(XIAOMI_MANUFACTURER_ID, XiaomiAdvPayloadBuilder::new(2, [9; 4]).build())].into_iter().collect(),
+                ..Default::default()
+            }
+        };
+        let target = observation([1, 2, 3, 4], [5, 6], 1);
+        let parsed = XiaomiBleAdvertisement::from_observation(target.clone()).unwrap();
+        assert!(parsed.is_fcc0);
+        assert_eq!(parsed.id_hash.as_deref(), Some(&[1, 2, 3, 4][..]));
+        assert!(XiaomiPeerPolicy.same_observed_peer(&target, &observation([1, 2, 3, 4], [5, 6], 1)));
+        assert!(!XiaomiPeerPolicy.same_observed_peer(&target, &observation([1, 2, 3, 5], [5, 6], 1)));
+        assert!(!XiaomiPeerPolicy.same_observed_peer(&target, &observation([1, 2, 3, 4], [5, 7], 1)));
+        assert!(!XiaomiPeerPolicy.same_observed_peer(&target, &observation([1, 2, 3, 4], [5, 6], 4)));
+    }
     use crate::ble_proto::{build_fcc0_service_data, XiaomiAdvPayloadBuilder};
 
     #[test]
@@ -409,8 +485,10 @@ impl XiaomiAdvPayloadBuilder {
     /// 将已编码的广播交给驱动，避免原生后端重复构造协议字节。
     pub fn driver_config(&self) -> crate::driver_api::BleAdvConfig {
         crate::driver_api::BleAdvConfig {
+            manufacturer_id: crate::wire::ble_constants::XIAOMI_MANUFACTURER_ID,
             manufacturer_data: self.build(),
-            fcc0_service_data: self.fcc0_service_data.clone(),
+            legacy_service_uuid: crate::wire::ble_constants::XIAOMI_BLE_SERVICE_UUID,
+            extended_service_data: self.fcc0_service_data.clone().map(|bytes| (crate::wire::ble_constants::XIAOMI_BLE_SERVICE_UUID_FCC0, bytes)),
             local_name: self.device_name.clone(),
         }
     }

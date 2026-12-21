@@ -17,28 +17,68 @@ type NotificationSink = dyn Fn(Vec<GattNotification>) -> GattResult<()> + Send +
 struct ConnectionEntry {
     context: GattConnectionContext,
     active: watch::Sender<bool>,
-    handlers: Mutex<Vec<Arc<dyn GattPeripheralHandler>>>,
+    handlers: Mutex<Vec<HandlerEntry>>,
+}
+
+struct HandlerEntry {
+    handler: Arc<dyn GattPeripheralHandler>,
+    // 待完成的连接回调由发起者负责补偿断开，避免 close 在 on_connected 返回前发送断开事件。
+    connected: bool,
+}
+
+fn disconnected(handler: &dyn GattPeripheralHandler, id: &GattConnectionId) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler.on_disconnected(id))).is_err() {
+        tracing::error!("GATT 断开回调异常，继续释放连接");
+    }
 }
 
 impl ConnectionEntry {
     fn attach_handler(&self, handler: Arc<dyn GattPeripheralHandler>) -> GattResult<()> {
-        let mut handlers = self.handlers.lock().unwrap();
-        if !*self.active.borrow() {
-            return Err(GattRequestError::Disconnected);
+        {
+            let mut handlers = self.handlers.lock().map_err(|_| GattRequestError::Failed)?;
+            if !*self.active.borrow() { return Err(GattRequestError::Disconnected); }
+            if let Some(known) = handlers.iter().find(|known| Arc::ptr_eq(&known.handler, &handler)) {
+                // 回调正在运行时不能重入或阻塞等待自己；上层可稍后再次发起请求。
+                return if known.connected { Ok(()) } else { Err(GattRequestError::Failed) };
+            }
+            handlers.push(HandlerEntry { handler: handler.clone(), connected: false });
         }
-        if !handlers.iter().any(|known| Arc::ptr_eq(known, &handler)) {
-            // 此锁只序列化同一连接的回调注册和断开，绝不持有全局连接表锁调用上层。
-            handler.on_connected(&self.context);
-            handlers.push(handler);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler.on_connected(&self.context)));
+        {
+            let mut handlers = match self.handlers.lock() {
+                Ok(handlers) => handlers,
+                Err(error) => {
+                    drop(error);
+                    self.close();
+                    disconnected(handler.as_ref(), &self.context.id);
+                    return Err(GattRequestError::Failed);
+                }
+            };
+            if result.is_ok() && *self.active.borrow() {
+                if let Some(slot) = handlers.iter_mut().find(|slot| Arc::ptr_eq(&slot.handler, &handler)) {
+                    slot.connected = true;
+                    return Ok(());
+                }
+            }
+            // close 已移除的待完成项仍由此调用者收尾；不会和 close 重复通知。
+            handlers.retain(|slot| !Arc::ptr_eq(&slot.handler, &handler));
         }
-        Ok(())
+        if result.is_err() {
+            tracing::error!("GATT 连接回调异常，撤销当前连接");
+            self.close();
+            disconnected(handler.as_ref(), &self.context.id);
+            return Err(GattRequestError::Failed);
+        }
+        disconnected(handler.as_ref(), &self.context.id);
+        Err(GattRequestError::Disconnected)
     }
 
     fn close(&self) {
         self.active.send_replace(false);
-        let handlers = std::mem::take(&mut *self.handlers.lock().unwrap());
-        for handler in handlers {
-            handler.on_disconnected(&self.context.id);
+        // 只取出并释放资源，不把毒化状态重新投入使用；业务回调始终在锁外。
+        let handlers = std::mem::take(&mut *self.handlers.lock().unwrap_or_else(|error| error.into_inner()));
+        for entry in handlers {
+            if entry.connected { disconnected(entry.handler.as_ref(), &self.context.id); }
         }
     }
 }
@@ -52,7 +92,7 @@ struct Registration {
 impl Registration {
     fn entry(&self, id: &GattConnectionId) -> Option<Arc<ConnectionEntry>> {
         if !*self.active.borrow() { return None; }
-        self.connections.lock().unwrap().values().find(|entry|
+        self.connections.lock().ok()?.values().find(|entry|
             entry.context.id == *id && *entry.active.borrow()
         ).cloned()
     }
@@ -86,7 +126,7 @@ impl GattPeripheralLifetime {
         handler: Arc<dyn GattPeripheralHandler>,
     ) -> GattResult<(GattConnectionContext, bool)> {
         let (entry, new) = {
-            let mut connections = self.0.connections.lock().unwrap();
+            let mut connections = self.0.connections.lock().map_err(|_| GattRequestError::Failed)?;
             if !self.is_active() { return Err(GattRequestError::Disconnected); }
             if let Some(entry) = connections.get(&endpoint.peripheral_id) {
                 (entry.clone(), false)
@@ -105,7 +145,11 @@ impl GattPeripheralLifetime {
                 (entry, true)
             }
         };
-        entry.attach_handler(handler)?;
+        if let Err(error) = entry.attach_handler(handler) {
+            let inactive = !*entry.active.borrow();
+            if inactive { self.disconnect(&entry.context.id); }
+            return Err(error);
+        }
         if !self.is_active() || !*entry.active.borrow() {
             return Err(GattRequestError::Disconnected);
         }
@@ -115,7 +159,10 @@ impl GattPeripheralLifetime {
     /// 驱动上报原生断开事件；迟到事件只影响原连接 ID。
     pub fn disconnect(&self, id: &GattConnectionId) {
         let entry = {
-            let mut connections = self.0.connections.lock().unwrap();
+            let mut connections = match self.0.connections.lock() {
+                Ok(connections) => connections,
+                Err(error) => { drop(error); self.invalidate(); return; }
+            };
             let key = connections.iter().find(|(_, entry)| entry.context.id == *id)
                 .map(|(key, _)| key.clone());
             key.and_then(|key| connections.remove(&key))
@@ -128,11 +175,19 @@ impl GattPeripheralLifetime {
         self.0.entry(id).map(|entry| entry.context.endpoint.clone())
     }
 
+    /// 等待指定连接撤销；已经失效的连接立即返回，不等待同设备重新连接。
+    pub async fn connection_stopped(&self, id: &GattConnectionId) {
+        let Some(entry) = self.0.entry(id) else { return; };
+        let mut active = entry.active.subscribe();
+        let _ = active.wait_for(|value| !*value).await;
+    }
+
     /// 使整个外设注册失效，清空通知接收入口并关闭全部现存连接（触发 `on_disconnected`）。
     pub fn invalidate(&self) {
         self.0.active.send_replace(false);
-        self.0.notifications.lock().unwrap().take();
-        let connections = std::mem::take(&mut *self.0.connections.lock().unwrap());
+        let notifications = self.0.notifications.lock().unwrap_or_else(|error| error.into_inner()).take();
+        drop(notifications);
+        let connections = std::mem::take(&mut *self.0.connections.lock().unwrap_or_else(|error| error.into_inner()));
         for entry in connections.into_values() { entry.close(); }
     }
 
@@ -146,7 +201,7 @@ impl GattPeripheralLifetime {
 
     /// 仅原生驱动确实支持单连接定向时安装此入口。通知回调不得反向持有注册强引用。
     pub fn install_notification_sink(&self, sink: Arc<NotificationSink>) -> GattResult<()> {
-        let mut slot = self.0.notifications.lock().unwrap();
+        let mut slot = self.0.notifications.lock().map_err(|_| GattRequestError::Failed)?;
         if !self.is_active() { return Err(GattRequestError::Disconnected); }
         if slot.is_some() { return Err(GattRequestError::Failed); }
         *slot = Some(sink);
@@ -210,7 +265,7 @@ impl GattNotifier {
     pub fn notify(&self, mut notifications: Vec<GattNotification>) -> GattResult<()> {
         let registration = self.registration.upgrade().ok_or(GattRequestError::Disconnected)?;
         if registration.entry(&self.connection).is_none() { return Err(GattRequestError::Disconnected); }
-        let sink = registration.notifications.lock().unwrap().clone().ok_or(GattRequestError::NotSupported)?;
+        let sink = registration.notifications.lock().map_err(|_| GattRequestError::Failed)?.clone().ok_or(GattRequestError::NotSupported)?;
         for notification in &mut notifications {
             notification.target = GattNotificationTarget::Connection(self.connection.clone());
         }
@@ -223,6 +278,66 @@ mod tests {
     use super::*;
     use crate::driver_api::{BleAddressKind, BleEndpointScope, GattWriteKind};
     use std::time::Duration;
+
+    #[test]
+    fn connected_callback_can_disconnect_reentrantly_without_locking_itself() {
+        struct Reentrant { lifetime: GattPeripheralLifetime, calls: Arc<Mutex<Vec<&'static str>>> }
+        impl GattPeripheralHandler for Reentrant {
+            fn on_connected(&self, ctx: &GattConnectionContext) {
+                self.calls.lock().unwrap().push("connect");
+                self.lifetime.disconnect(&ctx.id);
+                self.calls.lock().unwrap().push("returned");
+            }
+            fn on_disconnected(&self, _: &GattConnectionId) { self.calls.lock().unwrap().push("disconnect"); }
+        }
+        let lifetime = GattPeripheralLifetime::default();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let handler = Arc::new(Reentrant { lifetime: lifetime.clone(), calls: calls.clone() });
+        let endpoint = BleEndpointScope::default().issue(b"fixture-reentrant".to_vec(), None, BleAddressKind::Unknown);
+        let (done, result) = std::sync::mpsc::channel();
+        let worker = lifetime.clone();
+        std::thread::spawn(move || { let _ = done.send(worker.observe_connection(endpoint, handler).err()); });
+        assert_eq!(result.recv_timeout(Duration::from_secs(1)).unwrap(), Some(GattRequestError::Disconnected));
+        assert_eq!(*calls.lock().unwrap(), vec!["connect", "returned", "disconnect"]);
+        lifetime.invalidate();
+    }
+
+    #[test]
+    fn panicking_connection_and_disconnect_callbacks_do_not_poison_lifetime() {
+        struct Panicking(std::sync::atomic::AtomicUsize);
+        impl GattPeripheralHandler for Panicking {
+            fn on_connected(&self, _: &GattConnectionContext) { panic!("模拟连接回调异常"); }
+            fn on_disconnected(&self, _: &GattConnectionId) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                panic!("模拟断开回调异常");
+            }
+        }
+        let lifetime = GattPeripheralLifetime::default();
+        let endpoint = BleEndpointScope::default().issue(b"fixture-panic".to_vec(), None, BleAddressKind::Unknown);
+        let handler = Arc::new(Panicking(std::sync::atomic::AtomicUsize::new(0)));
+        assert_eq!(lifetime.observe_connection(endpoint.clone(), handler.clone()).err(), Some(GattRequestError::Failed));
+        assert_eq!(handler.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let observer = Arc::new(Observer::default());
+        assert!(lifetime.observe_connection(endpoint, observer).is_ok());
+        lifetime.invalidate();
+        assert_eq!(handler.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn invalidation_continues_after_one_disconnect_callback_panics() {
+        struct PanickingDisconnect;
+        impl GattPeripheralHandler for PanickingDisconnect {
+            fn on_disconnected(&self, _: &GattConnectionId) { panic!("模拟断开回调异常"); }
+        }
+        let lifetime = GattPeripheralLifetime::default();
+        let endpoint = BleEndpointScope::default().issue(b"fixture-invalidation".to_vec(), None, BleAddressKind::Unknown);
+        lifetime.observe_connection(endpoint.clone(), Arc::new(PanickingDisconnect)).unwrap();
+        let observer = Arc::new(Observer::default());
+        let (connection, _) = lifetime.observe_connection(endpoint, observer.clone()).unwrap();
+        lifetime.invalidate();
+        assert_eq!(*observer.0.lock().unwrap(), vec![(true, connection.id.clone()), (false, connection.id)]);
+        assert!(!lifetime.is_active());
+    }
 
     #[derive(Default)]
     struct Observer(Mutex<Vec<(bool, GattConnectionId)>>);

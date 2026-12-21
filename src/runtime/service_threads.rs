@@ -4,7 +4,7 @@ use super::{Runtime, XiaomiInboundService};
 use crate::continuity::netbus::peer::ShortDeviceId;
 use crate::runtime::service_bus::{self, XiaomiServiceCommand, XiaomiServiceMessage};
 use anyhow::Context;
-use interconnect_core::sdk::{EngineEvent, EngineState, MediumKind};
+use interconnect_core::sdk::{EngineEvent, EngineState, MediumKind, SdkErrorCode};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
@@ -14,51 +14,113 @@ impl Runtime {
         self: &Arc<Self>,
         slot: &mut Option<XiaomiInboundService>,
     ) -> bool {
+        let snapshot = self.engine.snapshot();
         slot.as_ref().is_some_and(|service| {
             !service.handle.is_finished()
                 && !service.stop.is_stopped()
-                && self.engine.snapshot().generation == service.sdk_generation
+                && snapshot.state == EngineState::Running
+                && snapshot.generation == service.sdk_generation
         })
     }
 
+    fn can_retry_cancelled_start(&self) -> bool {
+        use interconnect_core::sdk::host_adapter::HostAdapter;
+        !self.is_closed()
+            && self.transport.service_requested.load(Ordering::Acquire)
+            && !self.account.credential_update.is_poisoned()
+            && !self.account.same_account_hash.is_poisoned()
+            && self.sdk_host.snapshot().identity_revision != u64::MAX
+    }
+
     pub(super) fn start_xiaomi_inbound_service(self: &Arc<Self>) -> anyhow::Result<()> {
+        const MAX_START_ATTEMPTS: usize = 4;
         let mut slot = self.transport.xiaomi_inbound.lock().unwrap();
-        anyhow::ensure!(!self.is_closed(), "runtime is closed");
-        if self.inbound_service_is_running(&mut slot) {
-            return Ok(());
+        let (sdk_events, stop, snapshot) = {
+            let mut attempt = 0;
+            loop {
+                anyhow::ensure!(!self.is_closed(), "runtime is closed");
+                if self.inbound_service_is_running(&mut slot) {
+                    return Ok(());
+                }
+                if let Some(previous) = slot.take() {
+                    previous.stop.request_stop();
+                    let result = self.engine.stop();
+                    let _ = previous.handle.join();
+                    result?;
+                } else if self.engine.snapshot().state == EngineState::Stopping {
+                    self.engine.stop()?;
+                }
+                self.clear_native_service_bindings();
+                anyhow::ensure!(
+                    !self.is_closed() && self.transport.service_requested.load(Ordering::Acquire),
+                    "互联服务已停止请求"
+                );
+                let sdk_events = self.engine.subscribe(1024);
+                self.plugin_host.cast.reset_for_service_generation();
+                // 启动在准备 mDNS/BLE 期间会释放 SDK 生命周期锁；异步身份引导若在此窗口完成，
+                // `notify_host_changed()` 会主动取消当前 `Starting` 代次以撤销旧身份快照。
+                // 这里在仍处于已请求状态且身份未被隔离时以最新快照有限重试。
+                match self.engine.start() {
+                    Ok(()) => {
+                        let stop = self.engine.stop_token();
+                        let snapshot = self.engine.snapshot();
+                        if let Some(stop) = stop.filter(|token| {
+                            !token.is_stopped() && snapshot.state == EngineState::Running
+                        }) {
+                            break (sdk_events, stop, snapshot);
+                        }
+                        if attempt + 1 < MAX_START_ATTEMPTS && self.can_retry_cancelled_start() {
+                            attempt += 1;
+                            tracing::info!(
+                                attempt,
+                                "SDK 启动刚提交即被并发身份变更中止，正在以最新身份重试"
+                            );
+                            continue;
+                        }
+                        anyhow::bail!("SDK 运行代次未就绪");
+                    }
+                    Err(error) => {
+                        if error.code() == SdkErrorCode::Cancelled
+                            && attempt + 1 < MAX_START_ATTEMPTS
+                            && self.can_retry_cancelled_start()
+                        {
+                            attempt += 1;
+                            tracing::info!(
+                                attempt,
+                                %error,
+                                "SDK 启动因并发身份变更被取消，正在以最新身份重试"
+                            );
+                            continue;
+                        }
+                        tracing::warn!(code = error.code().as_str(), %error, "SDK 启动失败");
+                        return Err(error.into());
+                    }
+                }
+            }
+        };
+        if let Some(error) = &snapshot.wlan_listener_error {
+            self.set_last_error(format!("WLAN 监听不可用，其他介质保持运行：{error}"));
         }
-        if let Some(previous) = slot.take() {
-            previous.stop.request_stop();
-            let result = self.engine.stop();
-            let _ = previous.handle.join();
-            result?;
-        } else if self.engine.snapshot().state == EngineState::Stopping {
-            self.engine.stop()?;
-        }
-        self.clear_native_service_bindings();
-        let sdk_events = self.engine.subscribe(1024);
-        self.engine.start()?;
-        let stop = self.engine.stop_token().context("SDK 运行代次未就绪")?;
-        let snapshot = self.engine.snapshot();
         *self.transport.discovery.lock().unwrap() = self.engine.discovery();
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(256);
         let events = service_bus::ServiceEventSink::new(
             sender,
-            self.config.data_dir.clone(),
-            self.current_credential().map(|cred| cred.user_id),
-            Arc::new(service_bus::extract_human_capabilities),
             self.service_bus.wlan_count.clone(),
         );
         let commands = Arc::new(service_bus::XiaomiServiceCommandBus::new(stop.clone()));
         self.service_bus.install(events.clone(), commands.clone());
-        let bindings = self.build_session_bindings(events, stop.clone());
+        let clipboard_history = self.clipboard.outbound.install(
+            &self.config.data_dir, snapshot.generation, snapshot.identity_revision, stop.clone(),
+        );
+        self.plugin_host.clipboard_stream.install_generation(clipboard_history.clone(), stop.clone());
+        let p2p = self.build_p2p_client(stop.clone(), clipboard_history);
         if let Some(previous) = self
-            .session_bindings
+            .p2p_client
             .lock()
             .unwrap()
-            .replace(bindings.clone())
+            .replace(p2p)
         {
-            previous.p2p.request_stop();
+            previous.stop_token().request_stop();
         }
         let owner = self.clone();
         let sdk_generation = snapshot.generation;
@@ -72,7 +134,7 @@ impl Runtime {
                     sdk_events,
                     receiver,
                     commands,
-                    bindings,
+                    events,
                 )
             }) {
             Ok(handle) => handle,
@@ -87,9 +149,6 @@ impl Runtime {
             stop,
             sdk_generation,
         });
-        self.transport
-            .service_running
-            .store(snapshot.wlan_endpoint.is_some(), Ordering::Release);
         if snapshot.wlan_endpoint.is_some() {
             self.transport
                 .service_start_count
@@ -100,11 +159,11 @@ impl Runtime {
     }
 
     fn clear_native_service_bindings(&self) {
-        self.transport
-            .service_running
-            .store(false, Ordering::Release);
         self.transport.ble_run_state.stop();
         self.clear_pending_screen_lock_events();
+        self.clipboard.recent_xiaomi_events.lock().unwrap().clear();
+        self.clipboard.outbound.clear();
+        self.plugin_host.clipboard_stream.clear_generation();
         self.transport.discovery.lock().unwrap().take();
         *self.transport.ble_native_fetch_tx.lock().unwrap() = None;
         *self.transport.ble_refresh_tx.lock().unwrap() = None;
@@ -112,8 +171,8 @@ impl Runtime {
         self.transport.sdk_peer_aliases.lock().unwrap().clear();
         self.plugin_host.invalidate_sessions();
         self.service_bus.clear();
-        if let Some(bindings) = self.session_bindings.lock().unwrap().take() {
-            bindings.p2p.request_stop();
+        if let Some(client) = self.p2p_client.lock().unwrap().take() {
+            client.stop_token().request_stop();
         }
         self.transport
             .connected_xiaomi_devices
@@ -126,14 +185,12 @@ impl Runtime {
             .unwrap()
             .clear();
         self.transport.ble_device_addresses.lock().unwrap().clear();
-        self.transport
-            .ble_clipboard_ready
-            .store(false, Ordering::Release);
+        self.transport.ble_clipboard_peers.lock().unwrap().clear();
         self.transport.ble_learned_d2d.lock().unwrap().clear();
+        self.plugin_host.ringfind.impl_handle().clear_remote();
+        self.transport.ble_ringfind_sessions.lock().unwrap().clear();
         self.transport
             .client
-            .lock()
-            .unwrap()
             .mark_transport_disconnected();
         self.plugin_host.notify_trans.clear_reported_statuses();
         self.plugin_host.cast.stop();
@@ -179,32 +236,30 @@ impl Runtime {
         sdk_events: std::sync::mpsc::Receiver<EngineEvent>,
         local_events: std::sync::mpsc::Receiver<XiaomiServiceMessage>,
         commands: Arc<service_bus::XiaomiServiceCommandBus>,
-        bindings: crate::continuity::session::bindings::SessionBindings,
+        events: service_bus::ServiceEventSink,
     ) {
         let Some(routes) = self.engine.routing_handle() else {
+            self.close_service_events(&events, local_events);
             return;
         };
         let mut remote = super::native_remote::NativeRemotePlans::new(
             routes.clone(),
             self.plugin_host.remote_file.clone(),
         );
-        let mut activities = super::native_activity::NativeActivities::new(
-            bindings.route_activities.clone(),
-            routes,
-        );
-        let mut cursor = 0;
+        let mut route_activities = crate::continuity::session::route_activity::RouteActivityRegistry::default();
+        crate::services::notify_trans::session_activity::register(&mut route_activities, self.plugin_host.notify_trans.clone());
+        let mut activities = super::native_activity::NativeActivities::new(route_activities, routes.clone());
         let mut attempts = HashMap::new();
         let mut pending_plans = HashMap::<String, Instant>::new();
         let mut observed_metadata = Vec::new();
         let mut next_cached_connection = Instant::now();
+        let mut next_relay_check = Instant::now();
         while !stop.is_stopped() {
             if let Ok(event) = sdk_events.recv_timeout(Duration::from_millis(100)) {
                 for event in std::iter::once(event).chain(sdk_events.try_iter().take(128)) {
                     if stop.is_stopped() {
                         break;
                     }
-                    remote.on_event(&event);
-                    activities.on_event(&event);
                     if !matches!(event, EngineEvent::PeerMetadataUpdated { .. }) {
                         self.consume_sdk_event(&stop, event);
                     }
@@ -233,50 +288,42 @@ impl Runtime {
             observed_metadata.clone_from(&snapshot.peer_metadata);
             for message in local_events.try_iter().take(128) {
                 if stop.is_stopped() {
+                    if let XiaomiServiceMessage::Clipboard(event) = message {
+                        self.discard_pending_clipboard_file(&event);
+                    }
                     break;
                 }
                 self.handle_xiaomi_service_message(&stop, message);
             }
             self.sync_sdk_readiness(&snapshot);
+            self.reconcile_ringfind();
             self.auto_connect_sdk_peers(&snapshot, &mut attempts);
+            if Instant::now() >= next_relay_check {
+                next_relay_check = Instant::now() + Duration::from_secs(1);
+                self.plugin_host.cast.standby.tick(
+                    &routes, &snapshot, self.plugin_host.is_mirror_relay_enabled(),
+                );
+            }
             if Instant::now() >= next_cached_connection {
                 next_cached_connection = Instant::now() + Duration::from_secs(5);
                 self.auto_connect_cached_sdk_peers(&snapshot, &mut attempts);
             }
-            for queued in commands.queued_commands_after(&mut cursor) {
+            for command in commands.take_commands() {
                 if stop.is_stopped() {
                     break;
                 }
-                match queued.command {
-                    XiaomiServiceCommand::OpenLogicalChannel {
-                        target_device_id,
-                        service_name,
-                        trust_level,
-                        payload,
-                    } => {
-                        if let Some(peer) = self.resolve_sdk_peer(&target_device_id) {
-                            if let Err(error) = self.engine.open_rpc_channel(
-                                peer,
-                                &service_name,
-                                Some(payload),
-                                Some(trust_level),
-                            ) {
-                                tracing::debug!(%error, "SDK 业务通道开通未入队");
-                                self.plugin_host
-                                    .mirror_cast
-                                    .clear_subroute_opening(&target_device_id);
-                            }
-                        }
-                    }
+                match command {
                     XiaomiServiceCommand::StartRoutePlan {
                         target_device_id,
                         plan_id,
                     } => {
                         if plan_id == crate::services::remote_file::orchestrator::ROUTE_PLAN_ID {
-                            if pending_plans.len() < 128 {
+                            if pending_plans.len() < 128 || pending_plans.contains_key(&target_device_id) {
                                 pending_plans
                                     .entry(target_device_id)
                                     .or_insert_with(|| Instant::now() + Duration::from_secs(45));
+                            } else {
+                                self.plugin_host.remote_file.record_channel_error(&target_device_id, "远程文件连接计划已满");
                             }
                         }
                     }
@@ -309,14 +356,18 @@ impl Runtime {
             self.plugin_host.flush_outbound();
         }
         stop.request_stop();
-        for message in local_events.try_iter() {
+        self.close_service_events(&events, local_events);
+        self.notify_ui_changed();
+    }
+
+    fn close_service_events(&self, events: &service_bus::ServiceEventSink, inbox: std::sync::mpsc::Receiver<XiaomiServiceMessage>) {
+        // 撤销全部发送副本后再回收缓冲中的未接收文件。
+        events.close();
+        for message in inbox.try_iter() {
             if let XiaomiServiceMessage::Clipboard(event) = message {
                 self.discard_pending_clipboard_file(&event);
             }
         }
-        self.transport
-            .service_running
-            .store(false, Ordering::Release);
     }
 
     fn consume_sdk_event(
@@ -358,6 +409,14 @@ impl Runtime {
                     .map(|addr| (addr.ip().to_string(), u32::from(addr.port())))
                     .unwrap_or_default();
                 if medium == MediumKind::Wlan {
+                    if self.plugin_host.is_mirror_relay_enabled() {
+                        tracing::info!(
+                            device_type = metadata.device_type,
+                            services = metadata.business_services.len(),
+                            cast = crate::services::mirror::session::advertises_cast(&metadata),
+                            "应用流转收到 WLAN 认证设备能力"
+                        );
+                    }
                     // WLAN 业务数据使用当前认证物理会话的地址；自报地址不会改变其身份绑定。
                     if let Some(endpoint) = peer.endpoint {
                         ip = endpoint.ip().to_string();
@@ -403,26 +462,21 @@ impl Runtime {
                         ssid: metadata.ssid,
                         ip,
                         kcp_port: port,
-                        capabilities: service_bus::extract_human_capabilities(
-                            &metadata.business_services,
+                        capabilities: service_bus::human_capabilities_from_names(
+                            metadata.business_services.iter().map(|service| service.service_name.as_str()),
                         ),
                     }),
                 );
             }
-            EngineEvent::LogicalChannelFailed {
-                peer, service_name, ..
-            } => {
-                if matches!(service_name.rsplit(':').next(), Some("cast" | "car-cast")) {
-                    self.plugin_host
-                        .mirror_cast
-                        .clear_subroute_opening(&peer.short_id.to_string());
-                }
-            }
             _ => {}
         }
+        self.notify_ui_changed();
     }
 
     fn sync_sdk_readiness(&self, snapshot: &interconnect_core::sdk::EngineSnapshot) {
+        for device in &snapshot.peers {
+            self.device_images.request(&device.model_name, &device.market_name, &device.device_name);
+        }
         let mut wlan: HashSet<String> = snapshot
             .message_center_peers
             .iter()
@@ -442,7 +496,7 @@ impl Runtime {
             }
         }
         *self.transport.connected_xiaomi_devices.lock().unwrap() = wlan;
-        let client = self.transport.client.lock().unwrap();
+        let client = &self.transport.client;
         if count > 0 {
             client.mark_message_center_ready(count);
         } else {
@@ -475,7 +529,7 @@ impl Runtime {
         attempts: &mut HashMap<String, Instant>,
     ) {
         use interconnect_core::sdk::host_adapter::HostAdapter;
-        if snapshot.wlan_endpoint.is_none() {
+        if !snapshot.wlan_connect_ready {
             return;
         }
         let host = self.sdk_host.snapshot();
@@ -516,12 +570,23 @@ impl Runtime {
                     .lock()
                     .unwrap()
                     .get(&candidate.device_id.to_ascii_uppercase())
-                    .copied();
+                    .copied()
+                    .or_else(|| {
+                        let account = self.current_credential()?;
+                        let short_id = ShortDeviceId::from_hex(&candidate.device_id)?;
+                        let did = super::sync::devices::peer_did_for_short_id_in_account(
+                            &self.config.data_dir,
+                            &candidate.device_id,
+                            &account.user_id,
+                        )?;
+                        (ShortDeviceId::from_cert_did(&did) == Some(short_id)).then_some(short_id)
+                    });
                 if let Err(error) = self
                     .engine
                     .connect_discovered_peer_with_pin(&candidate.device_id, expected)
                 {
-                    tracing::debug!(%error, "SDK 自动连接暂不可用");
+                    tracing::debug!(code = error.code().as_str(), %error, "SDK 自动连接暂不可用");
+                    if super::sdk_errors::pause_connection_batch(error.code()) { break; }
                 }
             }
         }
@@ -533,7 +598,7 @@ impl Runtime {
         snapshot: &interconnect_core::sdk::EngineSnapshot,
         attempts: &mut HashMap<String, Instant>,
     ) {
-        if snapshot.wlan_endpoint.is_none() {
+        if !snapshot.wlan_connect_ready {
             return;
         }
         let Some(account) = self.current_credential() else {
@@ -582,7 +647,10 @@ impl Runtime {
                 Some(&account.user_id),
             ) {
                 attempts.insert(id.clone(), now);
-                let _ = self.engine.connect_verified_endpoint(peer, endpoint);
+                if let Err(error) = self.engine.connect_verified_endpoint(peer, endpoint) {
+                    tracing::debug!(code = error.code().as_str(), %error, "SDK 历史端点暂不可用");
+                    if super::sdk_errors::pause_connection_batch(error.code()) { break; }
+                }
             }
         }
     }

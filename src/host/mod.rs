@@ -16,3 +16,5 @@ pub mod file_manager;
 pub mod notify;
 pub mod ring_audio;
 pub mod storage;
+pub(crate) mod lock_policy;
+pub(crate) mod legacy_digest;

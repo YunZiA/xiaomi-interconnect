@@ -27,6 +27,19 @@ impl ChannelRpcServer {
     pub fn from_connection_private_data(bytes: &[u8]) -> anyhow::Result<Self> {
         let user_info = ChannelUserInfo::decode(bytes)
             .context("decode Xiaomi Channel UserInfo private data")?;
+        Self::from_user_info(user_info)
+    }
+
+    /// 专用路由允许首包仅携带业务数据。识别出通道请求后，参数和监听失败必须交给调用方处理。
+    pub(crate) fn from_optional_private_data(bytes: &[u8]) -> anyhow::Result<Option<Self>> {
+        let Ok(info) = ChannelUserInfo::decode(bytes) else { return Ok(None) };
+        if info.peer_port_request.is_empty() && info.proxy_channel_request.is_empty() {
+            return Ok(None);
+        }
+        Self::from_user_info(info).map(Some)
+    }
+
+    fn from_user_info(user_info: ChannelUserInfo) -> anyhow::Result<Self> {
         if !user_info.peer_port_request.is_empty() {
             let request = RequestOfPeerPort::decode(user_info.peer_port_request.as_slice())
                 .context("decode Xiaomi Channel peer-port request")?;
@@ -352,6 +365,12 @@ pub fn serve_rpc_socket_while(
                         &wrapped,
                     );
                 }
+            }
+            for delivery in poll.deliveries {
+                if !alive() { return Ok(()); }
+                delivery.submit_with(|bytes| {
+                    send_encrypted_packet_with_cipher(&mut connection.session, &cipher, &wrap_packet_bytes(bytes)?)
+                })?;
             }
             match receive_encrypted_business_packet_with_cipher_while(
                 &mut connection.session,

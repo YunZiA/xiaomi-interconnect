@@ -412,7 +412,9 @@ impl KvSyncService {
     fn handle_pull_by_keys_request(&self, peer_id: &str, session_id: i64, list: &[SyncData]) {
         // 对应 `SyncDataController`：按请求键过滤本地条目，并以 `PULL_RESPONSE (2)` 返回。
         let mut response_rows = Vec::new();
-        let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(store) = crate::host::lock_policy::lock_required(&self.store, "键值同步存储") else {
+            return;
+        };
         for req in list {
             let local_max = store.max_version(&req.service_id, &self.local_device_id);
             let wanted: HashSet<&str> =

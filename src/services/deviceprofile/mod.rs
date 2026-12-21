@@ -11,7 +11,7 @@
 //!   `InitialSync` 门控会记录首次同步完成状态。
 
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 
 use crate::services::shared_channel::router::SharedChannelHandler;
 use crate::services::{service_mask, InterconnectService};
@@ -144,76 +144,53 @@ impl DeviceProfilePacket {
 /// 宿主注入的本机电量提供钩子：返回 `(百分比, 充电状态)`。
 pub type BatteryProvider = Arc<dyn Fn() -> Option<(u8, u8)> + Send + Sync>;
 
-/// 首次同步完成门控（对应 `api/InitialSync`）。
-#[derive(Debug)]
-struct InitialSyncGate {
-    state: Mutex<InitialSyncState>,
-    signal: Condvar,
-}
-
-#[derive(Debug, Default)]
-struct InitialSyncState {
-    done: bool,
-    success: bool,
-}
-
-impl InitialSyncGate {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(InitialSyncState::default()),
-            signal: Condvar::new(),
-        }
-    }
-
-    fn finish(&self, success: bool) {
-        let mut state = self.state.lock().unwrap();
-        state.done = true;
-        state.success = success;
-        self.signal.notify_all();
-    }
-
-
-    fn is_done(&self) -> bool {
-        self.state.lock().unwrap().done
-    }
+/// 仅保存已接收的设备信息与首次同步标记；恢复时必须同时清空，避免显示已完成的空快照。
+#[derive(Default)]
+struct DeviceProfileState {
+    remote: HashMap<String, RemoteDeviceInfo>,
+    initial_sync_done: bool,
 }
 
 /// 设备信息共享服务。
 pub struct DeviceProfileService {
-    battery: Mutex<Option<BatteryProvider>>,
-    remote: Mutex<HashMap<String, RemoteDeviceInfo>>,
-    initial_sync: InitialSyncGate,
+    battery: Option<BatteryProvider>,
+    state: Mutex<DeviceProfileState>,
 }
 
 impl DeviceProfileService {
     pub fn new() -> Self {
         Self {
-            battery: Mutex::new(None),
-            remote: Mutex::new(HashMap::new()),
-            initial_sync: InitialSyncGate::new(),
+            battery: None,
+            state: Mutex::new(DeviceProfileState::default()),
         }
     }
 
+    fn state(&self) -> std::sync::MutexGuard<'_, DeviceProfileState> {
+        crate::host::lock_policy::reset_cache(&self.state, "设备电量快照")
+    }
+
+
+    /// 启动装配时注入宿主电池探测；业务不访问平台设备文件或电源 API。
+    pub fn with_battery_provider(mut self, provider: BatteryProvider) -> Self {
+        self.battery = Some(provider);
+        self
+    }
 
     fn local_battery(&self) -> Option<(u8, u8)> {
-        self.battery
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|provider| provider())
+        self.battery.as_ref().and_then(|provider| provider()).filter(|(level, _)| *level <= 100)
     }
 
     /// 查询指定对端的缓存设备信息（对应 `DeviceProfileManager.getRemoteDeviceInfo(devId)`）。
     pub fn remote_device_info(&self, device_id: &str) -> Option<RemoteDeviceInfo> {
-        self.remote.lock().unwrap().get(device_id).cloned()
+        self.state().remote.get(device_id).cloned()
     }
 
     pub fn remote_devices(&self) -> Vec<RemoteDeviceInfo> {
-        self.remote.lock().unwrap().values().cloned().collect()
+        self.state().remote.values().cloned().collect()
     }
 
     pub fn initial_sync_done(&self) -> bool {
-        self.initial_sync.is_done()
+        self.state().initial_sync_done
     }
 
     /// 处理来自 `shared_channel` 的单条入站设备信息载荷。
@@ -240,8 +217,9 @@ impl DeviceProfileService {
                     );
                     return None;
                 }
-                let battery = self.local_battery();
-                Some(DeviceProfilePacket::response(DEVICE_INFO_SERVICE_TYPE, battery).encode())
+                // 该类型要求 0..=100 的真实百分比，协议未确认未知电量哨兵。
+                let battery = self.local_battery()?;
+                Some(DeviceProfilePacket::response(DEVICE_INFO_SERVICE_TYPE, Some(battery)).encode())
             }
             DeviceProfilePacket::Response {
                 service_type,
@@ -251,8 +229,8 @@ impl DeviceProfileService {
                 if service_type != DEVICE_INFO_SERVICE_TYPE {
                     return None;
                 }
-                let mut remote = self.remote.lock().unwrap();
-                let entry = remote
+                let mut state = self.state();
+                let entry = state.remote
                     .entry(device_id.to_owned())
                     .or_insert_with(|| RemoteDeviceInfo {
                         dev_id: device_id.to_owned(),
@@ -263,8 +241,7 @@ impl DeviceProfileService {
                     entry.charging_state = charging_state;
                     entry.update_time = Some(unix_millis());
                 }
-                drop(remote);
-                self.initial_sync.finish(true);
+                state.initial_sync_done = true;
                 None
             }
         }
@@ -296,10 +273,40 @@ impl InterconnectService for DeviceProfileService {
     fn service_mask(&self) -> u32 {
         service_mask::DEVICE_PROFILE
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    #[test]
+    fn poisoned_profile_snapshot_resets_sync_marker_and_rebuilds_from_next_response() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let service = DeviceProfileService::new();
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            let mut state = service.state.lock().unwrap();
+            state.initial_sync_done = true;
+            state.remote.insert("fixture-old-peer".into(), RemoteDeviceInfo::default());
+            panic!("模拟同步快照更新中断");
+        })).is_err());
+        assert!(service.remote_devices().is_empty());
+        assert!(!service.initial_sync_done());
+        let frame = DeviceProfilePacket::response(DEVICE_INFO_SERVICE_TYPE, Some((50, 0))).encode();
+        service.handle_data("fixture-new-peer", 1, &frame);
+        assert!(service.initial_sync_done());
+        assert!(service.remote_device_info("fixture-old-peer").is_none());
+        assert_eq!(service.remote_device_info("fixture-new-peer").unwrap().battery, Some(50));
+    }
 
-
-
+    #[test]
+    fn device_info_uses_provider_and_does_not_report_unknown_as_empty_battery() {
+        let request = DeviceProfilePacket::Request { service_type: DEVICE_INFO_SERVICE_TYPE }.encode();
+        let absent = DeviceProfileService::new();
+        assert_eq!(absent.handle_data("fixture-peer", 1, &request), None);
+        let supplied = DeviceProfileService::new().with_battery_provider(Arc::new(|| Some((76, 1))));
+        assert_eq!(supplied.handle_data("fixture-peer", 1, &request), Some(vec![CMD_RESPONSE, DEVICE_INFO_SERVICE_TYPE, 76, 1]));
+        let invalid = DeviceProfileService::new().with_battery_provider(Arc::new(|| Some((255, 1))));
+        assert_eq!(invalid.handle_data("fixture-peer", 1, &request), None);
+    }
 }
 

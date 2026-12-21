@@ -35,6 +35,18 @@ pub const DEFAULT_CHUNK_SIZE: usize = 512 * 1024; // 默认分块大小 512 KiB
 #[derive(Debug)]
 pub(crate) struct MishareBusinessPhaseError;
 
+/// 仅 Express TCP 建连阶段可报告介质不可用；文件、协议或认证错误不能借此回退。
+#[derive(Debug)]
+pub(crate) struct ExpressConnectUnavailable(pub(super) anyhow::Error);
+
+impl std::fmt::Display for ExpressConnectUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Express TCP 连接不可用：{:#}", self.0)
+    }
+}
+
+impl std::error::Error for ExpressConnectUnavailable {}
+
 impl std::fmt::Display for MishareBusinessPhaseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("互传业务通道已开始")
@@ -42,6 +54,26 @@ impl std::fmt::Display for MishareBusinessPhaseError {
 }
 
 /// 活跃入站或出站文件传输的状态。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferPhase {
+    #[default]
+    Connecting,
+    AwaitingAcceptance,
+    Transferring,
+    AwaitingConfirmation,
+    Completed,
+    Failed,
+    Cancelled,
+    OutcomeUnknown,
+}
+
+impl TransferPhase {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled | Self::OutcomeUnknown)
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TransferProgress {
     pub transfer_id: String,
@@ -51,6 +83,8 @@ pub struct TransferProgress {
     pub total_chunks: i32,
     pub received_chunks: i32,
     pub is_complete: bool,
+    #[serde(default)]
+    pub phase: TransferPhase,
     /// 传输失败：任务保留在列表里并显示原因，不计入完成记录。
     #[serde(default)]
     pub failed: bool,
@@ -167,9 +201,11 @@ impl FileTransferEngine {
         let mut initial_map = HashMap::new();
         if let Ok(bytes) = std::fs::read(&transfers_path) {
             if let Ok(list) = serde_json::from_slice::<Vec<TransferProgress>>(&bytes) {
-                for item in list {
+                for mut item in list {
                     // 完成与失败的记录都恢复；进行中的任务不跨进程保留。
                     if item.is_complete || item.failed {
+                        if item.is_complete { item.phase = TransferPhase::Completed; }
+                        else if !item.phase.is_terminal() { item.phase = TransferPhase::Failed; }
                         initial_map.insert(item.transfer_id.clone(), item);
                     }
                 }
@@ -266,6 +302,7 @@ impl FileTransferEngine {
             total_chunks,
             received_chunks: 0,
             is_complete: false,
+            phase: TransferPhase::Transferring,
             failed: false,
             error_message: String::new(),
             start_time_ms: now,
@@ -336,7 +373,7 @@ impl FileTransferEngine {
                 p.transferred_bytes += chunk.chunk_data.len() as i64;
                 p.speed_bps = self.sample_rate(&chunk.transfer_id, p.transferred_bytes);
                 if inbound.received_count == inbound.meta.total_chunks {
-                    p.is_complete = true;
+                    p.phase = TransferPhase::AwaitingConfirmation;
                     p.speed_bps = 0;
                 }
             }
@@ -355,11 +392,16 @@ impl FileTransferEngine {
                     target = ?target_path,
                     "All chunks received; finalizing file"
                 );
-                if std::fs::rename(&temp_path, &target_path).is_err() {
-                    let _ = std::fs::copy(&temp_path, &target_path);
-                    let _ = std::fs::remove_file(&temp_path);
+                let finalized = std::fs::rename(&temp_path, &target_path).or_else(|_| {
+                    std::fs::copy(&temp_path, &target_path)?;
+                    std::fs::remove_file(&temp_path)
+                });
+                if let Err(error) = finalized {
+                    self.mark_failed(&chunk.transfer_id, format!("接收文件落盘失败：{error}"));
+                    return Err(error.into());
                 }
                 let _ = super::media_converter::postprocess_received_file(&target_path);
+                self.update_outbound_progress(&chunk.transfer_id, completed_inbound.meta.file_size, true);
             }
         }
 
@@ -465,6 +507,7 @@ impl FileTransferEngine {
                 total_chunks: 100,
                 received_chunks: 0,
                 is_complete: false,
+                phase: TransferPhase::Transferring,
                 failed: false,
                 error_message: String::new(),
                 start_time_ms: now,
@@ -474,6 +517,7 @@ impl FileTransferEngine {
                 transport_channel: String::new(),
                 local_path: String::new(),
             });
+        if entry.phase.is_terminal() || entry.is_complete || entry.failed { return; }
         if !file_name.is_empty() {
             entry.file_name = file_name.to_string();
         }
@@ -494,6 +538,7 @@ impl FileTransferEngine {
             }
             entry.received_chunks = 100;
             entry.is_complete = true;
+            entry.phase = TransferPhase::Completed;
             entry.speed_bps = 0;
         }
         drop(map);
@@ -512,6 +557,7 @@ impl FileTransferEngine {
             .as_millis() as u64;
         self.rate_samples.write().unwrap().remove(&meta.transfer_id);
         let mut active = self.active_progress.write().unwrap();
+        if active.contains_key(&meta.transfer_id) || self.is_cancelled(&meta.transfer_id) { return; }
         let (peer_device_name, transport_channel, local_path) = active
             .get(&meta.transfer_id)
             .map(|prev| {
@@ -530,6 +576,7 @@ impl FileTransferEngine {
             total_chunks: meta.total_chunks.max(1),
             received_chunks: 0,
             is_complete: false,
+            phase: TransferPhase::Connecting,
             failed: false,
             error_message: String::new(),
             start_time_ms: now,
@@ -576,7 +623,9 @@ impl FileTransferEngine {
         is_complete: bool,
     ) {
         if let Some(p) = self.active_progress.write().unwrap().get_mut(transfer_id) {
-            p.transferred_bytes = transferred_bytes.min(p.total_bytes);
+            if p.phase.is_terminal() || p.failed || p.is_complete || self.is_cancelled(transfer_id) { return; }
+            p.transferred_bytes = p.transferred_bytes.max(transferred_bytes.min(p.total_bytes));
+            if p.phase != TransferPhase::AwaitingConfirmation { p.phase = TransferPhase::Transferring; }
             if p.total_bytes > 0 {
                 p.received_chunks =
                     ((p.transferred_bytes * p.total_chunks as i64) / p.total_bytes.max(1)) as i32;
@@ -586,12 +635,32 @@ impl FileTransferEngine {
                 p.transferred_bytes = p.total_bytes;
                 p.received_chunks = p.total_chunks;
                 p.is_complete = true;
+                p.phase = TransferPhase::Completed;
                 p.speed_bps = 0;
             }
         }
         if is_complete {
             self.save_persisted_transfers();
         }
+    }
+
+    pub(crate) fn set_transfer_phase(&self, id: &str, phase: TransferPhase) {
+        if let Some(progress) = self.active_progress.write().unwrap().get_mut(id) {
+            if !progress.phase.is_terminal() && !progress.is_complete && !progress.failed {
+                progress.phase = phase;
+            }
+        }
+    }
+
+    pub(crate) fn mark_outcome_unknown(&self, id: &str, error: impl Into<String>) {
+        if let Some(progress) = self.active_progress.write().unwrap().get_mut(id) {
+            if progress.phase.is_terminal() || progress.is_complete || progress.failed { return; }
+            progress.phase = TransferPhase::OutcomeUnknown;
+            progress.failed = true;
+            progress.error_message = error.into();
+            progress.speed_bps = 0;
+        }
+        self.save_persisted_transfers();
     }
 
     /// 移除已中止或失败的传输进度条目。
@@ -633,20 +702,37 @@ impl FileTransferEngine {
     pub fn mark_failed(&self, transfer_id: &str, error: impl Into<String>) {
         let error = error.into();
         if let Some(p) = self.active_progress.write().unwrap().get_mut(transfer_id) {
+            if p.phase.is_terminal() || p.is_complete || p.failed { return; }
             p.failed = true;
+            p.phase = TransferPhase::Failed;
             p.error_message = error;
             p.speed_bps = 0;
         }
         self.save_persisted_transfers();
     }
 
-    /// 标记传输被用户取消：记录立刻从列表消失，收发循环在下一个分块边界退出。
+    /// 标记传输被用户取消，保留任务终态；迟到的数据和确认不能恢复它。
     ///
     /// 所有入站、出站与数据线程共享本传输引擎的取消状态，其他实例同名任务不受影响。
     pub fn request_cancel(&self, transfer_id: &str) {
         self.cancelled_transfers.lock().unwrap_or_else(|e| e.into_inner()).insert(transfer_id.into());
-        self.remove_progress(transfer_id);
+        if let Some(progress) = self.active_progress.write().unwrap().get_mut(transfer_id) {
+            if !progress.phase.is_terminal() && !progress.is_complete && !progress.failed {
+                progress.phase = TransferPhase::Cancelled;
+                progress.failed = true;
+                progress.error_message = "传输已取消".into();
+                progress.speed_bps = 0;
+            }
+        }
         self.abort_inbound(transfer_id);
+        self.save_persisted_transfers();
+    }
+
+    pub(crate) fn cancel_active_transfers(&self) {
+        let ids: Vec<_> = self.active_progress.read().unwrap().values()
+            .filter(|progress| !progress.is_complete && !progress.failed && !progress.phase.is_terminal())
+            .map(|progress| progress.transfer_id.clone()).collect();
+        for id in ids { self.request_cancel(&id); }
     }
 
     /// 该传输是否已被用户取消。
@@ -661,8 +747,9 @@ impl FileTransferEngine {
 
     /// 删除单条记录（含已落盘的已完成记录）。
     pub fn remove_transfer(&self, transfer_id: &str) {
+        // 删除记录不等于释放仍在工作的任务身份；保留取消标记以拒绝迟到进度。
+        self.request_cancel(transfer_id);
         self.remove_progress(transfer_id);
-        self.clear_cancel(transfer_id);
         self.save_persisted_transfers();
     }
 
@@ -749,6 +836,25 @@ impl InterconnectService for FileTransferEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_completion_is_not_business_confirmation_and_cancelled_record_cannot_return() {
+        let root = std::env::temp_dir().join(format!("fixture-transfer-{}", uuid::Uuid::new_v4()));
+        let engine = FileTransferEngine::new(&root, &root);
+        let id = "fixture-job";
+        engine.report_external_progress(id, "fixture.bin", 100, 100, false);
+        engine.set_transfer_phase(id, TransferPhase::AwaitingConfirmation);
+        let progress = engine.get_progress(id).unwrap();
+        assert_eq!(progress.transferred_bytes, progress.total_bytes);
+        assert!(!progress.is_complete);
+        engine.request_cancel(id);
+        engine.update_outbound_progress(id, 100, true);
+        assert_eq!(engine.get_progress(id).unwrap().phase, TransferPhase::Cancelled);
+        engine.remove_transfer(id);
+        engine.report_external_progress(id, "fixture.bin", 100, 100, true);
+        assert!(engine.get_progress(id).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn cancelled_transfer_ignores_late_progress() {

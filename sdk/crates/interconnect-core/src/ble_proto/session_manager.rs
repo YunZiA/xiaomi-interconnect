@@ -19,6 +19,7 @@ pub struct BleSessionManager {
     observed: Mutex<HashMap<BleAddress, (Instant, BleEndpoint)>>,
     links: Mutex<Vec<Weak<dyn GattLink>>>,
     interactive: Arc<AtomicUsize>,
+    interactive_notify: watch::Sender<u64>,
 }
 
 /// 同一地址换了原生标识仍不能并发操作；不暴露地址的平台直接按 opaque id 串行。
@@ -31,6 +32,7 @@ enum EndpointLockKey {
 impl BleSessionManager {
     pub fn new(connector: Arc<dyn GattConnector>) -> Self {
         let (stopped, _) = watch::channel(false);
+        let (interactive_notify, _) = watch::channel(0);
         Self {
             connector,
             stopped,
@@ -38,6 +40,7 @@ impl BleSessionManager {
             observed: Mutex::new(HashMap::new()),
             links: Mutex::new(Vec::new()),
             interactive: Arc::new(AtomicUsize::new(0)),
+            interactive_notify,
         }
     }
 
@@ -169,11 +172,73 @@ impl BleSessionManager {
     pub fn enter_interactive(&self) -> Result<InteractiveGattGuard> {
         ensure!(self.is_active(), "BLE 运行代次已结束");
         self.interactive.fetch_add(1, Ordering::AcqRel);
+        self.interactive_notify.send_modify(|v| *v = v.wrapping_add(1));
         Ok(InteractiveGattGuard(self.interactive.clone()))
+    }
+
+    pub fn subscribe_interactive(&self) -> watch::Receiver<u64> {
+        self.interactive_notify.subscribe()
+    }
+
+    /// 若当前已有交互任务等待或执行则立即返回，否则挂起直到下一次交互抢占进入。
+    pub async fn wait_interactive(&self) {
+        let mut rx = self.interactive_notify.subscribe();
+        if self.is_interactive_pending() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if self.is_interactive_pending() {
+                return;
+            }
+        }
+        std::future::pending::<()>().await
     }
 
     pub fn is_interactive_pending(&self) -> bool {
         self.is_active() && self.interactive.load(Ordering::Acquire) > 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::driver_api::BoxFuture;
+
+    struct DummyConnector;
+    impl GattConnector for DummyConnector {
+        fn endpoint_for_address(&self, _: BleAddress) -> Option<BleEndpoint> { None }
+        fn owns_endpoint(&self, _: &BleEndpoint) -> bool { false }
+        fn is_connected<'a>(&'a self, _: &'a BleEndpoint) -> BoxFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+        fn open<'a>(
+            &'a self,
+            _: BleEndpoint,
+            _: ConnectionAdmission<'a>,
+            _: &'a dyn crate::driver_api::BlePeerPolicy,
+        ) -> BoxFuture<'a, Result<crate::driver_api::GattConnection>> {
+            Box::pin(async { anyhow::bail!("fixture") })
+        }
+    }
+
+    #[tokio::test]
+    async fn enter_interactive_wakes_background_waiter_immediately() {
+        let manager = Arc::new(BleSessionManager::new(Arc::new(DummyConnector)));
+        let waiter_mgr = Arc::clone(&manager);
+        let wait_task = tokio::spawn(async move {
+            waiter_mgr.wait_interactive().await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!wait_task.is_finished());
+        let guard = manager.enter_interactive().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), wait_task)
+            .await
+            .expect("wait_interactive 应在 enter_interactive 后立即返回")
+            .unwrap();
+        drop(guard);
+        assert!(!manager.is_interactive_pending());
+        manager.request_stop();
+        assert!(manager.enter_interactive().is_err());
     }
 }
 

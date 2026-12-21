@@ -7,13 +7,14 @@
 > - `src/services/mirror/signaling.rs`：`miplayService` 信令协议状态机与 `_miplay_lan._tcp.local.` 5 字节 TLV 帧
 > - `src/services/mirror/rtsp_sink.rs`：Wi-Fi Display (WFD) + 小米 MiPlay RTSP 1.0 Sink 客户端（M1–M7 握手）
 > - `src/services/mirror/rtp_receiver.rs`：RTP + MPEG-2 TS（PAT/PMT/PES）与 RFC 6184 H.264/HEVC NALU 解复用器
-> - `src/services/mirror/protocol.rs`：`com.xiaomi.mirror:mirror_cast` 控制通道帧与 Protobuf 编解码
+> - `src/services/mirror/protocol.rs` / `protocol/`：控制通道服务入口、消息模型、编解码、对端状态与入站/出站分发
 > - `src/services/mirror/touch_injector.rs`：反向多指触控、滚轮、按键与 `ControlMessage` 二进制编码器
-> - `src/services/mirror/session.rs`：`MiPlayCastSink` 会话协调、TCP/UDP 流接收与 `wfd_idr_request` 关键帧请求
+> - `src/services/mirror/session.rs` / `session/`：投屏生命周期、MiPlay 接收器、RTSP 循环、RTP 重排与回退窗口
 > - `src/services/mirror/audio_sink.rs`：投屏音频低延迟解码（ADTS AAC-LC / 小米 `0x83` 与 WFD `0xA0` LPCM）及跨平台声卡播放（Linux `libpulse-simple` / Windows `winmm` `waveOutWrite`）
-> - `src/services/mirror/wgpu_window.rs`：独立原生投屏窗口、跨平台内存解码（Linux `libavcodec` / Windows Media Foundation / `ffmpeg` 回退）、`wgpu` YUV420P 着色器渲染与顶栏发声切换按钮
+> - `src/services/mirror/wgpu_window/`：窗口生命周期、最新帧信箱、布局几何、反向输入、wgpu 渲染与 Linux/Win32 原生窗口后端；WGSL 位于独立的 `mirror.wgsl`，协议会话访问集中在 `session_control.rs`。
+> - `src/services/mirror/media/decoder/`：独立 H.264/HEVC 解码层（Linux `libavcodec` / Windows Media Foundation / `ffmpeg` 回退），统一输出紧密排列的 YUV420P 帧。
 > - `src/gpui_app/views/device_detail.rs`：设备详情页投屏状态展示、发声端切换与控制栏操作
-> - `src/bluetooth/gatt_client/mirror_gatt.rs`：无局域网 IP 时通过 BLE GATT 触发手机创建 Wi-Fi Direct (P2P) Group Owner (`DIRECT-xx`) 的投屏建组协商
+> - `src/services/mirror/ble_gatt.rs`：无局域网 IP 时通过 BLE GATT 触发手机创建 Wi-Fi Direct (P2P) Group Owner (`DIRECT-xx`) 的投屏建组协商
 
 ---
 
@@ -27,10 +28,10 @@
 2. **信令握手与参数协商 (`signaling` + `rtsp_sink`)**：
    - 在 `com.milink.service:miplayService`（`trust_level = 48`）通道上完成设备信息交换、验证码自动确认与 `DisplayPreparedData`（默认端口 `7236`）拉起。
    - 作为 WFD RTSP Sink 连接手机 `WifiDisplaySource`，自动完成 M1–M7 标准与小米扩展参数（`wfd_video_enctype`、`wfd_video_bitrate`、`wfd_idr_request`）协商。
-   - **BLE $\to$ Wi-Fi Direct (P2P) 异网/无路由直连投屏 (`mirror_gatt.rs` + `ringfind.rs`)**：当目标手机未与桌面端处于同一局域网（仅 BLE 广播可达）时，桌面端先通过 BLE GATT 建立 `MessageCenter`（同步宣告 `medium_types = 32` P2P 能力），再发起 `com.xiaomi.mirror:cast` 请求并附带 `LogiConnUpgradeFrame(frame_type = 2, ServerQuery)`（`can_be_client = true, can_be_server = false`）。手机侧 `ServerClientSelectorP2P` 自动拉起 `DIRECT-xx` P2P GO 热点并通过 `ServerAvailable (frame_type = 1)` 返回 SSID、密码与 `192.168.49.1` KCP 端口；桌面端自动入组并在 P2P KCP 链路上发送 `LogiConnResponseAck + ClientIntroduction (frame_type = 3)` 完成通道升级与 RTSP 投屏，会话期间持有 `JoinGuard` 保活 P2P 网卡并在投屏结束时自动恢复原 Wi-Fi。
+   - **BLE $\to$ Wi-Fi Direct (P2P) 异网/无路由直连投屏 (`src/services/mirror/ble_gatt.rs` + `src/services/ringfind/ble_gatt.rs`)**：当目标手机未与桌面端处于同一局域网（仅 BLE 广播可达）时，桌面端先通过 BLE GATT 建立 `MessageCenter`（同步宣告 `medium_types = 32` P2P 能力），再发起 `com.xiaomi.mirror:cast` 请求并附带 `LogiConnUpgradeFrame(frame_type = 2, ServerQuery)`（`can_be_client = true, can_be_server = false`）。手机侧 `ServerClientSelectorP2P` 自动拉起 `DIRECT-xx` P2P GO 热点并通过 `ServerAvailable (frame_type = 1)` 返回 SSID、密码与 `192.168.49.1` KCP 端口；桌面端自动入组并在 P2P KCP 链路上发送 `LogiConnResponseAck + ClientIntroduction (frame_type = 3)` 完成通道升级与 RTSP 投屏，会话期间持有 `JoinGuard` 保活 P2P 网卡并在投屏结束时自动恢复原 Wi-Fi。
    - **手机端主动发起镜像投屏 (`com.xiaomi.mirror:cast` 入站 `EVENT_PREPARE_ADVANCED_CONNECTION`)**：当用户在手机端设备中心或 NFC 触碰主动开启镜像时，手机连接 `com.xiaomi.mirror:cast`（必要时经 BLE GATT 协商 P2P GO 入组）并发送 `ProtoSimpleEvent(event = 16, v_uint32 = 2)`（`REASON_PREPARE_ADVANCED_FOR_SCREEN_MIRROR`）阻塞等待应答；桌面端回复 `ProtoSimpleEvent(event = 17, v_uint32 = 1)`（`RESULT_PREPARE_ADVANCED_SUCCESS`）并紧接着下发 `ProtoTrust`、`ProtoHandshake`、`SYNC_SCREEN_INFO` 与 `OPEN_MIRROR_SCREEN (4)`，触发手机创建虚拟屏幕、启动 `:7236` RTSP 服务端并回推 `ON_CREATE` 拉起桌面投屏窗口。
 3. **媒体流解复用与多窗口硬件渲染 (`rtp_receiver` + `session` + `wgpu_window`)**：
-   - 支持**多台设备并发投屏**：`MiPlayCastSink` 与 `CastSession` 按设备端点（`ip:port` / `peer_id`）维护独立的 RTSP 接收线程、统计计数与原生 `wgpu` 渲染窗口，多窗口启动时自动错开初始坐标。
+   - **多台设备和同一设备的多个屏幕**可以共享设备信令。每个显示会话独立维护 RTSP 接收线程、统计计数和原生 `wgpu` 渲染窗口。
    - 接收 TCP Interleaved（`$0`）或 UDP RTP 流，解复用 188 字节 MPEG-2 TS（PAT/PMT/PES）或 RFC 6184 裸 NALU，重组 H.264 / HEVC Annex-B 帧与 AAC / PCM 音频。
    - 通过内存级低延迟解码器输出紧密排列的 YUV420P（I420）平面，交由独立 `wgpu` 窗口通过 WGSL 片段着色器在 GPU 端直接完成色彩空间转换与绘制。
 4. **按设备隔离的反向控制 (`touch_injector` + `protocol`)**：
@@ -113,11 +114,59 @@ sequenceDiagram
 
 ### 3.2 WFD RTSP M1–M7 握手与丢包恢复 (`rtsp_sink.rs` / `session.rs`)
 
+- **显示就绪与鉴权参数到达顺序**：`ON_CREATE` 与 `mirrorCallKey` 可能先后到达。`session/display_ready.rs` 在独立工作者中短暂等待同一对端、同一屏幕会话的最新配置，不阻塞信令处理；屏幕关闭或会话被替换时取消启动。RTSP 使用该轮参数，不借用其他对端或上一次会话的鉴权信息；正式信令已启动时不再并发发起备用直连探测。
+- **状态区分**：投屏请求可复用同对端的认证连接及未服务旧操作的 cast 数据通道；已撤销操作的旧租约不能接管下一次投屏。原生 WLAN 主动认证等待具体 `ConnectionTask`，开通信令等待独立的 `DeliveryReceipt`，无需依赖 `ChannelOpened` 事件；提交传输接口成功仍不等于手机接受投屏。鉴权信令和屏幕配置以认证租约与屏幕 `session_id` 关联，等待真实鉴权材料而非固定延迟后猜测就绪。数据工作者建立只表示信令通道就绪；TCP 连接完成只表示 RTSP 正在协商，只有 RTSP 进入 Playing 才报告媒体正在播放，鉴权拒绝仍为失败。媒体和窗口以具体操作身份绑定，旧窗口退出不能停止新媒体流。历史 MiPlay `CLIENT_DISPLAY_READY` 仍按其协议使用显式提供的可选密钥。
+- **2026-12-11 真机日志确认的信令差异**：Linux 上手机主动发起两次投屏，均先发送尚未携带屏幕会话标识的 `mirrorCallKey`，随后发送带具体会话标识的 `ON_CREATE`。原实现按非零屏幕标识精确匹配，等待到期后取消启动，未进入 RTSP。修复按真实认证信令租约保留尚未关联的材料，只允许一次无歧义关联；租约更换、冲突或重复使用均不能成为其他会话的凭据。未改动 RTSP 鉴权检查。修复后的实际媒体播放仍需真机复测。
+- **2026-12-11 电脑主动发起的线路实测（Linux / Redmi K60）**：在手机未连接 WLAN 时从电脑发起投屏，BLE 逻辑通道协商成功并返回 GO 参数；NetworkManager 日志显示无线设备进入扫描及认证后退回断开状态，未完成关联，故未进入 KCP / RTSP。同期后台 GATT 业务在投屏入组期间重新连接同一手机。代码检查确认原实现收到 GO 参数即释放 GATT 设备锁、交互优先级及通知订阅，并未等待数据线路接管。修正后 P2P 交接保留这些资源直至 KCP 数据通道实际完成协商；取消投屏同步撤销入组准入，失败则释放资源并报告真实错误。WLAN 开通请求提交后也有相同的媒体启动期限，不再无限停留在协商状态。无线关联失败是否由提前释放租约造成尚未证实；修复后的 P2P 关联和实际播放仍需真机验证。
+- **屏幕操作状态**由 `session/screens.rs` 和 `session/operation.rs` 管理。`MirrorScreenKey` 由对端、认证租约、屏幕编号和显示会话编号组成。每个屏幕拥有独立的 `CastOperation`，主动开通的设备令牌可以撤销其全部子操作。换端口时只撤销原屏幕的等待任务和媒体工作者。RTSP 使用 `MediaTicket` 上报播放、暂停和结束，旧窗口及旧线程不能结算新代次。设备状态从所属操作汇总，窗口 IP 列表仅用于展示。
+- 2026-12-10 Linux 回归排查：应用日志确认一次显示就绪先于鉴权信令，随后 RTSP OPTIONS 返回 401，另一轮已有鉴权参数时同样返回 401。已修复信令时序及参数残留问题并通过回归测试；尚未确认手机端能否恢复成功握手，不应将本轮测试结果当成真机投屏验证。
+- 2026-12-11 Linux 电脑主动发起复测：WLAN 请求已交付，同轮 `mirrorCallKey` 与 `ON_CREATE` 都已到达，随后手机拒绝 RTSP OPTIONS（401）；未进入播放。另一次 Wi-Fi Direct 路线已成功关联手机 GO 并发送 KCP 交接信令，但未取得数据端口。这是不同阶段的故障。媒体侧排查发现定长 `keyBytes` 在原代码经过有损 UTF-8 转换；修正为按原字节传入 RTSP，并拒绝从不明封装截取材料。诊断只记录长度、鉴权能力与失败阶段，不记录凭据；拒绝仍终止握手，待实测确认具体封装及播放结果。
+- 同日 Linux/WLAN 再次从电脑发起：真机发送 91 字节 `keyBytes`，并返回 `ON_CREATE`；当时的定长密钥解析明确拒绝，RTSP 未启动。兼容设备的 `SinkKeyHolder` 处理流程（本地参考源码 `AbstractC0896v` / `C0657n`）区分 SPKI 编码的 P-256 公钥与媒体密钥，接收端须以本轮公钥应答并计算共享材料。客户端现在按实际 DER 类型判定，只有通过解析的公钥才进入协商；公钥应答必须由原认证信令租约提交，且凭据仅关联本轮屏幕会话。没有将公钥前缀当作密钥，也不回退为无鉴权。真实手机是否接受应答、RTSP 能否进入播放仍以复测为准。
+- **2026-12-21 Linux / WLAN 端点顺序复核**。电脑主动投屏时，三次均收到 `ON_CREATE`，随后手机在 RTSP OPTIONS 返回 401，未进入播放。手机只声明 `authKeyType=1`，即使收到信令密钥也应使用本次 TCP 连接的端点。根据本地参考包 `com.milink.service` 18.1.2.2.2608192125 中的 `TCPSession::writeMore` 和 `WifiDisplaySink::genAuthKey`，顺序为 RTSP 服务端地址与端口、客户端地址与端口。桌面主动连接时手机在前，电脑在后。修正后固定测试向量和 TCP 回环播放测试通过。尚未用真机确认此次 401 是否消失。
 - **传输模式**：优先协商 `RTP/AVP/TCP;interleaved=0-1`，使 RTSP 控制信令与 RTP 媒体流复用同一条 TCP 连接（通道 `0` 承载 RTP 数据，通道 `1` 承载 RTCP），规避桌面防火墙拦截 UDP 端口的问题；同时保留 UDP 双端口回退能力。
 - **低延迟流式接收**：TCP 媒体流在 Linux 下启用并按次续期 `TCP_QUICKACK`（消除单向媒体接收触发内核 40ms Delayed ACK 造成的发送端窗口停顿），配合 `1 MiB` 防膨胀接收缓冲与 `RtspStreamDeframer` 的 O(1) 游标解帧，避免高频 RTP 帧逐包搬移内存。
 - **IDR 关键帧请求**：当解复用器检测到 RTP 序号不连续、P 帧队列突发积压超过约 100ms（6 帧）或解码异常时，通过 RTSP 连接在 2ms 轮询周期内发送 `SET_PARAMETER` 携带 `wfd_idr_request\r\n`，强制手机编码器立即输出完整 SPS/PPS + IDR 关键帧。
 
 ---
+
+### 3.3 手机发送应用与多屏关联
+
+2026-12-21 在 Linux 电脑与手机已连同一 WLAN、未开启主屏时，从手机发送应用。电脑应答了 `com.xiaomi.mirror:cast` 子路由，但未收到 `ResponseAck`。约 20 秒后手机在 `kMediumUpgradeAsClient` 阶段报告逻辑连接超时，电脑未收到事件 16。此时尚未进入应用屏幕协商。该次失败不能用来判断手机是否支持消息 62。
+
+本地 MirrorOS3 参考实现的 `k2.m` 可以复用对端建立的投屏通道。跨设备流转和投屏流转均开启时，`session/standby.rs` 为已完成 WLAN MessageCenter 认证且声明 cast 的手机申请空的控制通道。已有通道或正在协商时跳过，短时间失败后按 30 秒到 5 分钟退避。待机沿用投屏心跳，不主动发起信任查询、开屏或媒体连接。用户从电脑开主屏时复用该通道并开始计算启动期限。关闭流转会撤销待机租约。
+
+同日 Linux 真机复测，保持电脑主屏关闭，从手机先后发送两次应用。手机复用了 WLAN 控制通道。两次均收到事件 16、原因 1，电脑回复事件 27 并提交消息 62，手机返回来源 6 的 `ON_CREATE`，屏幕编号分别为 1 和 2，显示会话编号均为 0。事件 23 在第一次预备请求前已完成应答，两次建屏之间没有新的要约。原处理在预备时丢弃早到的材料，首屏等待鉴权超时，次屏被判为重复会话。以下实现综合了该次信令、本地 MirrorOS3 参考实现与回环测试。
+
+1. `relay.y0.A` 收到事件 16、原因 1 后调用 `K.h`，传入 `SEND_APP=6`。手机的 `C0674s0.q0` 从待发送状态读取包名、任务号和目标组件。桌面端无需猜测包名或任务号。`RELAY_APP=7` 与电脑最近应用的 `OPEN_OUTBOUND_APP=3` 各有独立入口。
+2. 参考实现通过 `B.w` 选择事件 27 或 17。本项目在已认证的原生 WLAN 和 P2P 路径选择 27，无租约兼容入口选择 17。该映射是兼容策略。冷启动时补充信任查询、握手和屏幕参数，已有屏幕时复用设备状态。相同预备会话重传只回复应答。
+3. `CommonMessageHandler`、`sink.g.P0/V0`、`AbstractC0730j.a` 和 `RequestAppScreenOuterClass` 给出了窗口能力与字段布局。非握手消息 64 声明 `app_drag_drop` 时发送 62 请求开窗，否则发送动作 4 并携带来源 6。两者互斥。消息 62 不带预备会话编号，实际屏幕编号以手机返回的显示配置为准。
+4. `protocol/app_relay.rs` 跟踪应答和开屏提交，建屏期限为 25 秒。若显示会话编号不同，仅在来源匹配且待处理请求唯一时关联。显示就绪后由屏幕操作等待鉴权 12 秒，RTSP 协商期限为 25 秒。
+5. 参考实现 `DisplayManagerImpl.openDisplay` 包含 `Display.A0` 逐屏交换和使用 WLAN 通道材料的分支。本项目的 `protocol/window_auth.rs` 将会话编号 0 视作未分配编号。只有具备显式窗口能力、当前认证租约已提交初始公钥应答、唯一发送应用的开屏请求已提交且来源匹配时，才允许无编号应用屏幕按实际屏幕编号分别启动。带编号会话仍执行逐屏关联。换租约后不能沿用旧凭据。每个媒体连接都须单独完成 RTSP 协商。
+6. 窗口关闭按实际屏幕编号发送销毁指令。仅主屏关闭时恢复手机发声。设备级停止逐屏销毁，租约结束时只撤销该租约拥有的操作。
+
+2026-12-21 Linux 同一 WLAN 复测，未先开启主屏，从手机发送一个应用。应用屏幕返回来源 6、会话编号 0，成功关联初始交换。RTSP 按手机声明的类型 1 完成端点鉴权并进入播放，桌面开启 H.264 独立窗口，用户确认窗口弹出，超过一分钟仍收到 RTSP 保活。双应用并发和逐屏关闭的隔离已用回归测试验证，仍需真机复测。
+
+此次复测还发现，消息 62 沿用桌面横屏宽高时，手机把竖屏应用宽度按横屏短边折算，同时保留手机显示密度，导致应用内容过大。根据 MirrorOS3 参考实现 `DeviceUtils.b`、`RelayAppLocalHelper.q0/s0`，电脑请求手机发送应用时将消息 62 的宽高同时置零，让手机选择原始尺寸，密度同样交由手机决定。桌面参数仍通过 `SYNC_SCREEN_INFO` 单独同步。窗口比例和反控使用实际返回的显示尺寸。
+
+2026-12-21 在同一 Linux 环境重新流转同一应用，手机为独立应用屏幕返回了与主屏相同的原始宽高。电脑完成 RTSP 协商并打开窗口，用户确认文字、控件大小与顶部留白均恢复正常。
+
+排查时在 Info 日志筛选 `mirror:cast`，按匿名关联号、租约和相对毫秒数检查 `received`、`generated`、`submitted` 或 `failed`。`submitted` 仅表示本地传输已接受，仍需检查手机后续配置和 RTSP 播放状态。未知帧只记录长度及至多 24 对字段号和线路类型。分别检查无主屏发送应用、主屏播放中发送应用、电脑打开最近应用三个场景，再单独关闭应用窗口，观察主屏能否继续播放和反控。
+
+### 3.4 妙享资源端口与远程目录能力
+
+妙享 18.06.01 的 `MessageManagerImpl.sendHandshake` 将 HTTP 资源监听端口写入
+`ProtoHandshake.fileServerPort`（消息 1，字段 5）。`65538` 是远程内容服务使用的连接类型。
+投屏媒体端口、屏幕创建、应用拖放能力和电脑发出的握手均不能证明手机提供远程目录访问。
+
+按同一信令租约检查手机发往电脑的 `direction="rx"`、`kind=1`，通过 `mirror.status`
+的 `mirror_cast_sessions[].file_server` 区分未观察到握手、未声明端口、非法端口与有效声明。
+地址变更、租约替换或关闭后撤销声明。即使得到有效端口，仍需手机启用远程内容服务，
+并通过已授权的资源连接收到对应目录查询的有效应答，才能确认目录访问可用。索引缓存和预设目录不参与判定。
+
+2026-12-21 在 Linux 桌面端和 Android 17 手机上分别观察了电脑发起投屏、手机发起整屏投屏、
+手机向电脑发送应用。三种流程均收到建屏配置，已有信令记录中均未观察到手机发来的消息 1。
+后两种流程中电脑提交了消息 1。此次没有可用的资源端口声明，未执行目录查询。
+这组观察仅覆盖上述会话，无法据此判定手机上的远程内容服务开关状态。
 
 ## 4. 媒体解复用、硬件解码与反向触控
 
@@ -128,7 +177,7 @@ sequenceDiagram
 3. 解析 PMT 提取视频流 PID（Stream Type `0x1B` = H.264，`0x24` = HEVC）与音频流 PID（`0x0F` = ADTS AAC，`0x83` = LPCM）；
 4. 拼接 PES 包并剥离 PES 头，按 Annex-B 起始码（`00 00 01` / `00 00 00 01`）切分 NALU，自动缓存最新 SPS/PPS 并在 IDR 帧前注入。
 
-### 4.2 跨平台低延迟解码、`wgpu` 渲染与声音流转 (`wgpu_window.rs` / `audio_sink.rs`)
+### 4.2 跨平台低延迟解码、`wgpu` 渲染与声音流转 (`media/decoder/` / `wgpu_window/` / `audio_sink.rs`)
 - **视频解码器选型**：
   - **Linux**：运行期通过 `dlopen` 动态加载系统 `libavcodec.so` + `libavutil.so`，启用 `AV_CODEC_FLAG_LOW_DELAY`、`flags2 = +fast` 及零帧缓冲的条带级多线程并行（`thread_type = slice`、`threads = 4`），零子进程管道开销；突发追赶时中间非关键帧仅推进 DPB 参考帧而不重复分配/拷贝 YUV 平面。若未安装对应动态库则自动回退至带 `AUD + 1024B` 即时冲刷填充的 `ffmpeg` 管道。
   - **Windows**：原生调用 Media Foundation `IMFTransform` 硬件/低延迟解码器（设置 `CODECAPI_AVLowLatencyMode`）；不可用时回退至 `ffmpeg`。

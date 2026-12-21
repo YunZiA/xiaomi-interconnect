@@ -78,7 +78,7 @@ impl InterconnectWorkspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.route.login_open {
+        if self.route.escape_layer() != EscapeLayer::Page {
             return;
         }
         page_update!(self, self.route.page(), cx, refresh);
@@ -177,6 +177,7 @@ impl InterconnectWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.route.escape_layer() != EscapeLayer::Page { return; }
         self.select_sidebar_item(item, cx);
         window.focus(&self.focus_handle, cx);
     }

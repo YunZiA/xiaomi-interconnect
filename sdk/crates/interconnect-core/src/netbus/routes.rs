@@ -37,6 +37,15 @@ impl NetBusSessionEngine {
         self.phase == PhysicalPhase::AwaitingSync
     }
 
+    /// 物理同步阶段统一使用一次短等待；进入逻辑连接后才应用业务自己的静默窗口。
+    pub fn wait_duration(&self, business_wait: impl FnOnce() -> Duration) -> Duration {
+        if self.awaiting_physical_sync() {
+            Self::BLE_PHYSICAL_SYNC_TIMEOUT
+        } else {
+            business_wait()
+        }
+    }
+
     /// 已连接的 BLE 物理通道可能忽略新的 SyncDeviceInfoRequest。只允许一次逻辑握手回退。
     pub fn on_physical_sync_timeout(&mut self) -> bool {
         if !self.awaiting_physical_sync() {
@@ -64,33 +73,6 @@ impl NetBusSessionEngine {
         }
     }
 
-    /// 共用 BLE 首条逻辑通道请求的线路封装。由调用方提供已有认证上下文与业务参数，保持各服务的超时和信任级别。
-    #[allow(clippy::too_many_arguments)]
-    pub fn encode_ble_logical_open(
-        local_id: u8,
-        connection_id: u32,
-        service: &str,
-        trust_level: u32,
-        timeout: u32,
-        request: &crate::wire::netbus_frame::LogiConnInnerFrame,
-        keys: Option<&crate::auth::d2d_cipher::DirectionalD2dKeys>,
-        peer_key_index: Option<u32>,
-        local_credential: Option<&(String, Vec<u8>)>,
-    ) -> anyhow::Result<Vec<u8>> {
-        use crate::wire::{
-            logical_channel::encode_protocol_miconnect_frame,
-            netbus_frame::{
-                encode_logi_conn_inner_frame, sync_info_inner_frame,
-                TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
-            },
-            trans_packet::encode_trans_packet,
-        };
-        let inner = super::ble_session::optional_encrypted_sync_info(timeout, trust_level, service.into(),
-            &encode_logi_conn_inner_frame(request)?, keys, peer_key_index, local_credential)?
-            .map(sync_info_inner_frame).unwrap_or_else(|| request.clone());
-        let outer = encode_protocol_miconnect_frame(local_id, 0, connection_id, &inner, None)?;
-        encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,7 +143,9 @@ mod tests {
     fn reused_physical_link_starts_logical_handshake_only_once() {
         let mut engine = NetBusSessionEngine::default();
         assert!(engine.awaiting_physical_sync());
+        assert_eq!(engine.wait_duration(|| panic!("物理同步期间不应计算业务等待")), NetBusSessionEngine::BLE_PHYSICAL_SYNC_TIMEOUT);
         assert!(engine.on_physical_sync_timeout());
+        assert_eq!(engine.wait_duration(|| Duration::from_secs(1)), Duration::from_secs(1));
         assert!(!engine.on_physical_sync_timeout());
         assert!(!engine.on_physical_sync_response());
         assert!(!engine.awaiting_physical_sync());

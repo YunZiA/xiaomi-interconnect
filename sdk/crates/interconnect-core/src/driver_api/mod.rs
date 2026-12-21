@@ -5,7 +5,7 @@ use std::{fmt, future::Future, pin::Pin, str::FromStr};
 use tokio::{sync::{mpsc, watch}, task::JoinHandle};
 
 mod lifecycle;
-pub use lifecycle::StopToken;
+pub use lifecycle::{StopRequested, StopToken};
 pub mod wifi_p2p;
 pub mod network;
 mod gatt_peripheral;
@@ -14,7 +14,6 @@ mod gatt_lifetime;
 pub use gatt_lifetime::{GattNotifier, GattPeripheralLifetime};
 mod ble;
 pub use ble::*;
-pub mod ble_constants;
 mod ble_endpoint;
 pub use ble_endpoint::*;
 
@@ -53,9 +52,9 @@ pub type ConnectionAdmission<'a> = &'a (dyn Fn() -> bool + Send + Sync);
 
 /// 已定位写特征与通知特征的物理链路，不代表业务认证已完成。
 pub trait GattLink: Send + Sync {
-    /// 按平台实际 ATT 能力裁剪或返回单帧载荷可用容量（字节）。
-    fn frame_payload_capacity(&self, requested: usize) -> usize;
-    /// 返回旧版 0xFDAA 裸片段允许的最大分片长度（字节）。
+    /// 根据平台 ATT 能力及上层给出的帧封装开销计算有效载荷容量（字节）。
+    fn frame_payload_capacity(&self, requested: usize, overhead: usize) -> usize;
+    /// 返回不含额外帧封装的最大写片段长度（字节）。
     fn fragment_capacity(&self, requested: usize) -> usize;
     /// 立即使当前底层链路或句柄缓存失效，不再复用。
     fn invalidate(&self);
@@ -69,17 +68,16 @@ pub trait GattLink: Send + Sync {
 }
 
 // 平台驱动使用相同的入站分帧原语，不重复实现线路编码。
-pub use crate::ble_proto::ingress::{
+pub use crate::gatt_wire::ingress::{
     compute_notification_capacity, encode_ble_0x55aa_fragments, InboundGattPacket,
     PeerReassemblers,
 };
-pub use crate::sdk::ble::{build_fcc0_service_data, encode_fdaa_payload, XiaomiBleAdvertisement};
 
 /// 由驱动返回的连接结果；实际地址可能与观察地址不同（例如手机 RPA 轮换或同设备兄弟端点）。
 pub struct GattConnection {
     pub endpoint: BleEndpoint,
-    /// 为 `true` 表示链路使用旧版 0xFDAA 特征组，否则为 0xFCC0。
-    pub is_fdaa: bool,
+    /// 在调用方提供的候选特征组中的索引。
+    pub profile_index: usize,
     pub link: Box<dyn GattLink>,
 }
 
@@ -92,7 +90,7 @@ pub trait GattConnector: Send + Sync {
     /// 查询目标端点当前是否仍处于物理已连接状态。
     fn is_connected<'a>(&'a self, endpoint: &'a BleEndpoint) -> BoxFuture<'a, bool>;
     /// 打开或复用至目标端点的 GATT 链路；执行过程中若 `admission` 返回 `false` 须立即中止并失效资源。
-    fn open<'a>(&'a self, endpoint: BleEndpoint, admission: ConnectionAdmission<'a>)
+    fn open<'a>(&'a self, endpoint: BleEndpoint, admission: ConnectionAdmission<'a>, policy: &'a dyn BlePeerPolicy)
         -> BoxFuture<'a, Result<GattConnection>>;
 }
 

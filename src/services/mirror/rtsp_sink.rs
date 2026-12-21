@@ -47,7 +47,9 @@ pub struct NegotiatedWfdParams {
     pub video_gamut: u32,
     pub audio_codec: String,
     pub encrypted: bool,
+    #[serde(skip)]
     pub aes_key: Option<[u8; 16]>,
+    #[serde(skip)]
     pub aes_iv: Option<[u8; 16]>,
 }
 
@@ -295,18 +297,8 @@ impl WfdRtspSession {
     }
 
     pub fn set_auth_params(&mut self, auth_params: Option<MiPlayCallKey>) {
-        if let Some(params) = &auth_params {
-            if params.aes_key.len() >= 16 {
-                let mut key = [0u8; 16];
-                key.copy_from_slice(&params.aes_key.as_bytes()[..16]);
-                self.negotiated.aes_key = Some(key);
-            }
-            if params.aes_iv.len() >= 16 {
-                let mut iv = [0u8; 16];
-                iv.copy_from_slice(&params.aes_iv.as_bytes()[..16]);
-                self.negotiated.aes_iv = Some(iv);
-            }
-        }
+        self.negotiated.aes_key = auth_params.as_ref().and_then(|p| p.aes_key.first_chunk().copied());
+        self.negotiated.aes_iv = auth_params.as_ref().and_then(|p| p.aes_iv.first_chunk().copied());
         self.auth_params = auth_params;
     }
 
@@ -421,7 +413,7 @@ impl WfdRtspSession {
                                 self.local_port,
                                 &self.source_ip,
                                 self.remote_port,
-                            )
+                            ).into_bytes()
                         };
                         if let Some(ack_hex) =
                             compute_rtsp_hmac_hex(chosen_alg, auth_msg.trim(), &auth_key)
@@ -434,6 +426,14 @@ impl WfdRtspSession {
                         }
                     }
                 }
+                tracing::info!(
+                    peer_challenge = msg.header("authMsg").is_some(),
+                    peer_key_mask = msg.header("authKeyType").and_then(|v| v.trim().parse::<u32>().ok()),
+                    peer_algorithm_mask = msg.header("authAlgorithmTypes").and_then(|v| v.trim().parse::<u32>().ok()),
+                    chosen_key_type = self.chosen_auth_key_type,
+                    chosen_algorithm = self.chosen_auth_alg,
+                    "投屏 RTSP OPTIONS 鉴权协商"
+                );
                 let reply = format!(
                     "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nPublic: org.wfa.wfd1.0, GET_PARAMETER, SET_PARAMETER\r\n{extra_m1_headers}fastRTSPVersion: 0\r\n\r\n"
                 );
@@ -980,16 +980,17 @@ fn parse_hex_16_bytes(val: &str) -> Option<[u8; 16]> {
 }
 
 
-/// 对应 `WifiDisplaySink::genAuthKey(1)`（`0xb4e600..0xb4e7e8`）：
-/// 拼接 `{local_ip}{local_port}{remote_ip}{remote_port}`，将所有 ASCII 数字 `'0'..='9'`
-/// 偏移 `+0x31`（变为 `'a'..='j'`），返回 32 位小写 MD5 十六进制摘要。
+/// MiPlay 类型 1 按 RTSP 服务端、客户端的顺序拼接地址和十进制端口。
+/// 桌面 Sink 主动连接手机，故先写远端。参见 Android `libmirror-jni` 的
+/// `TCPSession::writeMore` 与 `WifiDisplaySink::genAuthKey(1)`。
+/// 将 ASCII 数字偏移 `+0x31` 后返回 32 位小写 MD5 十六进制摘要。
 pub fn gen_ip_port_auth_key(
     local_ip: &str,
     local_port: u16,
     remote_ip: &str,
     remote_port: u16,
 ) -> String {
-    let raw = format!("{local_ip}{local_port}{remote_ip}{remote_port}");
+    let raw = format!("{remote_ip}{remote_port}{local_ip}{local_port}");
     let shifted: Vec<u8> = raw
         .bytes()
         .map(|b| if b.is_ascii_digit() { b + 0x31 } else { b })
@@ -999,22 +1000,22 @@ pub fn gen_ip_port_auth_key(
 
 /// 对应 `OAuth::hmac<SHA256 / SHA1 / MD5>`（`0xb4284c..0xb42d50`）：
 /// 使用 `key` 计算 `message` 的小写十六进制 HMAC。
-pub fn compute_rtsp_hmac_hex(alg: u32, message: &str, key: &str) -> Option<String> {
+pub fn compute_rtsp_hmac_hex(alg: u32, message: &str, key: &[u8]) -> Option<String> {
     use hmac::{Hmac, KeyInit, Mac};
     match alg {
         4 => {
             type HmacSha256 = Hmac<sha2::Sha256>;
-            let mut mac = HmacSha256::new_from_slice(key.as_bytes()).ok()?;
+            let mut mac = HmacSha256::new_from_slice(key).ok()?;
             mac.update(message.as_bytes());
             Some(hex::encode(mac.finalize().into_bytes()))
         }
         2 => {
             type HmacSha1 = Hmac<sha1::Sha1>;
-            let mut mac = HmacSha1::new_from_slice(key.as_bytes()).ok()?;
+            let mut mac = HmacSha1::new_from_slice(key).ok()?;
             mac.update(message.as_bytes());
             Some(hex::encode(mac.finalize().into_bytes()))
         }
-        1 => Some(hmac_md5_hex_lower(message.as_bytes(), key.as_bytes())),
+        1 => Some(hmac_md5_hex_lower(message.as_bytes(), key)),
         _ => None,
     }
 }
@@ -1049,72 +1050,7 @@ fn md5_hex_lower(input: &[u8]) -> String {
 }
 
 fn md5_raw(input: &[u8]) -> [u8; 16] {
-    const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20,
-        5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-    ];
-    const K: [u32; 64] = [
-        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
-        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
-        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
-        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
-        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
-        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
-        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
-        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
-        0xeb86d391,
-    ];
-    let mut msg = input.to_vec();
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_le_bytes());
-
-    let mut a0: u32 = 0x67452301;
-    let mut b0: u32 = 0xefcdab89;
-    let mut c0: u32 = 0x98badcfe;
-    let mut d0: u32 = 0x10325476;
-
-    for chunk in msg.chunks_exact(64) {
-        let mut m = [0u32; 16];
-        for (i, word) in m.iter_mut().enumerate() {
-            let b = &chunk[i * 4..i * 4 + 4];
-            *word = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        }
-        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
-        for i in 0..64 {
-            let (f, g) = match i {
-                0..=15 => ((b & c) | (!b & d), i),
-                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | !d), (7 * i) % 16),
-            };
-            let temp = d;
-            d = c;
-            c = b;
-            b = b.wrapping_add(
-                a.wrapping_add(f)
-                    .wrapping_add(K[i])
-                    .wrapping_add(m[g])
-                    .rotate_left(S[i]),
-            );
-            a = temp;
-        }
-        a0 = a0.wrapping_add(a);
-        b0 = b0.wrapping_add(b);
-        c0 = c0.wrapping_add(c);
-        d0 = d0.wrapping_add(d);
-    }
-    let mut digest = [0u8; 16];
-    digest[0..4].copy_from_slice(&a0.to_le_bytes());
-    digest[4..8].copy_from_slice(&b0.to_le_bytes());
-    digest[8..12].copy_from_slice(&c0.to_le_bytes());
-    digest[12..16].copy_from_slice(&d0.to_le_bytes());
-    digest
+    crate::host::legacy_digest::md5_raw(input)
 }
 #[cfg(test)]
 mod tests {
@@ -1219,14 +1155,80 @@ mod tests {
     }
 
     #[test]
+    fn m1_endpoint_auth_uses_server_then_client_even_with_signaled_key() {
+        let mut session = WfdRtspSession::new("192.0.2.44", RtpTransportMode::TcpInterleaved);
+        session.set_socket_endpoints("198.51.100.7", 53671, 8123);
+        session.set_auth_params(Some(MiPlayCallKey {
+            auth_key: b"fixture-unused-signaled-key".to_vec(),
+            ..Default::default()
+        }));
+        let mut frames = RtspStreamDeframer::new();
+        frames.push_bytes(
+            b"OPTIONS * RTSP/1.0\r\nCSeq: 17\r\nauthMsg:fixture-rtsp-challenge\r\nauthKeyType:1\r\nauthAlgorithmTypes:7\r\n\r\n",
+        );
+        let Some(RtspStreamFrame::Message(options)) = frames.next_frame().unwrap() else {
+            panic!("缺少 M1 请求");
+        };
+        let replies = session.handle_message(&options).unwrap();
+        frames.push_bytes(&replies[0]);
+        let Some(RtspStreamFrame::Message(ack)) = frames.next_frame().unwrap() else {
+            panic!("缺少 M1 应答");
+        };
+        assert_eq!(ack.cseq(), Some(17));
+        assert_eq!(ack.header("authKeyType"), Some("1"));
+        assert_eq!(ack.header("authAlgorithmVal"), Some("4"));
+        // 使用两个不同的虚构端点和非默认服务端口，由 OpenSSL 独立计算期望值。
+        assert_eq!(
+            ack.header("authMsgAck"),
+            Some("d253c65f7ba251e9e71c38bcc8d3a5fcbe5c26259d649eb8a9365d09b5c34d2b")
+        );
+    }
+
+    #[test]
+    fn wfd_rtsp_uses_binary_signaled_key_without_conversion_and_honors_rejection() {
+        let signal = serde_json::json!({"keyBytes": [
+            -2, -128, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0,
+            0, -1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0,
+        ]});
+        let key = MiPlayCallKey::from_json_str(&signal.to_string()).unwrap();
+        let mut session = WfdRtspSession::new("192.0.2.50", RtpTransportMode::TcpInterleaved);
+        session.set_auth_params(Some(key));
+        assert_eq!(session.negotiated().aes_iv.unwrap()[..2], [0, 0xff]);
+        let options = RtspMessage {
+            start_line: "OPTIONS * RTSP/1.0".into(),
+            headers: vec![
+                ("CSeq".into(), "1".into()),
+                ("authMsg".into(), "fixture-rtsp-challenge".into()),
+                ("authKeyType".into(), "2".into()),
+                ("authAlgorithmTypes".into(), "4".into()),
+            ],
+            body: String::new(),
+        };
+        let replies = session.handle_message(&options).unwrap();
+        let response = std::str::from_utf8(&replies[0]).unwrap();
+        // 使用 OpenSSL 对虚构输入计算的独立校验值，不能与被测签名实现共用计算路径。
+        assert!(response.contains("authMsgAck:6d709f8112310e8de6907c1815f5150f1cac431a6f11d35b8f9695a316932f24\r\n"));
+        let denied = RtspMessage {
+            start_line: "RTSP/1.0 401 Unauthorized".into(),
+            headers: vec![("CSeq".into(), "1".into())],
+            body: String::new(),
+        };
+        assert!(session.handle_message(&denied).is_err());
+        assert_ne!(session.phase(), RtspPhase::Playing);
+        session.set_auth_params(None);
+        assert_eq!(session.negotiated().aes_key, None);
+        assert_eq!(session.negotiated().aes_iv, None);
+    }
+
+    #[test]
     fn wfd_rtsp_m1_auth_and_m3_buffer_capability() {
         let mut deframer = RtspStreamDeframer::new();
         let mut session = WfdRtspSession::new("192.168.1.50", RtpTransportMode::TcpInterleaved);
         session.set_socket_endpoints("192.168.1.10", 54321, 7236);
         session.set_auth_params(Some(MiPlayCallKey {
-            aes_key: "0123456789abcdef".to_string(),
-            aes_iv: "fedcba9876543210".to_string(),
-            auth_key: "0123456789abcdef".to_string(),
+            aes_key: b"0123456789abcdef".to_vec(),
+            aes_iv: b"fedcba9876543210".to_vec(),
+            auth_key: b"0123456789abcdef".to_vec(),
         }));
 
         // M1 携带 authMsg、authKeyType: 3、authAlgorithmTypes: 4 (HMAC-SHA256)
@@ -1240,7 +1242,7 @@ mod tests {
         assert_eq!(m1_out.len(), 2);
         let m1_resp = String::from_utf8_lossy(&m1_out[0]);
         let expected_hmac =
-            compute_rtsp_hmac_hex(4, "challenge_123", "0123456789abcdef").unwrap();
+            compute_rtsp_hmac_hex(4, "challenge_123", b"0123456789abcdef").unwrap();
         assert!(m1_resp.contains("authKeyType:2\r\n"));
         assert!(m1_resp.contains("authAlgorithmVal:4\r\n"));
         assert!(m1_resp.contains(&format!("authMsgAck:{expected_hmac}\r\n")));

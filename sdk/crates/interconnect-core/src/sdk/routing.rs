@@ -1,7 +1,8 @@
 //! 宿主可读取和发送的已认证路由视图，不暴露物理会话注册或认证注入能力。
 
 use super::{
-    ChannelSendError, ChannelSender, ServiceChannelKind, ServiceRegistry, StreamOpenHandle,
+    ChannelLeaseId, ChannelSendError, ChannelSender, DeliveryReceipt, ServiceChannelKind, ServiceRegistry, StreamOpenHandle,
+    SdkError, SdkErrorCode, SdkResult, error::sdk_require,
 };
 use crate::netbus::{
     peer::{PeerIdentity, ShortDeviceId},
@@ -48,12 +49,72 @@ impl EngineRoutes {
         service: &str,
         payload: Vec<u8>,
     ) -> Result<(), Vec<u8>> {
+        self.send_or_open(peer, service, payload).map_err(ChannelSendError::into_payload)
+    }
+
+    /// 类型化的发送入口；兼容入口 `send_or_open_channel` 仅返回未投递载荷。
+    pub fn send_or_open(&self, peer: ShortDeviceId, service: &str, payload: Vec<u8>) -> Result<(), ChannelSendError> {
         if self.registry.channel_kind(service) != Some(ServiceChannelKind::Rpc)
             || !self.registry.is_enabled(service)
         {
-            return Err(payload);
+            return Err(ChannelSendError::Closed(payload));
         }
-        self.sessions.send_or_open_channel(peer, service, payload)
+        self.sessions.send_or_open(peer, service, payload)
+    }
+
+    /// 复用已有 RPC 通道发送载荷，或按显式线路信任值排队开通新 RPC 通道。
+    pub fn send_or_open_with_trust(
+        &self,
+        peer: ShortDeviceId,
+        service: &str,
+        payload: Vec<u8>,
+        wire_trust: Option<u32>,
+    ) -> Result<(), ChannelSendError> {
+        self.send_or_open_with_trust_tracked(peer, service, payload, wire_trust).map(|_| ())
+    }
+
+    /// 在同一次邮箱入队操作中返回实际租约标识，供宿主关联开通结果；不额外授予发送或关闭能力。
+    pub fn send_or_open_with_trust_tracked(
+        &self,
+        peer: ShortDeviceId,
+        service: &str,
+        payload: Vec<u8>,
+        wire_trust: Option<u32>,
+    ) -> Result<ChannelLeaseId, ChannelSendError> {
+        self.send_or_open_with_trust_handle(peer, service, payload, wire_trust).map(|sender| sender.lease_id())
+    }
+
+    /// 同次入队返回实际当前租约；调用方可持续查询数据工作者是否曾建立，避免依赖有界事件队列。
+    pub fn send_or_open_with_trust_handle(
+        &self,
+        peer: ShortDeviceId,
+        service: &str,
+        payload: Vec<u8>,
+        wire_trust: Option<u32>,
+    ) -> Result<ChannelSender, ChannelSendError> {
+        self.send_or_open_with_receipt(peer, service, payload, wire_trust).map(|(sender, _)| sender)
+    }
+
+    /// 同次入队返回通道与单条请求的交付凭据。通道替换不改变请求身份。
+    pub fn send_or_open_with_receipt(
+        &self,
+        peer: ShortDeviceId,
+        service: &str,
+        payload: Vec<u8>,
+        wire_trust: Option<u32>,
+    ) -> Result<(ChannelSender, DeliveryReceipt), ChannelSendError> {
+        if self.registry.channel_kind(service) != Some(ServiceChannelKind::Rpc)
+            || !self.registry.is_enabled(service)
+        {
+            return Err(ChannelSendError::Closed(payload));
+        }
+        let Some(profile) = self.registry.wlan_profile(service) else {
+            return Err(ChannelSendError::Closed(payload));
+        };
+        let Ok(trust) = profile.wire_trust(wire_trust) else {
+            return Err(ChannelSendError::Closed(payload));
+        };
+        self.sessions.send_or_open_with_receipt(peer, service, payload, Some(trust))
     }
     pub fn broadcast_payload(
         &self,
@@ -75,7 +136,7 @@ impl EngineRoutes {
         service: &str,
         initial_payload: Option<Vec<u8>>,
         wire_trust: Option<u32>,
-    ) -> anyhow::Result<ChannelSender> {
+    ) -> SdkResult<ChannelSender> {
         self.open_channel(
             peer,
             service,
@@ -91,7 +152,7 @@ impl EngineRoutes {
         peer: ShortDeviceId,
         service: &str,
         wire_trust: Option<u32>,
-    ) -> anyhow::Result<StreamOpenHandle> {
+    ) -> SdkResult<StreamOpenHandle> {
         Ok(StreamOpenHandle(self.open_channel(
             peer,
             service,
@@ -108,17 +169,19 @@ impl EngineRoutes {
         kind: ServiceChannelKind,
         initial: Option<Vec<u8>>,
         wire_trust: Option<u32>,
-    ) -> anyhow::Result<ChannelSender> {
-        anyhow::ensure!(
+    ) -> SdkResult<ChannelSender> {
+        sdk_require!(
             self.registry.is_enabled(service) && self.registry.channel_kind(service) == Some(kind),
+            ServiceUnavailable,
             "服务未注册或已禁用"
         );
         let profile = self
             .registry
             .wlan_profile(service)
-            .ok_or_else(|| anyhow::anyhow!("缺少 WLAN 线路配置"))?;
-        let trust = profile.wire_trust(wire_trust)?;
+            .ok_or_else(|| SdkError::new(SdkErrorCode::ServiceUnavailable, "缺少 WLAN 线路配置"))?;
+        let trust = profile.wire_trust(wire_trust).map_err(|e| SdkError::at(SdkErrorCode::InvalidArgument, e))?;
         self.sessions
             .open_channel(peer, service, initial, Some(trust))
+            .map_err(SdkError::from)
     }
 }

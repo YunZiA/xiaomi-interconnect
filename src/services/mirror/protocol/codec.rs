@@ -12,6 +12,7 @@ pub enum MirrorCastMessage {
     ScreenConfigurationChanged(Box<ProtoScreenConfigurationChanged>),
     Command(ProtoCommand),
     ScreenAction(ProtoScreenAction),
+    RequestAppScreen(ProtoRequestAppScreen),
     DeviceInfo(ProtoPhoneInfo),
     SimpleEvent(ProtoSimpleEvent),
     Finger(ProtoFinger),
@@ -37,6 +38,7 @@ impl MirrorCastMessage {
             Self::ScreenConfigurationChanged(_) => msg_type::SCREEN_CONFIGURATION_CHANGED,
             Self::Command(_) => msg_type::COMMAND,
             Self::ScreenAction(_) => msg_type::SCREEN_ACTION,
+            Self::RequestAppScreen(_) => msg_type::REQUEST_APP_SCREEN,
             Self::DeviceInfo(_) => msg_type::DEVICE_INFO,
             Self::SimpleEvent(_) => msg_type::SIMPLE_EVENT,
             Self::Finger(_) => msg_type::FINGER,
@@ -68,6 +70,7 @@ impl MirrorCastMessage {
             }
             Self::Command(m) => (msg_type::COMMAND, m.encode_to_vec()),
             Self::ScreenAction(m) => (msg_type::SCREEN_ACTION, m.encode_to_vec()),
+            Self::RequestAppScreen(m) => (msg_type::REQUEST_APP_SCREEN, m.encode_to_vec()),
             Self::DeviceInfo(m) => (msg_type::DEVICE_INFO, m.encode_to_vec()),
             Self::SimpleEvent(m) => (msg_type::SIMPLE_EVENT, m.encode_to_vec()),
             Self::Finger(m) => (msg_type::FINGER, m.encode_to_vec()),
@@ -146,6 +149,7 @@ impl MirrorCastMessage {
     pub fn decode_body(ty: u8, body: &[u8]) -> Result<Self> {
         match ty {
             msg_type::HEARTBEAT => Ok(Self::Heartbeat),
+            msg_type::REQUEST_APP_SCREEN => Ok(Self::RequestAppScreen(ProtoRequestAppScreen::decode(body)?)),
             msg_type::HANDSHAKE => Ok(Self::Handshake(
                 ProtoHandshake::decode(body).context("invalid ProtoHandshake")?,
             )),

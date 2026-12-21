@@ -1,24 +1,27 @@
 //! 小米云笔记视图（双栏列表、多行正文编辑与文件夹分类浮层）。
 
+use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT, FONT_BODY_SM, FONT_CAPTION, FONT_CAPTION_COMPACT, FONT_MD, FONT_TITLE, FONT_XS, RADIUS_DIALOG, RADIUS_MD, RADIUS_SM, RADIUS_XS};
+use crate::gpui_app::components::{InputFrameStyle, ui_input_frame};
 use gpui::{
     Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, StyledImage, deferred, div, img, prelude::*, px,
+    StatefulInteractiveElement, Styled, deferred, div, prelude::*, px,
 };
 
 use super::render_cloud_error_banner;
-use super::{format_official_editor_meta, format_official_note_list_date, icon_svg};
-use crate::gpui_app::backend::{CloudNoteView, DaemonClient};
+use super::{format_official_editor_meta, format_official_note_list_date};
+use crate::gpui_app::backend::CloudNoteView;
 use crate::gpui_app::components::reset_scroll;
 use crate::gpui_app::components::{
     ButtonSize, ButtonVariant, HEADER_HEIGHT_PX, WIN_CONTROLS_SAFE_RIGHT_PX, WindowDragExt,
     render_popover_menu_row, ui_button, ui_icon_button, ui_popover_backdrop, ui_popover_surface,
+    ui_search_box, SearchBoxSize, ui_scope_button,
 };
 use crate::gpui_app::store::Confirmable;
 use crate::gpui_app::store::{ConfirmGuard, ViewServices};
 use crate::gpui_app::text_input::{TextInput, TextInputEvent};
 use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page::{PageEvent, WorkspacePage, impl_page_services};
-use crate::gpui_app::{assets::sidebar_icon, components::scroll_view, workspace::SidebarNavItem};
+use crate::gpui_app::{components::scroll_view, workspace::SidebarNavItem};
 use gpui::{Entity, Focusable, Render, Window};
 
 mod actions;
@@ -41,7 +44,6 @@ pub(crate) struct CloudNotesView {
     auto_save_pending: bool,
     note_trash_mode: bool,
     note_scope_menu_open: bool,
-    show_old_notes_notice: bool,
     note_sort_by_create: bool,
 }
 
@@ -124,7 +126,6 @@ impl CloudNotesView {
             auto_save_pending: false,
             note_trash_mode: false,
             note_scope_menu_open: false,
-            show_old_notes_notice: false,
             note_sort_by_create: false,
         }
     }
@@ -293,12 +294,6 @@ impl CloudNotesView {
             "全部笔记".to_string()
         };
 
-        let close_icon = sidebar_icon(if palette.is_dark {
-            "modal_close_dark.png"
-        } else {
-            "modal_close.png"
-        });
-
         let body_text = self.note_body_input.read(cx).text();
         let char_count = body_text.chars().count();
         let modify_ts = active_note.map(|n| n.modify_date).unwrap_or(0);
@@ -318,8 +313,6 @@ impl CloudNotesView {
                     .flex_shrink_0()
                     .h_full()
                     .bg(palette.bg_canvas)
-                    .border_r_1()
-                    .border_color(palette.row_divider)
                     .flex()
                     .flex_col()
                     // 1. 顶部分类菜单触发器 + 待办快捷切换
@@ -333,37 +326,12 @@ impl CloudNotesView {
                             .justify_between()
                             .window_drag_area()
                             .child(
-                                div()
-                                    .id("note-scope-btn")
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded(px(8.0))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(palette.surface_hover))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                ui_scope_button("note-scope-btn", scope_label, 110.0, true, palette,
+                                    cx.listener(|this, _, _, cx| {
                                         this.note_scope_menu_open = !this.note_scope_menu_open;
                                         cx.notify();
-                                    }))
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .max_w(px(110.0))
-                                            .truncate()
-                                            .text_size(px(15.0))
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(palette.text_primary)
-                                            .child(scope_label),
-                                    )
-                                    .child(icon_svg(
-                                        "icons/chevron_down.svg",
-                                        13.5,
-                                        palette.text_secondary,
-                                    )),
+                                    }),
+                                ),
                             )
                             .child(
                                 div()
@@ -423,25 +391,9 @@ impl CloudNotesView {
                             .items_center()
                             .gap_1()
                             .child(
-                                div()
+                                ui_search_box(self.note_search_input.clone(), SearchBoxSize::Compact, palette)
                                     .flex_1()
-                                    .min_w_0()
-                                    .h(px(28.0))
-                                    .px_2p5()
-                                    .rounded(px(7.0))
-                                    .bg(palette.input_bg)
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(icon_svg("icons/search.svg", 13.0, palette.text_muted))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(px(12.5))
-                                            .text_color(palette.text_primary)
-                                            .child(self.note_search_input.clone()),
-                                    ),
+                                    .min_w_0(),
                             )
                             .when(!in_trash, |row| {
                                 row.child(
@@ -499,78 +451,7 @@ impl CloudNotesView {
                         render_cloud_error_banner(&self.services, "note-err", palette, cx),
                         |col, banner| col.child(div().px_3().pb_2().child(banner)),
                     )
-                    // 4. 旧版笔记网页入口提示条
-                    .when(self.show_old_notes_notice, |col| {
-                        col.child(
-                            div().px_3().pb_1p5().child(
-                                div()
-                                    .w_full()
-                                    .px_2p5()
-                                    .py_1p5()
-                                    .rounded(px(8.0))
-                                    .bg(palette.surface_subtle)
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .text_color(palette.text_secondary)
-                                                    .child("旧版笔记 ·"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("old-notes-web-link")
-                                                    .cursor_pointer()
-                                                    .text_size(px(11.5))
-                                                    .text_color(palette.accent)
-                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                        cx.stop_propagation()
-                                                    })
-                                                    .on_click(|_, _, _| {
-                                                        DaemonClient::open_external_url(
-                                                            "https://i.mi.com/note/h5",
-                                                        );
-                                                    })
-                                                    .child("网页查看"),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("old-notes-notice-close")
-                                            .w(px(16.0))
-                                            .h(px(16.0))
-                                            .flex_shrink_0()
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation()
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.show_old_notes_notice = false;
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                img(close_icon)
-                                                    .w(px(12.0))
-                                                    .h(px(12.0))
-                                                    .object_fit(gpui::ObjectFit::Contain),
-                                            ),
-                                    ),
-                            ),
-                        )
-                    })
-                    // 5. 笔记列表
+                    // 4. 笔记列表
                     .child(
                         div()
                             .flex_1()
@@ -592,7 +473,7 @@ impl CloudNotesView {
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .text_size(px(13.0))
+                                                .text_size(px(FONT_BODY_COMPACT))
                                                 .text_color(palette.text_muted)
                                                 .child(if !search_q.is_empty() {
                                                     "没有符合的笔记"
@@ -635,7 +516,7 @@ impl CloudNotesView {
                                             .w_full()
                                             .px_3()
                                             .py_2()
-                                            .rounded(px(8.0))
+                                            .rounded(px(RADIUS_MD))
                                             .bg(if is_sel {
                                                 palette.surface_subtle
                                             } else {
@@ -671,7 +552,7 @@ impl CloudNotesView {
                                                             .flex_1()
                                                             .min_w_0()
                                                             .truncate()
-                                                            .text_size(px(13.5))
+                                                            .text_size(px(FONT_MD))
                                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                                             .text_color(palette.text_primary)
                                                             .child(display_title),
@@ -682,7 +563,7 @@ impl CloudNotesView {
                                                                 .flex_shrink_0()
                                                                 .px_1p5()
                                                                 .py(px(1.0))
-                                                                .rounded(px(4.0))
+                                                                .rounded(px(RADIUS_XS))
                                                                 .bg(palette.warning_bg)
                                                                 .text_size(px(10.0))
                                                                 .font_weight(
@@ -697,7 +578,7 @@ impl CloudNotesView {
                                                 div()
                                                     .w_full()
                                                     .truncate()
-                                                    .text_size(px(12.0))
+                                                    .text_size(px(FONT_CAPTION))
                                                     .text_color(palette.text_muted)
                                                     .child(format!("{date_str}  ·  {display_sub}")),
                                             )
@@ -902,7 +783,7 @@ impl CloudNotesView {
                                             .gap_2()
                                             .child(
                                                 div()
-                                                    .text_size(px(12.5))
+                                                    .text_size(px(FONT_BODY_SM))
                                                     .text_color(palette.text_muted)
                                                     .child(format_official_editor_meta(
                                                         modify_ts, char_count,
@@ -915,7 +796,7 @@ impl CloudNotesView {
                                                         .py(px(1.0))
                                                         .rounded_full()
                                                         .bg(palette.surface_subtle)
-                                                        .text_size(px(11.0))
+                                                        .text_size(px(FONT_XS))
                                                         .text_color(palette.text_muted)
                                                         .child("回收站只读预览"),
                                                 )
@@ -925,7 +806,7 @@ impl CloudNotesView {
                                         div()
                                             .w_full()
                                             .min_h(px(320.0))
-                                            .text_size(px(15.0))
+                                            .text_size(px(FONT_TITLE))
                                             .line_height(px(24.0))
                                             .text_color(palette.text_primary)
                                             .child(self.note_body_input.clone()),
@@ -956,7 +837,7 @@ impl CloudNotesView {
                     .left(px(12.0))
                     .w(px(220.0))
                     .p_2p5()
-                    .rounded(px(16.0))
+                    .rounded(px(RADIUS_DIALOG))
                         .gap_1()
                         .child(render_popover_menu_row(
                             "pop-scope-all",
@@ -1007,7 +888,7 @@ impl CloudNotesView {
                                 .px_3()
                                 .pt_1p5()
                                 .pb_0p5()
-                                .text_size(px(12.0))
+                                .text_size(px(FONT_CAPTION))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(palette.text_muted)
                                 .child("我的文件夹"),
@@ -1017,7 +898,7 @@ impl CloudNotesView {
                                 div()
                                     .px_3()
                                     .py_1()
-                                    .text_size(px(12.5))
+                                    .text_size(px(FONT_BODY_SM))
                                     .text_color(palette.text_muted)
                                     .child("暂无自定义文件夹"),
                             )
@@ -1065,10 +946,10 @@ impl CloudNotesView {
                                             .id(("del-note-folder", idx))
                                             .px_1p5()
                                             .py_1()
-                                            .rounded(px(6.0))
+                                            .rounded(px(RADIUS_SM))
                                             .cursor_pointer()
                                             .hover(move |s| s.bg(palette.danger_bg))
-                                            .text_size(px(11.5))
+                                            .text_size(px(FONT_CAPTION_COMPACT))
                                             .text_color(palette.danger)
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation()
@@ -1094,16 +975,13 @@ impl CloudNotesView {
                                 .items_center()
                                 .gap_1()
                                 .child(
-                                    div()
+                                    ui_input_frame(
+                                        InputFrameStyle::Compact,
+                                        palette,
+                                    )
                                         .flex_1()
                                         .min_w_0()
-                                        .h(px(28.0))
                                         .px_2()
-                                        .rounded(px(7.0))
-                                        .bg(palette.input_bg)
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(12.5))
                                         .child(self.note_folder_input.clone()),
                                 )
                                 .child(

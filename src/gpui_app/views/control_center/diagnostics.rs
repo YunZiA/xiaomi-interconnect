@@ -1,13 +1,13 @@
 //! `诊断`分页：按无线电分组只读展示蓝牙与 Wi-Fi Direct 的能力及运行时状态。
 
+use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT, FONT_BODY_SM, FONT_CAPTION, FONT_CAPTION_COMPACT};
 use gpui::{
     Context, Div, Hsla, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
 
 use super::ControlCenterModal;
 use crate::gpui_app::components::{
-    ButtonSize, ButtonVariant, row_divider_color as comp_row_divider, ui_button, ui_grouped_card,
-    ui_kv_row_with_color,
+    ButtonSize, ButtonVariant, ui_button, ui_grouped_card, ui_kv_row_with_color,
 };
 use crate::gpui_app::theme::ThemePalette;
 
@@ -24,7 +24,6 @@ impl ControlCenterModal {
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let divider = comp_row_divider(palette);
         let val_col = palette.text_primary;
         let muted = palette.text_muted;
         let ok_col = palette.connected;
@@ -113,7 +112,7 @@ impl ControlCenterModal {
                     .gap_4()
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(FONT_CAPTION))
                             .text_color(muted)
                             .child("只读无线电与通道状态快照，用于排查连接问题"),
                     )
@@ -164,7 +163,7 @@ impl ControlCenterModal {
                     )
                     .child(
                         ui_grouped_card(palette)
-                            .child(card_header("运行状态", ble.state_label(), palette, divider))
+                            .child(card_header("运行状态", ble.state_label(), palette))
                             .child(row(
                                 palette,
                                 "原因",
@@ -266,7 +265,6 @@ impl ControlCenterModal {
                                 "协议能力",
                                 "由平台蓝牙栈上报",
                                 palette,
-                                divider,
                             ))
                             .child(row(
                                 palette,
@@ -317,7 +315,6 @@ impl ControlCenterModal {
                             "已发现的设备",
                             "来自广播扫描；地址随手机 RPA 轮换",
                             palette,
-                            divider,
                         ));
                         if ble.observed.is_empty() {
                             card = card.child(row(
@@ -328,10 +325,8 @@ impl ControlCenterModal {
                                 true,
                             ));
                         } else {
-                            let total = ble.observed.len();
-                            for (index, device) in ble.observed.iter().enumerate() {
-                                let last = index + 1 == total;
-                                let mut entry = div()
+                            for device in &ble.observed {
+                                let entry = div()
                                     .w_full()
                                     .py_2()
                                     .min_h(px(36.0))
@@ -339,20 +334,17 @@ impl ControlCenterModal {
                                     .items_center()
                                     .justify_between()
                                     .gap_3();
-                                if !last {
-                                    entry = entry.border_b_1().border_color(divider);
-                                }
                                 card = card.child(
                                     entry
                                         .child(
                                             div()
-                                                .text_size(px(12.5))
+                                                .text_size(px(FONT_BODY_SM))
                                                 .text_color(val_col)
                                                 .child(device.device_id.clone()),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(12.0))
+                                                .text_size(px(FONT_CAPTION))
                                                 .text_color(muted)
                                                 .child(device.address.clone()),
                                         ),
@@ -396,7 +388,6 @@ impl ControlCenterModal {
                                 "Wi-Fi Direct (P2P)",
                                 "后端已探测；手机 GO 入组需真机验证",
                                 palette,
-                                divider,
                             ))
                             .child(row(
                                 palette,
@@ -507,7 +498,7 @@ impl ControlCenterModal {
                     .w_full()
                     .px_4()
                     .pt_0p5()
-                    .text_size(px(11.5))
+                    .text_size(px(FONT_CAPTION_COMPACT))
                     .text_color(muted)
                     .child("能力为「不支持」时相关业务会自动改走局域网通道。"),
             )
@@ -524,7 +515,7 @@ fn section_header(title: &'static str, palette: ThemePalette) -> Div {
         .justify_between()
         .child(
             div()
-                .text_size(px(12.0))
+                .text_size(px(FONT_CAPTION))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(palette.text_secondary)
                 .child(title),
@@ -532,13 +523,11 @@ fn section_header(title: &'static str, palette: ThemePalette) -> Div {
 }
 
 /// 诊断卡片表头：加粗卡片名 + 单行说明副标题。
-fn card_header(title: &'static str, subtitle: &str, palette: ThemePalette, divider: Hsla) -> Div {
+fn card_header(title: &'static str, subtitle: &str, palette: ThemePalette) -> Div {
     div()
         .w_full()
         .py_2p5()
         .min_h(px(42.0))
-        .border_b_1()
-        .border_color(divider)
         .flex()
         .items_center()
         .justify_between()
@@ -549,14 +538,14 @@ fn card_header(title: &'static str, subtitle: &str, palette: ThemePalette, divid
                 .gap_0p5()
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(px(FONT_BODY_COMPACT))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(palette.text_primary)
                         .child(title),
                 )
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(FONT_CAPTION_COMPACT))
                         .text_color(palette.text_muted)
                         .child(subtitle.to_owned()),
                 ),

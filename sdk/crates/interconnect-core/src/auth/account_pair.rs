@@ -4,12 +4,12 @@
 //! 路径，在实现精确信任规则前刻意拒绝共享账号、IoT、票据及扩展凭据。
 
 use anyhow::{anyhow, bail, Context};
-use chrono::Utc;
 use p256::ecdsa::{
     signature::Verifier, Signature as P256Signature, VerifyingKey as P256VerifyingKey,
 };
 use prost::{Enumeration, Message, Oneof};
 use rand::Rng;
+use super::protobuf_validation::{FieldRule, WireType, validate_wire_fields};
 
 use crate::identity::{
     cert_enrol::DeviceIdentity,
@@ -240,7 +240,7 @@ fn verify_encrypted_peer_credential(
     let peer = verify_xiaomi_leaf_at(
         &credential.leaf_certificate_der,
         level2_der,
-        Utc::now().timestamp(),
+        crate::util::clock::unix_seconds(),
     )
     .context("verify Xiaomi AccountPair peer certificate")?;
     if expected_account_uid.is_some_and(|account_uid| !peer.subject.matches_account(account_uid)) {
@@ -1018,104 +1018,5 @@ fn parse_account_pair(
         bail!("Xiaomi AccountPair discriminator does not match payload");
     }
     Ok(payload)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WireType {
-    Varint = 0,
-    LengthDelimited = 2,
-}
-
-#[derive(Clone, Copy)]
-struct FieldRule {
-    number: u32,
-    wire_type: WireType,
-    repeated: bool,
-}
-
-impl FieldRule {
-    const fn singular(number: u32, wire_type: WireType) -> Self {
-        Self {
-            number,
-            wire_type,
-            repeated: false,
-        }
-    }
-}
-
-/// 对已知 protobuf tag 强制执行 wire-type 与单值防重校验，同时跳过前向兼容的未知 tag。
-fn validate_wire_fields(data: &[u8], rules: &[FieldRule], label: &str) -> anyhow::Result<()> {
-    let mut offset = 0usize;
-    let mut seen = vec![false; rules.len()];
-    while offset < data.len() {
-        let key = read_varint(data, &mut offset, label)?;
-        let field_number = (key >> 3) as u32;
-        let wire_number = (key & 0x07) as u8;
-        if field_number == 0 {
-            bail!("{label} contains protobuf field zero");
-        }
-        if let Some((index, rule)) = rules
-            .iter()
-            .enumerate()
-            .find(|(_, rule)| rule.number == field_number)
-        {
-            if wire_number != rule.wire_type as u8 {
-                bail!("{label} field {field_number} has the wrong protobuf wire type");
-            }
-            if seen[index] && !rule.repeated {
-                bail!("{label} contains duplicate protobuf field {field_number}");
-            }
-            seen[index] = true;
-        }
-        match wire_number {
-            0 => {
-                let _ = read_varint(data, &mut offset, label)?;
-            }
-            1 => {
-                offset = offset
-                    .checked_add(8)
-                    .filter(|end| *end <= data.len())
-                    .ok_or_else(|| anyhow!("{label} contains a truncated 64-bit field"))?;
-            }
-            2 => {
-                let len = read_varint(data, &mut offset, label)?;
-                let len =
-                    usize::try_from(len).map_err(|_| anyhow!("{label} field is too large"))?;
-                offset = offset
-                    .checked_add(len)
-                    .filter(|end| *end <= data.len())
-                    .ok_or_else(|| anyhow!("{label} contains a truncated field"))?;
-            }
-            5 => {
-                offset = offset
-                    .checked_add(4)
-                    .filter(|end| *end <= data.len())
-                    .ok_or_else(|| anyhow!("{label} contains a truncated 32-bit field"))?;
-            }
-            other => bail!("{label} field {field_number} has unsupported wire type {other}"),
-        }
-    }
-    Ok(())
-}
-
-fn read_varint(data: &[u8], offset: &mut usize, label: &str) -> anyhow::Result<u64> {
-    let mut value = 0u64;
-    for shift in (0..70).step_by(7) {
-        let byte = *data
-            .get(*offset)
-            .ok_or_else(|| anyhow!("{label} contains a truncated varint"))?;
-        *offset += 1;
-        if shift == 63 && byte > 1 {
-            bail!("{label} contains an overflowing varint");
-        }
-        value |= ((byte & 0x7f) as u64) << shift;
-        if byte & 0x80 == 0 {
-            if shift > 0 && byte == 0 {
-                bail!("{label} contains a non-canonical varint");
-            }
-            return Ok(value);
-        }
-    }
-    bail!("{label} contains an overlong varint")
 }
 

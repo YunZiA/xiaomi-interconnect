@@ -2,10 +2,12 @@
 
 use super::{
     config::EngineConfig,
+    connection::{ConnectionTask, ConnectionWorker},
     context::{
         AuthenticatedTrust, ChannelDirection, ChannelSendError, MediumKind, StreamOpenHandle,
     },
     events::{EngineEvent, EventBus},
+    error::{sdk_require, SdkError, SdkErrorCode, SdkResult},
     host_adapter::{HostAdapter, HostSnapshot},
     identity_provider::IdentityProvider,
     registry::{
@@ -14,7 +16,8 @@ use super::{
 };
 use crate::{
     ble_proto::{BleRoles, BleSessionManager},
-    discovery::mdns::{ContinuityDiscovery, DiscoveredXiaomiDevice},
+    discovery::mdns::ContinuityDiscovery,
+    domain::discovery::DiscoveredDevice,
     driver_api::{
         wifi_p2p::{NoWifiP2pDriver, WifiP2pDriver},
         BleDriver, BleStatus, StopToken,
@@ -30,12 +33,14 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 mod ble;
+mod authenticated;
 pub(super) mod ble_extensions;
 mod discovery_worker;
 mod rpc;
 mod stream;
 mod wlan;
 use wlan::WlanGeneration;
+use authenticated::AuthenticatedGeneration;
 #[cfg(test)]
 mod tests;
 
@@ -46,29 +51,38 @@ pub struct DriverSet {
     pub wifi_p2p: Option<Arc<dyn WifiP2pDriver>>,
 }
 
-/// `InterconnectEngine` 的生命周期状态机。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EngineState {
-    /// 已创建，尚未启动任何运行代次。
-    Created,
-    /// 正在准备本代次网络监听、发现实例与硬件驱动角色。
-    Starting,
-    /// 当前运行代次已提交，正在处理发现、认证与业务通道。
-    Running,
-    /// 已触发停止信号，正在异步或同步清理当前代次资源与工作线程。
-    Stopping,
-    /// 当前无活动运行代次，可再次调用 `start` 启动新代次。
-    Stopped,
-}
+pub use crate::domain::engine::EngineState;
 
 struct Generation {
     stop: StopToken,
+    identity_revision: u64,
     sessions: SessionHandle,
     discovery: Option<Arc<ContinuityDiscovery>>,
+    authenticated: Option<Arc<AuthenticatedGeneration>>,
     wlan: Option<Arc<WlanGeneration>>,
     ble_endpoints: Arc<discovery_worker::BleEndpointCache>,
     topic_sequence: Arc<crate::message_center::TopicSequencer>,
     workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+/// 启动准备期独占未提交的资源。任何错误或宿主回调 panic 都先撤销准入、放开启动门闩，再回收工作线程。
+struct StartRollback<'a> {
+    engine: &'a InterconnectEngine,
+    generation: u64,
+    stop: StopToken,
+    run: Option<Generation>,
+    started: Option<tokio::sync::watch::Sender<bool>>,
+    committed: bool,
+}
+
+impl Drop for StartRollback<'_> {
+    fn drop(&mut self) {
+        if self.committed { return; }
+        self.stop.signal_stop();
+        // 即使等待方尚未订阅停止信号，关闭启动门闩也保证其立即退出。
+        drop(self.started.take());
+        self.engine.cleanup_failed_start(self.generation, self.run.take());
+    }
 }
 
 struct Lifecycle {
@@ -76,6 +90,7 @@ struct Lifecycle {
     generation: u64,
     run: Option<Generation>,
     worker_ids: Vec<std::thread::ThreadId>,
+    starting_stop: Option<StopToken>,
 }
 
 struct EngineInner {
@@ -102,8 +117,10 @@ pub struct EngineSnapshot {
     pub generation: u64,
     pub host_revision: u64,
     pub identity_revision: u64,
+    /// 当前运行代次具有已注册且绑定到当前账号的本机认证身份。
+    pub local_identity_ready: bool,
     /// 当前发现层已知设备列表；未运行时为空。
-    pub peers: Vec<DiscoveredXiaomiDevice>,
+    pub peers: Vec<DiscoveredDevice>,
     /// 当前代次已完成协议身份认证的在线对端短标识列表。
     pub authenticated_peers: Vec<ShortDeviceId>,
     pub message_center_peers: Vec<super::MessageCenterPeer>,
@@ -111,6 +128,10 @@ pub struct EngineSnapshot {
     pub peer_metadata: Vec<super::PeerMetadataSnapshot>,
     /// 当前代次 WLAN KCP 监听地址；未管理 WLAN 或未启动时为 `None`。
     pub wlan_endpoint: Option<SocketAddr>,
+    /// 当前认证代次可以从独立 UDP Socket 主动建立 WLAN 会话。
+    pub wlan_connect_ready: bool,
+    /// WLAN 监听不可用而其他介质仍运行时的诊断信息。
+    pub wlan_listener_error: Option<String>,
     pub ble: BleStatus,
     /// 当前已注册并启用的服务及其聚合能力位。
     pub enabled_services: Vec<ServiceSpec>,
@@ -134,7 +155,7 @@ impl InterconnectEngine {
         host: Arc<dyn HostAdapter>,
         identity: Arc<dyn IdentityProvider>,
         drivers: DriverSet,
-    ) -> Result<Self> {
+    ) -> SdkResult<Self> {
         Self::with_registry(
             config,
             host,
@@ -154,18 +175,21 @@ impl InterconnectEngine {
         drivers: DriverSet,
         registry: Arc<ServiceRegistry>,
         route_policy: Arc<RoutePolicy>,
-    ) -> Result<Self> {
-        ensure!(
+    ) -> SdkResult<Self> {
+        sdk_require!(
             !config.data_dir.as_os_str().is_empty(),
+            InvalidArgument,
             "引擎数据目录不能为空"
         );
-        ensure!(!config.shutdown_timeout.is_zero(), "引擎关闭超时不能为空");
-        ensure!(
+        sdk_require!(!config.shutdown_timeout.is_zero(), InvalidArgument, "引擎关闭超时不能为空");
+        sdk_require!(
             config.queue_limits.messages > 0 && config.queue_limits.bytes > 0,
+            InvalidArgument,
             "发送队列容量不能为空"
         );
-        ensure!(
+        sdk_require!(
             config.network.max_workers >= 4 && !config.network.accept_timeout.is_zero(),
+            InvalidArgument,
             "网络工作线程容量或监听周期无效"
         );
         let p2p_driver = drivers
@@ -193,6 +217,7 @@ impl InterconnectEngine {
                     generation: 0,
                     run: None,
                     worker_ids: Vec::new(),
+                    starting_stop: None,
                 }),
                 stopped: Condvar::new(),
                 events: EventBus::default(),
@@ -234,13 +259,14 @@ impl InterconnectEngine {
         &self,
         spec: ServiceSpec,
         handler: Arc<dyn RpcChannelHandler>,
-    ) -> Result<()> {
+    ) -> SdkResult<()> {
         let lifecycle = self.inner.lifecycle.lock().unwrap();
-        ensure!(
+        sdk_require!(
             matches!(lifecycle.state, EngineState::Created | EngineState::Stopped),
+            InvalidState,
             "服务注册应在启动前完成"
         );
-        self.inner.registry.register_rpc(spec, handler)
+        self.inner.registry.register_rpc(spec, handler).map_err(|e| SdkError::at(SdkErrorCode::InvalidArgument, e))
     }
 
     /// 注册加密流逻辑服务；必须在引擎处于 `Created` 或 `Stopped` 状态时调用。
@@ -248,13 +274,14 @@ impl InterconnectEngine {
         &self,
         spec: ServiceSpec,
         handler: Arc<dyn StreamChannelHandler>,
-    ) -> Result<()> {
+    ) -> SdkResult<()> {
         let lifecycle = self.inner.lifecycle.lock().unwrap();
-        ensure!(
+        sdk_require!(
             matches!(lifecycle.state, EngineState::Created | EngineState::Stopped),
+            InvalidState,
             "服务注册应在启动前完成"
         );
-        self.inner.registry.register_stream(spec, handler)
+        self.inner.registry.register_stream(spec, handler).map_err(|e| SdkError::at(SdkErrorCode::InvalidArgument, e))
     }
 
     /// 注册主题消息处理器；必须在引擎处于 `Created` 或 `Stopped` 状态时调用。
@@ -262,13 +289,14 @@ impl InterconnectEngine {
         &self,
         key: crate::message_center::TopicKey,
         handler: Arc<dyn crate::message_center::TopicHandler>,
-    ) -> Result<()> {
+    ) -> SdkResult<()> {
         let lifecycle = self.inner.lifecycle.lock().unwrap();
-        ensure!(
+        sdk_require!(
             matches!(lifecycle.state, EngineState::Created | EngineState::Stopped),
+            InvalidState,
             "主题注册应在启动前完成"
         );
-        self.inner.topics.register(key, handler)
+        self.inner.topics.register(key, handler).map_err(|e| SdkError::at(SdkErrorCode::InvalidArgument, e))
     }
 
     /// 运行期切换指定主题的启用状态；禁用时会清理当前代次会话中尚未发送的该主题积压消息。
@@ -276,8 +304,8 @@ impl InterconnectEngine {
         &self,
         key: &crate::message_center::TopicKey,
         enabled: bool,
-    ) -> Result<()> {
-        self.inner.topics.set_enabled(key, enabled)?;
+    ) -> SdkResult<()> {
+        self.inner.topics.set_enabled(key, enabled).map_err(|e| SdkError::at(SdkErrorCode::NotFound, e))?;
         if !enabled {
             if let Some(sessions) = self.current_sessions() {
                 sessions.clear_topic(key);
@@ -296,14 +324,21 @@ impl InterconnectEngine {
         key: crate::message_center::TopicKey,
         base_data: Vec<u8>,
         extend_data: Vec<u8>,
-    ) -> Result<()> {
-        ensure!(self.inner.topics.is_enabled(&key), "Topic 未注册或已禁用");
+    ) -> SdkResult<()> {
+        self.publish_topic_tracked(peer, key, base_data, extend_data).map(|_| ())
+    }
+
+    pub fn publish_topic_tracked(
+        &self, peer: ShortDeviceId, key: crate::message_center::TopicKey,
+        base_data: Vec<u8>, extend_data: Vec<u8>,
+    ) -> SdkResult<super::DeliveryReceipt> {
+        sdk_require!(self.inner.topics.is_enabled(&key), ServiceUnavailable, "Topic 未注册或已禁用");
         let (sessions, sequence) = {
             let lifecycle = self.inner.lifecycle.lock().unwrap();
             let run = lifecycle
                 .run
                 .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("引擎未运行"))?;
+                .ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "引擎未运行"))?;
             (run.sessions.clone(), run.topic_sequence.next(key.clone())?)
         };
         let envelope = crate::message_center::TopicEnvelope {
@@ -312,7 +347,7 @@ impl InterconnectEngine {
             base_data,
             extend_data,
         };
-        envelope.validate()?;
+        envelope.validate().map_err(|e| SdkError::at(SdkErrorCode::InvalidArgument, e))?;
         // 在进入有限队列之前验证实际发送格式与长度，不能将接收兼容上限作为发送能力。
         let local_id = self
             .inner
@@ -322,8 +357,8 @@ impl InterconnectEngine {
             .local_device
             .local_ble_short_id
             .to_string();
-        envelope.encode_sync(&local_id, &[peer.to_string()])?;
-        sessions.enqueue_topic(peer, envelope)
+        envelope.encode_sync(&local_id, &[peer.to_string()]).map_err(|e| SdkError::at(SdkErrorCode::InvalidArgument, e))?;
+        sessions.enqueue_topic(peer, envelope).map_err(SdkError::from)
     }
 
     /// 对当前已认证对端广播主题；返回全量接受入队的对端数，不代表对端已完成业务处理。
@@ -332,32 +367,48 @@ impl InterconnectEngine {
         key: crate::message_center::TopicKey,
         base_data: Vec<u8>,
         extend_data: Vec<u8>,
-    ) -> Result<usize> {
-        ensure!(self.inner.topics.is_enabled(&key), "Topic 未注册或已禁用");
-        let (sessions, sequence) = {
-            let lifecycle = self.inner.lifecycle.lock().unwrap();
-            let run = lifecycle
-                .run
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("引擎未运行"))?;
-            (run.sessions.clone(), run.topic_sequence.next(key.clone())?)
-        };
+    ) -> SdkResult<usize> {
+        self.broadcast_topic_tracked(key, base_data, extend_data).map(|receipts| receipts.len())
+    }
+
+    /// 每个实际接收邮箱拥有独立凭据；广播入队仍全有或全无。
+    pub fn broadcast_topic_tracked(
+        &self, key: crate::message_center::TopicKey, base_data: Vec<u8>, extend_data: Vec<u8>,
+    ) -> SdkResult<Vec<(ShortDeviceId, super::DeliveryReceipt)>> {
+        self.enqueue_topic_broadcast(None, key, base_data, extend_data, super::TopicAudience::All)
+    }
+
+    /// 将已准备好的业务内容排入其所属认证代次。SDK 独立分配线路 Topic 序号。
+    pub fn broadcast_topic_for_generation(
+        &self, generation: u64, topic: crate::message_center::TopicEnvelope, audience: super::TopicAudience,
+    ) -> SdkResult<Vec<(ShortDeviceId, super::DeliveryReceipt)>> {
+        self.enqueue_topic_broadcast(Some(generation), topic.key, topic.base_data, topic.extend_data, audience)
+    }
+
+    fn enqueue_topic_broadcast(
+        &self, generation: Option<u64>, key: crate::message_center::TopicKey,
+        base_data: Vec<u8>, extend_data: Vec<u8>, audience: super::TopicAudience,
+    ) -> SdkResult<Vec<(ShortDeviceId, super::DeliveryReceipt)>> {
+        let lifecycle = self.inner.lifecycle.lock().unwrap();
+        let run = lifecycle.run.as_ref()
+            .ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "引擎未运行"))?;
+        sdk_require!(!run.stop.is_stopped(), Disconnected, "Topic 所属代次已经撤销");
+        sdk_require!(self.inner.topics.is_enabled(&key), ServiceUnavailable, "Topic 未注册或已禁用");
+        let host = self.inner.host_snapshot.lock().unwrap();
+        if let Some(generation) = generation {
+            sdk_require!(lifecycle.generation == generation && run.identity_revision == host.identity_revision, Disconnected, "Topic 所属身份代次已经撤销");
+            sdk_require!(run.authenticated.as_ref().is_some_and(|auth| auth.is_usable()), AuthenticationFailed, "本机认证身份未就绪");
+        }
+        let sequence = run.topic_sequence.next(key.clone())?;
         let envelope = crate::message_center::TopicEnvelope {
             key,
             sequence,
             base_data,
             extend_data,
         };
-        envelope.validate()?;
-        let local_id = self
-            .inner
-            .host_snapshot
-            .lock()
-            .unwrap()
-            .local_device
-            .local_ble_short_id
-            .to_string();
-        sessions.broadcast_topic(&local_id, envelope)
+        envelope.validate().map_err(|e| SdkError::at(SdkErrorCode::InvalidArgument, e))?;
+        let local_id = host.local_device.local_ble_short_id.to_string();
+        run.sessions.broadcast_topic_to(&local_id, envelope, audience).map_err(SdkError::from)
     }
 
     /// 旧应用已生成历史兼容主题序列时的迁移入口，只接受当前明确绑定的物理会话代次。
@@ -366,21 +417,24 @@ impl InterconnectEngine {
         &self,
         generation: &SessionHandle,
         envelope: crate::message_center::TopicEnvelope,
-    ) -> Result<usize> {
-        ensure!(
-            !self.inner.config.network.manage_wlan,
+    ) -> SdkResult<usize> {
+        sdk_require!(
+            !self.inner.owns_native_authentication(),
+            NotSupported,
             "原生引擎由自身分配主题序列"
         );
-        ensure!(
+        sdk_require!(
             self.inner.topics.is_enabled(&envelope.key),
+            ServiceUnavailable,
             "Topic 未注册或已禁用"
         );
-        envelope.validate()?;
+        envelope.validate().map_err(|e| SdkError::at(SdkErrorCode::InvalidArgument, e))?;
         let sessions = self
             .current_sessions()
-            .ok_or_else(|| anyhow::anyhow!("引擎未运行"))?;
-        ensure!(
+            .ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "引擎未运行"))?;
+        sdk_require!(
             sessions.same_generation(generation),
+            Disconnected,
             "主题属于旧协议会话代次"
         );
         let local_id = self
@@ -391,31 +445,20 @@ impl InterconnectEngine {
             .local_device
             .local_ble_short_id
             .to_string();
-        sessions.broadcast_topic(&local_id, envelope)
+        sessions.broadcast_topic(&local_id, envelope).map_err(|e| SdkError::at(SdkErrorCode::InvalidArgument, e))
     }
 
     /// 切换已注册服务的启用状态并同步刷新 WLAN mDNS 广播能力声明。
     ///
     /// 禁用服务会关闭该服务现有通道并触发 `EngineEvent::ServiceStatusChanged`。
-    pub fn set_service_enabled(&self, service: &str, enabled: bool) -> Result<()> {
-        self.inner.registry.set_enabled(service, enabled)?;
+    pub fn set_service_enabled(&self, service: &str, enabled: bool) -> SdkResult<()> {
+        self.inner.registry.set_enabled(service, enabled).map_err(|e| SdkError::at(SdkErrorCode::NotFound, e))?;
         if !enabled {
             if let Some(sessions) = self.current_sessions() {
                 sessions.close_service(service);
             }
         }
-        let refresh = {
-            let lifecycle = self.inner.lifecycle.lock().unwrap();
-            lifecycle.run.as_ref().and_then(|run| {
-                run.wlan
-                    .as_ref()
-                    .map(|wlan| (wlan.clone(), run.stop.clone()))
-            })
-        };
-        if let Some((wlan, stop)) = refresh {
-            let snapshot = self.inner.host.snapshot();
-            wlan.refresh(&self.inner, &snapshot, &stop)?;
-        }
+        self.refresh_authenticated_generation(&self.inner.host.snapshot())?;
         self.inner
             .events
             .publish(EngineEvent::ServiceStatusChanged {
@@ -451,13 +494,14 @@ impl InterconnectEngine {
     ///
     /// 若引擎已处于 `Running` 状态则幂等返回 `Ok(())`；若正处于 `Starting` 或 `Stopping` 则返回错误。
     /// 没有原生驱动时仍可运行纯网络能力。
-    pub fn start(&self) -> Result<()> {
+    pub fn start(&self) -> SdkResult<()> {
         let mut lifecycle = self.inner.lifecycle.lock().unwrap();
         if lifecycle.state == EngineState::Running {
             return Ok(());
         }
-        ensure!(
+        sdk_require!(
             matches!(lifecycle.state, EngineState::Created | EngineState::Stopped),
+            InvalidState,
             "引擎尚未停止"
         );
         lifecycle.generation = lifecycle
@@ -465,167 +509,142 @@ impl InterconnectEngine {
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("运行代次耗尽"))?;
         let generation = lifecycle.generation;
+        let stop = StopToken::default();
+        lifecycle.starting_stop = Some(stop.clone());
+        lifecycle.worker_ids.push(std::thread::current().id());
         lifecycle.state = EngineState::Starting;
         self.publish_state(EngineState::Starting, generation);
-        let result = (|| -> Result<(
-            Generation,
-            Option<crate::wire::kcp::XiaomiKcpListener>,
-            Option<ble::BlePrepared>,
-        )> {
-            let stop = StopToken::default();
-            let snapshot = self.inner.host.snapshot();
-            *self.inner.host_snapshot.lock().unwrap() = snapshot.clone();
-            let (wlan, listener) = match WlanGeneration::prepare(&self.inner, &snapshot, &stop)? {
-                Some((wlan, listener)) => (Some(wlan), Some(listener)),
-                None => (None, None),
-            };
-            let discovery = if self.inner.config.network.discovery_enabled {
-                let discovery = ContinuityDiscovery::new(self.inner.p2p.clone(), self.inner.host.clone())?;
-                if let Err(error) = discovery.start_browsing() {
-                    discovery.shutdown();
-                    return Err(error);
-                }
-                Some(Arc::new(discovery))
-            } else {
-                Some(Arc::new(ContinuityDiscovery::passive(self.inner.p2p.clone(), self.inner.host.clone())))
-            };
-            let sessions = self.new_sessions();
-            let ble_prepared = match self.inner.prepare_ble(generation, &snapshot) {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    if let Some(discovery) = &discovery { discovery.shutdown(); }
-                    crate::util::async_rt::block_on(self.inner.ble.stop().stop());
-                    return Err(error);
-                }
-            };
-            Ok((Generation { stop, sessions, discovery, wlan,
-                ble_endpoints: Arc::new(discovery_worker::BleEndpointCache::default()),
-                topic_sequence: Arc::new(crate::message_center::TopicSequencer::default()),
-                workers: Vec::new() }, listener, ble_prepared))
-        })();
-        match result {
-            Ok((mut run, listener, ble_prepared)) => {
-                let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let (ble_observer, ble_inbound) = ble_prepared.map_or((None, None), |prepared| {
-                    (prepared.observer, prepared.inbound)
-                });
-                if self.inner.config.network.discovery_enabled || ble_observer.is_some() {
-                    let discovery = run.discovery.as_ref().expect("运行中存在发现实例").clone();
-                    let stop = run.stop.clone();
-                    let inner = self.inner.clone();
-                    let ble_endpoints = run.ble_endpoints.clone();
-                    match std::thread::Builder::new()
-                        .name("interconnect-discovery".into())
-                        .spawn(move || {
-                            inner.run_discovery_worker(discovery, stop, ble_observer, ble_endpoints, generation)
-                        }) {
-                        Ok(worker) => {
-                            lifecycle.worker_ids.push(worker.thread().id());
-                            run.workers.push(worker);
-                        }
-                        Err(error) => {
-                            run.stop.request_stop();
-                            run.sessions.invalidate();
-                            if let Some(wlan) = run.wlan {
-                                wlan.stop();
-                            }
-                            if let Some(discovery) = run.discovery {
-                                discovery.shutdown();
-                            }
-                            crate::util::async_rt::block_on(self.inner.ble.stop().stop());
-                            lifecycle.state = EngineState::Stopped;
-                            self.publish_state(EngineState::Stopped, generation);
-                            return Err(error.into());
-                        }
-                    }
-                }
-                if let Some(inbound) = ble_inbound {
-                    let inner = self.inner.clone();
-                    let stop = run.stop.clone();
-                    let sessions = run.sessions.clone();
-                    let wlan = run.wlan.clone();
-                    let ready = started.clone();
-                    match std::thread::Builder::new()
-                        .name("interconnect-ble".into())
-                        .spawn(move || {
-                            // 外设驱动可能在启动时立即收到连接。启动提交前不允许触发宿主回调。
-                            while !ready.load(std::sync::atomic::Ordering::Acquire)
-                                && !stop.is_stopped()
-                            {
-                                std::thread::sleep(std::time::Duration::from_millis(1));
-                            }
-                            if !stop.is_stopped() {
-                                inner.run_ble_worker(generation, stop, inbound, sessions, wlan);
-                            }
-                        }) {
-                        Ok(worker) => {
-                            lifecycle.worker_ids.push(worker.thread().id());
-                            run.workers.push(worker);
-                        }
-                        Err(error) => {
-                            run.stop.request_stop();
-                            run.sessions.invalidate();
-                            if let Some(wlan) = run.wlan {
-                                wlan.stop();
-                            }
-                            if let Some(discovery) = run.discovery {
-                                discovery.shutdown();
-                            }
-                            crate::util::async_rt::block_on(self.inner.ble.stop().stop());
-                            for worker in run.workers {
-                                let _ = worker.join();
-                            }
-                            lifecycle.worker_ids.clear();
-                            lifecycle.state = EngineState::Stopped;
-                            self.publish_state(EngineState::Stopped, generation);
-                            return Err(error.into());
-                        }
-                    }
-                }
-                if let Some(listener) = listener {
-                    let stop = run.stop.clone();
-                    let wlan = run.wlan.as_ref().expect("监听器有认证上下文").clone();
-                    let inner = self.inner.clone();
-                    let worker = std::thread::Builder::new()
-                        .name("interconnect-wlan-listener".into())
-                        .spawn(move || inner.run_wlan_listener(generation, wlan, stop, listener));
-                    match worker {
-                        Ok(worker) => {
-                            lifecycle.worker_ids.push(worker.thread().id());
-                            run.workers.push(worker);
-                        }
-                        Err(error) => {
-                            run.stop.request_stop();
-                            run.sessions.invalidate();
-                            if let Some(wlan) = run.wlan {
-                                wlan.stop();
-                            }
-                            if let Some(discovery) = run.discovery {
-                                discovery.shutdown();
-                            }
-                            crate::util::async_rt::block_on(self.inner.ble.stop().stop());
-                            for worker in run.workers {
-                                let _ = worker.join();
-                            }
-                            lifecycle.worker_ids.clear();
-                            lifecycle.state = EngineState::Stopped;
-                            self.publish_state(EngineState::Stopped, generation);
-                            return Err(error.into());
-                        }
-                    }
-                }
-                lifecycle.run = Some(run);
-                lifecycle.state = EngineState::Running;
-                self.publish_state(EngineState::Running, generation);
-                started.store(true, std::sync::atomic::Ordering::Release);
-                Ok(())
-            }
-            Err(error) => {
-                lifecycle.state = EngineState::Stopped;
-                self.publish_state(EngineState::Stopped, generation);
-                Err(error)
+        // 宿主回调和原生驱动准备可能阻塞；生命周期锁只用于状态切换与代次提交。
+        drop(lifecycle);
+        let mut rollback = StartRollback { engine: self, generation, stop: stop.clone(), run: None, started: None, committed: false };
+        let supplied = self.inner.host.snapshot();
+        stop.check()?;
+        let snapshot = {
+            let mut current = self.inner.host_snapshot.lock().unwrap();
+            if supplied.revision >= current.revision { *current = supplied; }
+            current.clone()
+        };
+        let authenticated = AuthenticatedGeneration::prepare(&self.inner, &snapshot, &stop)?;
+        let (wlan, listener) = match WlanGeneration::prepare(&self.inner, &snapshot, &stop, authenticated.clone())? {
+            Some((wlan, listener)) => (Some(wlan), listener),
+            None => (None, None),
+        };
+        rollback.run = Some(Generation {
+            stop: stop.clone(), identity_revision: snapshot.identity_revision,
+            sessions: self.new_sessions(), discovery: None, authenticated, wlan,
+            ble_endpoints: Arc::new(discovery_worker::BleEndpointCache::default()),
+            topic_sequence: Arc::new(crate::message_center::TopicSequencer::default()), workers: Vec::new(),
+        });
+        let run = rollback.run.as_mut().expect("启动代次已准备");
+        let discovery = Arc::new(if self.inner.config.network.discovery_enabled {
+            ContinuityDiscovery::new(self.inner.p2p.clone(), self.inner.host.clone())?
+        } else {
+            ContinuityDiscovery::passive(self.inner.p2p.clone(), self.inner.host.clone())
+        });
+        run.discovery = Some(discovery.clone());
+        if self.inner.config.network.discovery_enabled { discovery.start_browsing()?; }
+        stop.check()?;
+        let ble_prepared = self.inner.prepare_ble(generation, &snapshot, &stop)?;
+        if let Some(error) = run.wlan.as_ref().and_then(|wlan| wlan.listener_error.as_ref()) {
+            if !ble_prepared.as_ref().is_some_and(|prepared| prepared.usable) {
+                return Err(SdkError::new(SdkErrorCode::Transport, format!("WLAN 监听失败且无可用 BLE 角色：{error}")));
             }
         }
+        stop.check()?;
+        rollback.started = Some(tokio::sync::watch::channel(false).0);
+        let started = rollback.started.as_ref().unwrap();
+        let (ble_observer, ble_inbound) = ble_prepared.map_or((None, None), |prepared| (prepared.observer, prepared.inbound));
+        if self.inner.config.network.discovery_enabled || ble_observer.is_some() {
+            let stop = run.stop.clone();
+            let inner = self.inner.clone();
+            let ble_endpoints = run.ble_endpoints.clone();
+            let ready = started.subscribe();
+            run.workers.push(std::thread::Builder::new().name("interconnect-discovery".into()).spawn(move || {
+                if wait_for_start(ready, &stop) { inner.run_discovery_worker(discovery, stop, ble_observer, ble_endpoints, generation); }
+            })?);
+        }
+        if let Some(inbound) = ble_inbound {
+            let inner = self.inner.clone();
+            let stop = run.stop.clone();
+            let sessions = run.sessions.clone();
+            let authenticated = run.authenticated.clone();
+            let ready = started.subscribe();
+            let initial_revision = snapshot.revision;
+            let identity_revision = snapshot.identity_revision;
+            run.workers.push(std::thread::Builder::new().name("interconnect-ble".into()).spawn(move || {
+                if wait_for_start(ready, &stop) {
+                    inner.run_ble_worker(generation, stop, inbound, sessions, authenticated, initial_revision, identity_revision);
+                }
+            })?);
+        }
+        if let Some(listener) = listener {
+            let stop = run.stop.clone();
+            let wlan = run.wlan.as_ref().expect("监听器有认证上下文").clone();
+            let inner = self.inner.clone();
+            let ready = started.subscribe();
+            run.workers.push(std::thread::Builder::new().name("interconnect-wlan-listener".into()).spawn(move || {
+                if wait_for_start(ready, &stop) { inner.run_wlan_listener(generation, wlan, stop, listener); }
+            })?);
+        }
+        // Starting 期间的普通宿主属性更新没有已提交代次可刷新；提交前补齐最新版本。
+        let mut prepared_revision = snapshot.revision;
+        loop {
+            stop.check()?;
+            let latest = self.inner.host_snapshot.lock().unwrap().clone();
+            if latest.identity_revision != snapshot.identity_revision {
+                return Err(SdkError::new(SdkErrorCode::Cancelled, "启动期间身份已变更"));
+            }
+            if latest.revision != prepared_revision {
+                if let Some(wlan) = &run.wlan { wlan.refresh(&self.inner, &latest, &stop)?; }
+                else if let Some(authenticated) = &run.authenticated {
+                    let info = authenticated.build_info(&self.inner, &latest, None)?;
+                    authenticated.publish_info(info, &stop)?;
+                }
+                prepared_revision = latest.revision;
+            }
+            let mut lifecycle = self.inner.lifecycle.lock().unwrap();
+            let host = self.inner.host_snapshot.lock().unwrap();
+            if lifecycle.state != EngineState::Starting || stop.is_stopped() {
+                return Err(SdkError::new(SdkErrorCode::Cancelled, "引擎启动已取消"));
+            }
+            if host.revision != prepared_revision { continue; }
+            lifecycle.starting_stop = None;
+            lifecycle.worker_ids = run.workers.iter().map(|worker| worker.thread().id()).collect();
+            lifecycle.run = rollback.run.take();
+            lifecycle.state = EngineState::Running;
+            rollback.committed = true;
+            self.publish_state(EngineState::Running, generation);
+            started.send_replace(true);
+            return Ok(());
+        }
+    }
+
+    fn cleanup_failed_start(&self, generation: u64, run: Option<Generation>) {
+        // 清理期间单项原生资源回收 panic 不能阻止其他资源释放或生命周期归位。
+        let cleanup = |name: &'static str, action: &mut dyn FnMut()| {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(action)).is_err() {
+                tracing::error!(resource = name, "启动失败后资源清理异常");
+            }
+        };
+        let mut run = run;
+        if let Some(run) = run.as_mut() {
+            cleanup("停止令牌", &mut || run.stop.request_stop());
+            cleanup("会话", &mut || run.sessions.invalidate());
+            if let Some(wlan) = run.wlan.take() { cleanup("WLAN", &mut || wlan.stop()); }
+            if let Some(discovery) = run.discovery.take() { cleanup("发现", &mut || discovery.shutdown()); }
+        }
+        cleanup("BLE 扩展", &mut || self.inner.ble_extensions.finish(generation));
+        cleanup("BLE 角色", &mut || {
+            if let Some(roles) = self.inner.ble.abort_start(generation) { crate::util::async_rt::block_on(roles.stop()); }
+        });
+        if let Some(run) = run { for worker in run.workers { let _ = worker.join(); } }
+        let mut lifecycle = self.inner.lifecycle.lock().unwrap_or_else(|error| error.into_inner());
+        if lifecycle.generation != generation { return; }
+        lifecycle.starting_stop = None;
+        lifecycle.worker_ids.clear();
+        lifecycle.state = EngineState::Stopped;
+        self.inner.stopped.notify_all();
+        cleanup("停止事件", &mut || self.publish_state(EngineState::Stopped, generation));
     }
 
     /// 返回当前运行代次的设备发现实例；未启动或已停止时为 `None`。
@@ -661,7 +680,7 @@ impl InterconnectEngine {
     /// 应用旧认证状态机迁移专用。原生 Engine 不向宿主交出可写的认证注册表。
     #[doc(hidden)]
     pub fn sessions(&self) -> Option<SessionHandle> {
-        if self.inner.config.network.manage_wlan {
+        if self.inner.owns_native_authentication() {
             None
         } else {
             self.current_sessions()
@@ -669,13 +688,14 @@ impl InterconnectEngine {
     }
 
     /// 仅供仍在迁移的 WLAN 监听重启路径：旧传输邮箱永久失效，发现实例保持当前代次。
-    pub fn restart_transport_sessions(&self) -> Result<SessionHandle> {
-        ensure!(
-            !self.inner.config.network.manage_wlan,
+    pub fn restart_transport_sessions(&self) -> SdkResult<SessionHandle> {
+        sdk_require!(
+            !self.inner.owns_native_authentication(),
+            NotSupported,
             "原生引擎不允许外部替换认证会话"
         );
         let mut lifecycle = self.inner.lifecycle.lock().unwrap();
-        ensure!(lifecycle.state == EngineState::Running, "引擎未运行");
+        sdk_require!(lifecycle.state == EngineState::Running, InvalidState, "引擎未运行");
         let run = lifecycle.run.as_mut().expect("运行中存在代次");
         run.sessions.invalidate();
         run.sessions = self.new_sessions();
@@ -696,22 +716,36 @@ impl InterconnectEngine {
         )
     }
 
-    /// 主动建立正常认证的 WLAN 物理连接。连接成功通过 PeerAuthenticated 事件报告。
-    pub fn connect_endpoint(&self, endpoint: SocketAddr) -> Result<()> {
+    /// 专用同账号协议复用当前代次的本机身份与已发布设备信息，调用方须继续检查所属停止令牌。
+    pub fn local_authenticated_identity(&self, identity_revision: u64)
+        -> Option<(crate::identity::cert_enrol::DeviceIdentity, crate::wire::sync_frame::TrustedDeviceInfoFrame)> {
+        let lifecycle = self.inner.lifecycle.lock().ok()?;
+        let run = lifecycle.run.as_ref()?;
+        let host = self.inner.host_snapshot.lock().ok()?;
+        if run.stop.is_stopped() || run.identity_revision != identity_revision || host.identity_revision != identity_revision {
+            return None;
+        }
+        let auth = run.authenticated.as_ref().filter(|auth| auth.is_usable())?;
+        let info = auth.published.lock().ok()?.1.clone();
+        Some((auth.identity.clone(), info))
+    }
+
+    /// 主动建立认证的 WLAN 连接；返回独立任务，事件仅作为状态变更通知。
+    pub fn connect_endpoint(&self, endpoint: SocketAddr) -> SdkResult<ConnectionTask> {
         self.connect_expected_endpoint(endpoint, None)
     }
 
     /// 选择当前发现实例中的端点。账号哈希仅作发现初筛，随后仍执行证书认证。
-    pub fn connect_peer(&self, peer: ShortDeviceId) -> Result<()> {
+    pub fn connect_peer(&self, peer: ShortDeviceId) -> SdkResult<ConnectionTask> {
         let discovery = self
             .discovery()
-            .ok_or_else(|| anyhow::anyhow!("发现服务未运行"))?;
+            .ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "发现服务未运行"))?;
         let account = self
             .inner
             .host
             .snapshot()
             .account
-            .ok_or_else(|| anyhow::anyhow!("本机账号未就绪"))?;
+            .ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "本机账号未就绪"))?;
         let endpoint = discovery
             .get_discovered()
             .into_iter()
@@ -721,28 +755,28 @@ impl InterconnectEngine {
             })
             .flat_map(|candidate| candidate.kcp_socket_addresses())
             .next()
-            .ok_or_else(|| anyhow::anyhow!("没有发现该对端的 WLAN 端点"))?;
+            .ok_or_else(|| SdkError::new(SdkErrorCode::NotFound, "没有发现该对端的 WLAN 端点"))?;
         self.connect_expected_endpoint(endpoint, Some(peer))
     }
 
     /// 初次发现时设备广播标识未被证书认证。仅用它选择候选地址，最终路由以实际验证的证书为准。
-    pub fn connect_discovered_peer(&self, advertised_id: &str) -> Result<()> {
+    pub fn connect_discovered_peer(&self, advertised_id: &str) -> SdkResult<ConnectionTask> {
         self.connect_discovered_peer_with_pin(advertised_id, None)
     }
 
     /// 宿主可为已认证过的发现别名提供证书短 ID 约束；发现标识本身不构成该约束。
-    pub fn connect_discovered_peer_with_pin(&self, advertised_id: &str, expected: Option<ShortDeviceId>) -> Result<()> {
-        let discovery = self.discovery().ok_or_else(|| anyhow::anyhow!("发现服务未运行"))?;
-        let account = self.inner.host_snapshot.lock().unwrap().account.clone().ok_or_else(|| anyhow::anyhow!("本机账号未就绪"))?;
+    pub fn connect_discovered_peer_with_pin(&self, advertised_id: &str, expected: Option<ShortDeviceId>) -> SdkResult<ConnectionTask> {
+        let discovery = self.discovery().ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "发现服务未运行"))?;
+        let account = self.inner.host_snapshot.lock().unwrap().account.clone().ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "本机账号未就绪"))?;
         let endpoint = discovery.get_discovered().into_iter().filter(|candidate| {
             crate::netbus::peer::same_discovery_id(&candidate.device_id, advertised_id) && candidate.matches_account_hash(account.account_hash)
-        }).flat_map(|candidate| candidate.kcp_socket_addresses()).find(|addr| addr.is_ipv4()).ok_or_else(|| anyhow::anyhow!("没有发现该对端的 WLAN 端点"))?;
+        }).flat_map(|candidate| candidate.kcp_socket_addresses()).find(|addr| addr.is_ipv4()).ok_or_else(|| SdkError::new(SdkErrorCode::NotFound, "没有发现该对端的 WLAN 端点"))?;
         self.connect_expected_endpoint(endpoint, expected)
     }
 
     /// 已知可信对端的缓存端点仅用于拨号，认证时仍要求证书匹配所提供的短 ID。
-    pub fn connect_verified_endpoint(&self, peer: ShortDeviceId, endpoint: SocketAddr) -> Result<()> {
-        ensure!(endpoint.is_ipv4() && endpoint.port() != 0, "无效 WLAN 候选端点");
+    pub fn connect_verified_endpoint(&self, peer: ShortDeviceId, endpoint: SocketAddr) -> SdkResult<ConnectionTask> {
+        sdk_require!(endpoint.is_ipv4() && endpoint.port() != 0, InvalidArgument, "无效 WLAN 候选端点");
         self.connect_expected_endpoint(endpoint, Some(peer))
     }
 
@@ -765,10 +799,10 @@ impl InterconnectEngine {
     }
 
     /// 主动连接当前发现实例中的 BLE 候选，随后完成证书或可信 D2D 认证及 MessageCenter 握手。
-    pub fn connect_ble_peer(&self, peer: ShortDeviceId) -> Result<()> {
+    pub fn connect_ble_peer(&self, peer: ShortDeviceId) -> SdkResult<ConnectionTask> {
         let endpoint = self
             .discovered_ble_endpoint(peer)
-            .ok_or_else(|| anyhow::anyhow!("没有发现该对端的 BLE 端点"))?;
+            .ok_or_else(|| SdkError::new(SdkErrorCode::NotFound, "没有发现该对端的 BLE 端点"))?;
         self.connect_ble_endpoint(endpoint, Some(peer))
     }
 
@@ -777,76 +811,95 @@ impl InterconnectEngine {
         &self,
         endpoint: crate::driver_api::BleEndpoint,
         expected: Option<ShortDeviceId>,
-    ) -> Result<()> {
-        let (generation, stop, sessions, wlan, manager) = {
+    ) -> SdkResult<ConnectionTask> {
+        let (generation, stop, sessions, authenticated, manager) = {
             let lifecycle = self.inner.lifecycle.lock().unwrap();
             let run = lifecycle
                 .run
                 .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("引擎未运行"))?;
-            let wlan = run
-                .wlan
+                .ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "引擎未运行"))?;
+            let authenticated = run
+                .authenticated
                 .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("BLE 认证身份尚未就绪"))?
+                .ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "BLE 认证身份尚未就绪"))?
                 .clone();
             let manager = self
                 .inner
                 .ble
                 .link()
-                .ok_or_else(|| anyhow::anyhow!("BLE 中心角色未就绪"))?;
-            ensure!(
+                .ok_or_else(|| SdkError::new(SdkErrorCode::NotSupported, "BLE 中心角色未就绪"))?;
+            sdk_require!(
                 manager.remember_endpoint(endpoint.clone()),
+                InvalidArgument,
                 "BLE 端点不属于当前驱动或运行代次"
             );
             (
                 lifecycle.generation,
                 run.stop.clone(),
                 run.sessions.clone(),
-                wlan,
+                authenticated,
                 manager,
             )
         };
+        let task = ConnectionTask::new(generation, MediumKind::Ble, &stop);
+        let worker = ConnectionWorker(task.clone());
         let inner = self.inner.clone();
         self.inner
             .spawn_worker(generation, "interconnect-ble-connect", move || {
-                if let Err(error) = inner.run_ble_central(
-                    generation, stop, sessions, wlan, manager, endpoint, expected,
-                ) {
+                let result = inner.run_ble_central(
+                    generation, worker.0.stop_token(), sessions, authenticated, manager, endpoint, expected, &worker.0,
+                );
+                worker.0.finish(&result);
+                if let Err(error) = result {
                     tracing::debug!(%error, "BLE 主动会话结束");
                 }
-            })
+            }).map_err(SdkError::from)?;
+        Ok(task)
     }
 
     fn connect_expected_endpoint(
         &self,
         endpoint: SocketAddr,
         expected: Option<ShortDeviceId>,
-    ) -> Result<()> {
+    ) -> SdkResult<ConnectionTask> {
         let (generation, wlan, stop) = {
             let lifecycle = self.inner.lifecycle.lock().unwrap();
             let run = lifecycle
                 .run
                 .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("引擎未运行"))?;
+                .ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "引擎未运行"))?;
+            sdk_require!(run.identity_revision == self.inner.host_snapshot.lock().unwrap().identity_revision,
+                Disconnected, "WLAN 主动认证所属代次已撤销");
             let wlan = run
                 .wlan
                 .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("WLAN 认证尚未就绪"))?
+                .filter(|wlan| !run.stop.is_stopped() && wlan.auth.is_usable())
+                .ok_or_else(|| SdkError::new(SdkErrorCode::ServiceUnavailable, "WLAN 主动认证尚未就绪"))?
                 .clone();
             (lifecycle.generation, wlan, run.stop.clone())
         };
+        let task = ConnectionTask::new(generation, MediumKind::Wlan, &stop);
+        let worker = ConnectionWorker(task.clone());
         let inner = self.inner.clone();
         self.inner
             .spawn_worker(generation, "interconnect-wlan-connect", move || {
+                let stop = worker.0.stop_token();
+                let log_stop = stop.clone();
                 let result =
-                    wlan.connect(&inner, &stop, endpoint, expected)
+                    wlan.connect(&inner, &stop, endpoint, expected, &worker.0)
                         .and_then(|connection| {
-                            inner.run_wlan_peer(generation, wlan, stop, connection, expected)
+                            inner.run_wlan_peer(generation, wlan, stop, connection, expected, Some(&worker.0))
                         });
+                worker.0.finish(&result);
                 if let Err(error) = result {
-                    tracing::debug!(%error, "WLAN 主动会话结束");
+                    if log_stop.is_stopped() {
+                        tracing::debug!(%error, "WLAN 主动会话结束");
+                    } else {
+                        tracing::warn!(%error, "WLAN 主动会话结束");
+                    }
                 }
-            })
+            }).map_err(SdkError::from)?;
+        Ok(task)
     }
 
     /// 向指定对端发送 RPC 载荷；若尚未建立该服务的逻辑通道则自动排队一次建链协商。
@@ -870,6 +923,34 @@ impl InterconnectEngine {
         sessions.send_or_open(peer, service, payload)
     }
 
+    /// 复用已有 RPC 通道发送载荷，或按指定线路信任值开通新 RPC 通道。
+    pub fn send_or_open_with_trust(
+        &self,
+        peer: ShortDeviceId,
+        service: &str,
+        payload: Vec<u8>,
+        wire_trust: Option<u32>,
+    ) -> std::result::Result<(), ChannelSendError> {
+        let Some(routes) = self.routing_handle() else {
+            return Err(ChannelSendError::Closed(payload));
+        };
+        routes.send_or_open_with_trust(peer, service, payload, wire_trust)
+    }
+
+    /// 返回本次请求的交付凭据，成功仅表示队列接收。
+    pub fn send_or_open_tracked(
+        &self,
+        peer: ShortDeviceId,
+        service: &str,
+        payload: Vec<u8>,
+        wire_trust: Option<u32>,
+    ) -> std::result::Result<(super::ChannelSender, super::DeliveryReceipt), ChannelSendError> {
+        let Some(routes) = self.routing_handle() else {
+            return Err(ChannelSendError::Closed(payload));
+        };
+        routes.send_or_open_with_receipt(peer, service, payload, wire_trust)
+    }
+
     /// 请求向已认证对端建立加密流通道。
     ///
     /// 仅接受已注册且启用的 `Stream` 服务；成功返回取消句柄表示协商请求已入队，
@@ -878,30 +959,31 @@ impl InterconnectEngine {
         &self,
         peer: ShortDeviceId,
         service: &str,
-    ) -> Result<StreamOpenHandle> {
+    ) -> SdkResult<StreamOpenHandle> {
         self.open_stream_channel_with_trust(peer, service, None)
     }
 
     /// 不携带占位业务数据地开通新 RPC 路由，线路信任值须由服务明确登记。
-    pub fn open_rpc_channel(&self, peer: ShortDeviceId, service: &str, initial_payload: Option<Vec<u8>>, wire_trust: Option<u32>) -> Result<super::ChannelSender> {
-        self.routing_handle().ok_or_else(|| anyhow::anyhow!("引擎未运行"))?
+    pub fn open_rpc_channel(&self, peer: ShortDeviceId, service: &str, initial_payload: Option<Vec<u8>>, wire_trust: Option<u32>) -> SdkResult<super::ChannelSender> {
+        self.routing_handle().ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "引擎未运行"))?
             .open_rpc_channel(peer, service, initial_payload, wire_trust)
     }
 
-    pub fn open_stream_channel_with_trust(&self, peer: ShortDeviceId, service: &str, wire_trust: Option<u32>) -> Result<StreamOpenHandle> {
-        self.routing_handle().ok_or_else(|| anyhow::anyhow!("引擎未运行"))?
+    pub fn open_stream_channel_with_trust(&self, peer: ShortDeviceId, service: &str, wire_trust: Option<u32>) -> SdkResult<StreamOpenHandle> {
+        self.routing_handle().ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "引擎未运行"))?
             .open_stream_channel_with_trust(peer, service, wire_trust)
     }
 
     /// 现有物理认证状态机的迁移入口；只允许已验证身份进入当前代次的注册表。
-    pub fn register_authenticated_peer(&self, peer: &PeerIdentity) -> Result<SessionRegistration> {
-        ensure!(
-            !self.inner.config.network.manage_wlan,
+    pub fn register_authenticated_peer(&self, peer: &PeerIdentity) -> SdkResult<SessionRegistration> {
+        sdk_require!(
+            !self.inner.owns_native_authentication(),
+            NotSupported,
             "原生引擎仅通过协议认证注册对端"
         );
         let sessions = self
             .sessions()
-            .ok_or_else(|| anyhow::anyhow!("引擎未运行"))?;
+            .ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "引擎未运行"))?;
         let registration = sessions.register(peer)?;
         self.inner
             .events
@@ -921,26 +1003,33 @@ impl InterconnectEngine {
         medium: MediumKind,
         trust: AuthenticatedTrust,
         route: PluginRouteGuard,
-    ) -> Result<()> {
-        ensure!(
-            !self.inner.config.network.manage_wlan,
+    ) -> SdkResult<()> {
+        sdk_require!(
+            !self.inner.owns_native_authentication(),
+            NotSupported,
             "原生引擎仅接受自身协商的业务通道"
         );
         self.inner.attach_authenticated_rpc_connection(
             connection, peer, service, direction, medium, trust, route, None, None,
-        )
+        ).map_err(SdkError::from)
     }
 
     /// 发起非阻塞停止信号，并在后台线程中异步完成资源与工作线程回收。
     ///
     /// 与 [`Self::stop`] 的区别：业务 Handler 或工作线程内部可安全调用本方法而不触发自等待死锁；
-    /// 若在 `Created` 状态调用则直接迁移为 `Stopped`。重复调用在非 `Running` 状态时为空操作。
+    /// 若在 `Created` 状态调用则直接迁移为 `Stopped`；启动期间请求停止，由启动线程负责回收准备资源。
     pub fn request_stop(&self) {
         let (run, generation, roles) = {
             let mut lifecycle = self.inner.lifecycle.lock().unwrap();
             if lifecycle.state == EngineState::Created {
                 lifecycle.state = EngineState::Stopped;
                 self.publish_state(EngineState::Stopped, lifecycle.generation);
+                return;
+            }
+            if lifecycle.state == EngineState::Starting {
+                if let Some(stop) = &lifecycle.starting_stop { stop.signal_stop(); }
+                lifecycle.state = EngineState::Stopping;
+                self.publish_state(EngineState::Stopping, lifecycle.generation);
                 return;
             }
             if lifecycle.state != EngineState::Running {
@@ -988,18 +1077,19 @@ impl InterconnectEngine {
     /// 与 [`Self::request_stop`] 的区别：
     /// - 引擎内部工作线程不得调用本方法（会直接返回错误，防止自等待死锁）；工作线程应改用 `request_stop()`。
     /// - 等待超时后返回错误且状态保持为 `Stopping`；后续再次调用将继续观察同一清理过程，不会启动重复清理。
-    pub fn stop(&self) -> Result<()> {
+    pub fn stop(&self) -> SdkResult<()> {
         self.request_stop();
         let deadline = Instant::now() + self.inner.config.shutdown_timeout;
         let mut lifecycle = self.inner.lifecycle.lock().unwrap();
-        ensure!(
+        sdk_require!(
             !lifecycle.worker_ids.contains(&std::thread::current().id()),
+            InvalidState,
             "引擎工作线程不能等待自身停止"
         );
         while lifecycle.state == EngineState::Stopping {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
-                .ok_or_else(|| anyhow::anyhow!("引擎关闭超时，资源仍在释放"))?;
+                .ok_or_else(|| SdkError::new(SdkErrorCode::Timeout, "引擎关闭超时，资源仍在释放"))?;
             let (next, timed) = self
                 .inner
                 .stopped
@@ -1007,7 +1097,7 @@ impl InterconnectEngine {
                 .unwrap();
             lifecycle = next;
             if timed.timed_out() && lifecycle.state == EngineState::Stopping {
-                anyhow::bail!("引擎关闭超时，资源仍在释放");
+                return Err(SdkError::new(SdkErrorCode::Timeout, "引擎关闭超时，资源仍在释放"));
             }
         }
         Ok(())
@@ -1016,9 +1106,9 @@ impl InterconnectEngine {
     /// 拉取最新 `HostSnapshot` 并校验版本单调性与字段变更一致性。
     ///
     /// - 仅普通字段变更（`revision` 递增）时刷新本地发现广播。
-    /// - `identity_revision` 递增且由 SDK 管理 WLAN 时立即停止当前代次以撤销旧认证会话，并发布 `EngineEvent::IdentityChanged`。
+    /// - SDK 管理任一原生认证介质时，身份版本递增即撤销当前代次的旧认证会话。
     /// - 若违反 `HostSnapshot` 版本契约则返回错误；涉及身份冲突时同样强制请求停止。
-    pub fn notify_host_changed(&self) -> Result<()> {
+    pub fn notify_host_changed(&self) -> SdkResult<()> {
         let next = self.inner.host.snapshot();
         let transition = {
             let mut current = self.inner.host_snapshot.lock().unwrap();
@@ -1049,29 +1139,35 @@ impl InterconnectEngine {
                 if identity_conflict {
                     self.request_stop();
                 }
-                anyhow::bail!("宿主快照字段变化与版本代次不一致");
+                return Err(SdkError::new(SdkErrorCode::InvalidArgument, "宿主快照字段变化与版本代次不一致"));
             }
         };
-        if identity_changed && self.inner.config.network.manage_wlan {
+        if identity_changed && self.inner.owns_native_authentication() {
             self.request_stop();
         } else if changed {
-            let refresh = {
-                let lifecycle = self.inner.lifecycle.lock().unwrap();
-                lifecycle.run.as_ref().and_then(|run| {
-                    run.wlan
-                        .as_ref()
-                        .map(|wlan| (wlan.clone(), run.stop.clone()))
-                })
-            };
-            if let Some((wlan, stop)) = refresh {
-                wlan.refresh(&self.inner, &next, &stop)?;
-            }
+            self.refresh_authenticated_generation(&next)?;
         }
         if identity_changed {
             self.inner.events.publish(EngineEvent::IdentityChanged {
                 revision: next.revision,
                 identity_revision: next.identity_revision,
             });
+        }
+        Ok(())
+    }
+
+    fn refresh_authenticated_generation(&self, snapshot: &HostSnapshot) -> SdkResult<()> {
+        let refresh = {
+            let lifecycle = self.inner.lifecycle.lock().unwrap();
+            lifecycle.run.as_ref().map(|run| (run.authenticated.clone(), run.wlan.clone(), run.stop.clone()))
+        };
+        if let Some((authenticated, wlan, stop)) = refresh {
+            if let Some(wlan) = wlan {
+                wlan.refresh(&self.inner, snapshot, &stop)?;
+            } else if let Some(authenticated) = authenticated {
+                let info = authenticated.build_info(&self.inner, snapshot, None)?;
+                authenticated.publish_info(info, &stop)?;
+            }
         }
         Ok(())
     }
@@ -1089,6 +1185,9 @@ impl InterconnectEngine {
             generation: lifecycle.generation,
             host_revision: host.revision,
             identity_revision: host.identity_revision,
+            local_identity_ready: lifecycle.run.as_ref().is_some_and(|run| !run.stop.is_stopped()
+                && run.identity_revision == host.identity_revision
+                && run.authenticated.as_ref().is_some_and(|auth| auth.is_usable())),
             peers: lifecycle
                 .run
                 .as_ref()
@@ -1104,7 +1203,11 @@ impl InterconnectEngine {
                 .run
                 .as_ref()
                 .and_then(|run| run.wlan.as_ref())
-                .map(|wlan| wlan.endpoint),
+                .and_then(|wlan| wlan.endpoint),
+            wlan_connect_ready: lifecycle.run.as_ref().is_some_and(|run| !run.stop.is_stopped()
+                && run.identity_revision == host.identity_revision
+                && run.wlan.as_ref().is_some_and(|wlan| wlan.auth.is_usable())),
+            wlan_listener_error: lifecycle.run.as_ref().and_then(|run| run.wlan.as_ref()).and_then(|wlan| wlan.listener_error.clone()),
             ble: self.inner.ble.snapshot().0,
             enabled_services,
             capability_mask,
@@ -1117,6 +1220,10 @@ impl InterconnectEngine {
 }
 
 impl EngineInner {
+    /// 原生 BLE 即使未启用 WLAN，也不得向宿主暴露可写认证表。
+    fn owns_native_authentication(&self) -> bool {
+        self.config.network.manage_wlan || self.drivers.ble.is_some() || self.ble_extensions.driver_factory().is_some()
+    }
     fn reap_workers(lifecycle: &mut Lifecycle) {
         let Some(run) = lifecycle.run.as_mut() else {
             return;
@@ -1146,12 +1253,12 @@ impl EngineInner {
         let mut lifecycle = self.lifecycle.lock().unwrap();
         ensure!(
             lifecycle.generation == generation && lifecycle.state == EngineState::Running,
-            "引擎运行代次已经结束"
+            SdkError::new(SdkErrorCode::Disconnected, "引擎运行代次已经结束")
         );
         Self::reap_workers(&mut lifecycle);
         ensure!(
             lifecycle.worker_ids.len() < self.config.network.max_workers,
-            "引擎工作任务容量已满"
+            SdkError::new(SdkErrorCode::Backpressure, "引擎工作任务容量已满")
         );
         let worker = std::thread::Builder::new().name(name.into()).spawn(task)?;
         lifecycle.worker_ids.push(worker.thread().id());
@@ -1163,6 +1270,38 @@ impl EngineInner {
             .push(worker);
         Ok(())
     }
+}
+
+fn wait_for_start(mut ready: tokio::sync::watch::Receiver<bool>, stop: &StopToken) -> bool {
+    crate::util::async_rt::block_on_borrowed(async {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => false,
+            result = ready.wait_for(|started| *started) => result.is_ok() && !stop.is_stopped(),
+        }
+    })
+}
+
+/// 在同步协议工作者中等待入站数据、停止信号或下一次维护时钟。
+/// 已关闭的接收端只等待时钟，不形成空转；有积压数据时立即唤醒。
+fn recv_or_tick<T>(
+    receiver: Option<&mut tokio::sync::mpsc::Receiver<T>>,
+    stop: &StopToken,
+    interval: std::time::Duration,
+) -> Option<T> {
+    crate::util::async_rt::block_on_borrowed(async {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => None,
+            packet = async {
+                if let Some(receiver) = receiver {
+                    if let Some(packet) = receiver.recv().await { return packet; }
+                }
+                std::future::pending::<T>().await
+            } => Some(packet),
+            _ = tokio::time::sleep(interval) => None,
+        }
+    })
 }
 
 impl Drop for InterconnectEngine {

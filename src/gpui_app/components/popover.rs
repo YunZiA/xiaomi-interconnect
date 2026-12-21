@@ -1,12 +1,35 @@
 //! 通用浮层蒙版、浮层面板容器与单选菜单行原语。
 
+use crate::gpui_app::components::tokens::{FONT_BODY_SM, FONT_TITLE, RADIUS_MD, RADIUS_SM};
 use std::rc::Rc;
 
 use crate::gpui_app::theme::ThemePalette;
+use super::tokens::FONT_MD;
 use gpui::{
-    App, BoxShadow, Div, ElementId, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    App, BoxShadow, Div, ElementId, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     Stateful, StatefulInteractiveElement, Styled, Window, div, point, prelude::*, px, svg,
 };
+
+/// 顶栏的设备、文件夹或相册范围选择入口；点击不会穿透到窗口拖拽区。
+pub(crate) fn ui_scope_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    max_label_width: f32,
+    dense: bool,
+    palette: ThemePalette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div().id(id).px_2()
+        .when(dense, |el| el.py_0p5())
+        .when(!dense, |el| el.py_1())
+        .rounded(px(RADIUS_MD)).cursor_pointer().hover(move |s| s.bg(palette.surface_hover))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(on_click)
+        .flex().items_center().gap_1()
+        .child(div().max_w(px(max_label_width)).truncate().text_size(px(FONT_TITLE))
+            .font_weight(gpui::FontWeight::BOLD).text_color(palette.text_primary).child(label.into()))
+        .child(svg().path("icons/chevron_down.svg").size(px(13.5)).flex_shrink_0().text_color(palette.text_secondary))
+}
 
 /// 通用全屏浮层遮罩层：截断底层左/右键点击及滚轮事件，并在按下时关闭浮层。
 pub(crate) fn ui_popover_backdrop(
@@ -31,7 +54,7 @@ pub(crate) fn ui_popover_backdrop(
         .on_scroll(|_, _, cx| cx.stop_propagation())
 }
 
-/// 通用浮层表面容器：自带 `.occlude()`、阴影、边框与鼠标/滚轮事件隔离，不向背景穿透。
+/// 通用浮层表面容器：自带 `.occlude()`、柔和阴影与鼠标/滚轮事件隔离，不向背景穿透。
 pub(crate) fn ui_popover_surface(
     id: impl Into<ElementId>,
     palette: ThemePalette,
@@ -40,8 +63,6 @@ pub(crate) fn ui_popover_surface(
         .id(id.into())
         .occlude()
         .bg(palette.elevated_bg)
-        .border_1()
-        .border_color(palette.border)
         .shadow(vec![BoxShadow {
             color: palette.shadow_md,
             blur_radius: px(28.0),
@@ -64,14 +85,35 @@ pub(crate) fn render_popover_menu_row(
     palette: ThemePalette,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    popover_menu_row(id, label, active, false, palette, on_click)
+}
+
+/// 设置页等窄菜单可使用紧凑行，同时保留通用菜单的事件隔离契约。
+pub(crate) fn render_compact_popover_menu_row(
+    id: impl Into<ElementId>,
+    label: &str,
+    active: bool,
+    palette: ThemePalette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    popover_menu_row(id, label, active, true, palette, on_click)
+}
+
+fn popover_menu_row(
+    id: impl Into<ElementId>,
+    label: &str,
+    active: bool,
+    compact: bool,
+    palette: ThemePalette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
     div()
         .id(id.into())
         .w_full()
-        .px_3()
-        .py_2()
-        .rounded(px(8.0))
+        .when(compact, |el| el.h(px(30.0)).px_2p5().rounded(px(RADIUS_SM)))
+        .when(!compact, |el| el.px_3().py_2().rounded(px(RADIUS_MD)))
         .bg(if active {
-            palette.surface_subtle
+            if compact { palette.surface_hover } else { palette.surface_subtle }
         } else {
             gpui::transparent_black()
         })
@@ -88,7 +130,7 @@ pub(crate) fn render_popover_menu_row(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(px(13.5))
+                .text_size(px(if compact { FONT_BODY_SM } else { FONT_MD }))
                 .font_weight(if active {
                     gpui::FontWeight::SEMIBOLD
                 } else {

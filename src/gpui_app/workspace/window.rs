@@ -1,5 +1,6 @@
 //! 窗口尺寸切换、边框、主容器和全局反馈绘制。
 
+use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT};
 use super::*;
 use crate::gpui_app::components::{FocusScopeExt, ui_floating_window_controls};
 use crate::gpui_app::theme::ThemePalette;
@@ -85,18 +86,21 @@ impl Render for InterconnectWorkspace {
 
         let cur_bounds = window.bounds();
         let undersized_logged_in = self.snapshot(cx).logged_in && cur_bounds.size.width < px(600.0);
-        if self.last_window_logged_in != Some(self.snapshot(cx).logged_in) || undersized_logged_in {
+        if !self.window_rebuild_pending && (self.last_window_logged_in != Some(self.snapshot(cx).logged_in) || undersized_logged_in) {
             let prev = self
                 .last_window_logged_in
                 .replace(self.snapshot(cx).logged_in);
             if prev.is_some() || undersized_logged_in {
                 let logged_in = self.snapshot(cx).logged_in;
                 let entity = cx.entity().clone();
-                window.remove_window();
+                let old_window = window.window_handle();
+                self.window_rebuild_pending = true;
                 cx.defer(move |cx| {
-                    crate::gpui_app::reopen_centered_workspace_window(
-                        entity, logged_in, cur_bounds, cx,
-                    );
+                    entity.update(cx, |workspace, _| workspace.window_rebuild_pending = false);
+                    // 绘制期间只安排转换，真正的窗口销毁与创建在本次绘制结束后执行。
+                    if old_window.update(cx, |_, window, _| window.remove_window()).is_ok() {
+                        crate::gpui_app::reopen_centered_workspace_window(entity, logged_in, cur_bounds, cx);
+                    }
                 });
             }
         }
@@ -146,6 +150,7 @@ impl Render for InterconnectWorkspace {
             .on_action(cx.listener(Self::on_switch_settings))
             .on_action(cx.listener(Self::on_switch_diagnostics))
             .on_action(cx.listener(Self::on_quit_window))
+            .when_some(self.ui_font, |root, family| root.font_family(family))
             .cursor(CursorStyle::Arrow)
             .relative()
             .size_full()
@@ -224,7 +229,7 @@ impl InterconnectWorkspace {
                         inset: false,
                     }])
                     .truncate()
-                    .text_size(px(13.0))
+                    .text_size(px(FONT_BODY_COMPACT))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(gpui::white())
                     .child(msg),

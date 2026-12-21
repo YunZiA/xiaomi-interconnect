@@ -1,6 +1,6 @@
 //! 原生 SDK WLAN 出站互传。通过认证租约关联发送意图，审批、文件元数据和进度仍由业务负责。
 
-use super::{protocol::*, FileTransferEngine, TransferProgress};
+use super::{protocol::*, FileTransferEngine, TransferProgress, TransferPhase};
 use crate::continuity::channel_rpc::{
     is_kcp_timeout, unwrap_packet_bytes, wrap_packet_bytes, wrap_packet_file_metadata_with_tag,
 };
@@ -119,6 +119,7 @@ impl FileTransferEngine {
         let liveness = stream.liveness();
         let active = || !self.is_cancelled(transfer_id) && liveness.is_open();
         ensure!(active(), "互传发送已取消");
+        self.set_transfer_phase(transfer_id, TransferPhase::AwaitingAcceptance);
         stream.send_control_packet(&wrap_packet_bytes(&request)?)?;
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut control = MishareControlSession::default();
@@ -136,7 +137,10 @@ impl FileTransferEngine {
                 ensure!(Instant::now() < deadline && active(), "互传确认已超时或取消");
                 let response = MiShareFileSendRequestResponse::decode(proto.body.as_slice())?;
                 ensure!(response.request_id == 1 && response.task_id == *transfer_id, "手机确认应答与本次互传任务不匹配");
-                ensure!(response.reject_reason == 0, "手机拒绝了隔空互传请求 (reject_reason={})", response.reject_reason);
+                if response.reject_reason != 0 {
+                    self.mark_failed(transfer_id, format!("手机拒绝互传请求 ({})", response.reject_reason));
+                    bail!("手机拒绝了隔空互传请求 (reject_reason={})", response.reject_reason);
+                }
                 break;
             }
             if let Some(reply) = control.handle(self, inner, None, || active() && stream.pump_keepalive().is_ok()) {
@@ -144,6 +148,7 @@ impl FileTransferEngine {
             }
         }
         ensure!(active(), "互传发送已取消");
+        self.set_transfer_phase(transfer_id, TransferPhase::Transferring);
         stream.send_control_packet(&wrap_packet_file_metadata_with_tag(expected, &meta.mime_type, &meta.file_name, &file_id)?)?;
         let permit = stream.receive_packet_while(Duration::from_secs(10), active)?;
         let mut reader = std::io::BufReader::with_capacity(1024 * 1024, std::fs::File::open(path)?);
@@ -160,14 +165,30 @@ impl FileTransferEngine {
             true
         })?;
         ensure!(active(), "互传发送已取消");
+        self.set_transfer_phase(transfer_id, TransferPhase::AwaitingConfirmation);
         let complete = MiShareFileSendProtocol {
             tag: MISHARE_TAG_FILE_SEND_COMPLETE, version: 1,
             body: MiShareFileSendComplete { request_id: 1, job_id: transfer_id.clone() }.encode_to_vec(),
         };
         stream.send_control_packet(&wrap_packet_bytes(&complete.encode_to_vec())?)?;
-        let _ = stream.flush_packets(Duration::from_millis(800));
-        let _ = stream.receive_packet_while(Duration::from_millis(500), active);
-        let _ = stream.flush_packets(Duration::from_millis(150));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            ensure!(active() && Instant::now() < deadline, "等待互传业务完成确认超时或取消");
+            let packet = match stream.receive_packet_while(Duration::from_millis(500), active) {
+                Ok(packet) => packet,
+                Err(error) if is_kcp_timeout(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            let inner = unwrap_packet_bytes(&packet)?;
+            let response = MiShareFileSendProtocol::decode(inner)?;
+            if response.tag == MISHARE_TAG_FILE_SEND_COMPLETE_RESPONSE {
+                let confirmation = MiShareFileSendCompleteResponse::decode(response.body.as_slice())?;
+                if confirmation.request_id == 1 && confirmation.task_id == *transfer_id { break; }
+            }
+            if let Some(reply) = control.handle(self, inner, None, || active()) {
+                stream.send_control_packet(&wrap_packet_bytes(&reply)?)?;
+            }
+        }
         ensure!(active(), "互传发送已取消");
         self.update_outbound_progress(transfer_id, meta.file_size, true);
         on_progress(meta.file_size, true);
@@ -182,15 +203,20 @@ mod tests {
 
     #[test]
     fn outbound_stream_waits_for_matching_confirmation_before_file_metadata() {
-        outbound_roundtrip(false);
+        outbound_roundtrip(false, false);
     }
 
     #[test]
     fn outbound_stream_transfers_multiblock_file_only_after_matching_permission() {
-        outbound_roundtrip(true);
+        outbound_roundtrip(true, true);
     }
 
-    fn outbound_roundtrip(accepted: bool) {
+    #[test]
+    fn outbound_stream_does_not_complete_on_confirmation_for_other_task() {
+        outbound_roundtrip(true, false);
+    }
+
+    fn outbound_roundtrip(accepted: bool, confirmed: bool) {
         let root = std::env::temp_dir().join(format!("native-mishare-fixture-{}", uuid::Uuid::new_v4()));
         let file = root.join("fixture.bin");
         std::fs::create_dir_all(&root).unwrap();
@@ -237,16 +263,35 @@ mod tests {
                 let complete = MiShareFileSendProtocol::decode(unwrap_packet_bytes(&packet).unwrap()).unwrap();
                 assert_eq!(complete.tag, MISHARE_TAG_FILE_SEND_COMPLETE);
                 assert_eq!(MiShareFileSendComplete::decode(complete.body.as_slice()).unwrap().job_id, request.job_id);
+                let confirmation = MiShareFileSendProtocol {
+                    tag: MISHARE_TAG_FILE_SEND_COMPLETE_RESPONSE,
+                    version: 1,
+                    body: MiShareFileSendCompleteResponse {
+                        request_id: 1,
+                        task_id: if confirmed { request.job_id.clone() } else { "fixture-other-job".into() },
+                        action: String::new(),
+                    }.encode_to_vec(),
+                };
+                stream.send_packet(&wrap_packet_bytes(&confirmation.encode_to_vec()).unwrap()).unwrap();
             } else {
                 assert!(stream.receive_packet(Duration::from_millis(200)).is_err());
             }
         });
         let mut connection = client.connect_socket("127.0.0.1".parse().unwrap(), &response).unwrap();
         let mut stream = EncryptedChannelStream::new(&mut connection.session, connection.transport_key);
-        let result = engine.send_file_on_stream(&meta, &file, "fixture-sender", &mut stream, |_, _| assert!(accepted));
-        if accepted {
+        let result = engine.send_file_on_stream(&meta, &file, "fixture-sender", &mut stream, |_, complete| {
+            assert!(accepted);
+            if complete { assert!(confirmed); }
+        });
+        if accepted && confirmed {
             assert!(result.unwrap().is_complete);
             assert_eq!(engine.get_progress("fixture-request").unwrap().transferred_bytes, meta.file_size);
+        } else if accepted {
+            assert!(result.is_err());
+            let progress = engine.get_progress("fixture-request").unwrap();
+            assert_eq!(progress.phase, TransferPhase::AwaitingConfirmation);
+            assert_eq!(progress.transferred_bytes, meta.file_size);
+            assert!(!progress.is_complete);
         } else {
             assert!(result.unwrap_err().to_string().contains("任务不匹配"));
             assert_eq!(engine.get_progress("fixture-request").unwrap().transferred_bytes, 0);

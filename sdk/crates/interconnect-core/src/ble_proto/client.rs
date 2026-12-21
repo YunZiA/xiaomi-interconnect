@@ -29,7 +29,7 @@ impl GattClient {
     ) -> Result<Self> {
         anyhow::ensure!(can_connect(), "BLE 候选端点已失效");
         anyhow::ensure!(central.owns_endpoint(&endpoint), "BLE 外设端点不属于当前驱动");
-        let connection = central.open(endpoint, can_connect).await?;
+        let connection = central.open(endpoint, can_connect, &super::advertisement::XiaomiPeerPolicy).await?;
         if !can_connect() || !central.owns_endpoint(&connection.endpoint) {
             connection.link.invalidate();
             anyhow::bail!("BLE 中心角色或候选端点已失效");
@@ -37,7 +37,11 @@ impl GattClient {
         Ok(Self {
             endpoint: connection.endpoint,
             seq: AtomicU16::new(0),
-            is_fdaa: connection.is_fdaa,
+            is_fdaa: match connection.profile_index {
+                0 => false,
+                1 => true,
+                _ => anyhow::bail!("驱动返回未声明的 GATT 特征组"),
+            },
             link: Arc::from(connection.link),
             stopped: None,
         })
@@ -96,7 +100,7 @@ impl GattClient {
                 .await;
         }
         let seq = self.seq.fetch_add(1, Ordering::SeqCst);
-        let chunk_size = self.link.frame_payload_capacity(400);
+        let chunk_size = self.link.frame_payload_capacity(400, 8);
         let frames =
             super::ingress::encode_ble_0x55aa_fragments(data, seq, chunk_size);
         let total_chunks = frames.len();
@@ -141,7 +145,7 @@ impl GattClient {
         }
 
         let seq = self.seq.fetch_add(1, Ordering::SeqCst);
-        let chunk_size = self.link.frame_payload_capacity(requested_chunk);
+        let chunk_size = self.link.frame_payload_capacity(requested_chunk, 8);
         let frames =
             super::ingress::encode_ble_0x55aa_fragments(data, seq, chunk_size);
         let total_chunks = frames.len();
@@ -188,7 +192,7 @@ mod tests {
     }
 
     impl GattLink for Arc<TestLink> {
-        fn frame_payload_capacity(&self, requested: usize) -> usize {
+        fn frame_payload_capacity(&self, requested: usize, _overhead: usize) -> usize {
             requested.min(16)
         }
 
@@ -247,14 +251,14 @@ mod tests {
             Box::pin(async move { self.owns_endpoint(endpoint) })
         }
 
-        fn open<'a>(&'a self, endpoint: BleEndpoint, admission: ConnectionAdmission<'a>)
+        fn open<'a>(&'a self, endpoint: BleEndpoint, admission: ConnectionAdmission<'a>, _: &'a dyn crate::driver_api::BlePeerPolicy)
             -> BoxFuture<'a, Result<GattConnection>> {
             Box::pin(async move {
                 anyhow::ensure!(admission(), "模拟连接准入失败");
                 anyhow::ensure!(self.owns_endpoint(&endpoint), "模拟端点不属于驱动");
                 Ok(GattConnection {
                     endpoint,
-                    is_fdaa: self.is_fdaa,
+                    profile_index: usize::from(self.is_fdaa),
                     link: Box::new(self.link.clone()),
                 })
             })

@@ -2,20 +2,17 @@
 
 use super::clipboard::decode_clipboard_image_path;
 use super::clipboard_source::{needs_device_name, ClipboardDeviceNames};
-use super::RecentXiaomiClipboardEvent;
+use super::clipboard_delivery::{ApplyPlan, ClipboardDeliveryBook};
+use super::clipboard_store::ClipboardSinkState;
 use super::Runtime;
 use super::XiaomiInboundClipboardEvent;
 use super::XiaomiServiceMessage;
 use anyhow::Context;
-use super::MAX_RECENT_XIAOMI_EVENTS;
-use super::XIAOMI_EVENT_DEDUP_WINDOW;
 use crate::host::storage::ClipboardRecord;
 use sha2::Digest;
 use sha2::Sha256;
-use std::collections::VecDeque;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -72,63 +69,50 @@ pub(super) fn bounded_metadata(value: String) -> String {
     value.chars().take(512).collect()
 }
 
-pub(super) fn register_xiaomi_clipboard_event(
-    recent: &mut VecDeque<RecentXiaomiClipboardEvent>,
-    source_device_id: &str,
-    content_sha256: [u8; 32],
-    now: Instant,
-) -> bool {
-    while recent.front().is_some_and(|event| {
-        now.saturating_duration_since(event.received_at) > XIAOMI_EVENT_DEDUP_WINDOW
-    }) {
-        recent.pop_front();
-    }
-
-    if recent.iter().any(|event| {
-        event.source_device_id == source_device_id && event.content_sha256 == content_sha256
-    }) {
-        return false;
-    }
-
-    recent.push_back(RecentXiaomiClipboardEvent {
-        source_device_id: source_device_id.to_owned(),
-        content_sha256,
-        received_at: now,
-    });
-    while recent.len() > MAX_RECENT_XIAOMI_EVENTS {
-        recent.pop_front();
-    }
-    true
-}
-
-/// 仅当栈顶记录同样来自该远端设备且内容相同时才视为已入库；
-/// 若栈顶是「本机」或另一台设备的同文记录，允许继续新增当前设备的跨端记录。
+/// 无序号的历史查询仅在账本没有近期身份时使用栈顶抑制，不能阻止失败落点恢复。
 fn register_xiaomi_clipboard_text_event(
-    recent: &mut VecDeque<RecentXiaomiClipboardEvent>,
+    recent: &mut ClipboardDeliveryBook,
     records: &[ClipboardRecord],
     source_device_id: &str,
+    sequence: Option<u8>,
     text: &str,
     now: Instant,
-) -> bool {
-    if records.first().is_some_and(|record| {
+) -> Option<ApplyPlan> {
+    let historical_duplicate = sequence.is_none() && records.first().is_some_and(|record| {
         record.is_across_devices
             && record.content == text
             && record
                 .source_device_id
                 .as_deref()
                 .is_some_and(|id| id.eq_ignore_ascii_case(source_device_id))
-    }) {
-        return false;
-    }
-    register_xiaomi_clipboard_event(
-        recent,
+    });
+    recent.begin(
         source_device_id,
+        sequence,
         Sha256::digest(text.as_bytes()).into(),
+        historical_duplicate,
         now,
     )
 }
 
 impl Runtime {
+    fn record_clipboard_outcome(self: &Arc<Self>, plan: ApplyPlan, system: Option<&anyhow::Result<()>>, history: Option<&anyhow::Result<(ClipboardRecord, bool)>>, path: Option<&Path>) {
+        let mut book = self.clipboard.recent_xiaomi_events.lock().unwrap();
+        let outcome = match path {
+            Some(path) => book.settle_file(plan, system, history, Instant::now(), Some(path)),
+            None => book.settle(plan, system, history, Instant::now()),
+        };
+        drop(book);
+        if let Some(Err(error)) = system {
+            self.set_last_error(format!("写入系统剪贴板失败：{error}"));
+        } else if let Some(Err(error)) = history {
+            self.set_last_error(format!("剪贴板历史保存失败：{error}"));
+        } else if outcome.as_ref().is_some_and(|outcome|
+            outcome.system == ClipboardSinkState::Applied && outcome.history != ClipboardSinkState::Failed) {
+            *self.last_error.lock().unwrap() = None;
+        }
+        self.notify_ui_changed();
+    }
     pub(super) fn handle_xiaomi_clipboard_event(
         self: &Arc<Self>,
         stop: &interconnect_core::driver_api::StopToken,
@@ -197,9 +181,9 @@ impl Runtime {
         start_key.update(event.mime_type.as_bytes());
         start_key.update([0]);
         start_key.update(file_name.as_bytes());
-        if !register_xiaomi_clipboard_event(
-            &mut self.clipboard.recent_xiaomi_events.lock().unwrap(),
+        if !self.clipboard.recent_xiaomi_events.lock().unwrap().register_announcement(
             &source_device_id,
+            Some(event.sequence_id),
             start_key.finalize().into(),
             Instant::now(),
         ) {
@@ -223,16 +207,18 @@ impl Runtime {
         if !self.clipboard_sync_enabled() {
             return;
         }
-        let records = self.daemon_history_records().unwrap_or_default();
-        if !register_xiaomi_clipboard_text_event(
+        let records = if event.sequence_known { Vec::new() } else { self.daemon_history_records().unwrap_or_default() };
+        let received = Instant::now();
+        let Some(plan) = register_xiaomi_clipboard_text_event(
             &mut self.clipboard.recent_xiaomi_events.lock().unwrap(),
             &records,
             &event.source_device_id,
+            event.sequence_known.then_some(event.sequence_id),
             &event.text,
-            Instant::now(),
-        ) {
+            received,
+        ) else {
             return;
-        }
+        };
         let timestamp = if event.created_at_ms > 0 {
             event.created_at_ms
         } else {
@@ -241,13 +227,6 @@ impl Runtime {
         let source_device_id = bounded_metadata(event.source_device_id);
         let source_device_name = bounded_metadata(event.source_device_name);
         let source_device_type = bounded_metadata(event.source_device_type);
-        self.arm_remote_clipboard_restore_timer(Instant::now());
-        let clipboard_result = self
-            .clipboard
-            .monitor
-            .lock()
-            .unwrap()
-            .write_and_suppress(&event.text, std::time::Duration::from_secs(3));
         let text = event.text;
         let record = ClipboardRecord {
             id: 0,
@@ -261,22 +240,18 @@ impl Runtime {
             is_favorite: false,
         };
 
-        if let Err(error) = self.enqueue_record(record) {
-            self.set_last_error(format!("Store Xiaomi clipboard event failed: {error}"));
-            return;
-        }
-        match clipboard_result {
-            Ok(()) => {
-                *self.last_error.lock().unwrap() = None;
-                if self.tray_flash_enabled() {
-                    self.trigger_tray_flash();
-                }
-                if self.notifications_enabled() {
-                    crate::host::notify::text_received(&text, Some(&source_device_name));
-                }
+        let (clipboard_result, history_result) = plan.execute(|| {
+            self.arm_remote_clipboard_restore_timer(Instant::now());
+            self.clipboard.monitor.lock().unwrap()
+                .write_and_suppress(&text, std::time::Duration::from_secs(3))
+        }, || self.enqueue_record_with_storage(record));
+        self.record_clipboard_outcome(plan, clipboard_result.as_ref(), history_result.as_ref(), None);
+        if matches!(clipboard_result, Some(Ok(()))) {
+            if self.tray_flash_enabled() {
+                self.trigger_tray_flash();
             }
-            Err(error) => {
-                self.set_last_error(format!("Write Xiaomi clipboard to Linux failed: {error}"))
+            if self.notifications_enabled() {
+                crate::host::notify::text_received(&text, Some(&source_device_name));
             }
         }
     }
@@ -345,20 +320,28 @@ impl Runtime {
         if !self.clipboard_sync_enabled() {
             return;
         }
-        if !register_xiaomi_clipboard_event(
-            &mut self.clipboard.recent_xiaomi_events.lock().unwrap(),
+        let received = Instant::now();
+        // 同一公告可包含内容相同但名称或 MIME 不同的多个文件，不能仅以文件哈希合并。
+        let mut identity_digest = Sha256::new();
+        identity_digest.update(content_sha256);
+        identity_digest.update(event.file_name.as_bytes());
+        identity_digest.update([0]);
+        identity_digest.update(event.mime_type.as_bytes());
+        let Some(plan) = self.clipboard.recent_xiaomi_events.lock().unwrap().begin(
             &event.source_device_id,
-            content_sha256,
-            Instant::now(),
-        ) {
+            event.sequence_known.then_some(event.sequence_id),
+            identity_digest.finalize().into(),
+            false,
+            received,
+        ) else {
             return;
-        }
+        };
 
         let is_image = event.mime_type.starts_with("image/");
         // 部分小米设备会发布 `image/heic` / `image/heif`；虽然本地轻量解码器仅覆盖直接写入 RGBA 剪贴板所需格式，
         // 这些文件仍是有效的剪贴板媒体。解码不可用时保留已下载文件并回退为文件剪贴板处理，不能因解码器限制丢弃有效传输。
         let mut image_decode_error = None;
-        let decoded_image = if is_image {
+        let decoded_image = if plan.system && is_image {
             match decode_clipboard_image_path(&path) {
                 Ok(image) => Some(image),
                 Err(error) => {
@@ -388,38 +371,18 @@ impl Runtime {
             },
             is_favorite: false,
         };
-        if let Err(error) = self.enqueue_record(record) {
-            self.set_last_error(format!("Store Xiaomi clipboard file failed: {error}"));
-            return;
-        }
-        self.arm_remote_clipboard_restore_timer(Instant::now());
-        let clipboard_result = if let Some(image) = decoded_image.as_ref() {
-            self.write_decoded_clipboard_image(image)
-        } else {
-            self.write_clipboard_files(&[path])
-        };
-        let accepted = match clipboard_result {
-            Ok(()) if image_decode_error.is_none() => {
-                *self.last_error.lock().unwrap() = None;
-                true
+        let (clipboard_result, history_result) = plan.execute(|| {
+            self.arm_remote_clipboard_restore_timer(Instant::now());
+            if let Some(image) = decoded_image.as_ref() {
+                self.write_decoded_clipboard_image(image)
+            } else {
+                self.write_clipboard_files(&[path.clone()])
             }
-            Ok(()) => {
-                self.set_last_error(image_decode_error.unwrap_or_else(|| {
-                    "Received Xiaomi image was kept as a file because it cannot be decoded"
-                        .to_owned()
-                }));
-                // 即使内置图片解码器不支持该格式，已接收的文件本身仍是有效的剪贴板条目。
-                true
-            }
-            Err(error) => {
-                self.set_last_error(format!("写入系统剪贴板失败：{error}"));
-                false
-            }
-        };
-
-        // 事件在进入处理前已完成去重，因此即使手机同时经入站与出站路由投递同一条发布，
-        // 也仅在首次接收时触发一次通知；且放在写入本机剪贴板之后触发，防止写入失败时误报。
-        if accepted {
+        }, || self.enqueue_record_with_storage(record));
+        self.record_clipboard_outcome(plan, clipboard_result.as_ref(), history_result.as_ref(), Some(&path));
+        // 仅实际成功写入系统剪贴板的那一轮触发提示；补写历史不重复弹窗。
+        if matches!(clipboard_result, Some(Ok(()))) {
+            if let Some(error) = image_decode_error { self.set_last_error(error); }
             if self.tray_flash_enabled() {
                 self.trigger_tray_flash();
             }
@@ -483,20 +446,15 @@ impl Runtime {
                     devices.len()
                 };
                 if !connected {
-                    self.plugin_host.mirror_cast.clear_subroute_opening(&id_upper);
                     tracing::debug!(%id_upper, "Xiaomi helper route disconnected; retaining cached WLAN endpoint for reconnect");
                 }
                 if active_devices == 0 {
                     self.transport
                         .client
-                        .lock()
-                        .unwrap()
                         .mark_transport_disconnected();
                 } else {
                     self.transport
                         .client
-                        .lock()
-                        .unwrap()
                         .mark_message_center_ready(active_devices);
                     *self.last_error.lock().unwrap() = None;
                 }
@@ -507,33 +465,8 @@ impl Runtime {
                     xiaomi_diagnostic_message(&code)
                 ));
             }
-            XiaomiServiceMessage::State(state) => match state.as_str() {
-                "connected" => {
-                    let active_devices = self
-                        .transport
-                        .connected_xiaomi_devices
-                        .lock()
-                        .unwrap()
-                        .len();
-                    self.transport
-                        .client
-                        .lock()
-                        .unwrap()
-                        .mark_message_center_ready(active_devices.max(1));
-                    *self.last_error.lock().unwrap() = None;
-                }
-                "disconnected" => {
-                    self.plugin_host.notify_trans.clear_reported_statuses();
-                    self.transport.client.lock().unwrap().mark_transport_disconnected();
-                },
-                "sent" => *self.last_error.lock().unwrap() = None,
-                "send_failed" => {
-                    self.set_last_error("Xiaomi MessageCenter rejected the clipboard send")
-                }
-                "listening" => {}
-                _ => {}
-            },
         }
+        self.notify_ui_changed();
     }
 
 }
@@ -541,6 +474,7 @@ impl Runtime {
 #[cfg(test)]
 mod clipboard_text_dedup_tests {
     use super::*;
+    use super::super::clipboard_delivery::DEDUP_WINDOW;
     use std::time::Duration;
 
     fn record(text: &str, source: Option<&str>) -> ClipboardRecord {
@@ -559,32 +493,33 @@ mod clipboard_text_dedup_tests {
 
     #[test]
     fn repeated_phone_text_is_accepted_after_a_newer_clipboard_change() {
-        let mut recent = VecDeque::new();
+        let mut recent = ClipboardDeliveryBook::default();
         let now = Instant::now();
-        assert!(register_xiaomi_clipboard_text_event(
-            &mut recent, &[], "phone", "A", now
-        ));
+        let first = register_xiaomi_clipboard_text_event(
+            &mut recent, &[], "phone", None, "A", now
+        ).unwrap();
         let phone_a = record("A", Some("phone"));
-        assert!(!register_xiaomi_clipboard_text_event(
-            &mut recent, &[phone_a.clone()], "phone", "A", now
-        ));
+        recent.settle(first, Some(&Ok(())), Some(&Ok((phone_a.clone(), true))), now);
+        assert!(register_xiaomi_clipboard_text_event(
+            &mut recent, &[phone_a.clone()], "phone", None, "A", now
+        ).is_none());
 
         for source in [None, Some("another phone")] {
             let records = [record("B", source), phone_a.clone()];
-            let after_window = now + XIAOMI_EVENT_DEDUP_WINDOW + Duration::from_millis(1);
+            let after_window = now + DEDUP_WINDOW + Duration::from_millis(1);
             assert!(register_xiaomi_clipboard_text_event(
-                &mut recent, &records, "phone", "A", after_window
-            ));
-            assert!(!register_xiaomi_clipboard_text_event(
-                &mut recent, &records, "phone", "A", after_window
-            ));
+                &mut recent, &records, "phone", None, "A", after_window
+            ).is_some());
+            assert!(register_xiaomi_clipboard_text_event(
+                &mut recent, &records, "phone", None, "A", after_window
+            ).is_none());
             recent.clear();
         }
     }
 
     #[test]
     fn local_record_with_same_text_does_not_block_remote_device_record() {
-        let mut recent = VecDeque::new();
+        let mut recent = ClipboardDeliveryBook::default();
         let now = Instant::now();
         let local_first = record("tty7pair", None);
 
@@ -593,16 +528,28 @@ mod clipboard_text_dedup_tests {
             &mut recent,
             &[local_first.clone()],
             "phone",
+            None,
             "tty7pair",
             now,
-        ));
+        ).is_some());
         // 同一远端设备紧接着的重复通道投递仍被去重。
-        assert!(!register_xiaomi_clipboard_text_event(
+        assert!(register_xiaomi_clipboard_text_event(
             &mut recent,
             &[local_first],
             "phone",
+            None,
             "tty7pair",
             now,
-        ));
+        ).is_none());
+    }
+
+    #[test]
+    fn known_sequence_distinguishes_repeated_content_and_deduplicates_cross_transport_delivery() {
+        let mut recent = ClipboardDeliveryBook::default();
+        let now = Instant::now();
+        let records = [record("A", Some("abcdef01"))];
+        assert!(register_xiaomi_clipboard_text_event(&mut recent, &records, "abcdef01", Some(0), "A", now).is_some());
+        assert!(register_xiaomi_clipboard_text_event(&mut recent, &records, "ABCDEF01", Some(0), "A", now).is_none());
+        assert!(register_xiaomi_clipboard_text_event(&mut recent, &records, "abcdef01", Some(1), "A", now).is_some());
     }
 }

@@ -6,7 +6,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 use tracing::info;
 
-use super::{FileTransferEngine, TransferProgress};
+use super::{ExpressConnectUnavailable, FileTransferEngine, TransferProgress, TransferPhase};
+
+fn classify_connect_error(error: std::io::Error) -> anyhow::Error {
+    use std::io::ErrorKind::*;
+    let unavailable = matches!(error.kind(),
+        ConnectionRefused | ConnectionAborted | ConnectionReset | NotConnected |
+        TimedOut | AddrNotAvailable | NetworkUnreachable | HostUnreachable | Unsupported);
+    let error = anyhow::Error::new(error);
+    if unavailable { ExpressConnectUnavailable(error).into() } else { error }
+}
 
 impl FileTransferEngine {
     /// 通过小米 `ExpressChannel`（`libmiexpress-jni.so`）协议向对端流式发送本地文件
@@ -15,18 +24,19 @@ impl FileTransferEngine {
         &self,
         target_addr: std::net::SocketAddr,
         file_path: &Path,
+        transfer_id: &str,
         session_key: Option<&[u8; 16]>,
     ) -> Result<TransferProgress> {
         use super::protocol::{
             read_express_socket_frame, write_express_socket_frame, MiShareFileInfo,
             MiShareFileSendComplete, MiShareFileSendProtocol, MiShareFileSendRequest,
-            MiShareFileSendRequestResponse, TlvBytes, TlvExpressFrame, TlvHandshake, TlvStreamSnd,
+            MiShareFileSendRequestResponse, MiShareFileSendCompleteResponse, TlvBytes, TlvExpressFrame, TlvHandshake, TlvStreamSnd,
             TlvStreamlet, EXPRESS_STREAMLET_CHUNK_SIZE, MISHARE_TAG_FILE_SEND_COMPLETE,
-            MISHARE_TAG_FILE_SEND_REQUEST, MISHARE_TAG_FILE_SEND_RESPONSE,
+            MISHARE_TAG_FILE_SEND_REQUEST, MISHARE_TAG_FILE_SEND_RESPONSE, MISHARE_TAG_FILE_SEND_COMPLETE_RESPONSE,
         };
         use prost::Message;
 
-        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let transfer_id = transfer_id.to_string();
         let meta = Self::prepare_outbound_meta(file_path, &transfer_id)?;
         let file_name = meta.file_name.clone();
         let file_size = meta.file_size;
@@ -39,7 +49,7 @@ impl FileTransferEngine {
         } else {
             tokio::net::TcpSocket::new_v6()
         }
-        .context("Failed to create ExpressChannel TCP socket")?;
+        .map_err(classify_connect_error).context("创建 Express TCP 套接字失败")?;
         let _ = tcp_socket.set_send_buffer_size(4 * 1024 * 1024);
         let _ = tcp_socket.set_recv_buffer_size(4 * 1024 * 1024);
         let mut stream = tokio::time::timeout(
@@ -47,34 +57,17 @@ impl FileTransferEngine {
             tcp_socket.connect(target_addr),
         )
         .await
-        .context("ExpressChannel TCP connection timed out")?
-        .context("Failed to connect to ExpressChannel peer")?;
+        .map_err(|error| ExpressConnectUnavailable(anyhow::Error::new(error)))?
+        .map_err(classify_connect_error).context("连接 Express 对端失败")?;
         let _ = stream.set_nodelay(true);
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        self.active_progress.write().unwrap().insert(
-            transfer_id.clone(),
-            TransferProgress {
-                transfer_id: transfer_id.clone(),
-                file_name: file_name.clone(),
-                total_bytes: file_size,
-                transferred_bytes: 0,
-                total_chunks,
-                received_chunks: 0,
-                is_complete: false,
-                failed: false,
-                error_message: String::new(),
-                start_time_ms: now,
-                speed_bps: 0,
-                is_inbound: Some(false),
-                peer_device_name: String::new(),
-                transport_channel: "Wi-Fi".to_string(),
-                local_path: file_path.to_string_lossy().into_owned(),
-            },
-        );
+        self.begin_outbound_progress(&meta);
+        self.set_transfer_context(&transfer_id, "", "Wi-Fi", Some(file_path));
+        anyhow::ensure!(!self.is_cancelled(&transfer_id), "互传发送已取消");
 
         // 1. TlvHandshake 握手
         write_express_socket_frame(
@@ -131,6 +124,8 @@ impl FileTransferEngine {
             .encode_to_vec(),
             version: 1,
         };
+        anyhow::ensure!(!self.is_cancelled(&transfer_id), "互传发送已取消");
+        self.set_transfer_phase(&transfer_id, TransferPhase::AwaitingAcceptance);
         write_express_socket_frame(
             &mut stream,
             &TlvExpressFrame::Bytes(TlvBytes {
@@ -153,16 +148,20 @@ impl FileTransferEngine {
             if resp_proto.tag == MISHARE_TAG_FILE_SEND_RESPONSE {
                 let send_resp = MiShareFileSendRequestResponse::decode(&resp_proto.body[..])
                     .context("Invalid MiShareFileSendRequestResponse")?;
+                anyhow::ensure!(send_resp.request_id == 1 && send_resp.task_id == transfer_id, "互传接收确认身份不匹配");
                 if send_resp.reject_reason != 0 {
+                    self.mark_failed(&transfer_id, format!("手机拒绝互传请求 ({})", send_resp.reject_reason));
                     bail!(
                         "Peer rejected MiShare FileSendRequest with reject_reason={}",
                         send_resp.reject_reason
                     );
                 }
-            }
+            } else { bail!("未收到互传接收确认"); }
         } else {
             bail!("Unexpected ExpressChannel frame awaiting FileSendResponse: {resp_frame:?}");
         }
+        anyhow::ensure!(!self.is_cancelled(&transfer_id), "互传发送已取消");
+        self.set_transfer_phase(&transfer_id, TransferPhase::Transferring);
         // 3. 发送 TlvStreamSnd 并等待 TlvStreamRcvBegin
         let stream_id = 1i32;
         let header_json = serde_json::json!({
@@ -207,7 +206,6 @@ impl FileTransferEngine {
         let mut last_progress_at = std::time::Instant::now();
         for chunk_idx in 0..total_chunks {
             if self.is_cancelled(&transfer_id) {
-                self.clear_cancel(&transfer_id);
                 let _ = write_express_socket_frame(
                     &mut stream,
                     &TlvExpressFrame::Bytes(TlvBytes {
@@ -240,12 +238,7 @@ impl FileTransferEngine {
             offset += chunk_len;
             if is_last || last_progress_at.elapsed() >= std::time::Duration::from_millis(50) {
                 last_progress_at = std::time::Instant::now();
-                let sampled_bps = self.sample_rate(&transfer_id, offset);
-                if let Some(p) = self.active_progress.write().unwrap().get_mut(&transfer_id) {
-                    p.received_chunks = chunk_idx + 1;
-                    p.transferred_bytes = offset;
-                    p.speed_bps = sampled_bps;
-                }
+                self.update_outbound_progress(&transfer_id, offset, false);
             }
         }
 
@@ -262,6 +255,8 @@ impl FileTransferEngine {
         }
 
         // 6. 发送 FileSendComplete
+        anyhow::ensure!(!self.is_cancelled(&transfer_id), "互传发送已取消");
+        self.set_transfer_phase(&transfer_id, TransferPhase::AwaitingConfirmation);
         let comp_proto = MiShareFileSendProtocol {
             tag: MISHARE_TAG_FILE_SEND_COMPLETE,
             body: MiShareFileSendComplete {
@@ -271,7 +266,7 @@ impl FileTransferEngine {
             .encode_to_vec(),
             version: 1,
         };
-        let _ = write_express_socket_frame(
+        write_express_socket_frame(
             &mut stream,
             &TlvExpressFrame::Bytes(TlvBytes {
                 version: 0,
@@ -280,18 +275,37 @@ impl FileTransferEngine {
             }),
             session_key,
         )
-        .await;
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(2500),
+        .await?;
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
             read_express_socket_frame(&mut stream, session_key),
         )
-        .await;
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        if let Some(p) = self.active_progress.write().unwrap().get_mut(&transfer_id) {
-            p.is_complete = true;
-        }
-        crate::host::notify::mishare_sent(&file_name, Some(&target_addr.to_string()), Some(file_path));
+        .await.context("等待互传业务完成确认超时")??;
+        let TlvExpressFrame::Bytes(reply) = reply else { bail!("互传完成确认格式错误"); };
+        let response = MiShareFileSendProtocol::decode(reply.data.as_slice())?;
+        anyhow::ensure!(response.tag == MISHARE_TAG_FILE_SEND_COMPLETE_RESPONSE, "未收到互传业务完成确认");
+        let confirmation = MiShareFileSendCompleteResponse::decode(response.body.as_slice())?;
+        anyhow::ensure!(confirmation.request_id == 1 && confirmation.task_id == transfer_id, "互传完成确认身份不匹配");
+        anyhow::ensure!(!self.is_cancelled(&transfer_id), "互传发送已取消");
+        self.update_outbound_progress(&transfer_id, file_size, true);
         self.get_progress(&transfer_id)
             .ok_or_else(|| anyhow::anyhow!("ExpressChannel transfer progress missing"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind::*;
+
+    #[test]
+    fn express_availability_marker_is_only_for_known_connect_failures() {
+        for kind in [ConnectionRefused, TimedOut, NetworkUnreachable, Unsupported] {
+            assert!(classify_connect_error(std::io::Error::from(kind)).is::<ExpressConnectUnavailable>());
+        }
+        for kind in [PermissionDenied, InvalidInput, InvalidData, Other] {
+            assert!(!classify_connect_error(std::io::Error::from(kind)).is::<ExpressConnectUnavailable>());
+        }
+        assert!(!anyhow::Error::new(std::io::Error::from(ConnectionReset)).is::<ExpressConnectUnavailable>());
     }
 }

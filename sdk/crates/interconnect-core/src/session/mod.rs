@@ -9,6 +9,8 @@ pub mod server_auth;
 pub mod quick_auth;
 pub mod ble_auth;
 pub mod ble_central;
+pub mod ble_business;
+pub(crate) mod p2p;
 pub(crate) mod ble_topic;
 pub mod ble_identity_refresh;
 pub mod wlan_auth;

@@ -2,36 +2,8 @@
 
 mod native;
 use interconnect_core::driver_api::{wifi_p2p::*, StopToken};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Mutex,
-};
+use std::sync::Mutex;
 use std::time::Instant;
-
-static P2P_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-/// 同一时刻只允许一条 P2P 关联。
-///
-/// 各平台均使用独立的临时 profile，但并发 worker 仍会争用同一无线网卡。
-/// 拿到 token 才能加入，drop 时自动释放。
-struct P2pSessionToken(());
-
-impl P2pSessionToken {
-    /// 尝试取得唯一 P2P 会话令牌；已有会话时立即返回错误，不等待。
-    fn acquire() -> anyhow::Result<Self> {
-        if P2P_SESSION_ACTIVE.swap(true, Ordering::AcqRel) {
-            anyhow::bail!("另一个 Wi-Fi Direct 会话正在进行，跳过本次升级");
-        }
-        Ok(Self(()))
-    }
-}
-
-impl Drop for P2pSessionToken {
-    /// 释放唯一 P2P 会话令牌，使后续关联尝试可以开始。
-    fn drop(&mut self) {
-        P2P_SESSION_ACTIVE.store(false, Ordering::Release);
-    }
-}
 
 /// 驱动实例持有能力快照、诊断和关联记录。
 #[derive(Default)]

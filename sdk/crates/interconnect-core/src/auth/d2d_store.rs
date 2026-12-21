@@ -200,7 +200,7 @@ impl D2dKeyStore {
         if peer_did.is_empty() || peer_key_index == 0 {
             return false;
         }
-        let _guard = D2D_STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(_guard) = crate::util::lock_policy::lock_required(&D2D_STORE_IO_LOCK, "D2D 密钥事务") else { return false; };
         let Ok(bytes) = std::fs::read(path) else {
             return false;
         };
@@ -225,14 +225,14 @@ impl D2dKeyStore {
         }
         rec.peer_key_index = peer_key_index;
         rec.shared_session_key_b64 = BASE64.encode(key);
-        rec.updated_at_ms = chrono::Utc::now().timestamp_millis().max(1);
+        rec.updated_at_ms = crate::util::clock::unix_ms_i64().max(1);
         let id = record_id(peer_did, peer_key_index);
         file.records.insert(id, rec);
         let store = Self {
             path: path.to_path_buf(),
             file,
         };
-        store.persist().is_ok()
+        store.persist_locked().is_ok()
     }
     /// 加载本机身份对应的密钥上下文；证书信任已移除或轮换的记录会在返回前被裁剪清理，使其不可用。
     pub fn load(
@@ -241,6 +241,17 @@ impl D2dKeyStore {
         trusted_peers: &TrustedPeerStore,
     ) -> anyhow::Result<Self> {
         let path = path.into();
+        let _guard = crate::util::lock_policy::lock_required(&D2D_STORE_IO_LOCK, "D2D 密钥事务")?;
+        Self::load_locked(path, &identity.uid, &identity.did, trusted_peers)
+    }
+
+    /// 调用者持有存储事务锁，覆盖读取、信任裁剪及可能的落盘。
+    fn load_locked(
+        path: PathBuf,
+        account_uid: &str,
+        local_did: &str,
+        trusted_peers: &TrustedPeerStore,
+    ) -> anyhow::Result<Self> {
         let mut file = match std::fs::read(&path) {
             Ok(bytes) => {
                 let file: D2dKeyStoreFile =
@@ -250,13 +261,13 @@ impl D2dKeyStore {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => D2dKeyStoreFile {
                 version: STORE_VERSION,
-                account_uid: identity.uid.clone(),
-                local_did: identity.did.clone(),
+                account_uid: account_uid.to_owned(),
+                local_did: local_did.to_owned(),
                 records: BTreeMap::new(),
             },
             Err(error) => return Err(error).context("read Xiaomi D2D key store"),
         };
-        validate_header(&file, identity)?;
+        validate_header_for_values(&file, account_uid, local_did)?;
 
         let mut stale_ids = Vec::new();
         for (record_id, record) in &file.records {
@@ -272,7 +283,7 @@ impl D2dKeyStore {
         let store = Self { path, file };
         if !stale_ids.is_empty() {
             store
-                .persist()
+                .persist_locked()
                 .context("prune stale Xiaomi D2D key records")?;
         }
         Ok(store)
@@ -319,7 +330,16 @@ impl D2dKeyStore {
             bail!("authenticated Xiaomi peer does not match trusted certificate state");
         }
 
-        let now_ms = chrono::Utc::now().timestamp_millis().max(1);
+        // 每条握手持有自己的快照；提交前在同一事务门禁中重读最新记录，
+        // 避免覆盖并发快速连接持久化的有效上下文。
+        let _guard = crate::util::lock_policy::lock_required(&D2D_STORE_IO_LOCK, "D2D 密钥事务")?;
+        self.file = Self::load_locked(
+            self.path.clone(),
+            &self.file.account_uid,
+            &self.file.local_did,
+            trusted_peers,
+        )?.file;
+        let now_ms = crate::util::clock::unix_ms_i64().max(1);
         let record = D2dKeyRecordFile {
             peer_uid: peer.subject.uid.clone(),
             peer_did: peer.subject.did.clone(),
@@ -347,7 +367,7 @@ impl D2dKeyStore {
         // 不得自动清理证书仍有效的 D2D 上下文。HyperOS 即便已签发许多更新的上下文，
         // 仍可能无限期继续复用较早的对端密钥；若移除旧记录，对端不会因远端忘记密钥而
         // 回退到 DeviceAuth，从而造成永久性的快速连接死锁。
-        self.persist()?;
+        self.persist_locked()?;
         Ok(update)
     }
 
@@ -384,7 +404,7 @@ impl D2dKeyStore {
             .collect()
     }
 
-    fn persist(&self) -> anyhow::Result<()> {
+    fn persist_locked(&self) -> anyhow::Result<()> {
         validate_header_for_values(&self.file, &self.file.account_uid, &self.file.local_did)?;
         for (record_id, record) in &self.file.records {
             validate_record_shape(record_id, record)?;
@@ -396,10 +416,6 @@ impl D2dKeyStore {
             .context("commit Xiaomi D2D key store")?;
         Ok(())
     }
-}
-
-fn validate_header(file: &D2dKeyStoreFile, identity: &DeviceIdentity) -> anyhow::Result<()> {
-    validate_header_for_values(file, &identity.uid, &identity.did)
 }
 
 fn validate_header_for_values(

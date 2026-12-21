@@ -4,7 +4,7 @@ use super::geometry::compute_window_size_for_aspect;
 use super::input::{ChromeAction, MirrorInputHandler};
 use super::renderer::WgpuMirrorRenderer;
 use super::session_control::{query_protocol_video_aspect, MirrorSessionContext};
-use super::{notify_mirror_window_closed, register_mirror_window_open, LatestFrameMailbox};
+use super::{notify_mirror_window_closed, LatestFrameMailbox};
 use crate::services::mirror::protocol::command_type;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -228,7 +228,7 @@ pub(super) fn run_platform_wgpu_window(
         renderer.source_ip = source_ip.clone();
         renderer.context = context.clone();
         renderer.video_aspect = initial_aspect;
-        register_mirror_window_open(&source_ip);
+        context.register_window_open(&source_ip, stop_flag.clone());
         let mut state = Box::new(Win32WindowState {
             renderer,
             input: MirrorInputHandler::new(source_ip.clone(), context.clone()),
@@ -289,7 +289,7 @@ pub(super) fn run_platform_wgpu_window(
 
         alive.store(false, Ordering::Release);
         stop_flag.store(true, Ordering::Release);
-        notify_mirror_window_closed(&context, &source_ip);
+        notify_mirror_window_closed(&context, &source_ip, &stop_flag);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         drop(state);
         let _ = DestroyWindow(hwnd);

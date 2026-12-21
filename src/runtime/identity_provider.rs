@@ -57,7 +57,7 @@ impl IdentityProvider for ApplicationIdentityProvider {
     fn enrollment_credential(&self, account: &AccountIdentity) -> anyhow::Result<ServiceToken> {
         // 应用在账号更新锁内请求引导凭据；仅设备类型变化不应中止账号引导。
         anyhow::ensure!(self.host.snapshot().account.as_ref() == Some(account), "账号授权上下文已变更");
-        let credential = self.credential.lock().unwrap_or_else(|err| err.into_inner())
+        let credential = crate::host::lock_policy::lock_required(&self.credential, "账号授权凭据")?
             .as_ref().filter(|token| token.user_id == account.user_id).cloned()
             .ok_or_else(|| anyhow::anyhow!("当前账号没有可用凭据"))?;
         credential.validate_credential()?;
@@ -79,7 +79,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("identity-fixture-{}", uuid::Uuid::new_v4()));
         let config = crate::host::config::AppConfig::load_readonly(&root);
         let host = Arc::new(ApplicationHostAdapter::new(&config, None, Arc::new(interconnect_core::driver_api::wifi_p2p::NoWifiP2pDriver)));
-        host.replace_account(Some("fixture-account-a"));
+        host.replace_account(Some("fixture-account-a")).unwrap();
         let credential = ServiceToken {
             sid: "miconnect".into(),
             service_token: "fixture-token".into(),
@@ -97,7 +97,7 @@ mod tests {
         let provider = provider();
         let account = provider.host.snapshot().account.unwrap();
         assert!(provider.enrollment_credential(&account).is_ok());
-        provider.host.replace_account(Some("fixture-account-b"));
+        provider.host.replace_account(Some("fixture-account-b")).unwrap();
         assert!(provider.enrollment_credential(&account).is_err());
         let replacement = provider.host.snapshot().account.unwrap();
         assert!(provider.enrollment_credential(&replacement).is_err());
@@ -108,7 +108,7 @@ mod tests {
         let provider = provider();
         let account = provider.host.snapshot().account.unwrap();
         let outcome = provider.with_current_account(&account, || {
-            provider.host.replace_account(Some("fixture-account-b"));
+            provider.host.replace_account(Some("fixture-account-b")).unwrap();
             Ok(())
         });
         assert!(outcome.is_err());

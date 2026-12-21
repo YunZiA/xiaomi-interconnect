@@ -2,8 +2,31 @@
 
 use super::StopToken;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicBool, Ordering};
 mod diagnostics;
 pub use diagnostics::*;
+
+static P2P_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// 原生驱动之间共用的物理无线资源租约；同一进程只允许一个关联操作持有无线网卡。
+/// 业务会话状态仍由各 SDK 实例独立持有。
+pub struct P2pSessionToken(());
+
+impl P2pSessionToken {
+    /// 非阻塞取得租约；已有持有者时立即失败。
+    pub fn acquire() -> anyhow::Result<Self> {
+        if P2P_SESSION_ACTIVE.swap(true, Ordering::AcqRel) {
+            anyhow::bail!("另一个 Wi-Fi Direct 会话正在进行，跳过本次升级");
+        }
+        Ok(Self(()))
+    }
+}
+
+impl Drop for P2pSessionToken {
+    fn drop(&mut self) {
+        P2P_SESSION_ACTIVE.store(false, Ordering::Release);
+    }
+}
 
 /// 手机下发的网络关联参数；协议层负责解析控制帧及网段。
 #[derive(Clone, Default)]

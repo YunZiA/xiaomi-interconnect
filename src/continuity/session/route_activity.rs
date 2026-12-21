@@ -1,7 +1,9 @@
 //! 已认证根线路上的周期业务活动。服务自行维护订阅状态和初始请求，物理会话只传输线路帧。
 
 use super::route_orchestration::RouteOpenAction;
-use crate::continuity::netbus::{peer::PeerIdentity, session_registry::SessionHandle};
+use crate::continuity::netbus::peer::PeerIdentity;
+#[cfg(test)]
+use crate::continuity::netbus::session_registry::SessionHandle;
 use std::{sync::Arc, time::Instant};
 
 /// 每个工厂为一条物理会话创建独立状态，不能让不同连接共用订阅序号或开通预算。
@@ -15,6 +17,8 @@ pub(crate) trait RouteActivity: Send {
         Vec::new()
     }
     fn channel_open_result(&mut self, _service: &str, _opened: bool) {}
+    fn channel_delivery(&mut self, _service: &str, _receipt: &interconnect_core::sdk::DeliveryReceipt) {}
+    fn topic_delivery(&mut self, _topic: &interconnect_core::sdk::TopicEnvelope, _receipt: Option<&interconnect_core::sdk::DeliveryReceipt>) {}
 }
 
 #[derive(Default, Clone)]
@@ -30,6 +34,7 @@ impl RouteActivityRegistry {
         self.factories.push(Arc::new(factory));
     }
 
+    #[cfg(test)]
     pub(crate) fn create(&self, sessions: SessionHandle) -> RouteActivities {
         RouteActivities {
             activities: self.factories.iter().map(|factory| factory()).collect(),
@@ -71,6 +76,19 @@ pub(crate) struct RouteActivities {
 }
 
 impl RouteActivities {
+    pub(crate) fn report_delivery(&mut self, receipt: &ActivityOpenReceipt, delivery: &interconnect_core::sdk::DeliveryReceipt) {
+        if self.is_active() && receipt.attachment_epoch == self.attachment_epoch {
+            if let Some(activity) = self.activities.get_mut(receipt.owner) {
+                activity.channel_delivery(&receipt.service, delivery);
+            }
+        }
+    }
+
+    pub(crate) fn report_topic_delivery(&mut self, topic: &interconnect_core::sdk::TopicEnvelope, receipt: Option<&interconnect_core::sdk::DeliveryReceipt>) {
+        if self.is_active() {
+            for activity in &mut self.activities { activity.topic_delivery(topic, receipt); }
+        }
+    }
     pub(crate) fn attach(&mut self, peer: &PeerIdentity) {
         self.detach();
         if peer.cert_did.is_empty() || !(self.admitted)(peer) {

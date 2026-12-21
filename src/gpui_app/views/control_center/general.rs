@@ -1,15 +1,16 @@
 //! `通用`分页：开机自启动、外观主题、桌面提醒与剪贴板历史保留策略。
 
+use crate::gpui_app::components::tokens::{FONT_BODY_SM, FONT_MD, RADIUS_CARD_SM, RADIUS_CONTROL};
 use gpui::{
     Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, deferred, div, prelude::*, px, svg, transparent_black,
+    StatefulInteractiveElement, Styled, deferred, div, prelude::*, px, svg,
 };
 
 use super::ControlCenterModal;
 use crate::gpui_app::backend::RETENTION_OPTIONS;
 use crate::gpui_app::components::{
     SegmentedOption, SegmentedSize, ui_grouped_card, ui_popover_surface, ui_section_label,
-    ui_segmented_control, ui_switch_row,
+    ui_segmented_control, ui_switch_row, render_compact_popover_menu_row,
 };
 use crate::gpui_app::theme::{ThemeMode, ThemePalette};
 
@@ -36,27 +37,11 @@ impl ControlCenterModal {
                         palette,
                         cx.listener(|this, _, _, cx| {
                             let next = !this.snapshot(cx).autostart_enabled;
-                            this.update_snapshot(cx, |snapshot| snapshot.autostart_enabled = next);
-                            cx.notify();
-                            let client = this.client.clone();
-                            cx.spawn(async move |this, cx| {
-                                let res = cx
-                                    .background_executor()
-                                    .spawn(async move {
-                                        let r = client.set_autostart(next);
-                                        let snap = client.fetch_snapshot();
-                                        (r, snap)
-                                    })
-                                    .await;
-                                let _ = this.update(cx, |this, cx| {
-                                    this.replace_snapshot(res.1, cx);
-                                    if let Err(e) = res.0 {
-                                        this.show_toast(format!("设置自启失败：{e}"), cx);
-                                    }
-                                    cx.notify();
-                                });
-                            })
-                            .detach();
+                            this.update_setting(
+                                |snapshot| snapshot.autostart_enabled = next,
+                                move |client| client.set_autostart(next),
+                                None, "设置自启失败", cx,
+                            );
                         }),
                     ))
                     .child(self.render_theme_segmented_row(palette, cx)),
@@ -78,32 +63,11 @@ impl ControlCenterModal {
                                 palette,
                                 cx.listener(|this, _, _, cx| {
                                     let next = !this.snapshot(cx).notifications_enabled;
-                                    this.update_snapshot(cx, |snapshot| {
-                                        snapshot.notifications_enabled = next
-                                    });
-                                    cx.notify();
-                                    let client = this.client.clone();
-                                    cx.spawn(async move |this, cx| {
-                                        let (res, snap) = cx
-                                            .background_executor()
-                                            .spawn(async move {
-                                                let r = client.set_notifications(next);
-                                                let snap = client.fetch_snapshot();
-                                                (r, snap)
-                                            })
-                                            .await;
-                                        let _ = this.update(cx, |this, cx| {
-                                            this.replace_snapshot(snap, cx);
-                                            if let Err(err) = res {
-                                                this.show_toast(
-                                                    format!("保存桌面通知设置失败：{err}"),
-                                                    cx,
-                                                );
-                                            }
-                                            cx.notify();
-                                        });
-                                    })
-                                    .detach();
+                                    this.update_setting(
+                                        |snapshot| snapshot.notifications_enabled = next,
+                                        move |client| client.set_notifications(next),
+                                        None, "保存桌面通知设置失败", cx,
+                                    );
                                 }),
                             ))
                             .child(ui_switch_row(
@@ -115,32 +79,11 @@ impl ControlCenterModal {
                                 palette,
                                 cx.listener(|this, _, _, cx| {
                                     let next = !this.snapshot(cx).tray_flash_enabled;
-                                    this.update_snapshot(cx, |snapshot| {
-                                        snapshot.tray_flash_enabled = next
-                                    });
-                                    cx.notify();
-                                    let client = this.client.clone();
-                                    cx.spawn(async move |this, cx| {
-                                        let (res, snap) = cx
-                                            .background_executor()
-                                            .spawn(async move {
-                                                let r = client.set_tray_flash(next);
-                                                let snap = client.fetch_snapshot();
-                                                (r, snap)
-                                            })
-                                            .await;
-                                        let _ = this.update(cx, |this, cx| {
-                                            this.replace_snapshot(snap, cx);
-                                            if let Err(err) = res {
-                                                this.show_toast(
-                                                    format!("保存图标闪烁设置失败：{err}"),
-                                                    cx,
-                                                );
-                                            }
-                                            cx.notify();
-                                        });
-                                    })
-                                    .detach();
+                                    this.update_setting(
+                                        |snapshot| snapshot.tray_flash_enabled = next,
+                                        move |client| client.set_tray_flash(next),
+                                        None, "保存图标闪烁设置失败", cx,
+                                    );
                                 }),
                             )),
                     ),
@@ -162,35 +105,14 @@ impl ControlCenterModal {
                                 palette,
                                 cx.listener(|this, _, _, cx| {
                                     let next = !this.snapshot(cx).history_persistence_enabled;
-                                    this.update_snapshot(cx, |snapshot| {
-                                        snapshot.history_persistence_enabled = next
-                                    });
                                     if !next {
                                         this.ttl_dropdown_open = false;
                                     }
-                                    cx.notify();
-                                    let client = this.client.clone();
-                                    cx.spawn(async move |this, cx| {
-                                        let (res, snap) = cx
-                                            .background_executor()
-                                            .spawn(async move {
-                                                let r = client.set_history_persistence(next);
-                                                let snap = client.fetch_snapshot();
-                                                (r, snap)
-                                            })
-                                            .await;
-                                        let _ = this.update(cx, |this, cx| {
-                                            this.replace_snapshot(snap, cx);
-                                            if let Err(err) = res {
-                                                this.show_toast(
-                                                    format!("保存历史记录开关失败：{err}"),
-                                                    cx,
-                                                );
-                                            }
-                                            cx.notify();
-                                        });
-                                    })
-                                    .detach();
+                                    this.update_setting(
+                                        |snapshot| snapshot.history_persistence_enabled = next,
+                                        move |client| client.set_history_persistence(next),
+                                        None, "保存历史记录开关失败", cx,
+                                    );
                                 }),
                             ))
                             .child(self.render_ttl_dropdown_row(palette, cx)),
@@ -217,7 +139,7 @@ impl ControlCenterModal {
             .gap_4()
             .child(
                 div()
-                    .text_size(px(13.5))
+                    .text_size(px(FONT_MD))
                     .text_color(palette.text_primary)
                     .child("外观主题"),
             )
@@ -251,7 +173,6 @@ impl ControlCenterModal {
         let open = enabled && self.ttl_dropdown_open;
         let pill_bg = palette.subtle_btn_bg;
         let pill_hover = palette.subtle_btn_hover;
-        let item_hover = palette.surface_hover;
         let current_secs = self.snapshot(cx).history_ttl_seconds;
         let current_label = RETENTION_OPTIONS
             .iter()
@@ -270,7 +191,7 @@ impl ControlCenterModal {
             .gap_4()
             .child(
                 div()
-                    .text_size(px(13.5))
+                    .text_size(px(FONT_MD))
                     .text_color(palette.text_primary)
                     .child("保留时长"),
             )
@@ -282,7 +203,7 @@ impl ControlCenterModal {
                             .id("ctrl-ttl-select-btn")
                             .h(px(28.0))
                             .px_2p5()
-                            .rounded(px(7.0))
+                            .rounded(px(RADIUS_CONTROL))
                             .bg(pill_bg)
                             .when(enabled, |el| {
                                 el.cursor_pointer()
@@ -300,7 +221,7 @@ impl ControlCenterModal {
                             .gap_1p5()
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(FONT_BODY_SM))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(palette.text_primary)
                                     .child(current_label),
@@ -324,80 +245,25 @@ impl ControlCenterModal {
                                 .right_0()
                                 .w(px(124.0))
                                 .p_1()
-                                .rounded(px(10.0))
+                                .rounded(px(RADIUS_CARD_SM))
                                 .gap_0p5()
                                 .children(RETENTION_OPTIONS.iter().enumerate().map(
                                     |(idx, (secs, label))| {
-                                        let is_sel = current_secs == *secs;
                                         let target_secs = *secs;
-                                        div()
-                                            .id(("ttl-dropdown-opt", idx))
-                                            .w_full()
-                                            .h(px(30.0))
-                                            .px_2p5()
-                                            .rounded(px(6.0))
-                                            .bg(if is_sel {
-                                                item_hover
-                                            } else {
-                                                transparent_black()
-                                            })
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(item_hover))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.update_snapshot(cx, |snapshot| {
-                                                    snapshot.history_ttl_seconds = target_secs
-                                                });
+                                        render_compact_popover_menu_row(
+                                            ("ttl-dropdown-opt", idx), label, current_secs == *secs, palette,
+                                            cx.listener(move |this, _, _, cx| {
                                                 this.ttl_dropdown_open = false;
-                                                cx.notify();
-                                                let client = this.client.clone();
-                                                cx.spawn(async move |this, cx| {
-                                                    let (res, snap) = cx
-                                                        .background_executor()
-                                                        .spawn(async move {
-                                                            let r =
-                                                                client.set_history_ttl(target_secs);
-                                                            let snap = client.fetch_snapshot();
-                                                            (r, snap)
-                                                        })
-                                                        .await;
-                                                    let _ = this.update(cx, |this, cx| {
-                                                        this.replace_snapshot(snap, cx);
-                                                        if let Err(err) = res {
-                                                            this.show_toast(
-                                                                format!("设置保留时长失败：{err}"),
-                                                                cx,
-                                                            );
-                                                        }
-                                                        cx.notify();
-                                                    });
-                                                })
-                                                .detach();
-                                            }))
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(if is_sel {
-                                                        gpui::FontWeight::SEMIBOLD
-                                                    } else {
-                                                        gpui::FontWeight::NORMAL
-                                                    })
-                                                    .text_color(palette.text_primary)
-                                                    .child(*label),
-                                            )
-                                            .when(is_sel, |row| {
-                                                row.child(
-                                                    svg()
-                                                        .path("icons/check.svg")
-                                                        .size(px(13.0))
-                                                        .text_color(palette.accent),
-                                                )
-                                            })
+                                                this.update_setting(
+                                                    |snapshot| snapshot.history_ttl_seconds = target_secs,
+                                                    move |client| client.set_history_ttl(target_secs),
+                                                    None, "设置保留时长失败", cx,
+                                                );
+                                            }),
+                                        )
                                     },
                                 )),
-                        ))
+                        ).with_priority(1))
                     }),
             )
     }

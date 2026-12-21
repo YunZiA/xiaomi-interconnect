@@ -1,0 +1,291 @@
+//! 被动升级的 Wi-Fi Direct 控制连接。入组守卫覆盖所有逻辑路由，路由撤销先于网络恢复。
+
+use super::routes::Routes;
+use crate::transport::p2p::{self, P2pPolicy};
+use crate::{
+    auth::d2d_cipher::DirectionalD2dKeys,
+    channel_rpc::{is_kcp_timeout, ChannelSocketConnection},
+    domain::peer::PeerIdentity,
+    driver_api::StopToken,
+    service_contract::inline::InlineBusinessRegistry,
+    util::clock::unix_ms,
+    wire::{
+        kcp::XiaomiKcpSession,
+        logical_channel::encode_logical_transport_packet,
+        netbus_frame::{
+            build_miconnect_physical_keep_alive_response, decode_miconnect_frame, phys_conn_frame,
+            upgrade_inner_frame, LogiConnRequestFrame, WifiP2pConfig,
+            TRANS_DATA_TYPE_LOGICAL_PAYLOAD, TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
+            TRANS_DATA_TYPE_LOGICAL_PROTOCOL, TRANS_DATA_TYPE_PHYSICAL_PROTOCOL,
+        },
+        trans_packet::{decode_trans_packet, encode_trans_packet},
+    },
+};
+use anyhow::Context;
+use std::{
+    net::SocketAddr,
+    sync::{atomic::AtomicBool, Arc},
+    time::{Duration, Instant},
+};
+
+/// 已在控制连接对端地址完成端口协商的数据连接。地址匹配本身不授予业务身份。
+pub struct P2pSocket {
+    pub connection: ChannelSocketConnection,
+    pub service_name: String,
+    pub peer: Option<PeerIdentity>,
+    /// 路由替换或关闭时置为 false，业务读取须同时检查运行代次。
+    pub route_alive: Arc<AtomicBool>,
+}
+
+/// 应用只决定服务准入、业务数据消费和独立数据流是否仍需要物理链路。
+pub trait P2pServices: Send + Sync + 'static {
+    fn accepts(&self, service: &str) -> bool;
+    fn serve_socket(&self, socket: P2pSocket) -> anyhow::Result<()>;
+    /// 主路由仅有物理心跳时，是否延长空闲期限。
+    fn renew_on_keepalive(&self, primary: &str) -> bool;
+    /// 主业务退出后仍有共享该网络的业务时，继续服务次级路由。
+    fn shared_link_active(&self, peer: Option<&PeerIdentity>, endpoint: SocketAddr) -> bool;
+}
+
+/// 单个运行代次的被动升级入口。克隆共享停止信号，每次 handoff 单独维护待交接请求。
+#[derive(Clone)]
+pub struct P2pClient {
+    pub(super) policy: Arc<P2pPolicy>,
+    pub(super) stop: StopToken,
+    pub(super) services: Arc<dyn P2pServices>,
+    pub(super) inline: InlineBusinessRegistry,
+}
+
+impl P2pClient {
+    pub fn new(
+        policy: Arc<P2pPolicy>,
+        stop: StopToken,
+        services: Arc<dyn P2pServices>,
+        inline: InlineBusinessRegistry,
+    ) -> Self {
+        Self {
+            policy,
+            stop,
+            services,
+            inline,
+        }
+    }
+
+    pub fn stop_token(&self) -> &StopToken {
+        &self.stop
+    }
+
+    pub fn policy(&self) -> &P2pPolicy {
+        &self.policy
+    }
+}
+
+pub(super) struct Upgrade {
+    pub client: P2pClient,
+    pub config: WifiP2pConfig,
+    pub local_id: u8,
+    pub peer_id: u8,
+    pub id: u32,
+    pub short_id: String,
+    pub name: String,
+    pub uid: String,
+    pub credential: Vec<u8>,
+    pub keys: DirectionalD2dKeys,
+    pub peer: Option<PeerIdentity>,
+    pub request: LogiConnRequestFrame,
+}
+
+impl Upgrade {
+    pub fn spawn(self) -> anyhow::Result<()> {
+        self.client.stop.check()?;
+        let endpoint = server_endpoint(&self.config)?;
+        anyhow::ensure!(
+            self.client.policy.p2p_upgrade_allowed(false),
+            "Wi-Fi Direct 升级不可用"
+        );
+        let id = self.id;
+        std::thread::Builder::new()
+            .name(format!("xiaomi-p2p-upg-{id}"))
+            .spawn(move || {
+                if let Err(error) = self.run(endpoint) {
+                    tracing::warn!(id, %error, "Wi-Fi Direct 升级会话终止");
+                }
+            })
+            .context("启动 Wi-Fi Direct 升级线程")?;
+        Ok(())
+    }
+
+    fn run(self, endpoint: SocketAddr) -> anyhow::Result<()> {
+        let policy = &self.client.policy;
+        let stop = &self.client.stop;
+        let association =
+            p2p::connect_to_phone_p2p_group(policy.driver(), &self.config, stop.clone())?;
+        let mut session =
+            p2p::connect_control_session(endpoint, 20, Duration::from_millis(250), || {
+                stop.check()
+            })?;
+        let capabilities = policy.wifi_capabilities(Some(false));
+        let hash = if self.uid.is_empty() {
+            String::new()
+        } else {
+            hex::encode_upper(crate::identity::profile::account_hash_for_uid(&self.uid))
+        };
+        session.send_message(&p2p::encode_physical_sync(&p2p::P2pPhysicalInfo {
+            device_id: &self.short_id,
+            device_name: &self.name,
+            device_type: 4,
+            account_hash: &hash,
+            wifi_capabilities: capabilities,
+            timestamp_ms: unix_ms(),
+        })?)?;
+        // 部分已复用的控制连接不再回复物理同步，保留原有的有限等待。
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            let Some(msg) = receive(&mut session, stop)? else {
+                continue;
+            };
+            let Ok(packet) = decode_trans_packet(&msg) else {
+                continue;
+            };
+            if packet.data_type == TRANS_DATA_TYPE_PHYSICAL_PROTOCOL {
+                anyhow::ensure!(
+                    physical(&mut session, packet.payload)?.is_some(),
+                    "对端在同步时断开"
+                );
+                break;
+            }
+        }
+        stop.check()?;
+        let intro = p2p::client_introduction(
+            &self.short_id,
+            &association.local_addr.to_string(),
+            self.config.channel,
+            capabilities,
+            &policy.local_wifi_info().mac_addr,
+        );
+        session.send_message(&encode_logical_transport_packet(
+            self.local_id,
+            0,
+            self.id,
+            &upgrade_inner_frame(intro),
+            Some(&self.keys),
+        )?)?;
+        self.serve(&mut session, endpoint)
+    }
+
+    fn serve(&self, session: &mut XiaomiKcpSession, endpoint: SocketAddr) -> anyhow::Result<()> {
+        const IDLE: Duration = Duration::from_secs(35);
+        let started = Instant::now();
+        let mut idle = started + IDLE;
+        let mut routes = Routes::new(self, endpoint);
+        // 引入确认可能与首个业务请求同帧抵达，也可能缺省。未收到时沿用 BLE 协商的对端地址。
+        let mut introduced = false;
+        let services = &self.client.services;
+        let shared = || services.shared_link_active(self.peer.as_ref(), endpoint);
+        while Instant::now() < idle && started.elapsed() < Duration::from_secs(30 * 60) {
+            self.client.stop.check()?;
+            if !routes.has_primary() && !shared() {
+                break;
+            }
+            if !introduced && started.elapsed() >= Duration::from_millis(1500) {
+                routes.open_primary(session)?;
+                introduced = true;
+            }
+            let Some(msg) = receive(session, &self.client.stop)? else {
+                continue;
+            };
+            let Ok(packet) = decode_trans_packet(&msg) else {
+                continue;
+            };
+            let active = match packet.data_type {
+                TRANS_DATA_TYPE_PHYSICAL_PROTOCOL => {
+                    let Some(heartbeat) = physical(session, packet.payload)? else {
+                        break;
+                    };
+                    heartbeat
+                        && (services.renew_on_keepalive(&self.request.service_name) || shared())
+                }
+                TRANS_DATA_TYPE_LOGICAL_PROTOCOL => {
+                    let Some(frame) = decode_miconnect_frame(packet.payload)
+                        .ok()
+                        .and_then(|mc| mc.frame_v0)
+                    else {
+                        continue;
+                    };
+                    let mut handled = false;
+                    for logical in frame.logi_conn_frames {
+                        if !routes.control(session, &logical)? {
+                            continue;
+                        }
+                        handled = true;
+                        if !routes.has_primary() && !shared() {
+                            return Ok(());
+                        }
+                        if !introduced && routes.has_primary() && logical.logi_conn_id == self.id {
+                            routes.open_primary(session)?;
+                            introduced = true;
+                        }
+                    }
+                    handled
+                }
+                kind @ (TRANS_DATA_TYPE_LOGICAL_PAYLOAD | TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2) => {
+                    routes.payload(session, kind, packet.payload)?
+                }
+                _ => false,
+            };
+            if active {
+                idle = Instant::now() + IDLE;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 在入组前验证端点，避免无效端口触发平台切网。
+pub fn server_endpoint(config: &WifiP2pConfig) -> anyhow::Result<SocketAddr> {
+    let server = config.kcp_server.as_ref().context("缺少 P2P KCP 端点")?;
+    let port = u16::try_from(server.port).context("P2P KCP 端口超出范围")?;
+    anyhow::ensure!(port != 0, "P2P KCP 端口为零");
+    Ok(SocketAddr::new(server.ip_addr.trim().parse()?, port))
+}
+
+fn receive(session: &mut XiaomiKcpSession, stop: &StopToken) -> anyhow::Result<Option<Vec<u8>>> {
+    stop.check()?;
+    let result = session.receive_message(Duration::from_millis(250));
+    stop.check()?;
+    match result {
+        Ok(msg) => Ok(Some(msg)),
+        Err(error) if is_kcp_timeout(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// None 表示对端断开，只有真实保活请求可按业务策略续期。
+pub(super) fn physical(
+    session: &mut XiaomiKcpSession,
+    payload: &[u8],
+) -> anyhow::Result<Option<bool>> {
+    let frame = decode_miconnect_frame(payload)
+        .ok()
+        .and_then(|mc| mc.frame_v0?.phys_conn_frame?.frame);
+    match frame {
+        Some(phys_conn_frame::Frame::DisconnectRequest(_)) => Ok(None),
+        Some(phys_conn_frame::Frame::SyncDeviceInfoResponse(response)) => {
+            anyhow::ensure!(
+                response.result_code == 0,
+                "对端拒绝 P2P 物理同步，状态码 {}",
+                response.result_code
+            );
+            Ok(Some(false))
+        }
+        Some(phys_conn_frame::Frame::KeepAliveRequest(request)) => {
+            let response = build_miconnect_physical_keep_alive_response(&request, unix_ms())?;
+            session.send_message(&encode_trans_packet(
+                TRANS_DATA_TYPE_PHYSICAL_PROTOCOL,
+                &response,
+            )?)?;
+            Ok(Some(true))
+        }
+        _ => Ok(Some(false)),
+    }
+}

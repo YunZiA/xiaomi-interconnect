@@ -215,16 +215,7 @@ impl OutboundClipboardHistory {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// 分配下一对 `(message_sequence, topic_sequence)`：剪贴板序列号按模 127 递增，
-    /// MessageCenter 主题序列号按模 16 递增。
-    pub fn next_sequences(&self) -> (u8, u8) {
-        let mut inner = self.lock_inner();
-        let result = (inner.next_sequence_id, inner.next_topic_sequence);
-        inner.next_sequence_id = (inner.next_sequence_id + 1) % 127;
-        inner.next_topic_sequence = (inner.next_topic_sequence + 1) % 16;
-        result
-    }
-
+    #[cfg(test)]
     pub fn record_text(&self, sequence_id: u8, text: &str) {
         let mut inner = self.lock_inner();
         // 会话标识由 (源设备 ID, 序列号) 组成，手机侧 2 分钟冲突窗口内不得保留同序列号的重复记录。
@@ -715,18 +706,9 @@ impl OutboundClipboardHistory {
 }
 
 impl ClipboardSessionSink for OutboundClipboardHistory {
-    fn next_sequences(&self) -> (u8, u8) {
-        OutboundClipboardHistory::next_sequences(self)
-    }
-    fn record_text(&self, sequence_id: u8, text: &str) {
-        OutboundClipboardHistory::record_text(self, sequence_id, text);
-    }
     fn prepare_text_for_command(&self, command_seq: u64, text: &str) -> anyhow::Result<Vec<u8>> {
         let (_, topic_sequence, message) = OutboundClipboardHistory::prepare_text_for_command(self, command_seq, text);
         build_universal_clipboard_sync_frame(topic_sequence, &message.to_message_data()?)
-    }
-    fn prepare_probe_text(&self, message_sequence: u8, topic_sequence: u8, text: &str) -> anyhow::Result<Vec<u8>> {
-        build_universal_clipboard_sync_frame(topic_sequence, &TopicMessage::new_text(message_sequence, text).to_message_data()?)
     }
     fn prepare_file_for_command(
         &self,
@@ -759,14 +741,6 @@ impl ClipboardSessionSink for OutboundClipboardHistory {
         }).collect();
         let (_, topic_sequence, message) = OutboundClipboardHistory::prepare_files_for_command(self, command_seq, files)?;
         build_universal_clipboard_sync_frame(topic_sequence, &message.to_message_data()?)
-    }
-    fn dispatch_topic(&self, topics: &interconnect_core::sdk::TopicRegistry, route: &interconnect_core::sdk::TopicRouteContext,
-        sync_frame: &[u8], active: &dyn Fn() -> bool) -> anyhow::Result<Option<ClipboardTopicAction>> {
-        super::topic_handler::dispatch_sync(topics, route, sync_frame, active)
-    }
-    fn dispatch_topic_record(&self, topics: &interconnect_core::sdk::TopicRegistry, route: &interconnect_core::sdk::TopicRouteContext,
-        record: interconnect_core::sdk::TopicEnvelope, active: &dyn Fn() -> bool) -> anyhow::Result<Option<ClipboardTopicAction>> {
-        super::topic_handler::dispatch_record(topics, route, record, active)
     }
     fn handle_channel_request(&self, bytes: &[u8]) -> anyhow::Result<Option<ChannelResponse>> {
         OutboundClipboardHistory::handle_channel_request(self, bytes)

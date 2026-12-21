@@ -1,0 +1,235 @@
+//! SDK 门面的稳定错误分类；诊断文本和底层错误链不属于错误码契约。
+
+use crate::{
+    driver_api::{
+        wifi_p2p::{P2pJoinError, P2pJoinResult},
+        GattRequestError, StopRequested,
+    },
+    domain::failure::{ChannelSendError, ChannelStreamCancelled, ClientAuthError, GattPeerDisconnected, RouteRequestError},
+};
+
+/// 可供宿主分支处理的稳定错误码；后续版本允许增加分类。
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SdkErrorCode {
+    InvalidArgument,
+    InvalidState,
+    NotFound,
+    ServiceUnavailable,
+    NotSupported,
+    AuthenticationFailed,
+    Disconnected,
+    Backpressure,
+    Timeout,
+    Cancelled,
+    Transport,
+    Internal,
+}
+
+impl SdkErrorCode {
+    /// 用于日志或跨语言接口的稳定字符串，不依赖枚举顺序与诊断文本。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidArgument => "invalid_argument",
+            Self::InvalidState => "invalid_state",
+            Self::NotFound => "not_found",
+            Self::ServiceUnavailable => "service_unavailable",
+            Self::NotSupported => "not_supported",
+            Self::AuthenticationFailed => "authentication_failed",
+            Self::Disconnected => "disconnected",
+            Self::Backpressure => "backpressure",
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+            Self::Transport => "transport",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct SdkError {
+    code: SdkErrorCode,
+    cause: anyhow::Error,
+}
+
+pub type SdkResult<T> = Result<T, SdkError>;
+
+impl SdkError {
+    pub fn code(&self) -> SdkErrorCode {
+        self.code
+    }
+
+    /// 保留源错误及上下文，允许诊断或取回类型化领域错误。
+    pub fn cause(&self) -> &anyhow::Error {
+        &self.cause
+    }
+
+    pub fn into_cause(self) -> anyhow::Error {
+        self.cause
+    }
+
+    pub(crate) fn new(code: SdkErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            cause: anyhow::Error::msg(message.into()),
+        }
+    }
+
+    pub(crate) fn at(code: SdkErrorCode, cause: anyhow::Error) -> Self {
+        Self {
+            code: Self::classify(&cause).unwrap_or(code),
+            cause,
+        }
+    }
+
+    pub(crate) fn classify(cause: &anyhow::Error) -> Option<SdkErrorCode> {
+        use SdkErrorCode::*;
+        if let Some(error) = cause.downcast_ref::<Self>() {
+            return Some(error.code());
+        }
+        if cause.downcast_ref::<StopRequested>().is_some() || cause.downcast_ref::<ChannelStreamCancelled>().is_some() {
+            return Some(Cancelled);
+        }
+        if cause.downcast_ref::<GattPeerDisconnected>().is_some() {
+            return Some(Disconnected);
+        }
+        if let Some(error) = cause.downcast_ref::<ChannelSendError>() {
+            return Some(error.code());
+        }
+        if let Some(error) = cause.downcast_ref::<RouteRequestError>() {
+            return Some(match error {
+                RouteRequestError::Inactive => Disconnected,
+                RouteRequestError::ServiceUnavailable => ServiceUnavailable,
+                RouteRequestError::Unauthenticated => AuthenticationFailed,
+                RouteRequestError::NotReady => InvalidState,
+                RouteRequestError::AlreadyOpen => InvalidState,
+                RouteRequestError::QueueFull => Backpressure,
+            });
+        }
+        if cause.downcast_ref::<ClientAuthError>().is_some() {
+            return Some(AuthenticationFailed);
+        }
+        if let Some(error) = cause.downcast_ref::<GattRequestError>() {
+            return Some(match error {
+                GattRequestError::NotSupported => NotSupported,
+                GattRequestError::InvalidOffset => InvalidArgument,
+                GattRequestError::Disconnected => Disconnected,
+                GattRequestError::Failed => Transport,
+            });
+        }
+        if let Some(error) = cause.downcast_ref::<P2pJoinError>() {
+            return Some(match error.result {
+                P2pJoinResult::ScanMiss => NotFound,
+                P2pJoinResult::AuthFailed => AuthenticationFailed,
+                P2pJoinResult::ConnectTimeout => Timeout,
+                P2pJoinResult::Aborted => Cancelled,
+                _ => Transport,
+            });
+        }
+        if let Some(error) = cause.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind;
+            return Some(match error.kind() {
+                ErrorKind::TimedOut => Timeout,
+                ErrorKind::NotConnected | ErrorKind::BrokenPipe | ErrorKind::ConnectionReset => {
+                    Disconnected
+                }
+                ErrorKind::InvalidInput => InvalidArgument,
+                ErrorKind::Unsupported => NotSupported,
+                _ => Transport,
+            });
+        }
+        None
+    }
+}
+
+impl std::fmt::Display for SdkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.cause.fmt(f)
+    }
+}
+
+impl std::error::Error for SdkError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.cause.as_ref())
+    }
+}
+
+impl From<anyhow::Error> for SdkError {
+    fn from(cause: anyhow::Error) -> Self {
+        Self::at(SdkErrorCode::Internal, cause)
+    }
+}
+
+impl ChannelSendError {
+    /// 不改变发送失败时返还原始载荷的契约。
+    pub fn code(&self) -> SdkErrorCode {
+        match self {
+            Self::Closed(_) => SdkErrorCode::Disconnected,
+            Self::Backpressure(_) => SdkErrorCode::Backpressure,
+        }
+    }
+}
+
+macro_rules! from_domain {
+    ($($ty:ty),* $(,)?) => { $(
+        impl From<$ty> for SdkError {
+            fn from(error: $ty) -> Self { Self::from(anyhow::Error::new(error)) }
+        }
+    )* };
+}
+from_domain!(
+    ChannelSendError,
+    ChannelStreamCancelled,
+    ClientAuthError,
+    GattPeerDisconnected,
+    GattRequestError,
+    P2pJoinError,
+    std::io::Error
+);
+
+/// 门面入口的前置条件不使用诊断字符串进行错误分类。
+macro_rules! sdk_require {
+    ($condition:expr, $code:ident, $message:expr $(,)?) => {
+        if !$condition {
+            return Err($crate::errors::SdkError::new(
+                $crate::errors::SdkErrorCode::$code,
+                $message,
+            ));
+        }
+    };
+}
+pub(crate) use sdk_require;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_errors_keep_code_and_original_payload() {
+        let root = ChannelSendError::Backpressure(vec![1, 2, 3]);
+        let error = SdkError::from(anyhow::Error::new(root).context("发送失败"));
+        assert_eq!(error.code().as_str(), "backpressure");
+        assert_eq!(
+            error
+                .into_cause()
+                .downcast::<ChannelSendError>()
+                .unwrap()
+                .into_payload(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            SdkError::from(GattRequestError::Disconnected).code(),
+            SdkErrorCode::Disconnected
+        );
+        assert_eq!(
+            SdkError::from(ClientAuthError::EncodeBootstrap).code(),
+            SdkErrorCode::AuthenticationFailed
+        );
+        assert_eq!(
+            SdkError::from(P2pJoinError::new(P2pJoinResult::ConnectTimeout, "超时")).code(),
+            SdkErrorCode::Timeout
+        );
+        assert_eq!(SdkError::from(anyhow::Error::new(ChannelStreamCancelled).context("传输已取消")).code(), SdkErrorCode::Cancelled);
+        assert_eq!(SdkError::from(anyhow::Error::new(GattPeerDisconnected).context("对端关闭")).code(), SdkErrorCode::Disconnected);
+    }
+}

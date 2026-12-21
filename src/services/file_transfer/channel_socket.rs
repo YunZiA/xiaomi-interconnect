@@ -1,4 +1,4 @@
-//! MiShare 已协商的 Socket-Proxy 入站控制和数据传输。通道通用握手由 continuity 负责。
+//! MiShare 已协商的 Socket-Proxy 入站控制和数据传输。通道通用握手由 SDK 负责。
 use super::channel_inbound::*;
 use super::channel_wire::parse_mishare_packet_file_metadata;
 use super::FileTransferEngine;
@@ -33,18 +33,16 @@ fn inbound_stream_complete(expected: usize, received: usize) -> bool {
 }
 
 pub(crate) fn serve_mishare_socket(
-    connection: ChannelSocketConnection,
+    socket: P2pSocket,
     transfer: Arc<FileTransferEngine>,
     stop: StopToken,
 ) -> anyhow::Result<()> {
-    let ChannelSocketConnection {
+    let interconnect_core::sdk::protocol::channel_rpc::ChannelSocketConnection {
         mut session,
         server_channel_id,
         transport_key,
-        route_alive,
-        ..
-    } = connection;
-    let stream = EncryptedChannelStream::new(&mut session, transport_key).with_transport_liveness(stop, route_alive);
+    } = socket.connection;
+    let stream = EncryptedChannelStream::new(&mut session, transport_key).with_transport_liveness(stop, socket.route_alive);
     // 没有完整证书证明的历史独立互传入口只能人工确认。
     serve_mishare_stream(stream, server_channel_id, transfer, None)
 }

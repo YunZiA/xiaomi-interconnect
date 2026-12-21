@@ -1,5 +1,6 @@
 //! 远程手机文件管理视图（紧凑顶栏、分段分类筛选、虚拟化目录列表与拖拽上传）。
 
+use crate::gpui_app::components::tokens::{FONT_CAPTION, FONT_CAPTION_COMPACT, FONT_MD, RADIUS_CARD_LG};
 use std::sync::Arc;
 
 use gpui::{
@@ -15,7 +16,7 @@ use crate::gpui_app::components::{
     ButtonSize, ButtonVariant, HEADER_HEIGHT_PX, SegmentedOption, SegmentedSize,
     WIN_CONTROLS_SAFE_RIGHT_PX, WindowDragExt, render_popover_menu_row, ui_button,
     ui_empty_state_card, ui_grouped_card, ui_icon_button, ui_popover_backdrop,
-    ui_popover_surface, ui_segmented_control,
+    ui_popover_surface, ui_segmented_control, ui_search_box, SearchBoxSize, ui_scope_button,
 };
 use crate::gpui_app::store::Confirmable;
 use crate::gpui_app::store::{ConfirmGuard, ViewServices};
@@ -324,12 +325,15 @@ impl RemoteFilesView {
             })
             .unwrap_or_else(|| "选择手机设备".to_string());
 
-        let is_authorized = active_state.as_ref().is_some_and(|s| {
-            s.samba_info.is_some()
-                || s.auth_status == "authorized"
-                || s.indexed_file_count > 0
-                || !s.storage_info.is_empty()
-        });
+        let smb_ready = active_state
+            .as_ref()
+            .is_some_and(|s| s.samba_info.is_some() || s.auth_status == "authorized");
+        let is_connecting = active_state
+            .as_ref()
+            .is_some_and(|s| s.auth_status == "connecting");
+        let has_indexed_files = active_state
+            .as_ref()
+            .is_some_and(|s| s.indexed_file_count > 0);
 
         let storage_summary = active_state
             .as_ref()
@@ -405,46 +409,19 @@ impl RemoteFilesView {
                                 )
                             })
                             .child(
-                                div()
-                                    .id("rf-device-scope-btn")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(px(8.0))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(palette.surface_hover))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                ui_scope_button("rf-device-scope-btn", selected_dev_name, 160.0, false, palette,
+                                    cx.listener(|this, _, _, cx| {
                                         this.remote_file_device_menu_open =
                                             !this.remote_file_device_menu_open;
                                         cx.notify();
-                                    }))
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .max_w(px(160.0))
-                                            .truncate()
-                                            .text_size(px(15.0))
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(palette.text_primary)
-                                            .child(selected_dev_name),
-                                    )
-                                    .child(
-                                        svg()
-                                            .path("icons/chevron_down.svg")
-                                            .size(px(13.5))
-                                            .flex_shrink_0()
-                                            .text_color(palette.text_secondary),
-                                    ),
+                                    }),
+                                ),
                             )
                             .when_some(storage_summary, |row, summary| {
                                 row.child(
                                     div()
                                         .whitespace_nowrap()
-                                        .text_size(px(11.5))
+                                        .text_size(px(FONT_CAPTION_COMPACT))
                                         .text_color(palette.text_muted)
                                         .child(summary),
                                 )
@@ -456,42 +433,25 @@ impl RemoteFilesView {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
                             .child(
-                                div()
+                                ui_search_box(self.remote_file_search_input.clone(), SearchBoxSize::Compact, palette)
                                     .w(px(168.0))
-                                    .h(px(28.0))
-                                    .px_2p5()
-                                    .rounded(px(7.0))
-                                    .bg(palette.input_bg)
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        svg()
-                                            .path("icons/search.svg")
-                                            .size(px(13.0))
-                                            .flex_shrink_0()
-                                            .text_color(palette.text_muted),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(px(12.5))
-                                            .text_color(palette.text_primary)
-                                            .child(self.remote_file_search_input.clone()),
-                                    ),
                             )
-                            .when(!is_authorized, |row| {
+                            .when(!smb_ready, |row| {
                                 row.child(
                                     ui_button(
                                         "rf-connect-auth-btn",
-                                        "连接",
+                                        if is_connecting {
+                                            "连接中"
+                                        } else {
+                                            "连接"
+                                        },
                                         ButtonVariant::AccentTint,
                                         ButtonSize::Sm,
                                         palette,
                                     )
+                                    .when(is_connecting, |button| button.opacity(0.82))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.connect_remote_file_device(
                                             dev_id_for_connect.clone(),
@@ -504,7 +464,7 @@ impl RemoteFilesView {
                                 ui_button(
                                     "rf-mount-open-btn",
                                     "挂载",
-                                    ButtonVariant::Subtle,
+                                    ButtonVariant::Ghost,
                                     ButtonSize::Sm,
                                     palette,
                                 )
@@ -515,7 +475,7 @@ impl RemoteFilesView {
                             .child(
                                 ui_icon_button(
                                     "rf-circle-upload-btn",
-                                    "icons/plus.svg",
+                                    "icons/upload.svg",
                                     palette.text_secondary,
                                     palette,
                                 )
@@ -690,7 +650,7 @@ impl RemoteFilesView {
                                                                         },
                                                                     ))
                                                             })
-                                                            .text_size(px(12.0))
+                                                            .text_size(px(FONT_CAPTION))
                                                             .font_weight(if is_last {
                                                                 gpui::FontWeight::SEMIBOLD
                                                             } else {
@@ -757,7 +717,7 @@ impl RemoteFilesView {
                                     .is_some_and(|s| s.auth_status == "connecting")
                                 {
                                     "正在连接手机文件服务并同步目录索引…".to_string()
-                                } else if is_authorized {
+                                } else if smb_ready || has_indexed_files {
                                     "可将本机文件直接拖拽到此处上传".to_string()
                                 } else {
                                     "请点击右上角「连接」读取手机文件".to_string()
@@ -809,7 +769,7 @@ impl RemoteFilesView {
                             .left(outer_px)
                             .w(px(230.0))
                             .p_2p5()
-                            .rounded(px(14.0))
+                            .rounded(px(RADIUS_CARD_LG))
                                 .gap_1()
                                 .children(pill_devices.into_iter().enumerate().map(
                                     |(idx, (did, dname))| {
@@ -917,7 +877,7 @@ impl RemoteFilesView {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(13.5))
+                                .text_size(px(FONT_MD))
                                 .font_weight(if is_dir {
                                     gpui::FontWeight::SEMIBOLD
                                 } else {
@@ -938,7 +898,7 @@ impl RemoteFilesView {
                             div()
                                 .max_w(px(180.0))
                                 .pr_1p5()
-                                .text_size(px(12.0))
+                                .text_size(px(FONT_CAPTION))
                                 .text_color(palette.text_muted)
                                 .truncate()
                                 .child(meta_text),

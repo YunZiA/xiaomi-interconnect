@@ -63,7 +63,10 @@ impl AppIconCache {
             return cached;
         }
         {
-            let mut lookups = self.lookups.lock().unwrap();
+            // 活跃工作线程计数不可无条件重置；调度状态受损时仅使用磁盘缓存。
+            let Ok(mut lookups) = crate::host::lock_policy::lock_required(&self.lookups, "应用图标调度") else {
+                return cached;
+            };
             let now = Instant::now();
             if lookups.active >= MAX_WORKERS
                 || lookups
@@ -95,7 +98,9 @@ impl AppIconCache {
     }
 
     fn finish_lookup(&self, package: &str, success: bool) {
-        let mut lookups = self.lookups.lock().unwrap();
+        let Ok(mut lookups) = crate::host::lock_policy::lock_required(&self.lookups, "应用图标调度") else {
+            return;
+        };
         lookups.active = lookups.active.saturating_sub(1);
         if success {
             lookups.pending.remove(package);

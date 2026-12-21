@@ -9,6 +9,7 @@ use crate::continuity::identity::bootstrap_epoch::BootstrapEpoch;
 use crate::continuity::sdk::{host_adapter::HostAdapter, identity_provider::IdentityProvider};
 use crate::runtime::sync_state::XIAOMI_ACCOUNT_SID;
 use anyhow::Context;
+use crate::host::lock_policy::lock_required;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -16,11 +17,32 @@ use std::sync::Mutex;
 
 /// 状态归属于单个 `Runtime` 实例，不依赖进程级全局查找。
 pub(super) struct AccountState {
+    db: Arc<crate::host::storage::Database>,
+    vault: crate::host::credential_vault::CredentialVault<crate::host::credential_vault::SystemSecretStore>,
     pub(super) same_account_hash: Mutex<Option<[u8; 2]>>,
     pub(super) credential: Arc<Mutex<Option<ServiceToken>>>,
     pub(super) credential_update: Mutex<()>,
     pub(super) bootstrap_epoch: Arc<BootstrapEpoch>,
     pub(super) session_generation: AtomicU64,
+}
+
+impl AccountState {
+    pub(super) fn new(
+        config: &crate::host::config::AppConfig,
+        db: Arc<crate::host::storage::Database>,
+        credential: Arc<Mutex<Option<ServiceToken>>>,
+    ) -> Self {
+        Self {
+            db, vault: crate::host::credential_vault::system_vault(&config.device_id, &config.data_dir),
+            same_account_hash: Default::default(), credential, credential_update: Default::default(),
+            bootstrap_epoch: Default::default(), session_generation: Default::default(),
+        }
+    }
+
+    fn current_credential(&self) -> Option<ServiceToken> {
+        if self.credential_update.is_poisoned() { return None; }
+        self.credential.lock().ok()?.clone()
+    }
 }
 
 pub(super) fn validate_credential(token: &ServiceToken) -> anyhow::Result<()> {
@@ -44,9 +66,9 @@ impl Runtime {
     ) -> anyhow::Result<()> {
         let app = self;
         validate_credential(&token)?;
-        crate::host::credential_vault::system_vault(&app.config.device_id)
-            .save(&app.history.db, &token)?;
-        *app.account.credential.lock().unwrap() = Some(token);
+        drop(lock_required(&app.account.credential, "账号授权凭据")?);
+        app.account.vault.save(&app.account.db, &token)?;
+        *lock_required(&app.account.credential, "账号授权凭据")? = Some(token);
         Ok(())
     }
 
@@ -56,7 +78,7 @@ impl Runtime {
         persist: bool,
     ) -> anyhow::Result<()> {
         let app = self;
-        let _credential_update = app.account.credential_update.lock().unwrap();
+        let _credential_update = lock_required(&app.account.credential_update, "账号更新事务")?;
         self.install_credential_locked(token, persist)
     }
 
@@ -70,18 +92,16 @@ impl Runtime {
             anyhow::bail!("runtime is closed");
         }
         validate_credential(&token)?;
+        // 在持久化前确认关键内存状态仍可访问，不使用中断事务留下的凭据。
+        drop(lock_required(&app.account.credential, "账号授权凭据")?);
+        drop(lock_required(&app.account.same_account_hash, "账号发现状态")?);
 
         if persist {
-            crate::host::credential_vault::system_vault(&app.config.device_id)
-                .save(&app.history.db, &token)?;
+            app.account.vault.save(&app.account.db, &token)?;
         }
 
         // 重复加载当前凭据不能重启身份引导或替换仍然有效的认证会话。
-        let credential_changed = app
-            .account
-            .credential
-            .lock()
-            .unwrap()
+        let credential_changed = lock_required(&app.account.credential, "账号授权凭据")?
             .as_ref()
             .is_none_or(|current| !credentials_match(current, &token));
         if !credential_changed {
@@ -89,11 +109,7 @@ impl Runtime {
         }
         app.account.bootstrap_epoch.invalidate();
 
-        let previous_user = app
-            .account
-            .credential
-            .lock()
-            .unwrap()
+        let previous_user = lock_required(&app.account.credential, "账号授权凭据")?
             .as_ref()
             .map(|c| c.user_id.clone());
         let cache_owner = app.account_cache_owner();
@@ -101,7 +117,7 @@ impl Runtime {
             app.account
                 .session_generation
                 .fetch_add(1, Ordering::AcqRel);
-            crate::services::notify_trans::mipush_cloud::deactivate_account_session();
+            crate::services::notify_trans::mipush_cloud::deactivate_account_session(&app.plugin_host.notify_trans.cloud);
             self.stop_unified_service();
             self.clear_account_session(uid);
         } else if previous_user.is_none() && cache_owner.as_deref() != Some(token.user_id.as_str())
@@ -112,27 +128,29 @@ impl Runtime {
 
         // 若切换为真正不同的账号凭据，旧账号名下的全部路由均随之失效；
         // 必须先停止服务再发布新凭据，防止旧的已认证路由被误判为新账号可用。
-        if app.account.credential.lock().unwrap().is_some() {
+        if lock_required(&app.account.credential, "账号授权凭据")?.is_some() {
             self.stop_xiaomi_inbound_service();
         }
 
-        *app.account.same_account_hash.lock().unwrap() = None;
-        *app.account.credential.lock().unwrap() = Some(token.clone());
-        app.sdk_host.replace_account(Some(&token.user_id));
+        *lock_required(&app.account.same_account_hash, "账号发现状态")? = None;
+        app.sdk_host.replace_account(Some(&token.user_id))?;
+        *lock_required(&app.account.credential, "账号授权凭据")? = Some(token.clone());
         app.engine.notify_host_changed()?;
         if let Err(error) = app.write_account_cache_owner(&token.user_id) {
             tracing::warn!(%error, "未能记录账号缓存所有者，下次登录将重新建立缓存");
         }
         crate::services::notify_trans::mipush_cloud::activate_account_session(
+            &app.plugin_host.notify_trans.cloud,
             &app.config.data_dir,
             &token.user_id,
             &app.plugin_host.notify_trans,
         );
-        app.transport.client.lock().unwrap().mark_account_ready();
+        app.transport.client.mark_account_ready();
         self.schedule_identity_bootstrap()?;
         if let Err(error) = self.ensure_realtime_service() {
             tracing::warn!(%error, "身份引导期间 SDK 发现服务启动失败");
         }
+        self.notify_ui_changed();
         Ok(())
     }
 
@@ -144,8 +162,6 @@ impl Runtime {
         let generation = ticket.generation();
         self.transport
             .client
-            .lock()
-            .unwrap()
             .mark_identity_bootstrapping(BootstrapStage::LoadingLocalIdentity);
 
         let data_dir = self.config.data_dir.clone();
@@ -176,8 +192,6 @@ impl Runtime {
         }
         app.transport
             .client
-            .lock()
-            .unwrap()
             .mark_identity_bootstrapping(stage);
     }
 
@@ -187,7 +201,10 @@ impl Runtime {
         result: anyhow::Result<crate::continuity::identity::bootstrap::BootstrapResult>,
     ) {
         let app = self;
-        let _credential_update = app.account.credential_update.lock().unwrap();
+        let _credential_update = match lock_required(&app.account.credential_update, "账号更新事务") {
+            Ok(guard) => guard,
+            Err(error) => { self.engine.request_stop(); self.set_last_error(error.to_string()); return; }
+        };
         if self.is_closed()
             || !app.account.bootstrap_epoch.is_current(generation)
         {
@@ -206,24 +223,31 @@ impl Runtime {
                         let reason = format!("Xiaomi identity bootstrap failed: {details}");
                         app.transport
                             .client
-                            .lock()
-                            .unwrap()
                             .mark_identity_failed(reason.clone());
-                        *app.last_error.lock().unwrap() = Some(reason);
+                        self.set_last_error(reason);
                         return;
                     }
                 }
                 let short_id = crate::continuity::identity::profile::LinuxDeviceProfile::load_or_create(
                     &crate::continuity::identity::bootstrap::BootstrapPaths::for_data_dir(&self.config.data_dir).profile,
-                    &crate::continuity::identity::profile::LinuxHardwareDescriptor::from(crate::host::device_descriptor::hardware_identity_strings()),
+                    &crate::continuity::identity::profile::HardwareDescriptor::from(crate::host::device_descriptor::hardware_identity_strings()),
                 ).ok().and_then(|profile| crate::continuity::netbus::peer::ShortDeviceId::from_hex(&profile.device_id_short_hex()));
-                app.sdk_host.identity_ready(short_id);
+                if let Err(error) = app.sdk_host.identity_ready(short_id) {
+                    self.engine.request_stop();
+                    self.set_last_error(error.to_string());
+                    return;
+                }
                 if let Err(error) = app.engine.notify_host_changed() {
                     tracing::warn!(%error, "SDK 身份快照刷新失败");
                 }
-                *app.account.same_account_hash.lock().unwrap() = Some(result.account_hash);
+                if let Ok(mut hash) = lock_required(&app.account.same_account_hash, "账号发现状态") {
+                    *hash = Some(result.account_hash);
+                } else {
+                    self.engine.request_stop();
+                    return;
+                }
                 app.refresh_ble_device_advertisement();
-                app.transport.client.lock().unwrap().mark_identity_ready();
+                app.transport.client.mark_identity_ready();
                 *app.last_error.lock().unwrap() = None;
                 // 运行时启动时异步小米身份引导尚未完成；一旦身份可用即在此直接拉起实时服务，
                 // 无需等待 UI 快照轮询或用户再次切换同步开关。
@@ -237,8 +261,6 @@ impl Runtime {
                 let reason = "Xiaomi identity bootstrap completed without an enrolled certificate";
                 app.transport
                     .client
-                    .lock()
-                    .unwrap()
                     .mark_identity_failed(reason);
                 *app.last_error.lock().unwrap() = Some(reason.into());
             }
@@ -250,17 +272,19 @@ impl Runtime {
                 let reason = format!("Xiaomi identity bootstrap failed: {details}");
                 app.transport
                     .client
-                    .lock()
-                    .unwrap()
                     .mark_identity_failed(reason.clone());
                 *app.last_error.lock().unwrap() = Some(reason);
             }
         }
+        self.notify_ui_changed();
     }
 
     pub(crate) fn load_credential(self: &Arc<Self>) -> i32 {
         let app = self;
-        let _credential_update = app.account.credential_update.lock().unwrap();
+        let _credential_update = match lock_required(&app.account.credential_update, "账号更新事务") {
+            Ok(guard) => guard,
+            Err(error) => { self.engine.request_stop(); self.set_last_error(error.to_string()); return -1; }
+        };
         if self.is_closed() {
             return -1;
         }
@@ -268,8 +292,7 @@ impl Runtime {
         if self.is_logged_in() == 1 {
             return 1;
         }
-        let loaded = crate::host::credential_vault::system_vault(&app.config.device_id)
-            .load(&app.history.db);
+        let loaded = app.account.vault.load(&app.account.db);
         match loaded {
             Ok(Some(token)) => match self.install_credential_locked(token, false) {
                 Ok(()) => 1,
@@ -287,14 +310,14 @@ impl Runtime {
     }
 
     pub(crate) fn is_logged_in(self: &Arc<Self>) -> i32 {
-        match self.account.credential.lock().unwrap().as_ref() {
+        match self.current_credential().as_ref() {
             Some(token) if token.sid == XIAOMI_ACCOUNT_SID && token.service_token != "EXPIRED" => 1,
             _ => 0,
         }
     }
 
     pub(crate) fn current_credential(&self) -> Option<ServiceToken> {
-        self.account.credential.lock().unwrap().clone()
+        self.account.current_credential()
     }
 
     pub(crate) fn account_session_generation(&self) -> u64 {
@@ -316,7 +339,7 @@ impl Runtime {
         generation: u64,
         write: impl FnOnce(),
     ) -> bool {
-        let _update = self.account.credential_update.lock().unwrap();
+        let Ok(_update) = lock_required(&self.account.credential_update, "账号更新事务") else { return false; };
         if self.account_session_generation() == generation
             && self
                 .current_credential()
@@ -341,7 +364,7 @@ impl Runtime {
     }
 
     fn clear_account_session(&self, user_id: &str) {
-        crate::services::notify_trans::mipush_cloud::clear_account_session(&self.config.data_dir);
+        crate::services::notify_trans::mipush_cloud::clear_account_session(&self.plugin_host.notify_trans.cloud, &self.config.data_dir);
         self.plugin_host.notify_trans.clear_account_peers();
         self.transport.ble_learned_d2d.lock().unwrap().clear();
         self.plugin_host.remote_file.clear_account_state();
@@ -358,17 +381,26 @@ impl Runtime {
     /// 设备身份 (keys) 保留, 下次登录复用同一设备, 避免重复注册。
     pub(crate) fn logout(self: &Arc<Self>) -> i32 {
         let app = self;
-        let _credential_update = app.account.credential_update.lock().unwrap();
+        // 退出只撤销与清除资源，即使事务门禁中毒仍等待并执行清理；不读取损坏的凭据。
+        let _credential_update = app.account.credential_update.lock();
         // 使旧登录会话及其身份引导结果失效，避免退登后重新安装凭证。
         app.account.bootstrap_epoch.invalidate();
         app.account
             .session_generation
             .fetch_add(1, Ordering::AcqRel);
-        crate::services::notify_trans::mipush_cloud::deactivate_account_session();
+        crate::services::notify_trans::mipush_cloud::deactivate_account_session(&app.plugin_host.notify_trans.cloud);
         self.stop_unified_service();
-        *app.account.same_account_hash.lock().unwrap() = None;
-        let old_credential = app.account.credential.lock().unwrap().take();
-        app.sdk_host.replace_account(None);
+        match app.account.same_account_hash.lock() {
+            Ok(mut hash) => *hash = None,
+            Err(mut poisoned) => **poisoned.get_mut() = None,
+        }
+        let old_credential = match app.account.credential.lock() {
+            Ok(mut current) => current.take(),
+            Err(mut poisoned) => { poisoned.get_mut().take(); None }
+        };
+        if let Err(error) = app.sdk_host.replace_account(None) {
+            tracing::warn!(%error, "宿主身份状态已隔离，继续清除账号资源");
+        }
         if let Err(error) = app.engine.notify_host_changed() {
             tracing::warn!(%error, "SDK 退登身份快照刷新失败");
         }
@@ -376,9 +408,9 @@ impl Runtime {
             .map(|old| old.user_id)
             .or_else(|| self.account_cache_owner());
         self.clear_account_session(owner.as_deref().unwrap_or(""));
-        app.transport.client.lock().unwrap().mark_logged_out();
-        match crate::host::credential_vault::system_vault(&app.config.device_id)
-            .clear(&app.history.db)
+        app.transport.client.mark_logged_out();
+        self.notify_ui_changed();
+        match app.account.vault.clear(&app.account.db)
         {
             Ok(()) => {
                 *app.last_error.lock().unwrap() = None;

@@ -83,7 +83,7 @@ impl RequestEntropy {
     pub fn random() -> Self {
         let mut nonce = [0u8; 12];
         rand::rng().fill_bytes(&mut nonce[..8]);
-        let minute = (chrono::Utc::now().timestamp() / 60) as u32;
+        let minute = (crate::util::clock::unix_seconds() / 60) as u32;
         nonce[8..].copy_from_slice(&minute.to_be_bytes());
 
         let mut iv = [0u8; 12];

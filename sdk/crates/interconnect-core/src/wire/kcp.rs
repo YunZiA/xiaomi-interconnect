@@ -644,14 +644,14 @@ fn wait_udp_readable(socket: &UdpSocket, timeout: Duration) {
 #[cfg(windows)]
 fn wait_udp_readable(socket: &UdpSocket, timeout: Duration) {
     use std::os::windows::io::AsRawSocket;
-    use windows::Win32::Networking::WinSock::{
-        WSAPoll, POLLIN, SOCKET, WSAPOLLFD, WSAPOLL_EVENT_FLAGS,
+    use windows_sys::Win32::Networking::WinSock::{
+        WSAPoll, POLLIN, WSAPOLLFD,
     };
     let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
     let mut pfd = WSAPOLLFD {
-        fd: SOCKET(socket.as_raw_socket() as usize),
+        fd: socket.as_raw_socket() as usize,
         events: POLLIN,
-        revents: WSAPOLL_EVENT_FLAGS::default(),
+        revents: 0,
     };
     // SAFETY: `pfd` 为栈上有效的单个 `WSAPOLLFD` 结构体，`socket` 在本次调用期间保持借用有效。
     unsafe {

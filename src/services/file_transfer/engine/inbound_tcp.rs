@@ -28,22 +28,31 @@ impl FileTransferEngine {
     pub async fn start_tcp_listener(
         self: Arc<Self>,
         bind_addr: std::net::SocketAddr,
-    ) -> Result<u16> {
+        stop: interconnect_core::driver_api::StopToken,
+    ) -> Result<tokio::task::JoinHandle<()>> {
         let listener = tokio::net::TcpListener::bind(bind_addr)
             .await
             .context("Failed to bind MiShare TCP listener")?;
+        stop.check()?;
         let local_addr = listener.local_addr()?;
         let local_port = local_addr.port();
         info!(port = local_port, "MiShare high-speed TCP transfer listener active");
 
-        tokio::spawn(async move {
+        Ok(tokio::spawn(async move {
             loop {
-                match listener.accept().await {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    accepted = listener.accept() => accepted,
+                };
+                match accepted {
                     Ok((mut stream, peer_addr)) => {
+                        if stop.is_stopped() { break; }
                         debug!(%peer_addr, "Accepted inbound MiShare TCP connection");
                         let engine = Arc::clone(&self);
+                        let stop = stop.clone();
                         tokio::spawn(async move {
-                            if let Err(err) = engine.handle_inbound_stream(&mut stream, peer_addr).await {
+                            if let Err(err) = engine.handle_inbound_stream(&mut stream, peer_addr, &stop).await {
                                 warn!(%peer_addr, ?err, "Inbound MiShare transfer stream terminated with error");
                             }
                         });
@@ -54,35 +63,43 @@ impl FileTransferEngine {
                     }
                 }
             }
-        });
-
-        Ok(local_port)
+        }))
     }
 
     pub(super) async fn handle_inbound_stream(
         &self,
         stream: &mut tokio::net::TcpStream,
         peer_addr: std::net::SocketAddr,
+        stop: &interconnect_core::driver_api::StopToken,
     ) -> Result<()> {
+        stop.check()?;
         if !self.is_inbound_enabled() {
             debug!(%peer_addr, "Rejecting inbound MiShare TCP stream while cross-device flow is disabled");
             return Ok(());
         }
         let mut peek_buf = [0u8; 4];
-        let n = stream.peek(&mut peek_buf).await.unwrap_or(0);
+        let n = tokio::select! {
+            _ = stop.cancelled() => return Ok(()),
+            result = stream.peek(&mut peek_buf) => result.unwrap_or(0),
+        };
         if n >= 4
             && peek_buf[0] as usize == super::protocol::EXPRESS_SOCKET_HEADER_LEN
             && (u16::from_be_bytes([peek_buf[2], peek_buf[3]]) == super::protocol::EXPRESS_SOCKET_MAGIC
                 || u16::from_le_bytes([peek_buf[2], peek_buf[3]]) == super::protocol::EXPRESS_SOCKET_MAGIC)
         {
-            return self.handle_inbound_express_stream(stream, peer_addr, None).await;
+            stop.check()?;
+            return self.handle_inbound_express_stream(stream, peer_addr, None, stop).await;
         }
         if n >= 4 && (&peek_buf == b"GET " || &peek_buf == b"POST") {
-            return self.handle_inbound_pc_http_request(stream, peer_addr).await;
+            stop.check()?;
+            return self.handle_inbound_pc_http_request(stream, peer_addr, stop).await;
         }
 
         // 1. 读取首条消息：应为 FileTransferMetaRequest
-        let (msg_type, payload) = super::protocol::read_framed_message(stream).await?;
+        let (msg_type, payload) = tokio::select! {
+            _ = stop.cancelled() => return Ok(()),
+            result = super::protocol::read_framed_message(stream) => result?,
+        };
         if msg_type != super::protocol::MSG_TYPE_META_REQUEST {
             bail!("Expected FileTransferMetaRequest, got msg_type={msg_type}");
         }
@@ -96,7 +113,7 @@ impl FileTransferEngine {
             &file_name,
             file_size,
             &peer_addr.ip().to_string(),
-            || tcp_confirmation_alive(stream),
+            || !stop.is_stopped() && tcp_confirmation_alive(stream),
         );
         if !accepted {
             let resp = FileTransferMetaResponse {
@@ -114,6 +131,7 @@ impl FileTransferEngine {
             .await?;
             return Ok(());
         }
+        stop.check()?;
         crate::host::notify::mishare_receiving(&file_name, &size_str, Some(&peer_addr.to_string()));
 
         let resp = self.accept_inbound(meta)?;
@@ -121,7 +139,11 @@ impl FileTransferEngine {
         super::protocol::write_framed_message(stream, super::protocol::MSG_TYPE_META_RESPONSE, &resp_bytes).await?;
         // 2. 循环读取文件分块
         loop {
-            let (chunk_type, chunk_data) = match super::protocol::read_framed_message(stream).await {
+            let next = tokio::select! {
+                _ = stop.cancelled() => break,
+                result = super::protocol::read_framed_message(stream) => result,
+            };
+            let (chunk_type, chunk_data) = match next {
                 Ok(res) => res,
                 Err(err) => {
                     debug!(%peer_addr, ?err, "Stream finished or closed by peer");
@@ -165,6 +187,7 @@ impl FileTransferEngine {
         stream: &mut tokio::net::TcpStream,
         peer_addr: std::net::SocketAddr,
         session_key: Option<&[u8; 16]>,
+        stop: &interconnect_core::driver_api::StopToken,
     ) -> Result<()> {
         use super::protocol::{
             read_express_socket_frame, MishareControlSession, write_express_socket_frame,
@@ -187,7 +210,11 @@ impl FileTransferEngine {
         let mut control = MishareControlSession::default();
 
         loop {
-            let frame = match read_express_socket_frame(stream, session_key).await {
+            let next = tokio::select! {
+                _ = stop.cancelled() => break,
+                result = read_express_socket_frame(stream, session_key) => result,
+            };
+            let frame = match next {
                 Ok(f) => f,
                 Err(err) => {
                     debug!(%peer_addr, ?err, "ExpressChannel inbound stream closed");
@@ -238,7 +265,7 @@ impl FileTransferEngine {
                         &safe_name,
                         snd.content_length.max(0),
                         &peer_addr.ip().to_string(),
-                        || tcp_confirmation_alive(stream),
+                        || !stop.is_stopped() && tcp_confirmation_alive(stream),
                     );
                     if !accepted {
                         let rcv_end = TlvExpressFrame::StreamRcvEnd(TlvStreamRcvEnd {
@@ -249,6 +276,7 @@ impl FileTransferEngine {
                         write_express_socket_frame(stream, &rcv_end, session_key).await?;
                         continue;
                     }
+                    stop.check()?;
                     let final_path = unique_destination_path(&download_dir.join(&safe_name));
                     let part_path = download_dir.join(format!(
                         ".{}.express_{}.part",
@@ -280,6 +308,7 @@ impl FileTransferEngine {
                             total_chunks,
                             received_chunks: 0,
                             is_complete: false,
+                            phase: super::TransferPhase::Transferring,
                             failed: false,
                             error_message: String::new(),
                             start_time_ms: now,
@@ -358,7 +387,7 @@ impl FileTransferEngine {
                         p.received_chunks = p.received_chunks.saturating_add(1);
                         p.speed_bps = self.sample_rate(&st.transfer_id, st.received_bytes);
                         if is_done {
-                            p.is_complete = true;
+                            p.phase = super::TransferPhase::AwaitingConfirmation;
                             p.speed_bps = 0;
                         }
                     }
@@ -394,6 +423,7 @@ impl FileTransferEngine {
                         let _ = super::super::media_converter::postprocess_received_file(&st.final_path);
                         let completed_name = st.file_name.clone();
                         let completed_path = st.final_path.clone();
+                        self.update_outbound_progress(&st.transfer_id, st.total_bytes, true);
                         streams.remove(&chunk.stream_id);
                         let end = TlvExpressFrame::StreamRcvEnd(TlvStreamRcvEnd {
                             version: 0,
@@ -426,6 +456,7 @@ impl FileTransferEngine {
         &self,
         stream: &mut tokio::net::TcpStream,
         peer_addr: std::net::SocketAddr,
+        stop: &interconnect_core::driver_api::StopToken,
     ) -> Result<()> {
         use super::pc_http::{route, ws_handshake_response, PcHttpRequest};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -434,12 +465,12 @@ impl FileTransferEngine {
         let mut chunk = [0u8; 4096];
         // 持续读取直到 HTTP 头部及声明长度的请求体完整。
         let request = loop {
-            let read = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                stream.read(&mut chunk),
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("PC HTTP request timed out"))??;
+            let read = tokio::select! {
+                _ = stop.cancelled() => return Ok(()),
+                result = tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut chunk)) => {
+                    result.map_err(|_| anyhow::anyhow!("PC HTTP request timed out"))??
+                }
+            };
             if read == 0 {
                 return Ok(());
             }
@@ -454,6 +485,7 @@ impl FileTransferEngine {
             }
         };
 
+        stop.check()?;
         // `/websocket`：RFC 6455 握手与进度帧通道。
         if request
             .header("upgrade")
@@ -476,7 +508,7 @@ impl FileTransferEngine {
                 .write_all(ws_handshake_response(key).as_bytes())
                 .await?;
             stream.flush().await?;
-            self.serve_pc_websocket(stream, peer_addr).await?;
+            self.serve_pc_websocket(stream, peer_addr, stop).await?;
             return Ok(());
         }
 
@@ -485,7 +517,10 @@ impl FileTransferEngine {
             let thumbnails = self.pc_thumbnails.lock().unwrap();
             route(&request, &mut tasks, &thumbnails)
         };
-        super::pc_http::write_response(stream, response).await?;
+        tokio::select! {
+            _ = stop.cancelled() => {},
+            result = super::pc_http::write_response(stream, response) => result?,
+        }
         Ok(())
     }
 
@@ -496,6 +531,7 @@ impl FileTransferEngine {
         &self,
         stream: &mut tokio::net::TcpStream,
         _peer_addr: std::net::SocketAddr,
+        stop: &interconnect_core::driver_api::StopToken,
     ) -> Result<()> {
         use super::pc_http::{
             ws_ack, ws_decode_frame, ws_encode_text, ws_parse, ws_send_request, ws_status_type,
@@ -526,7 +562,11 @@ impl FileTransferEngine {
         let mut read_buf = [0u8; 4096];
         let mut frame_buf = Vec::new();
         loop {
-            let read = match stream.read(&mut read_buf).await {
+            let next = tokio::select! {
+                _ = stop.cancelled() => return Ok(()),
+                result = stream.read(&mut read_buf) => result,
+            };
+            let read = match next {
                 Ok(0) => return Ok(()),
                 Ok(read) => read,
                 Err(error) => {
@@ -536,6 +576,7 @@ impl FileTransferEngine {
             };
             frame_buf.extend_from_slice(&read_buf[..read]);
             while let Some((opcode, payload, consumed)) = ws_decode_frame(&frame_buf)? {
+                stop.check()?;
                 frame_buf.drain(..consumed);
                 match opcode {
                     0x8 => {

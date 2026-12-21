@@ -42,18 +42,21 @@
 
 ## 2. UI 状态与弹窗架构规范 (Invariants)
 
+### 分层与所有权
+
+- `workspace.rs` 只持有路由、页面 Entity 句柄和全局焦点；`workspace/route.rs`、`shortcuts.rs`、`window.rs` 分别描述路由、键盘分发与窗口绘制。
+- `store/RuntimeStore` 唯一持有运行时快照并执行 800 ms 轮询；`CloudStore` 管理按账号隔离的云快照、会话校验与全量同步；`FeedbackBus` 负责全局提示及按 Entity 区分的忙碌状态。
+- 九个业务页面、登录与设置分别实现 `Render`；输入框、选择、编辑基准、加载状态和二次确认器均由所属页面私有持有。页面通过 `PageEvent` 请求跨页操作，不访问其他页面字段；数据读写通过 Store。
+- `WorkspacePage` 提供进入/离开、Esc、浮层关闭、搜索和刷新钩子。离开钩子不阻塞导航；本地页面变更只通知所属 Entity，工作台仅在路由、共享快照、反馈或侧栏遮罩状态变化时重绘。页面在自身绘制时获取窗口尺寸、缩放率和主题。
+
 ### 规范 1：主视图路由与模态浮层严格正交
 
-- **底座视图 (Base View)** 由显示优先级决定：`self.subpage`（`DeviceDetail` / `ItemDetail` / `Login`）
-  优先渲染；没有子页面时才按 `self.effective_view_mode()` 渲染业务视图。
-- **模态弹窗 (Modal Overlay)** 属于浮动层，渲染于主视图之上（`absolute().inset_0()`），
-  遮罩色为 `rgba(0x00000038)`（约 22% 不透明度）。
-- 当模态弹窗处于激活状态（`view_mode == MainViewMode::Settings`）时，底座区域必须通过
-  `resolve_effective_view_mode(view_mode, sidebar_nav)` 把 `Settings` 解析回
-  `sidebar_nav.main_view_mode()`，严禁用模态态覆盖底座内容。
+- **底座视图 (Base View)** 由 `WorkspaceRoute::page()` 决定：一级导航 `nav` 与内联详情标记 `detail` 正交，设备/记录详情数据由对应页面 Entity 持有。
+- **模态弹窗 (Modal Overlay)** 属于浮动层，渲染于主视图之上（`absolute().inset_0()`），遮罩色为 `rgba(0x00000038)`（约 22% 不透明度）。
+- `control_open` 与 `login_open` 是独立于底座的路由标记，设置不改写 `nav` 或 `detail`；登录暂时取代主内容且隐藏设置覆盖层，不擦除其下方的路由。
 - 设备状态诊断不是独立视图：它是设置弹窗内的 `ControlTab::Diagnostics`（诊断）标签页，
   只读展示本机两块无线电的能力与运行时状态（数据来自 `service.snapshot` 的 `ble` / `ble_adapter_info`
-  与 `p2p`）。
+  与 `p2p`）。设置弹窗包含 `Account`、`General`（含系统桌面通知与托盘闪烁开关）、`Interconnect`、`Diagnostics`、`About` 五个分页。
 - 诊断页按**无线电**分组，不按数据来源分组：`蓝牙 (BLE)` 段落依次是「运行状态」「协议能力」
   「已发现的设备」三张卡片；`局域网与 Wi-Fi Direct` 段落是 P2P 一张卡片。禁止把 Wi-Fi 条目
   插在蓝牙卡片中间。
@@ -66,51 +69,45 @@
 
 ```mermaid
 graph TD
-    A[Window Root] --> B[Sidebar Pane]
-    A --> C[Main Pane Header Bar]
+    A["主窗口（默认 900×560，最小 820×560）"] --> B["主导航（174px，浅色模式白底）"]
+    A --> C["可拖动顶栏（设备互联首页 68px，常规页及右上角窗口控制区 44px）"]
     A --> D[Main Pane Body: active_body]
-    A --> E[Modal Overlay: render_control_center_overlay]
+    A --> E[Modal Overlay: ControlCenterModal]
 
-    B -.->|sidebar_nav| F[选中的导航项: Notifications]
-    C -.->|sidebar_nav.label| G[页面标题: 通知流转]
-    D -.->|effective_view_mode| H[底座视图: render_notifications_view]
+    B -.->|nav| F[选中的导航项: Notifications]
+    C -.->|view_header / subpage_header| G[单层集成工具栏或子页面返回标题]
+    D -.->|WorkspaceRoute::page| H[底座视图: NotificationsView]
     E -.->|when control_open| I[居中弹窗卡片 + rgba(0x00000038) 遮罩]
 ```
 
 ### 规范 2：严禁非穷举视图通配符
 
-- 视图分发匹配时，必须显式列出所有业务模式分支（`Clipboard`、`MiShare`、`FindDevice`、`Notifications`、`RemoteFiles`、`CloudNotes`、`CloudTodos`、`CloudGallery`、`CloudFind`），避免使用带有隐藏业务假设的通用 `_` 回退。
+- 视图及生命周期分发以 `SidebarNavItem` 为准，必须穷举全部九个业务页面（`Clipboard`、`MiShare`、`FindDevice`、`Notifications`、`RemoteFiles`、`CloudNotes`、`CloudTodos`、`CloudGallery`、`CloudFind`），禁止带有隐藏业务假设的通用 `_` 回退。
 - 确保新增视图模式时，Rust 编译器能强制提醒开发者补齐各处的分发逻辑。
 
 ### 规范 3：模态弹窗生命周期保留导航栈
 
-- 呼出非全屏二级模态弹窗（如设置/关于）时，**禁止**无故清空内联子页面状态（`self.subpage = None`）。
-- 弹窗的渲染守卫应精确识别替代弹窗的全屏流程：
-
-  ```rust
-  // 正确：排除真正顶替弹窗的登录全屏子视图，保留其他子页面在弹窗下方可见
-  control_open && !matches!(self.subpage, Some(InlineSubpage::Login))
-  ```
-
-- 弹窗关闭后，用户应当完整回到呼出弹窗前的具体上下文（包括设备详情等二级子页面）。
+- 呼出设置弹窗时保持当前 `WorkspaceRoute.detail`，不调用导航或详情关闭接口。
+- 设置弹窗渲染守卫为 `control_open && !login_open`。退出登录仅复位 `login_open`；退出设置仅复位 `control_open` 并清理设置内部菜单、确认令牌，不改变底座导航或详情。
+- 弹窗关闭后，用户完整回到开启弹窗前的具体上下文。
 
 ### 规范 4：严格的 LIFO 键盘退栈顺序
 
 桌面全局快捷键（特别是 `Escape` 对应的 `CancelOrBack`）必须严格遵循视觉 Z 轴从上到下的 LIFO 退栈原则：
 
-1. **顶层瞬态流程**：`self.subpage == Some(InlineSubpage::Login)` 时，优先退出登录流程并回退到原弹窗；
-2. **二级模态弹窗**：`self.view_mode == MainViewMode::Settings` 时，若内部下拉菜单（`theme_dropdown_open` / `ttl_dropdown_open`）打开则优先收起下拉菜单，否则调用 `close_control_modal(cx)`（只把 `view_mode` 复位为 `sidebar_nav.main_view_mode()`，**不**移动焦点）；
-3. **全屏灯箱与局部浮层菜单**：依次关闭灯箱信息弹窗（`lightbox_info_open`）、相册大图灯箱（`lightbox_media_id`）及顶部分类/设备切换浮层菜单（`note_scope_menu_open` / `gallery_scope_menu_open` / `remote_file_device_menu_open`）；
-4. **主视图子页面**：`self.subpage.is_some()` 时，返回主视图列表；
-5. **待确认危险操作与页面级交互态**：清除二次确认令牌（`confirm_token`），并在当前激活页面的搜索框非空或展开时清空搜索并让窗口根节点重新获得焦点。
+1. **二次确认**：只允许当前视觉最上层 Entity 的 `ConfirmGuard` 消耗 Esc；隐藏页面的确认令牌不得劫持退栈。
+2. **顶层瞬态流程**：`login_open` 时退出登录并恢复其下方设置或业务页面。
+3. **二级模态弹窗**：`control_open` 时由 `ControlCenterModal::handle_escape` 优先收起内部主题或 TTL 下拉菜单，否则关闭设置，不强制移动焦点。
+4. **业务页面局部交互**：当前页面的 `handle_escape` 依次处理其灯箱信息、灯箱、局部浮层、新建框及非空搜索框；清空搜索后恢复窗口根焦点。
+5. **内联详情**：以上状态都未消耗 Esc 时关闭当前设备/记录详情，回到导航对应列表。
 
 全局快捷键分发同样遵循当前激活视图上下文：
 
-- `Ctrl+F`：按当前视图聚焦对应搜索框（剪贴板搜索、通知检索、云笔记搜索、云待办搜索）。
+- `Ctrl+F`：由当前页面的 `focus_search` 聚焦搜索框（剪贴板、通知、文件管理、笔记、待办）；设备互联和互传沿用跳转剪贴板的快捷行为，设置或登录中不切换底座。
 - `Ctrl+R`：按当前视图刷新对应数据源（设备发现、剪贴板快照、设备文件目录、云服务同步）。
-- `Ctrl+S`：在云笔记页面保存当前编辑中的笔记并清除未保存标记（`note_dirty`）。
+- `Ctrl+S`：在云笔记页面保存当前编辑中的笔记。脏状态通过 `CloudNotesView::is_dirty` 对输入框与编辑基准实时派生，不存在手动维护的标记。
 - `Ctrl+1` .. `Ctrl+8`：按左侧导航栏顺序直达 8 个一级模块；`Ctrl+9` 直达「云待办」；`Ctrl+,` 切换设置模态窗；`Ctrl+Shift+D` 直达状态与诊断页；`Ctrl+W` 隐藏主窗口至托盘。
-- `Left` / `Right`：仅在 `GalleryLightbox` key context 激活（大图灯箱打开）时切换上/下一张媒体，不干扰 `TextInput` 光标移动。
+- `Left` / `Right`：仅在 `GalleryLightbox` key context 激活（大图灯箱打开）时切换上/下一张媒体，不干扰 `TextInput` 光标移动。Esc 关闭图片信息面板后，由页面的 `focus_after_escape` 保持灯箱焦点；退出灯箱后才恢复窗口根焦点。
 
 ### 规范 6：局部浮层菜单（Popover）的遮挡与点击外部关闭契约
 
@@ -120,13 +117,16 @@ graph TD
 ### 规范 5：界面文案与视觉极简原则（No Redundant Copy）
 
 - **禁止堆砌无操作价值的描述性文案**：主视图卡片（如「设备互联」列表）严禁拼接冗余的功能罗列文本（如 `"跨端剪贴板 · 小米互传 · 通知流转 · 响铃查找"`）或底层网络参数（如 IP 地址、SSID、内部机型代号）。
-- **单行紧凑与高频直达**：列表卡片保持单行紧凑布局，左侧仅展示设备缩略图、设备名称与核心状态徽章（通道类型、屏幕点亮状态），右侧直接并列高频动作按钮（`镜像投屏`、`发送文件`、`响铃查找`、`详情`），将低频技术信息全部下沉至二级详情页或诊断页。
+- **设备互联首页**每台设备占一张 96px 高的卡片。缩略图等比居中，名称下方用一句话说明当前连接方式。仅在线且屏幕状态已知时，在名称后显示蓝色实心点和「亮屏」或灰色空心点和「息屏」。名称过长时截断名称，保留状态和操作。
+- 卡片右侧保留「投屏」「传文件」「响铃」和详情箭头。会话期间提供对应的停止操作。点击卡片进入详情，点击操作按钮只执行对应动作。
 ---
 
 ## 3. 回归测试约束
 
-`src/gpui_app/workspace.rs` 的 `#[cfg(test)]` 模块已实现以下三条路由不变量单元测试：
+- `workspace/device_tests.rs` 覆盖默认和最小窗口下的状态位置、长名称截断、离线或未知屏幕状态隐藏，以及传文件与打开详情的点击分发。
+- `workspace/route.rs`：九个导航项的穷举映射、设置覆盖下的底座保持、内联详情路由、登录与设置的 LIFO 顺序。
+- `workspace.rs`：GPUI Entity 环境下调用实际 CancelOrBack 分发，验证登录退出、设置内部确认、设置退出、详情返回逐层生效；模拟灯箱 Esc 和左右方向键，验证信息退栈后仍可切图。
+- `views/micloud/notes/actions.rs`：GPUI 实体内用真实 TextInput 修改与恢复文本，验证脏状态随基准实时变化。
+- `store/feedback.rs`：不同确认器互不影响；`store/cloud_store.rs`：全量同步不得覆盖同步开始后的已完成业务写入。
 
-1. `test_sidebar_nav_item_main_view_mode_mapping`：测试每个导航项到基础模式的映射单调一致。
-2. `test_resolve_effective_view_mode_in_settings_modal`：验证在 `Settings` 弹窗开启时，所有导航项下的底座页面模式解析均正确。
-3. `test_resolve_effective_view_mode_when_not_in_modal`：验证无弹窗状态下视图解析保持原样无回归。
+编译与单测不能替代真机验证。涉及手机服务、系统文件选择器、窗口焦点及遮罩交互的手工验证仍需按本规范执行。

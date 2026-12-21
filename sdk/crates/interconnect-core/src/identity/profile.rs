@@ -18,30 +18,7 @@ use uuid::Uuid;
 const PROFILE_VERSION: u32 = 1;
 const MAX_IDENTITY_COMPONENT_LEN: usize = 256;
 
-/// 对应 Android `Build.HARDWARE`、`BRAND`、`PRODUCT`、`MODEL` 位置使用的稳定源字符串。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LinuxHardwareDescriptor {
-    pub hardware: String,
-    pub brand: String,
-    pub product: String,
-    pub model: String,
-}
-
-impl LinuxHardwareDescriptor {
-    fn normalized(mut self) -> Self {
-        self.hardware = normalize_component(&self.hardware);
-        self.brand = normalize_component(&self.brand);
-        self.product = normalize_component(&self.product);
-        self.model = normalize_component(&self.model);
-        self
-    }
-}
-
-impl From<[String; 4]> for LinuxHardwareDescriptor {
-    fn from([hardware, brand, product, model]: [String; 4]) -> Self {
-        Self { hardware, brand, product, model }.normalized()
-    }
-}
+pub use crate::domain::hardware::HardwareDescriptor;
 
 /// 应用持有的持久化身份种子，不包含小米账号密钥。
 /// 刻意不实现 `Debug`，以减少意外记录设备指纹日志的风险。
@@ -53,12 +30,12 @@ pub struct LinuxDeviceProfile {
 }
 
 impl LinuxDeviceProfile {
-    pub fn create(descriptor: &LinuxHardwareDescriptor) -> anyhow::Result<Self> {
+    pub fn create(descriptor: &HardwareDescriptor) -> anyhow::Result<Self> {
         let did = Uuid::new_v4().to_string();
         Self::from_parts(did, descriptor)
     }
 
-    fn from_parts(did: String, descriptor: &LinuxHardwareDescriptor) -> anyhow::Result<Self> {
+    fn from_parts(did: String, descriptor: &HardwareDescriptor) -> anyhow::Result<Self> {
         validate_did(&did)?;
         let descriptor = descriptor.clone().normalized();
 
@@ -81,7 +58,7 @@ impl LinuxDeviceProfile {
     /// 加载已有档案或首次创建；由调用方指定存储路径以便置于应用私有数据目录中。
     pub fn load_or_create(
         path: &Path,
-        descriptor: &LinuxHardwareDescriptor,
+        descriptor: &HardwareDescriptor,
     ) -> anyhow::Result<Self> {
         match std::fs::read(path) {
             Ok(bytes) => {
@@ -150,15 +127,6 @@ pub struct XiaomiIdentityHashes {
     short_mi_account_hash256: Option<[u8; 2]>,
     id_hash: Vec<u8>,
     short_id_hash: [u8; 3],
-}
-
-fn normalize_component(value: &str) -> String {
-    value
-        .trim()
-        .chars()
-        .filter(|character| !character.is_control())
-        .take(MAX_IDENTITY_COMPONENT_LEN)
-        .collect()
 }
 
 fn validate_did(did: &str) -> anyhow::Result<()> {

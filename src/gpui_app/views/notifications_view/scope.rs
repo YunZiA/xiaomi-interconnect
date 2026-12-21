@@ -249,10 +249,17 @@ pub(super) fn build_notification_card_meta(item: &NotificationHistoryView) -> No
         Some(dev_trimmed.to_string())
     };
     let time_trimmed = item.time_label.trim();
-    let time_label = if time_trimmed.is_empty() {
-        "刚刚".to_string()
-    } else {
+    let time_label = if !time_trimmed.is_empty() {
         time_trimmed.to_string()
+    } else if item.timestamp_ms > 0 {
+        let formatted = crate::gpui_app::backend::format_local_transfer_time(item.timestamp_ms);
+        if formatted.is_empty() {
+            "刚刚".to_string()
+        } else {
+            formatted
+        }
+    } else {
+        "刚刚".to_string()
     };
     let badge_char = app_trimmed
         .chars()
@@ -383,6 +390,8 @@ mod tests {
             attempts: 1,
             error_code: Some(-2),
             apps: Vec::new(),
+            channel_ready: false,
+            subscription_delivery: None,
         }];
         let (title, subtitle) = resolve_empty_state_copy(
             &NotificationDeviceScope::DeviceId("DEV-01".into()),
@@ -438,5 +447,14 @@ mod tests {
         assert_eq!(meta.time_label, "刚刚");
         assert_eq!(meta.badge_char, "新");
         assert_eq!(meta.copy_text, "新提醒");
+    }
+
+    #[test]
+    fn card_meta_formats_valid_timestamp_when_time_label_is_blank() {
+        let mut item = sample_notification(4, "示例应用", "通知标题", "正文", "示例设备", "DEV-01", "");
+        let dt = chrono::Local::now();
+        item.timestamp_ms = dt.timestamp_millis();
+        let meta = build_notification_card_meta(&item);
+        assert_eq!(meta.time_label, dt.format("%H:%M").to_string());
     }
 }

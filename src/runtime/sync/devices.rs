@@ -181,6 +181,7 @@ pub(crate) fn discovered_device_snapshots(
     devices: &[crate::continuity::discovery::mdns::DiscoveredXiaomiDevice],
     data_dir: &Path,
     account_uid: Option<&str>,
+    device_images: &crate::host::device_image_cache::DeviceImageCache,
 ) -> Vec<DiscoveredDeviceSnapshot> {
     let persisted_meta = load_account_endpoints(data_dir, account_uid).unwrap_or_default();
     devices
@@ -211,12 +212,10 @@ pub(crate) fn discovered_device_snapshots(
                         .collect()
                 })
                 .unwrap_or_default();
-            let cached_img = crate::host::device_image_cache::resolve_or_fetch_device_model(
-                data_dir,
+            let cached_img = device_images.lookup(
                 &device.model_name,
                 &device.market_name,
                 &device.device_name,
-                false,
             );
             let resolved_model = if !device.model_name.is_empty() {
                 device.model_name.clone()
@@ -362,12 +361,10 @@ impl Runtime {
                 }
             },
         );
-        let _ = crate::host::device_image_cache::resolve_or_fetch_device_model(
-            &self.config.data_dir,
+        self.device_images.request(
             model_name,
             market_name,
             device_name,
-            false,
         );
     }
 
@@ -433,18 +430,8 @@ impl Runtime {
 
 pub(crate) use crate::continuity::discovery::lan_ip::is_same_lan_subnet;
 
-/// 从广播密钥记录查询四字节发现 ID 对应的完整对端 DID。
-pub(crate) fn peer_did_for_short_id(data_dir: &Path, short_id: &str) -> Option<String> {
-    let paths = crate::continuity::identity::bootstrap::BootstrapPaths::for_data_dir(data_dir);
-    crate::continuity::auth::adv_key_store::AdvKeyStore::find_peer_did_for_short_id(
-        &paths.adv_keys,
-        short_id,
-        None,
-    )
-}
-
 /// 后台连接只承认当前账号的已认证广播密钥记录，不能沿用其他账号或未知类型记录。
-pub(super) fn peer_did_for_short_id_in_account(
+pub(crate) fn peer_did_for_short_id_in_account(
     data_dir: &Path,
     short_id: &str,
     account_uid: &str,
@@ -467,7 +454,36 @@ pub(crate) fn select_freshest_d2d(
     live: Option<([u8; 32], u32)>,
     disk: Option<([u8; 32], u32)>,
 ) -> Option<([u8; 32], u32)> {
-    disk.or(live)
+    match (live, disk) {
+        (Some(live), Some(disk)) => {
+            // 同连接轮次新协商的内存密钥索引更大时优先使用内存态，避免被旧落盘密钥覆盖。
+            if live.1 > disk.1 {
+                Some(live)
+            } else {
+                Some(disk)
+            }
+        }
+        (Some(live), None) => Some(live),
+        (None, Some(disk)) => Some(disk),
+        (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_freshest_d2d;
+
+    #[test]
+    fn select_freshest_d2d_prefers_higher_key_index_and_handles_absent_sides() {
+        let older = ([0x11; 32], 3);
+        let newer = ([0x22; 32], 7);
+        assert_eq!(select_freshest_d2d(Some(newer), Some(older)), Some(newer));
+        assert_eq!(select_freshest_d2d(Some(older), Some(newer)), Some(newer));
+        assert_eq!(select_freshest_d2d(Some(older), Some(([0x33; 32], 3))), Some(([0x33; 32], 3)));
+        assert_eq!(select_freshest_d2d(Some(newer), None), Some(newer));
+        assert_eq!(select_freshest_d2d(None, Some(older)), Some(older));
+        assert_eq!(select_freshest_d2d(None, None), None);
+    }
 }
 
 pub(crate) fn save_peer_d2d_key(

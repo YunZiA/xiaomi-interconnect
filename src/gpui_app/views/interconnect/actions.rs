@@ -9,44 +9,44 @@ impl InterconnectView {
         device_name: String,
         cx: &mut Context<Self>,
     ) {
-        let is_ringing_this = self.snapshot(cx).ringfind_active
-            && self.runtime.read(cx).ringing_device_id() == Some(device_id.as_str());
+        let is_ringing_this = self.snapshot(cx).ringfind_operations.iter()
+            .any(|operation| operation.target.eq_ignore_ascii_case(&device_id) && operation.wants_ringing());
         let next_ring = !is_ringing_this;
-        let target = next_ring.then(|| device_id.clone());
-        self.runtime
-            .update(cx, |store, cx| store.set_ringing(target, next_ring, cx));
         cx.notify();
         let client = self.client.clone();
         let dev_name_toast = device_name.clone();
+        let command = self.begin_snapshot_command(cx);
         cx.spawn(async move |this, cx| {
-            let snap = cx
+            let (result, snap) = cx
                 .background_executor()
                 .spawn(async move {
-                    if next_ring {
-                        let _ = client.start_ringfind(&device_id, &device_name);
+                    let result = if next_ring {
+                        client.start_ringfind(&device_id, &device_name)
                     } else {
-                        let _ = client.stop_ringfind(&device_id);
-                    }
-                    client.fetch_snapshot()
+                        client.stop_ringfind(&device_id)
+                    };
+                    (result, client.fetch_snapshot())
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.replace_snapshot(snap, cx);
-                this.show_toast(
+                this.replace_snapshot(&command, snap, cx);
+                if let Err(error) = result {
+                    this.show_toast(format!("响铃操作失败：{error}"), cx);
+                } else { this.show_toast(
                     if next_ring {
                         format!("已向「{dev_name_toast}」发起响铃查找（再按一次停止）")
                     } else {
-                        format!("已停止「{dev_name_toast}」响铃查找")
+                        format!("已请求停止「{dev_name_toast}」响铃查找，等待手机确认")
                     },
                     cx,
-                );
+                ); }
                 cx.notify();
             });
         })
         .detach();
     }
 
-    /// 判断指定设备当前是否处于投屏状态（严格取决于该设备的投屏子窗口是否打开）。
+    /// 判断指定设备是否存在可停止的投屏操作。
     pub(crate) fn is_device_mirroring(
         &self,
         device_id: &str,
@@ -67,23 +67,10 @@ impl InterconnectView {
         let ip_slice: Vec<String> = peer_ip.iter().cloned().collect();
         let is_mirroring_this = self.is_device_mirroring(&device_id, &ip_slice, cx);
         let next_mirror = !is_mirroring_this;
-        if !next_mirror {
-            self.update_snapshot(cx, |snapshot| {
-                snapshot
-                    .mirror_devices
-                    .retain(|id| !id.eq_ignore_ascii_case(&device_id));
-                if let Some(ip) = &peer_ip {
-                    snapshot.mirror_devices.retain(|id| {
-                        !id.eq_ignore_ascii_case(ip) && !id.starts_with(&format!("{ip}:"))
-                    });
-                }
-                snapshot.mirror_active = !snapshot.mirror_devices.is_empty();
-            });
-            cx.notify();
-        }
         let client = self.client.clone();
         let dev_id_for_call = device_id.clone();
         let dev_name_toast = device_name.clone();
+        let command = self.begin_snapshot_command(cx);
         cx.spawn(async move |this, cx| {
             let (res, snap) = cx
                 .background_executor()
@@ -98,14 +85,14 @@ impl InterconnectView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.replace_snapshot(snap, cx);
+                this.replace_snapshot(&command, snap, cx);
                 match res {
                     Ok(()) => {
                         this.show_toast(
                             if next_mirror {
                                 format!("已向「{dev_name_toast}」发起镜像投屏请求")
                             } else {
-                                format!("已关闭「{dev_name_toast}」投屏窗口")
+                                format!("已请求停止「{dev_name_toast}」投屏")
                             },
                             cx,
                         );
@@ -146,12 +133,15 @@ impl InterconnectView {
     pub(crate) fn request_mirror_keyframe(&mut self, device_id: String, cx: &mut Context<Self>) {
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
-            let _ = cx
+            let result = cx
                 .background_executor()
                 .spawn(async move { client.request_mirror_idr(&device_id) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.show_toast("已请求手机编码关键帧 (IDR)", cx);
+                match result {
+                    Ok(()) => this.show_toast("已请求手机编码关键帧 (IDR)", cx),
+                    Err(err) => this.show_toast(format!("请求关键帧失败：{err}"), cx),
+                }
                 cx.notify();
             });
         })
@@ -182,6 +172,7 @@ impl InterconnectView {
         cx.notify();
 
         let client = self.client.clone();
+        let command = self.begin_snapshot_command(cx);
         cx.spawn(async move |this, cx| {
             let (res, snap) = cx
                 .background_executor()
@@ -192,7 +183,7 @@ impl InterconnectView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.replace_snapshot(snap, cx);
+                this.replace_snapshot(&command, snap, cx);
                 match res {
                     Ok(on_pc) => {
                         this.show_toast(
@@ -233,6 +224,7 @@ impl InterconnectView {
         cx.notify();
         let client = self.client.clone();
         let dev_name_toast = device_name;
+        let command = self.begin_snapshot_command(cx);
         cx.spawn(async move |this, cx| {
             let (res, snap) = cx
                 .background_executor()
@@ -247,7 +239,7 @@ impl InterconnectView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.replace_snapshot(snap, cx);
+                this.replace_snapshot(&command, snap, cx);
                 if !next_open {
                     this.runtime
                         .update(cx, |store, cx| store.set_hotspot_target(None, cx));
@@ -289,6 +281,7 @@ impl InterconnectView {
         cx.notify();
         let client = self.client.clone();
         let dev_name_toast = device_name;
+        let command = self.begin_snapshot_command(cx);
         cx.spawn(async move |this, cx| {
             let (res, snap) = cx
                 .background_executor()
@@ -300,7 +293,7 @@ impl InterconnectView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.recent_apps_loading = false;
-                this.replace_snapshot(snap, cx);
+                this.replace_snapshot(&command, snap, cx);
                 match res {
                     Ok(()) => {
                         this.show_toast(
@@ -327,6 +320,7 @@ impl InterconnectView {
         cx: &mut Context<Self>,
     ) {
         let client = self.client.clone();
+        let command = self.begin_snapshot_command(cx);
         cx.spawn(async move |this, cx| {
             let (res, snap) = cx
                 .background_executor()
@@ -337,7 +331,7 @@ impl InterconnectView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.replace_snapshot(snap, cx);
+                this.replace_snapshot(&command, snap, cx);
                 match res {
                     Ok(()) => {
                         this.show_toast(format!("已请求在独立窗口打开「{app_label}」"), cx);
@@ -361,6 +355,7 @@ impl InterconnectView {
         self.device_refresh_in_flight = true;
         self.show_toast("正在强制刷新设备状态…", cx);
         let client = self.client.clone();
+        let command = self.begin_snapshot_command(cx);
         cx.spawn(async move |this, cx| {
             let client_for_request = client.clone();
             let result = cx
@@ -375,7 +370,7 @@ impl InterconnectView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.device_refresh_in_flight = false;
-                this.replace_snapshot(snap, cx);
+                this.replace_snapshot(&command, snap, cx);
                 match result {
                     Ok(_) => this.show_toast("已强制刷新设备状态", cx),
                     Err(error) => this.show_toast(format!("强制刷新失败：{error:#}"), cx),

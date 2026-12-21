@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -48,18 +48,6 @@ pub struct CachedDeviceModelEntry {
     pub expires_at_ms: i64,
 }
 
-impl CachedDeviceModelEntry {
-    pub fn is_valid_at(&self, now_ms: i64) -> bool {
-        if now_ms >= self.expires_at_ms {
-            return false;
-        }
-        if self.local_image_path.is_empty() {
-            return false;
-        }
-        Path::new(&self.local_image_path).is_file()
-    }
-}
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DeviceImageCacheFile {
@@ -79,11 +67,34 @@ fn default_ttl_ms() -> i64 {
     DEVICE_IMAGE_CACHE_TTL_MS
 }
 
-static DISK_CACHE_LOCK: Mutex<()> = Mutex::new(());
-static MEMORY_CACHE: Mutex<BTreeMap<(PathBuf, String), CachedDeviceModelEntry>> =
-    Mutex::new(BTreeMap::new());
-static NEGATIVE_CACHE: Mutex<BTreeMap<(PathBuf, String), i64>> = Mutex::new(BTreeMap::new());
-static IN_FLIGHT_MODELS: Mutex<BTreeSet<(PathBuf, String)>> = Mutex::new(BTreeSet::new());
+/// 实例独占型号图缓存与有限数量的后台任务，快照只读取内存。
+pub(crate) struct DeviceImageCache {
+    data_dir: PathBuf,
+    disk_lock: Mutex<()>,
+    memory: Mutex<BTreeMap<String, CachedDeviceModelEntry>>,
+    negative: Mutex<BTreeMap<String, i64>>,
+    in_flight: Mutex<BTreeSet<String>>,
+    workers: Arc<tokio::sync::Semaphore>,
+}
+
+impl DeviceImageCache {
+    pub(crate) fn new(data_dir: &Path) -> Arc<Self> {
+        Arc::new(Self { data_dir: data_dir.to_path_buf(), disk_lock: Mutex::new(()),
+            memory: Mutex::new(BTreeMap::new()), negative: Mutex::new(BTreeMap::new()),
+            in_flight: Mutex::new(BTreeSet::new()), workers: Arc::new(tokio::sync::Semaphore::new(2)) })
+    }
+
+    pub(crate) fn lookup(&self, model: &str, market: &str, name: &str) -> Option<CachedDeviceModelEntry> {
+        self.lookup_candidates(&candidate_models_for_device(model, market, name))
+    }
+
+    fn lookup_candidates(&self, candidates: &[String]) -> Option<CachedDeviceModelEntry> {
+        let now = now_unix_ms();
+        let memory = crate::host::lock_policy::reset_cache(&self.memory, "设备型号图");
+        candidates.iter().find_map(|candidate| memory.get(candidate)
+            .filter(|entry| entry.expires_at_ms > now && !entry.local_image_path.is_empty()).cloned())
+    }
+}
 
 use crate::host::clock::unix_ms_i64 as now_unix_ms;
 
@@ -232,19 +243,10 @@ fn write_exact_canvas_lanczos_png(
         pixel[2] = ((u16::from(pixel[2]) * a + 127) / 255) as u8;
     }
 
-    let mut phone_w =
-        ((u64::from(cw) * u64::from(canvas_h) + u64::from(ch) / 2) / u64::from(ch)).max(1) as u32;
-    phone_w = phone_w.min(canvas_w);
-    if (canvas_w - phone_w) % 2 != 0 && phone_w < canvas_w {
-        phone_w += 1;
-    }
-
-    let mut resized = image::imageops::resize(
-        &cropped,
-        phone_w,
-        canvas_h,
-        image::imageops::FilterType::Lanczos3,
-    );
+    // 手机和横向平板共用画布，按先抵达边界的一侧等比缩放。
+    let mut resized = image::DynamicImage::ImageRgba8(cropped)
+        .resize(canvas_w, canvas_h, image::imageops::FilterType::Lanczos3)
+        .into_rgba8();
 
     // 还原为非预乘 RGBA 以便写入标准 PNG。
     for pixel in resized.pixels_mut() {
@@ -257,8 +259,14 @@ fn write_exact_canvas_lanczos_png(
     }
 
     let mut canvas = image::RgbaImage::new(canvas_w, canvas_h);
-    let x_offset = (canvas_w - phone_w) / 2;
-    image::imageops::replace(&mut canvas, &resized, i64::from(x_offset), 0);
+    let x_offset = (canvas_w - resized.width()) / 2;
+    let y_offset = (canvas_h - resized.height()) / 2;
+    image::imageops::replace(
+        &mut canvas,
+        &resized,
+        i64::from(x_offset),
+        i64::from(y_offset),
+    );
     canvas.save(out_png_path).is_ok()
 }
 
@@ -280,24 +288,14 @@ fn raw_cache_file_from_any_path(path: &Path) -> PathBuf {
 
 /// 从原始 CDN 缓存图 `<cache_key>` 使用预乘 Lanczos3 下采样生成（或复用已缓存的）`canvas_w × canvas_h` 1:1 像素对齐 PNG 画布。
 pub fn ensure_exact_canvas_png(cached_or_raw_path: &Path, canvas_w: u32, canvas_h: u32) -> PathBuf {
-    static CANVAS_MEM_CACHE: Mutex<BTreeMap<(PathBuf, u32, u32), PathBuf>> =
-        Mutex::new(BTreeMap::new());
-    let cache_key = (cached_or_raw_path.to_path_buf(), canvas_w, canvas_h);
-    if let Ok(guard) = CANVAS_MEM_CACHE.lock() {
-        if let Some(hit) = guard.get(&cache_key) {
-            return hit.clone();
-        }
-    }
     let raw_file = raw_cache_file_from_any_path(cached_or_raw_path);
     let base_name = raw_file
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("device");
-    let target_file = raw_file.with_file_name(format!("{base_name}_c{canvas_w}x{canvas_h}.png"));
+    let target_file =
+        raw_file.with_file_name(format!("{base_name}_c{canvas_w}x{canvas_h}_fit.png"));
     if target_file.is_file() {
-        if let Ok(mut guard) = CANVAS_MEM_CACHE.lock() {
-            guard.insert(cache_key, target_file.clone());
-        }
         return target_file;
     }
     let source = if raw_file.is_file() {
@@ -307,9 +305,6 @@ pub fn ensure_exact_canvas_png(cached_or_raw_path: &Path, canvas_w: u32, canvas_
     };
     if let Ok(bytes) = fs::read(source) {
         if write_exact_canvas_lanczos_png(&bytes, canvas_w, canvas_h, &target_file) {
-            if let Ok(mut guard) = CANVAS_MEM_CACHE.lock() {
-                guard.insert(cache_key, target_file.clone());
-            }
             return target_file;
         }
     }
@@ -319,23 +314,13 @@ pub fn ensure_exact_canvas_png(cached_or_raw_path: &Path, canvas_w: u32, canvas_
 /// 使用 Lanczos3 下采样与抗锯齿圆形 Alpha 遮罩生成（或复用已缓存的）`diameter_px × diameter_px` 圆形头像 PNG，
 /// 以确保 GPUI 单级 mipmap 采样器渲染边缘锐利且无锯齿或方角残留。
 pub fn ensure_circular_avatar_png(raw_avatar_path: &Path, diameter_px: u32) -> PathBuf {
-    static AVATAR_MEM_CACHE: Mutex<BTreeMap<(PathBuf, u32), PathBuf>> = Mutex::new(BTreeMap::new());
     let d = diameter_px.max(16);
-    let cache_key = (raw_avatar_path.to_path_buf(), d);
-    if let Ok(guard) = AVATAR_MEM_CACHE.lock() {
-        if let Some(hit) = guard.get(&cache_key) {
-            return hit.clone();
-        }
-    }
     let stem = raw_avatar_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("avatar");
     let target_file = raw_avatar_path.with_file_name(format!("{stem}_circle_v3_{d}.png"));
     if target_file.is_file() {
-        if let Ok(mut guard) = AVATAR_MEM_CACHE.lock() {
-            guard.insert(cache_key, target_file.clone());
-        }
         return target_file;
     }
     let Ok(bytes) = fs::read(raw_avatar_path) else {
@@ -367,9 +352,6 @@ pub fn ensure_circular_avatar_png(raw_avatar_path: &Path, diameter_px: u32) -> P
         }
     }
     if resized.save(&target_file).is_ok() {
-        if let Ok(mut guard) = AVATAR_MEM_CACHE.lock() {
-            guard.insert(cache_key, target_file.clone());
-        }
         return target_file;
     }
     raw_avatar_path.to_path_buf()
@@ -425,40 +407,29 @@ fn save_disk_cache(data_dir: &Path, cache: &DeviceImageCacheFile) {
 }
 
 /// 仅检查内存与本地磁盘缓存（`interconnect-device-image-cache.json` 与 `Cache_Data`），不发起网络请求。
-pub fn lookup_cached_device_model(
-    data_dir: &Path,
-    model_name: &str,
-    market_name: &str,
-    device_name: &str,
+fn lookup_cached_device_model(
+    cache: &DeviceImageCache,
+    candidates: &[String],
 ) -> Option<CachedDeviceModelEntry> {
-    let candidates = candidate_models_for_device(model_name, market_name, device_name);
     if candidates.is_empty() {
         return None;
     }
+    let data_dir = &cache.data_dir;
     let now_ms = now_unix_ms();
 
-    if let Ok(mem) = MEMORY_CACHE.lock() {
-        for candidate in &candidates {
-            if let Some(entry) = mem.get(&(data_dir.to_path_buf(), candidate.clone())) {
-                if entry.is_valid_at(now_ms) {
-                    return Some(entry.clone());
-                }
-            }
-        }
-    }
+    if let Some(entry) = cache.lookup_candidates(candidates) { return Some(entry); }
 
     let mut disk = load_disk_cache(data_dir);
     let cache_dir = cache_data_dir(data_dir);
-    for candidate in &candidates {
+    for candidate in candidates {
         if let Some(mut entry) = disk.entries.get(candidate).cloned() {
             if now_ms < entry.expires_at_ms && !entry.cache_key.is_empty() {
                 let raw_path = cache_dir.join(&entry.cache_key);
                 let png_path = cache_dir.join(format!("{}.png", entry.cache_key));
                 if let Some(usable_path) = ensure_png_alias(&raw_path, &png_path) {
                     entry.local_image_path = usable_path.to_string_lossy().into_owned();
-                    if let Ok(mut mem) = MEMORY_CACHE.lock() {
-                        mem.insert((data_dir.to_path_buf(), candidate.clone()), entry.clone());
-                    }
+                    crate::host::lock_policy::reset_cache(&cache.memory, "设备型号图")
+                        .insert(candidate.clone(), entry.clone());
                     return Some(entry);
                 }
             } else if now_ms >= entry.expires_at_ms {
@@ -586,15 +557,16 @@ pub fn parse_modelinfos_response(
 }
 
 fn fetch_and_cache_from_cloud(
-    data_dir: &Path,
+    cache: Arc<DeviceImageCache>,
     candidates: &[String],
 ) -> Option<CachedDeviceModelEntry> {
     if candidates.is_empty() {
         return None;
     }
     let models_json = serde_json::to_string(candidates).ok()?;
-    let data_dir_owned = data_dir.to_path_buf();
+    let data_dir_owned = cache.data_dir.clone();
     let candidates_owned = candidates.to_vec();
+    let worker_cache = cache.clone();
 
     let result = crate::host::async_rt::block_on(async move {
         let client = crate::tls::client_builder()
@@ -639,7 +611,7 @@ fn fetch_and_cache_from_cloud(
             if bytes.is_empty() {
                 return Ok(None);
             }
-            fs::write(&raw_file_path, &bytes)?;
+            crate::host::atomic_file::write(&raw_file_path, &bytes)?;
         }
 
         let usable_path = ensure_png_alias(&raw_file_path, &png_file_path).unwrap_or(raw_file_path);
@@ -660,7 +632,8 @@ fn fetch_and_cache_from_cloud(
             expires_at_ms: now_ms + DEVICE_IMAGE_CACHE_TTL_MS,
         };
 
-        let _disk_guard = DISK_CACHE_LOCK.lock().unwrap();
+        // 锁本身无状态，每次进入均重新读取原子替换后的缓存文件。
+        let _disk_guard = crate::host::lock_policy::reset_cache(&worker_cache.disk_lock, "设备型号图磁盘缓存");
         let mut disk = load_disk_cache(&data_dir_owned);
         let mut keys_to_store = candidates_owned.clone();
         if !model_code.is_empty() && !keys_to_store.contains(&model_code) {
@@ -674,9 +647,10 @@ fn fetch_and_cache_from_cloud(
         }
         save_disk_cache(&data_dir_owned, &disk);
 
-        if let Ok(mut mem) = MEMORY_CACHE.lock() {
+        {
+            let mut mem = crate::host::lock_policy::reset_cache(&worker_cache.memory, "设备型号图");
             for key in keys_to_store {
-                mem.insert((data_dir_owned.clone(), key), entry.clone());
+                mem.insert(key, entry.clone());
             }
         }
         Ok::<_, anyhow::Error>(Some(entry))
@@ -686,82 +660,114 @@ fn fetch_and_cache_from_cloud(
 
     if result.is_none() {
         let now_ms = now_unix_ms();
-        if let Ok(mut neg) = NEGATIVE_CACHE.lock() {
+        {
+            let mut neg = crate::host::lock_policy::reset_cache(&cache.negative, "设备型号图失败冷却");
             for candidate in candidates {
-                neg.insert((data_dir.to_path_buf(), candidate.clone()), now_ms);
+                neg.insert(candidate.clone(), now_ms);
             }
         }
     }
     result
 }
 
-/// 解析设备的型号元数据与本地缓存图片路径。
-///
-/// 优先查询 30 天本地缓存；未命中时，若 `blocking` 为 `true` 则同步请求云端接口并下载落盘，
-/// 若为 `false` 则触发去重后的后台拉取任务，避免阻塞调用方。
-pub fn resolve_or_fetch_device_model(
-    data_dir: &Path,
-    model_name: &str,
-    market_name: &str,
-    device_name: &str,
-    blocking: bool,
-) -> Option<CachedDeviceModelEntry> {
-    if let Some(cached) = lookup_cached_device_model(data_dir, model_name, market_name, device_name)
-    {
-        return Some(cached);
-    }
-
-    let candidates = candidate_models_for_device(model_name, market_name, device_name);
-    if candidates.is_empty() {
-        return None;
-    }
-
-    let now_ms = now_unix_ms();
-    let actionable: Vec<String> = if let Ok(neg) = NEGATIVE_CACHE.lock() {
-        candidates
-            .into_iter()
-            .filter(|c| {
-                neg.get(&(data_dir.to_path_buf(), c.clone()))
-                    .is_none_or(|ts| now_ms.saturating_sub(*ts) >= NEGATIVE_CACHE_COOLDOWN_MS)
-            })
-            .collect()
-    } else {
-        candidates
-    };
-    if actionable.is_empty() {
-        return None;
-    }
-
-    if blocking {
-        return fetch_and_cache_from_cloud(data_dir, &actionable);
-    }
-
-    let should_spawn = if let Ok(mut inflight) = IN_FLIGHT_MODELS.lock() {
-        if actionable
-            .iter()
-            .any(|c| inflight.contains(&(data_dir.to_path_buf(), c.clone())))
+impl DeviceImageCache {
+    /// 优先后台读取本地缓存，缺失时再访问云端；队列和并发数均有明确上限。
+    pub(crate) fn request(self: &Arc<Self>, model_name: &str, market_name: &str, device_name: &str) {
+        let candidates = candidate_models_for_device(model_name, market_name, device_name);
+        if candidates.is_empty() || self.lookup_candidates(&candidates).is_some() { return; }
+        let now = now_unix_ms();
+        let actionable = {
+            let mut negative = crate::host::lock_policy::reset_cache(&self.negative, "设备型号图失败冷却");
+            negative.retain(|_, ts| now.saturating_sub(*ts) < NEGATIVE_CACHE_COOLDOWN_MS);
+            candidates.into_iter().filter(|candidate| !negative.contains_key(candidate)).collect::<Vec<_>>()
+        };
+        if actionable.is_empty() { return; }
         {
-            false
-        } else {
-            for c in &actionable {
-                inflight.insert((data_dir.to_path_buf(), c.clone()));
-            }
-            true
+            // 不清空仍有工作线程持有的任务登记，否则旧任务可能错误撤销新登记。
+            let Ok(mut pending) = crate::host::lock_policy::lock_required(&self.in_flight, "设备型号图调度") else {
+                return;
+            };
+            if pending.len().saturating_add(actionable.len()) > 64 || actionable.iter().any(|candidate| pending.contains(candidate)) { return; }
+            pending.extend(actionable.iter().cloned());
         }
-    } else {
-        false
-    };
-
-    if should_spawn {
-        let data_dir_owned = data_dir.to_path_buf();
-        std::thread::spawn(move || {
-            let _ = fetch_and_cache_from_cloud(&data_dir_owned, &actionable);
-            if let Ok(mut inflight) = IN_FLIGHT_MODELS.lock() {
-                for c in &actionable {
-                    inflight.remove(&(data_dir_owned.clone(), c.clone()));
+        let owner = Arc::downgrade(self);
+        let workers = self.workers.clone();
+        crate::host::async_rt::spawn(async move {
+            let Ok(_permit) = workers.acquire_owned().await else { return; };
+            let Some(cache) = owner.upgrade() else { return; };
+            let worker = cache.clone();
+            let candidates = actionable.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if lookup_cached_device_model(&worker, &candidates).is_none() {
+                    let _ = fetch_and_cache_from_cloud(worker, &candidates);
                 }
-            }
+            }).await;
+            let Ok(mut pending) = crate::host::lock_policy::lock_required(&cache.in_flight, "设备型号图调度") else {
+                return;
+            };
+            for candidate in actionable { pending.remove(&candidate); }
         });
     }
-    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_canvas_centers_portrait_and_landscape_images_without_stretching() {
+        let dir = std::env::temp_dir().join(format!("device-canvas-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        for (w, h, x_range, y_range) in [(200, 100, 0..60, 16..46), (100, 200, 14..45, 0..62)] {
+            let source = dir.join(format!("fixture-{w}_0.png"));
+            image::RgbaImage::from_pixel(w, h, image::Rgba([100, 150, 200, 255]))
+                .save(&source)
+                .unwrap();
+            let path = ensure_exact_canvas_png(&source, 60, 62);
+            let canvas = image::open(&path).unwrap().into_rgba8();
+            assert_eq!(canvas.dimensions(), (60, 62));
+            for (x, y, pixel) in canvas.enumerate_pixels() {
+                assert_eq!(pixel[3] > 0, x_range.contains(&x) && y_range.contains(&y));
+            }
+            assert_eq!(ensure_exact_canvas_png(&path, 60, 62), path);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn image_cache_memory_is_local_to_instance_and_expires() {
+        let first = DeviceImageCache::new(Path::new("fixture-one"));
+        let second = DeviceImageCache::new(Path::new("fixture-two"));
+        let now = now_unix_ms();
+        let entry = CachedDeviceModelEntry {
+            model: "fixture-model".into(),
+            model_code: String::new(),
+            market_name: String::new(),
+            device_type: String::new(),
+            list_image_url: String::new(),
+            list_offline_image_url: String::new(),
+            detail_image_url: String::new(),
+            detail_offline_image_url: String::new(),
+            full_image_url: String::new(),
+            cache_key: "fixture-key".into(),
+            local_image_path: "fixture-image.png".into(),
+            updated_at_ms: now,
+            expires_at_ms: i64::MAX,
+        };
+        first.memory.lock().unwrap().insert(entry.model.clone(), entry.clone());
+        assert_eq!(first.lookup(&entry.model, "", ""), Some(entry.clone()));
+        assert_eq!(second.lookup(&entry.model, "", ""), None);
+        first.memory.lock().unwrap().get_mut(&entry.model).unwrap().expires_at_ms = 0;
+        assert_eq!(first.lookup(&entry.model, "", ""), None);
+    }
+
+    #[test]
+    fn image_cache_refuses_new_work_when_pending_queue_is_full() {
+        let cache = DeviceImageCache::new(Path::new("fixture-cache"));
+        cache.in_flight.lock().unwrap().extend((0..64).map(|i| format!("fixture-{i}")));
+        cache.request("fixture-next", "", "");
+        let pending = cache.in_flight.lock().unwrap();
+        assert_eq!(pending.len(), 64);
+        assert!(!pending.contains("fixture-next"));
+    }
 }

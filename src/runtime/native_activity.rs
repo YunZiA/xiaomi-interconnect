@@ -5,7 +5,7 @@ use crate::continuity::session::route_activity::{
     ActivityOpenReceipt, RouteActivities, RouteActivityRegistry,
 };
 use interconnect_core::sdk::{
-    EngineEvent, EngineRoutes, EngineSnapshot, InterconnectEngine, MediumKind, TopicEnvelope,
+    ChannelState, DeliveryReceipt, DeliveryState, EngineRoutes, EngineSnapshot, InterconnectEngine, MediumKind, TopicEnvelope,
 };
 use std::{
     collections::HashMap,
@@ -15,7 +15,7 @@ use std::{
 struct Pending {
     receipt: ActivityOpenReceipt,
     service: String,
-    sender: interconnect_core::sdk::ChannelSender,
+    delivery: DeliveryReceipt,
     started: Instant,
 }
 
@@ -24,6 +24,14 @@ struct Activity {
     pending: Option<Pending>,
     opened: Option<(String, interconnect_core::sdk::ChannelSender)>,
     next_open: Instant,
+    topic_deliveries: Vec<(TopicEnvelope, DeliveryReceipt)>,
+}
+
+impl Drop for Activity {
+    fn drop(&mut self) {
+        if let Some(pending) = &self.pending { pending.delivery.cancel_queued(); }
+        for (_, receipt) in &self.topic_deliveries { receipt.cancel_queued(); }
+    }
 }
 
 pub(super) struct NativeActivities {
@@ -38,40 +46,6 @@ impl NativeActivities {
             registry,
             routes,
             peers: HashMap::new(),
-        }
-    }
-
-    pub(super) fn on_event(&mut self, event: &EngineEvent) {
-        if let EngineEvent::ChannelClosed { peer, lease_id, .. } = event {
-            if let Some(entry) = self.peers.get_mut(&peer.short_id) {
-                if entry
-                    .opened
-                    .as_ref()
-                    .is_some_and(|(_, sender)| sender.lease_id() == *lease_id)
-                {
-                    let (service, _) = entry.opened.take().unwrap();
-                    entry.activity.channel_closed(&service);
-                }
-            }
-            return;
-        }
-        let (peer, lease_id, opened) = match event {
-            EngineEvent::ChannelOpened { peer, lease_id, .. } => (peer, lease_id, true),
-            EngineEvent::LogicalChannelFailed { peer, lease_id, .. } => (peer, lease_id, false),
-            _ => return,
-        };
-        if let Some(entry) = self.peers.get_mut(&peer.short_id) {
-            if entry
-                .pending
-                .as_ref()
-                .is_some_and(|request| request.sender.lease_id() == *lease_id)
-            {
-                let request = entry.pending.take().unwrap();
-                entry.activity.complete_open(request.receipt, opened);
-                if opened {
-                    entry.opened = Some((request.service, request.sender));
-                }
-            }
         }
     }
 
@@ -102,8 +76,12 @@ impl NativeActivities {
                     pending: None,
                     opened: None,
                     next_open: now,
+                    topic_deliveries: Vec::new(),
                 }
             });
+            entry.topic_deliveries.retain(|(_, receipt)| !receipt.snapshot().state.is_terminal());
+            // 不因本地队列积压而不断生成新的订阅请求。
+            if entry.topic_deliveries.is_empty() {
             if let Ok(frames) = entry.activity.poll_topic_frames(local_id, now) {
                 for frame in frames {
                     if let Ok(records) =
@@ -111,25 +89,38 @@ impl NativeActivities {
                     {
                         for record in records {
                             let topic = TopicEnvelope::from(record);
-                            if let Err(error) = engine.publish_topic(
+                            match engine.publish_topic_tracked(
                                 id,
-                                topic.key,
-                                topic.base_data,
-                                topic.extend_data,
+                                topic.key.clone(),
+                                topic.base_data.clone(),
+                                topic.extend_data.clone(),
                             ) {
-                                tracing::debug!(%error, "SDK 周期业务主题未入队");
+                                Ok(receipt) => {
+                                    entry.activity.report_topic_delivery(&topic, Some(&receipt));
+                                    entry.topic_deliveries.push((topic, receipt));
+                                }
+                                Err(error) => {
+                                    entry.activity.report_topic_delivery(&topic, None);
+                                    tracing::debug!(%error, "SDK 周期业务主题未入队");
+                                }
                             }
                         }
                     }
                 }
             }
-            if entry.pending.as_ref().is_some_and(|request| {
-                !request.sender.is_open()
-                    || now.duration_since(request.started) > Duration::from_secs(55)
-            }) {
-                let request = entry.pending.take().unwrap();
-                request.sender.close();
-                entry.activity.complete_open(request.receipt, false);
+            }
+            if let Some(request) = &entry.pending {
+                let state = request.delivery.snapshot().state;
+                let expired = now.duration_since(request.started) > Duration::from_secs(55);
+                if expired { request.delivery.cancel_queued(); }
+                if state.is_terminal() {
+                    let request = entry.pending.take().unwrap();
+                    let current = self.routes.sender_for(&id.to_string(), &request.service)
+                        .filter(|sender| sender.snapshot().state == ChannelState::Open);
+                    let opened = current.is_some() && state != DeliveryState::NotSent;
+                    entry.activity.complete_open(request.receipt, opened);
+                    if opened { entry.opened = current.map(|sender| (request.service, sender)); }
+                }
             }
             if entry
                 .opened
@@ -143,17 +134,18 @@ impl NativeActivities {
                 entry.next_open = now + Duration::from_secs(3);
                 for pending in entry.activity.due_channel_opens(local_id, now) {
                     let action = pending.action;
-                    match engine.open_rpc_channel(
+                    match self.routes.send_or_open_with_receipt(
                         id,
                         &action.service_name,
-                        Some(action.initial_payload),
+                        action.initial_payload,
                         Some(action.trust_level),
                     ) {
-                        Ok(sender) => {
+                        Ok((_sender, delivery)) => {
+                            entry.activity.report_delivery(&pending.receipt, &delivery);
                             entry.pending = Some(Pending {
                                 receipt: pending.receipt,
                                 service: action.service_name,
-                                sender,
+                                delivery,
                                 started: now,
                             });
                             break;

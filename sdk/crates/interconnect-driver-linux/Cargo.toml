@@ -4,12 +4,18 @@ description = "小米互联 SDK 的 Linux 硬件驱动"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["bluer-backend"]
+bluer-backend = ["dep:bluer"]
+zbus-backend = ["dep:zbus"]
+
 [target.'cfg(target_os = "linux")'.dependencies]
 interconnect-core = { path = "../interconnect-core" }
 anyhow.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-bluer = { version = "0.17.4", features = ["bluetoothd"] }
+bluer = { version = "0.17.4", features = ["bluetoothd"], optional = true }
+zbus = { version = "5.19", default-features = false, features = ["tokio"], optional = true }
 tokio-stream = "0.1.19"
 libc = "0.2"
 uuid = { version = "1", features = ["v4"] }

@@ -68,7 +68,8 @@ pub(crate) fn resolve_file_name_icon_opt(file_name: &str) -> Option<SharedString
         return None;
     }
 
-    if let Ok(guard) = EXT_ICON_CACHE.lock() {
+    {
+        let guard = crate::host::lock_policy::reset_cache(&EXT_ICON_CACHE, "文件扩展名图标");
         if let Some(cached) = guard.get(&ext) {
             return Some(cached.clone());
         }
@@ -103,9 +104,8 @@ pub(crate) fn resolve_file_name_icon_opt(file_name: &str) -> Option<SharedString
     };
 
     if let Some(path) = resolved.as_ref() {
-        if let Ok(mut guard) = EXT_ICON_CACHE.lock() {
-            guard.insert(ext, path.clone());
-        }
+        crate::host::lock_policy::reset_cache(&EXT_ICON_CACHE, "文件扩展名图标")
+            .insert(ext, path.clone());
     }
     resolved
 }
@@ -164,12 +164,13 @@ pub(crate) fn device_model_image_sized(
                 .object_fit(gpui::ObjectFit::Fill);
         }
     }
-    let fallback = if dev.device_type.to_ascii_lowercase().contains("pc")
-        || dev.device_type.to_ascii_lowercase().contains("mac")
-    {
+    let kind = dev.device_type.to_ascii_lowercase();
+    let fallback = if dev.is_tablet() {
+        "device_tablet.svg"
+    } else if kind.contains("pc") || kind.contains("mac") {
         "device_pc.png"
     } else {
-        "device_phone.png"
+        "device_phone.svg"
     };
     img(sidebar_icon(fallback))
         .w(px(width_dp))

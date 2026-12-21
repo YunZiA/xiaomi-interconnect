@@ -1,12 +1,13 @@
 //! `我的账号`分页：小米账号登录状态与本机名称、设备标识管理。
 
+use crate::gpui_app::components::tokens::{FONT_BODY_SM, FONT_CAPTION_COMPACT, FONT_LG, FONT_MD, FONT_TITLE, RADIUS_CARD};
+use crate::gpui_app::components::{InputFrameStyle, ui_input_frame};
 use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px};
 
 use super::ControlCenterModal;
 use crate::gpui_app::assets::avatar_image_sized;
 use crate::gpui_app::components::{
-    ButtonSize, ButtonVariant, card_bg as comp_card_bg, row_divider_color as comp_row_divider,
-    ui_button, ui_grouped_card, ui_section_label,
+    ButtonSize, ButtonVariant, card_bg as comp_card_bg, ui_button, ui_grouped_card, ui_section_label,
 };
 use crate::gpui_app::store::Confirmable;
 use crate::gpui_app::theme::ThemePalette;
@@ -20,7 +21,6 @@ impl ControlCenterModal {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let card_bg = comp_card_bg(palette);
-        let div_col = comp_row_divider(palette);
         let display_name = if !self.snapshot(cx).logged_in {
             "未登录小米账号".to_owned()
         } else if !self.snapshot(cx).account_nickname.is_empty() {
@@ -45,7 +45,7 @@ impl ControlCenterModal {
                     .w_full()
                     .px_4()
                     .py_3()
-                    .rounded(px(12.0))
+                    .rounded(px(RADIUS_CARD))
                     .bg(card_bg)
                     .overflow_hidden()
                     .flex()
@@ -75,7 +75,7 @@ impl ControlCenterModal {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .text_size(px(15.0))
+                                        .text_size(px(FONT_TITLE))
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(gpui::white())
                                         .child("米")
@@ -93,7 +93,7 @@ impl ControlCenterModal {
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(px(14.5))
+                                            .text_size(px(FONT_LG))
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(palette.text_primary)
                                             .child(display_name),
@@ -101,7 +101,7 @@ impl ControlCenterModal {
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(px(11.5))
+                                            .text_size(px(FONT_CAPTION_COMPACT))
                                             .text_color(palette.text_muted)
                                             .child(if !self.snapshot(cx).logged_in {
                                                 "登录后自动发现同账号小米设备".to_owned()
@@ -131,22 +131,28 @@ impl ControlCenterModal {
                             palette,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
+                            if this.busy_message(cx).is_some() {
+                                return;
+                            }
                             if !this.request_confirm("ctrl_logout", cx) {
                                 return;
                             }
-                            this.update_snapshot(cx, |snapshot| snapshot.logged_in = false);
+                            this.set_busy_message(Some("正在退出小米账号…".into()), cx);
                             cx.notify();
                             let client = this.client.clone();
+                            let snapshot_client = client.clone();
                             cx.spawn(async move |this, cx| {
-                                let (result, snap) = cx
+                                let result = cx
                                     .background_executor()
-                                    .spawn(async move {
-                                        let result = client.logout();
-                                        (result, client.fetch_snapshot())
-                                    })
+                                    .spawn(async move { client.logout() })
+                                    .await;
+                                let Ok(command) = this.update(cx, |this, cx| this.begin_snapshot_command(cx)) else { return; };
+                                let snap = cx.background_executor()
+                                    .spawn(async move { snapshot_client.fetch_snapshot() })
                                     .await;
                                 let _ = this.update(cx, |this, cx| {
-                                    this.replace_snapshot(snap, cx);
+                                    this.set_busy_message(None, cx);
+                                    this.replace_snapshot(&command, snap, cx);
                                     match result {
                                         Ok(()) => this.show_toast("已退出小米账号", cx),
                                         Err(err) => {
@@ -186,8 +192,6 @@ impl ControlCenterModal {
                                     .w_full()
                                     .py_2p5()
                                     .min_h(px(44.0))
-                                    .border_b_1()
-                                    .border_color(div_col)
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -195,7 +199,7 @@ impl ControlCenterModal {
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .text_size(px(13.5))
+                                            .text_size(px(FONT_MD))
                                             .text_color(palette.text_primary)
                                             .child("本机名称"),
                                     )
@@ -208,19 +212,13 @@ impl ControlCenterModal {
                                             .justify_end()
                                             .gap_2()
                                             .child(
-                                                div()
-                                                    .h(px(30.0))
+                                                ui_input_frame(
+                                                    InputFrameStyle::Standard,
+                                                    palette,
+                                                )
                                                     .w(px(210.0))
                                                     .max_w_full()
                                                     .px_2p5()
-                                                    .rounded(px(7.0))
-                                                    .bg(palette.input_bg)
-                                                    .border_1()
-                                                    .border_color(palette.border)
-                                                    .flex()
-                                                    .items_center()
-                                                    .text_size(px(13.0))
-                                                    .text_color(palette.text_primary)
                                                     .child(self.device_name_input.clone()),
                                             )
                                             .when(show_save_btn, |row| {
@@ -264,7 +262,7 @@ impl ControlCenterModal {
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .text_size(px(13.5))
+                                            .text_size(px(FONT_MD))
                                             .text_color(palette.text_primary)
                                             .child("设备标识"),
                                     )
@@ -281,7 +279,7 @@ impl ControlCenterModal {
                                                 div()
                                                     .max_w_full()
                                                     .truncate()
-                                                    .text_size(px(12.5))
+                                                    .text_size(px(FONT_BODY_SM))
                                                     .text_color(palette.text_secondary)
                                                     .child(if device_id.is_empty() {
                                                         "—".to_owned()
@@ -326,6 +324,8 @@ impl ControlCenterModal {
         self.device_name_saving = true;
         cx.notify();
         let client = self.client.clone();
+        let command = self.begin_snapshot_command(cx);
+        let submitted_name = name.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -340,11 +340,15 @@ impl ControlCenterModal {
                 this.device_name_saving = false;
                 match result {
                     Ok(snapshot) => {
-                        this.replace_snapshot(snapshot, cx);
-                        let name = this.snapshot(cx).device_name.clone();
-                        this.last_synced_device_name = name.clone();
-                        this.device_name_input
-                            .update(cx, |input, cx| input.set_text(name, cx));
+                        let confirmed_name = snapshot.device_name.clone();
+                        this.replace_snapshot(&command, snapshot, cx);
+                        this.last_synced_device_name = confirmed_name.clone();
+                        // 只回写本次提交的输入，保留请求期间产生的尚未提交草稿。
+                        if this.device_name_input.read(cx).text().trim() == submitted_name {
+                            this.device_name_input.update(cx, |input, cx| {
+                                input.set_text_silent(confirmed_name, cx)
+                            });
+                        }
                         this.show_toast("本机名称已保存，设备广播将自动更新", cx);
                     }
                     Err(error) => this.show_toast(format!("保存本机名称失败：{error}"), cx),
@@ -357,36 +361,11 @@ impl ControlCenterModal {
 
     pub(crate) fn toggle_spoof_as_pad(&mut self, cx: &mut Context<Self>) {
         let next = !self.snapshot(cx).spoof_as_pad;
-        self.update_snapshot(cx, |snapshot| snapshot.spoof_as_pad = next);
-        cx.notify();
-        let client = self.client.clone();
-        cx.spawn(async move |this, cx| {
-            let (res, snap) = cx
-                .background_executor()
-                .spawn(async move {
-                    let r = client.set_spoof_as_pad(next);
-                    let snap = client.fetch_snapshot();
-                    (r, snap)
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.replace_snapshot(snap, cx);
-                match res {
-                    Ok(()) => this.show_toast(
-                        if next {
-                            "已切换为平板标识，正在同步至手机"
-                        } else {
-                            "已切换为电脑标识，正在同步至手机"
-                        },
-                        cx,
-                    ),
-                    Err(err) => {
-                        this.show_toast(format!("保存设备标识失败：{err}"), cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.update_setting(
+            |snapshot| snapshot.spoof_as_pad = next,
+            move |client| client.set_spoof_as_pad(next),
+            Some(if next { "已切换为平板标识，正在同步至手机" } else { "已切换为电脑标识，正在同步至手机" }),
+            "保存设备标识失败", cx,
+        );
     }
 }

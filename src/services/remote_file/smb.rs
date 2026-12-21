@@ -3,6 +3,45 @@
 use super::*;
 
 impl RemoteFileService {
+    /// 脱敏替换挂载错误与日志中的 SMB 密码，避免凭据泄露。
+    pub(super) fn redact_mount_secret(text: &str, secret: &str) -> String {
+        if secret.is_empty() {
+            text.to_string()
+        } else {
+            text.replace(secret, "***")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn gvfs_root_dir() -> Option<PathBuf> {
+        if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(runtime_dir).join("gvfs"));
+        }
+        let uid_out = Command::new("id").arg("-u").output().ok()?;
+        let uid = String::from_utf8_lossy(&uid_out.stdout).trim().to_string();
+        if uid.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(format!("/run/user/{uid}/gvfs")))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn find_gvfs_smb_mount(
+        gvfs_root: &Path,
+        peer_ip: &str,
+        samba: &RemoteSambaUserInfo,
+    ) -> Option<PathBuf> {
+        let read_dir = std::fs::read_dir(gvfs_root).ok()?;
+        for entry in read_dir.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if Self::matches_gvfs_smb_mount(&name, peer_ip, samba) {
+                return Some(entry.path());
+            }
+        }
+        None
+    }
+
     /// 触发系统原生 SMB 挂载并在系统文件管理器中打开手机存储。
     pub fn mount_and_open_in_system_file_manager(&self, raw_device_id: &str) -> Result<String> {
         let dev_id_owned = canonical_peer_key(raw_device_id);
@@ -14,24 +53,40 @@ impl RemoteFileService {
             .get(device_id)
             .cloned()
             .ok_or_else(|| anyhow!("未找到设备 {device_id}"))?;
-        let verified_mount =
-            if let (Some(samba), false) = (&state.samba_info, state.peer_ip.is_empty()) {
-                Self::try_mount_smb_native(&state.peer_ip, samba).ok()
-            } else {
-                None
-            };
-        let mount_target = if let Some(path) = &verified_mount {
-            path.clone()
-        } else if let (Some(samba), false) = (&state.samba_info, state.peer_ip.is_empty()) {
-            samba.smb_url(&state.peer_ip)
-        } else {
+        if state.peer_ip.is_empty() {
+            bail!("当前未建立与手机的局域网连接，无法挂载手机存储");
+        }
+        let Some(samba) = &state.samba_info else {
+            if let Some(last_err) = state.last_error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                bail!("{last_err}");
+            }
             bail!("当前仅同步了文件索引，手机端 SMB 文件服务尚未就绪，请点击右上角「连接」重试");
         };
+
+        let mount_target = match Self::try_mount_smb_native(&state.peer_ip, samba) {
+            Ok(path) => path,
+            Err(err) => {
+                let safe_err = Self::redact_mount_secret(&err.to_string(), &samba.password);
+                warn!(%device_id, error = %safe_err, "系统原生 SMB 挂载失败");
+                let mut guard = self.devices.write().unwrap();
+                if let Some(s) = guard.get_mut(device_id) {
+                    if s.peer_ip == state.peer_ip && s.samba_info.as_ref() == Some(samba) {
+                        s.local_mount_path = None;
+                        s.last_error = Some(safe_err.clone());
+                        s.updated_at_ms = unix_ms_i64();
+                    }
+                }
+                bail!("{safe_err}");
+            }
+        };
+
         {
             let mut guard = self.devices.write().unwrap();
             if let Some(s) = guard.get_mut(device_id) {
-                if s.peer_ip == state.peer_ip && s.samba_info == state.samba_info {
-                    s.local_mount_path = verified_mount;
+                if s.peer_ip == state.peer_ip && s.samba_info.as_ref() == Some(samba) {
+                    s.local_mount_path = Some(mount_target.clone());
+                    s.last_error = None;
+                    s.updated_at_ms = unix_ms_i64();
                 }
             }
         }
@@ -61,30 +116,101 @@ impl RemoteFileService {
         #[cfg(target_os = "linux")]
         {
             let smb_url = samba.smb_url(peer_ip);
-            let mut child = Command::new("gio")
-                .args(["mount", &smb_url])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?;
-            if let Some(mut stdin) = child.stdin.take() {
-                // gio mount 依次读取 Domain(默认回车) + Password
-                let _ = writeln!(stdin, "\n{}", samba.password);
-            }
-            let _ = child.wait();
-            if let Ok(uid_out) = Command::new("id").arg("-u").output() {
-                let uid = String::from_utf8_lossy(&uid_out.stdout).trim().to_string();
-                let gvfs_root = PathBuf::from(format!("/run/user/{uid}/gvfs"));
-                if let Ok(read_dir) = std::fs::read_dir(&gvfs_root) {
-                    for entry in read_dir.flatten() {
-                        let name = entry.file_name().to_string_lossy().to_string();
-                        if Self::matches_gvfs_smb_mount(&name, peer_ip, samba) {
-                            return Ok(entry.path().to_string_lossy().to_string());
-                        }
+            let gvfs_root = Self::gvfs_root_dir();
+            if let Some(root) = &gvfs_root {
+                if let Some(existing) = Self::find_gvfs_smb_mount(root, peer_ip, samba) {
+                    if std::fs::read_dir(&existing).is_ok() {
+                        return Ok(existing.to_string_lossy().to_string());
                     }
+                    // 陈旧或断链 GVFS 挂载点先卸载再重新挂载。
+                    let _ = Command::new("gio")
+                        .args(["mount", "-u", &smb_url])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
                 }
             }
-            bail!("GVFS mount path not found yet")
+
+            let mut child = match Command::new("gio")
+                .args(["mount", &smb_url])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    bail!("系统未安装 gio / GVFS SMB 组件，无法执行 SMB 挂载");
+                }
+                Err(err) => return Err(err.into()),
+            };
+
+            if let Some(mut stdin) = child.stdin.take() {
+                // gio mount 依次读取 Domain(默认回车) + Password，随后关闭 stdin 避免阻塞等待后续提示。
+                let _ = writeln!(stdin, "\n{}", samba.password);
+            }
+            let stdout_pipe = child.stdout.take();
+            let stderr_pipe = child.stderr.take();
+            let stdout_reader = std::thread::spawn(move || -> String {
+                let mut buf = String::new();
+                if let Some(mut out) = stdout_pipe {
+                    let _ = out.read_to_string(&mut buf);
+                }
+                buf
+            });
+            let stderr_reader = std::thread::spawn(move || -> String {
+                let mut buf = String::new();
+                if let Some(mut err) = stderr_pipe {
+                    let _ = err.read_to_string(&mut buf);
+                }
+                buf
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let status = loop {
+                if let Some(status) = child.try_wait()? {
+                    break status;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    bail!("挂载超时：连接手机 SMB 服务无响应");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+
+            let _stdout_text = stdout_reader.join().unwrap_or_default();
+            let raw_stderr = stderr_reader.join().unwrap_or_default();
+            let stderr_clean = Self::redact_mount_secret(raw_stderr.trim(), &samba.password);
+            let already_mounted = stderr_clean.contains("已挂载")
+                || stderr_clean.to_ascii_lowercase().contains("already mounted");
+
+            if !status.success() && !already_mounted {
+                let detail = if stderr_clean.is_empty() {
+                    format!("gio mount 失败 (退出码: {:?})", status.code())
+                } else {
+                    stderr_clean
+                };
+                bail!("SMB 挂载失败：{detail}");
+            }
+
+            if let Some(root) = &gvfs_root {
+                for _ in 0..20 {
+                    if let Some(path) = Self::find_gvfs_smb_mount(root, peer_ip, samba) {
+                        if std::fs::read_dir(&path).is_ok() {
+                            return Ok(path.to_string_lossy().to_string());
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            if !stderr_clean.is_empty() {
+                bail!("SMB 挂载未就绪（未在 GVFS 中发现可读目录）：{stderr_clean}");
+            }
+            bail!("SMB 挂载未就绪：未在 GVFS 中找到手机共享目录（请确认系统已安装 gvfs-smb）")
         }
         #[cfg(target_os = "windows")]
         {
@@ -128,8 +254,13 @@ impl RemoteFileService {
             .split(',')
             .filter_map(|s| s.split_once('='))
             .collect();
-        fields.get("server") == Some(&peer_ip)
-            && fields.get("share") == Some(&samba.effective_share_name())
+        let expected_share = samba.effective_share_name().trim_matches('/');
+        fields
+            .get("server")
+            .is_some_and(|s| s.eq_ignore_ascii_case(peer_ip.trim()))
+            && fields
+                .get("share")
+                .is_some_and(|s| s.trim_matches('/').eq_ignore_ascii_case(expected_share))
             && fields.get("user") == Some(&samba.user_name.as_str())
             && fields
                 .get("port")

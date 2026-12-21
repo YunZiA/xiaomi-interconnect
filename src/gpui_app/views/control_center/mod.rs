@@ -6,17 +6,20 @@ pub mod diagnostics;
 pub mod general;
 pub mod interconnect;
 
+use crate::gpui_app::components::tokens::{FONT_MD, RADIUS_CARD_LG, RADIUS_MD};
+use std::collections::VecDeque;
 use gpui::{
-    BoxShadow, Context, Focusable, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, point, px, transparent_black,
+    BoxShadow, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, Window, deferred, div, point, prelude::*, px, transparent_black,
 };
 
 use crate::gpui_app::assets::app_icon;
+use crate::gpui_app::backend::{AppSnapshot, DaemonClient};
 use crate::gpui_app::components::{FocusScopeExt, reset_scroll};
 use crate::gpui_app::components::{
-    HEADER_HEIGHT_PX, WindowDragExt, ui_icon_button, ui_window_controls,
+    HEADER_HEIGHT_PX, WindowDragExt, ui_icon_button, ui_popover_backdrop, ui_window_controls,
 };
-use crate::gpui_app::store::{ConfirmGuard, ViewServices};
+use crate::gpui_app::store::{ConfirmGuard, SnapshotCommand, ViewServices};
 use crate::gpui_app::text_input::{TextInput, TextInputEvent};
 use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page::{PageEvent, WorkspacePage, impl_page_services};
@@ -32,11 +35,114 @@ pub(crate) struct ControlCenterModal {
     last_synced_device_name: String,
     device_name_input: Entity<TextInput>,
     device_name_saving: bool,
+    pending_settings: VecDeque<SettingCommand>,
+    setting_in_progress: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpui_app::store::test_support::TestBackend;
+    use std::sync::{Arc, Mutex};
+
+    #[gpui::test]
+    fn consecutive_settings_are_written_in_click_order(cx: &mut gpui::TestAppContext) {
+        let backend = TestBackend::new();
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let view = cx.new(|cx| {
+            let services =
+                ViewServices::with_snapshot(backend.client.clone(), AppSnapshot::default(), cx);
+            ControlCenterModal::new(services, cx)
+        });
+        view.update(cx, |view, cx| {
+            for (id, enabled) in [(1, true), (2, false), (3, true)] {
+                let writes = writes.clone();
+                view.update_setting(
+                    |snapshot| snapshot.spoof_as_pad = enabled,
+                    move |_| {
+                        writes.lock().unwrap().push(id);
+                        Ok(())
+                    },
+                    None,
+                    "测试写入失败",
+                    cx,
+                );
+            }
+            assert!(view.snapshot(cx).spoof_as_pad);
+            assert!(view.setting_in_progress);
+            assert_eq!(view.pending_settings.len(), 2);
+        });
+        cx.run_until_parked();
+        assert_eq!(*writes.lock().unwrap(), vec![1, 2, 3]);
+        view.update(cx, |view, _| {
+            assert!(!view.setting_in_progress);
+            assert!(view.pending_settings.is_empty());
+        });
+    }
+}
+
+struct SettingCommand {
+    revision: SnapshotCommand,
+    write: Box<dyn FnOnce(DaemonClient) -> anyhow::Result<()> + Send>,
+    success: Option<&'static str>,
+    failure: &'static str,
 }
 
 impl_page_services!(ControlCenterModal);
 
 impl ControlCenterModal {
+    /// 设置变更统一使用 Store 的命令租约：先展示乐观值，再由后台写入及读取确认状态。
+    fn update_setting(
+        &mut self,
+        optimistic: impl FnOnce(&mut AppSnapshot),
+        write: impl FnOnce(DaemonClient) -> anyhow::Result<()> + Send + 'static,
+        success: Option<&'static str>,
+        failure: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_snapshot(cx, optimistic);
+        let revision = self.begin_snapshot_command(cx);
+        self.pending_settings.push_back(SettingCommand {
+            revision, write: Box::new(write), success, failure,
+        });
+        cx.notify();
+        self.run_next_setting(cx);
+    }
+
+    /// 后台写入按点击顺序串行执行，避免连续切换时较旧的设置反而最后落盘。
+    fn run_next_setting(&mut self, cx: &mut Context<Self>) {
+        if self.setting_in_progress { return; }
+        let Some(SettingCommand { revision, write, success, failure }) = self.pending_settings.pop_front() else {
+            return;
+        };
+        self.setting_in_progress = true;
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let (result, snapshot) = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = write(client.clone());
+                    (result, client.fetch_snapshot())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.replace_snapshot(&revision, snapshot, cx);
+                match result {
+                    Ok(()) => {
+                        if let Some(message) = success {
+                            this.show_toast(message, cx);
+                        }
+                    }
+                    Err(error) => this.show_toast(format!("{failure}：{error}"), cx),
+                }
+                this.setting_in_progress = false;
+                this.run_next_setting(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
         let initial_device_name = services.snapshot(cx).device_name.clone();
         let last_synced_device_name = initial_device_name.clone();
@@ -53,7 +159,17 @@ impl ControlCenterModal {
             },
         )
         .detach();
-        services.observe_runtime(cx);
+        cx.observe(&services.runtime, |this, _, cx| {
+            let snapshot_name = this.snapshot(cx).device_name.clone();
+            // 用户正在编辑时保留未提交的草稿；只同步仍等于上次已知值的输入框。
+            if snapshot_name != this.last_synced_device_name
+                && this.device_name_input.read(cx).text() == this.last_synced_device_name
+            {
+                this.last_synced_device_name = snapshot_name.clone();
+                this.device_name_input.update(cx, |input, cx| input.set_text_silent(snapshot_name, cx));
+            }
+            cx.notify();
+        }).detach();
         Self {
             services,
             confirm: Default::default(),
@@ -63,6 +179,8 @@ impl ControlCenterModal {
             last_synced_device_name,
             device_name_input,
             device_name_saving: false,
+            pending_settings: VecDeque::new(),
+            setting_in_progress: false,
         }
     }
     pub(crate) fn tab(&self) -> ControlTab {
@@ -92,19 +210,12 @@ impl ControlCenterModal {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(dir) = paths.into_iter().next() {
                     let _ = this.update(cx, |this, cx| {
-                        let client = this.client.clone();
-                        match client.set_mishare_save_dir(&dir) {
-                            Ok(()) => {
-                                this.update_snapshot(cx, |snapshot| {
-                                    snapshot.mishare_save_dir = dir.to_string_lossy().into_owned()
-                                });
-                                this.show_toast("已更新小米互传保存位置", cx);
-                            }
-                            Err(e) => {
-                                this.show_toast(format!("设置保存目录失败：{e}"), cx);
-                            }
-                        }
-                        cx.notify();
+                        let display = dir.to_string_lossy().into_owned();
+                        this.update_setting(
+                            |snapshot| snapshot.mishare_save_dir = display,
+                            move |client| client.set_mishare_save_dir(&dir),
+                            Some("已更新小米互传保存位置"), "设置保存目录失败", cx,
+                        );
                     });
                 }
             }
@@ -132,14 +243,6 @@ impl WorkspacePage for ControlCenterModal {
 }
 impl Render for ControlCenterModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let snapshot_name = self.snapshot(cx).device_name.clone();
-        if snapshot_name != self.last_synced_device_name
-            && !self.device_name_input.focus_handle(cx).is_focused(window)
-        {
-            self.last_synced_device_name = snapshot_name.clone();
-            self.device_name_input
-                .update(cx, |input, cx| input.set_text(snapshot_name, cx));
-        }
         let palette = ThemePalette::resolve(
             crate::gpui_app::theme::current_theme_mode(),
             window.appearance(),
@@ -164,8 +267,6 @@ impl ControlCenterModal {
         } else {
             palette.elevated_bg
         };
-        let split_border = palette.border;
-        let divider_col = palette.row_divider;
 
         let tab_content = match self.control_tab {
             ControlTab::Account => self
@@ -240,10 +341,8 @@ impl ControlCenterModal {
                             .max_w_full()
                             .h(px(460.0))
                             .max_h_full()
-                            .rounded(px(14.0))
+                            .rounded(px(RADIUS_CARD_LG))
                             .bg(right_bg)
-                            .border_1()
-                            .border_color(split_border)
                             .shadow(vec![BoxShadow {
                                 color: palette.shadow_lg,
                                 blur_radius: px(32.0),
@@ -254,16 +353,7 @@ impl ControlCenterModal {
                             .on_scroll(|_, _, cx| {
                                 cx.stop_propagation();
                             })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        if this.ttl_dropdown_open {
-                                            this.ttl_dropdown_open = false;
-                                            cx.notify();
-                                        }
-                                    }),
-                                )
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .flex()
                             .flex_row()
                             .child(
@@ -273,8 +363,6 @@ impl ControlCenterModal {
                                     .h_full()
                                     .rounded_l(px(14.0))
                                     .bg(sidebar_bg)
-                                    .border_r_1()
-                                    .border_color(divider_col)
                                     .pt_4()
                                     .px_2p5()
                                     .pb_4()
@@ -299,7 +387,7 @@ impl ControlCenterModal {
                                         palette,
                                         cx,
                                     ))
-                                    .child(div().mx_2().my_1p5().h(px(1.0)).bg(divider_col))
+                                    .child(div().mx_2().my_1p5().h(px(8.0)))
                                     .child(self.render_control_nav_item(
                                         "ctrl-nav-diagnostics",
                                         ControlTab::Diagnostics,
@@ -363,6 +451,12 @@ impl ControlCenterModal {
                             ),
                     ),
             )
+            .when(self.control_tab == ControlTab::General && self.snapshot(cx).history_persistence_enabled && self.ttl_dropdown_open, |root| {
+                let weak = cx.weak_entity();
+                root.child(deferred(ui_popover_backdrop("ctrl-ttl-backdrop", move |_, cx| {
+                    let _ = weak.update(cx, |this, cx| this.close_popovers(cx));
+                })))
+            })
     }
 
     fn render_control_nav_item(
@@ -386,7 +480,7 @@ impl ControlCenterModal {
             .w_full()
             .h(px(34.0))
             .px_3()
-            .rounded(px(8.0))
+            .rounded(px(RADIUS_MD))
             .bg(if selected {
                 selected_bg
             } else {
@@ -404,7 +498,7 @@ impl ControlCenterModal {
             }))
             .flex()
             .items_center()
-            .text_size(px(13.5))
+            .text_size(px(FONT_MD))
             .font_weight(if selected {
                 gpui::FontWeight::SEMIBOLD
             } else {

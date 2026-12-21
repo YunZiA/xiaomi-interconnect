@@ -3,6 +3,28 @@
 use super::*;
 
 impl MirrorCastChannelService {
+    /// 窗口输入不能在租约替换时迁移。已撤销的屏幕不回退到设备级队列。
+    pub(crate) fn send_screen_input(
+        &self,
+        key: &MirrorScreenKey,
+        message: MirrorCastMessage,
+    ) -> Option<interconnect_core::sdk::DeliveryReceipt> {
+        let sessions = self.sessions.read().unwrap();
+        let session = sessions.get(&key.peer_id)?;
+        if !session
+            .screens
+            .get(&key.screen_id)
+            .is_some_and(|cfg| key.matches(cfg))
+        {
+            return None;
+        }
+        session
+            .signaling_sender()?
+            .send_lease_bound(message.encode())
+            .inspect_err(|_| tracing::debug!(screen_id = key.screen_id, "投屏输入未进入原信令租约"))
+            .ok()
+    }
+
     /// 将 `MirrorCastMessage` 入队到通用出站队列。
     pub fn queue_message(&self, message: &MirrorCastMessage) -> Vec<u8> {
         let encoded = message.encode();
@@ -171,8 +193,11 @@ impl MirrorCastChannelService {
     }
 
     pub(crate) fn requeue_targeted_outbound_for(&self, peer_id: &str, packets: Vec<Vec<u8>>) {
-        if packets.is_empty() { return; }
-        let peer = self.canonical_peer_for_target(peer_id)
+        if packets.is_empty() {
+            return;
+        }
+        let peer = self
+            .canonical_peer_for_target(peer_id)
             .unwrap_or_else(|| crate::continuity::netbus::peer::canonical_peer_key(peer_id));
         let mut queues = self.outbound_by_peer.lock().unwrap();
         let queue = queues.entry(peer).or_default();

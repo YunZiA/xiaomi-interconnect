@@ -1,7 +1,7 @@
 //! WinRT 广播观察及原生 Buffer 转换。
 
 use anyhow::Result;
-use interconnect_core::{driver_api::{BleAddress as Address, BleAddressKind, BleEndpointScope, BleScanConfig, BleScanSession, BoxFuture, ble_constants::XIAOMI_MANUFACTURER_ID}, sdk::ble::XiaomiBleAdvertisement};
+use interconnect_core::driver_api::{BleAddress as Address, BleAddressKind, BleEndpointScope, BleScanConfig, BleScanObservation, BleScanSession, BoxFuture};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use super::winrt;
 
@@ -12,12 +12,13 @@ pub struct BleScanner {
     active: Arc<AtomicBool>,
 }
 
-/// 同一广播可以同时包含厂商数据与 FCC0 服务数据；优先保留带剪贴板载荷的服务数据。
-pub(crate) fn parse_winrt_advertisement(
+/// 保留原生广播的厂商数据及 16 位服务数据，业务优先级由 Core 决定。
+fn read_winrt_advertisement(
     advertisement: &windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisement,
     address: Address,
     rssi: Option<i16>,
-) -> Option<XiaomiBleAdvertisement> {
+) -> BleScanObservation {
+    let mut observation = BleScanObservation { address, rssi, ..Default::default() };
     if let Ok(sections) = advertisement.DataSections() {
         for section in sections {
             if section.DataType().unwrap_or(0) != 0x16 {
@@ -27,35 +28,30 @@ pub(crate) fn parse_winrt_advertisement(
             let Ok(bytes) = winrt::buffer_to_vec(&buf) else {
                 continue;
             };
-            if bytes.starts_with(&[0xC0, 0xFC]) {
-                if let Some(parsed) = XiaomiBleAdvertisement::parse_fcc0(address, rssi, &bytes[2..]) {
-                    return Some(parsed);
-                }
+            if bytes.len() >= 2 {
+                let short = u16::from_le_bytes([bytes[0], bytes[1]]);
+                let uuid = uuid::Uuid::from_u128((u128::from(short) << 96) | 0x00000000_0000_1000_8000_00805f9b34fb);
+                observation.service_data.insert(uuid, bytes[2..].to_vec());
             }
         }
     }
 
     if let Ok(sections) = advertisement.ManufacturerData() {
         for section in sections {
-            if section.CompanyId().unwrap_or(0) != XIAOMI_MANUFACTURER_ID {
-                continue;
-            }
+            let Ok(company) = section.CompanyId() else { continue };
             let Ok(buf) = section.Data() else { continue };
             let Ok(bytes) = winrt::buffer_to_vec(&buf) else {
                 continue;
             };
-            if let Some(parsed) = XiaomiBleAdvertisement::parse(address, rssi, &bytes) {
-                return Some(parsed);
-            }
+            observation.manufacturer_data.insert(company, bytes);
         }
     }
-    None
+    observation
 }
 
 #[cfg(all(test, target_os = "windows"))]
 mod winrt_conversion_tests {
     use super::*;
-    use interconnect_core::sdk::ble::{build_fcc0_service_data, XiaomiAdvPayloadBuilder};
     use windows::Devices::Bluetooth::Advertisement::{
         BluetoothLEAdvertisement, BluetoothLEAdvertisementDataSection,
         BluetoothLEAdvertisementDataTypes, BluetoothLEManufacturerData,
@@ -64,9 +60,9 @@ mod winrt_conversion_tests {
     fn manufacturer_advertisement() -> BluetoothLEAdvertisement {
         crate::com::ensure_com_initialized();
         let advertisement = BluetoothLEAdvertisement::new().unwrap();
-        let data = XiaomiAdvPayloadBuilder::new(1, [1, 2, 3, 4]).build();
+        let data = vec![1, 2, 3, 4];
         let buffer = winrt::vec_to_buffer(&data).unwrap();
-        let section = BluetoothLEManufacturerData::Create(XIAOMI_MANUFACTURER_ID, &buffer).unwrap();
+        let section = BluetoothLEManufacturerData::Create(0x1234, &buffer).unwrap();
         advertisement.ManufacturerData().unwrap().Append(&section).unwrap();
         advertisement
     }
@@ -76,26 +72,27 @@ mod winrt_conversion_tests {
         for payload in [vec![0x01, 0x02, 0x03], (0..64).collect()] {
             let advertisement = manufacturer_advertisement();
             let mut data = vec![0xC0, 0xFC];
-            data.extend(build_fcc0_service_data([1, 2, 3, 4], [5, 6], "示例", &payload));
+            data.extend_from_slice(&payload);
             let buffer = winrt::vec_to_buffer(&data).unwrap();
             let section = BluetoothLEAdvertisementDataSection::Create(
                 BluetoothLEAdvertisementDataTypes::ServiceData16BitUuids().unwrap(),
                 &buffer,
             ).unwrap();
             advertisement.DataSections().unwrap().Append(&section).unwrap();
-            let parsed = parse_winrt_advertisement(&advertisement, Address::default(), Some(-50)).unwrap();
-            assert!(parsed.is_fcc0);
-            assert_eq!(parsed.fcc0_a2_payload.as_deref(), Some(payload.as_slice()));
-            assert_eq!(parsed.rssi, Some(-50));
+            let observed = read_winrt_advertisement(&advertisement, Address::default(), Some(-50));
+            let uuid = uuid::Uuid::from_u128(0x0000fcc0_0000_1000_8000_00805f9b34fb);
+            assert_eq!(observed.service_data.get(&uuid), Some(&payload));
+            assert_eq!(observed.manufacturer_data.get(&0x1234), Some(&vec![1, 2, 3, 4]));
+            assert_eq!(observed.rssi, Some(-50));
         }
     }
 
     #[test]
     fn manufacturer_only_advertisement_remains_discoverable() {
         let advertisement = manufacturer_advertisement();
-        let parsed = parse_winrt_advertisement(&advertisement, Address::default(), None).unwrap();
-        assert!(!parsed.is_fcc0);
-        assert_eq!(parsed.id_hash.as_deref(), Some(&[1, 2, 3, 4][..]));
+        let observed = read_winrt_advertisement(&advertisement, Address::default(), None);
+        assert!(observed.service_data.is_empty());
+        assert_eq!(observed.manufacturer_data.get(&0x1234), Some(&vec![1, 2, 3, 4]));
     }
 
     #[test]
@@ -108,7 +105,7 @@ mod winrt_conversion_tests {
 }
 
 impl BleScanner {
-    /// 启动 WinRT 主动扫描观察者（尝试启用扩展广播接收）并将小米广播投递至配置通道。
+    /// 启动 WinRT 主动扫描观察者并将匹配配置的原始广播投递至观察通道。
     pub async fn start(
         config: BleScanConfig,
         endpoints: BleEndpointScope,
@@ -127,6 +124,7 @@ impl BleScanner {
         let _ = watcher.SetAllowExtendedAdvertisements(true);
 
         let tx = config.observations;
+        let filter = config.filter;
         let active = Arc::new(AtomicBool::new(true));
         let callback_active = active.clone();
         let token = watcher.Received(&TypedEventHandler::new(
@@ -137,7 +135,8 @@ impl BleScanner {
                     let rssi = args.RawSignalStrengthInDBm().unwrap_or(0);
                     let address = winrt::u64_to_addr(btm_addr);
                     if let Ok(adv) = args.Advertisement() {
-                        if let Some(mut parsed) = parse_winrt_advertisement(&adv, address, Some(rssi)) {
+                        let mut parsed = read_winrt_advertisement(&adv, address, Some(rssi));
+                        if filter.matches(&parsed) {
                             if address != Address::default() {
                                 use windows::Devices::Bluetooth::BluetoothAddressType;
                                 let kind = match args.BluetoothAddressType() {

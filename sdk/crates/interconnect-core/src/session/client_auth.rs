@@ -21,35 +21,7 @@ use crate::wire::{
     trans_packet::encode_trans_packet,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HandshakeFailureKind {
-    FrameShape,
-    ConfirmationAuthentication,
-    ConfirmationMismatch,
-    PrivateDataAuthentication,
-    Other,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClientAuthError {
-    EncodeBootstrap,
-    LogicalRouteMismatch,
-    DecodeLogical,
-    UnexpectedLogicalFrame(i32),
-    PeerSyncAccountMismatch,
-    PeerKeyIndexChanged,
-    HandshakeAlert(Option<u64>),
-    HandshakeValidationFailed(SameAccountClientPhase, HandshakeFailureKind),
-    SendAuthPayload,
-}
-
-impl std::fmt::Display for ClientAuthError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "逻辑认证失败：{self:?}")
-    }
-}
-
-impl std::error::Error for ClientAuthError {}
+pub use crate::domain::failure::{ClientAuthError, HandshakeFailureKind};
 
 pub struct ClientAuthSession {
     pub local_id: u8,
@@ -207,7 +179,7 @@ impl ClientAuthSession {
         })
     }
 
-    fn handle_auth_with_sender(
+    pub(crate) fn handle_auth_with_sender(
         &mut self,
         auth: AuthHandshakeFrame,
         send: &mut impl FnMut(&[u8]) -> Result<(), ClientAuthError>,

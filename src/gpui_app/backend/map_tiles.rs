@@ -111,8 +111,7 @@ fn download_semaphore() -> &'static Semaphore {
 }
 
 #[derive(Default)]
-struct TileCacheState {
-    ready: HashMap<TileKey, PathBuf>,
+struct TileRequests {
     in_flight: HashSet<TileKey>,
     failed_until: HashMap<TileKey, Instant>,
 }
@@ -120,7 +119,8 @@ struct TileCacheState {
 /// 进程内共享瓦片缓存管理器（内存索引 + 磁盘持久化 + 下载去重）。
 pub(crate) struct TileCache {
     root_dir: PathBuf,
-    state: Mutex<TileCacheState>,
+    ready: Mutex<HashMap<TileKey, PathBuf>>,
+    requests: Mutex<TileRequests>,
 }
 
 impl TileCache {
@@ -144,7 +144,8 @@ impl TileCache {
     pub(crate) fn new(root_dir: PathBuf) -> Self {
         Self {
             root_dir,
-            state: Mutex::new(TileCacheState::default()),
+            ready: Mutex::new(HashMap::new()),
+            requests: Mutex::new(TileRequests::default()),
         }
     }
 
@@ -160,8 +161,8 @@ impl TileCache {
     /// 若命中本地缓存则返回可直接传给 GPUI `img(...)` 的文件路径。
     pub(crate) fn get_ready_path(&self, key: TileKey) -> Option<PathBuf> {
         {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(path) = guard.ready.get(&key) {
+            let guard = crate::host::lock_policy::reset_cache(&self.ready, "地图瓦片索引");
+            if let Some(path) = guard.get(&key) {
                 if path.is_file() {
                     return Some(path.clone());
                 }
@@ -170,7 +171,7 @@ impl TileCache {
 
         let disk_path = self.tile_disk_path(key);
         if is_non_empty_file(&disk_path) {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = crate::host::lock_policy::reset_cache(&self.ready, "地图瓦片索引");
             Self::insert_ready_locked(&mut guard, key, disk_path.clone());
             return Some(disk_path);
         }
@@ -182,7 +183,10 @@ impl TileCache {
     /// 返回 `true` 表示当前调用方获得了该瓦片的加载权；若已在下载或处于失败冷却期则返回 `false`。
     pub(crate) fn begin_fetch(&self, key: TileKey) -> bool {
         let now = Instant::now();
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // 请求去重是活跃任务租约，不能重置后让迟到的旧下载撤销新的请求。
+        let Ok(mut guard) = crate::host::lock_policy::lock_required(&self.requests, "地图瓦片调度") else {
+            return false;
+        };
         if guard.in_flight.contains(&key) {
             return false;
         }
@@ -197,34 +201,38 @@ impl TileCache {
     }
 
     fn finish_fetch_success(&self, key: TileKey, path: PathBuf) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.in_flight.remove(&key);
-        guard.failed_until.remove(&key);
-        Self::insert_ready_locked(&mut guard, key, path);
+        if let Ok(mut guard) = crate::host::lock_policy::lock_required(&self.requests, "地图瓦片调度") {
+            guard.in_flight.remove(&key);
+            guard.failed_until.remove(&key);
+        }
+        Self::insert_ready_locked(
+            &mut crate::host::lock_policy::reset_cache(&self.ready, "地图瓦片索引"), key, path,
+        );
     }
 
     fn finish_fetch_failure(&self, key: TileKey) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut guard) = crate::host::lock_policy::lock_required(&self.requests, "地图瓦片调度") else {
+            return;
+        };
         guard.in_flight.remove(&key);
         guard
             .failed_until
             .insert(key, Instant::now() + FAILED_TILE_COOLDOWN);
     }
 
-    fn insert_ready_locked(state: &mut TileCacheState, key: TileKey, path: PathBuf) {
-        if state.ready.len() >= MAX_MEMORY_ENTRIES && !state.ready.contains_key(&key) {
+    fn insert_ready_locked(ready: &mut HashMap<TileKey, PathBuf>, key: TileKey, path: PathBuf) {
+        if ready.len() >= MAX_MEMORY_ENTRIES && !ready.contains_key(&key) {
             // 超出内存索引上限时按批量剔除一半旧键；磁盘文件保留，后续访问可立即回填。
-            let drop_keys: Vec<TileKey> = state
-                .ready
+            let drop_keys: Vec<TileKey> = ready
                 .keys()
                 .take(MAX_MEMORY_ENTRIES / 2)
                 .copied()
                 .collect();
             for old in drop_keys {
-                state.ready.remove(&old);
+                ready.remove(&old);
             }
         }
-        state.ready.insert(key, path);
+        ready.insert(key, path);
     }
 
     /// 在后台 Tokio 运行时拉取并处理单张瓦片，完成后返回磁盘文件路径。
@@ -299,9 +307,47 @@ impl TileCache {
 
     fn insert_aux_ready(&self, key: TileKey, path: PathBuf) {
         if is_non_empty_file(&path) {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = crate::host::lock_policy::reset_cache(&self.ready, "地图瓦片索引");
             Self::insert_ready_locked(&mut guard, key, path);
         }
+    }
+}
+
+#[cfg(test)]
+mod poison_tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn poisoned_ready_cache_recovery_preserves_an_existing_fetch_lease() {
+        let cache = TileCache::new(std::env::temp_dir().join(format!("fixture-{}", uuid::Uuid::new_v4())));
+        let key = TileKey { variant: TileVariant::RoadLight, z: 3, x: 0, y: 0 };
+        assert!(cache.begin_fetch(key));
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            let mut ready = cache.ready.lock().unwrap();
+            ready.insert(key, PathBuf::from("fixture-incomplete-tile"));
+            panic!("模拟瓦片索引更新中断");
+        })).is_err());
+        assert!(cache.get_ready_path(key).is_none());
+        assert!(!cache.ready.is_poisoned());
+        assert!(!cache.begin_fetch(key));
+        cache.finish_fetch_success(key, PathBuf::from("fixture-tile"));
+        assert!(cache.begin_fetch(key));
+    }
+
+    #[test]
+    fn poisoned_fetch_lease_rejects_new_downloads_without_poisoning_ready_index() {
+        let cache = TileCache::new(PathBuf::from("fixture-no-download-directory"));
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            let _guard = cache.requests.lock().unwrap();
+            panic!("模拟瓦片任务登记中断");
+        })).is_err());
+        let key = TileKey { variant: TileVariant::RoadLight, z: 3, x: 0, y: 0 };
+        assert!(!cache.begin_fetch(key));
+        let path = PathBuf::from("fixture-completed-tile");
+        cache.finish_fetch_success(key, path.clone());
+        assert_eq!(cache.ready.lock().unwrap().get(&key), Some(&path));
+        assert!(cache.requests.is_poisoned());
     }
 }
 

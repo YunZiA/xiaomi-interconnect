@@ -5,7 +5,7 @@
 
 use prost::Message;
 
-use crate::bluetooth::ble_advertiser::{XiaomiAdvPayloadBuilder, build_fcc0_service_data};
+use interconnect_core::sdk::ble::{XiaomiAdvPayloadBuilder, build_fcc0_service_data};
 use crate::continuity::channel_rpc::{ChannelUserInfo, ChannelRpcClient};
 use crate::continuity::wire::adv_crypto::{AdvertisingEncryptor, MiAes256Gcm};
 use crate::continuity::wire::sync_frame::{

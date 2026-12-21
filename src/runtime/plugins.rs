@@ -1,8 +1,9 @@
 //! 业务服务装配宿主。每个 Runtime 拥有独立的 PluginHost，协议线程通过
-//! `SessionBindings` 中注入的业务分发端口处理所属认证路由的载荷，不查询全局宿主。
+//! SDK 注册表和按代次注入的专用业务端口处理所属路由的载荷，不查询全局宿主。
 
 use std::sync::Arc;
-use crate::continuity::netbus::session_registry::{SessionHandle, RoutePolicy};
+use crate::continuity::netbus::session_registry::SessionHandle;
+use interconnect_core::sdk::RoutePolicy;
 
 use crate::continuity::networking::registry::{LocalCapabilities, PropertyRegistry};
 use crate::services::aiot_action::{AiotActionService, CastSessionBridge};
@@ -31,7 +32,6 @@ pub(crate) trait BusinessOutbox {
     fn service_key(&self, service: &str) -> String;
     fn sender_for(&self, peer: &str, service: &str) -> Option<interconnect_core::sdk::ChannelSender>;
     fn send_or_open_channel(&self, peer: crate::continuity::netbus::peer::ShortDeviceId, service: &str, payload: Vec<u8>) -> Result<(), Vec<u8>>;
-    fn broadcast_payload(&self, service: &str, payload: Vec<u8>) -> Result<usize, interconnect_core::sdk::ChannelSendError>;
 }
 
 impl BusinessOutbox for SessionHandle {
@@ -41,7 +41,6 @@ impl BusinessOutbox for SessionHandle {
     fn service_key(&self, service: &str) -> String { SessionHandle::service_key(self, service) }
     fn sender_for(&self, peer: &str, service: &str) -> Option<interconnect_core::sdk::ChannelSender> { self.routes.sender_for(peer, service) }
     fn send_or_open_channel(&self, peer: crate::continuity::netbus::peer::ShortDeviceId, service: &str, payload: Vec<u8>) -> Result<(), Vec<u8>> { SessionHandle::send_or_open_channel(self, peer, service, payload) }
-    fn broadcast_payload(&self, service: &str, payload: Vec<u8>) -> Result<usize, interconnect_core::sdk::ChannelSendError> { self.routes.broadcast_payload(service, payload) }
 }
 
 impl BusinessOutbox for interconnect_core::sdk::EngineRoutes {
@@ -51,7 +50,28 @@ impl BusinessOutbox for interconnect_core::sdk::EngineRoutes {
     fn service_key(&self, service: &str) -> String { self.service_key(service) }
     fn sender_for(&self, peer: &str, service: &str) -> Option<interconnect_core::sdk::ChannelSender> { self.sender_for(peer, service) }
     fn send_or_open_channel(&self, peer: crate::continuity::netbus::peer::ShortDeviceId, service: &str, payload: Vec<u8>) -> Result<(), Vec<u8>> { self.send_or_open_channel(peer, service, payload) }
-    fn broadcast_payload(&self, service: &str, payload: Vec<u8>) -> Result<usize, interconnect_core::sdk::ChannelSendError> { self.broadcast_payload(service, payload) }
+}
+
+/// 并存原生 WLAN 路线时，旧装配层只能消费已经协商完成的 P2P 邮箱。
+/// 缺失邮箱意味着未投递，不能请求新的旧物理会话子通道。
+struct EstablishedP2pOutbox<'a>(&'a SessionHandle);
+
+impl BusinessOutbox for EstablishedP2pOutbox<'_> {
+    fn is_active(&self) -> bool { self.0.is_active() }
+    fn active_peers(&self) -> Vec<crate::continuity::netbus::peer::ShortDeviceId> {
+        self.active_routes().into_iter()
+            .filter_map(|(peer, _)| crate::continuity::netbus::peer::ShortDeviceId::from_legacy(&peer))
+            .collect::<std::collections::HashSet<_>>().into_iter().collect()
+    }
+    fn active_routes(&self) -> Vec<(String, String)> { self.0.routes.active() }
+    fn service_key(&self, service: &str) -> String { self.0.service_key(service) }
+    fn sender_for(&self, peer: &str, service: &str) -> Option<interconnect_core::sdk::ChannelSender> {
+        self.0.routes.sender_for(peer, service)
+    }
+    fn send_or_open_channel(&self, peer: crate::continuity::netbus::peer::ShortDeviceId, service: &str, payload: Vec<u8>) -> Result<(), Vec<u8>> {
+        let Some(sender) = self.sender_for(&peer.to_string(), service) else { return Err(payload); };
+        sender.send(payload).map_err(interconnect_core::sdk::ChannelSendError::into_payload)
+    }
 }
 
 /// 持有所有插件业务服务实例的宿主容器。
@@ -154,7 +174,9 @@ impl PluginHost {
             ))
         });
         let ringfind = Arc::new(RingFindService::new(ring_impl));
-        let deviceprofile = Arc::new(DeviceProfileService::new());
+        let deviceprofile = Arc::new(DeviceProfileService::new().with_battery_provider(Arc::new(|| {
+            crate::platform::battery::local_battery().map(|(level, charging)| (level, u8::from(charging)))
+        })));
 
         let mut shared_channel = SharedChannelService::new();
         RingFindService::attach_to_shared_channel(&ringfind, &mut shared_channel);
@@ -177,7 +199,6 @@ impl PluginHost {
         ));
         {
             let cast_for_ready = Arc::clone(&cast);
-            let sink_for_ready = Arc::clone(&miplay_sink);
             let mirror_cast_for_ip = Arc::clone(&mirror_cast);
             miplay_signaling.set_display_ready_callback(Arc::new(
                 move |peer_id, ready, _client_info| {
@@ -190,23 +211,20 @@ impl PluginHost {
                     } else {
                         ready.ip_address.trim().to_string()
                     };
-                    if let Some(enc_key) = &ready.encrypt_key {
+                    let auth = ready.encrypt_key.as_ref().and_then(|enc_key| {
                         let key_str = String::from_utf8_lossy(enc_key)
                             .trim_end_matches('\0')
                             .to_string();
-                        if !key_str.is_empty() {
-                            let call_key = crate::services::mirror::protocol::MiPlayCallKey {
-                                aes_key: key_str.clone(),
-                                aes_iv: key_str.clone(),
-                                auth_key: key_str,
-                            };
-                            sink_for_ready.set_auth_params_for(peer_id, Some(call_key.clone()));
-                            sink_for_ready.set_auth_params_for(&ip, Some(call_key));
-                        }
-                    }
+                        (!key_str.is_empty()).then(|| crate::services::mirror::protocol::MiPlayCallKey {
+                                aes_key: key_str.as_bytes().to_vec(),
+                                aes_iv: key_str.as_bytes().to_vec(),
+                                auth_key: key_str.into_bytes(),
+                        })
+                    });
                     let endpoint = format!("{ip}:{}", ready.display_port);
+                    let operation = cast_for_ready.admit_display(peer_id, &ip).ok_or_else(|| anyhow::anyhow!("投屏操作已撤销"))?;
                     cast_for_ready
-                        .start_cast_for_peer(Some(peer_id), &endpoint)
+                        .start_cast_for_operation_with_auth(Some(peer_id), &endpoint, &operation, Some(auth))
                         .map_err(|err| anyhow::anyhow!(err.to_string()))
                 },
             ));
@@ -216,58 +234,33 @@ impl PluginHost {
             }));
         }
         {
-            let cast_for_mirror = Arc::clone(&cast);
-            let sink_for_mirror = Arc::clone(&miplay_sink);
-            let mirror_cast_for_ready = Arc::clone(&mirror_cast);
-            mirror_cast.set_screen_ready_callback(Arc::new(move |peer_id, cfg, peer_ip| {
-                let target_ip = peer_ip.unwrap_or(peer_id);
-                let audio_on = mirror_cast_for_ready.is_audio_to_sink_for(peer_id);
-                sink_for_mirror.set_audio_enabled_for(peer_id, audio_on);
-                sink_for_mirror.set_audio_enabled_for(target_ip, audio_on);
-                let ratio = cfg.aspect_ratio();
-                if ratio > 0.0 {
-                    sink_for_mirror.set_screen_aspect_ratio_for(peer_id, ratio);
-                    sink_for_mirror.set_screen_aspect_ratio_for(target_ip, ratio);
-                }
-                if cfg.miplay_auth_params.is_some() {
-                    sink_for_mirror.set_auth_params_for(peer_id, cfg.miplay_auth_params.clone());
-                    sink_for_mirror.set_auth_params_for(target_ip, cfg.miplay_auth_params.clone());
-                }
-                let endpoint = format!("{target_ip}:{}", cfg.rtsp_port);
-                cast_for_mirror
-                    .start_cast_for_peer(Some(peer_id), &endpoint)
-                    .map_err(|err| anyhow::anyhow!(err.to_string()))
-            }));
+            crate::services::mirror::session::display_ready::register_screen_ready(
+                &mirror_cast, Arc::clone(&cast), Arc::clone(&miplay_sink),
+            );
             let sink_for_resize = Arc::clone(&miplay_sink);
-            let mirror_cast_for_resize = Arc::clone(&mirror_cast);
             mirror_cast.set_screen_resize_callback(Arc::new(move |peer_id, cfg| {
-                let ratio = cfg.aspect_ratio();
-                if ratio > 0.0 {
-                    sink_for_resize.set_screen_aspect_ratio_for(peer_id, ratio);
-                    if let Some(ip) = mirror_cast_for_resize.peer_ip(peer_id) {
-                        sink_for_resize.set_screen_aspect_ratio_for(&ip, ratio);
-                        sink_for_resize.request_idr_for(&ip);
-                    }
-                    sink_for_resize.request_idr_for(peer_id);
-                }
+                let key = crate::services::mirror::protocol::MirrorScreenKey::new(peer_id,cfg);
+                sink_for_resize.update_screen(&key,Some(cfg.aspect_ratio()));
             }));
             let cast_for_close = Arc::clone(&cast);
-            mirror_cast.set_screen_closed_callback(Arc::new(move |peer_id, screen_id| {
-                if screen_id == 0 {
-                    cast_for_close.stop_device(peer_id);
-                }
+            mirror_cast.set_screen_closed_callback(Arc::new(move |key| {
+                cast_for_close.stop_screen(key);
             }));
         }
         let aiot = Arc::new(AiotActionService::new());
         aiot.set_mirror_bridge(Arc::new(CastSessionBridge::new(Arc::clone(&cast))));
         let remote_file = Arc::new(RemoteFileService::new(local_device_id.clone(), data_dir));
+        let remote_feedback = Arc::downgrade(&remote_file);
         let mirror_for_remote = mirror_cast.clone();
         remote_file.set_connect_handler(Arc::new(move |device_id| {
-            mirror_for_remote.queue_enable_dist_file_broadcast();
-            let _ = service_bus.send(crate::runtime::service_bus::XiaomiServiceCommand::StartRoutePlan {
+            if service_bus.send(crate::runtime::service_bus::XiaomiServiceCommand::StartRoutePlan {
                 target_device_id: device_id.to_string(),
                 plan_id: crate::services::remote_file::orchestrator::ROUTE_PLAN_ID.into(),
-            });
+            }) {
+                mirror_for_remote.queue_enable_dist_file_broadcast();
+            } else if let Some(service) = remote_feedback.upgrade() {
+                service.record_channel_error(device_id, "互联服务未运行或命令队列已满");
+            }
         }));
         let outbound_services: Vec<Arc<dyn crate::services::PeerOutboundService>> =
             vec![mirror_cast.clone(), remote_file.clone()];
@@ -278,7 +271,7 @@ impl PluginHost {
         ));
         let messenger = Arc::new(MessengerService::new(local_device_id.clone()));
         let shared_channel = Arc::new(shared_channel);
-        let handoff = Arc::new(HandoffService::new());
+        let handoff = Arc::new(HandoffService::new(local_device_id.clone()));
         let kv_sync = Arc::new(KvSyncService::new(local_device_id.clone()));
         let hotspot = Arc::new(HotspotService::new());
         let registry = Arc::new(interconnect_core::sdk::ServiceRegistry::default());
@@ -290,6 +283,9 @@ impl PluginHost {
             .expect("共享通道注册应唯一");
         registry.set_wlan_profile("com.milink.service:shared_channel", interconnect_core::sdk::WlanChannelProfile {
             allowed_wire_trust_levels: vec![0x10, 0x30],
+            default_wire_trust: 0x30,
+            // 为 30 秒响铃状态窗口内的 BLE 回退保留时间。
+            outbound_open_timeout: std::time::Duration::from_secs(10),
             compatible_socket_response: true,
             ..Default::default()
         }).expect("共享通道线路配置有效");
@@ -303,12 +299,21 @@ impl PluginHost {
             .expect("AIoT 服务注册应唯一");
         rpc_adapters::register(&registry, "com.milink.service:miplayService", miplay_signaling.clone())
             .expect("MiPlay 信令服务注册应唯一");
+        registry.set_wlan_profile("com.milink.service:miplayService", interconnect_core::sdk::WlanChannelProfile {
+            allowed_wire_trust_levels: vec![0x10, 0x30],
+            default_wire_trust: 0x30,
+            compatible_socket_response: true,
+            accept_p2p_upgrade_fallback: true,
+            ..Default::default()
+        }).expect("MiPlay 信令线路配置有效");
         crate::services::mirror::channel_adapter::register_native(&registry, cast.clone(), mirror_cast.clone())
             .expect("投屏服务注册应唯一");
         registry.set_wlan_profile("com.xiaomi.mirror:cast", interconnect_core::sdk::WlanChannelProfile {
             allowed_wire_trust_levels: vec![0x10, 0x30],
+            default_wire_trust: 0x30,
             compatible_socket_response: true,
             allow_unwrapped_rpc: true,
+            accept_p2p_upgrade_fallback: true,
             ..Default::default()
         }).expect("投屏通道线路配置有效");
         crate::services::remote_file::channel_adapter::register_native(&registry, remote_file.clone())
@@ -343,13 +348,15 @@ impl PluginHost {
             outbound_services,
         });
         let weak_host = Arc::downgrade(&host);
-        miplay_sink.set_window_context(Arc::new(crate::services::mirror::wgpu_window::MirrorSessionContext {
-            cast: Arc::downgrade(&host.cast),
-            mirror_cast: Arc::downgrade(&host.mirror_cast),
-            signaling: Arc::downgrade(&host.miplay_signaling),
-            data_dir: Some(data_dir.to_path_buf()),
-            flush: Some(Arc::new(move || { if let Some(host) = weak_host.upgrade() { host.flush_outbound(); } })),
-        }));
+        miplay_sink.set_window_context(Arc::new(
+            crate::services::mirror::wgpu_window::MirrorSessionContext::for_host(
+                Arc::downgrade(&host.cast),
+                Arc::downgrade(&host.mirror_cast),
+                Arc::downgrade(&host.miplay_signaling),
+                data_dir.to_path_buf(),
+                Arc::new(move || { if let Some(host) = weak_host.upgrade() { host.flush_outbound(); } }),
+            ),
+        ));
         host
     }
 
@@ -378,12 +385,6 @@ impl PluginHost {
         self.route_policy.clone()
     }
 
-    pub(crate) fn install_session_generation(&self, next: SessionHandle) {
-        let mut current = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        current.invalidate();
-        *current = next;
-    }
-
     pub(crate) fn invalidate_sessions(&self) {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
     }
@@ -404,22 +405,25 @@ impl PluginHost {
     pub fn set_mirror_relay_enabled(&self, enabled: bool) {
         self.mirror_relay_enabled
             .store(enabled, std::sync::atomic::Ordering::Release);
-        for service in ["miHandoff", "miplayService", "cast"] {
+        // AIoT 当前唯一真实的动作是投屏，兼容入口同样受投屏开关约束。
+        for service in ["miHandoff", "miplayService", "cast", "aiAction"] {
             let _ = self.registry.set_enabled(service, enabled);
             if !enabled {
                 self.session_handle().close_service(service);
             }
         }
+        if !enabled {
+            self.cast.standby.clear();
+        }
     }
 
-    /// 镜像到设备信息 `business_services` 中的服务名称列表。
-    pub fn business_service_names(&self) -> [&'static str; 9] {
+    /// 当前实际支持的业务服务名称，不包含仅用于兼容应答的端点。
+    pub fn business_service_names(&self) -> [&'static str; 8] {
         [
             self.shared_channel.service_name(),
             self.ringfind.service_name(),
             self.deviceprofile.service_name(),
             self.messenger.service_name(),
-            self.handoff.service_name(),
             self.miplay_signaling.service_name(),
             self.mirror_cast.service_name(),
             self.hotspot.service_name(),
@@ -452,7 +456,7 @@ impl PluginHost {
         native + self.flush_route_for_generation(&self.session_handle(), peer, service)
     }
 
-    pub(crate) fn flush_route_for_generation(&self, sessions: &impl BusinessOutbox, peer: &str, service: &str) -> usize {
+    pub(crate) fn flush_route_for_generation(&self, sessions: &dyn BusinessOutbox, peer: &str, service: &str) -> usize {
         let key = sessions.service_key(service);
         let Some(provider) = self
             .outbound_services
@@ -481,69 +485,109 @@ impl PluginHost {
     }
 
     pub(crate) fn flush_cast_broadcast(&self) -> usize {
-        if let Some(routes) = self.native_routes() {
-            let count = self.flush_cast_broadcast_for_generation(&routes);
-            if count > 0 { return count; }
-        }
-        self.flush_cast_broadcast_for_generation(&self.session_handle())
+        let sessions = self.session_handle();
+        self.flush_cast_broadcast_for_generation(&sessions)
     }
 
-    pub(crate) fn flush_cast_broadcast_for_generation(&self, sessions: &impl BusinessOutbox) -> usize {
-        if !sessions.active_routes().iter().any(|(_, service)| service == "cast") {
+    pub(crate) fn flush_cast_broadcast_for_generation(&self, sessions: &SessionHandle) -> usize {
+        if !sessions.is_active() {
             return 0;
         }
-        let mut delivered = 0;
-        let mut pending = Vec::new();
-        for packet in self.mirror_cast.drain_broadcast_outbound() {
-            if !pending.is_empty() {
-                pending.push(packet);
+        let native = self.native_routes();
+        self.flush_cast_broadcast_with(native.as_ref().map(|routes| routes as &dyn BusinessOutbox), sessions)
+    }
+
+    fn flush_cast_broadcast_with(&self, native: Option<&dyn BusinessOutbox>, p2p: &SessionHandle) -> usize {
+        if !self.registry.is_enabled("cast") {
+            return 0;
+        }
+        // 同一设备可以同时保有原生和 P2P 邮箱，广播必须只向它成功入队一次。
+        let mut senders = std::collections::BTreeMap::<String, Vec<interconnect_core::sdk::ChannelSender>>::new();
+        let p2p = EstablishedP2pOutbox(p2p);
+        for routes in native.into_iter().chain(std::iter::once(&p2p as &dyn BusinessOutbox)) {
+            if !routes.is_active() {
                 continue;
             }
-            match sessions.broadcast_payload("cast", packet) {
-                Ok(count) => delivered += count,
-                Err(error) => pending.push(error.into_payload()),
+            for (peer, service) in routes.active_routes() {
+                if service != "cast" {
+                    continue;
+                }
+                if let Some(sender) = routes.sender_for(&peer, &service) {
+                    let key = self.mirror_cast.canonical_peer_for_target(&peer)
+                        .unwrap_or_else(|| crate::continuity::netbus::peer::canonical_peer_key(&peer));
+                    senders.entry(key).or_default().push(sender);
+                }
             }
         }
-        self.mirror_cast.requeue_broadcast_outbound(pending);
+        if senders.is_empty() {
+            return 0;
+        }
+
+        let mut delivered = 0;
+        let mut pending = std::collections::BTreeMap::<String, Vec<Vec<u8>>>::new();
+        for packet in self.mirror_cast.drain_broadcast_outbound() {
+            for (peer, routes) in &senders {
+                if let Some(queue) = pending.get_mut(peer) {
+                    queue.push(packet.clone());
+                    continue;
+                }
+                if routes.iter().any(|sender| sender.send(packet.clone()).is_ok()) {
+                    delivered += 1;
+                } else {
+                    pending.insert(peer.clone(), vec![packet.clone()]);
+                }
+            }
+        }
+        // 仅回存未成功入队的设备，不能将部分成功的广播重新入全局队列。
+        for (peer, packets) in pending {
+            self.mirror_cast.requeue_targeted_outbound_for(&peer, packets);
+        }
         delivered
     }
 
     pub(crate) fn flush_hotspot_for(&self, peer: &str) -> usize {
-        if let Some(routes) = self.native_routes() { return self.flush_hotspot_for_generation(&routes, peer); }
-        self.flush_hotspot_for_generation(&self.session_handle(), peer)
+        let native = self.native_routes();
+        self.flush_hotspot_with(native.as_ref().map(|routes| routes as &dyn BusinessOutbox), &self.session_handle(), peer)
     }
 
-    fn flush_hotspot_for_generation(&self, sessions: &impl BusinessOutbox, peer: &str) -> usize {
+    fn flush_hotspot_with(&self, native: Option<&dyn BusinessOutbox>, p2p: &SessionHandle, peer: &str) -> usize {
+        if let Some(native) = native {
+            return self.flush_hotspot_for_generation(native, Some(&EstablishedP2pOutbox(p2p)), peer);
+        }
+        self.flush_hotspot_for_generation(p2p, None, peer)
+    }
+
+    fn flush_hotspot_for_generation(&self, sessions: &dyn BusinessOutbox, fallback: Option<&dyn BusinessOutbox>, peer: &str) -> usize {
         use crate::continuity::netbus::peer::ShortDeviceId;
         let Some(id) = ShortDeviceId::from_legacy(peer) else {
             return 0;
         };
         let (delivered, failed) = self.send_rpc_packets(
-            sessions, id, "com.xiaomi.hyperConnect:LyraAccountApService",
+            sessions, fallback, id, "com.xiaomi.hyperConnect:LyraAccountApService",
             self.hotspot.drain_outbound_for(peer), Vec::clone,
         );
         self.hotspot.requeue_outbound_for(peer, failed);
         delivered
     }
 
-    fn flush_peer_services(&self, sessions: &impl BusinessOutbox, peer: crate::continuity::netbus::peer::ShortDeviceId) -> usize {
+    fn flush_peer_services(&self, sessions: &dyn BusinessOutbox, fallback: Option<&dyn BusinessOutbox>, peer: crate::continuity::netbus::peer::ShortDeviceId) -> usize {
         let key = peer.to_string();
-        let mut delivered = self.flush_hotspot_for_generation(sessions, &key);
+        let mut delivered = self.flush_hotspot_for_generation(sessions, fallback, &key);
         let (count, pending) = self.send_rpc_packets(
-            sessions, peer, crate::services::messenger::channel_adapter::SERVICE_NAME,
+            sessions, fallback, peer, crate::services::messenger::channel_adapter::SERVICE_NAME,
             self.messenger.drain_outbound_for(&key), Vec::clone,
         );
         delivered += count;
         self.messenger.requeue_outbound_for(&key, pending);
         let (count, pending) = self.send_rpc_packets(
-            sessions, peer, "com.milink.service:DistDatabaseService",
+            sessions, fallback, peer, "com.milink.service:DistDatabaseService",
             self.kv_sync.take_pending_for(&key), prost::Message::encode_to_vec,
         );
         delivered += count;
         self.kv_sync.requeue_pending_for(&key, pending);
         if self.is_mirror_relay_enabled() {
             let (count, pending) = self.send_rpc_packets(
-                sessions, peer, "com.milink.service:miHandoff",
+                sessions, fallback, peer, "com.milink.service:miHandoff",
                 self.handoff.drain_outbound_for(&key), prost::Message::encode_to_vec,
             );
             delivered += count;
@@ -554,7 +598,8 @@ impl PluginHost {
 
     fn send_rpc_packets<T>(
         &self,
-        sessions: &impl BusinessOutbox,
+        sessions: &dyn BusinessOutbox,
+        fallback: Option<&dyn BusinessOutbox>,
         peer: crate::continuity::netbus::peer::ShortDeviceId,
         service: &str,
         packets: Vec<T>,
@@ -567,7 +612,7 @@ impl PluginHost {
                 pending.push(packet);
                 continue;
             }
-            match sessions.send_or_open_channel(peer, service, encode(&packet)) {
+            match Self::send_prefer_existing(sessions, fallback, peer, service, encode(&packet)) {
                 Ok(()) => count += 1,
                 Err(_) => pending.push(packet),
             }
@@ -575,14 +620,47 @@ impl PluginHost {
         (count, pending)
     }
 
-    /// 精确排空并投递发往指定对等设备的定向插件出站队列（多设备并存时互不串扰）。
-    pub fn flush_outbound_for(&self, peer_id: &str) -> usize {
-        if let Some(routes) = self.native_routes() { return self.flush_outbound_for_generation(&routes, peer_id); }
-        self.flush_outbound_for_generation(&self.session_handle(), peer_id)
+    /// 优先投递已协商邮箱：原生、P2P；二者都不存在时才允许原生请求开通。
+    fn send_prefer_existing(
+        sessions: &dyn BusinessOutbox,
+        fallback: Option<&dyn BusinessOutbox>,
+        peer: crate::continuity::netbus::peer::ShortDeviceId,
+        service: &str,
+        mut packet: Vec<u8>,
+    ) -> Result<(), Vec<u8>> {
+        let Some(fallback) = fallback else {
+            return sessions.send_or_open_channel(peer, service, packet);
+        };
+        let key = peer.to_string();
+        let native = sessions.sender_for(&key, service);
+        let p2p = fallback.sender_for(&key, service);
+        if native.is_none() && p2p.is_none() {
+            return sessions.send_or_open_channel(peer, service, packet);
+        }
+        for sender in native.into_iter().chain(p2p) {
+            match sender.send(packet) {
+                Ok(()) => return Ok(()),
+                Err(error) => packet = error.into_payload(),
+            }
+        }
+        Err(packet)
     }
 
-    pub(crate) fn flush_outbound_for_generation(&self, sessions: &impl BusinessOutbox, peer_id: &str) -> usize {
-        if !sessions.is_active() {
+    /// 精确排空并投递发往指定对等设备的定向插件出站队列（多设备并存时互不串扰）。
+    pub fn flush_outbound_for(&self, peer_id: &str) -> usize {
+        let native = self.native_routes();
+        self.flush_outbound_for_with(native.as_ref().map(|routes| routes as &dyn BusinessOutbox), &self.session_handle(), peer_id)
+    }
+
+    fn flush_outbound_for_with(&self, native: Option<&dyn BusinessOutbox>, p2p: &SessionHandle, peer_id: &str) -> usize {
+        if let Some(native) = native {
+            return self.flush_outbound_for_generation(native, Some(&EstablishedP2pOutbox(p2p)), peer_id);
+        }
+        self.flush_outbound_for_generation(p2p, None, peer_id)
+    }
+
+    fn flush_outbound_for_generation(&self, sessions: &dyn BusinessOutbox, fallback: Option<&dyn BusinessOutbox>, peer_id: &str) -> usize {
+        if !sessions.is_active() && !fallback.is_some_and(BusinessOutbox::is_active) {
             return 0;
         }
         let canonical = self
@@ -590,10 +668,12 @@ impl PluginHost {
             .canonical_peer_for_target(peer_id)
             .unwrap_or_else(|| crate::continuity::netbus::peer::canonical_peer_key(peer_id));
         let mut delivered = crate::continuity::netbus::peer::ShortDeviceId::from_legacy(peer_id)
-            .map_or(0, |peer| self.flush_peer_services(sessions, peer));
-        for (peer, service) in sessions.active_routes() {
-            if peer == canonical || peer.eq_ignore_ascii_case(peer_id.trim()) {
-                delivered += self.flush_route_for_generation(sessions, &peer, &service);
+            .map_or(0, |peer| self.flush_peer_services(sessions, fallback, peer));
+        for routes in std::iter::once(sessions).chain(fallback) {
+            for (peer, service) in routes.active_routes() {
+                if peer == canonical || peer.eq_ignore_ascii_case(peer_id.trim()) {
+                    delivered += self.flush_route_for_generation(routes, &peer, &service);
+                }
             }
         }
         delivered
@@ -603,34 +683,40 @@ impl PluginHost {
     ///
     /// 定向队列仅发往对应设备；尚未分桶的消息只在唯一物理对端时选择目标，避免多设备串包。
     pub fn flush_outbound(&self) -> (usize, usize) {
-        if let Some(routes) = self.native_routes() {
-            let (mut delivered, failed) = self.flush_outbound_on(&routes);
-            // 专用 BLE/P2P 业务仍可持有其已协商数据邮箱，但不能在此建立第二套 WLAN 物理会话。
-            let legacy = self.session_handle();
-            for (peer, service) in legacy.routes.active() { delivered += self.flush_route_for_generation(&legacy, &peer, &service); }
-            return (delivered, failed);
+        let native = self.native_routes();
+        let sessions = self.session_handle();
+        let delivered = self.flush_cast_broadcast_with(native.as_ref().map(|routes| routes as &dyn BusinessOutbox), &sessions);
+        if let Some(routes) = native {
+            let p2p = EstablishedP2pOutbox(&sessions);
+            let (count, failed) = self.flush_outbound_on(&routes, Some(&p2p));
+            return (delivered + count, failed);
         }
-        self.flush_outbound_on(&self.session_handle())
+        let (count, failed) = self.flush_outbound_on(&sessions, None);
+        (delivered + count, failed)
     }
 
-    fn flush_outbound_on(&self, sessions: &impl BusinessOutbox) -> (usize, usize) {
-        let mut delivered = self.flush_cast_broadcast_for_generation(sessions);
-        let peers = sessions.active_peers();
+    fn flush_outbound_on(&self, sessions: &dyn BusinessOutbox, fallback: Option<&dyn BusinessOutbox>) -> (usize, usize) {
+        let mut delivered = 0;
+        let peers: Vec<_> = sessions.active_peers().into_iter()
+            .chain(fallback.into_iter().flat_map(BusinessOutbox::active_peers))
+            .collect::<std::collections::HashSet<_>>().into_iter().collect();
         for peer in &peers {
-            delivered += self.flush_peer_services(sessions, *peer);
+            delivered += self.flush_peer_services(sessions, fallback, *peer);
         }
-        for (peer, service) in sessions.active_routes() {
-            delivered += self.flush_route_for_generation(sessions, &peer, &service);
+        for routes in std::iter::once(sessions).chain(fallback) {
+            for (peer, service) in routes.active_routes() {
+                delivered += self.flush_route_for_generation(routes, &peer, &service);
+            }
         }
         if let [peer] = peers.as_slice() {
             let (count, pending) = self.send_rpc_packets(
-                sessions, *peer, crate::services::messenger::channel_adapter::SERVICE_NAME,
+                sessions, fallback, *peer, crate::services::messenger::channel_adapter::SERVICE_NAME,
                 self.messenger.drain_outbound(), Vec::clone,
             );
             delivered += count;
             self.messenger.requeue_outbound(pending);
             let (count, pending) = self.send_rpc_packets(
-                sessions, *peer, "com.xiaomi.hyperConnect:LyraAccountApService",
+                sessions, fallback, *peer, "com.xiaomi.hyperConnect:LyraAccountApService",
                 self.hotspot.drain_outbound(), Vec::clone,
             );
             delivered += count;
@@ -710,7 +796,7 @@ impl PluginHost {
                     .handle_data_channel_packet(peer_id, "", payload);
                 Vec::new()
             }
-            "aiAction" => self.aiot.handle_rpc_payload(peer_id, payload),
+            "aiAction" if self.is_mirror_relay_enabled() => self.aiot.handle_rpc_payload(peer_id, payload),
             other => {
                 tracing::debug!(service = other, %peer_id, "no plugin handles this service");
                 Vec::new()
@@ -718,10 +804,6 @@ impl PluginHost {
         }
     }
 
-    /// 排空由定时器驱动路径产生的主动外发数据包（RingFind 当前内联回复，Messenger/Handoff/KV 在 [`Self::dispatch`] 中刷新）。
-    pub fn drain_side_channels(&self) -> Vec<Vec<u8>> {
-        Vec::new()
-    }
 }
 
 /// 从宿主实际探测推导出的真实能力集合，绝不乐观虚报。
@@ -803,6 +885,222 @@ impl crate::services::notify_trans::NotificationSink for DesktopNotificationSink
 mod tests {
     use super::*;
     use crate::services::mirror::protocol::{MirrorCastMessage, ProtoCommand};
+
+    fn one_packet_outbox() -> SessionHandle {
+        use crate::continuity::netbus::session_registry::QueueLimits;
+        SessionHandle::new(Arc::new(RoutePolicy::new(&[], &["LyraAccountApService"])
+            .with_limits(QueueLimits { messages: 1, bytes: 4096 })))
+    }
+
+    fn fixture_cast_command(kind: i32) -> MirrorCastMessage {
+        MirrorCastMessage::Command(ProtoCommand {
+            screen_id: 0,
+            down: true,
+            command_type: kind,
+        })
+    }
+
+    #[test]
+    fn native_and_p2p_targeted_cast_share_one_queue_and_retry_only_unsent_packets() {
+        let host = PluginHost::new("fixture-local");
+        let native = one_packet_outbox();
+        let p2p = one_packet_outbox();
+        let peer = "F1F2F3F4";
+        let native_route = native.routes.register(peer, "cast");
+        let p2p_route = p2p.routes.register(peer, "cast");
+
+        let first = host.mirror_cast.queue_message_for(peer, &fixture_cast_command(1));
+        assert_eq!(host.flush_outbound_for_with(Some(&native), &p2p, peer), 1);
+        assert_eq!(native_route.take_pending(), vec![first]);
+        assert!(p2p_route.take_pending().is_empty());
+
+        // 原生邮箱成功后，下一包的背压只回退该未投递消息。
+        native_route.sender().send(vec![0]).unwrap();
+        let second = host.mirror_cast.queue_message_for(peer, &fixture_cast_command(2));
+        assert_eq!(host.flush_outbound_for_with(Some(&native), &p2p, peer), 1);
+        assert_eq!(native_route.take_pending(), vec![vec![0]]);
+        assert_eq!(p2p_route.take_pending(), vec![second]);
+        assert_eq!(host.flush_outbound_for_with(Some(&native), &p2p, peer), 0);
+    }
+
+    #[test]
+    fn cast_broadcast_reaches_distinct_p2p_peers_without_replaying_successful_recipients() {
+        let host = PluginHost::new("fixture-local");
+        let native = one_packet_outbox();
+        let p2p = one_packet_outbox();
+        let native_route = native.routes.register("F1F2F3F4", "cast");
+        let same_peer = p2p.routes.register("F1F2F3F4", "cast");
+        let p2p_route = p2p.routes.register("E1E2E3E4", "cast");
+        let blocked_route = p2p.routes.register("D1D2D3D4", "cast");
+        blocked_route.sender().send(vec![0]).unwrap();
+
+        let packet = host.mirror_cast.queue_message(&fixture_cast_command(1));
+        assert_eq!(host.flush_cast_broadcast_with(Some(&native), &p2p), 2);
+        assert_eq!(native_route.take_pending(), vec![packet.clone()]);
+        assert!(same_peer.take_pending().is_empty());
+        assert_eq!(p2p_route.take_pending(), vec![packet.clone()]);
+        assert_eq!(blocked_route.take_pending(), vec![vec![0]]);
+
+        // 只有本次被背压的 P2P 对端保留待发数据，不能重放全局广播。
+        assert_eq!(host.flush_cast_broadcast_with(Some(&native), &p2p), 0);
+        assert_eq!(host.flush_outbound_for_with(Some(&native), &p2p, "D1D2D3D4"), 1);
+        assert_eq!(blocked_route.take_pending(), vec![packet]);
+        assert!(native_route.take_pending().is_empty());
+        assert!(p2p_route.take_pending().is_empty());
+
+        // 同一设备原生邮箱不可写时仍能经该设备已建立的 P2P 邮箱交付广播。
+        native_route.sender().send(vec![0]).unwrap();
+        let packet = host.mirror_cast.queue_message(&fixture_cast_command(2));
+        assert_eq!(host.flush_cast_broadcast_with(Some(&native), &p2p), 3);
+        assert_eq!(native_route.take_pending(), vec![vec![0]]);
+        assert_eq!(same_peer.take_pending(), vec![packet.clone()]);
+        assert_eq!(p2p_route.take_pending(), vec![packet.clone()]);
+        assert_eq!(blocked_route.take_pending(), vec![packet]);
+    }
+
+    #[test]
+    fn hotspot_falls_back_only_to_an_existing_p2p_mailbox_and_never_duplicates() {
+        use crate::continuity::netbus::peer::PeerIdentity;
+        let host = PluginHost::new("fixture-local");
+        let native = one_packet_outbox();
+        let p2p = one_packet_outbox();
+        let peer = PeerIdentity::from_authenticated(Some("F1F2F3F4"), "fixture-cert", None).unwrap();
+        let key = peer.short_id.to_string();
+        let p2p_peer = p2p.register(&peer).unwrap();
+        let service = "com.xiaomi.hyperConnect:LyraAccountApService";
+
+        let packet = host.hotspot.queue_query_networking_status_for(&key);
+        assert_eq!(host.flush_hotspot_with(Some(&native), &p2p, &key), 0);
+        assert!(p2p_peer.take_open_requests().is_empty());
+        let native_route = native.routes.register(&key, service);
+        let p2p_route = p2p.routes.register(&key, service);
+        assert_eq!(host.flush_hotspot_with(Some(&native), &p2p, &key), 1);
+        assert!(p2p_route.take_pending().is_empty());
+
+        let next = host.hotspot.queue_query_linked_devices_for(&key);
+        assert_eq!(host.flush_hotspot_with(Some(&native), &p2p, &key), 1);
+        assert_eq!(native_route.take_pending(), vec![packet]);
+        assert_eq!(p2p_route.take_pending(), vec![next]);
+        assert_eq!(host.flush_hotspot_with(Some(&native), &p2p, &key), 0);
+    }
+
+    #[test]
+    fn authenticated_native_peer_does_not_auto_open_over_existing_p2p_hotspot_mailbox() {
+        use crate::continuity::netbus::peer::PeerIdentity;
+        let host = PluginHost::new("fixture-local");
+        let native = one_packet_outbox();
+        let p2p = one_packet_outbox();
+        let peer = PeerIdentity::from_authenticated(Some("F1F2F3F4"), "fixture-cert", None).unwrap();
+        let key = peer.short_id.to_string();
+        let native_peer = native.register(&peer).unwrap();
+        let service = "com.xiaomi.hyperConnect:LyraAccountApService";
+        let p2p_route = p2p.routes.register(&key, service);
+
+        let direct = host.hotspot.queue_query_networking_status_for(&key);
+        assert_eq!(host.flush_hotspot_with(Some(&native), &p2p, &key), 1);
+        assert_eq!(p2p_route.take_pending(), vec![direct]);
+        assert!(native_peer.take_open_requests().is_empty());
+
+        let targeted = host.hotspot.queue_query_linked_devices_for(&key);
+        assert_eq!(host.flush_outbound_for_with(Some(&native), &p2p, &key), 1);
+        assert_eq!(p2p_route.take_pending(), vec![targeted]);
+        assert!(native_peer.take_open_requests().is_empty());
+
+        let all = host.hotspot.queue_query_networking_status_for(&key);
+        assert_eq!(host.flush_outbound_on(&native, Some(&EstablishedP2pOutbox(&p2p))).0, 1);
+        assert_eq!(p2p_route.take_pending(), vec![all]);
+        assert!(native_peer.take_open_requests().is_empty());
+
+        // 两边均没有当前业务邮箱时，仍保留原生自动开通能力。
+        drop(p2p_route);
+        let reopen = host.hotspot.queue_query_linked_devices_for(&key);
+        assert_eq!(host.flush_hotspot_with(Some(&native), &p2p, &key), 1);
+        let requests = native_peer.take_open_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].sender.take_pending(), vec![reopen]);
+        assert_eq!(host.flush_hotspot_with(Some(&native), &p2p, &key), 0);
+    }
+
+    #[test]
+    fn partial_compatibility_endpoints_answer_direct_requests_without_advertising_capability() {
+        use crate::services::{handoff::{proto, service::result_code}, messenger, service_mask};
+        use interconnect_core::sdk::{
+            AuthenticatedTrust, ChannelContext, ChannelDirection, MediumKind,
+            protocol::{peer::PeerIdentity, session_registry::PluginRoutes},
+        };
+        use prost::Message;
+
+        let host = PluginHost::new("fixture-local");
+        assert_eq!(host.aggregate_service_mask() & (service_mask::HANDOFF | service_mask::AIOT_ACTION), 0);
+        for unavailable in ["miHandoff", "aiAction", "synergy"] {
+            assert!(!host.business_service_names().contains(&unavailable));
+        }
+        assert!(!host.registry.contains("synergy"));
+        let peer = PeerIdentity::from_authenticated(Some("F1F2F3F4"), "fixture-cert", None).unwrap();
+        let routes = PluginRoutes::default();
+        let handoff_service = "com.milink.service:miHandoff";
+        let handoff_sender = routes.register(&peer.short_id.to_string(), handoff_service);
+        let handoff = host.registry.attach_authenticated_rpc(ChannelContext {
+            peer: peer.clone(),
+            service_name: handoff_service.into(),
+            channel_id: 1,
+            medium: MediumKind::Wlan,
+            direction: ChannelDirection::Inbound,
+            trust: AuthenticatedTrust::SameAccount,
+            sender: handoff_sender.sender(),
+        }).unwrap();
+        let request = proto::MessagePacket {
+            path: proto::path::START_CAST.into(),
+            message_data: proto::StartCastMessage {
+                task_id: 7,
+                session_id: 2,
+                app_name: "fixture-app".into(),
+            }.encode_to_vec(),
+        };
+        let replies = handoff.on_message(&request.encode_to_vec()).unwrap();
+        assert_eq!(replies.len(), 1);
+        let reply = messenger::Packet::decode(replies[0].as_slice()).unwrap();
+        assert_eq!(reply.from_device, "fixture-local");
+        let message = proto::MessagePacket::decode(reply.content.as_slice()).unwrap();
+        assert_eq!(message.path, proto::path::NOTIFY_CAST_ON_RESULT);
+        let result = proto::CastResultMessage::decode(message.message_data.as_slice()).unwrap();
+        assert_eq!(result.result_code, result_code::NOT_SUPPORT);
+
+        let link_request = proto::MessagePacket {
+            path: proto::path::LINK_INFO.into(),
+            message_data: proto::LinkInfoRequest { session_id: 2 }.encode_to_vec(),
+        };
+        let replies = handoff.on_message(&link_request.encode_to_vec()).unwrap();
+        assert_eq!(replies.len(), 1);
+        let link_reply = messenger::Packet::decode(replies[0].as_slice()).unwrap();
+        assert_eq!(link_reply.response_code, result_code::NOT_SUPPORT);
+
+        let ai_service = "com.milink.service:aiAction";
+        let ai_sender = routes.register(&peer.short_id.to_string(), ai_service);
+        let aiot = host.registry.attach_authenticated_rpc(ChannelContext {
+            peer,
+            service_name: ai_service.into(),
+            channel_id: 2,
+            medium: MediumKind::Wlan,
+            direction: ChannelDirection::Inbound,
+            trust: AuthenticatedTrust::SameAccount,
+            sender: ai_sender.sender(),
+        }).unwrap();
+        let req = serde_json::json!({
+            "type": crate::services::aiot_action::urn::STOP_MIRROR_CAST,
+            "action_request_id": "fixture-stop",
+            "action_callback_uri": "content://fixture/callback"
+        });
+        let replies = aiot.on_message(&serde_json::to_vec(&req).unwrap()).unwrap();
+        assert_eq!(replies.len(), 1);
+        let result: crate::services::aiot_action::AiActionResult = serde_json::from_slice(&replies[0]).unwrap();
+        let output: serde_json::Value = serde_json::from_str(&result.target_out).unwrap();
+        assert_eq!(result.response_id, "fixture-stop");
+        assert_eq!(output["status"], crate::services::aiot_action::status::FAIL_STOP_MIRRORING.code);
+        host.set_mirror_relay_enabled(false);
+        assert!(!handoff.is_open());
+        assert!(!aiot.is_open());
+    }
 
     #[test]
     fn multi_peer_flush_outbound_delivers_isolated_mirror_packets_without_dropping() {

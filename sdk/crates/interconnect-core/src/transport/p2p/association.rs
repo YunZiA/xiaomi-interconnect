@@ -34,7 +34,7 @@ fn platform_join_config(cfg: &crate::wire::netbus_frame::WifiP2pConfig) -> P2pJo
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::driver_api::wifi_p2p::{
         NetworkInterfaceId, P2pCapabilities, P2pJoinGuard, WifiInterfaceInfo,
@@ -45,9 +45,9 @@ mod tests {
         Arc,
     };
 
-    struct FakeDriver {
-        restored: Arc<AtomicBool>,
-        stop_after_join: bool,
+    pub(crate) struct FakeDriver {
+        pub(crate) restored: Arc<AtomicBool>,
+        pub(crate) stop_after_join: bool,
     }
 
     struct FakeGuard(Arc<AtomicBool>);

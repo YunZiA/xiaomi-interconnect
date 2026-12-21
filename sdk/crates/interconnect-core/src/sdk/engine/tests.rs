@@ -4,7 +4,7 @@ use crate::{
         account::ServiceToken,
         bootstrap::BootstrapPaths,
         cert_enrol::{local_test_identity::TestAuthority, DeviceIdentity},
-        profile::{account_hash_for_uid, LinuxDeviceProfile, LinuxHardwareDescriptor},
+        profile::{account_hash_for_uid, LinuxDeviceProfile, HardwareDescriptor},
     },
     sdk::{
         host_adapter::{
@@ -23,7 +23,7 @@ impl HostAdapter for TestHost {
     fn snapshot(&self) -> HostSnapshot {
         self.0.clone()
     }
-    fn hardware_descriptor(&self) -> LinuxHardwareDescriptor {
+    fn hardware_descriptor(&self) -> HardwareDescriptor {
         ["fixture", "fixture", "fixture", "fixture"]
             .map(String::from)
             .into()
@@ -33,6 +33,79 @@ impl HostAdapter for TestHost {
     }
     fn local_network_identity(&self) -> LocalNetworkIdentity {
         LocalNetworkIdentity::default()
+    }
+}
+
+#[test]
+fn startup_host_callback_does_not_hold_lifecycle_lock() {
+    struct BlockingHost {
+        inner: TestHost,
+        block: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    }
+    impl HostAdapter for BlockingHost {
+        fn snapshot(&self) -> HostSnapshot {
+            if let Some((entered, release)) = self.block.lock().unwrap().take() {
+                entered.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            self.inner.snapshot()
+        }
+        fn hardware_descriptor(&self) -> HardwareDescriptor { self.inner.hardware_descriptor() }
+        fn local_interfaces(&self) -> Vec<LocalInterfaceInfo> { Vec::new() }
+        fn local_network_identity(&self) -> LocalNetworkIdentity { LocalNetworkIdentity::default() }
+    }
+    let authority = TestAuthority::new();
+    let (_, identity) = authority.identity("fixture-account");
+    let root = std::env::temp_dir().join(format!("sdk-start-fixture-{}", uuid::Uuid::new_v4()));
+    let host = Arc::new(BlockingHost {
+        inner: TestHost(HostSnapshot {
+            revision: 1, identity_revision: 1, account: None,
+            local_device: LocalDeviceDescriptor {
+                device_id: "fixture-device".into(), device_name: "测试设备".into(), device_type: 4,
+                local_ble_short_id: ShortDeviceId::from_bytes([1, 2, 3, 4]), model_name: "fixture".into(),
+                capabilities: LocalCapabilities { business_services: Vec::new(), mdns_extensions: Vec::new() },
+            },
+        }),
+        block: Mutex::new(None),
+    });
+    let mut config = EngineConfig::new(root);
+    config.network.discovery_enabled = false;
+    let engine = Arc::new(InterconnectEngine::new(config, host.clone(), Arc::new(TestIdentity(identity)), DriverSet::default()).unwrap());
+    let (entered, entered_rx) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    *host.block.lock().unwrap() = Some((entered, release_rx));
+    let starter = engine.clone();
+    let task = std::thread::spawn(move || starter.start());
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let observer = engine.clone();
+    let (observed, observed_rx) = mpsc::channel();
+    let observation = std::thread::spawn(move || {
+        let state = observer.snapshot().state;
+        observer.request_stop();
+        let _ = observed.send(state);
+    });
+    let state = observed_rx.recv_timeout(Duration::from_secs(1));
+    release.send(()).unwrap();
+    observation.join().unwrap();
+    assert_eq!(state.unwrap(), EngineState::Starting);
+    assert_eq!(task.join().unwrap().unwrap_err().code(), SdkErrorCode::Cancelled);
+    assert_eq!(engine.snapshot().state, EngineState::Stopped);
+    engine.start().unwrap();
+    engine.stop().unwrap();
+}
+
+#[test]
+fn startup_worker_exits_when_gate_is_closed_or_stop_is_signalled() {
+    for signal_stop in [true, false] {
+        let stop = StopToken::default();
+        let (gate, ready) = tokio::sync::watch::channel(false);
+        let (done, result) = mpsc::channel();
+        let worker_stop = stop.clone();
+        let worker = std::thread::spawn(move || { let _ = done.send(wait_for_start(ready, &worker_stop)); });
+        let mut gate = Some(gate);
+        if signal_stop { stop.signal_stop(); } else { drop(gate.take()); }
+        assert!(!result.recv_timeout(Duration::from_secs(1)).unwrap());
+        worker.join().unwrap();
     }
 }
 
@@ -152,6 +225,16 @@ fn wait_authenticated(events: &mpsc::Receiver<EngineEvent>) -> PeerIdentity {
     }
 }
 
+fn wait_wlan_ready(events: &mpsc::Receiver<EngineEvent>) -> PeerIdentity {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let remaining = deadline.checked_duration_since(Instant::now()).expect("WLAN MessageCenter 就绪等待超时");
+        if let EngineEvent::MessageCenterReady { peer, medium: MediumKind::Wlan } = events.recv_timeout(remaining).unwrap() {
+            return peer;
+        }
+    }
+}
+
 /// 使用仅编译在测试中的证书颁发机构，复用生产物理同步、证书认证和真实加密逻辑通道。
 #[test]
 fn two_engines_use_certificate_authentication_and_registered_rpc() {
@@ -173,6 +256,7 @@ fn two_engines_use_certificate_authentication_and_registered_rpc() {
         "fixture-right",
         true,
     );
+    let overflowed_events = left.subscribe(1);
     let left_events = left.subscribe(64);
     let right_events = right.subscribe(64);
     left.start().unwrap();
@@ -181,17 +265,24 @@ fn two_engines_use_certificate_authentication_and_registered_rpc() {
         [127, 0, 0, 1],
         right.snapshot().wlan_endpoint.unwrap().port(),
     ));
-    left.connect_endpoint(endpoint).unwrap();
-    let right_peer = wait_authenticated(&left_events);
-    let left_peer = wait_authenticated(&right_events);
+    let connection = left.connect_endpoint(endpoint).unwrap();
+    let ready = connection.wait_ready(Duration::from_secs(15));
+    assert_eq!(ready.state, crate::sdk::ConnectionTaskState::Ready);
+    let right_peer = wait_wlan_ready(&left_events);
+    assert_eq!(ready.peer.unwrap().cert_did, right_peer.cert_did);
+    let left_peer = wait_wlan_ready(&right_events);
     assert_ne!(left_peer.cert_did, right_peer.cert_did);
-    left.send_or_open(
+    let (lease, delivery) = left.send_or_open_tracked(
         right_peer.short_id,
         "authenticated_rpc",
         b"fixture-request".to_vec(),
+        None,
     )
     .unwrap();
     let sender = left_senders.recv_timeout(Duration::from_secs(15)).unwrap();
+    assert_eq!(lease.wait_open(Duration::from_secs(10)).state, crate::sdk::ChannelState::Open);
+    assert_eq!(delivery.wait_terminal(Duration::from_secs(10)).state, crate::sdk::DeliveryState::Submitted);
+    assert_eq!(overflowed_events.try_iter().count(), 1);
     assert_eq!(
         right_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
         b"fixture-request"
@@ -208,6 +299,7 @@ fn two_engines_use_certificate_authentication_and_registered_rpc() {
             .unwrap();
     left.stop().unwrap();
     assert!(!sender.is_open());
+    assert_eq!(connection.snapshot().state, crate::sdk::ConnectionTaskState::Closed);
     assert_eq!(right.snapshot().state, EngineState::Running);
     right.stop().unwrap();
     left.start().unwrap();
@@ -219,11 +311,11 @@ fn two_engines_use_certificate_authentication_and_registered_rpc() {
     left.connect_expected_endpoint(endpoint, Some(right_peer.short_id))
         .unwrap();
     assert_eq!(
-        wait_authenticated(&left_events).cert_did,
+        wait_wlan_ready(&left_events).cert_did,
         right_peer.cert_did
     );
     assert_eq!(
-        wait_authenticated(&right_events).cert_did,
+        wait_wlan_ready(&right_events).cert_did,
         left_peer.cert_did
     );
     // 快速重连必须实际复用原 D2D 凭据，完整证书回退会生成新密钥。
@@ -303,8 +395,8 @@ fn two_certificate_authenticated_engines_publish_static_and_dynamic_topics() {
         right.snapshot().wlan_endpoint.unwrap().port(),
     ));
     left.connect_endpoint(endpoint).unwrap();
-    let right_peer = wait_authenticated(&left_events);
-    let left_peer = wait_authenticated(&right_events);
+    let right_peer = wait_wlan_ready(&left_events);
+    let left_peer = wait_wlan_ready(&right_events);
     left.publish_topic(
         right_peer.short_id,
         static_key.clone(),
@@ -460,8 +552,8 @@ fn two_certificate_authenticated_engines_transfer_multiblock_stream() {
         right.snapshot().wlan_endpoint.unwrap().port(),
     ));
     left.connect_endpoint(endpoint).unwrap();
-    let right_peer = wait_authenticated(&left_events);
-    let _left_peer = wait_authenticated(&right_events);
+    let right_peer = wait_wlan_ready(&left_events);
+    let _left_peer = wait_wlan_ready(&right_events);
     assert!(left
         .send_or_open(right_peer.short_id, "stream", vec![1])
         .is_err());
@@ -537,7 +629,7 @@ impl HostAdapter for ChangingHost {
     fn snapshot(&self) -> HostSnapshot {
         self.0.lock().unwrap().clone()
     }
-    fn hardware_descriptor(&self) -> LinuxHardwareDescriptor {
+    fn hardware_descriptor(&self) -> HardwareDescriptor {
         ["fixture", "fixture", "fixture", "fixture"]
             .map(String::from)
             .into()
@@ -715,7 +807,7 @@ fn authenticated_handler_can_request_stop_without_joining_itself() {
         right.snapshot().wlan_endpoint.unwrap().port(),
     ));
     left.connect_endpoint(endpoint).unwrap();
-    let peer = wait_authenticated(&events);
+    let peer = wait_wlan_ready(&events);
     left.send_or_open(peer.short_id, "stop", vec![1]).unwrap();
     assert!(outcome_rx.recv_timeout(Duration::from_secs(10)).unwrap());
     right.stop().unwrap();
@@ -745,9 +837,9 @@ fn shutdown_timeout_does_not_allow_old_workers_to_overlap_restart() {
             let _ = wait.recv();
         })
         .unwrap();
-    assert!(engine.stop().is_err());
+    assert_eq!(engine.stop().unwrap_err().code(), SdkErrorCode::Timeout);
     assert_eq!(engine.snapshot().state, EngineState::Stopping);
-    assert!(engine.start().is_err());
+    assert_eq!(engine.start().unwrap_err().code(), SdkErrorCode::InvalidState);
     release.send(()).unwrap();
     engine.stop().unwrap();
     engine.start().unwrap();
@@ -765,7 +857,7 @@ fn shutdown_timeout_does_not_allow_old_workers_to_overlap_restart() {
 mod mock_ble {
     use super::*;
     use crate::{
-        ble_proto::{XiaomiAdvPayloadBuilder, XiaomiBleAdvertisement},
+        ble_proto::XiaomiAdvPayloadBuilder,
         driver_api::{
             BleAdapterInfo, BleAddress, BleAddressKind, BleAdvConfig, BleAdvertiseSession,
             BleCapabilities, BleDriver, BleEndpoint, BleEndpointScope, BleScanConfig,
@@ -806,6 +898,7 @@ mod mock_ble {
             &'a self,
             _: BleEndpoint,
             _: ConnectionAdmission<'a>,
+            _: &'a dyn crate::driver_api::BlePeerPolicy,
         ) -> BoxFuture<'a, Result<GattConnection>> {
             Box::pin(async { anyhow::bail!("模拟驱动没有远端 GATT 链路") })
         }
@@ -832,9 +925,11 @@ mod mock_ble {
                 let bytes = XiaomiAdvPayloadBuilder::new(2, [1, 2, 3, 4])
                     .with_device_name("测试手机")
                     .build();
-                let mut advertisement =
-                    XiaomiBleAdvertisement::parse(address, Some(-42), &bytes).unwrap();
-                advertisement.endpoint = self.endpoint_for_address(address);
+                let advertisement = crate::driver_api::BleScanObservation {
+                    address, rssi: Some(-42), endpoint: self.endpoint_for_address(address),
+                    manufacturer_data: [(crate::wire::ble_constants::XIAOMI_MANUFACTURER_ID, bytes)].into_iter().collect(),
+                    ..Default::default()
+                };
                 config.observations.send(advertisement).await?;
                 let scanner: Box<dyn BleScanSession> = Box::new(MockScanner(self.stopped.clone()));
                 Ok(scanner)
@@ -922,5 +1017,48 @@ mod mock_ble {
         assert!(new.is_active());
         assert!(!old.is_active());
         engine.stop().unwrap();
+    }
+
+    #[test]
+    fn occupied_wlan_port_preserves_ble_generation_without_advertising_a_listener() {
+        let authority = TestAuthority::new();
+        let (profile, identity) = authority.identity("fixture-account");
+        let root = std::env::temp_dir().join(format!("sdk-degraded-fixture-{}", uuid::Uuid::new_v4()));
+        profile.save(&BootstrapPaths::for_data_dir(&root).profile).unwrap();
+        let blocker = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let mut config = EngineConfig::new(root.clone());
+        config.network.manage_wlan = true;
+        config.network.discovery_enabled = false;
+        config.network.bind_port = blocker.local_addr().unwrap().port();
+        let host = Arc::new(TestHost(HostSnapshot {
+            revision: 1, identity_revision: 1,
+            local_device: LocalDeviceDescriptor { device_id: profile.did().into(), device_name: "测试设备".into(), device_type: identity.device_type,
+                local_ble_short_id: ShortDeviceId::from_hex(&profile.device_id_short_hex()).unwrap(), model_name: "fixture".into(),
+                capabilities: LocalCapabilities { business_services: Vec::new(), mdns_extensions: Vec::new() } },
+            account: Some(AccountIdentity { user_id: identity.uid.clone(), account_hash: account_hash_for_uid(&identity.uid) }),
+        }));
+        let engine = InterconnectEngine::new(config, host, Arc::new(TestIdentity(identity)), DriverSet {
+            ble: Some(Arc::new(MockDriver { scope: BleEndpointScope::default(), stopped: Arc::new(AtomicBool::new(false)) })), wifi_p2p: None,
+        }).unwrap();
+        engine.start().unwrap();
+        let snapshot = engine.snapshot();
+        assert_eq!(snapshot.state, EngineState::Running);
+        assert!(snapshot.wlan_endpoint.is_none());
+        assert!(snapshot.wlan_listener_error.is_some());
+        assert!(snapshot.wlan_connect_ready);
+        assert!(engine.ble_sessions().is_some());
+        let (remote_profile, remote_identity) = authority.identity("fixture-account");
+        let (remote, _, _) = create_engine(root.join("peer"), remote_profile, remote_identity, "fixture-peer", false);
+        remote.start().unwrap();
+        let endpoint = SocketAddr::from(([127, 0, 0, 1], remote.snapshot().wlan_endpoint.unwrap().port()));
+        let task = engine.connect_endpoint(endpoint).unwrap();
+        assert_eq!(task.wait_ready(Duration::from_secs(15)).state, crate::sdk::ConnectionState::Ready);
+        remote.stop().unwrap();
+        engine.stop().unwrap();
+        drop(blocker);
+        engine.start().unwrap();
+        assert!(engine.snapshot().wlan_endpoint.is_some());
+        engine.stop().unwrap();
+        let _ = std::fs::remove_dir_all(root);
     }
 }

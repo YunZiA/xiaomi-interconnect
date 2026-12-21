@@ -1,24 +1,20 @@
 //! WLAN 运行代次的认证上下文、真实监听器与发现广告。
 
-use super::{EngineInner, EngineState, HostSnapshot};
+use super::{authenticated::AuthenticatedGeneration, EngineInner, EngineState, HostSnapshot};
 use crate::netbus::peer::ShortDeviceId;
 use crate::sdk::{AuthenticatedTrust, ChannelDirection, EngineEvent, MediumKind};
 use crate::{
     discovery::mdns::{bounded_advertisement_name, ContinuityAdvertiser, LyraAdvertisementConfig},
     driver_api::StopToken,
-    identity::{
-        bootstrap::BootstrapPaths, cert_enrol::DeviceIdentity, profile::LinuxDeviceProfile,
-    },
+    identity::bootstrap::BootstrapPaths,
     session::{
-        identity::{build_local_trusted_device_info, current_device_info_state_version, IdentityStores},
+        identity::IdentityStores,
         protocol::current_lyra_state_version,
-        wlan_auth::{accept_authenticated_for_services, connect_authenticated_for_peer, AuthenticatedWlan},
+        wlan_auth::{accept_authenticated_for_services, connect_authenticated_for_peer_tracked, AuthenticatedWlan},
         wlan_rpc::WlanRpcSession,
     },
-    wire::{
-        kcp::{XiaomiKcpListener, XiaomiKcpSession},
-        sync_frame::TrustedDeviceInfoFrame,
-    },
+    wire::kcp::{XiaomiKcpListener, XiaomiKcpSession},
+    util::lock_policy::lock_required,
 };
 use anyhow::{ensure, Context, Result};
 use std::{
@@ -29,12 +25,10 @@ use std::{
 };
 
 pub(super) struct WlanGeneration {
-    pub(super) endpoint: SocketAddr,
-    pub(super) identity: DeviceIdentity,
-    pub(super) profile: LinuxDeviceProfile,
-    adv_key: [u8; 32],
-    pub(super) published: Mutex<(String, TrustedDeviceInfoFrame)>,
-    pub(super) stores: Mutex<IdentityStores>,
+    /// 未绑定时不可发布 WLAN 端口；认证身份的生命周期由共享代次持有。
+    pub(super) endpoint: Option<SocketAddr>,
+    pub(super) listener_error: Option<String>,
+    pub(super) auth: Arc<AuthenticatedGeneration>,
     advertiser: Mutex<Option<ContinuityAdvertiser>>,
     advertising_index: AtomicU8,
 }
@@ -44,62 +38,31 @@ impl WlanGeneration {
         inner: &EngineInner,
         snapshot: &HostSnapshot,
         stop: &StopToken,
-    ) -> Result<Option<(Arc<Self>, XiaomiKcpListener)>> {
+        auth: Option<Arc<AuthenticatedGeneration>>,
+    ) -> Result<Option<(Arc<Self>, Option<XiaomiKcpListener>)>> {
         if !inner.config.network.manage_wlan {
             return Ok(None);
         }
-        let Some(account) = snapshot.account.as_ref() else {
-            return Ok(None);
-        };
-        ensure!(
-            account.account_hash
-                == crate::identity::profile::account_hash_for_uid(&account.user_id),
-            "宿主账号哈希与当前账号不一致"
-        );
-        let Some(identity) = inner.identity.available_enrolled_identity(account)? else {
-            return Ok(None);
-        };
-        ensure!(
-            identity.uid == account.user_id,
-            "身份供应者返回了其他账号的证书"
-        );
-        let paths = BootstrapPaths::for_data_dir(&inner.config.data_dir);
-        let profile =
-            LinuxDeviceProfile::load_or_create(&paths.profile, &inner.host.hardware_descriptor())?;
-        ensure!(
-            identity.did == profile.device_id_hash_base64(),
-            "本机身份与实例数据目录不一致"
-        );
-        ensure!(
-            ShortDeviceId::from_hex(&profile.device_id_short_hex())
-                == Some(snapshot.local_device.local_ble_short_id),
-            "宿主 BLE 短标识与实例证书身份不一致"
-        );
-        let stores = IdentityStores::load_for_generation(paths, &identity, stop.clone())?;
-        let listener = XiaomiKcpListener::bind(SocketAddr::from((
+        let Some(auth) = auth else { return Ok(None); };
+        let bound = XiaomiKcpListener::bind(SocketAddr::from((
             [0, 0, 0, 0],
             inner.config.network.bind_port,
-        )))?;
-        let endpoint = listener.local_addr()?;
-        let adv_key = *stores.adv_keys.local_key();
-        let local_info = {
-            let mut info = build_local_trusted_device_info(
-                inner.host.as_ref(),
-                snapshot,
-                &profile,
-                &identity,
-                &adv_key,
-                &inner.p2p,
-            )?;
-            info.kcp_port = u32::from(endpoint.port());
-            info
+        ))).and_then(|listener| Ok((listener.local_addr()?, listener)));
+        let (endpoint, listener, listener_error) = match bound {
+            Ok((endpoint, listener)) => (Some(endpoint), Some(listener), None),
+            Err(error) if inner.drivers.ble.is_some() || inner.ble_extensions.driver_factory().is_some() => {
+                tracing::warn!(%error, "WLAN 监听不可用，保留 BLE 的认证身份上下文");
+                (None, None, Some(error.to_string()))
+            }
+            Err(error) => return Err(error),
         };
+        let local_info = auth.build_info(inner, snapshot, endpoint.map(|addr| addr.port()))?;
         let device_name = local_info.device_name.clone();
         let advertising_index = rand::random::<u8>();
-        let advertiser = if inner.config.network.discovery_enabled {
+        let advertiser = if let Some(endpoint) = endpoint.filter(|_| inner.config.network.discovery_enabled) {
             let mut config = LyraAdvertisementConfig::from_profile_and_enrolled_identity(
-                &profile,
-                &identity,
+                &auth.profile,
+                &auth.identity,
                 bounded_advertisement_name(&device_name),
                 current_lyra_state_version()?,
                 endpoint.port(),
@@ -126,14 +89,12 @@ impl WlanGeneration {
         } else {
             None
         };
+        auth.publish_info(local_info, stop)?;
         Ok(Some((
             Arc::new(Self {
                 endpoint,
-                identity,
-                profile,
-                adv_key,
-                published: Mutex::new((device_name, local_info)),
-                stores: Mutex::new(stores),
+                listener_error,
+                auth,
                 advertiser: Mutex::new(advertiser),
                 advertising_index: AtomicU8::new(advertising_index),
             }),
@@ -150,12 +111,12 @@ impl WlanGeneration {
         stop.check()?;
         // 网络握手不持有共享身份锁，否则双向同时连接会互相阻塞。
         let paths = BootstrapPaths::for_data_dir(&inner.config.data_dir);
-        let mut stores = IdentityStores::load_for_generation(paths, &self.identity, stop.clone())?;
-        let device_name = self.published.lock().unwrap().0.clone();
+        let mut stores = IdentityStores::load_for_generation(paths, &self.auth.identity, stop.clone())?;
+        let device_name = lock_required(&self.auth.published, "运行代次身份属性")?.0.clone();
         let result = accept_authenticated_for_services(
             session,
-            &self.identity,
-            &self.profile,
+            &self.auth.identity,
+            &self.auth.profile,
             &device_name,
             &mut stores,
             &inner.p2p,
@@ -164,10 +125,7 @@ impl WlanGeneration {
             &inner.registry,
         );
         stop.check()?;
-        self.stores
-            .lock()
-            .unwrap()
-            .reload_from_disk(&self.identity)?;
+        lock_required(&self.auth.stores, "运行代次可信存储")?.reload_from_disk(&self.auth.identity)?;
         result
     }
 
@@ -177,27 +135,26 @@ impl WlanGeneration {
         stop: &StopToken,
         endpoint: SocketAddr,
         expected: Option<ShortDeviceId>,
+        task: &crate::sdk::ConnectionTask,
     ) -> Result<AuthenticatedWlan> {
         stop.check()?;
         let paths = BootstrapPaths::for_data_dir(&inner.config.data_dir);
-        let mut stores = IdentityStores::load_for_generation(paths, &self.identity, stop.clone())?;
-        let device_name = self.published.lock().unwrap().0.clone();
-        let result = connect_authenticated_for_peer(
+        let mut stores = IdentityStores::load_for_generation(paths, &self.auth.identity, stop.clone())?;
+        let device_name = lock_required(&self.auth.published, "运行代次身份属性")?.0.clone();
+        let result = connect_authenticated_for_peer_tracked(
             endpoint,
-            &self.identity,
-            &self.profile,
+            &self.auth.identity,
+            &self.auth.profile,
             &device_name,
             &mut stores,
             &inner.p2p,
             stop,
             expected,
             Duration::from_secs(20),
+            &|| task.authenticating(),
         );
         stop.check()?;
-        self.stores
-            .lock()
-            .unwrap()
-            .reload_from_disk(&self.identity)?;
+        lock_required(&self.auth.stores, "运行代次可信存储")?.reload_from_disk(&self.auth.identity)?;
         result
     }
 
@@ -212,28 +169,19 @@ impl WlanGeneration {
         stop: &StopToken,
     ) -> Result<()> {
         stop.check()?;
-        let mut local_info = build_local_trusted_device_info(
-            inner.host.as_ref(),
-            snapshot,
-            &self.profile,
-            &self.identity,
-            &self.adv_key,
-            &inner.p2p,
-        )?;
-        local_info.kcp_port = self.endpoint.port().into();
+        let local_info = self.auth.build_info(inner, snapshot, self.endpoint.map(|addr| addr.port()))?;
         let device_name = local_info.device_name.clone();
         self.refresh_advertiser(inner, snapshot, &device_name, stop)?;
-        stop.check()?;
-        *self.published.lock().unwrap() = (device_name, local_info);
-        Ok(())
+        self.auth.publish_info(local_info, stop)
     }
 
     fn refresh_advertiser(&self, inner: &EngineInner, snapshot: &HostSnapshot, device_name: &str, stop: &StopToken) -> Result<()> {
         if !inner.config.network.discovery_enabled { return Ok(()); }
+        let Some(endpoint) = self.endpoint else { return Ok(()); };
         stop.check()?;
         let mut config = LyraAdvertisementConfig::from_profile_and_enrolled_identity(
-            &self.profile, &self.identity, bounded_advertisement_name(device_name),
-            current_lyra_state_version()?, self.endpoint.port(),
+            &self.auth.profile, &self.auth.identity, bounded_advertisement_name(device_name),
+            current_lyra_state_version()?, endpoint.port(),
             self.advertising_index.fetch_add(1, Ordering::Relaxed).wrapping_add(1),
         )?;
         config.advertise_p2p = inner.p2p.p2p_advertise_medium();
@@ -258,17 +206,20 @@ impl WlanGeneration {
     /// 与旧桌面监听器相同，每五秒更新在线版本及广播序号，不重建证书或本机 AdvKey。
     fn refresh_periodic(&self, inner: &EngineInner, stop: &StopToken) -> Result<()> {
         stop.check()?;
-        let snapshot = inner.host_snapshot.lock().unwrap().clone();
-        ensure!(snapshot.account.as_ref().is_some_and(|account| account.user_id == self.identity.uid),
+        let snapshot = lock_required(&inner.host_snapshot, "宿主身份快照")?.clone();
+        ensure!(snapshot.account.as_ref().is_some_and(|account| account.user_id == self.auth.identity.uid),
             "WLAN 广播账号已失效");
-        let device_name = self.published.lock().unwrap().0.clone();
+        let device_name = lock_required(&self.auth.published, "运行代次身份属性")?.0.clone();
+        let current_name: String = if snapshot.local_device.device_name.trim().is_empty() {
+            snapshot.local_device.model_name.clone()
+        } else {
+            snapshot.local_device.device_name.chars().take(128).collect()
+        };
+        if device_name != current_name {
+            return self.refresh(inner, &snapshot, stop);
+        }
         self.refresh_advertiser(inner, &snapshot, &device_name, stop)?;
-        let version = current_device_info_state_version();
-        let mut published = self.published.lock().unwrap();
-        published.1.state_version = version;
-        published.1.mdns_online_code = version;
-        published.1.online_codes.values_mut().for_each(|code| *code = version);
-        Ok(())
+        self.auth.refresh_version(stop)
     }
 }
 
@@ -298,6 +249,7 @@ impl EngineInner {
                     let worker_stop = stop.clone();
                     if let Err(error) =
                         self.spawn_worker(generation, "interconnect-wlan-accept", move || {
+                            let log_stop = worker_stop.clone();
                             let result =
                                 wlan.accept(&inner, &worker_stop, session)
                                     .and_then(|connection| {
@@ -307,10 +259,15 @@ impl EngineInner {
                                             worker_stop,
                                             connection,
                                             None,
+                                            None,
                                         )
                                     });
                             if let Err(error) = result {
-                                tracing::debug!(%error, "WLAN 入站会话结束");
+                                if log_stop.is_stopped() {
+                                    tracing::debug!(%error, "WLAN 入站会话结束");
+                                } else {
+                                    tracing::warn!(%error, "WLAN 入站会话结束");
+                                }
                             }
                         })
                     {
@@ -339,6 +296,7 @@ impl EngineInner {
         stop: StopToken,
         mut connection: AuthenticatedWlan,
         expected: Option<ShortDeviceId>,
+        task: Option<&crate::sdk::ConnectionTask>,
     ) -> Result<()> {
         stop.check()?;
         let peer = connection
@@ -349,6 +307,7 @@ impl EngineInner {
             "认证对端与发现身份不匹配"
         );
         ensure!(self.host.allow_peer_connect(&peer), "宿主拒绝对端连接");
+        if let Some(task) = task { task.authenticated(&peer); }
         let sessions = {
             let lifecycle = self.lifecycle.lock().unwrap();
             ensure!(
@@ -363,10 +322,15 @@ impl EngineInner {
                 .clone()
         };
         let message_center_root = connection.is_message_center_root();
-        let registration = if message_center_root { sessions.register(&peer)? } else { sessions.register_direct_session(&peer)? };
+        let mut registration = if message_center_root { sessions.register_initializing_wlan(&peer)? } else { sessions.register_direct_session(&peer)? };
+        if let Some(task) = task { task.initializing(); }
         self.events
             .publish(EngineEvent::PeerAuthenticated { peer: peer.clone() });
-        let mut router = WlanRpcSession::new(&connection);
+        let mut router = WlanRpcSession::with_auth_context(
+            &connection,
+            wlan.auth.identity.clone(),
+            BootstrapPaths::for_data_dir(&self.config.data_dir),
+        );
         let mut ready_reported = false;
         let ready_deadline = Instant::now() + Duration::from_secs(20);
         let result = (|| -> Result<()> {
@@ -378,15 +342,12 @@ impl EngineInner {
             };
             while !stop.is_stopped() && sessions.is_active() {
                 ensure!(
-                    wlan.stores
-                        .lock()
-                        .unwrap()
-                        .contains_verified_peer(connection.peer()),
+                    lock_required(&wlan.auth.stores, "运行代次可信存储")?.contains_verified_peer(connection.peer()),
                     "已认证 WLAN 对端的可信凭据已失效"
                 );
-                let local_info = wlan.published.lock().unwrap().1.clone();
+                let local_info = lock_required(&wlan.auth.published, "运行代次身份属性")?.1.clone();
                 let publications = if message_center_root && router.topic_ready() {
-                    registration.take_topics()
+                    registration.claim_topics()
                 } else {
                     Vec::new()
                 };
@@ -397,11 +358,11 @@ impl EngineInner {
                 };
                 let mut jobs = if message_center_root {
                     router.poll_with_topics(
-                        &mut connection, &wlan.identity.uid, &local_info, &self.registry, requests,
+                        &mut connection, &wlan.auth.identity.uid, &local_info, &self.registry, requests,
                         &self.topics, publications, &stop,
                     )?
                 } else {
-                    router.poll(&mut connection, &wlan.identity.uid, &local_info, &self.registry, Vec::new(), &stop)?
+                    router.poll(&mut connection, &wlan.auth.identity.uid, &local_info, &self.registry, Vec::new(), &stop)?
                 };
                 if let Some(job) = first_job.take() { jobs.push(job); }
                 if !message_center_root && router.direct_root_finished() { break; }
@@ -409,8 +370,8 @@ impl EngineInner {
                     stop.check()?;
                     match update {
                         crate::session::NetworkingUpdate::RemoteAdvKey(key) => {
-                            wlan.stores.lock().unwrap().record_authenticated_adv_key(
-                                &wlan.identity, connection.peer(), key,
+                            lock_required(&wlan.auth.stores, "运行代次可信存储")?.record_authenticated_adv_key(
+                                &wlan.auth.identity, connection.peer(), key,
                             )?;
                         }
                         crate::session::NetworkingUpdate::Metadata(metadata) => {
@@ -420,10 +381,15 @@ impl EngineInner {
                 }
                 if message_center_root && router.topic_ready() && !ready_reported {
                     stop.check()?;
+                    if let Some(task) = task {
+                        task.commit_ready(|| registration.mark_message_center_ready(&peer))?;
+                    } else {
+                        registration.mark_message_center_ready(&peer)?;
+                    }
                     self.events.message_center_ready(generation, peer.clone(), MediumKind::Wlan);
                     ready_reported = true;
                 } else if message_center_root && !router.topic_ready() && !ready_reported && Instant::now() >= ready_deadline {
-                    anyhow::bail!("WLAN MessageCenter 设备信息与广播密钥交换超时");
+                    anyhow::bail!(std::io::Error::new(std::io::ErrorKind::TimedOut, "WLAN MessageCenter 设备信息与广播密钥交换超时"));
                 }
                 for event in router.take_route_events() {
                     self.events.publish(event);
@@ -433,7 +399,7 @@ impl EngineInner {
                     let sessions = sessions.clone();
                     let job_stop = stop.clone();
                     let peer = peer.clone();
-                    let account = wlan.identity.uid.clone();
+                    let account = wlan.auth.identity.uid.clone();
                     let failed_service = negotiated.service_name.clone();
                     let failed_peer = peer.clone();
                     let direction = negotiated.direction;
@@ -443,10 +409,11 @@ impl EngineInner {
                     let worker_lease = failure_lease.clone();
                     if let Err(error) = self.spawn_worker(generation, "interconnect-rpc-negotiate", move || {
                         let alive = negotiated.alive.clone();
+                        let mut pending = negotiated.sender;
                         let result = (|| -> Result<()> {
                             let (connection, fallback_key) = negotiated.job.complete_with_fallback(&job_stop)?;
                             job_stop.check()?;
-                            let route = negotiated.sender.unwrap_or_else(|| {
+                            let route = pending.take().unwrap_or_else(|| {
                                 sessions
                                     .routes
                                     .register(&peer.short_id.to_string(), &negotiated.service_name)
@@ -467,13 +434,22 @@ impl EngineInner {
                         if let Err(error) = result {
                             alive.store(false, std::sync::atomic::Ordering::Release);
                             if let Some(lease_id) = worker_lease.filter(|_| direction == ChannelDirection::Outbound && !job_stop.is_stopped()) {
-                                inner.events.publish(EngineEvent::LogicalChannelFailed { peer, service_name: negotiated.service_name, trust_level, status: None, detail: error.to_string(), lease_id });
+                                lease_id.failed(None, error.to_string());
+                                inner.events.publish(EngineEvent::LogicalChannelFailed { peer, service_name: negotiated.service_name.clone(), trust_level, status: None, detail: error.to_string(), lease_id });
                             }
-                            tracing::debug!(%error, "WLAN RPC 通道协商结束");
+                            if !job_stop.is_stopped() {
+                                tracing::warn!(
+                                    service = %negotiated.service_name,
+                                    ?direction,
+                                    %error,
+                                    "WLAN RPC 数据通道协商失败"
+                                );
+                            }
                         }
                     }) {
                         failure_alive.store(false, std::sync::atomic::Ordering::Release);
                         if let Some(lease_id) = failure_lease.filter(|_| direction == ChannelDirection::Outbound && !stop.is_stopped()) {
+                            lease_id.failed(None, error.to_string());
                             self.events.publish(EngineEvent::LogicalChannelFailed { peer: failed_peer, service_name: failed_service, trust_level, status: None, detail: error.to_string(), lease_id });
                         }
                     }
@@ -484,6 +460,7 @@ impl EngineInner {
         })();
         drop(router);
         drop(registration);
+        if let Some(task) = task { task.finish(&result); }
         if ready_reported {
             self.events.message_center_closed(generation, &peer, MediumKind::Wlan);
         }

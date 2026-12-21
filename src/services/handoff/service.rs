@@ -17,7 +17,7 @@ use prost::Message;
 use crate::services::messenger::{
     packet_type, Packet as MessengerPacket, CATEGORY_PREFIX, CROSS_DEVICE_PROTO_VERSION,
 };
-use crate::services::{service_mask, InterconnectService};
+use crate::services::InterconnectService;
 
 use super::proto::{
     path, CastResultMessage, LinkInfoRequest, LinkInfoResponse, MessagePacket,
@@ -91,20 +91,15 @@ pub struct HandoffService {
     outbound: Mutex<HashMap<String, VecDeque<MessengerPacket>>>,
 }
 
-impl Default for HandoffService {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl HandoffService {
-    pub fn new() -> Self {
-        Self::with_executor(Arc::new(UnsupportedExecutor))
+    /// 保留已知接续请求的协议应答，不宣告尚未实现的本地任务执行能力。
+    pub fn new(local_device_id: impl Into<String>) -> Self {
+        Self::with_executor(local_device_id, Arc::new(UnsupportedExecutor))
     }
 
-    pub fn with_executor(executor: Arc<dyn HandoffExecutor>) -> Self {
+    pub fn with_executor(local_device_id: impl Into<String>, executor: Arc<dyn HandoffExecutor>) -> Self {
         Self {
-            local_device_id: String::new(),
+            local_device_id: local_device_id.into(),
             executor,
             tasks: Mutex::new(HashMap::new()),
             outbound: Default::default(),
@@ -255,11 +250,11 @@ impl HandoffService {
     fn handle_link_info(&self, peer_id: &str, seq_id: i32, body: &[u8]) -> Result<()> {
         let msg = LinkInfoRequest::decode(body)?;
         debug!(peer_id, session_id = msg.session_id, "handoff link_info request");
-        // 对应 `b0.java` 与 `s.java`：在 `CrossDeviceData.Packet`（`PacketType::RESPONSE`，`response_code = 1`）中返回 `LinkInfoResponse`。
+        // 尚无真实会话链接，明确应答不支持，不以空链接冒充成功。
         self.enqueue_envelope(peer_id, MessengerPacket::response(
             seq_id,
             HANDOFF_MESSENGER_CATEGORY,
-            result_code::SUCCESS,
+            result_code::NOT_SUPPORT,
             &self.local_device_id,
             LinkInfoResponse::default().encode_to_vec(),
         ));
@@ -283,7 +278,7 @@ impl HandoffService {
         self.enqueue_envelope(peer_id, MessengerPacket::response(
             seq_id,
             HANDOFF_MESSENGER_CATEGORY,
-            result_code::SUCCESS,
+            result_code::NOT_SUPPORT,
             &self.local_device_id,
             StateDataResponse::default().encode_to_vec(),
         ));
@@ -346,7 +341,7 @@ impl InterconnectService for HandoffService {
     }
 
     fn service_mask(&self) -> u32 {
-        service_mask::HANDOFF
+        0
     }
 
 
@@ -362,7 +357,7 @@ mod outbound_tests {
 
     #[test]
     fn identical_task_ids_from_two_peers_keep_separate_replies() {
-        let service = HandoffService::new();
+        let service = HandoffService::new("fixture-local");
         service.report_result_for("ABCDEF01", 10, 1, 0, "first");
         service.report_result_for("ABCDEF02", 10, 1, 0, "second");
         // 同一任务 ID 无法唯一确定对端时，不应向任意设备追加回复。

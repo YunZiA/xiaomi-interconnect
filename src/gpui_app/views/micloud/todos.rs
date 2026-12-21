@@ -1,5 +1,7 @@
 //! 小米云待办双栏视图（左栏独立搜索/状态筛选列表，右栏快速新建与选中项详情编辑）。
 
+use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT, FONT_BODY_SM, FONT_CAPTION, FONT_MD, FONT_TITLE, RADIUS_CARD, RADIUS_CARD_SM, RADIUS_XS};
+use crate::gpui_app::components::{InputFrameStyle, ui_input_frame};
 use gpui::{
     Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, div, prelude::*, px,
@@ -12,7 +14,7 @@ use crate::gpui_app::components::reset_scroll;
 use crate::gpui_app::components::{
     ButtonSize, ButtonVariant, CheckboxShape, HEADER_HEIGHT_PX, SegmentedOption, SegmentedSize,
     WIN_CONTROLS_SAFE_RIGHT_PX, WindowDragExt, card_bg as comp_card_bg, ui_button, ui_checkbox,
-    ui_icon_button, ui_segmented_control,
+    ui_icon_button, ui_segmented_control, ui_search_box, SearchBoxSize,
 };
 use crate::gpui_app::store::{ConfirmGuard, ViewServices};
 use crate::gpui_app::text_input::{TextInput, TextInputEvent};
@@ -180,8 +182,6 @@ impl CloudTodosView {
                     .flex_shrink_0()
                     .h_full()
                     .bg(palette.bg_canvas)
-                    .border_r_1()
-                    .border_color(palette.row_divider)
                     .flex()
                     .flex_col()
                     .child(
@@ -196,7 +196,7 @@ impl CloudTodosView {
                             .child(
                                 div()
                                     .pl_1()
-                                    .text_size(px(15.0))
+                                    .text_size(px(FONT_TITLE))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(palette.text_primary)
                                     .child("待办"),
@@ -251,24 +251,7 @@ impl CloudTodosView {
                     // 独立搜索框（不再与右栏新建框共用同一 Entity）
                     .child(
                         div().w_full().px_3().pt_1().pb_2().child(
-                            div()
-                                .w_full()
-                                .h(px(28.0))
-                                .px_2p5()
-                                .rounded(px(7.0))
-                                .bg(palette.input_bg)
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(icon_svg("icons/search.svg", 13.0, palette.text_muted))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(12.5))
-                                        .text_color(palette.text_primary)
-                                        .child(self.todo_search_input.clone()),
-                                ),
+                            ui_search_box(self.todo_search_input.clone(), SearchBoxSize::Compact, palette).w_full(),
                         ),
                     )
                     // 状态筛选胶囊（全部 / 未完成 / 已完成）
@@ -320,7 +303,7 @@ impl CloudTodosView {
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .text_size(px(13.0))
+                                                .text_size(px(FONT_BODY_COMPACT))
                                                 .text_color(palette.text_muted)
                                                 .child(if !search_q.is_empty() {
                                                     "无匹配待办"
@@ -358,7 +341,7 @@ impl CloudTodosView {
                                                     .justify_between()
                                                     .child(
                                                         div()
-                                                            .text_size(px(12.5))
+                                                            .text_size(px(FONT_BODY_SM))
                                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                                             .text_color(palette.text_muted)
                                                             .child(format!(
@@ -368,7 +351,7 @@ impl CloudTodosView {
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(12.0))
+                                                            .text_size(px(FONT_CAPTION))
                                                             .text_color(palette.text_muted)
                                                             .child(if completed_expanded {
                                                                 "收起"
@@ -431,7 +414,7 @@ impl CloudTodosView {
                                     .max_w(px(560.0))
                                     .px_3p5()
                                     .py_2()
-                                    .rounded(px(10.0))
+                                    .rounded(px(RADIUS_CARD_SM))
                                     .bg(card_bg)
                                     .flex()
                                     .items_center()
@@ -441,7 +424,7 @@ impl CloudTodosView {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_size(px(13.5))
+                                            .text_size(px(FONT_MD))
                                             .text_color(palette.text_primary)
                                             .child(self.todo_new_input.clone()),
                                     )
@@ -469,7 +452,7 @@ impl CloudTodosView {
                                         .w_full()
                                         .max_w(px(560.0))
                                         .p_4()
-                                        .rounded(px(12.0))
+                                        .rounded(px(RADIUS_CARD))
                                         .bg(card_bg)
                                         .flex()
                                         .flex_col()
@@ -483,7 +466,7 @@ impl CloudTodosView {
                                                 .gap_2()
                                                 .child(
                                                     div()
-                                                        .text_size(px(12.0))
+                                                        .text_size(px(FONT_CAPTION))
                                                         .text_color(palette.text_muted)
                                                         .child(format_timestamp_ms(
                                                             if todo.updated_at > 0 {
@@ -506,15 +489,11 @@ impl CloudTodosView {
                                                 ),
                                         )
                                         .child(
-                                            div()
-                                                .w_full()
-                                                .px_3()
-                                                .py_2()
-                                                .rounded(px(8.0))
-                                                .bg(palette.input_bg)
-                                                .text_size(px(14.0))
-                                                .text_color(palette.text_primary)
-                                                .child(self.todo_edit_input.clone()),
+                                            ui_input_frame(
+                                                InputFrameStyle::Editor,
+                                                palette,
+                                            )
+                                            .child(self.todo_edit_input.clone()),
                                         )
                                         .child(
                                             div()
@@ -575,7 +554,7 @@ impl CloudTodosView {
             .w_full()
             .px_3()
             .py_2p5()
-            .rounded(px(10.0))
+            .rounded(px(RADIUS_CARD_SM))
             .bg(if is_selected {
                 palette.surface_subtle
             } else {
@@ -621,7 +600,7 @@ impl CloudTodosView {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(13.5))
+                            .text_size(px(FONT_MD))
                             .font_weight(if is_selected {
                                 gpui::FontWeight::SEMIBOLD
                             } else {
@@ -640,10 +619,10 @@ impl CloudTodosView {
                     .id(("compact-todo-del", row_idx))
                     .px_1p5()
                     .py_0p5()
-                    .rounded(px(4.0))
+                    .rounded(px(RADIUS_XS))
                     .cursor_pointer()
                     .hover(move |s| s.bg(palette.danger_bg).text_color(palette.danger))
-                    .text_size(px(12.0))
+                    .text_size(px(FONT_CAPTION))
                     .text_color(palette.text_muted)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {

@@ -268,25 +268,27 @@ impl SyncDeviceView {
         }
     }
 
-    pub fn status_label(&self) -> String {
-        if self.connected() {
-            if self.has_wlan() && self.has_ble() {
-                "Wi-Fi + 蓝牙通道已连接".to_owned()
-            } else if self.has_wlan() {
-                "Wi-Fi 通道已连接".to_owned()
-            } else if self.has_ble() {
-                "蓝牙通道已连接".to_owned()
-            } else {
-                "已连接".to_owned()
-            }
-        } else {
-            "未连接".to_owned()
+    /// 首页只说明当前连接。离线时快照中可能仍有上次连接的地址和通道。
+    pub fn status_label(&self) -> &'static str {
+        if !self.connected() {
+            return "未连接";
         }
+        match (self.has_wlan(), self.has_ble()) {
+            (true, true) => "已通过 Wi-Fi 和蓝牙连接",
+            (true, false) => "已通过 Wi-Fi 连接",
+            (false, true) => "已通过蓝牙连接",
+            (false, false) => "已连接",
+        }
+    }
+
+    pub(crate) fn is_tablet(&self) -> bool {
+        let kind = self.device_type.to_ascii_lowercase();
+        kind.contains("pad") || kind == "tablet"
     }
 
     pub fn category_label(&self) -> &'static str {
         let lower = self.device_type.to_ascii_lowercase();
-        if lower.contains("pad") || lower == "tablet" {
+        if self.is_tablet() {
             "小米平板"
         } else if lower.contains("phone") {
             "小米手机"
@@ -313,6 +315,7 @@ impl SyncDeviceView {
         }
     }
 
+    /// 返回详情文案和亮屏标志。离线或尚未上报有效状态时返回 `None`。
     pub fn screen_state_label(&self) -> Option<(&'static str, bool)> {
         use crate::continuity::netbus::options::screen_state;
         if !self.connected() {

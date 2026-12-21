@@ -72,21 +72,25 @@ fn parse<T: StoredCredential>(secret: &str) -> anyhow::Result<T> {
     Ok(token)
 }
 
-pub fn system_vault(scope: &str) -> CredentialVault<SystemSecretStore> {
-    CredentialVault::new(system_secret_store(scope))
+pub fn system_vault(scope: &str, data_dir: &std::path::Path) -> CredentialVault<SystemSecretStore> {
+    CredentialVault::new(system_secret_store(scope, data_dir))
 }
 
 /// 与账号令牌使用同一系统密钥环后端，但按独立 scope 存取其他敏感凭据。
-pub fn system_secret_store(scope: &str) -> SystemSecretStore {
+pub fn system_secret_store(scope: &str, _data_dir: &std::path::Path) -> SystemSecretStore {
     SystemSecretStore {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         scope: scope.to_owned(),
+        #[cfg(target_os = "windows")]
+        data_dir: _data_dir.to_path_buf(),
     }
 }
 pub struct SystemSecretStore {
     /// 按设备身份隔离凭据的安装域标识（在 Linux 上对应 libsecret 的 schema 属性）。
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     scope: String,
+    #[cfg(target_os = "windows")]
+    data_dir: std::path::PathBuf,
 }
 
 #[cfg(target_os = "linux")]
@@ -487,23 +491,13 @@ impl SystemSecretStore {
                 }
             })
             .collect();
-        crate::paths::default_data_directory()
+        self.data_dir
             .join("xiaomi")
             .join(format!("credential_vault_{scope}.json"))
     }
 
     fn write_sealed_atomically(&self, sealed: &str) -> anyhow::Result<()> {
-        let path = self.vault_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
-        std::fs::write(&tmp_path, sealed)?;
-        if std::fs::rename(&tmp_path, &path).is_err() {
-            // Windows 上目标文件已存在时 rename 可能失败，回退为覆盖写并清理临时文件。
-            std::fs::write(&path, sealed)?;
-            let _ = std::fs::remove_file(&tmp_path);
-        }
+        crate::host::atomic_file::write(&self.vault_path(), sealed.as_bytes())?;
         Ok(())
     }
 }

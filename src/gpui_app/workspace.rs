@@ -1,12 +1,14 @@
 //! 主工作台只协调共享 Store、页面实体、导航和模态栈，不拥有业务页面状态。
 //! 路由、焦点和浮层契约见 docs/ui_architecture_and_modal_invariants.md。
 
+#[cfg(all(test, debug_assertions))]
+mod device_tests;
 mod route;
 mod window;
 
 use gpui::{AnyElement, App, Context, Entity, FocusHandle, Focusable, prelude::*};
 
-use super::backend::ClipboardItemView;
+use super::backend::{ClipboardItemView, DaemonClient};
 use super::store::ViewServices;
 use super::views::{
     clipboard::ClipboardView,
@@ -45,10 +47,13 @@ mod shortcuts;
 
 pub(crate) struct InterconnectWorkspace {
     pub(crate) focus_handle: FocusHandle,
+    /// 仅创建工作台时探测字体。系统没有 MiSans 时保留 GPUI 默认字体。
+    ui_font: Option<&'static str>,
     services: ViewServices,
     route: WorkspaceRoute,
     sidebar_popover_open: bool,
     last_window_logged_in: Option<bool>,
+    window_rebuild_pending: bool,
     account_generation: u64,
     interconnect: Entity<InterconnectView>,
     clipboard: Entity<ClipboardView>,
@@ -77,8 +82,8 @@ impl Focusable for InterconnectWorkspace {
 }
 
 impl InterconnectWorkspace {
-    pub fn new(cx: &mut Context<Self>) -> Self {
-        let services = ViewServices::new(cx);
+    pub fn new(client: DaemonClient, cx: &mut Context<Self>) -> Self {
+        let services = ViewServices::new(client, cx);
         let workspace = Self::with_services(services, cx);
         workspace
             .login
@@ -88,6 +93,10 @@ impl InterconnectWorkspace {
 
     fn with_services(services: ViewServices, cx: &mut Context<Self>) -> Self {
         let route = WorkspaceRoute::default();
+        let fonts = cx.text_system().all_font_names();
+        let ui_font = ["MiSans", "MiSans VF"]
+            .into_iter()
+            .find(|family| fonts.iter().any(|name| name == family));
         let account_generation = services.runtime.read(cx).account_generation();
         let interconnect = Self::new_page(cx, |cx| InterconnectView::new(services.clone(), cx));
         let clipboard = Self::new_page(cx, |cx| ClipboardView::new(services.clone(), cx));
@@ -113,10 +122,12 @@ impl InterconnectWorkspace {
             .detach();
         Self {
             focus_handle: cx.focus_handle(),
+            ui_font,
             services,
             route,
             sidebar_popover_open: false,
             last_window_logged_in: None,
+            window_rebuild_pending: false,
             account_generation,
             interconnect,
             clipboard,

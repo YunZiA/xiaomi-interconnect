@@ -5,10 +5,12 @@
 //! - [`driver_api`]：平台无关的 BLE、Wi-Fi P2P 与网络接口硬件驱动抽象。
 
 mod ble_proto;
+mod gatt_wire;
 mod message_center;
 mod channel_rpc;
 mod wire;
 mod netbus;
+mod delivery;
 mod networking;
 mod auth;
 mod identity;
@@ -17,5 +19,10 @@ mod discovery;
 mod session;
 mod util;
 mod transport;
+mod domain;
+mod host_api;
+mod service_contract;
+mod events;
+mod errors;
 pub mod driver_api;
 pub mod sdk;

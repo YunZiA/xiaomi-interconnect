@@ -1,117 +1,12 @@
-use std::collections::BTreeMap;
-use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
-
-use anyhow::{bail, Context};
-use reqwest::header::USER_AGENT;
-use serde_json::{json, Value};
 
 use super::models::{
     AppSnapshot, BleView, ClipboardItemView, HotspotDeviceView, MiShareTransferView,
     NotificationHistoryView, P2pView, RecentAppView, SyncDeviceView,
 };
-use super::passport::{XiaomiLoginCredential, PASSPORT_UA};
-
-static PROFILE_MEM_CACHE: std::sync::Mutex<BTreeMap<(PathBuf, String), (String, Option<PathBuf>)>> =
-    std::sync::Mutex::new(BTreeMap::new());
-
-fn fetch_and_cache_xiaomi_profile(data_dir: &Path, user_id: &str) -> (String, Option<PathBuf>) {
-    if user_id.is_empty() || user_id == "未登录" {
-        return (String::new(), None);
-    }
-    let key = (data_dir.to_path_buf(), user_id.to_string());
-    if let Ok(guard) = PROFILE_MEM_CACHE.lock() {
-        if let Some(cached) = guard.get(&key) {
-            return cached.clone();
-        }
-    }
-
-    let cache_dir = data_dir.join("xiaomi");
-    let _ = fs::create_dir_all(&cache_dir);
-    let meta_path = cache_dir.join(format!("profile_{user_id}.json"));
-    let avatar_path = cache_dir.join(format!("avatar_{user_id}.jpg"));
-
-    if meta_path.is_file() && avatar_path.is_file() {
-        if let Ok(raw) = fs::read_to_string(&meta_path) {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                let nick = val
-                    .get("nickname")
-                    .and_then(Value::as_str)
-                    .unwrap_or(user_id)
-                    .to_owned();
-                let out = (nick, Some(avatar_path));
-                if let Ok(mut guard) = PROFILE_MEM_CACHE.lock() {
-                    guard.insert(key.clone(), out.clone());
-                }
-                return out;
-            }
-        }
-    }
-
-    let uid_owned = user_id.to_owned();
-    let fetched = crate::host::async_rt::block_on(async move {
-        let client = crate::tls::client_builder()
-            .timeout(Duration::from_secs(8))
-            .build()?;
-        let url = format!("https://api.account.xiaomi.com/pass/usersCard?ids={uid_owned}");
-        let resp = client
-            .get(&url)
-            .header(USER_AGENT, PASSPORT_UA)
-            .send()
-            .await?;
-        let text = resp.text().await?;
-        let trimmed = text
-            .trim()
-            .strip_prefix("&&&START&&&")
-            .unwrap_or(text.trim());
-        let val: Value = serde_json::from_str(trimmed)?;
-        let item = val
-            .get("data")
-            .and_then(|d| d.get("list"))
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .cloned()
-            .unwrap_or(Value::Null);
-        let nickname = item
-            .get("miliaoNick")
-            .or_else(|| item.get("aliasNick"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&uid_owned)
-            .to_owned();
-        let icon_url = item
-            .get("miliaoIcon")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let mut saved_avatar = None;
-        if let Some(ref icon) = icon_url {
-            if let Ok(img_resp) = client.get(icon).send().await {
-                if img_resp.status().is_success() {
-                    if let Ok(bytes) = img_resp.bytes().await {
-                        if !bytes.is_empty()
-                            && crate::host::atomic_file::write(&avatar_path, &bytes).is_ok()
-                        {
-                            saved_avatar = Some(avatar_path.clone());
-                        }
-                    }
-                }
-            }
-        }
-        if let Ok(bytes) = serde_json::to_vec(&json!({ "nickname": nickname })) {
-            let _ = crate::host::atomic_file::write(&meta_path, &bytes);
-        }
-        Ok::<_, anyhow::Error>((nickname, saved_avatar))
-    })
-    .unwrap_or_else(|_| (user_id.to_owned(), None));
-
-    if let Ok(mut guard) = PROFILE_MEM_CACHE.lock() {
-        guard.insert(key, fetched.clone());
-    }
-    fetched
-}
+use super::passport::XiaomiLoginCredential;
+use super::profile_cache::ProfileCache;
 
 pub const RETENTION_OPTIONS: &[(i32, &str)] = &[
     (3600, "1 小时"),
@@ -125,6 +20,7 @@ pub const RETENTION_OPTIONS: &[(i32, &str)] = &[
 pub struct DaemonClient {
     runtime: std::sync::Arc<crate::runtime::Runtime>,
     cloud_scope: Option<(u64, String)>,
+    profile: std::sync::Arc<ProfileCache>,
 }
 
 impl DaemonClient {
@@ -150,43 +46,31 @@ impl DaemonClient {
     }
 
     pub(crate) fn save_cloud_snapshot(&self, snapshot: &super::CloudSnapshot) {
-        self.runtime.with_account_cache_write(&snapshot.user_id, || super::save_cached_cloud_snapshot(&self.runtime.config.data_dir, snapshot));
+        self.runtime
+            .with_account_cache_write(&snapshot.user_id, || {
+                super::save_cached_cloud_snapshot(&self.runtime.config.data_dir, snapshot)
+            });
     }
     pub(crate) fn map_tile_cache(&self) -> std::sync::Arc<super::map_tiles::TileCache> {
         std::sync::Arc::new(super::map_tiles::TileCache::new(
             self.runtime.config.data_dir.join("map_tiles"),
         ))
     }
-    #[cfg(test)]
-    pub(crate) fn from_test_runtime(runtime: std::sync::Arc<crate::runtime::Runtime>) -> Self {
+    pub(crate) fn new(runtime: std::sync::Arc<crate::runtime::Runtime>) -> Self {
         Self {
             runtime,
             cloud_scope: None,
+            profile: Default::default(),
         }
     }
 
-    pub fn new() -> Self {
-        Self::try_new().expect("the runtime must be published before a backend client is created")
+    fn active_runtime(&self) -> anyhow::Result<&std::sync::Arc<crate::runtime::Runtime>> {
+        self.runtime.require_open()?;
+        Ok(&self.runtime)
     }
 
-    pub fn try_new() -> Option<Self> {
-        crate::runtime::process_runtime().map(|runtime| Self {
-            runtime,
-            cloud_scope: None,
-        })
-    }
-
-    pub fn call(&self, method: &str, params: Value) -> anyhow::Result<Value> {
-        let resp = self.runtime.dispatch_daemon_value(method, params);
-        if resp.ok {
-            Ok(resp.result.unwrap_or(Value::Null))
-        } else {
-            let msg = resp
-                .error
-                .map(|e| e.message)
-                .unwrap_or_else(|| "后台服务请求失败".to_string());
-            bail!("{msg}")
-        }
+    pub(crate) fn subscribe_runtime_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.runtime.subscribe_ui_changes()
     }
 
     pub fn fetch_snapshot(&self) -> AppSnapshot {
@@ -214,7 +98,7 @@ impl DaemonClient {
 
         let mut snap = AppSnapshot {
             logged_in: full.service.logged_in,
-            service_running: full.service.running,
+            service_running: full.service.service_running,
             transport_ready: full.service.transport_ready,
             local_monitor_running: full.service.clipboard_monitor_running,
             phase,
@@ -229,7 +113,7 @@ impl DaemonClient {
             build_id: full.service.build_id.to_owned(),
             service_start_count: full.service.service_start_count,
             pending_event_count: full.service.pending_event_count as u64,
-            diagnostic,
+            diagnostic: diagnostic.or_else(|| full.service.wlan_listener_error.clone()),
             last_error: full.service.last_error.clone().filter(|s| !s.is_empty()),
             devices: full
                 .service
@@ -269,9 +153,11 @@ impl DaemonClient {
             account_nickname: String::new(),
             account_avatar_path: None,
             ringfind_active: full.ringfind_active,
+            ringfind_operations: full.ringfind_operations,
             ringfind_status_event_id: full.ringfind_status_event_id,
             ringfind_status_message: full.ringfind_status_message.filter(|s| !s.is_empty()),
             mirror_active: full.mirror_active,
+            mirror_operation_states: full.mirror_operation_states,
             mirror_device: full.mirror_device.filter(|s| !s.is_empty()),
             mirror_devices: full
                 .mirror_devices
@@ -298,14 +184,9 @@ impl DaemonClient {
         };
 
         if snap.logged_in {
-            if snap.cross_device_flow_enabled && !snap.service_running {
-                let _ = self.call("service.start", json!({}));
-                snap.service_running = true;
-            }
             let uid = full.account_user_name.trim();
             if !uid.is_empty() && uid != "未登录" {
-                let (nick, avatar) =
-                    fetch_and_cache_xiaomi_profile(&self.runtime.config.data_dir, uid);
+                let (nick, avatar) = self.profile.get(uid);
                 snap.account_user_id = uid.to_owned();
                 snap.account_nickname = nick;
                 snap.account_avatar_path = avatar;
@@ -314,40 +195,44 @@ impl DaemonClient {
         snap
     }
 
+    /// 独立刷新资料缓存，快照读取本身不触发网络请求或服务启动。
+    pub(crate) fn refresh_account_profile(&self) {
+        if let Some(credential) = self.runtime.current_credential() {
+            let runtime = std::sync::Arc::downgrade(&self.runtime);
+            self.profile
+                .request(self.runtime.config.data_dir.clone(), credential.user_id, move || {
+                    if let Some(runtime) = runtime.upgrade() {
+                        runtime.notify_ui_changed();
+                    }
+                });
+        } else {
+            self.profile.clear();
+        }
+    }
+
     pub fn set_clipboard_sync_enabled(&self, enabled: bool) -> anyhow::Result<()> {
-        self.call("config.clipboard_sync.set", json!({ "enabled": enabled }))?;
-        Ok(())
+        self.active_runtime()?.set_clipboard_sync_enabled(enabled)
     }
 
     pub fn set_mishare_save_dir(&self, path: &Path) -> anyhow::Result<()> {
-        self.call(
-            "config.mishare_save_dir.set",
-            json!({ "path": path.to_string_lossy() }),
-        )?;
-        Ok(())
+        self.active_runtime()?.set_mishare_save_dir(path)
     }
 
     /// 触发局域网/蓝牙设备发现主动刷新。
     pub fn refresh_devices(&self) -> anyhow::Result<()> {
-        self.call("service.refresh_devices", json!({}))?;
+        self.active_runtime()?.request_ble_refresh();
         Ok(())
     }
 
     /// 写入纯文本到本机及对端剪贴板。
     pub fn write_clipboard_text(&self, text: &str) -> anyhow::Result<()> {
-        self.call("clipboard.write_text", json!({ "text": text }))?;
-        Ok(())
+        self.active_runtime()?.write_clipboard_text(text)
     }
 
     /// 将本地缓存文件修改写回远端手机文档。
     pub fn remote_file_writeback(&self, remote_url: &str, local_path: &str) -> anyhow::Result<()> {
-        self.call(
-            "remote_file.writeback",
-            json!({
-                "remote_url": remote_url,
-                "local_path": local_path,
-            }),
-        )?;
+        self.active_runtime()?
+            .remote_file_writeback(remote_url, Path::new(local_path))?;
         Ok(())
     }
 
@@ -398,106 +283,78 @@ impl DaemonClient {
     }
 
     pub fn clear_mishare_transfers(&self) -> anyhow::Result<()> {
-        self.call("mishare.clear_transfers", json!({}))?;
-        Ok(())
+        self.active_runtime()?.clear_mishare_transfers()
     }
 
     /// 取消一条进行中（或等待对端确认）的互传任务。
     pub fn cancel_mishare_transfer(&self, transfer_id: &str) -> anyhow::Result<()> {
-        self.call(
-            "mishare.cancel_transfer",
-            json!({ "transfer_id": transfer_id }),
-        )?;
-        Ok(())
+        self.active_runtime()?.cancel_mishare_transfer(transfer_id)
     }
 
     /// 删除一条已完成/失败的互传记录。
     pub fn remove_mishare_transfer(&self, transfer_id: &str) -> anyhow::Result<()> {
-        self.call(
-            "mishare.remove_transfer",
-            json!({ "transfer_id": transfer_id }),
-        )?;
-        Ok(())
+        self.active_runtime()?.remove_mishare_transfer(transfer_id)
     }
 
     /// 修改本机对外显示的名称，并持久化到后台配置。
     pub fn set_device_name(&self, device_name: &str) -> anyhow::Result<()> {
-        self.call(
-            "config.device_name.set",
-            json!({ "device_name": device_name }),
-        )?;
-        Ok(())
+        self.active_runtime()?.set_device_name(device_name)
     }
 
     /// 切换跨设备流转总开关。
     pub fn set_cross_device_flow_enabled(&self, enabled: bool) -> anyhow::Result<()> {
-        self.call(
-            "config.cross_device_flow.set",
-            json!({ "enabled": enabled }),
-        )?;
-        Ok(())
+        self.active_runtime()?
+            .set_cross_device_flow_enabled(enabled)
     }
 
     /// 切换跨设备通知流转分项开关。
     pub fn set_notification_relay_enabled(&self, enabled: bool) -> anyhow::Result<()> {
-        self.call(
-            "config.notification_relay.set",
-            json!({ "enabled": enabled }),
-        )?;
-        Ok(())
+        self.active_runtime()?
+            .set_notification_relay_enabled(enabled)
     }
 
     /// 切换投屏与应用流转分项开关。
     pub fn set_mirror_relay_enabled(&self, enabled: bool) -> anyhow::Result<()> {
-        self.call("config.mirror_relay.set", json!({ "enabled": enabled }))?;
-        Ok(())
+        self.active_runtime()?.set_mirror_relay_enabled(enabled)
     }
 
     /// 切换本机向手机上报的设备类型（`true` = 平板 Pad `2`，`false` = 电脑 PC `4`）。
     pub fn set_spoof_as_pad(&self, enabled: bool) -> anyhow::Result<()> {
-        self.call("config.spoof_as_pad.set", json!({ "enabled": enabled }))?;
-        Ok(())
+        self.active_runtime()?.set_spoof_as_pad(enabled)
     }
     pub fn delete_notification(&self, id: i64) -> anyhow::Result<()> {
-        self.call("notify_trans.delete", json!({ "id": id }))?;
+        anyhow::ensure!(
+            self.active_runtime()?.delete_notification(id)?,
+            "通知已不存在或无法删除"
+        );
         Ok(())
     }
 
     pub fn clear_notifications(&self) -> anyhow::Result<()> {
-        self.call("notify_trans.clear", json!({}))?;
-        Ok(())
+        self.active_runtime()?.clear_notifications()
     }
     pub fn start_ringfind(&self, device_id: &str, device_name: &str) -> anyhow::Result<()> {
-        self.call(
-            "ringfind.start",
-            json!({
-                "user_name": crate::paths::platform_name(),
-                "device_id": device_id,
-                "device_name": device_name,
-            }),
+        self.active_runtime()?.start_ringfind(
+            crate::paths::platform_name(),
+            device_name,
+            device_id,
         )?;
         Ok(())
     }
 
     pub fn stop_ringfind(&self, device_id: &str) -> anyhow::Result<()> {
-        self.call("ringfind.stop", json!({ "device_id": device_id }))?;
+        self.active_runtime()?.stop_ringfind(device_id);
         Ok(())
     }
 
     pub fn start_mirror_cast(&self, device_id: &str, ip: Option<&str>) -> anyhow::Result<()> {
-        self.call(
-            "mirror.open_screen",
-            json!({
-                "device_id": device_id,
-                "ip": ip.unwrap_or(""),
-                "session_id": 1,
-            }),
-        )?;
+        self.active_runtime()?
+            .open_mirror_screen(device_id, ip.unwrap_or(""))?;
         Ok(())
     }
 
     pub fn stop_mirror_cast(&self) -> anyhow::Result<()> {
-        self.call("mirror.stop", json!({}))?;
+        self.active_runtime()?.stop_mirror_screen("", "");
         Ok(())
     }
 
@@ -507,13 +364,8 @@ impl DaemonClient {
         device_id: &str,
         ip: Option<&str>,
     ) -> anyhow::Result<()> {
-        self.call(
-            "mirror.stop",
-            json!({
-                "device_id": device_id,
-                "ip": ip.unwrap_or(""),
-            }),
-        )?;
+        self.active_runtime()?
+            .stop_mirror_screen(device_id, ip.unwrap_or(""));
         Ok(())
     }
 
@@ -523,29 +375,14 @@ impl DaemonClient {
         command: super::MirrorNavigation,
     ) -> anyhow::Result<()> {
         let command = command.wire_command();
-        self.call(
-            "mirror.inject_command",
-            json!({
-                "device_id": device_id,
-                "command": command,
-                "down": true,
-                "screen_id": 0,
-            }),
-        )?;
-        self.call(
-            "mirror.inject_command",
-            json!({
-                "device_id": device_id,
-                "command": command,
-                "down": false,
-                "screen_id": 0,
-            }),
-        )?;
+        let runtime = self.active_runtime()?;
+        runtime.inject_mirror_command(device_id, command, true, 0);
+        runtime.inject_mirror_command(device_id, command, false, 0);
         Ok(())
     }
 
     pub fn request_mirror_idr(&self, device_id: &str) -> anyhow::Result<()> {
-        self.call("mirror.request_idr", json!({ "device_id": device_id }))?;
+        self.active_runtime()?.request_mirror_idr(device_id)?;
         Ok(())
     }
 
@@ -556,109 +393,76 @@ impl DaemonClient {
         ip: Option<&str>,
         audio_to_pc: bool,
     ) -> anyhow::Result<bool> {
-        let resp = self.call(
-            "mirror.set_audio_routing",
-            json!({
-                "device_id": device_id,
-                "ip": ip.unwrap_or(""),
-                "audio_to_pc": audio_to_pc,
-            }),
-        )?;
-        Ok(resp
-            .get("audio_to_pc")
-            .and_then(Value::as_bool)
-            .unwrap_or(audio_to_pc))
+        Ok(self
+            .active_runtime()?
+            .set_mirror_audio_routing(device_id, ip.unwrap_or(""), Some(audio_to_pc), false)
+            .0)
     }
 
     /// 请求查询手机最近任务列表（`mirror.query_recent_apps`）。
     pub fn query_recent_apps(&self, device_id: &str) -> anyhow::Result<()> {
-        self.call(
-            "mirror.query_recent_apps",
-            json!({ "device_id": device_id }),
-        )?;
+        self.active_runtime()?.query_recent_apps(device_id)?;
         Ok(())
     }
 
     /// 请求在桌面独立投屏窗口中打开指定手机应用（`mirror.open_recent_app`）。
     pub fn open_recent_app(&self, device_id: &str, package_name: &str) -> anyhow::Result<()> {
-        self.call(
-            "mirror.open_recent_app",
-            json!({
-                "device_id": device_id,
-                "package_name": package_name,
-                "session_id": 1,
-            }),
-        )?;
+        self.active_runtime()?
+            .open_recent_app(device_id, 1, package_name)?;
         Ok(())
     }
 
     /// 请求开启手机个人热点（`hotspot.start`）。
     pub fn start_hotspot(&self, device_id: &str) -> anyhow::Result<()> {
-        self.call(
-            "hotspot.start",
-            json!({
-                "device_id": device_id,
-                "auto_type": 0,
-                "frequency_band": 0,
-            }),
-        )?;
+        self.active_runtime()?.start_hotspot(device_id, 0, 0)?;
         Ok(())
     }
 
     /// 请求关闭手机个人热点（`hotspot.stop`）。
     pub fn stop_hotspot(&self, device_id: &str) -> anyhow::Result<()> {
-        self.call("hotspot.stop", json!({ "device_id": device_id }))?;
+        self.active_runtime()?.stop_hotspot(device_id);
         Ok(())
     }
     pub fn copy_item(&self, item: &ClipboardItemView) -> anyhow::Result<()> {
         if item.is_image_or_file_write(self)? {
             return Ok(());
         }
-        self.call("clipboard.write_text", json!({ "text": item.content }))?;
-        Ok(())
+        self.write_clipboard_text(&item.content)
     }
 
     pub fn toggle_favorite(&self, id: i64) -> anyhow::Result<()> {
-        self.call("clipboard.toggle_favorite", json!({ "id": id }))?;
-        Ok(())
+        self.active_runtime()?
+            .toggle_clipboard_favorite(id)
+            .map(|_| ())
     }
 
     pub fn delete_record(&self, id: i64) -> anyhow::Result<()> {
-        self.call("clipboard.delete", json!({ "id": id }))?;
-        Ok(())
+        self.active_runtime()?.delete_clipboard_history_record(id)
     }
 
     pub fn clear_history(&self) -> anyhow::Result<()> {
-        self.call("clipboard.clear_history", json!({}))?;
-        Ok(())
+        self.active_runtime()?.clear_clipboard_history().map(|_| ())
     }
 
     pub fn set_history_persistence(&self, enabled: bool) -> anyhow::Result<()> {
-        self.call(
-            "clipboard.history_persistence.set",
-            json!({ "enabled": enabled }),
-        )?;
-        Ok(())
+        self.active_runtime()?
+            .set_clipboard_history_persistence(enabled)
     }
 
     pub fn set_history_ttl(&self, seconds: i32) -> anyhow::Result<()> {
-        self.call("clipboard.history_ttl.set", json!({ "seconds": seconds }))?;
-        Ok(())
+        self.active_runtime()?.set_clipboard_history_ttl(seconds)
     }
 
     pub fn set_notifications(&self, enabled: bool) -> anyhow::Result<()> {
-        self.call("config.notifications.set", json!({ "enabled": enabled }))?;
-        Ok(())
+        self.active_runtime()?.set_notifications_enabled(enabled)
     }
 
     pub fn set_tray_flash(&self, enabled: bool) -> anyhow::Result<()> {
-        self.call("config.tray_flash.set", json!({ "enabled": enabled }))?;
-        Ok(())
+        self.active_runtime()?.set_tray_flash_enabled(enabled)
     }
 
     pub fn set_autostart(&self, enabled: bool) -> anyhow::Result<()> {
-        self.call("config.autostart.set", json!({ "enabled": enabled }))?;
-        Ok(())
+        self.active_runtime()?.set_autostart_enabled(enabled)
     }
 
     pub fn send_mishare_files(
@@ -666,36 +470,38 @@ impl DaemonClient {
         paths: &[PathBuf],
         target_device_id: Option<&str>,
     ) -> anyhow::Result<usize> {
-        let paths: Vec<_> = paths
-            .iter()
-            .map(|path| path.to_str().context("文件路径不是有效 UTF-8"))
-            .collect::<anyhow::Result<_>>()?;
-        let params = json!({ "paths": paths, "target": target_device_id.unwrap_or("") });
-        let result = self.call("mishare.send", params)?;
-        Ok(result
-            .get("transfer_ids")
-            .and_then(Value::as_array)
-            .map_or(1, Vec::len))
+        anyhow::ensure!(
+            paths.iter().all(|path| path.to_str().is_some()),
+            "文件路径不是有效 UTF-8"
+        );
+        let result = self
+            .active_runtime()?
+            .send_mishare_files(paths, target_device_id.unwrap_or(""))?;
+        Ok(result.transfer_ids.len())
     }
 
     pub fn logout(&self) -> anyhow::Result<()> {
-        self.call("account.logout", json!({}))?;
-        Ok(())
+        self.active_runtime()?.logout_account()
     }
 
     pub fn store_credential(&self, cred: &XiaomiLoginCredential) -> anyhow::Result<()> {
-        self.call(
-            "account.store",
-            json!({
-                "user_id": cred.user_id,
-                "service_token": cred.service_token,
-                "c_user_id": cred.c_user_id,
-                "ssecurity": cred.ssecurity,
-                "pass_token": cred.pass_token,
-            }),
+        let runtime = self.active_runtime()?;
+        runtime.install_credential(
+            interconnect_core::sdk::identity_provider::ServiceToken {
+                sid: crate::runtime::sync_state::XIAOMI_ACCOUNT_SID.into(),
+                user_id: cred.user_id.clone(),
+                service_token: cred.service_token.clone(),
+                c_user_id: cred.c_user_id.clone(),
+                ssecurity: cred.ssecurity.clone(),
+                pass_token: (!cred.pass_token.is_empty()).then(|| cred.pass_token.clone()),
+                user_name: Some(cred.user_id.clone()),
+            },
+            true,
         )?;
         if self.runtime.cross_device_flow_enabled() {
-            let _ = self.call("service.start", json!({}));
+            if let Err(error) = runtime.start_unified_service() {
+                runtime.set_last_error(format!("启动互联服务失败：{error}"));
+            }
         }
         Ok(())
     }
@@ -759,7 +565,12 @@ impl DaemonClient {
             pass_token,
             cred.c_user_id,
             self.runtime.config.data_dir.clone(),
-        ).with_cache_gate(std::sync::Arc::new(move |write| runtime.upgrade().is_some_and(|rt| rt.with_account_cache_write_for_generation(&user_id, generation, write)))))
+        )
+        .with_cache_gate(std::sync::Arc::new(move |write| {
+            runtime.upgrade().is_some_and(|rt| {
+                rt.with_account_cache_write_for_generation(&user_id, generation, write)
+            })
+        })))
     }
 
     pub fn run_micloud_blocking<T, F, Fut>(&self, f: F) -> anyhow::Result<T>
@@ -779,12 +590,7 @@ impl DaemonClient {
     pub fn remote_file_status(
         &self,
     ) -> anyhow::Result<Vec<crate::services::remote_file::RemoteDeviceFileState>> {
-        let res = self.call("remote_file.status", json!({}))?;
-        let list = res
-            .get("devices")
-            .cloned()
-            .unwrap_or(Value::Array(Vec::new()));
-        Ok(serde_json::from_value(list).unwrap_or_default())
+        Ok(self.active_runtime()?.remote_file_status())
     }
 
     pub fn remote_file_connect(
@@ -794,17 +600,7 @@ impl DaemonClient {
         String,
         Vec<crate::services::remote_file::RemoteDeviceFileState>,
     )> {
-        let res = self.call("remote_file.connect", json!({ "device_id": device_id }))?;
-        let msg = res
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("已连接手机文件服务")
-            .to_string();
-        let list = res
-            .get("devices")
-            .cloned()
-            .unwrap_or(Value::Array(Vec::new()));
-        Ok((msg, serde_json::from_value(list).unwrap_or_default()))
+        Ok(self.active_runtime()?.remote_file_connect(device_id)?)
     }
 
     pub fn remote_file_list(
@@ -812,23 +608,7 @@ impl DaemonClient {
         device_id: &str,
         path: &str,
     ) -> anyhow::Result<(String, Vec<crate::services::remote_file::RemoteFileEntry>)> {
-        let res = self.call(
-            "remote_file.list",
-            json!({ "device_id": device_id, "path": path }),
-        )?;
-        let resolved_path = res
-            .get("path")
-            .and_then(Value::as_str)
-            .unwrap_or(path)
-            .to_string();
-        let entries = res
-            .get("entries")
-            .cloned()
-            .unwrap_or(Value::Array(Vec::new()));
-        Ok((
-            resolved_path,
-            serde_json::from_value(entries).unwrap_or_default(),
-        ))
+        Ok(self.active_runtime()?.remote_file_list(device_id, path)?)
     }
 
     pub fn remote_file_category(
@@ -836,15 +616,9 @@ impl DaemonClient {
         device_id: &str,
         category: crate::services::remote_file::RemoteFileCategory,
     ) -> anyhow::Result<Vec<crate::services::remote_file::RemoteFileEntry>> {
-        let res = self.call(
-            "remote_file.category",
-            json!({ "device_id": device_id, "category": category.type_code() }),
-        )?;
-        let entries = res
-            .get("entries")
-            .cloned()
-            .unwrap_or(Value::Array(Vec::new()));
-        Ok(serde_json::from_value(entries).unwrap_or_default())
+        Ok(self
+            .active_runtime()?
+            .remote_file_category(device_id, category))
     }
 
     pub fn remote_file_search(
@@ -852,22 +626,11 @@ impl DaemonClient {
         device_id: &str,
         query: &str,
     ) -> anyhow::Result<Vec<crate::services::remote_file::RemoteFileEntry>> {
-        let res = self.call(
-            "remote_file.search",
-            json!({ "device_id": device_id, "query": query }),
-        )?;
-        let entries = res
-            .get("entries")
-            .cloned()
-            .unwrap_or(Value::Array(Vec::new()));
-        Ok(serde_json::from_value(entries).unwrap_or_default())
+        Ok(self.active_runtime()?.remote_file_search(device_id, query))
     }
 
     pub fn remote_file_mkdir(&self, device_id: &str, path: &str) -> anyhow::Result<()> {
-        self.call(
-            "remote_file.mkdir",
-            json!({ "device_id": device_id, "path": path }),
-        )?;
+        self.active_runtime()?.remote_file_mkdir(device_id, path)?;
         Ok(())
     }
 
@@ -877,10 +640,8 @@ impl DaemonClient {
         path: &str,
         is_dir: bool,
     ) -> anyhow::Result<()> {
-        self.call(
-            "remote_file.delete",
-            json!({ "device_id": device_id, "path": path, "is_dir": is_dir }),
-        )?;
+        self.active_runtime()?
+            .remote_file_delete(device_id, path, is_dir)?;
         Ok(())
     }
 
@@ -890,10 +651,8 @@ impl DaemonClient {
         src_path: &str,
         dst_path: &str,
     ) -> anyhow::Result<()> {
-        self.call(
-            "remote_file.rename",
-            json!({ "device_id": device_id, "src_path": src_path, "dst_path": dst_path }),
-        )?;
+        self.active_runtime()?
+            .remote_file_rename(device_id, src_path, dst_path)?;
         Ok(())
     }
 
@@ -903,20 +662,9 @@ impl DaemonClient {
         remote_path: &str,
         dest_dir: Option<&Path>,
     ) -> anyhow::Result<PathBuf> {
-        let params = match dest_dir {
-            Some(d) => json!({
-                "device_id": device_id,
-                "remote_path": remote_path,
-                "dest_dir": d.to_string_lossy(),
-            }),
-            None => json!({
-                "device_id": device_id,
-                "remote_path": remote_path,
-            }),
-        };
-        let res = self.call("remote_file.download", params)?;
-        let local_path = res.get("local_path").and_then(Value::as_str).unwrap_or("");
-        Ok(PathBuf::from(local_path))
+        Ok(self
+            .active_runtime()?
+            .remote_file_download(device_id, remote_path, dest_dir)?)
     }
 
     pub fn remote_file_upload(
@@ -925,39 +673,28 @@ impl DaemonClient {
         local_path: &Path,
         remote_dir: &str,
     ) -> anyhow::Result<String> {
-        let res = self.call(
-            "remote_file.upload",
-            json!({
-                "device_id": device_id,
-                "local_path": local_path.to_string_lossy(),
-                "remote_dir": remote_dir,
-            }),
-        )?;
-        Ok(res
-            .get("remote_path")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string())
+        Ok(self
+            .active_runtime()?
+            .remote_file_upload(device_id, local_path, remote_dir)?)
     }
 
     pub fn remote_file_mount_open(&self, device_id: &str) -> anyhow::Result<String> {
-        let res = self.call("remote_file.mount_open", json!({ "device_id": device_id }))?;
-        Ok(res
-            .get("mount_target")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string())
+        Ok(self.active_runtime()?.remote_file_mount_open(device_id)?)
     }
 }
 
 impl ClipboardItemView {
     pub(super) fn is_image_or_file_write(&self, client: &DaemonClient) -> anyhow::Result<bool> {
         if self.is_image() {
-            client.call("clipboard.write_image", json!({ "path": self.content }))?;
+            client
+                .active_runtime()?
+                .copy_clipboard_history_image(&self.content)?;
             return Ok(true);
         }
         if self.is_file() {
-            client.call("clipboard.record_file", json!({ "path": self.content }))?;
+            client
+                .active_runtime()?
+                .copy_clipboard_history_file(&self.content)?;
             return Ok(true);
         }
         Ok(false)

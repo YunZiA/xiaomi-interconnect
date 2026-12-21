@@ -1,6 +1,7 @@
 //! BLE 已认证 MessageCenter 的统一模块分发；不读取或持有任何物理 GATT 链路。
 
 use crate::{
+    delivery::ClaimedDelivery,
     message_center::{decode_compatible_topic_sync_records, decode_topic_records, TopicEnvelope, TopicRegistry, TopicRouteContext},
     wire::{logical_channel::{decode_typed_module_payload, PayloadModule},
         sync_frame::{build_adv_key_reply, build_device_info_reply, build_device_info_sync, parse_adv_key_exchange,
@@ -10,7 +11,7 @@ use anyhow::{ensure, Context, Result};
 
 pub(crate) enum BleModuleReply {
     Networking(Vec<u8>),
-    Topic(TopicEnvelope),
+    Topic(ClaimedDelivery<TopicEnvelope>),
 }
 
 #[derive(Default)]
@@ -59,9 +60,9 @@ pub(crate) fn dispatch_ble_module(route: &TopicRouteContext, local_info: &Truste
             let mut bytes = 0usize;
             for record in records {
                 ensure!(active(), "BLE 认证线路已失效");
-                for reply in topics.dispatch_authenticated(route, record.into(), active)? {
-                    if !active() || !topics.is_enabled(&reply.key) { continue; }
-                    bytes = bytes.saturating_add(reply.base_data.len()).saturating_add(reply.extend_data.len());
+                for reply in topics.dispatch_authenticated_tracked(route, record.into(), active)? {
+                    if !active() || !topics.is_enabled(&reply.payload().key) { continue; }
+                    bytes = bytes.saturating_add(reply.payload().base_data.len()).saturating_add(reply.payload().extend_data.len());
                     ensure!(replies.len() < 32 && bytes <= 64 * 1024, "BLE 当前同步帧的主题应答队列已满");
                     replies.push(BleModuleReply::Topic(reply));
                 }

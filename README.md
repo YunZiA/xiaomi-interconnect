@@ -15,7 +15,7 @@
 - **中心对称窗口过渡**：未登录时以 `360×490` 紧凑登录窗居中呈现；登录成功后以窗口中心为原点平滑展开为 `980×680` 主工作台。
 - **安全登录与 2FA 二次验证**：支持凭据记住、密码明暗文切换、输入框自动屏蔽中文输入法/非 ASCII 字符干扰、二次验证直达验证码框、服务端 `data.wt` 冷却倒计时同步与在线一键重发。
 - **规范化 UI 架构与模态设计**：
-  - 基础组件库位于 `src/gpui_app/components/`，遵循单文件单组件职责划分（`button`、`badge`、`card`、`section`、`row`、`switch`、`text_input` 等）。
+  - 基础组件库位于 `src/gpui_app/components/`，遵循单文件单组件职责划分（`button`、`badge`、`card`、`checkbox`、`popover`、`row`、`section`、`segmented`、`switch`、`text_input`、`tile_map` 等），色彩令牌统一收口于 `src/gpui_app/theme.rs`。
   - 遵循 [**《GPUI 桌面端 UI 架构与模态弹窗设计规范》**](docs/ui_architecture_and_modal_invariants.md)，实现底层业务路由与模态浮层（`resolve_effective_view_mode`）严格正交解耦，弹窗开启时保留完整导航栈上下文，全局 Escape 键实施严格的 LIFO 退栈。
   - 消除多余容器嵌套，文件类型图标与卡片底色自然相融，视觉通透干净。
 
@@ -30,7 +30,7 @@
   - **脱机 / 跨网段**：自动协商 Wi-Fi P2P (Direct) 直连热点高速传输，或回退至 **BLE GATT 蓝牙代理通道**（采用 ATT `WriteOp::Request` 逐包硬件确认流控，两端传输进度 1:1 严格对齐）。
 - **多样化投送交互**：
   - 支持拖拽文件至设备卡片、点击设备卡片选择文件发送（Linux / Windows）；
-  - 发送进度在「小米互传」视图内实时展示；未登记身份的首次接收会弹出独立确认小窗（`--mishare-confirm`），已登记身份自动接收。
+  - 发送进度在「小米互传」视图内实时展示；未知或未授权设备接收需通过显式确认小窗（`--mishare-confirm`），默认策略严格拒收未确认的入站请求。
 - **可交互桌面通知**：点击发送中/发送完成系统通知可唤起或置顶主窗口，并在「小米互传」视图查看实时传输任务；点击接收完成通知可一键打开接收文件所在文件夹。
 
 ### 4. 跨端通知流转 (`notifi_trans`)
@@ -42,46 +42,48 @@
   - 图标查询仅使用应用包名，绝不外发通知正文或用户身份凭据。
 - **体验优化**：自动抑制重复通知，桌面提醒支持一键复制验证码、复制全文。
 
-### 5. 设备互联与状态感知
+### 5. 设备互联、远程文件与云服务
 - **设备拓扑与在线能力**：实时展示同账号在线设备的连接媒介（`Wi-Fi + 蓝牙` / `蓝牙`）、Wi-Fi SSID、局域网 IP、机型渲染图及已就绪能力标签。
-- **屏幕亮灭状态实时同步**：屏幕亮灭状态经 NetBus `ChangeNotify` / 同步帧推送，实时显示 `● 屏幕已点亮` 或 `已息屏`；`deviceprofile` 只承载电量与充电状态。
-- **双向响铃查找 (`ringfind`)**：电脑一键向手机下发查找指令，触发手机大音量播放查找预警音与震动。
+- **屏幕状态与双向响铃 (`deviceprofile` / `ringfind`)**：屏幕亮灭状态经 NetBus `ChangeNotify` / 同步帧推送实时显示；`ringfind` 支持 KCP 与 BLE GATT 双通道向手机下发查找预警音。
+- **远程文件浏览 (`DistributedFile`)**：支持桌面端浏览、预览和下载手机相册、文档与分类文件。
+- **小米云服务集成 (`micloud`)**：支持同步查看云端相册、笔记、待办与查找设备位置地图。
 
 ---
 
-## 架构概览（五层垂直分包）
+## 架构概览（桌面应用 + 独立互联 SDK Workspace）
 
-系统按 **「纵向上下五层、横向按业务模块（剪贴板 / 互传 / 响铃 / 通知）垂直对齐」** 组织：
+项目采用**「主应用与具体业务（`src/`） + 可插拔互联协议内核（`sdk/` Workspace）」**分层结构，并通过 [`scripts/check_arch.sh`](scripts/check_arch.sh) 与独立 Crate 依赖图锁死单向依赖：
 
 1. **桌面前端与入口层 (`src/gpui_app/` & `src/main.rs`)**：
-   - `LaunchMode::from_args` 纯函数统一解析 3 种启动角色：`MainWorkspace`（主界面 + 托盘）、`MiShareConfirm`（入站接收确认弹窗，由入站服务线程派生）、`Hidden`（静默自启；窗口以最小化状态启动，关闭窗口后隐藏到托盘）。
-   - 通过限制 glibc malloc arena 数量并周期性调用 `malloc_trim` 降低常驻内存。
-2. **运行时编排与状态中枢层 (`src/runtime/` & `src/paths.rs`)**：
-   - **单进程架构**：GUI 进程独占 `Arc<Runtime>`（`set_process_runtime`），界面调用经 `dispatch_daemon_request` 直接派发，不存在控制 socket 与独立守护进程；入站服务以进程内 `xiaomi-inbound-service` 线程运行（`runtime/service_threads.rs`），事件与命令经 `runtime/service_bus.rs` 的强类型枚举（`XiaomiServiceMessage` / `XiaomiClipboardCommand`）零拷贝分发。
-   - `runtime/sync/` 按业务垂直拆分：`devices.rs`（设备发现过滤与密钥检索）、`clipboard_sync.rs`（出站剪贴板）、`ble_inbound/`（入站 BLE 广播状态机、GATT 拉取与入站帧处理）、`mishare.rs`（三级互传路由调度）、`ringfind.rs`（响铃调度）。
+   - `LaunchMode::from_args` 解析 3 种启动角色：`MainWorkspace`（主界面 + 托盘）、`MiShareConfirm`（入站接收确认弹窗）、`Hidden`（静默自启；窗口最小化启动，关闭后隐藏到托盘）。
+   - `views/` 与 `components/` 仅通过 `gpui_app/backend/` 访问业务能力，不直接引用 `services/`、`runtime/` 或硬编码颜色。
+2. **运行时装配与控制面 (`src/runtime/`)**：
+   - **单进程架构**：GUI 进程独占 `Arc<Runtime>`，集中实现 SDK 所需的 `HostAdapter`、`IdentityProvider`、`DriverFactory`、`ServiceRegistration` 与 `control_plane/`，负责生命周期管理与全局快照聚合。
+   - 入站与控制线程和业务通道经强类型总线交换事件与命令，`services/` 不反向查询全局 `Runtime` 单例。
 3. **互联业务服务层 (`src/services/`)**：
-   - 各互联业务平行解耦：`services/clipboard/`（Topic 编解码、历史缓存、缩略图同步）、`services/file_transfer/`（互传 KCP/Express TCP/BLE GATT 引擎与进度上报）、`services/ringfind/`（响铃信令与本地播放）、`services/notify_trans/`（通知流转协议协商与 AES-GCM 解密）。
-4. **连续性底层协议与通道底座层 (`src/continuity/` & `src/bluetooth/`)**：
-   - `continuity/`：负责小米云端 STS/CSR 证书链签发、AuthType4 → AccountPairType4 身份互信认证、mDNS 局域网广播与 Channel RPC 代理数据通道。
-   - `bluetooth/gatt_client/`：BlueZ D-Bus（Linux）与 WinRT（Windows）双后端，通过 `GATT_SESSION_MUTEX` 与高优抢占守卫 `HighPriorityGattGuard` 保证互传与响铃操作优先。
-5. **系统宿主适配层 (`src/host/` & `src/platform/`)**：
-   - 封装本机系统剪贴板监听（`local_clipboard.rs`，arboard）、SQLite 存储（`storage.rs`）、凭据保管（`credential_vault.rs`，Linux Secret Service / Windows 本地文件保管）、系统通知（`notify.rs`）、应用商店图标解析缓存（`app_icon_cache.rs`）与小米机型渲染图缓存（`device_image_cache.rs`）。
+   - 15 个业务域平行解耦：`clipboard/`、`file_transfer/`、`mirror/`、`remote_file/`、`ringfind/`、`notify_trans/`、`micloud/` 等；各自持有自身的协议适配器与 `ble_gatt.rs`，通过 SDK `ServiceRegistry`、`TopicRegistry` 与流式/RPC 通道接入互联能力。
+4. **跨平台互联 SDK (`sdk/crates/`)**：
+   - **`interconnect-core`**：零 UI、零业务、零硬件库依赖的纯协议与会话内核，提供 `InterconnectEngine`、设备发现（mDNS）、证书与 D2D 认证、KCP / P2P 协商、Channel RPC / Stream、`MessageCenter` Topic 与 BLE/P2P 驱动契约（`driver_api`）。
+   - **`interconnect-driver-linux` / `interconnect-driver-windows`**：通过实现 `BleDriver`、`WifiP2pDriver`、`GattLink` 封装各自平台的 BlueZ D-Bus / NetworkManager 与 WinRT BLE / WLAN API 原生细节。
+5. **系统宿主与媒体平台层 (`src/host/` & `src/platform/`)**：
+   - `host/` 封装桌面剪贴板监听（arboard）、SQLite 历史库、凭据保管、系统通知、图标与机型图缓存（共享 `async_rt`/`atomic_file`/`clock` 直接复用 SDK 中立底座）；
+   - `platform/` 保留桌面端投屏所需的原生多媒体/虚拟输入后端（Linux PipeWire / VA-API / V4L2 / uinput）与网络接口桥接。
 
-```
+```text
 ┌──────────────────────────────────────────┐          ┌──────────────────────────────┐
-│  GPUI Desktop UI / Tray (同一进程)       │          │  小米手机 / 平板 (HyperOS)   │
-│    │ 直接调用，无 socket 跳转            │          │                              │
+│  GPUI Desktop UI / Tray (src/gpui_app)   │          │  小米手机 / 平板 (HyperOS)   │
+│    │ 经 backend/ 与 control_plane/       │          │                              │
 │    ▼                                     │          │  milink / mi_connect_service │
-│  Rust Runtime (Arc<Runtime>)             │          │                              │
-│    ├─ runtime/sync/{clipboard_sync,      │◄─ WLAN ─►│  Xiaomi Account ────────────┤ │
-│    │    ble_inbound, mishare, ringfind}  │   KCP /  │    │ 设备证书 & D2D 密钥     │
-│    ├─ services/{clipboard,file_transfer, │   TCP    │  UniversalClipboardService   │
-│    │    ringfind, notify_trans}          │          │  MiShare Connectivity        │
-│    ├─ continuity/channel_rpc             │◄─ BLE ──►│  SharedChannel / RingFind    │
-│    └─ bluetooth/gatt_client/{clipboard,  │  (ACK)   │  notifi_trans (通知流转)     │
-│         mishare, ringfind}_gatt          │          │  BLE 0xFCC0 / 0xFDAA GATT    │
-│    └─ inbound 服务线程 (UDP 52117 KCP)   │          │  Lyra Continuity Framework   │
-│       事件/命令经进程内 channel 交换     │          │                              │
+│  Runtime 装配与服务层 (src/runtime,      │          │                              │
+│    src/services/*, src/host, src/platform│          │                              │
+├──────────────────────────────────────────┤          │                              │
+│  interconnect-core (sdk/crates/...)      │◄─ WLAN ─►│  Xiaomi Account / Cert / D2D │
+│    ├─ sdk::InterconnectEngine / Registry │   KCP /  │  UniversalClipboardService   │
+│    ├─ wire / auth / identity / discovery │   TCP    │  MiShare / Cast / RemoteFile │
+│    ├─ netbus / channel_rpc / p2p / topic │          │  SharedChannel / RingFind    │
+│    └─ driver_api::{BleDriver,WifiP2p}    │◄─ BLE ──►│  notifi_trans (通知流转)     │
+├──────────────────────────────────────────┤  (GATT)  │  BLE 0xFCC0 / 0xFDAA GATT    │
+│  interconnect-driver-{linux,windows}     │          │  Lyra Continuity Framework   │
 └──────────────────────────────────────────┘          └──────────────────────────────┘
 ```
 
@@ -116,6 +118,9 @@ rustup default stable-x86_64-pc-windows-msvc
 | `cargo build --release` | 编译唯一可执行文件（GUI + 托盘 + 运行时 + 入站服务线程） |
 | `cargo run` | 编译并在前台启动客户端（Debug，日志最详细） |
 | `cargo run -- --hidden` | 以静默自启模式运行（窗口以最小化状态创建，关闭后隐藏到托盘） |
+| `cargo test --bin xiaomi_interconnect` | 运行桌面主仓全部内联测试与架构回归测试 |
+| `./scripts/check_arch.sh` | 执行全仓架构防回退静态门禁检查 |
+| `(cd sdk && bash scripts/verify.sh)` | 验证 `sdk/` Workspace 的 Core 编译、可选 feature、依赖图与平台驱动 |
 | `cargo clean` | 清理编译产物 |
 | `./scripts/package_release.sh` | Linux 发布流水线 → `dist/`（tar.gz / deb / AppImage） |
 | `scripts/package_release.ps1` | Windows 发布流水线 → `dist/*.zip` |
@@ -163,133 +168,122 @@ Linux 在 `dist/` 目录下生成：
 
 ## 项目结构
 
-```
+```text
 xiaomi-interconnect/
+├── sdk/                                # ★ 独立跨平台互联 SDK Workspace（Cargo path 依赖，待分仓）
+│   ├── Cargo.toml / Cargo.lock         # 独立 Workspace 清单与锁文件
+│   ├── crates/
+│   │   ├── interconnect-core/          # 协议内核（wire/auth/identity/discovery/netbus/p2p/channel_rpc/sdk/driver_api）
+│   │   ├── interconnect-driver-linux/  # Linux 原生 BLE (BlueZ) 与 Wi-Fi P2P (NetworkManager) 驱动
+│   │   └── interconnect-driver-windows/# Windows 原生 BLE (WinRT) 与 Wi-Fi P2P (WLAN API) 驱动
+│   ├── docs/                           # SDK 架构与 BLE 驱动契约文档
+│   └── scripts/                        # verify.sh 与 check_dependencies.py
 ├── src/
-│   ├── main.rs                         # 唯一 bin target：GUI / 托盘 / 运行时 / 入站服务线程
+│   ├── main.rs                         # 唯一 bin target：GUI / 托盘 / 运行时装配
 │   ├── paths.rs                        # 数据目录与平台路径解析
 │   ├── gpui_app/                       # ★ 1. 桌面前端层 (GPUI 原生界面与托盘)
 │   │   ├── mod.rs                      # LaunchMode 角色解析、单实例锁与 GPU 优化
-│   │   ├── workspace.rs                # 主工作台状态机、视图分发与快捷键
+│   │   ├── workspace.rs / workspace/   # 主工作台状态机、视图分发与快捷键
 │   │   ├── tray.rs                     # 系统状态栏托盘 (Linux SNI / Windows Win32) 与剪贴板桥
 │   │   ├── assets.rs                   # 图标解析、机型渲染图与头像缓存
-│   │   ├── theme.rs                    # 亮/暗色语义色板与主题令牌
-│   │   ├── components/                 # 基础 UI 组件库 (button/badge/card/section/row/scroll/switch/text_input)
+│   │   ├── theme.rs                    # 亮/暗色语义色板与主题令牌（唯一颜色数据源）
+│   │   ├── store/                      # 异步云端数据状态存储
+│   │   ├── components/                 # 基础 UI 组件库 (button/badge/card/checkbox/focus/popover/row/scroll/section/segmented/switch/text_input/tile_map)
 │   │   ├── views/                      # 主界面视图与独立弹窗
 │   │   │   ├── clipboard.rs            # 「剪贴板」列表与详情视图
 │   │   │   ├── mishare.rs              # 「小米互传」设备卡片与传输记录视图
 │   │   │   ├── interconnect.rs         # 「设备互联」在线设备视图
 │   │   │   ├── device_detail.rs        # 「设备详情」与查找设备响铃视图
 │   │   │   ├── notifications_view.rs   # 「通知流转」历史记录视图与操作
+│   │   │   ├── remote_files.rs         # 「远程文件」浏览、分类与下载视图
+│   │   │   ├── micloud/                # 「小米云服务」（相册/笔记/待办/查找设备）
 │   │   │   ├── login.rs                # 账号登录与二次验证视图
-│   │   │   ├── control_center/         # 设置中心模态弹窗 (account/general/interconnect/notifications/about)
+│   │   │   ├── control_center/         # 设置中心模态弹窗 (account/general/interconnect/diagnostics/about)
 │   │   │   └── mishare_window/         # 入站接收确认窗 (confirm_window.rs)
-│   │   └── backend/                    # 后端门面 (client.rs 直接调用 Runtime)、视图模型与登录会话
-│   ├── runtime/                        # ★ 2. 运行时编排与状态中枢层
+│   │   └── backend/                    # 后端门面（client / map_tiles / 按域拆分的 models/）
+│   ├── runtime/                        # ★ 2. 运行时装配、控制面与生命周期中枢
 │   │   ├── mod.rs                      # Arc<Runtime> 运行时聚合根
-│   │   ├── control_plane/              # 服务 API 方法分发器（按 snapshot / clipboard / mishare / mirror / config_account 拆分）
+│   │   ├── host_adapter.rs / identity_provider.rs / driver_factory.rs / service_registration.rs
+│   │   ├── p2p_services.rs             # 当前代次的 P2P 服务准入、分发与投屏保活策略
+│   │   ├── control_plane/              # 服务 API 方法分发器（snapshot / clipboard / mishare / mirror / config_account）
 │   │   ├── clipboard_store.rs          # 剪贴板历史入库、去重与防回环
-│   │   ├── service_threads.rs         # 入站服务线程托管（进程内，无子进程）
-│   │   ├── service_events.rs           # 入站事件流解析与分发
-│   │   ├── service_bus.rs              # GUI 事件总线、命令总线与连接计数
-│   │   └── sync/                       # 业务同步调度器
-│   │       ├── devices.rs              # 设备发现聚合、地址缓存与 D2D 密钥检索
-│   │       ├── clipboard_sync.rs       # 出站剪贴板 (KCP 推送 + BLE 0xFCC0 广播)
-│   │       ├── ble_inbound/            # 入站 BLE 广播监听、状态节流、后台 GATT 拉取与入站帧响应
-│   │       ├── mishare.rs              # 小米互传三级通道 (KCP -> Express TCP -> BLE GATT) 调度
-│   │       └── ringfind.rs             # 查找设备双通道 (KCP + BLE GATT) 调度
-│   ├── services/                       # ★ 3. 互联业务服务层
-│   │   ├── clipboard/                  # 剪贴板 Topic 编解码、历史缓存与虚拟粘贴
-│   │   ├── file_transfer/              # 小米互传协议包、KCP/Express 传输引擎与进度上报
-│   │   ├── ringfind/                   # 查找设备响铃指令编解码与音频播放
-│   │   ├── notify_trans/               # 跨端通知流转协商、AES-GCM 解密与 MiPush 云推送 (mipush_cloud.rs)
-│   │   ├── mirror/                     # 妙享投屏：Lyra 00070727 广播、miplayService 信令、WFD RTSP 1.0、MPEG-TS 解复用与反向触控
-│   │   └── {handoff, synergy, shared_channel, deviceprofile}/
-│   ├── continuity/                     # ★ 4A. 连续性底层协议与通用通道底座
-│   │   ├── channel_rpc/                # 通用代理数据通道 (wire_packet / client / server)
-│   │   ├── discovery/                  # mDNS (_lyra-mdns._udp) 局域网探测与网卡选择
-│   │   ├── identity/                   # 账号 STS、CSR 证书签发、X.509 校验与云端设备表
-│   │   ├── auth/                       # AuthType4 → AccountPairType4 握手链与 D2D 密钥落盘
-│   │   └── session/                    # 入站分层服务端 (inbound/)、出站会话管理器 (outbound/)
-│   ├── bluetooth/                      # ★ 4B. BLE 传输底座 (Linux bluer / Windows WinRT)
-│   │   ├── ble_scanner.rs              # 0xFCC0 / 0xFDAA / 0x038F 广播扫描与解析
-│   │   ├── ble_advertiser.rs           # BLE 5.0 扩展广播注册与状态更新
-│   │   ├── gatt_server.rs              # 本机 GATT 服务端 (0xFCC0 / 0xFDAA)
-│   │   └── gatt_client/                # BLE GATT 客户端 (连接池与高优抢占互斥锁)
-│   ├── host/                           # ★ 5. 系统宿主适配层 (跨平台)
-│   │   ├── local_clipboard.rs          # 本机剪贴板监听与注入 (arboard)
-│   │   ├── storage.rs                  # SQLite 剪贴板历史持久化
-│   │   ├── notify.rs                   # 可交互桌面通知 (notify-rust)
-│   │   ├── app_icon_cache.rs           # 小米应用商店应用图标解析与本地多级缓存
-│   │   ├── credential_vault.rs         # 凭据存储 (Linux Secret Service / Windows 本地文件保管)
-│   │   ├── device_image_cache.rs       # 小米官方机型渲染图在线解析与本地缓存
-│   │   └── desktop_scope.rs            # systemd 用户会话应用分组注册（Linux）
-│   └── platform/                       # Linux 专属硬件适配 (Wi-Fi P2P / uinput / PipeWire / V4L2 / VA-API)
+│   │   ├── service_threads.rs / service_events.rs / service_bus.rs
+│   │   └── sync/                       # 业务同步调度器 (devices/clipboard_sync/ble_inbound/mishare/ringfind/mirror_cast)
+│   ├── services/                       # ★ 3. 互联业务服务层（平行解耦 + 各自适配）
+│   │   ├── clipboard/                  # 剪贴板 Topic 编解码/处理器、历史缓存、BLE 协调与虚拟粘贴
+│   │   ├── file_transfer/              # 小米互传引擎（KCP/Express/BLE）、流式接收与确认门控
+│   │   ├── ringfind/                   # 查找设备响铃信令、BLE 握手与音频播放
+│   │   ├── notify_trans/               # 跨端通知流转、AES-GCM 解密与 MiPush 云推送
+│   │   ├── mirror/                     # 妙享投屏：Lyra 00070727、miplayService/cast、RTSP/MPEG-TS、media/decoder 与 wgpu_window
+│   │   ├── remote_file/                # 远程文件浏览与 DistributedFile 双通道（SMB / HTTP）
+│   │   ├── micloud/                    # 小米云服务 API、Passport 登录与相册/笔记/待办/查找
+│   │   └── {aiot_action, deviceprofile, handoff, hotspot, kv_sync, messenger, shared_channel, synergy}/
+│   ├── continuity/ & src/bluetooth/    # 桌面端过渡会话适配器与对 SDK 协议的重导出边界
+│   ├── host/                           # ★ 4. 桌面宿主适配层 (clipboard / storage / notify / credential_vault / cache)
+│   └── platform/                       # ★ 5. 桌面媒体与硬件适配 (audio_pipewire / video_vaapi / v4l2_camera / uinput / wifi_p2p 桥)
 ├── docs/
-│   ├── modules/                        # ★ 核心已跑通模块技术实现文档集
-│   │   ├── README.md                   # 模块索引、调用拓扑与补充规范链接
-│   │   ├── 01_clipboard_sync.md        # 跨端剪贴板同步实现细节
-│   │   ├── 02_mishare_file_transfer.md # 小米互传与三级路由实现细节
-│   │   ├── 03_notification_relay.md    # 跨端通知流转实现细节
-│   │   ├── 04_discovery_and_auth.md    # 设备发现与身份认证实现细节
-│   │   ├── 05_device_status_and_ringfind.md # 状态感知与响铃查找实现细节
-│   │   └── 06_screen_mirroring.md      # 妙享投屏、RTSP/MPEG-TS 解复用与反向触控实现细节
+│   ├── modules/                        # ★ 核心模块与架构重构技术文档（01–10 + 索引）
 │   ├── xiaomi_protocol.md              # 逆向协议规范与底层帧格式
 │   ├── xiaomi_continuity_wire_invariants.md # 字节级线路不变量规范
 │   ├── service_api.md                  # 进程内服务 API 契约
 │   └── ui_architecture_and_modal_invariants.md # GPUI 桌面端 UI 架构与模态弹窗规范
-├── Cargo.toml                          # crate 清单：单一 bin target
-├── Cargo.lock
+├── Cargo.toml / Cargo.lock             # 主应用清单与锁文件（通过 path 依赖 sdk/）
 ├── build.rs                            # 注入 build_id 与 git revision
 ├── assets/                             # 源图片、桌面模板；assets/images 编译期内嵌到二进制
 ├── packaging/                          # Linux 桌面入口模板、安装与卸载脚本
-├── scripts/                            # 发布打包 (Linux .sh / Windows .ps1) 与图标渲染
+├── scripts/                            # 打包脚本 (.sh / .ps1)、check_arch.sh 门禁与图标渲染
 └── README.md
 ```
 
-仅一个 bin target（`src/main.rs`），无 `tests/`、无 `[lib]`、无 `[[test]]`。
+主仓保留单一 bin target（`src/main.rs`），底层协议、驱动及其独立单测已迁入 `sdk/` Workspace 各自维护锁文件与构建检查。
 
 ---
 
 ## 功能与协议支持状态
 
-### 已就绪并端到端可用（附技术实现文档）
+### 已就绪与活跃能力
 
 | 模块 | 状态 | 详细说明与文档链接 |
 | :--- | :---: | :--- |
-| **GPUI 原生桌面 UI** | ✅ | 主工作台、登录/2FA、设置中心模态弹窗、独立互传小窗与模块化组件库（详见 [设计规范](docs/ui_architecture_and_modal_invariants.md)） |
+| **GPUI 原生桌面 UI** | ✅ | 主工作台、登录/2FA、设置中心模态弹窗（含诊断页）、独立互传小窗与模块化组件库（详见 [设计规范](docs/ui_architecture_and_modal_invariants.md)） |
 | **Xiaomi Account 登录与 2FA** | ✅ | Passport/STS 令牌签发、记住密码、验证码冷却倒计时与在线重发 |
 | **设备证书注册与同账号信任** | ✅ | CSR 证书签发、X.509 校验、AuthType4 → AccountPairType4 握手与 D2D 密钥落盘（详见 [模块 04 文档](docs/modules/04_discovery_and_auth.md)） |
 | **mDNS 与 BLE 双模发现** | ✅ | `_lyra-mdns._udp.local.` 局域网探测 + `0xFCC0` / `0xFDAA` 蓝牙低功耗广播（详见 [模块 04 文档](docs/modules/04_discovery_and_auth.md)） |
 | **双向剪贴板同步** | ✅ | WLAN `MessageCenter` 实时推送 + BLE GATT 加密拉取；支持文本、HTML、图片与文件（详见 [模块 01 文档](docs/modules/01_clipboard_sync.md)） |
-| **小米互传 (MiShare)** | ✅ | 局域网 KCP / Express TCP、Wi-Fi P2P 直连及 BLE GATT 通道端到端可用；拖放或设备卡片一键发送（Linux/Windows）（详见 [模块 02 文档](docs/modules/02_mishare_file_transfer.md)） |
-| **屏幕状态同步与双向响铃** | ✅ | 屏幕亮灭状态经 NetBus `ChangeNotify` / 同步帧推送，`deviceprofile` 提供电量与充电状态；`ringfind` 双向响铃查找（详见 [模块 05 文档](docs/modules/05_device_status_and_ringfind.md)） |
+| **小米互传 (MiShare)** | ✅ | 局域网 KCP / Express TCP、Wi-Fi P2P 直连（Linux；Windows 后端已实现待 GO 实测）及 BLE GATT 通道（详见 [模块 02 文档](docs/modules/02_mishare_file_transfer.md)） |
+| **屏幕状态同步与双向响铃** | ✅ | 屏幕亮灭状态经 NetBus 同步帧推送，`deviceprofile` 提供电量与充电状态；`ringfind` 双向响铃查找（详见 [模块 05 文档](docs/modules/05_device_status_and_ringfind.md)） |
 | **跨端通知流转 (`notifi_trans`)** | ✅ | 局域网 Topic 握手解密 + 小米云端 MiPush Slim XMPP 推送双通道；集成应用图标解析与桌面提醒（详见 [模块 03 文档](docs/modules/03_notification_relay.md)） |
+| **远程文件与小米云服务** | ⚠️ | 远程文件双通道浏览（`DistributedFile`）及小米云相册/笔记/待办/查找；跨机型兼容性持续验证中 |
 | **本地历史与生命周期管理** | ✅ | SQLite 持久化存储、收藏置顶、保留周期设置与临时免记录模式 |
-### 暂不可用 / 仅协议桩（手机端宣告但尚未完整支持）
+### 暂不可用 / 仅协议桩（手机端宣告或独立窗口阶段）
 
-| 能力名称 | 对应协议 / 服务 | 当前状态 | 未可用原因说明 |
+| 能力名称 | 对应协议 / 服务 | 当前状态 | 说明 |
 | :--- | :--- | :---: | :--- |
-| **应用接续** | `miHandoff` | ❌ | `services/handoff/` 仅含 Protobuf 消息结构，收到请求返回 `ERR_UNSUPPORTED (16)` |
-| **妙享投屏** | `cast` (`lyra_lan` / `miplay`) | ⚠️ | 已完成 Lyra `00070727` 广播、`miplayService` 信令、WFD RTSP M1–M7、MPEG-2 TS 解复用、反向控制与独立 `wgpu` 渲染窗口（详见 [模块 06 文档](docs/modules/06_screen_mirroring.md)） |
-| **键鼠共享** | `synergy` | ❌ | 仅包含 Android KeyEvent 与 `/dev/uinput` 映射雏形，未实现边缘穿越捕获与路由挂载 |
+| **妙享投屏** | `cast` (`miplayService` / `cast`) | ⚠️ | 已完成 Lyra `00070727` 广播、`miplayService` 信令、WFD RTSP M1–M7、MPEG-2 TS 解复用、反向控制与独立 `wgpu` 渲染窗口（详见 [模块 06 文档](docs/modules/06_screen_mirroring.md)） |
+| **应用接续** | `miHandoff` | ❌ | `services/handoff/` 仅含 Protobuf 消息结构与基础拦截，尚未接入真实系统接续 |
+| **键鼠共享** | `synergy` | ❌ | 仅包含 Android KeyEvent 与 `/dev/uinput` 映射雏形，未实现边缘穿越捕获 |
 | **跨端相机** | `cameraCommand` / `cameraPreviewService` | ❌ | 仅封装 `v4l2loopback` 节点写入，未实现相机控制握手与 H.264/RTP 视频流接收 |
 | **通话流转** | `relayPhoneCall` | ❌ | 仅声明服务名与 Topic ID，无通话控制信令与双向音频流传输实现 |
 | **网络协同** | `networkRelay` | ❌ | 仅保留服务名识别，桌面端未实现热点接管与移动数据共享同步 |
 
 ---
 
-## 调试与协议验证
-
-当前树只有一个 bin target（`src/main.rs`），内联单元测试通过 `cargo test --bin xiaomi_interconnect` 运行（涵盖 BLE/mDNS 发现、GATT 剪贴板流、互传状态持久化、投屏信令/RTSP/MPEG-TS 解复用等 92 项测试）。
+## 调试、门禁与测试验证
 
 ```bash
-# 编译唯一的发布二进制
+# 编译发布二进制
 cargo build --release --bin xiaomi_interconnect
 
 # 前台运行，观察完整日志
 RUST_LOG=info cargo run --bin xiaomi_interconnect
+
+# 架构门禁 + 主仓全部测试 + SDK Workspace 校验
+./scripts/check_arch.sh
+cargo test --bin xiaomi_interconnect
+(cd sdk && bash scripts/verify.sh)
 ```
+
+> 注：以上单元测试与交叉编译覆盖协议不变量、Mock 硬件与双 Engine 回环（主仓 298 项 + SDK Core 152 项 + Linux 驱动 15 项）；跨设备真机兼容性仍以实际真机联调记录为准（详见 `docs/modules/10_sdk_migration.md`）。
 
 手工验证步骤：
 

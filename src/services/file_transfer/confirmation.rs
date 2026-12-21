@@ -14,7 +14,14 @@ struct ReplyState {
 impl ConfirmationReply {
     /// 每次请求只能完成一次；接收端离开后迟到的同意不会生效。
     pub(crate) fn decide(&self, accepted: bool) -> bool {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = match self.0.lock() {
+            Ok(state) => state,
+            Err(mut poisoned) => {
+                // 只撤销应答端，不读取旧决策或修改毒化标记。
+                poisoned.get_mut().sender.take();
+                return false;
+            }
+        };
         let sender = state.sender.take();
         Instant::now() < state.deadline && sender.is_some_and(|tx| tx.send(accepted).is_ok())
     }
@@ -105,19 +112,17 @@ fn confirm(
 
 impl super::FileTransferEngine {
     pub(crate) fn install_confirmation_handler(&self, handler: Arc<Handler>) {
-        *self
-            .confirmation
-            .handler
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(handler);
+        match crate::host::lock_policy::write_required(&self.confirmation.handler, "互传确认处理器") {
+            Ok(mut slot) => *slot = Some(handler),
+            Err(error) => tracing::warn!(%error, "拒绝替换确认处理器"),
+        }
     }
 
     pub(crate) fn install_same_account_receive_policy(&self, policy: Arc<SameAccountPolicy>) {
-        *self
-            .confirmation
-            .same_account
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(policy);
+        match crate::host::lock_policy::write_required(&self.confirmation.same_account, "同账号互传授权策略") {
+            Ok(mut slot) => *slot = Some(policy),
+            Err(error) => tracing::warn!(%error, "拒绝替换互传授权策略"),
+        }
     }
 
     /// 已验证账号由逻辑会话提供；没有身份凭据的直连只能走人工确认。
@@ -130,25 +135,16 @@ impl super::FileTransferEngine {
         authenticated_account: Option<&str>,
         mut pump: impl FnMut() -> bool,
     ) -> bool {
-        let mut alive = || self.is_inbound_enabled() && pump();
+        let mut alive = || self.is_inbound_enabled() && !self.confirmation.handler.is_poisoned()
+            && !self.confirmation.same_account.is_poisoned() && pump();
         if !alive() {
             return false;
         }
-        let handler = self
-            .confirmation
-            .handler
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let Ok(handler) = crate::host::lock_policy::read_required(&self.confirmation.handler, "互传确认处理器").map(|slot| slot.clone()) else { return false; };
         let Some(handler) = handler else {
             return false;
         };
-        let policy = self
-            .confirmation
-            .same_account
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let Ok(policy) = crate::host::lock_policy::read_required(&self.confirmation.same_account, "同账号互传授权策略").map(|slot| slot.clone()) else { return false; };
         let decision = || match (authenticated_account, policy.as_ref()) {
             (Some(account), Some(policy)) => policy(account),
             _ => SameAccountReceivePolicy::Prompt,
@@ -198,6 +194,18 @@ impl super::FileTransferEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poisoned_reply_cannot_authorize_transfer() {
+        let (sender, receiver) = mpsc::channel();
+        let reply = ConfirmationReply(Arc::new(Mutex::new(ReplyState { sender: Some(sender), deadline: Instant::now() + Duration::from_secs(5) })));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = reply.0.lock().unwrap();
+            panic!("模拟确认状态更新中断");
+        })).is_err());
+        assert!(!reply.decide(true));
+        assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+    }
 
     #[test]
     fn confirmation_handler_is_owned_by_transfer_engine() {

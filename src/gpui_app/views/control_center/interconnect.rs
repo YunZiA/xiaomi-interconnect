@@ -1,5 +1,6 @@
 //! `设备互联`分页：跨设备流转总开关、剪贴板/通知/投屏流转分项开关、设备类型标识与互传接收目录管理。
 
+use crate::gpui_app::components::tokens::{FONT_CAPTION_COMPACT, FONT_MD};
 use std::path::PathBuf;
 
 use gpui::{Context, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div, px};
@@ -38,48 +39,23 @@ impl ControlCenterModal {
                     palette,
                     cx.listener(|this, _, _, cx| {
                         let next = !this.snapshot(cx).cross_device_flow_enabled;
-                        this.update_snapshot(cx, |snapshot| {
-                            snapshot.cross_device_flow_enabled = next;
-                            if !next {
-                                snapshot.service_running = false;
-                                snapshot.transport_ready = false;
-                                snapshot.connected_device_count = 0;
-                                snapshot.devices.clear();
-                                snapshot.mirror_active = false;
-                                snapshot.mirror_device = None;
-                                snapshot.mirror_devices.clear();
-                            }
-                        });
-                        cx.notify();
-                        let client = this.client.clone();
-                        cx.spawn(async move |this, cx| {
-                            let (res, snap) = cx
-                                .background_executor()
-                                .spawn(async move {
-                                    let r = client.set_cross_device_flow_enabled(next);
-                                    let snap = client.fetch_snapshot();
-                                    (r, snap)
-                                })
-                                .await;
-                            let _ = this.update(cx, |this, cx| {
-                                this.replace_snapshot(snap, cx);
-                                match res {
-                                    Ok(()) => this.show_toast(
-                                        if next {
-                                            "已开启跨设备流转"
-                                        } else {
-                                            "已关闭跨设备流转，本地互联服务已暂停"
-                                        },
-                                        cx,
-                                    ),
-                                    Err(err) => {
-                                        this.show_toast(format!("保存流转开关失败：{err}"), cx);
-                                    }
+                        this.update_setting(
+                            |snapshot| {
+                                snapshot.cross_device_flow_enabled = next;
+                                if !next {
+                                    snapshot.service_running = false;
+                                    snapshot.transport_ready = false;
+                                    snapshot.connected_device_count = 0;
+                                    snapshot.devices.clear();
+                                    snapshot.mirror_active = false;
+                                    snapshot.mirror_device = None;
+                                    snapshot.mirror_devices.clear();
                                 }
-                                cx.notify();
-                            });
-                        })
-                        .detach();
+                            },
+                            move |client| client.set_cross_device_flow_enabled(next),
+                            Some(if next { "已开启跨设备流转" } else { "已关闭跨设备流转，本地互联服务已暂停" }),
+                            "保存流转开关失败", cx,
+                        );
                     }),
                 )),
             )
@@ -101,42 +77,12 @@ impl ControlCenterModal {
                                 palette,
                                 cx.listener(|this, _, _, cx| {
                                     let next = !this.snapshot(cx).clipboard_sync_enabled;
-                                    this.update_snapshot(cx, |snapshot| {
-                                        snapshot.clipboard_sync_enabled = next
-                                    });
-                                    cx.notify();
-                                    let client = this.client.clone();
-                                    cx.spawn(async move |this, cx| {
-                                        let (res, snap) = cx
-                                            .background_executor()
-                                            .spawn(async move {
-                                                let r = client.set_clipboard_sync_enabled(next);
-                                                let snap = client.fetch_snapshot();
-                                                (r, snap)
-                                            })
-                                            .await;
-                                        let _ = this.update(cx, |this, cx| {
-                                            this.replace_snapshot(snap, cx);
-                                            match res {
-                                                Ok(()) => this.show_toast(
-                                                    if next {
-                                                        "已开启跨设备剪贴板同步"
-                                                    } else {
-                                                        "已关闭跨设备剪贴板同步"
-                                                    },
-                                                    cx,
-                                                ),
-                                                Err(err) => {
-                                                    this.show_toast(
-                                                        format!("保存剪贴板同步设置失败：{err}"),
-                                                        cx,
-                                                    );
-                                                }
-                                            }
-                                            cx.notify();
-                                        });
-                                    })
-                                    .detach();
+                                    this.update_setting(
+                                        |snapshot| snapshot.clipboard_sync_enabled = next,
+                                        move |client| client.set_clipboard_sync_enabled(next),
+                                        Some(if next { "已开启跨设备剪贴板同步" } else { "已关闭跨设备剪贴板同步" }),
+                                        "保存剪贴板同步设置失败", cx,
+                                    );
                                 }),
                             ))
                             .child(ui_switch_row_enabled(
@@ -149,42 +95,12 @@ impl ControlCenterModal {
                                 palette,
                                 cx.listener(|this, _, _, cx| {
                                     let next = !this.snapshot(cx).notification_relay_enabled;
-                                    this.update_snapshot(cx, |snapshot| {
-                                        snapshot.notification_relay_enabled = next
-                                    });
-                                    cx.notify();
-                                    let client = this.client.clone();
-                                    cx.spawn(async move |this, cx| {
-                                        let (res, snap) = cx
-                                            .background_executor()
-                                            .spawn(async move {
-                                                let r = client.set_notification_relay_enabled(next);
-                                                let snap = client.fetch_snapshot();
-                                                (r, snap)
-                                            })
-                                            .await;
-                                        let _ = this.update(cx, |this, cx| {
-                                            this.replace_snapshot(snap, cx);
-                                            match res {
-                                                Ok(()) => this.show_toast(
-                                                    if next {
-                                                        "已开启跨设备通知流转"
-                                                    } else {
-                                                        "已关闭跨设备通知流转"
-                                                    },
-                                                    cx,
-                                                ),
-                                                Err(err) => {
-                                                    this.show_toast(
-                                                        format!("保存通知流转设置失败：{err}"),
-                                                        cx,
-                                                    );
-                                                }
-                                            }
-                                            cx.notify();
-                                        });
-                                    })
-                                    .detach();
+                                    this.update_setting(
+                                        |snapshot| snapshot.notification_relay_enabled = next,
+                                        move |client| client.set_notification_relay_enabled(next),
+                                        Some(if next { "已开启跨设备通知流转" } else { "已关闭跨设备通知流转" }),
+                                        "保存通知流转设置失败", cx,
+                                    );
                                 }),
                             ))
                             .child(ui_switch_row_enabled(
@@ -197,47 +113,19 @@ impl ControlCenterModal {
                                 palette,
                                 cx.listener(|this, _, _, cx| {
                                     let next = !this.snapshot(cx).mirror_relay_enabled;
-                                    this.update_snapshot(cx, |snapshot| {
-                                        snapshot.mirror_relay_enabled = next;
-                                        if !next {
-                                            snapshot.mirror_active = false;
-                                            snapshot.mirror_device = None;
-                                            snapshot.mirror_devices.clear();
-                                        }
-                                    });
-                                    cx.notify();
-                                    let client = this.client.clone();
-                                    cx.spawn(async move |this, cx| {
-                                        let (res, snap) = cx
-                                            .background_executor()
-                                            .spawn(async move {
-                                                let r = client.set_mirror_relay_enabled(next);
-                                                let snap = client.fetch_snapshot();
-                                                (r, snap)
-                                            })
-                                            .await;
-                                        let _ = this.update(cx, |this, cx| {
-                                            this.replace_snapshot(snap, cx);
-                                            match res {
-                                                Ok(()) => this.show_toast(
-                                                    if next {
-                                                        "已开启投屏与应用流转"
-                                                    } else {
-                                                        "已关闭投屏与应用流转"
-                                                    },
-                                                    cx,
-                                                ),
-                                                Err(err) => {
-                                                    this.show_toast(
-                                                        format!("保存投屏流转设置失败：{err}"),
-                                                        cx,
-                                                    );
-                                                }
+                                    this.update_setting(
+                                        |snapshot| {
+                                            snapshot.mirror_relay_enabled = next;
+                                            if !next {
+                                                snapshot.mirror_active = false;
+                                                snapshot.mirror_device = None;
+                                                snapshot.mirror_devices.clear();
                                             }
-                                            cx.notify();
-                                        });
-                                    })
-                                    .detach();
+                                        },
+                                        move |client| client.set_mirror_relay_enabled(next),
+                                        Some(if next { "已开启投屏与应用流转" } else { "已关闭投屏与应用流转" }),
+                                        "保存投屏流转设置失败", cx,
+                                    );
                                 }),
                             )),
                     ),
@@ -280,14 +168,14 @@ impl ControlCenterModal {
                                             .gap_0p5()
                                             .child(
                                                 div()
-                                                    .text_size(px(13.5))
+                                                    .text_size(px(FONT_MD))
                                                     .text_color(palette.text_primary)
                                                     .child("互传接收目录"),
                                             )
                                             .child(
                                                 div()
                                                     .truncate()
-                                                    .text_size(px(11.5))
+                                                    .text_size(px(FONT_CAPTION_COMPACT))
                                                     .text_color(palette.text_muted)
                                                     .child(save_dir),
                                             ),

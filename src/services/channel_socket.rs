@@ -7,73 +7,71 @@ use crate::services::file_transfer::FileTransferEngine;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// 工厂只捕获所属运行实例的剪贴板、互传和业务路由能力，不查询全局宿主。
+pub(crate) type ChannelSocketWorker = Arc<dyn Fn(P2pSocket) -> anyhow::Result<()> + Send + Sync>;
+
+/// 剪贴板历史由已注册的 Stream 处理器持有，兼容入口只接收明确协商的服务。
 pub(crate) fn build_socket_worker(
     transfer: Arc<FileTransferEngine>,
-    history: Arc<dyn ClipboardSessionSink>,
     dispatch: Arc<dyn SocketBusinessDispatch>,
     stop: interconnect_core::driver_api::StopToken,
 ) -> ChannelSocketWorker {
-    Arc::new(move |job| {
+    Arc::new(move |socket| {
         stop.check()?;
-        let connection = job.accept(&stop)?;
-        stop.check()?;
-        let peer_ip = connection.session.peer_addr()?.ip().to_string();
-        let peer = connection
-            .business
+        let peer_ip = socket.connection.session.peer_addr()?.ip().to_string();
+        let peer = socket
+            .peer
             .as_ref()
-            .map(|business| business.peer.short_id.to_string())
+            .map(|peer| peer.short_id.to_string())
             .unwrap_or_else(|| peer_ip.clone());
         dispatch.observe_endpoint(&peer, &peer_ip);
-        if connection.business.as_ref().is_some_and(|business| dispatch.is_registered_stream(&business.service_name)) {
-            return dispatch.serve_registered_stream(connection, &stop);
+        if socket.peer.is_some() && dispatch.is_registered_stream(&socket.service_name) {
+            return dispatch.serve_registered_stream(socket, &stop);
         }
-        if connection.is_mishare {
+        let service = supported_logical_service(&socket.service_name);
+        if matches!(
+            service,
+            Some(SupportedLogicalService::MiShare | SupportedLogicalService::CrossFileShare)
+        ) {
             // 未携带完整身份或已知旧裸服务名的兼容入口仍须人工确认，不能走自动接收。
             return super::file_transfer::channel_socket::serve_mishare_socket(
-                connection,
+                socket,
                 transfer.clone(),
                 stop.clone(),
             );
         }
-        anyhow::ensure!(connection.business.is_some(), "数据通道缺少已认证逻辑业务身份");
+        anyhow::ensure!(socket.peer.is_some(), "数据通道缺少已认证逻辑业务身份");
         anyhow::ensure!(
-            connection.business.as_ref().is_none_or(|business| supported_logical_service(&business.service_name) != Some(SupportedLogicalService::UniversalClipboard)),
-            "剪贴板数据通道未注册",
-        );
-        let known_service = connection.business.as_ref().and_then(|business| {
             matches!(
-                supported_logical_service(&business.service_name),
-                Some(SupportedLogicalService::Plugin | SupportedLogicalService::DistDatabase)
-            )
-            .then(|| business.service_name.clone())
-        });
-        let mut handler = ServiceSocketHandler::new(
-            peer,
-            peer_ip,
-            known_service,
-            history.clone(),
-            dispatch.clone(),
-        );
-        if let Some(service) = handler.known_service.as_deref() {
-            handler.rpc = dispatch.open_registered_rpc(
                 service,
-                &handler.peer,
-                connection.business.as_ref().map(|business| &business.peer),
-                connection.server_channel_id,
-                interconnect_core::sdk::ChannelDirection::Inbound,
-                handler.sender.as_ref().map(PluginRouteGuard::sender),
-            )?;
-        }
-        serve_rpc_socket(connection, handler, &stop)
+                Some(SupportedLogicalService::Plugin | SupportedLogicalService::DistDatabase)
+            ),
+            "未协商可用的 RPC 服务"
+        );
+        let mut handler = ServiceSocketHandler::new(peer, socket.service_name, dispatch.clone());
+        handler.rpc = dispatch.open_registered_rpc(
+            &handler.service,
+            &handler.peer,
+            socket.peer.as_ref(),
+            socket.connection.server_channel_id,
+            interconnect_core::sdk::ChannelDirection::Inbound,
+            handler.sender.as_ref().map(PluginRouteGuard::sender),
+        )?;
+        interconnect_core::sdk::protocol::channel_rpc::serve_rpc_socket_while(
+            socket.connection,
+            handler,
+            || {
+                !stop.is_stopped()
+                    && socket
+                        .route_alive
+                        .load(std::sync::atomic::Ordering::Acquire)
+            },
+        )
     })
 }
 
 struct ServiceSocketHandler {
     peer: String,
-    peer_ip: String,
-    known_service: Option<String>,
-    history: Arc<dyn ClipboardSessionSink>,
+    service: String,
     dispatch: Arc<dyn SocketBusinessDispatch>,
     sender: Option<PluginRouteGuard>,
     rpc: Option<interconnect_core::sdk::RpcChannel>,
@@ -82,38 +80,18 @@ struct ServiceSocketHandler {
 }
 
 impl ServiceSocketHandler {
-    fn new(
-        peer: String,
-        peer_ip: String,
-        known_service: Option<String>,
-        history: Arc<dyn ClipboardSessionSink>,
-        dispatch: Arc<dyn SocketBusinessDispatch>,
-    ) -> Self {
-        let mirror = known_service
-            .as_ref()
-            .is_some_and(|service| matches!(service.rsplit(':').next(), Some("cast" | "car-cast")));
-        let sender = known_service
-            .as_ref()
-            .and_then(|service| dispatch.register_route_sender(&peer, service));
+    fn new(peer: String, service: String, dispatch: Arc<dyn SocketBusinessDispatch>) -> Self {
+        let mirror = matches!(service.rsplit(':').next(), Some("cast" | "car-cast"));
+        let sender = dispatch.register_route_sender(&peer, &service);
         Self {
             peer,
-            peer_ip,
-            known_service,
-            history,
+            service,
             dispatch,
             sender,
             rpc: None,
             mirror,
             last_heartbeat: Instant::now(),
         }
-    }
-
-    fn dispatch_service(&self, service: &str, request: &[u8]) -> Vec<ChannelResponse> {
-        self.dispatch
-            .dispatch(service, &self.peer, request)
-            .into_iter()
-            .map(ChannelResponse::Bytes)
-            .collect()
     }
 }
 
@@ -129,11 +107,7 @@ impl SocketRpcHandler for ServiceSocketHandler {
         {
             return None;
         }
-        let service = self
-            .known_service
-            .as_deref()
-            .or(self.mirror.then_some("cast"));
-        if service.is_some_and(|service| !self.dispatch.service_enabled(service)) {
+        if !self.dispatch.service_enabled(&self.service) {
             return None;
         }
         let mut outbound = Vec::new();
@@ -141,63 +115,36 @@ impl SocketRpcHandler for ServiceSocketHandler {
             self.last_heartbeat = Instant::now();
             outbound.push(super::mirror::protocol::MirrorCastMessage::Heartbeat.encode());
         }
-        if let (Some(sender), Some(service)) = (&self.sender, service) {
-            self.dispatch.flush_route(&self.peer, service);
-            outbound.extend(sender.take_pending());
+        let mut deliveries = Vec::new();
+        if let Some(sender) = &self.sender {
+            if !sender.mark_established() {
+                return None;
+            }
+            self.dispatch.flush_route(&self.peer, &self.service);
+            deliveries = sender.claim_pending();
         }
         // 保留投屏反控 2ms 的轮询频率，其他业务按 50ms 等待。
         Some(SocketPoll {
             outbound,
+            deliveries,
             receive_timeout: Duration::from_millis(if self.mirror { 2 } else { 50 }),
         })
     }
 
     fn handle_request(&mut self, request: &[u8]) -> anyhow::Result<Vec<ChannelResponse>> {
         if let Some(rpc) = &self.rpc {
-            return Ok(rpc.on_message(request)?.into_iter().map(ChannelResponse::Bytes).collect());
+            return Ok(rpc
+                .on_message(request)?
+                .into_iter()
+                .map(ChannelResponse::Bytes)
+                .collect());
         }
-        if let Some(service) = &self.known_service {
-            return Ok(self.dispatch_service(service, request));
-        }
-        let clipboard_response = if self.dispatch.service_enabled("universalClipboard") {
-            self.history.handle_channel_request(request)
-        } else {
-            Err(anyhow::anyhow!("剪贴板同步已禁用"))
-        };
-        match clipboard_response {
-            Ok(response) => Ok(response.into_iter().collect()),
-            Err(error) => {
-                // 旧对端可能没有在认证路由上指明业务名。兼容试解码只在上层适配器执行，
-                // 已协商业务始终直接分派，不通过启发式识别。
-                let Some(service) = legacy_service_for_payload(request) else {
-                    return Err(error);
-                };
-                if service == "cast" {
-                    self.mirror = true;
-                    self.dispatch.observe_endpoint(&self.peer, &self.peer_ip);
-                    if self.sender.is_none() {
-                        self.sender = self.dispatch.register_route_sender(&self.peer, service);
-                    }
-                }
-                Ok(self.dispatch_service(service, request))
-            }
-        }
-    }
-}
-
-fn legacy_service_for_payload(request: &[u8]) -> Option<&'static str> {
-    if super::kv_sync::proto::Packet::decode(request).is_ok() {
-        Some("DistDatabaseService")
-    } else if super::notify_trans::MessageEntity::decode(request).is_ok() {
-        Some("notifi_trans")
-    } else if super::shared_channel::protocol::unwrap_caller_payload(request).is_some() {
-        Some("shared_channel")
-    } else if super::mirror::signaling::LyraTransMessage::decode(request).is_ok() {
-        Some("miplayService")
-    } else if super::mirror::protocol::MirrorCastMessage::decode(request).is_ok() {
-        Some("cast")
-    } else {
-        None
+        Ok(self
+            .dispatch
+            .dispatch(&self.service, &self.peer, request)
+            .into_iter()
+            .map(ChannelResponse::Bytes)
+            .collect())
     }
 }
 
@@ -222,13 +169,8 @@ mod tests {
     fn negotiated_service_dispatch_is_instance_scoped() {
         let own = Arc::new(Recorder::default());
         let other = Arc::new(Recorder::default());
-        let mut handler = ServiceSocketHandler::new(
-            "fixture-peer".into(),
-            "192.0.2.1".into(),
-            Some("cast".into()),
-            Arc::new(()),
-            own.clone(),
-        );
+        let mut handler =
+            ServiceSocketHandler::new("fixture-peer".into(), "cast".into(), own.clone());
         let responses = handler.handle_request(b"request").unwrap();
         assert!(matches!(&responses[..], [ChannelResponse::Bytes(bytes)] if bytes == b"reply"));
         assert_eq!(

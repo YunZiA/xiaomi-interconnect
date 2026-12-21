@@ -95,6 +95,9 @@ impl EngineInner {
         let alive = alive.unwrap_or_else(|| Arc::new(AtomicBool::new(true)));
         let inner = self.clone();
         self.spawn_worker(generation, "interconnect-stream", move || {
+            if stop.is_stopped() || !alive.load(Ordering::Acquire) || !stream.is_open() || !route.mark_established() {
+                return;
+            }
             inner.events.publish(EngineEvent::ChannelOpened {
                 peer: peer.clone(),
                 service_name: service_name.clone(),
@@ -119,15 +122,19 @@ impl EngineInner {
             } else if !stream.is_open() {
                 CloseReason::LocalClosed
             } else if let Err(error) = outcome {
+                let error = crate::sdk::SdkError::at(crate::sdk::SdkErrorCode::Transport, error);
+                lease_id.failed(None, error.to_string());
                 inner.events.publish(EngineEvent::ChannelError {
                     service_name: service_name.clone(),
                     channel_id,
+                    code: error.code(),
                     detail: error.to_string(),
                 });
                 CloseReason::TransportError
             } else {
                 CloseReason::LocalClosed
             };
+            route.close_with_reason(reason);
             drop(stream);
             drop(route);
             inner.events.publish(EngineEvent::ChannelClosed {

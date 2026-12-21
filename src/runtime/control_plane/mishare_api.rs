@@ -1,10 +1,10 @@
 //! 隔空互传（MiShare）控制平面 API。
 
 use crate::runtime::Runtime;
-use crate::service_api::failure as service_api_failure;
-use crate::service_api::success as service_api_success;
 use crate::service_api::Request as ServiceApiRequest;
 use crate::service_api::Response as ServiceApiResponse;
+use crate::service_api::failure as service_api_failure;
+use crate::service_api::success as service_api_success;
 use std::sync::Arc;
 
 impl Runtime {
@@ -175,12 +175,6 @@ impl Runtime {
                 }
             }
             "mishare.send" => {
-                if !self.cross_device_flow_enabled() {
-                    return Some(service_api_failure(
-                        "cross_device_flow_disabled",
-                        "跨设备流转总开关已关闭，请先在「设置 → 设备互联」中开启",
-                    ));
-                }
                 let mut all_paths: Vec<String> = Vec::new();
                 if let Some(arr) = request
                     .params
@@ -200,106 +194,27 @@ impl Runtime {
                 {
                     all_paths.push(single.to_owned());
                 }
-                if all_paths.is_empty() {
-                    return Some(service_api_failure(
-                        "invalid_params",
-                        "Missing 'path' or 'paths' parameter",
-                    ));
-                }
                 let target = request
                     .params
                     .get("target")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                let mut tasks = Vec::with_capacity(all_paths.len());
-                for path in all_paths {
-                    let path = std::path::PathBuf::from(path);
-                    let transfer_id = uuid::Uuid::new_v4().to_string();
-                    let meta = match crate::services::file_transfer::FileTransferEngine::prepare_outbound_meta(&path, &transfer_id) {
-                        Ok(m) => m,
-                        Err(err) => return Some(service_api_failure("meta_failed", format!("准备互传文件失败：{err}"))),
-                    };
-                    tasks.push((path, meta));
-                }
-                let visible = self.current_visible_discovered_devices();
-                let matched_dev = match crate::runtime::sync::select_mishare_target(&visible, target) {
-                    Ok(Some(device)) => Some(device.clone()),
-                    Ok(None) if target.trim().is_empty() => return Some(service_api_failure("no_eligible_device", "没有可自动选择的手机或平板")),
-                    Ok(None) => None,
-                    Err(error) => return Some(service_api_failure("ambiguous_device", &error.to_string())),
-                };
-                let is_ble_only = matched_dev
-                    .as_ref()
-                    .is_some_and(|d| d.ip_addresses.is_empty() || d.kcp_port.is_none());
-                let target_display = matched_dev.as_ref()
-                    .map(|d| d.device_name.clone())
-                    .unwrap_or_else(|| target.to_string());
-                let tgt = matched_dev.as_ref().map(|d| d.device_id.clone()).unwrap_or_else(|| target.to_owned());
-                // 先把记录登记上：传输在建立连接前就被取消或失败时，列表里也要能看到。
-                for (path, meta) in &tasks {
-                    self.file_transfer.begin_outbound_progress(meta);
-                    self.file_transfer.set_transfer_context(&meta.transfer_id, &target_display, "", Some(path));
-                }
-                let first = tasks[0].1.clone();
-                let transfer_ids: Vec<_> = tasks.iter().map(|(_, meta)| meta.transfer_id.clone()).collect();
-                let display = target_display.clone();
-                let owner = Arc::clone(self);
-                let ft = Arc::clone(&self.file_transfer);
-                let spawned = std::thread::Builder::new()
-                    .name("mishare-send-batch".into())
-                    .spawn(move || {
-                        let _serial = owner.mishare_send_lock.lock().unwrap();
-                        for (path_buf, meta) in tasks {
-                            let tid = meta.transfer_id;
-                            let fname = meta.file_name;
-                            if ft.is_cancelled(&tid) {
-                                ft.clear_cancel(&tid);
-                                continue;
-                            }
-                            if !owner.cross_device_flow_enabled() {
-                                ft.mark_failed(&tid, "跨设备流转已关闭");
-                                continue;
-                            }
-                            let size_str = crate::services::file_transfer::engine::format_bytes_human(meta.file_size);
-                            let size_with_hint = if is_ble_only { format!("{size_str} · 连接同一 Wi-Fi 更快") } else { size_str };
-                            crate::host::notify::mishare_sending(&fname, &size_with_hint, (!display.is_empty()).then_some(display.as_str()), Some(&path_buf));
-                            match owner.send_mishare_to_device(&path_buf, &tid, &tgt) {
-                        Ok((target_name, transport)) => {
-                            tracing::info!(%tid, %target_name, %transport, "MiShare background transfer completed");
-                            crate::host::notify::mishare_sent(
-                                &fname,
-                                (!target_name.is_empty()).then_some(target_name.as_str()),
-                                Some(&path_buf),
-                            );
-                        }
-                        Err(err) => {
-                            if ft.is_cancelled(&tid) {
-                                ft.clear_cancel(&tid);
-                                tracing::info!(%tid, "MiShare transfer cancelled by user");
-                            } else {
-                                tracing::warn!(%tid, ?err, "MiShare background transfer failed");
-                                owner.set_last_error(format!("隔空互传发送失败: {err}"));
-                                ft.mark_failed(&tid, format!("{err:#}"));
-                            }
-                        }
-                            }
-                        }
-                    });
-                if let Err(error) = spawned {
-                    for id in &transfer_ids {
-                        self.file_transfer.mark_failed(id, format!("无法启动发送任务：{error}"));
-                    }
-                    return Some(service_api_failure("send_failed", "无法启动互传任务"));
-                }
-                service_api_success(serde_json::json!({
-                    "status": "transferring",
-                    "transfer_id": first.transfer_id,
-                    "transfer_ids": transfer_ids,
-                    "file_name": first.file_name,
-                    "file_size": first.file_size,
-                    "target": target_display,
-                    "transport": if is_ble_only { "continuity_ble_gatt" } else { "initiating" },
-                }))
+                let paths: Vec<_> = all_paths
+                    .into_iter()
+                    .map(std::path::PathBuf::from)
+                    .collect();
+                super::command_response(self.send_mishare_files(&paths, target), |batch| {
+                    serde_json::json!({
+                        "status": "accepted",
+                        "transfer_id": batch.transfer_id,
+                        "transfer_ids": batch.transfer_ids,
+                        "file_name": batch.file_name,
+                        "file_size": batch.file_size,
+                        "target": batch.target,
+                        "transport": "initiating",
+                        "ble_only_hint": batch.is_ble_only,
+                    })
+                })
             }
             "mishare.receive_push" => {
                 let target = request

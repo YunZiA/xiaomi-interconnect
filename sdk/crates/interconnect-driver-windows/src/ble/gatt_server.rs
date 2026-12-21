@@ -57,10 +57,10 @@ impl GattServer {
         let mut advertised = None;
         for definition in &config.services {
             anyhow::ensure!(definition.primary, "WinRT 不支持注册独立的次要 GATT 服务");
-            let provider = create_provider(definition.uuid)?;
+            let provider = create_provider(definition.uuid).await?;
             let service = provider.Service()?;
             for ch in &definition.characteristics {
-                server.characteristic(definition, ch, &service)?;
+                server.characteristic(definition, ch, &service).await?;
             }
             if definition.advertise_connectable {
                 advertised = Some(provider.clone());
@@ -101,7 +101,7 @@ impl GattServer {
         Ok(server)
     }
 
-    fn characteristic(
+    async fn characteristic(
         &mut self, definition: &GattServiceDefinition, ch: &GattCharacteristicDefinition, service: &GattLocalService,
     ) -> Result<()> {
         let mut properties = GattCharacteristicProperties::None;
@@ -123,7 +123,7 @@ impl GattServer {
                 connection: None, service_uuid: definition.uuid, characteristic_uuid: ch.uuid, offset: 0,
             }).map_err(|error| anyhow::anyhow!("计算 GATT 只读特征缓存失败：{error:?}"))?)
         } else { None };
-        let characteristic = create_characteristic(service, ch.uuid, properties, snapshot)?;
+        let characteristic = create_characteristic(service, ch.uuid, properties, snapshot).await?;
         if ch.notify == GattNotifyMode::Managed {
             self.notifications.insert((definition.uuid, ch.uuid), characteristic.clone());
         }
@@ -176,6 +176,7 @@ impl GattServer {
     }
 
     fn unregister(&mut self) {
+        crate::com::ensure_com_initialized();
         self.deactivate();
         self.tracker.clear();
         for (characteristic, token) in self.event_tokens.drain(..) {
@@ -239,25 +240,33 @@ fn queue(sender: &mpsc::SyncSender<Vec<GattNotification>>, notifications: Vec<Ga
     })
 }
 
-fn create_provider(uuid: GattUuid) -> Result<GattServiceProvider> {
-    let result = GattServiceProvider::CreateAsync(GUID::from_u128(uuid))
-        .context("GattServiceProvider::CreateAsync failed")?.join()
+async fn create_provider(uuid: GattUuid) -> Result<GattServiceProvider> {
+    crate::com::ensure_com_initialized();
+    let result = winrt::wait_operation(
+        GattServiceProvider::CreateAsync(GUID::from_u128(uuid))
+            .context("GattServiceProvider::CreateAsync failed")?,
+        |op| { let _ = op.Cancel(); },
+    ).await
         .context("creating GATT service provider failed")?;
     if result.Error().is_err() { bail!("创建 GATT 服务 {uuid:032x} 失败"); }
     Ok(result.ServiceProvider()?)
 }
 
-fn create_characteristic(
+async fn create_characteristic(
     service: &GattLocalService, uuid: GattUuid, properties: GattCharacteristicProperties,
     static_value: Option<Vec<u8>>,
 ) -> Result<GattLocalCharacteristic> {
+    crate::com::ensure_com_initialized();
     let params = GattLocalCharacteristicParameters::new()?;
     params.SetCharacteristicProperties(properties)?;
     if let Some(value) = static_value {
         params.SetStaticValue(&winrt::vec_to_buffer(&value)?)?;
     }
-    let result = service.CreateCharacteristicAsync(GUID::from_u128(uuid), &params)
-        .context("CreateCharacteristicAsync failed")?.join()
+    let result = winrt::wait_operation(
+        service.CreateCharacteristicAsync(GUID::from_u128(uuid), &params)
+            .context("CreateCharacteristicAsync failed")?,
+        |op| { let _ = op.Cancel(); },
+    ).await
         .context("creating GATT characteristic failed")?;
     if result.Error().is_err() { bail!("创建 GATT 特征 {uuid:032x} 失败"); }
     Ok(result.Characteristic()?)
@@ -283,6 +292,8 @@ fn request_error(error: GattRequestError) -> u8 {
     }
 }
 
+// GATT 请求与通知工作线程是独立 OS 线程；在这里同步等待原生请求，
+// 保留每个特征的请求顺序与 deferral 生命周期，不会占用 Tokio worker。
 fn request_loop(
     lifetime: GattPeripheralLifetime, tracker: ConnectionTracker, runtime: tokio::runtime::Handle,
     handler: Arc<dyn interconnect_core::driver_api::GattPeripheralHandler>,

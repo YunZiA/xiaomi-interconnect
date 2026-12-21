@@ -19,6 +19,7 @@ impl SocketRpcHandler for EchoHandler {
         };
         Some(SocketPoll {
             outbound,
+            deliveries: Vec::new(),
             receive_timeout: Duration::from_millis(50),
         })
     }

@@ -6,3 +6,4 @@ pub mod d2d_store;
 pub mod key_agree;
 pub mod peer_store;
 pub mod trusted_auth;
+mod protobuf_validation;

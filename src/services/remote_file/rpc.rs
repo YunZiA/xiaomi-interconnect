@@ -144,7 +144,17 @@ impl RemoteFileService {
                     .and_then(|a| a.get(1))
                     .and_then(Value::as_i64)
                     .unwrap_or(-1);
-                let samba_val = arr.and_then(|a| a.get(2)).cloned().unwrap_or(Value::Null);
+                let raw_samba_val = arr.and_then(|a| a.get(2)).cloned().unwrap_or(Value::Null);
+                let samba_val = match raw_samba_val {
+                    Value::String(ref text) => {
+                        serde_json::from_str::<Value>(text.trim()).unwrap_or(raw_samba_val)
+                    }
+                    other => other,
+                };
+                let samba_keys: Vec<String> = samba_val
+                    .as_object()
+                    .map(|obj| obj.keys().cloned().collect())
+                    .unwrap_or_default();
                 let samba_info: Option<RemoteSambaUserInfo> = serde_json::from_value(samba_val)
                     .ok()
                     .filter(|s: &RemoteSambaUserInfo| {
@@ -159,13 +169,28 @@ impl RemoteFileService {
                             ..Default::default()
                         }
                     });
-                    if code == 0 && samba_info.is_some() {
-                        state.local_mount_path = None;
-                        state.auth_status = "authorized".to_string();
-                        state.samba_info = samba_info.clone();
-                        state.active_engine = Some(RemoteFileEngineKind::MiDfsSmb);
-                        state.last_error = None;
-                        peer_ip = state.peer_ip.clone();
+                    if code == 0 {
+                        if let Some(info) = &samba_info {
+                            state.local_mount_path = None;
+                            state.auth_status = "authorized".to_string();
+                            state.samba_info = Some(info.clone());
+                            state.active_engine = Some(RemoteFileEngineKind::MiDfsSmb);
+                            state.last_error = None;
+                            peer_ip = state.peer_ip.clone();
+                        } else {
+                            state.local_mount_path = None;
+                            state.samba_info = None;
+                            state.auth_status = "error".to_string();
+                            state.last_error = Some(
+                                "手机端文件服务已初始化，但未返回有效的 SMB 凭据".to_string(),
+                            );
+                            warn!(
+                                %device_id,
+                                code,
+                                ?samba_keys,
+                                "DistributedFile onInitResult 返回 code=0 但缺少有效的 SambaUserInfo"
+                            );
+                        }
                     } else {
                         state.local_mount_path = None;
                         state.samba_info = None;
@@ -195,15 +220,34 @@ impl RemoteFileService {
                         "Received MiDFS SambaUserInfo from phone!"
                     );
                     if !peer_ip.is_empty() {
-                        if let Ok(mount_path) = Self::try_mount_smb_native(&peer_ip, info) {
-                            let mut guard = self.devices.write().unwrap();
-                            if let Some(state) = guard.get_mut(device_id) {
-                                if state.peer_ip == peer_ip
-                                    && state.samba_info.as_ref() == Some(info)
-                                {
-                                    state.local_mount_path = Some(mount_path);
-                                }
-                            }
+                        // 在独立线程中异步预挂载，避免阻塞 RPC ACK 回传和单测流程。
+                        #[cfg(not(test))]
+                        {
+                            let devices = Arc::clone(&self.devices);
+                            let peer_id = device_id.to_string();
+                            let ip = peer_ip;
+                            let info = info.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("remote-file-premount".into())
+                                .spawn(move || match RemoteFileService::try_mount_smb_native(&ip, &info) {
+                                    Ok(mount_path) => {
+                                        let mut guard = devices.write().unwrap();
+                                        if let Some(state) = guard.get_mut(&peer_id) {
+                                            if state.peer_ip == ip
+                                                && state.samba_info.as_ref() == Some(&info)
+                                            {
+                                                state.local_mount_path = Some(mount_path);
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let safe_err = RemoteFileService::redact_mount_secret(
+                                            &err.to_string(),
+                                            &info.password,
+                                        );
+                                        warn!(%peer_id, error = %safe_err, "收到 SambaUserInfo 后后台预挂载失败（保留凭据待重试）");
+                                    }
+                                });
                         }
                     }
                 }

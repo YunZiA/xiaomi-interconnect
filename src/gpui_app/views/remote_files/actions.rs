@@ -435,14 +435,24 @@ impl RemoteFilesView {
     ) {
         let client = self.client.clone();
         let account_generation = self.runtime.read(cx).account_generation();
+        self.set_busy_message(Some("正在连接并挂载手机存储…".to_string()), cx);
+        cx.notify();
         cx.spawn(async move |this, cx| {
-            let res = cx
+            let (res, states_res) = cx
                 .background_executor()
-                .spawn(async move { client.remote_file_mount_open(&device_id) })
+                .spawn(async move {
+                    let res = client.remote_file_mount_open(&device_id);
+                    let states_res = client.remote_file_status();
+                    (res, states_res)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.runtime.read(cx).account_generation() != account_generation {
                     return;
+                }
+                this.set_busy_message(None, cx);
+                if let Ok(states) = states_res {
+                    this.remote_file_states = states;
                 }
                 match res {
                     Ok(target) => {

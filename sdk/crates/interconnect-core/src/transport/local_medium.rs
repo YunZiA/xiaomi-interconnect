@@ -2,7 +2,7 @@
 
 use std::net::Ipv4Addr;
 
-use crate::driver_api::{ble_constants::netbus_medium, network::LocalInterfaceInfo};
+use crate::{wire::ble_constants::netbus_medium, driver_api::network::LocalInterfaceInfo};
 
 /// 已归入 NetBus 介质的一个可用 IPv4 接口。
 #[derive(Debug, Clone, PartialEq, Eq)]

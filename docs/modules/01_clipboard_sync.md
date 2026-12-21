@@ -3,13 +3,14 @@
 > 文档状态：已跑通验证（WLAN 长文本可用；纯 BLE 支持广播内联短文本及按广告元数据 GATT 拉取长文本，Windows + K60 Pro 已验证）
 > 核心协议服务：`com.milink.service:universalClipboard` / MessageCenter 静态 `topic_id = 2`（`UNIVERSAL_CLIPBOARD_TOPIC_ID`）
 > 涉及关键源码：
-> - `src/services/clipboard/message_center.rs`：MessageCenter 静态/动态 topic 记录编解码
+> - `sdk/crates/interconnect-core/src/message_center/`：MessageCenter 通用静态/动态 Topic 记录编解码和认证后路由
 > - `src/services/clipboard/topic_payload.rs`：BaseData / ExtendData 编解码与 243 项 MIME 字典映射
+> - `src/services/clipboard/topic_handler.rs`：已注册静态 Topic 2 的业务解析和内联/反向拉取分类
 > - `src/services/clipboard/history.rs`：出站历史缓存、发布文件封装与按需粘贴提供器
 > - `src/services/clipboard/thumbnail_sync.rs`：远端剪贴板缩略图同步控制器
 > - `src/services/clipboard/paste_event.rs`：按需粘贴（Virtual Paste）异步拉取状态机
 > - `src/continuity/channel_rpc/`：大文本、图片、文件高级数据代理通道
-> - `src/bluetooth/gatt_client/clipboard_gatt.rs`：BLE GATT 离线剪贴板分片接收与推送
+> - `src/services/clipboard/ble_gatt.rs`：BLE GATT 离线剪贴板分片接收与推送
 > - `src/host/local_clipboard.rs`：系统剪贴板轮询（arboard）、注入与防回环
 > - `src/runtime/clipboard_store.rs`：历史入库、去重与清理生命周期
 
@@ -22,6 +23,17 @@
 1. **短文本通道（MessageCenter 广播）**：单条文本 ≤ 16000 字节（`INLINE_TEXT_LIMIT_BYTES`）时，直接走 MessageCenter 广播帧内联同步，毫秒级送达。
 2. **高级数据通道（按需拉取）**：文本超过 16000 字节、图片、文件或多格式复合数据时，通过 MessageCenter 宣告元数据与缩略图，接收端聚焦粘贴时再通过已建立的 Channel RPC 高速传输正文，节省网络开销。
 3. **脱机低功耗蓝牙通道（BLE GATT）**：手机 Wi-Fi 关闭时仍会通过 BLE `0xFCC0` 广播唤醒桌面端；短文本可由加密 A2 字段内联送达。广播标记需拉取的长文本时，桌面端使用广播中的 `sequence_id`、`item_id` 和 MIME 直接请求 GATT `RequestTextContent`。Windows + K60 Pro 已通过 GATT 收到 20,812 字节，并在手机 Wi-Fi 关闭时验证 161 字节；其他机型尚待验证，详见 §1.1。
+
+### GATT 服务端入站认证边界
+
+- 蓝牙链路连接及分片重组不代表信任。SDK 的 `ble_proto/ingress.rs` 以平台连接标识隔离分片，`session/ble_auth` 以物理连接、当前账号代次及逻辑路由绑定已认证的设备身份和 D2D 密钥。应用 `gatt_auth.rs` 仅适配当前账号及本地存储。
+- 只有已认证逻辑路由上的 D2D 加密 MessageCenter 正文，或通过当前账号可信证书关联广播密钥认证校验的完整广告格式密文，才可投递剪贴板。正文来源由认证记录中的设备 ID 决定，不由报文展示名称确定。
+- 2026-12-06 原生 SDK 装配迁移后，扫描、广播和外设均由同一个 Engine 运行代次所有；应用通过有界原始观察订阅和 A2 业务更新句柄保留广告拉取，不再启用旧平行扫描/GATT 服务。
+  纯 BLE 的认证入站长文本 Topic 可提交已有的专用 GATT 业务调度器，须有近期可准入物理地址；没有可用 WLAN 时，原生出站中心会话独占同一设备连接，尚不支持其上的独立长文本数据通道和纯 BLE 文件反向拉取。
+  已认证 Networking 交换的 AdvKey 绑定本次可信证书后落盘；未认证兼容解包结果中的密钥不直接加入可信广播缓存。此次迁移尚未完成真机复验。
+- 原生 Networking 控制帧可在已认证且绑定对端的路由上使用协议规定的明文形式，不能将这一例外用于剪贴板业务正文。未绑定、失效或其他账号的逻辑路由均不得投递。
+- `PhysConn DisconnectRequest`、逻辑断开及超时清理会撤销对应认证路由；MiShare 尚未实现的独立 P2P 写入不进入剪贴板队列。静态剪贴板主题在认证后的消息分发中处理，长文本仍沿已有广告触发的高级拉取通道处理。
+- 当前实现含确定性回归测试，覆盖正常加密消息、对端和账号代次隔离、分片隔离以及控制帧策略；实际 Linux/Windows 手机入站握手与剪贴板同步兼容性仍待真机回归。
 
 ```mermaid
 sequenceDiagram
@@ -53,7 +65,15 @@ sequenceDiagram
 
 `notifi_trans` 使用动态 topic（`topic_id = 0xFE`，topic 名随 baseData 下发）；剪贴板固定使用静态 `topic_id = 2`，帧内不携带 `topic.name`。
 
+**SDK 迁移边界（2026-12-06，Linux 开发环境单测）**：桌面应用注册静态 Topic 2 的真实 Handler，
+WLAN 入站、出站及已认证 BLE 外设接收均由该注册 Handler 生成业务分类结果，并通过绑定当前 Runtime 的回调直接交付；
+不再使用旧物理会话的同步本地结果槽。内联正文、反向拉取参数与不支持的 MIME 诊断不编码为线路回复，
+数据通道由原生 SDK 或专用 BLE 拉取建立。总开关或剪贴板开关关闭后，注册 Handler 不再触发；旧代次结果不能继续消费。
+主题分类、16,000/16,001 UTF-8 字节边界、文件元数据和混合主题已通过单测，未进行这次迁移后的真实硬件回归。
+
 ### 1.1 传输能力矩阵（2026-11 实机结论）
+
+桌面出站补充（自动化）：UDP 监听端口被占用时，已认证本机仍可通过扩展广播提交不足 40 字节的内联文本。已认证 BLE Topic 可以独立投递符合 MessageCenter 内联限制的内容。长文本和单文件的 A2 宣告要求本机能够接收反向 WLAN 请求。纯 BLE 文件反向流尚未实现。应用使用同一份出站历史为每次发布分配业务序号，Topic 和 A2 分别保留入队回执与广播提交状态。运行代次与开关规则见 [模块 11](11_runtime_ownership.md)。
 
 | 场景 | 传输 | 结果 | 依据 |
 |---|---|---|---|
@@ -75,10 +95,10 @@ sequenceDiagram
 - **序列与内容去重**：短文本按设备、序列和内容识别重复广播；长文本按广告条目限流，空响应不会永久封禁可回绕的序列号。
 - **广告优先级**：新长文本广告优先于无变化的后台轮询和旧广告重拉。后台任务在等待 GATT 会话锁或通知时让出，并保留原待办；回退轮询已收到正文或指向正文的缩略记录时，会先完成该请求。WinRT 正在执行的连接、订阅或写操作需等待该调用返回，不能保证立即让出。GATT 会话锁按 BLE 地址粒度（`gatt_client::gatt_session_lock`）：不同设备并发、同一设备串行；高优先级（MiShare/响铃）让出保持全局粒度。
 - **周期兜底**：已认证且完整解析为非剪贴板静态主题的广播，不按其密文变化触发额外拉取；仍保留首次发现和每设备周期兜底。周期兜底间隔按链路状态分级（`ble_poll_scheduler.rs`）：已有 WLAN 会话的设备为 45 秒；尚无 WLAN 会话（手机刚入网、端点待确认）的设备为 30 秒，用于尽快发现手机换网/入网。无法认证、无法解析或含动态主题的载荷继续使用原有回退路径。
-- **设备信息同步**：`00150323` 设备信息交换是否随本次拉取发起，由链路状态决定（`ble_inbound/pull.rs::needs_device_info_sync`），不再套用统一 60 秒闸门：已有 WLAN 会话为 60 秒兜底；端点显示手机在网但无会话为 15 秒快速重确认；端点显示手机不在网为 30 秒（手机可能随时重开 Wi-Fi，成本是每次 GATT 会话内多一次 00150323 往返）；无有效认知（从未同步或端点记录超过 5 分钟）为 10 秒。上次交换未成功时始终继续尝试。`00150323` 路由在 Quick-Connect 接受或 SameAccount 认证完成时即发起（`clipboard_gatt.rs::build_device_info_route_packet`），不再等剪贴板代理就绪——实测代理建立耗时 0.1–4 秒不等，提前发起可将该段移出关键路径；请求 3 秒无回复时补发一次，路由被接受后不再补发，代理打开处保留兜底。
-- **WLAN 端点显示新鲜度**：`ble-wlan-endpoints.json` 中端点在 45 秒内（`devices.rs::WLAN_ENDPOINT_FRESHNESS_MS`）视为"仍在 Wi-Fi"，用于设备列表的通道徽标与 `Connected` 状态推导；窗口须覆盖降级拉取周期（30 秒），否则徽标会在两次信息交换之间回落。手机离开 Wi-Fi 由下一次信息交换清空端点，误报窗口由检测延迟决定。
+- **设备信息同步**：`00150323` 设备信息交换是否随本次拉取发起，由链路状态决定（`ble_inbound/pull.rs::needs_device_info_sync`），不再套用统一 60 秒闸门：已有 WLAN 会话为 60 秒兜底；端点显示手机在网但无会话为 15 秒快速重确认；端点显示手机不在网为 30 秒（手机可能随时重开 Wi-Fi，成本是每次 GATT 会话内多一次 00150323 往返）；无有效认知（从未同步或端点记录超过 5 分钟）为 10 秒。上次交换未成功时始终继续尝试。`00150323` 路由在 Quick-Connect 接受或 SameAccount 认证完成时即发起（`src/services/clipboard/ble_gatt.rs::build_device_info_route_packet`），不再等剪贴板代理就绪——实测代理建立耗时 0.1–4 秒不等，提前发起可将该段移出关键路径；请求 3 秒无回复时补发一次，路由被接受后不再补发，代理打开处保留兜底。
+- **可见设备与连接状态边界**：设备列表仅展示当前实时发现或存在活跃 WLAN/BLE 认证路由的设备，`ble-wlan-endpoints.json` 中的离线历史缓存不再合成可见设备卡片（仅保留为后台重连线索与元数据补全）。在线状态与通道徽标严格由当前活跃认证路由推导，不再使用 45 秒端点缓存新鲜度窗口推断 Wi‑Fi 在线态。
 - **手动强制刷新**：设备互联页顶部的刷新按钮触发 `service.refresh_devices`（`ble_inbound/pull.rs`）：对所有已知 BLE 设备清空设备信息同步节流、忽略门控立即排入一轮拉取，并在 `00150323` 交换落地后清除强制标记。已在途的拉取不受影响，该设备的强制交换在下一次拉取执行；BLE 未运行时请求被忽略，仅刷新快照。
-- **跨通道投递**：WLAN 最近成功投递过一个条目，不能证明之后的 BLE 公告是同一条目；BLE 不再按设备和时间一概跳过。文本交付还使用有界时间窗口去重。
+- **跨通道投递**：WLAN 最近成功投递过一个条目，不能证明之后的 BLE 公告是同一条目；BLE 不再按设备和时间一概跳过。已知序号按设备、序号及内容指纹去重，序号 0 是有效值；无序号的历史查询保留有界内容去重。相同内容的新序号允许重新入库。系统剪贴板与历史存储通过 `clipboard_delivery.rs` 的同一事件账本分别领取和结算。两个落点均成功时抑制重复；重新收到部分失败的事件时，仅领取失败落点，成功系统写入、提示及已入库记录不会再次执行。普通去重窗口为 4 秒，失败恢复窗口为 60 秒（自最近一次结算起），账本最多 64 项，切换账号或运行代次时清空。不依赖永久唯一的手机序号，也不承诺窗口之外的精确重放。`service.snapshot.clipboard_apply_outcomes` 暴露两者结果；`clipboard_publications` 暴露每个认证对端的提交状态，BLE 广播注册成功不代表手机接收。配置关闭持久化时，内存历史成功为有效终态，不因未落盘而重试。
 - **Windows 扫描**：同一广播若同时带厂商数据和 `0xFCC0` 服务数据，优先解析后者，保留 A2 剪贴板载荷。
 - **来源设备名**：BLE 广播未提供名称时，按设备短 ID 使用设备列表或本地已知设备信息；旧历史的占位名在读取时补全，不修改原数据库记录。
 - **可观测性**：`service.snapshot` 暴露 `ble_long_text_refusals` 与 `wlan_clipboard_deliveries`；设置弹窗「诊断」页显示为 `WLAN 成功 N 次 / BLE 未返回正文 M 次`。
@@ -151,6 +171,8 @@ sequenceDiagram
    - 远端设备在用户执行粘贴手势时，向桌面端发起 `pcmanager:universalClipboard` Channel RPC 请求。
    - 请求使用 `(sequence_id, item_id)` 定位条目：`sequence_id` 为 MessageCenter 序列号，`item_id` 为该序列内复合数据的项目索引。
    - 桌面端以 `CHANNEL_FILE_DATA_CHUNK_LEN = 64_592` 字节为块大小进行流式管道回传。
+   - 已认证的 `universalClipboard` / `UniversalClipboard` Socket 在 SDK 中统一注册为一个 Stream Handler；剪贴板业务根据明确的 Protobuf `MessageType` 分派文本/缩略图/文件信息应答或文件流，后者通过 `EncryptedChannelStream` 发送。历史记录由所属服务运行代次绑定，剪贴板功能关闭时撤销既有注册通道。
+   - 2026-12-06 Linux 本地 KCP 回环测试覆盖应用原 Socket worker 经 Registry 同一通道返回文本及 150,000 字节多块文件；测试不向旧 fallback 注入历史，验证应答来自已注册 Handler。手机真机的粘贴时序仍待复验。
 3. **生命周期与容量治理**：
    - 发布记录以 `sequence_id` 为唯一键：同一 session 再次发布相同 `sequence_id` 时，旧记录被替换（手机端 2 分钟冲突窗口内不允许同一 `sequence_id` 出现两条记录）。
    - 记录集合受 `MAX_HISTORY_ITEMS`（50）与 `MAX_OUTBOUND_HISTORY_BYTES` 双重约束，超出时从队首裁剪；`trim_for_incoming` 在写入前预留本次负载大小。

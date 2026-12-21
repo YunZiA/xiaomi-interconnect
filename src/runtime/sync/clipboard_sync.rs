@@ -2,58 +2,29 @@
 
 
 use crate::runtime::Runtime;
-use crate::services::clipboard::publication::{self, ClipboardFilePublication};
-use crate::services::clipboard::topic_payload::{MessageDataPayload, MimeCode, TopicMessage};
+use crate::services::clipboard::publication::ClipboardFilePublication;
+use crate::services::clipboard::topic_payload::TopicMessage;
 use super::inferred_clipboard_file_mime;
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(test)]
+mod tests;
 
 impl Runtime {
-    fn wlan_clipboard_bindings(self: &Arc<Self>) -> Option<crate::continuity::session::bindings::SessionBindings> {
-        // 发现-only 代次不能使用磁盘上遗留的账号广播密钥发送剪贴板内容。
-        if !self.sdk_host.identity_enrolled() || self.engine.snapshot().wlan_endpoint.is_none() {
-            return None;
-        }
-        let mut slot = self.transport.xiaomi_inbound.lock().unwrap();
-        if !self.inbound_service_is_running(&mut slot) { return None; }
-        self.session_bindings.lock().unwrap().clone()
+    fn clipboard_publication_allowed(&self, identity_revision: u64) -> bool {
+        use interconnect_core::sdk::host_adapter::HostAdapter;
+        !self.is_closed()
+            && self.transport.service_requested.load(std::sync::atomic::Ordering::Acquire)
+            && self.sdk_host.identity_enrolled()
+            && self.sdk_host.snapshot().identity_revision == identity_revision
     }
 
-    fn publish_clipboard_text(self: &Arc<Self>, text: &str) -> bool {
-        let Some(bindings) = self.wlan_clipboard_bindings() else { return false; };
-        let result = bindings.p2p.stop.with_running(|| {
-            let topic = publication::prepare_text(bindings.clipboard.as_ref(), text)?;
-            let message = TopicMessage::from_message_data(&MessageDataPayload {
-                base_data: topic.base_data.clone(), extend_data: topic.extend_data.clone(),
-            })?;
-            let accepted = self.publish_prepared_topic(topic);
-            // WLAN 与 A2 宣告共用业务序号，反向数据流才能查到同一条历史。
-            let ble_accepted = self.broadcast_clipboard_over_ble(text, message.base.sequence_id);
-            Ok(accepted || ble_accepted)
-        });
-        match result { Ok(accepted) => accepted, Err(error) => { tracing::warn!(%error, "剪贴板主题发布失败"); false } }
-    }
-
-    fn publish_clipboard_files(self: &Arc<Self>, files: Vec<ClipboardFilePublication>, ble_single: Option<(&str, MimeCode)>) -> bool {
-        let Some(bindings) = self.wlan_clipboard_bindings() else { return false; };
-        let result = publication::read_files(files).and_then(|files| bindings.p2p.stop.with_running(|| {
-            let topic = publication::prepare_files(bindings.clipboard.as_ref(), files)?;
-            let message = TopicMessage::from_message_data(&MessageDataPayload {
-                base_data: topic.base_data.clone(), extend_data: topic.extend_data.clone(),
-            })?;
-            let accepted = self.publish_prepared_topic(topic);
-            let ble_accepted = ble_single.is_some_and(|(name, mime)| self.broadcast_clipboard_file_over_ble(name, mime, message.base.sequence_id));
-            Ok(accepted || ble_accepted)
-        }));
-        match result { Ok(accepted) => accepted, Err(error) => { tracing::warn!(%error, "剪贴板文件主题发布失败"); false } }
-    }
-
-    fn publish_prepared_topic(&self, topic: interconnect_core::sdk::TopicEnvelope) -> bool {
-        match self.engine.broadcast_topic(topic.key, topic.base_data, topic.extend_data) {
-            Ok(count) => count > 0,
-            Err(error) => { tracing::debug!(%error, "SDK 剪贴板主题未入队"); false }
-        }
+    fn finish_clipboard_publication(&self, result: anyhow::Result<bool>) -> bool {
+        result.unwrap_or_else(|error| {
+            tracing::debug!(%error, "剪贴板主题未发布");
+            false
+        })
     }
 
     pub(crate) fn send_xiaomi_text(self: &Arc<Self>, text: &str) -> Result<(), i32> {
@@ -66,15 +37,14 @@ impl Runtime {
             self.set_last_error("Cannot send an empty Xiaomi clipboard event");
             return Err(-1);
         }
-        if crate::services::clipboard::topic_payload::TopicMessage::new_text(0, text)
-            .to_message_data()
-            .is_err()
-        {
+        if TopicMessage::new_text(0, text).to_message_data().is_err() {
             self.set_last_error("Clipboard text is not a valid Xiaomi universalClipboard payload");
             return Err(-1);
         }
-        if self.publish_clipboard_text(text) {
+        let result = self.clipboard.outbound.text(text, |revision| self.clipboard_publication_allowed(revision));
+        if self.finish_clipboard_publication(result) {
             *self.last_error.lock().unwrap() = None;
+            self.notify_ui_changed();
             return Ok(());
         }
         self.set_last_error("Xiaomi MessageCenter is not connected");
@@ -89,116 +59,6 @@ impl Runtime {
         }
     }
 
-    fn emit_ble_clipboard_topic(
-        self: &Arc<Self>,
-        topic_msg: TopicMessage,
-    ) -> bool {
-        // 在读取密钥与编码业务字节之前取得当前 SDK 代次句柄，旧账号任务不能覆盖新广播。
-        let Some(publisher) = self.engine.ble_advertisement_publisher() else {
-            return false;
-        };
-
-        let adv_keys_path =
-            crate::continuity::identity::bootstrap::BootstrapPaths::for_data_dir(&self.config.data_dir)
-                .adv_keys;
-        let local_adv_key =
-            crate::continuity::auth::adv_key_store::AdvKeyStore::read_local_key(&adv_keys_path);
-
-        if let Some(key) = local_adv_key {
-            let (_, topic_seq, adv_iv) = self.next_ble_broadcast_counters();
-                if let Ok(payload) = topic_msg.to_message_data() {
-                    let record = crate::continuity::wire::message_center::StaticTopicRecord {
-                        topic_id:
-                            crate::services::clipboard::topic_wire::UNIVERSAL_CLIPBOARD_TOPIC_ID,
-                        sequence: topic_seq,
-                        base_data: payload.base_data,
-                        extend_data: payload.extend_data,
-                    };
-                    if let Ok(encoded) =
-                        crate::continuity::wire::message_center::encode_static_topic_message(&[
-                            record,
-                        ])
-                    {
-                        let topic_slice = if encoded.first() == Some(&0) {
-                            &encoded[1..]
-                        } else {
-                            &encoded
-                        };
-                        let mut encryptor =
-                            crate::continuity::wire::adv_crypto::AdvertisingEncryptor::new(
-                                &key, adv_iv,
-                            );
-                        let a2_payload = encryptor.encrypt_fcc0_payload(topic_slice);
-                        match publisher.publish_a2(a2_payload) {
-                            Ok(()) => return true,
-                            Err(error) => tracing::debug!(%error, "BLE 剪贴板广播业务字节未提交"),
-                        }
-                    }
-                }
-        }
-        false
-    }
-
-    fn broadcast_clipboard_over_ble(self: &Arc<Self>, text: &str, seq_id: u8) -> bool {
-        self.emit_ble_clipboard_topic({
-            // HyperOS 仅对 < 40 字节文本在 BLE 广播内嵌明文；>= 40 字节则发送空 extendData
-            // 并置位 `is_need_advance_channel: true`，通知对端经 KCP/WLAN 或 GATT 拉取全文，避免超出 BLE 广播载荷上限。
-            if text.len() < 40 {
-                crate::services::clipboard::topic_payload::TopicMessage::new_text(seq_id, text)
-            } else {
-                crate::services::clipboard::topic_payload::TopicMessage {
-                    base: crate::services::clipboard::topic_payload::BaseMessage {
-                        sequence_id: seq_id,
-                        is_need_advance_channel: true,
-                        mime_codes: vec![
-                            crate::services::clipboard::topic_payload::MimeCode::Text,
-                        ],
-                    },
-                    extend: crate::services::clipboard::topic_payload::ExtendMessage::Empty,
-                }
-            }
-        })
-    }
-
-    fn broadcast_clipboard_file_over_ble(
-        self: &Arc<Self>,
-        file_name: &str,
-        mime_code: MimeCode,
-        seq_id: u8,
-    ) -> bool {
-        let safe_file_name: String = if file_name.len() > 30 {
-            if let Some((stem, ext)) = file_name.rsplit_once('.') {
-                let suffix = format!(".{ext}");
-                if suffix.len() < 30 {
-                    let max_stem = 30 - suffix.len();
-                    let mut boundary = max_stem.min(stem.len());
-                    while boundary > 0 && !stem.is_char_boundary(boundary) {
-                        boundary -= 1;
-                    }
-                    format!("{}{}", &stem[..boundary], suffix)
-                } else {
-                    let mut boundary = 30;
-                    while boundary > 0 && !file_name.is_char_boundary(boundary) {
-                        boundary -= 1;
-                    }
-                    file_name[..boundary].to_string()
-                }
-            } else {
-                let mut boundary = 30;
-                while boundary > 0 && !file_name.is_char_boundary(boundary) {
-                    boundary -= 1;
-                }
-                file_name[..boundary].to_string()
-            }
-        } else {
-            file_name.to_string()
-        };
-        TopicMessage::new_file(
-                seq_id,
-                &safe_file_name,
-                mime_code,
-            ).is_ok_and(|topic| self.emit_ble_clipboard_topic(topic))
-    }
 
     pub(crate) fn send_xiaomi_file(
         self: &Arc<Self>,
@@ -254,12 +114,13 @@ impl Runtime {
             mime_code = crate::services::clipboard::topic_payload::MimeCode::OctetStream;
         }
         let mime_type = mime_code.to_mime_str();
-        let sent = self.publish_clipboard_files(vec![ClipboardFilePublication {
+        let result = self.clipboard.outbound.files(vec![ClipboardFilePublication {
             path: canonical.clone(), file_name: file_name.to_string(), mime_type: mime_type.to_string(),
-        }], Some((file_name, mime_code)));
+        }], Some((file_name, mime_code)), |revision| self.clipboard_publication_allowed(revision));
 
-        if sent {
+        if self.finish_clipboard_publication(result) {
             *self.last_error.lock().unwrap() = None;
+            self.notify_ui_changed();
             return Ok(());
         }
 
@@ -341,10 +202,11 @@ impl Runtime {
             });
         }
 
-        let sent_wlan = self.publish_clipboard_files(items, None);
+        let result = self.clipboard.outbound.files(items, None, |revision| self.clipboard_publication_allowed(revision));
 
-        if sent_wlan {
+        if self.finish_clipboard_publication(result) {
             *self.last_error.lock().unwrap() = None;
+            self.notify_ui_changed();
             return Ok(());
         }
 

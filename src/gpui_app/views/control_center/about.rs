@@ -1,5 +1,6 @@
 //! `关于`分页：客户端版本标识与后台协同服务退出控制。
 
+use crate::gpui_app::components::tokens::{FONT_CAPTION_COMPACT, FONT_LG, FONT_MD, RADIUS_MD};
 use gpui::{
     Context, IntoElement, ParentElement, StatefulInteractiveElement, Styled, StyledImage, div, img,
     px,
@@ -7,7 +8,7 @@ use gpui::{
 
 use super::ControlCenterModal;
 use crate::gpui_app::components::{
-    ButtonSize, ButtonVariant, row_divider_color as comp_row_divider, ui_button, ui_grouped_card,
+    ButtonSize, ButtonVariant, ui_button, ui_grouped_card,
 };
 use crate::gpui_app::store::Confirmable;
 use crate::gpui_app::theme::ThemePalette;
@@ -19,7 +20,6 @@ impl ControlCenterModal {
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let div_col = comp_row_divider(palette);
         let quit_confirming = self.confirm.as_deref() == Some("ctrl_shutdown_daemon");
         let diag_summary = format!(
             "version={} build={} phase={} service_running={} devices={}",
@@ -47,8 +47,6 @@ impl ControlCenterModal {
                         .w_full()
                         .py_3()
                         .min_h(px(56.0))
-                        .border_b_1()
-                        .border_color(div_col)
                         .flex()
                         .items_center()
                         .justify_between()
@@ -65,7 +63,7 @@ impl ControlCenterModal {
                                         .w(px(36.0))
                                         .h(px(36.0))
                                         .flex_shrink_0()
-                                        .rounded(px(8.0))
+                                        .rounded(px(RADIUS_MD))
                                         .object_fit(gpui::ObjectFit::Contain),
                                 )
                                 .child(
@@ -77,7 +75,7 @@ impl ControlCenterModal {
                                         .gap_0p5()
                                         .child(
                                             div()
-                                                .text_size(px(14.5))
+                                                .text_size(px(FONT_LG))
                                                 .font_weight(gpui::FontWeight::BOLD)
                                                 .text_color(palette.text_primary)
                                                 .child("小米互联"),
@@ -85,7 +83,7 @@ impl ControlCenterModal {
                                         .child(
                                             div()
                                                 .truncate()
-                                                .text_size(px(11.5))
+                                                .text_size(px(FONT_CAPTION_COMPACT))
                                                 .text_color(palette.text_muted)
                                                 .child(format!(
                                                     "v{} ({})",
@@ -132,14 +130,14 @@ impl ControlCenterModal {
                                 .gap_0p5()
                                 .child(
                                     div()
-                                        .text_size(px(13.5))
+                                        .text_size(px(FONT_MD))
                                         .text_color(palette.text_primary)
                                         .child("后台协同服务"),
                                 )
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(11.5))
+                                        .text_size(px(FONT_CAPTION_COMPACT))
                                         .text_color(palette.text_muted)
                                         .child(service_sub),
                                 ),

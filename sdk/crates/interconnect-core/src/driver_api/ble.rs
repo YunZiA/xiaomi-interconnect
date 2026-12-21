@@ -1,7 +1,8 @@
 //! 通用 BLE 驱动、独立角色会话及能力快照。
 
-use super::{BleAddress, BoxFuture, GattConnector, GattPeripheralNotifier, GattServiceConfig};
-use crate::ble_proto::XiaomiBleAdvertisement;
+use super::{BleAddress, BleEndpoint, BoxFuture, GattConnector, GattPeripheralNotifier, GattServiceConfig};
+use std::collections::BTreeMap;
+use uuid::Uuid;
 use anyhow::Result;
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -65,15 +66,59 @@ pub enum BleScanMode {
 /// 启动 BLE 扫描观察角色的配置。
 pub struct BleScanConfig {
     pub mode: BleScanMode,
-    /// 解析后的小米 BLE 广播投递目标通道。
-    pub observations: mpsc::Sender<XiaomiBleAdvertisement>,
+    pub filter: BleScanFilter,
+    /// 原生广播立即转换为平台中立字节，不在驱动解释业务身份。
+    pub observations: mpsc::Sender<BleScanObservation>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BleScanFilter {
+    pub manufacturer_ids: Vec<u16>,
+    pub service_uuids: Vec<Uuid>,
+}
+
+impl BleScanFilter {
+    pub fn matches(&self, observation: &BleScanObservation) -> bool {
+        (self.manufacturer_ids.is_empty() && self.service_uuids.is_empty())
+            || self.manufacturer_ids.iter().any(|id| observation.manufacturer_data.contains_key(id))
+            || self.service_uuids.iter().any(|id| observation.service_data.contains_key(id))
+    }
+}
+
+/// 尚未解释的广播观察；endpoint 由本次驱动实例签发，不代表对端已经认证。
+#[derive(Clone, Debug, Default)]
+pub struct BleScanObservation {
+    pub address: BleAddress,
+    pub endpoint: Option<BleEndpoint>,
+    pub rssi: Option<i16>,
+    pub local_name: Option<String>,
+    pub manufacturer_data: BTreeMap<u16, Vec<u8>>,
+    pub service_data: BTreeMap<Uuid, Vec<u8>>,
+}
+
+/// Core 注入的端点候选判定规则。观察证据始终只是候选过滤，连接后仍须独立认证。
+pub trait BlePeerPolicy: Send + Sync {
+    fn has_le_evidence(&self, observation: &BleScanObservation) -> bool;
+    fn has_peer_hint(&self, observation: &BleScanObservation) -> bool;
+    fn same_observed_peer(&self, target: &BleScanObservation, candidate: &BleScanObservation) -> bool;
+    fn gatt_profiles(&self) -> &[GattClientProfile];
+}
+
+/// 上层按优先级提供的 GATT 服务及写入/通知特征组。
+#[derive(Clone, Copy, Debug)]
+pub struct GattClientProfile {
+    pub service_uuid: Uuid,
+    pub write_uuid: Uuid,
+    pub notify_uuid: Uuid,
 }
 
 /// BLE 广播配置；Core 负责生成协议字节，驱动只负责注册原生广播与选择扩展或 legacy 形式。
 #[derive(Clone)]
 pub struct BleAdvConfig {
+    pub manufacturer_id: u16,
     pub manufacturer_data: Vec<u8>,
-    pub fcc0_service_data: Option<Vec<u8>>,
+    pub legacy_service_uuid: Uuid,
+    pub extended_service_data: Option<(Uuid, Vec<u8>)>,
     pub local_name: Option<String>,
 }
 

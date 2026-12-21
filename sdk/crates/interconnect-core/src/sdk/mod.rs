@@ -1,12 +1,24 @@
 //! 供宿主与会话管理层使用的 SDK 契约。
 
 pub mod config;
-pub mod host_adapter;
+pub mod host_adapter {
+    pub use crate::host_api::*;
+}
+pub use crate::domain::{hardware::HardwareDescriptor, service::BusinessServiceInfo, peer::{PeerIdentity, ShortDeviceId}};
+pub use crate::domain::discovery::{DiscoveredDevice, DiscoveryProtocol, TrustState, ConnectionState as DiscoveryConnectionState};
+pub use crate::discovery::mdns::ContinuityDiscovery;
 pub mod identity_provider;
-pub mod context;
-pub mod registry;
+pub use crate::service_contract::{context, registry};
+pub use crate::service_contract::inline::{
+    InlineBusinessHandler, InlineBusinessRegistry, InlineRouteContext, InlineTrustPolicy,
+};
 mod engine;
-mod events;
+mod connection;
+pub use connection::{ConnectionTask, ConnectionId, ConnectionFailure, ConnectionSnapshot, ConnectionTaskState};
+pub use connection::ConnectionTaskState as ConnectionState;
+use crate::errors as error;
+pub use error::{SdkError, SdkErrorCode, SdkResult};
+use crate::events;
 mod routing;
 pub use routing::EngineRoutes;
 pub use engine::{DriverSet, EngineSnapshot, EngineState, InterconnectEngine};
@@ -18,8 +30,12 @@ pub mod topic {
     pub use crate::message_center::*;
 }
 pub use topic::{TopicContext, TopicEnvelope, TopicHandler, TopicKey, TopicRegistry, TopicRouteContext, TopicSequencer};
+pub use crate::domain::topic::TopicAudience;
 pub use registry::{AdvExtensionRecord, ChannelProfile, MediumPolicy, RpcChannel, RpcChannelHandler, RpcWorkerPoll, ServiceRegistry, ServiceSpec, TrustPolicy, ServiceChannelKind, StreamChannelHandler, WlanChannelProfile};
 pub use crate::channel_rpc::{ChannelStreamLiveness, EncryptedChannelStream};
+pub use crate::transport::p2p::{P2pPolicy, P2pPreference};
+pub use crate::netbus::session_registry::RoutePolicy;
+pub use crate::domain::failure::ChannelStreamCancelled;
 
 /// BLE 广播编解码、GATT 客户端与角色会话管理原语。
 pub mod ble {
@@ -34,7 +50,7 @@ pub mod ble {
         BleSessionManager, InteractiveGattGuard,
         BleRoles, RoleResources,
     };
-    pub use crate::ble_proto::ingress::InboundGattPacket;
+    pub use crate::gatt_wire::ingress::InboundGattPacket;
 }
 
 /// 现有协议调用方的线路原语。业务 Handler 收口后逐步缩小暴露范围。
@@ -47,8 +63,13 @@ pub mod protocol {
     pub mod channel_rpc {
         pub use crate::channel_rpc::*;
     }
-    pub use crate::transport::p2p;
-    pub use crate::netbus::{options, peer, session_registry, ble_session, routes};
+    /// Wi-Fi Direct 介质能力及专用业务通道。
+    pub mod p2p {
+        pub use crate::session::p2p::*;
+        pub use crate::transport::p2p::*;
+    }
+    pub use crate::netbus::{options, peer, session_registry, routes};
+    pub use crate::session::ble_business as ble_session;
     pub use crate::networking::{property, registry, PropertyValue};
     pub use crate::wire::{adv_crypto, kcp, netbus_frame, trans_packet, sync_frame, logical_channel};
     pub mod auth {
@@ -64,7 +85,7 @@ pub mod protocol {
 
 /// 与宿主共用的基础设施，不包含应用路径或凭据策略。
 pub mod util {
-    pub use crate::util::{async_rt, atomic_file, clock, framed_io};
+    pub use crate::util::{async_rt, atomic_file, clock, framed_io, lock_policy};
     #[cfg(feature = "account-enrol")]
     pub use crate::util::tls;
 }

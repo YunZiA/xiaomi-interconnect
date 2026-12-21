@@ -6,6 +6,7 @@
 pub const XIAOMI_ACCOUNT_SID: &str = "miconnect";
 
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "account-enrol")]
 use sha1::{Digest, Sha1};
 
 #[cfg(feature = "account-enrol")]
@@ -27,6 +28,7 @@ pub struct ServiceToken {
 
 
 /// clientSign 计算: Base64(SHA1("nonce=$nonce&$ssecurity"))
+#[cfg(feature = "account-enrol")]
 pub fn client_sign(nonce: &str, ssecurity: &str) -> String {
     let input = format!("nonce={nonce}&{ssecurity}");
     let digest = Sha1::digest(input.as_bytes());

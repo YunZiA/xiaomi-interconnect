@@ -76,14 +76,22 @@ impl EngineInner {
                     if let Some(alive) = &alive {
                         alive.store(false, Ordering::Release);
                     }
+                    let error = crate::sdk::SdkError::at(crate::sdk::SdkErrorCode::ServiceUnavailable, error);
+                    lease_id.failed(None, error.to_string());
                     inner.events.publish(EngineEvent::ChannelError {
                         service_name,
                         channel_id,
+                        code: error.code(),
                         detail: error.to_string(),
                     });
                     return;
                 }
             };
+            if stop.is_stopped() || !rpc.is_open()
+                || alive.as_ref().is_some_and(|alive| !alive.load(Ordering::Acquire)) || !route.mark_established() {
+                rpc.close(CloseReason::LocalClosed);
+                return;
+            }
             inner.events.publish(EngineEvent::ChannelOpened {
                 peer: peer.clone(),
                 service_name: service_name.clone(),
@@ -106,6 +114,7 @@ impl EngineInner {
                             .is_none_or(|alive| alive.load(Ordering::Acquire))
                 },
                 |payload| rpc.on_message(payload),
+                |payload, submitted| rpc.on_send_result(payload, submitted),
                 || worker_poll.as_mut().map_or_else(|| Ok(Vec::new()), |poll| poll()),
             );
             let peer_closed = alive
@@ -120,9 +129,12 @@ impl EngineInner {
             } else if !rpc.is_open() {
                 CloseReason::LocalClosed
             } else if let Err(error) = outcome {
+                let error = crate::sdk::SdkError::at(crate::sdk::SdkErrorCode::Transport, error);
+                lease_id.failed(None, error.to_string());
                 inner.events.publish(EngineEvent::ChannelError {
                     service_name: service_name.clone(),
                     channel_id,
+                    code: error.code(),
                     detail: error.to_string(),
                 });
                 CloseReason::TransportError

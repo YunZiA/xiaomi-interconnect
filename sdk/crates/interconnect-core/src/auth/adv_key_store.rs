@@ -20,9 +20,9 @@ use crate::{
         cert_enrol::DeviceIdentity,
         x509::{VerifiedXiaomiPeer, XiaomiCertificateSubject},
     },
-    wire::sync_frame::ADV_KEY_LEN,
 };
 
+pub const ADV_KEY_LEN: usize = 32;
 const STORE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

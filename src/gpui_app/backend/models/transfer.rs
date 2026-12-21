@@ -1,6 +1,7 @@
 //! 互传任务进度与本地文件路径。
 
 use super::*;
+use crate::services::file_transfer::engine::TransferPhase;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MiShareTransferView {
@@ -9,6 +10,7 @@ pub struct MiShareTransferView {
     pub total_bytes: u64,
     pub transferred_bytes: u64,
     pub is_complete: bool,
+    pub phase: TransferPhase,
     /// 传输失败（记录保留，供用户查看原因或删除）。
     pub failed: bool,
     pub error_message: String,
@@ -23,19 +25,24 @@ pub struct MiShareTransferView {
     pub icon_path: SharedString,
 }
 
-pub(super) fn format_local_transfer_time(timestamp_ms: i64) -> String {
-    if timestamp_ms <= 0 {
+/// 将 Unix 时间戳（兼容秒/毫秒/微秒/纳秒）格式化为本地时间文本；无效或非真实纪元值返回空串。
+pub(crate) fn format_local_transfer_time(timestamp_ms: i64) -> String {
+    use chrono::Datelike;
+    let Some(norm_ms) = crate::services::notify_trans::normalize_wire_timestamp_ms(timestamp_ms)
+    else {
         return String::new();
-    }
-    let Some(dt) = chrono::DateTime::from_timestamp_millis(timestamp_ms) else {
+    };
+    let Some(dt) = chrono::DateTime::from_timestamp_millis(norm_ms) else {
         return String::new();
     };
     let local_dt: chrono::DateTime<chrono::Local> = chrono::DateTime::from(dt);
     let now: chrono::DateTime<chrono::Local> = chrono::Local::now();
     if local_dt.date_naive() == now.date_naive() {
         local_dt.format("%H:%M").to_string()
-    } else {
+    } else if local_dt.year() == now.year() {
         local_dt.format("%m-%d %H:%M").to_string()
+    } else {
+        local_dt.format("%Y-%m-%d %H:%M").to_string()
     }
 }
 
@@ -74,6 +81,7 @@ impl MiShareTransferView {
             total_bytes,
             transferred_bytes,
             is_complete,
+            phase: if is_complete { TransferPhase::Completed } else if failed { TransferPhase::Failed } else { TransferPhase::Connecting },
             failed,
             error_message,
             start_time_ms,
@@ -98,7 +106,7 @@ impl MiShareTransferView {
             1
         };
         let transferred_bytes = progress.transferred_bytes.max(0) as u64;
-        Self::build(
+        let mut view = Self::build(
             progress.transfer_id.clone(),
             &progress.file_name,
             Some(progress.local_path.as_str()),
@@ -112,7 +120,9 @@ impl MiShareTransferView {
             is_inbound,
             &progress.peer_device_name,
             progress.transport_channel.clone(),
-        )
+        );
+        view.phase = progress.phase;
+        view
     }
 
     #[cfg(test)]
@@ -177,6 +187,19 @@ impl MiShareTransferView {
         }
     }
 
+    pub fn phase_label(&self) -> &'static str {
+        match self.phase {
+            TransferPhase::Connecting => "正在连接",
+            TransferPhase::AwaitingAcceptance => "等待接收确认",
+            TransferPhase::Transferring => "正在传输",
+            TransferPhase::AwaitingConfirmation => "等待完成确认",
+            TransferPhase::Completed => "已完成",
+            TransferPhase::Failed => "传输失败",
+            TransferPhase::Cancelled => "已取消",
+            TransferPhase::OutcomeUnknown => "远端结果未知",
+        }
+    }
+
     /// 传输速度文案（如 `8.4 MB/s`）；没有有效采样时返回空串。
     pub fn format_speed(bytes_per_second: u64) -> String {
         if bytes_per_second == 0 {
@@ -188,5 +211,30 @@ impl MiShareTransferView {
 
     pub fn format_bytes(bytes: u64) -> String {
         format_bytes(bytes)
+    }
+}
+
+#[cfg(test)]
+mod timestamp_format_tests {
+    use super::format_local_transfer_time;
+    use chrono::TimeZone;
+
+    #[test]
+    fn formats_millisecond_microsecond_and_cross_year_timestamps() {
+        assert_eq!(format_local_transfer_time(0), "");
+        assert_eq!(format_local_transfer_time(-5), "");
+        assert_eq!(format_local_transfer_time(1_209_600_000), "");
+
+        let old_dt = chrono::Local
+            .with_ymd_and_hms(2024, 3, 15, 9, 5, 0)
+            .single()
+            .unwrap();
+        let old_ms = old_dt.timestamp_millis();
+        assert_eq!(format_local_transfer_time(old_ms), "2024-03-15 09:05");
+        // 微秒输入应先归一化后再格式化为相同结果。
+        assert_eq!(
+            format_local_transfer_time(old_ms * 1_000),
+            "2024-03-15 09:05"
+        );
     }
 }

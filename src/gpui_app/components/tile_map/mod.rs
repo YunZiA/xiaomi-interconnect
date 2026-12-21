@@ -7,6 +7,7 @@
 
 pub mod projection;
 
+use crate::gpui_app::components::tokens::{FONT_BODY_LG, FONT_CAPTION, FONT_CAPTION_COMPACT, RADIUS_CARD_SM, RADIUS_CONTROL, RADIUS_XS};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -572,7 +573,7 @@ impl TileMap {
                                                 div()
                                                     .max_w(px(144.0))
                                                     .truncate()
-                                                    .text_size(px(12.0))
+                                                    .text_size(px(FONT_CAPTION))
                                                     .font_weight(if is_selected {
                                                         gpui::FontWeight::BOLD
                                                     } else {
@@ -613,7 +614,7 @@ impl TileMap {
             .child(
                 div()
                     .p_1()
-                    .rounded(px(10.0))
+                    .rounded(px(RADIUS_CARD_SM))
                     .bg(panel_bg)
                     .border_1()
                     .border_color(palette.border)
@@ -650,7 +651,7 @@ impl TileMap {
             .child(
                 div()
                     .p_1()
-                    .rounded(px(10.0))
+                    .rounded(px(RADIUS_CARD_SM))
                     .bg(panel_bg)
                     .border_1()
                     .border_color(palette.border)
@@ -670,13 +671,13 @@ impl TileMap {
                                 .id("map-focus-selected-btn")
                                 .h(px(26.0))
                                 .px_2p5()
-                                .rounded(px(7.0))
+                                .rounded(px(RADIUS_CONTROL))
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(palette.surface_hover))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_size(px(12.0))
+                                .text_size(px(FONT_CAPTION))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(palette.accent)
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -696,7 +697,7 @@ impl TileMap {
                     .child(
                         div()
                             .px_1p5()
-                            .text_size(px(11.5))
+                            .text_size(px(FONT_CAPTION_COMPACT))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(palette.text_secondary)
                             .child(zoom_label),
@@ -724,7 +725,7 @@ impl TileMap {
             .id(id)
             .h(px(26.0))
             .px_2p5()
-            .rounded(px(7.0))
+            .rounded(px(RADIUS_CONTROL))
             .bg(if active {
                 palette.accent_solid
             } else {
@@ -735,7 +736,7 @@ impl TileMap {
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(12.0))
+            .text_size(px(FONT_CAPTION))
             .font_weight(if active {
                 gpui::FontWeight::SEMIBOLD
             } else {
@@ -760,13 +761,13 @@ impl TileMap {
             .id(id)
             .w(px(26.0))
             .h(px(26.0))
-            .rounded(px(7.0))
+            .rounded(px(RADIUS_CONTROL))
             .cursor_pointer()
             .hover(move |s| s.bg(palette.surface_hover))
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(14.0))
+            .text_size(px(FONT_BODY_LG))
             .font_weight(gpui::FontWeight::BOLD)
             .text_color(palette.text_primary)
             .on_click(on_click)
@@ -861,7 +862,7 @@ impl Render for TileMap {
                                 .bg(pill_bg)
                                 .border_1()
                                 .border_color(palette.border)
-                                .text_size(px(12.0))
+                                .text_size(px(FONT_CAPTION))
                                 .text_color(palette.text_secondary)
                                 .child(hint),
                         ),
@@ -877,7 +878,7 @@ impl Render for TileMap {
                     .right(px(10.0))
                     .px_1p5()
                     .py_0p5()
-                    .rounded(px(4.0))
+                    .rounded(px(RADIUS_XS))
                     .bg(attribution_bg)
                     .text_size(px(10.0))
                     .text_color(palette.text_muted)

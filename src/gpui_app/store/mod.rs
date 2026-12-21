@@ -6,7 +6,7 @@ mod runtime_store;
 
 pub(crate) use cloud_store::CloudStore;
 pub(crate) use feedback::{ConfirmGuard, Confirmable, FeedbackBus};
-pub(crate) use runtime_store::RuntimeStore;
+pub(crate) use runtime_store::{RuntimeStore, SnapshotCommand};
 
 use crate::gpui_app::backend::{AppSnapshot, CloudSnapshot, DaemonClient};
 use gpui::{App, AppContext, ClipboardItem, Context, Entity};
@@ -21,13 +21,12 @@ pub(crate) struct ViewServices {
 }
 
 impl ViewServices {
-    pub(crate) fn new<T: 'static>(cx: &mut Context<T>) -> Self {
-        let client = DaemonClient::new();
+    pub(crate) fn new<T: 'static>(client: DaemonClient, cx: &mut Context<T>) -> Self {
         let initial = client.fetch_snapshot();
         let services = Self::with_snapshot(client, initial, cx);
         services
             .runtime
-            .update(cx, |store, cx| store.start_polling(cx));
+            .update(cx, |store, cx| store.start_observing(cx));
         services
     }
 
@@ -63,8 +62,11 @@ impl ViewServices {
     pub(crate) fn cloud_session(&self, cx: &App) -> DaemonClient {
         self.cloud.read(cx).session(cx)
     }
-    pub(crate) fn replace_snapshot<T: 'static>(&self, snap: AppSnapshot, cx: &mut Context<T>) {
-        self.runtime.update(cx, |store, cx| store.replace(snap, cx));
+    pub(crate) fn begin_snapshot_command<T: 'static>(&self, cx: &mut Context<T>) -> SnapshotCommand {
+        self.runtime.update(cx, |store, _| store.begin_command())
+    }
+    pub(crate) fn replace_snapshot<T: 'static>(&self, command: &SnapshotCommand, snap: AppSnapshot, cx: &mut Context<T>) {
+        self.runtime.update(cx, |store, cx| store.finish_command(command, snap, cx));
     }
     pub(crate) fn update_snapshot<T: 'static, R>(
         &self,
@@ -84,8 +86,7 @@ impl ViewServices {
             .update(cx, |store, cx| store.mutate(update, persist, cx))
     }
     pub(crate) fn persist_cloud<T: 'static>(&self, cx: &mut Context<T>) {
-        self.cloud
-            .update(cx, |store, cx| store.mutate(|_| (), true, cx));
+        self.cloud.update(cx, |store, cx| store.persist(cx));
     }
     pub(crate) fn sync_cloud_all<T: 'static>(&self, cx: &mut Context<T>) {
         self.cloud.update(cx, |store, cx| store.sync_all(cx));
@@ -140,7 +141,7 @@ pub(crate) mod test_support {
                 std::env::temp_dir().join(format!("gpui-store-test-{}", uuid::Uuid::new_v4()));
             let runtime = crate::runtime::Runtime::open(&directory).expect("打开测试 Runtime");
             Self {
-                client: DaemonClient::from_test_runtime(runtime),
+                client: DaemonClient::new(runtime),
                 directory,
             }
         }

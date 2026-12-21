@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="123" height="249" viewBox="-0.5 -0.5 41 83">
+  <defs>
+    <linearGradient id="rim" x2="1" y2=".08">
+      <stop stop-color="#666d74"/><stop offset=".1" stop-color="#caced3"/>
+      <stop offset=".4" stop-color="#8c9299"/><stop offset=".8" stop-color="#e8edf2"/><stop offset="1" stop-color="#707680"/>
+    </linearGradient>
+    <linearGradient id="air" x1=".2" y1="-.25" x2=".62" y2="1">
+      <stop stop-color="#729df0"/><stop offset=".43" stop-color="#b1daff"/>
+      <stop offset=".71" stop-color="#d8eaff"/><stop offset="1" stop-color="#ffebd6"/>
+    </linearGradient>
+    <linearGradient id="ice" x1=".2" y1="0" x2=".65" y2=".9">
+      <stop stop-color="#eddffa"/><stop offset=".56" stop-color="#c7e9ff"/><stop offset="1" stop-color="#8ebdff"/>
+    </linearGradient>
+    <linearGradient id="pearl" x1="0" y1=".32" x2=".96" y2=".71">
+      <stop stop-color="#f8f5ff"/><stop offset=".38" stop-color="#c8dfff"/>
+      <stop offset=".62" stop-color="#a9d2f9"/><stop offset="1" stop-color="#6095eb"/>
+    </linearGradient>
+    <linearGradient id="water" x1=".58" y1="0" x2=".21" y2=".98">
+      <stop stop-color="#8aadf9"/><stop offset=".5" stop-color="#6299ef"/><stop offset="1" stop-color="#acdeff"/>
+    </linearGradient>
+    <clipPath id="screen"><rect x="1.5" y="1.5" width="37" height="79" rx="7"/></clipPath>
+  </defs>
+  <rect width="40" height="82" rx="8.5" fill="#13161b" stroke="url(#rim)" stroke-width="1.25"/>
+  <g clip-path="url(#screen)">
+    <rect width="40" height="82" fill="url(#air)"/>
+    <path d="M-5 58Q15 3 46 1l-1 90H-4" fill="url(#ice)"/>
+    <path d="M0 82C13 35 35 47 40 0v82" fill="url(#pearl)"/>
+    <path d="M0 64c24-24 31 6 43-5v26H0" fill="url(#air)"/>
+    <path d="M-1 82C32 71 28 40 44 35v48" fill="url(#water)"/>
+    <circle cx="20" cy="4.2" r="1.13" fill="#15171a"/>
+  </g>
+</svg>

@@ -13,7 +13,9 @@ impl TopicHandler for NotificationTopicHandler {
         }
         let peer = ctx.route.peer.short_id.to_string();
         for reply in self.0.handle_named_topic_packets(&peer, &payload.extend_data) {
-            ctx.reply(Vec::new(), reply)?;
+            let subscription = super::MessageEntity::decode(&reply).is_ok_and(|entity| entity.method_name == super::constants::METHOD_SUB);
+            let receipt = ctx.reply_tracked(Vec::new(), reply)?;
+            if subscription { self.0.track_subscription(&peer, receipt); }
         }
         Ok(())
     }

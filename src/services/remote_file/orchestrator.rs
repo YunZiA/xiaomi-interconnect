@@ -1,6 +1,6 @@
 //! 远程文件双通道（`DistributedFile` 控制面与 `DistributedFileServer` 数据面）的共享线路编排。
 //!
-//! 入站（手机连电脑）与出站（电脑连手机）两种 KCP 会话共用本模块的建连状态机，
+//! 原生 SDK 通道租约状态驱动本模块的建连状态机，
 //! 确保建连顺序严格为：先打开 `com.milink.service:DistributedFile` 唤醒手机服务端并完成逻辑确认，
 //! 再打开 `com.milink.service:DistributedFileServer`。协商后的业务处理由注册表交给服务适配器。
 
@@ -10,10 +10,7 @@ use super::{
     RemoteFileService, DISTRIBUTED_FILE_DATA_SERVICE_NAME, DISTRIBUTED_FILE_FULL_SERVICE_NAME,
 };
 use crate::continuity::netbus::peer::canonical_peer_key;
-use crate::continuity::session::client_handlers::ClientChannelHandlers;
-use crate::continuity::session::route_orchestration::{
-    RouteOpenAction, RouteOrchestrator, RoutePeerContext,
-};
+use crate::continuity::session::route_orchestration::RouteOpenAction;
 use crate::continuity::session::shared_routes::{
     SHARED_SAME_ACCOUNT_TRUST_LEVEL, SHARED_TRUST_SHARED_LEVEL,
 };
@@ -61,11 +58,10 @@ struct ScheduledRouteAction {
     action: RouteOpenAction,
 }
 
-/// 管理单个 KCP 物理会话上远程文件控制/数据双通道的顺序建连与有限重试。
+/// 管理同一已认证对端的远程文件控制/数据双通道的顺序建连与有限重试。
 #[derive(Default)]
 pub(crate) struct RemoteFileRouteOrchestrator {
     service: Option<Arc<RemoteFileService>>,
-    handlers: ClientChannelHandlers,
     pending: Vec<ScheduledRouteAction>,
     control_retries_left: u8,
     data_retries_left: u8,
@@ -84,20 +80,16 @@ impl RemoteFileRouteOrchestrator {
         !self.pending.is_empty()
     }
 
-    pub(crate) fn with_handlers(handlers: ClientChannelHandlers) -> Self {
-        Self {
-            handlers,
-            ..Self::default()
-        }
+    pub(crate) fn interrupt(&mut self, peer: &str, detail: &str) {
+        self.pending.clear();
+        self.last_reported_error = Some(detail.into());
+        if let Some(service) = &self.service { service.record_channel_error(peer, detail); }
     }
 
-    pub(crate) fn with_service(
-        service: Arc<RemoteFileService>,
-        handlers: ClientChannelHandlers,
-    ) -> Self {
+    pub(crate) fn with_service(service: Arc<RemoteFileService>) -> Self {
         Self {
             service: Some(service),
-            ..Self::with_handlers(handlers)
+            ..Self::default()
         }
     }
 
@@ -163,6 +155,10 @@ impl RemoteFileRouteOrchestrator {
             return;
         }
         let is_control = is_distributed_file_control_service(service_name);
+        if is_control {
+            self.data_requested = false;
+            self.pending.retain(|action| !is_distributed_file_data_service(&action.action.service_name));
+        }
 
         // 52019 表示对端期待 TRUST_SHARED (0x28)，立即切换一次信任级别重试。
         if status == Some(STATUS_CHANNEL_MISMATCH_TRUST_LEVEL)
@@ -241,59 +237,10 @@ impl RemoteFileRouteOrchestrator {
         if let Some(service) = &self.service {
             service.record_channel_error(&device_id, detail.clone());
         }
-        self.handlers
-            .report_open_error(service_name, &device_id, &detail);
-    }
-}
-
-impl RouteOrchestrator for RemoteFileRouteOrchestrator {
-    fn manages_service(&self, service: &str) -> bool {
-        is_distributed_file_service(service)
-    }
-
-    fn observe_local_device(&mut self, local_device_id: &str) {
-        if let Some(service) = &self.service {
-            service.set_local_device_id(local_device_id);
-        }
-    }
-
-    fn observe_peer(&mut self, peer: RoutePeerContext<'_>) {
-        self.observe_local_device(peer.local_device_id);
-        if let Some(service) = &self.service {
-            service.register_peer(peer.peer_id, peer.peer_name, peer.endpoint);
-        }
-    }
-
-    fn request_plan(&mut self, plan_id: &str, peer: RoutePeerContext<'_>) -> bool {
-        if plan_id != ROUTE_PLAN_ID {
-            return false;
-        }
-        let peer_id = peer.peer_id;
-        self.observe_peer(peer);
-        if let Some(service) = &self.service {
-            service.mark_connecting(peer_id);
-        }
-        self.request_connect_at(peer_id, Instant::now());
-        true
-    }
-
-    fn on_route_confirmed(&mut self, service: &str, peer: &str, trust_level: u32) {
-        self.on_route_confirmed_at(service, peer, trust_level, Instant::now());
-    }
-
-    fn on_route_failed(
-        &mut self,
-        service: &str,
-        peer: &str,
-        trust_level: u32,
-        status: Option<u32>,
-        reason: &str,
-    ) {
-        self.on_route_failed_at(service, peer, trust_level, status, reason, Instant::now());
     }
 
     /// 取出当前时刻已到期的通道动作。
-    fn take_due_actions(&mut self, now: Instant) -> Vec<RouteOpenAction> {
+    pub(crate) fn take_due_actions(&mut self, now: Instant) -> Vec<RouteOpenAction> {
         let mut due = Vec::new();
         let mut remaining = Vec::new();
         for item in self.pending.drain(..) {
@@ -311,6 +258,26 @@ impl RouteOrchestrator for RemoteFileRouteOrchestrator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_control_discards_dependent_data_route_and_retry_reschedules_it() {
+        let mut orch = RemoteFileRouteOrchestrator::default();
+        let now = Instant::now();
+        let peer = "ABCDEF01";
+        orch.request_connect_at(peer, now);
+        let control = orch.take_due_actions(now).pop().unwrap();
+        orch.on_route_confirmed_at(&control.service_name, peer, control.trust_level, now);
+        orch.on_route_failed_at(&control.service_name, peer, control.trust_level,
+            Some(STATUS_CHANNEL_MISMATCH_TRUST_LEVEL), "模拟协商撤销", now);
+        let actions = orch.take_due_actions(now);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].service_name, DISTRIBUTED_FILE_FULL_SERVICE_NAME);
+        orch.on_route_confirmed_at(&actions[0].service_name, peer, actions[0].trust_level, now);
+        assert_eq!(orch.take_due_actions(now)[0].service_name, DISTRIBUTED_FILE_DATA_SERVICE_NAME);
+        orch.interrupt(peer, "模拟断连");
+        assert!(orch.has_terminal_error());
+        assert!(orch.take_due_actions(now + Duration::from_secs(100)).is_empty());
+    }
 
     #[test]
     fn orchestrator_opens_control_first_then_data_after_confirmation() {
@@ -345,45 +312,31 @@ mod tests {
     }
 
     #[test]
-    fn registered_plan_factory_rejects_unknown_intents_and_isolates_scheduled_routes() {
-        use crate::continuity::session::route_orchestration::RouteOrchestratorFactory;
+    fn independent_planners_isolate_scheduled_routes_and_duplicate_confirmation() {
         let root =
             std::env::temp_dir().join(format!("route-plan-fixture-{}", uuid::Uuid::new_v4()));
         let service = Arc::new(RemoteFileService::new("fixture-local", &root));
-        let factory: RouteOrchestratorFactory = Arc::new(move || {
-            Box::new(RemoteFileRouteOrchestrator::with_service(
-                service.clone(),
-                Default::default(),
-            ))
-        });
-        let peer = || RoutePeerContext {
-            local_device_id: "fixture-local",
-            peer_id: "F1F2F3F4",
-            peer_name: "fixture",
-            endpoint: "127.0.0.1",
-        };
-        let mut first = factory();
-        let mut other = factory();
-        assert!(!first.request_plan("unregistered-plan", peer()));
-        assert!(first.take_due_actions(Instant::now()).is_empty());
-        assert!(first.request_plan(ROUTE_PLAN_ID, peer()));
-        let action = first.take_due_actions(Instant::now()).pop().unwrap();
+        let mut first = RemoteFileRouteOrchestrator::with_service(service.clone());
+        let mut other = RemoteFileRouteOrchestrator::with_service(service);
+        let now = Instant::now();
+
+        assert!(first.take_due_actions(now).is_empty());
+        first.request_connect_at("F1F2F3F4", now);
+        let action = first.take_due_actions(now).pop().unwrap();
         assert_eq!(action.service_name, DISTRIBUTED_FILE_FULL_SERVICE_NAME);
         assert_eq!(action.trust_level, SHARED_SAME_ACCOUNT_TRUST_LEVEL);
         assert!(action.initial_payload.is_empty());
-        assert!(other.take_due_actions(Instant::now()).is_empty());
-        first.on_route_confirmed(&action.service_name, &action.device_id, action.trust_level);
-        let data = first.take_due_actions(Instant::now()).pop().unwrap();
+        assert!(other.take_due_actions(now).is_empty());
+        first.on_route_confirmed_at(&action.service_name, &action.device_id, action.trust_level, now);
+        let data = first.take_due_actions(now).pop().unwrap();
         assert_eq!(data.service_name, DISTRIBUTED_FILE_DATA_SERVICE_NAME);
         assert_eq!(data.device_id, action.device_id);
         assert_eq!(data.trust_level, action.trust_level);
-        first.on_route_confirmed(&action.service_name, &action.device_id, action.trust_level);
-        assert!(first.take_due_actions(Instant::now()).is_empty());
-        assert!(other.take_due_actions(Instant::now()).is_empty());
-        assert!(!other.manages_service("fixture.other"));
+        first.on_route_confirmed_at(&action.service_name, &action.device_id, action.trust_level, now);
+        assert!(first.take_due_actions(now).is_empty());
+        assert!(other.take_due_actions(now).is_empty());
         drop(first);
         drop(other);
-        drop(factory);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -523,30 +476,17 @@ mod tests {
 
     #[test]
     fn final_route_error_is_delivered_only_to_registered_instance() {
-        use crate::continuity::session::client_handlers::{ClientChannel, ClientChannelHandler};
-        use std::sync::{Arc, Mutex};
-
-        struct ErrorHandler(Arc<Mutex<Vec<String>>>);
-        impl ClientChannelHandler for ErrorHandler {
-            fn priority(&self) -> u8 {
-                1
-            }
-            fn accepts(&self, _: &str, _: &[u8], _: bool) -> bool {
-                false
-            }
-            fn run(&self, _: ClientChannel<'_>) {}
-            fn report_open_error(&self, service: &str, peer: &str, detail: &str) {
-                assert_eq!(service, DISTRIBUTED_FILE_FULL_SERVICE_NAME);
-                assert_eq!(peer, "A1B2C3D4");
-                self.0.lock().unwrap().push(detail.to_string());
-            }
-        }
-
-        let errors = Arc::new(Mutex::new(Vec::new()));
-        let mut handlers = ClientChannelHandlers::default();
-        handlers.register(ErrorHandler(errors.clone()));
-        let mut orch = RemoteFileRouteOrchestrator::with_handlers(handlers);
-        let mut other = RemoteFileRouteOrchestrator::default();
+        let root =
+            std::env::temp_dir().join(format!("route-error-fixture-{}", uuid::Uuid::new_v4()));
+        let first = Arc::new(RemoteFileService::new("fixture-local", &root.join("first")));
+        let second = Arc::new(RemoteFileService::new("fixture-local", &root.join("second")));
+        let mut orch = RemoteFileRouteOrchestrator::with_service(first.clone());
+        let mut other = RemoteFileRouteOrchestrator::with_service(second.clone());
+        let last_error = |service: &RemoteFileService| {
+            service.device_states().into_iter()
+                .find(|state| state.device_id == "A1B2C3D4")
+                .and_then(|state| state.last_error)
+        };
         let now = Instant::now();
         orch.request_connect_at("a1b2c3d4", now);
         other.request_connect_at("a1b2c3d4", now);
@@ -561,7 +501,7 @@ mod tests {
                 now,
             );
         }
-        assert!(errors.lock().unwrap().is_empty());
+        assert!(last_error(&first).is_none());
 
         for _ in 0..3 {
             other.on_route_failed_at(
@@ -573,7 +513,7 @@ mod tests {
                 now,
             );
         }
-        assert!(errors.lock().unwrap().is_empty());
+        assert!(last_error(&first).is_none());
 
         orch.on_route_failed_at(
             DISTRIBUTED_FILE_FULL_SERVICE_NAME,
@@ -583,7 +523,8 @@ mod tests {
             "terminal",
             now,
         );
-        assert_eq!(errors.lock().unwrap().len(), 1);
-        assert!(errors.lock().unwrap()[0].contains("terminal"));
+        assert!(last_error(&first).is_some_and(|error| error.contains("terminal")));
+        assert!(last_error(&second).is_some_and(|error| error.contains("different instance")));
+        let _ = std::fs::remove_dir_all(root);
     }
 }

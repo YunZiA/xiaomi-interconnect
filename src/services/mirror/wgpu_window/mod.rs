@@ -25,38 +25,11 @@ use input::MirrorInputHandler;
 use linux::run_platform_wgpu_window;
 use mailbox::LatestFrameMailbox;
 
-/// 当前处于打开状态的投屏子窗口所属设备 IP 集合；投屏会话生命周期严格跟随子窗口。
-static ACTIVE_MIRROR_WINDOW_IPS: std::sync::LazyLock<
-    std::sync::RwLock<std::collections::HashSet<String>>,
-> = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashSet::new()));
-
-fn register_mirror_window_open(source_ip: &str) {
-    let trimmed = source_ip.trim();
-    if !trimmed.is_empty() {
-        ACTIVE_MIRROR_WINDOW_IPS
-            .write()
-            .unwrap()
-            .insert(trimmed.to_string());
-    }
-}
-
 /// 当投屏子窗口关闭时立即终止对应设备的 RTSP 接收线程、下发 `DESTROY_SCREEN` 并清理会话状态。
-pub(crate) fn notify_mirror_window_closed(context: &MirrorSessionContext, source_ip: &str) {
+pub(crate) fn notify_mirror_window_closed(context: &MirrorSessionContext, source_ip: &str, stop: &Arc<AtomicBool>) {
     let trimmed = source_ip.trim();
-    if !trimmed.is_empty() {
-        ACTIVE_MIRROR_WINDOW_IPS.write().unwrap().remove(trimmed);
-    }
-    session_control::close_session(context, trimmed);
-}
-
-/// 返回当前所有打开了投屏子窗口的设备 IP 列表。
-pub fn active_mirror_window_ips() -> Vec<String> {
-    ACTIVE_MIRROR_WINDOW_IPS
-        .read()
-        .unwrap()
-        .iter()
-        .cloned()
-        .collect()
+    context.unregister_window(trimmed, stop);
+    session_control::close_session(context, trimmed, stop);
 }
 
 pub struct MirrorWgpuWindowHandle {

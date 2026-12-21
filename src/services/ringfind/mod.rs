@@ -8,6 +8,6 @@ pub mod packet;
 pub mod service;
 
 pub(crate) mod ble_gatt;
-pub(crate) mod channel_adapter;
 #[cfg(test)]
 mod wire_tests;
+pub(crate) mod remote_state;

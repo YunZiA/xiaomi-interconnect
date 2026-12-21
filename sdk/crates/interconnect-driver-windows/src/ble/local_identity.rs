@@ -27,6 +27,7 @@ impl LocalBluetoothIdentity {
 fn windows_address() -> Option<String> {
     use windows::Devices::Bluetooth::BluetoothAdapter;
     crate::com::ensure_com_initialized();
+    // 宿主诊断接口仍是同步的，按实例缓存减少原生调用频率；异步适配器探测走 winrt::default_adapter。
     let adapter = BluetoothAdapter::GetDefaultAsync().ok()?.join().ok()?;
     let address = adapter.BluetoothAddress().ok()?;
     if address == 0 {

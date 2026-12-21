@@ -6,7 +6,7 @@ use super::{
     PayloadModule, TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
 };
 use crate::{
-    sdk::PeerMetadata,
+    domain::metadata::PeerMetadata,
     wire::sync_frame::{
         build_adv_key_reply, build_adv_key_sync, build_device_info_reply, build_device_info_sync,
         parse_adv_key_exchange, parse_change_notify, parse_device_info_exchange,

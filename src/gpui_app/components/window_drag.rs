@@ -1,3 +1,4 @@
+use crate::gpui_app::components::tokens::{RADIUS_CONTROL};
 use gpui::{
     Div, InteractiveElement, MouseButton, ParentElement, Stateful, StatefulInteractiveElement,
     Styled, div, img, prelude::*, px,
@@ -75,7 +76,7 @@ pub fn ui_window_controls(id_prefix: &'static str, palette: ThemePalette) -> Div
                 .id((id_prefix, 1usize))
                 .w(px(26.0))
                 .h(px(26.0))
-                .rounded(px(7.0))
+                .rounded(px(RADIUS_CONTROL))
                 .bg(win_btn_bg)
                 .cursor_pointer()
                 .hover(move |s| s.bg(win_btn_hover))
@@ -98,7 +99,7 @@ pub fn ui_window_controls(id_prefix: &'static str, palette: ThemePalette) -> Div
                 .id((id_prefix, 2usize))
                 .w(px(26.0))
                 .h(px(26.0))
-                .rounded(px(7.0))
+                .rounded(px(RADIUS_CONTROL))
                 .bg(win_btn_bg)
                 .cursor_pointer()
                 .hover(move |s| s.bg(win_btn_hover))
@@ -121,7 +122,7 @@ pub fn ui_window_controls(id_prefix: &'static str, palette: ThemePalette) -> Div
                 .id((id_prefix, 3usize))
                 .w(px(26.0))
                 .h(px(26.0))
-                .rounded(px(7.0))
+                .rounded(px(RADIUS_CONTROL))
                 .bg(win_btn_bg)
                 .cursor_pointer()
                 .hover(move |s| s.bg(win_btn_hover))

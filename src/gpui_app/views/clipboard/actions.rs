@@ -40,16 +40,17 @@ impl ClipboardView {
         });
         cx.notify();
         let client = self.client.clone();
+        let command = self.begin_snapshot_command(cx);
         cx.spawn(async move |this, cx| {
-            let snap = cx
+            let (result, snap) = cx
                 .background_executor()
                 .spawn(async move {
-                    let _ = client.toggle_favorite(id);
-                    client.fetch_snapshot()
+                    (client.toggle_favorite(id), client.fetch_snapshot())
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.replace_snapshot(snap, cx);
+                this.replace_snapshot(&command, snap, cx);
+                if let Err(error) = result { this.show_toast(format!("更新收藏失败：{error}"), cx); }
                 cx.notify();
             });
         })
@@ -66,17 +67,20 @@ impl ClipboardView {
         }
         cx.notify();
         let client = self.client.clone();
+        let command = self.begin_snapshot_command(cx);
         cx.spawn(async move |this, cx| {
-            let snap = cx
+            let (result, snap) = cx
                 .background_executor()
                 .spawn(async move {
-                    let _ = client.delete_record(id);
-                    client.fetch_snapshot()
+                    (client.delete_record(id), client.fetch_snapshot())
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.replace_snapshot(snap, cx);
-                this.show_toast("已删除记录", cx);
+                this.replace_snapshot(&command, snap, cx);
+                match result {
+                    Ok(()) => this.show_toast("已删除记录", cx),
+                    Err(error) => this.show_toast(format!("删除记录失败：{error}"), cx),
+                }
                 cx.notify();
             });
         })
@@ -89,17 +93,20 @@ impl ClipboardView {
         });
         cx.notify();
         let client = self.client.clone();
+        let command = self.begin_snapshot_command(cx);
         cx.spawn(async move |this, cx| {
-            let snap = cx
+            let (result, snap) = cx
                 .background_executor()
                 .spawn(async move {
-                    let _ = client.clear_history();
-                    client.fetch_snapshot()
+                    (client.clear_history(), client.fetch_snapshot())
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.replace_snapshot(snap, cx);
-                this.show_toast("已清空非收藏剪贴板历史", cx);
+                this.replace_snapshot(&command, snap, cx);
+                match result {
+                    Ok(()) => this.show_toast("已清空非收藏剪贴板历史", cx),
+                    Err(error) => this.show_toast(format!("清空剪贴板历史失败：{error}"), cx),
+                }
                 cx.notify();
             });
         })

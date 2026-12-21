@@ -52,6 +52,10 @@ impl SharedChannelService {
         channel_id: i32,
         data: &[u8],
     ) -> Option<Vec<u8>> {
+        self.handle_channel_data_leased(peer_id, channel_id, None, data)
+    }
+
+    pub fn handle_channel_data_leased(&self, peer_id: &str, channel_id: i32, lease: Option<&interconnect_core::sdk::ChannelLeaseId>, data: &[u8]) -> Option<Vec<u8>> {
         if data.len() > MAX_SHARED_CHANNEL_FRAME_LEN {
             warn!(
                 peer_id,
@@ -61,7 +65,7 @@ impl SharedChannelService {
             );
             return None;
         }
-        self.router.dispatch(peer_id, channel_id, data)
+        self.router.dispatch_leased(peer_id, channel_id, lease, data)
     }
 }
 

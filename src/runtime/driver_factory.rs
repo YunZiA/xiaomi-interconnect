@@ -13,12 +13,17 @@ impl BleDriverFactory for PlatformBleDriverFactory {
 }
 
 /// 业务只注入驱动工厂和额外 GATT 服务定义；不注册或启停任何原生 BLE 角色。
-pub(super) fn register_ble_extensions(engine: &InterconnectEngine, wifi: Arc<dyn WifiP2pDriver>) -> anyhow::Result<()> {
+pub(super) fn register_ble_extensions(
+    engine: &InterconnectEngine,
+    wifi: Arc<dyn WifiP2pDriver>,
+    host: Arc<dyn interconnect_core::sdk::host_adapter::HostAdapter>,
+) -> anyhow::Result<()> {
     engine.register_ble_driver_factory(Arc::new(PlatformBleDriverFactory))?;
     engine.register_ble_peripheral_factory(Arc::new(move || {
         let wifi = wifi.clone();
+        let host = host.clone();
         crate::services::file_transfer::ble_peripheral::peripheral_services(
-            || crate::paths::default_device_name().to_string(),
+            move || host.snapshot().local_device.device_name,
             move || {
                 let info = wifi.local_wifi_info().unwrap_or_default();
                 (info.mac_addr, info.frequency_mhz)
@@ -31,7 +36,13 @@ pub(super) fn register_ble_extensions(engine: &InterconnectEngine, wifi: Arc<dyn
 pub(super) async fn open_ble_driver() -> anyhow::Result<Arc<dyn BleDriver>> {
     #[cfg(target_os = "linux")]
     {
-        Ok(Arc::new(interconnect_driver_linux::ble::LinuxBleDriver::new().await?))
+        use interconnect_driver_linux::ble::{LinuxBleDriver, LinuxNotificationMode};
+        let mode = if cfg!(feature = "linux-acquire-notify") {
+            LinuxNotificationMode::VerifiedAcquireNotify
+        } else {
+            LinuxNotificationMode::CompatibleBroadcast
+        };
+        Ok(Arc::new(LinuxBleDriver::with_notification_mode(mode).await?))
     }
     #[cfg(target_os = "windows")]
     {

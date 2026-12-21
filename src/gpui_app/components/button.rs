@@ -1,3 +1,6 @@
+use crate::gpui_app::components::tokens::{
+    FONT_BODY_SM, FONT_CAPTION, FONT_LG, RADIUS_CONTROL, RADIUS_MD, RADIUS_SM,
+};
 use gpui::{
     Div, ElementId, Hsla, InteractiveElement, ParentElement, SharedString, Stateful, Styled, div,
     prelude::*, px, svg,
@@ -32,6 +35,17 @@ pub enum ButtonSize {
     Xl,
 }
 
+impl ButtonSize {
+    fn dimensions(self) -> (f32, f32, f32, f32, gpui::FontWeight) {
+        match self {
+            Self::Sm => (28.0, 12.0, RADIUS_CONTROL, FONT_CAPTION, gpui::FontWeight::MEDIUM),
+            Self::Md => (30.0, 12.0, RADIUS_CONTROL, FONT_CAPTION, gpui::FontWeight::MEDIUM),
+            Self::Lg => (32.0, 16.0, RADIUS_MD, FONT_BODY_SM, gpui::FontWeight::MEDIUM),
+            Self::Xl => (40.0, 20.0, RADIUS_MD, FONT_LG, gpui::FontWeight::BOLD),
+        }
+    }
+}
+
 /// 单行交互按钮（`Stateful<Div>`），固定 `.flex_shrink_0()` 与 `.whitespace_nowrap()` 防止中文折行。
 pub fn ui_button(
     id: impl Into<ElementId>,
@@ -40,12 +54,7 @@ pub fn ui_button(
     size: ButtonSize,
     palette: ThemePalette,
 ) -> Stateful<Div> {
-    let (h_px, px_val, radius_px, font_px, weight) = match size {
-        ButtonSize::Sm => (28.0, 12.0, 7.0, 12.0, gpui::FontWeight::MEDIUM),
-        ButtonSize::Md => (30.0, 12.0, 7.0, 12.0, gpui::FontWeight::MEDIUM),
-        ButtonSize::Lg => (32.0, 16.0, 8.0, 12.5, gpui::FontWeight::MEDIUM),
-        ButtonSize::Xl => (40.0, 20.0, 8.0, 14.5, gpui::FontWeight::BOLD),
-    };
+    let (h_px, px_val, radius_px, font_px, weight) = size.dimensions();
 
     let (bg_col, fg_col): (gpui::Hsla, gpui::Hsla) = match variant {
         ButtonVariant::Primary => (palette.accent_solid, gpui::white().into()),
@@ -90,7 +99,7 @@ pub fn ui_detail_icon_button(id: impl Into<ElementId>, palette: ThemePalette) ->
         .w(px(24.0))
         .h(px(24.0))
         .flex_shrink_0()
-        .rounded(px(6.0))
+        .rounded(px(RADIUS_SM))
         .cursor_pointer()
         .hover(move |s| s.bg(palette.subtle_btn_hover))
         .flex()
@@ -118,7 +127,7 @@ pub fn ui_icon_button(
         .flex_shrink_0()
         .w(px(28.0))
         .h(px(28.0))
-        .rounded(px(8.0))
+        .rounded(px(RADIUS_MD))
         .cursor_pointer()
         .flex()
         .items_center()
@@ -135,12 +144,7 @@ pub fn ui_button_label(
     hover_fill_accent: bool,
     palette: ThemePalette,
 ) -> Div {
-    let (h_px, px_val, radius_px, font_px, weight) = match size {
-        ButtonSize::Sm => (28.0, 12.0, 7.0, 12.0, gpui::FontWeight::MEDIUM),
-        ButtonSize::Md => (30.0, 12.0, 7.0, 12.0, gpui::FontWeight::MEDIUM),
-        ButtonSize::Lg => (32.0, 16.0, 8.0, 12.5, gpui::FontWeight::MEDIUM),
-        ButtonSize::Xl => (40.0, 20.0, 8.0, 14.5, gpui::FontWeight::BOLD),
-    };
+    let (h_px, px_val, radius_px, font_px, weight) = size.dimensions();
 
     let (bg_col, fg_col): (gpui::Hsla, gpui::Hsla) = match variant {
         ButtonVariant::Primary => (palette.accent_solid, gpui::white().into()),

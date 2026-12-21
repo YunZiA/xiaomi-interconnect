@@ -1,5 +1,6 @@
 //! 小米云查找设备视图（交互式高德瓦片地图、定位精度圈、可滚动设备浮层与响应式远程指令栏）。
 
+use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT, FONT_BODY_LG, FONT_BODY_SM, FONT_CAPTION, FONT_TITLE, FONT_XS, RADIUS_CARD, RADIUS_CARD_LG, RADIUS_CARD_SM};
 use gpui::{
     BoxShadow, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, div, img, point, prelude::*, px,
@@ -191,10 +192,8 @@ impl CloudFindView {
                     .w(px(236.0))
                     .max_h(px(320.0))
                     .p_2p5()
-                    .rounded(px(12.0))
+                    .rounded(px(RADIUS_CARD))
                     .bg(panel_bg)
-                    .border_1()
-                    .border_color(palette.border)
                     .shadow(vec![BoxShadow {
                         color: palette.shadow_md,
                         blur_radius: px(18.0),
@@ -216,7 +215,7 @@ impl CloudFindView {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(14.0))
+                                    .text_size(px(FONT_BODY_LG))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(palette.text_primary)
                                     .child(format!("查找设备 ({})", devices.len())),
@@ -268,7 +267,7 @@ impl CloudFindView {
                                             .w_full()
                                             .px_3()
                                             .py_2()
-                                            .rounded(px(10.0))
+                                            .rounded(px(RADIUS_CARD_SM))
                                             .bg(row_bg)
                                             .cursor_pointer()
                                             .hover(move |s| {
@@ -323,7 +322,7 @@ impl CloudFindView {
                                                             .flex_1()
                                                             .min_w_0()
                                                             .truncate()
-                                                            .text_size(px(13.0))
+                                                            .text_size(px(FONT_BODY_COMPACT))
                                                             .font_weight(if is_sel {
                                                                 gpui::FontWeight::SEMIBOLD
                                                             } else {
@@ -341,7 +340,7 @@ impl CloudFindView {
                                                     .when_some(dev.battery_level, |r, lvl| {
                                                         r.child(
                                                             div()
-                                                                .text_size(px(11.0))
+                                                                .text_size(px(FONT_XS))
                                                                 .text_color(palette.text_secondary)
                                                                 .child(format!("{lvl}%")),
                                                         )
@@ -435,10 +434,8 @@ impl CloudFindView {
                                 .w_full()
                                 .max_w(px(620.0))
                                 .p_3p5()
-                                .rounded(px(14.0))
+                                .rounded(px(RADIUS_CARD_LG))
                                 .bg(panel_bg)
-                                .border_1()
-                                .border_color(palette.border)
                                 .shadow(vec![BoxShadow {
                                     color: palette.shadow_lg,
                                     blur_radius: px(24.0),
@@ -469,7 +466,7 @@ impl CloudFindView {
                                                 .child(
                                                     div()
                                                         .truncate()
-                                                        .text_size(px(15.0))
+                                                        .text_size(px(FONT_TITLE))
                                                         .font_weight(gpui::FontWeight::BOLD)
                                                         .text_color(palette.text_primary)
                                                         .child(dev.display_name.clone()),
@@ -489,7 +486,7 @@ impl CloudFindView {
                                                 .child(
                                                     div()
                                                         .truncate()
-                                                        .text_size(px(12.0))
+                                                        .text_size(px(FONT_CAPTION))
                                                         .text_color(palette.text_secondary)
                                                         .child(header_meta),
                                                 ),
@@ -498,7 +495,7 @@ impl CloudFindView {
                                             div()
                                                 .w_full()
                                                 .truncate()
-                                                .text_size(px(12.5))
+                                                .text_size(px(FONT_BODY_SM))
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(palette.text_secondary)
                                                 .child(address_line),

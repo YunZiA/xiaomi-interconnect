@@ -1,9 +1,10 @@
+use crate::gpui_app::components::tokens::{FONT_CAPTION_COMPACT};
 use gpui::{
-    App, BoxShadow, ClickEvent, Div, ElementId, InteractiveElement, ParentElement, Stateful,
+    App, BoxShadow, ClickEvent, Div, InteractiveElement, ParentElement, Stateful,
     StatefulInteractiveElement, Styled, Window, div, point, prelude::*, px,
 };
 
-use super::tokens::{FONT_MD, row_divider_color};
+use super::tokens::FONT_MD;
 use crate::gpui_app::theme::ThemePalette;
 
 fn switch_track(checked: bool, palette: ThemePalette) -> Div {
@@ -38,30 +39,17 @@ fn switch_track(checked: bool, palette: ThemePalette) -> Div {
         )
 }
 
-/// 澎湃蓝胶囊开关（`40×22px`，开启取 `palette.accent_solid`，关闭取 `palette.switch_off_bg`）。
-pub fn ui_switch(
-    id: impl Into<ElementId>,
-    checked: bool,
-    palette: ThemePalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    switch_track(checked, palette)
-        .id(id)
-        .cursor_pointer()
-        .on_click(on_click)
-}
-
-/// 设置项整行可点击开关行（标题、可选单行副标题、底部分隔线与右侧胶囊开关）。
+/// 设置项整行可点击开关行（标题、可选副标题与右侧开关）。
 pub fn ui_switch_row(
     id: &'static str,
     title: &'static str,
     subtitle: Option<&'static str>,
     checked: bool,
-    last: bool,
+    _last: bool,
     palette: ThemePalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    ui_switch_row_enabled(id, title, subtitle, checked, true, last, palette, on_click)
+    ui_switch_row_enabled(id, title, subtitle, checked, true, _last, palette, on_click)
 }
 
 /// 支持禁用态的设置项整行开关：`enabled == false` 时置灰并屏蔽点击交互，保留既有开关态展示。
@@ -72,17 +60,15 @@ pub fn ui_switch_row_enabled(
     subtitle: Option<&'static str>,
     checked: bool,
     enabled: bool,
-    last: bool,
+    _last: bool,
     palette: ThemePalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let div_col = row_divider_color(palette);
     div()
         .id(id)
         .w_full()
         .py_2p5()
         .min_h(px(44.0))
-        .when(!last, |s| s.border_b_1().border_color(div_col))
         .when(!enabled, |s| s.opacity(0.45))
         .when(enabled, |s| s.cursor_pointer().on_click(on_click))
         .flex()
@@ -105,7 +91,7 @@ pub fn ui_switch_row_enabled(
                 .when_some(subtitle, |el, sub| {
                     el.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(FONT_CAPTION_COMPACT))
                             .text_color(palette.text_muted)
                             .child(sub),
                     )

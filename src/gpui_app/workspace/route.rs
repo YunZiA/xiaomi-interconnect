@@ -28,46 +28,19 @@ impl SidebarNavItem {
         }
     }
 
-    /// 对缺少深色态 PNG 资源的「文件管理」导航项返回随主题着色的单色矢量 SVG；云服务等其余导航项保留原有 PNG 图标。
-    pub fn svg_icon_path(self) -> Option<&'static str> {
+    /// 本地互联使用可着色的矢量图标，云服务保留原应用图标。
+    pub fn icon_path(self, selected: bool) -> &'static str {
         match self {
-            Self::RemoteFiles => Some("icons/nav_files.svg"),
-            Self::FindDevice
-            | Self::Clipboard
-            | Self::MiShare
-            | Self::Notifications
-            | Self::CloudNotes
-            | Self::CloudTodos
-            | Self::CloudGallery
-            | Self::CloudFind => None,
-        }
-    }
-
-    pub fn icon_filename(self, selected: bool, is_dark: bool) -> &'static str {
-        match (self, selected, is_dark) {
-            (Self::FindDevice, true, false) => "interconnect.png",
-            (Self::FindDevice, true, true) => "interconnect_dark.png",
-            (Self::FindDevice, false, false) => "interconnect_muted.png",
-            (Self::FindDevice, false, true) => "interconnect_muted_dark.png",
-            (Self::Clipboard, true, false) => "clipboard.png",
-            (Self::Clipboard, true, true) => "clipboard_dark.png",
-            (Self::Clipboard, false, false) => "clipboard_muted.png",
-            (Self::Clipboard, false, true) => "clipboard_muted_dark.png",
-            (Self::MiShare, true, false) => "mishare.png",
-            (Self::MiShare, true, true) => "mishare_dark.png",
-            (Self::MiShare, false, false) => "mishare_muted.png",
-            (Self::MiShare, false, true) => "mishare_muted_dark.png",
-            (Self::Notifications, true, false) => "notifications.png",
-            (Self::Notifications, true, true) => "notifications_dark.png",
-            (Self::Notifications, false, false) => "notifications_muted.png",
-            (Self::Notifications, false, true) => "notifications_muted_dark.png",
-            (Self::RemoteFiles, true, _) => "my_files_active.png",
-            (Self::RemoteFiles, false, _) => "my_files.png",
-            (Self::CloudNotes, _, _) => "notes.png",
-            (Self::CloudTodos, true, _) => "scheduled_active.png",
-            (Self::CloudTodos, false, _) => "scheduled.png",
-            (Self::CloudGallery, _, _) => "photos.png",
-            (Self::CloudFind, _, _) => "find_device.png",
+            Self::FindDevice => "icons/nav_devices.svg",
+            Self::Clipboard => "icons/nav_clipboard.svg",
+            Self::MiShare => "icons/nav_transfer.svg",
+            Self::Notifications => "icons/nav_notifications.svg",
+            Self::RemoteFiles => "icons/nav_files.svg",
+            Self::CloudNotes => "sidebar/notes.png",
+            Self::CloudTodos if selected => "sidebar/scheduled_active.png",
+            Self::CloudTodos => "sidebar/scheduled.png",
+            Self::CloudGallery => "sidebar/photos.png",
+            Self::CloudFind => "sidebar/find_device.png",
         }
     }
 }
@@ -161,6 +134,44 @@ mod tests {
         SidebarNavItem::CloudGallery,
         SidebarNavItem::CloudFind,
     ];
+
+    #[test]
+    fn sidebar_icons_are_embedded_and_visible() {
+        use crate::gpui_app::assets::{embedded_bytes, EmbeddedImages};
+
+        let renderer = gpui::SvgRenderer::new(std::sync::Arc::new(EmbeddedImages));
+        let paths = ALL_NAV_ITEMS
+            .into_iter()
+            .flat_map(|item| [item.icon_path(false), item.icon_path(true)])
+            .chain(["icons/settings.svg"])
+            .collect::<std::collections::BTreeSet<_>>();
+        for path in paths {
+            let bytes = embedded_bytes(path).unwrap_or_else(|| panic!("缺少侧栏图标 {path}"));
+            let visible = if path.ends_with(".svg") {
+                let icon = renderer
+                    .render_single_frame(&bytes, 1.0)
+                    .unwrap_or_else(|err| panic!("侧栏图标 {path} 渲染失败 {err}"));
+                icon.as_bytes(0).unwrap().chunks_exact(4).any(|p| p[3] > 0)
+            } else {
+                let icon = image::load_from_memory(&bytes)
+                    .unwrap_or_else(|err| panic!("侧栏图标 {path} 解码失败 {err}"));
+                icon.into_rgba8().pixels().any(|p| p[3] > 0)
+            };
+            assert!(visible, "侧栏图标 {path} 完全透明");
+        }
+    }
+
+    #[test]
+    fn cloud_service_icons_keep_the_original_artwork_when_selected() {
+        for (item, path) in [
+            (SidebarNavItem::CloudGallery, "sidebar/photos.png"),
+            (SidebarNavItem::CloudNotes, "sidebar/notes.png"),
+            (SidebarNavItem::CloudFind, "sidebar/find_device.png"),
+        ] {
+            assert_eq!(item.icon_path(false), path);
+            assert_eq!(item.icon_path(true), path);
+        }
+    }
 
     #[test]
     fn test_sidebar_nav_item_main_view_mode_mapping() {

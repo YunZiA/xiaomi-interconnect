@@ -1,6 +1,6 @@
 # 小米互联 (Xiaomi Interconnect) 核心模块技术实现文档集
 
-本文档集系统性记录已在 Linux 与 Windows 平台上完成协议逆向、代码实现并在小米手机/平板（HyperOS 4 / K90 Pro Max 等）上**端到端跑通验证**的核心业务模块。
+本文档集记录 Linux 与 Windows 平台的核心业务实现及历史真机验证。2026-12-11 的可靠性架构收口另见 [SDK 可靠性契约](../../sdk/docs/reliability.md)；历史实测不代表本次改造后的手机与平台硬件回归已经完成。
 
 所有文档均基于当前仓库实际 Rust 源码编写，包含数据流时序、二进制与 Protobuf 报文布局、状态机转换规则、桌面宿主集成机制与调试验证指令。
 
@@ -16,6 +16,11 @@
 | **04** | [**设备发现、账号身份与安全认证 (`discovery_and_auth`)**](04_discovery_and_auth.md) | mDNS/BLE 广播发现、Passport STS、X.509 证书链与 Type 4 D2D 动态密钥协商 | `_lyra-mdns._udp.local.`<br>`AuthType4` / `AccountPairType4` | **✅ 生产可用** |
 | **05** | [**设备状态感知与双向响铃查找 (`device_status_and_ringfind`)**](05_device_status_and_ringfind.md) | 手机屏幕亮灭感知、网络拓扑/机型渲染图解析、双通道蜂鸣响铃查找（KCP 优先，BLE 回退；Linux/Windows 同实现） | `shared_channel` 业务 `deviceprofile` / `ringfind`<br>（Android 包名 `com.milink.deviceprofile` / `com.miui.circulate.ringfind.sc`） | **✅ 生产可用（Linux）；Windows BLE 通路待真机验证** |
 | **06** | [**妙享投屏与反向控制 (`screen_mirroring`)**](06_screen_mirroring.md) | Lyra `00070727` 广播、`miplayService` 信令、WFD RTSP 1.0 M1–M7、MPEG-2 TS 解复用、反向触控与独立 `wgpu` 硬件渲染窗口 | `com.milink.service:miplayService`<br>`com.xiaomi.mirror:cast` | **⚠️ 协议栈与独立渲染窗已实现；待多机型与主工作台收口** |
+| **07** | [**NetBus 会话与业务出站边界**](07_netbus_session_architecture.md) | 公共物理同步、逻辑路由、对端身份及业务通道邮箱 | `NetBusSessionEngine` / `SessionHandle` | **⚠️ 共享基础与 WLAN 投递入口已接入；保留专用传输适配器，待真机回归** |
+| **08** | [**持久化、UI 与模块职责边界**](08_storage_and_ui_boundaries.md) | 账号隔离、数据目录、原子写入、角色与前后端分层 | `data_dir` / `BleRoles` | **已落地；待真机回归** |
+| **09** | [**模块依赖反转与会话装配**](09_dependency_inversion.md) | 互传确认、通道业务注册、平台分层与实例隔离 | `P2pServices` / `ServiceEventSink` | **已落地；待真机回归** |
+| **10** | [**互联 SDK 分仓迁移与验收记录**](10_sdk_migration.md) | Core/驱动编译边界、Engine 原生模式、业务兼容适配与分仓验收 | `sdk/` / `InterconnectEngine` / `ServiceRegistry` | **独立 Workspace 已落地；剩余兼容路径与真机、物理分仓验收未完成** |
+| **11** | [**运行时与 SDK 的资源所有权**](11_runtime_ownership.md) | 介质独立性、桌面状态、发布回执、专用路线与生命周期 | `Runtime` / `InterconnectEngine` / `P2pClient` | **桌面模拟驱动与本地回环已覆盖，待真机回归** |
 
 ---
 
@@ -23,9 +28,9 @@
 
 ```mermaid
 graph TD
-    UI[桌面前端层: GPUI 原生客户端 / 托盘 / 独立弹窗] --> RP[运行时中枢层: Arc<Runtime> / control_plane / service_threads]
+    UI[桌面前端层: GPUI 原生客户端 / 托盘 / 独立弹窗] --> RP[运行时装配层: Arc<Runtime> / control_plane / service_threads]
 
-    subgraph 互联业务服务层 [已跑通业务服务]
+    subgraph 互联业务服务层 [业务服务与协议适配]
         M1[模块 01: 跨端剪贴板 universalClipboard]
         M2[模块 02: 小米互传 MiShare]
         M3[模块 03: 跨端通知流转 notifi_trans]
@@ -33,10 +38,12 @@ graph TD
         M6[模块 06: 妙享投屏与反向控制 mirror]
     end
 
-    subgraph 底层连接与安全底座 [协议与连接基础]
-        M4[模块 04: 设备发现 mDNS / 认证 Auth / 证书 Identity]
-        KCP[局域网 WLAN KCP / TCP 引擎]
-        BLE[BlueZ 蓝牙 GATT Client / 广播 Server]
+    subgraph SDK_CORE [跨平台互联内核: sdk/crates/interconnect-core]
+        M4[模块 04 & 10: 发现 / 认证 / 证书 / 会话 / KCP / Channel RPC / MessageCenter]
+    end
+
+    subgraph SDK_DRIVERS [可插拔平台驱动: sdk/crates/interconnect-driver-*]
+        DRV[BlueZ/WinRT BLE 驱动 & NM/WLAN API Wi-Fi P2P 驱动]
     end
 
     RP --> M1
@@ -51,8 +58,7 @@ graph TD
     M5 --> M4
     M6 --> M4
 
-    M4 --> KCP
-    M4 --> BLE
+    M4 --> DRV
 ```
 
 ---
@@ -64,7 +70,7 @@ graph TD
 - [《小米连续性底层协议逆向记录》](../xiaomi_protocol.md)：底层 Lyra 协议与抓包验证点细节。
 - [《小米连续性线路不变量规范》](../xiaomi_continuity_wire_invariants.md)：字节级不变量与反回归约束。
 - [《进程内服务 API 契约》](../service_api.md)：版式化 JSON 请求/响应信封（`{"version":1,"method":...,"params":...}`）的方法与字段说明。
-- [《蓝牙能力抽象与平台适配设计（提案）》](../bluetooth_capability_abstraction.md)：BLE 角色拆分与 Linux/Windows 映射；Windows 的 WinRT adapter/central/peripheral 已落地，P1 角色化收口仍是提案。
+- [《蓝牙能力抽象与平台适配设计（历史提案）》](../bluetooth_capability_abstraction.md)：BLE 角色拆分早期提案与 2026-11 实测证据；当前 SDK 驱动契约与角色实现见 [《BLE 驱动契约》](../../sdk/docs/ble-driver.md) 与 [模块 10 文档](10_sdk_migration.md)。
 - [《Windows Wi-Fi Direct（P2P）实施方案》](../windows_wifi_direct_implementation_plan.md)：用 WLAN API 以 legacy 客户端加入手机 GO，替代当前“声明支持却只能回退 WLAN”的路径。
 
 ---
@@ -76,7 +82,7 @@ graph TD
 | WLAN KCP 剪贴板 / MiShare / 响铃 | ✅ | ✅ |
 | BLE 广播扫描与广播注册 | ✅ (`bluer`) | ✅ (WinRT) |
 | BLE GATT 剪贴板 | ⚠️ 短文本可（广播 A2 内联）；长文本未在 Linux 实测 | ✅ 短文本内联；K60 Pro 已通过 GATT 接收 20,812 字节，并在手机 Wi-Fi 关闭时验证 161 字节（2026-11）；其他机型待验证 |
-| BLE GATT MiShare 代理 | ✅ | ❌ 回退 LAN / P2P |
-| BLE GATT 响铃查找 (`ringfind`) | ✅（shared_channel 握手 + D2D 加密） | ❌ 仅 WLAN KCP |
+| BLE GATT MiShare 代理 | ✅ | ⚠️ 协议与 WinRT 驱动已实现，真机发送流程待验证（失败自动回退 LAN / P2P） |
+| BLE GATT 响铃查找 (`ringfind`) | ✅（shared_channel 握手 + D2D 加密） | ⚠️ 协议与 WinRT 驱动已实现，真机蓝牙通路待验证（当前生产主走 WLAN KCP） |
 | mDNS 局域网发现 | ✅ | ✅ |
 | Wi-Fi P2P 直连升级 | ✅（NetworkManager / `nmcli`） | ⚠️ WLAN API 后端已实现；手机 GO 入组成功路径待验证 |

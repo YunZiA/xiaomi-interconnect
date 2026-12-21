@@ -132,12 +132,18 @@ pub struct RemoteSambaUserInfo {
 }
 
 impl RemoteSambaUserInfo {
-    /// 获取默认共享名（手机端 `smbd` 默认共享根目录名通常为 `"sdcard"` 或 `mSambaRoot`）。
+    /// 获取默认共享名（手机端 `smbd` 默认共享根目录名通常为 `"sdcard"` 或 `mSambaRoot`），统一去除首尾斜杠。
     pub fn effective_share_name(&self) -> &str {
         self.samba_root
             .as_deref()
+            .map(|s| s.trim().trim_matches('/'))
             .filter(|s| !s.is_empty())
-            .or_else(|| self.samba_root_list.first().map(String::as_str))
+            .or_else(|| {
+                self.samba_root_list
+                    .first()
+                    .map(|s| s.trim().trim_matches('/'))
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or("sdcard")
     }
 
@@ -193,6 +199,7 @@ pub struct RemoteDeviceFileState {
     pub storage_info: Vec<RemoteStoragePathInfo>,
     pub samba_info: Option<RemoteSambaUserInfo>,
     pub local_mount_path: Option<String>,
+    /// 仅授权目录查询成功可置为 true。未验证为 None，明确拒绝为 false。
     pub mirror_65538_supported: Option<bool>,
     pub indexed_file_count: usize,
     pub last_error: Option<String>,

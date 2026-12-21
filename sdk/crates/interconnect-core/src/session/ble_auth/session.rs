@@ -6,8 +6,9 @@ use crate::{
     auth::trusted_auth::TrustedPeerCredential,
     driver_api::StopToken,
     identity::{cert_enrol::DeviceIdentity, profile::account_hash_for_uid},
-    netbus::{ble_session::encode_networking_packet, peer::ShortDeviceId},
+    netbus::peer::ShortDeviceId,
     session::{
+        ble_business::encode_networking_packet,
         constants::MESSAGE_CENTER_SYNC_SERVICE,
         identity::{IdentityStores, PeerDisplayInfo},
         protocol::{unix_timestamp_ms, InitialLogicalSync},

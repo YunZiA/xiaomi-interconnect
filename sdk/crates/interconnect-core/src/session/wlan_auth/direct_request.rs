@@ -3,9 +3,11 @@
 use super::{poll_wait, push_logical_tail, XiaomiKcpSession, StopToken};
 use crate::{
     channel_rpc::{ChannelUserInfo, RequestOfPeerPort},
-    sdk::{AuthenticatedTrust, MediumKind, ServiceRegistry},
-    session::{constants::{MESSAGE_CENTER_SYNC_SERVICE, WIFI_LAN_MEDIUM_GROUP},
-        route_validation::validate_request, server_auth::AuthenticatedLogicalContext},
+    domain::channel::{AuthenticatedTrust, MediumKind},
+    service_contract::ServiceRegistry,
+    session::{constants::MESSAGE_CENTER_SYNC_SERVICE,
+        route_validation::validate_request, server_auth::AuthenticatedLogicalContext,
+        wlan_rpc::{is_accepted_route_request_params, is_accepted_wire_timeout}},
     wire::{
         logical_channel::decode_protocol_logical_frame,
         netbus_frame::{decode_miconnect_frame, logi_conn_inner_frame::Frame, LogiConnRequestFrame,
@@ -22,7 +24,7 @@ pub(super) fn validate_root_service(service: &str, timeout: u32, trust: u32, reg
     registry.admitted_spec(service, AuthenticatedTrust::SameAccount, MediumKind::Wlan)?;
     let profile = registry.wlan_profile(service).context("直接业务根缺少 WLAN 线路配置")?;
     profile.wire_trust(Some(trust))?;
-    ensure!(timeout == profile.wire_timeout_ms, "直接业务根使用未登记的线路超时");
+    ensure!(is_accepted_wire_timeout(timeout, profile.wire_timeout_ms), "直接业务根使用未登记的线路超时");
     Ok(())
 }
 
@@ -31,8 +33,14 @@ pub(super) fn validate_root_request(request: &LogiConnRequestFrame, registry: Op
     validate_request(request, request.service_name != MESSAGE_CENTER_SYNC_SERVICE, |_| true)
         .map_err(|_| anyhow::anyhow!("根线路 Request 参数不匹配"))?;
     if request.service_name != MESSAGE_CENTER_SYNC_SERVICE {
-        ensure!(request.request_conn_type == WIFI_LAN_MEDIUM_GROUP && request.field7_enabled
-            && request.options.is_empty() && !request.private_data.is_empty(), "直接业务根线路参数不匹配");
+        let profile = registry
+            .and_then(|registry| registry.wlan_profile(&request.service_name))
+            .context("直接业务根缺少 WLAN 线路配置")?;
+        ensure!(
+            is_accepted_route_request_params(request, &None, &profile, true)
+                && !request.private_data.is_empty(),
+            "直接业务根线路参数不匹配"
+        );
         // 原生直接业务根目前只支持独立数据 Socket，接受逻辑线路之前先验证其协商载荷。
         let user = ChannelUserInfo::decode(request.private_data.as_slice())?;
         let port = RequestOfPeerPort::decode(user.peer_port_request.as_slice())?;
@@ -81,7 +89,7 @@ mod tests {
         channel_rpc::{ChannelRpcClient, send_encrypted_packet, receive_encrypted_business_packet_with_fallback, wrap_packet_bytes, unwrap_packet_bytes},
         identity::{bootstrap::BootstrapPaths, cert_enrol::local_test_identity::TestAuthority, x509::verify_xiaomi_leaf_at},
         sdk::{ChannelContext, ChannelProfile, MediumPolicy, RpcChannelHandler, ServiceSpec, TrustPolicy},
-        session::{client_auth::ClientAuthSession, identity::IdentityStores, quick_auth::local_credential,
+        session::{client_auth::ClientAuthSession, constants::WIFI_LAN_MEDIUM_GROUP, identity::IdentityStores, quick_auth::local_credential,
             shared_routes::encode_client_subroute_open, wlan_auth::accept_authenticated_for_services,
             physical::encode_wlan_sync_request, wlan_rpc::WlanRpcSession},
         transport::p2p::P2pPolicy,
@@ -142,13 +150,63 @@ mod tests {
     }
 
     #[test]
+    fn direct_root_p2p_fallback_profile_accepts_hyperos_mirror_options_and_rejects_ble() {
+        let registry = ServiceRegistry::default();
+        registry
+            .register_rpc(
+                ServiceSpec {
+                    canonical_name: SERVICE.into(),
+                    aliases: Vec::new(),
+                    capability_mask: 0,
+                    profile: ChannelProfile {
+                        trust_policy: TrustPolicy::SameAccount,
+                        medium_policy: MediumPolicy::WlanOnly,
+                        idle_timeout: Duration::from_secs(30),
+                    },
+                    mdns_extensions: Vec::new(),
+                },
+                Arc::new(FixtureHandler),
+            )
+            .unwrap();
+        registry
+            .set_wlan_profile(
+                SERVICE,
+                crate::sdk::WlanChannelProfile {
+                    allowed_wire_trust_levels: vec![0x10, 0x30],
+                    default_wire_trust: 0x30,
+                    wire_timeout_ms: 20_000,
+                    accept_p2p_upgrade_fallback: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let mut mirror_req = request();
+        mirror_req.trust_level = 0x30;
+        mirror_req.timeout = 20_000;
+        mirror_req.options = vec![0x01, 0x02];
+        mirror_req.request_conn_type = 32;
+        assert!(validate_root_request(&mirror_req, Some(&registry)).is_ok());
+
+        mirror_req.request_conn_type = 160;
+        assert!(validate_root_request(&mirror_req, Some(&registry)).is_ok());
+
+        mirror_req.request_conn_type = 2;
+        assert!(validate_root_request(&mirror_req, Some(&registry)).is_err());
+
+        mirror_req.request_conn_type = 32;
+        mirror_req.trust_level = 0x28;
+        assert!(validate_root_request(&mirror_req, Some(&registry)).is_err());
+    }
+
+    #[test]
     fn wlan_direct_root_accepts_authenticated_request_from_quick_and_fresh_certificates() {
         let authority = TestAuthority::new();
         let (server_profile, server_identity) = authority.identity("fixture-account");
         let (client_profile, client_identity) = authority.identity("fixture-account");
         let root = std::env::temp_dir().join(format!("sdk-direct-root-fixture-{}", uuid::Uuid::new_v4()));
         let client_peer = verify_xiaomi_leaf_at(&client_identity.leaf_certificate_der().unwrap(),
-            &client_identity.level2_certificate_der().unwrap(), chrono::Utc::now().timestamp()).unwrap();
+            &client_identity.level2_certificate_der().unwrap(), crate::util::clock::unix_seconds()).unwrap();
         let channel_client = ChannelRpcClient::new();
         let mut request = request();
         request.private_data = channel_client.connection_private_data("fixture.pkg", 2, 2);

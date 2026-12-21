@@ -92,7 +92,7 @@ pub fn decode_authenticated_request(bytes: &[u8], service_allowed: impl Fn(&str)
 }
 
 pub fn current_lyra_state_version() -> anyhow::Result<i16> {
-    let seconds = chrono::Utc::now().timestamp();
+    let seconds = crate::util::clock::unix_seconds();
     if seconds <= 0 {
         bail!("system clock is invalid for Xiaomi Lyra state version");
     }

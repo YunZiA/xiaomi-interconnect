@@ -18,6 +18,9 @@ use std::{sync::Arc, time::Duration};
 
 pub(crate) trait RpcPayload: InterconnectService {
     fn handle_rpc_payload(&self, peer: &str, payload: &[u8]) -> Vec<Vec<u8>>;
+    fn handle_rpc_context(&self, ctx: &ChannelContext, payload: &[u8]) -> Vec<Vec<u8>> {
+        self.handle_rpc_payload(&ctx.peer.short_id.to_string(), payload)
+    }
 }
 
 struct RpcAdapter<T>(Arc<T>);
@@ -26,7 +29,7 @@ impl<T: RpcPayload + 'static> RpcChannelHandler for RpcAdapter<T> {
     fn on_message(&self, ctx: &ChannelContext, payload: &[u8]) -> anyhow::Result<Vec<Vec<u8>>> {
         Ok(self
             .0
-            .handle_rpc_payload(&ctx.peer.short_id.to_string(), payload))
+            .handle_rpc_context(ctx, payload))
     }
 }
 
@@ -92,6 +95,10 @@ impl RpcPayload for HotspotService {
 }
 
 impl RpcPayload for SharedChannelService {
+    fn handle_rpc_context(&self, ctx: &ChannelContext, payload: &[u8]) -> Vec<Vec<u8>> {
+        self.handle_channel_data_leased(&ctx.peer.short_id.to_string(), ctx.channel_id as i32, Some(&ctx.sender.lease_id()), payload)
+            .into_iter().collect()
+    }
     fn handle_rpc_payload(&self, peer: &str, payload: &[u8]) -> Vec<Vec<u8>> {
         // 现有 shared_channel 业务按设备 ID 区分子路由，历史线路不带 Android 的额外 channel id。
         self.handle_channel_data(peer, 0, payload)

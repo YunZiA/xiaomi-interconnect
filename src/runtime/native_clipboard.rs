@@ -75,8 +75,8 @@ impl Runtime {
             })
             .unwrap_or_default();
         match action {
-            ClipboardTopicAction::InlineText { text, .. } => stop.with_running(|| {
-                events.emit_xiaomi_clipboard_event(&text, &id, &name, &device_type)?;
+            ClipboardTopicAction::InlineText { text, sequence_id } => stop.with_running(|| {
+                events.emit_sequenced_clipboard_event(&text, &id, &name, &device_type, Some(sequence_id))?;
                 if route.medium == MediumKind::Wlan {
                     events.mark_wlan_clipboard_delivery();
                 }
@@ -101,14 +101,17 @@ impl Runtime {
                     return Ok(());
                 }
                 if let ClipboardFetchTarget::File(file) = &target {
-                    events.emit_xiaomi_clipboard_file_start_event(
+                    if let Err(error) = events.emit_xiaomi_clipboard_file_start_event(
                         file.sequence_id,
                         &file.file_name,
                         &file.mime_type,
                         &id,
                         &name,
                         &device_type,
-                    )?;
+                    ) {
+                        events.release_remote_clipboard_fetch(&id, sequence);
+                        return Err(error);
+                    }
                 }
                 let routes = self
                     .engine
@@ -133,11 +136,12 @@ impl Runtime {
                             stop.with_running(|| {
                                 match result {
                                     ClipboardFetchResult::Text(text) => {
-                                        events.emit_xiaomi_clipboard_event(
+                                        events.emit_sequenced_clipboard_event(
                                             &text,
                                             &id,
                                             &name,
                                             &device_type,
+                                            Some(sequence),
                                         )?;
                                         events.mark_wlan_clipboard_delivery();
                                     }
@@ -149,13 +153,14 @@ impl Runtime {
                                                     file,
                                                 )?;
                                             if let Err(error) = events
-                                                .emit_xiaomi_clipboard_file_event(
+                                                .emit_sequenced_clipboard_file_event(
                                                     &path,
                                                     &file_name,
                                                     &mime_type,
                                                     &id,
                                                     &name,
                                                     &device_type,
+                                                    Some(sequence),
                                                 )
                                             {
                                                 let _ = std::fs::remove_file(&path);

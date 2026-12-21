@@ -16,10 +16,10 @@
 
 入站服务是同一进程内的线程（`src/runtime/service_threads.rs`，线程名
 `xiaomi-inbound-service`），事件与命令经 `src/runtime/service_bus.rs` 的强类型枚举
-（`XiaomiServiceMessage` 与 `XiaomiClipboardCommand`）在内存通道中直接交换，无字符串前缀或
+（`XiaomiServiceMessage` 与 `XiaomiServiceCommand`）在内存通道中直接交换，无字符串前缀或
 Base64/JSON 二次编解码。
 
-`DaemonClient::call` 与 `report_to_owner(method, params)` 在进程内直接调用结构化分发入口 `Runtime::dispatch_daemon_value`（跳过 JSON 字符串序列化与二次解析），`dispatch_daemon_request(&str)` 仅作为 `ui.sock` 文本通道的薄适配层。此外，入站高频路径（`mishare` 进度/失败上报、`notify_trans` 状态上报）已直接调用 `Runtime` 上的强类型直通方法，完全绕过 JSON 编解码；已由通知服务入库的消息直接调用运行时展示逻辑，显式调用 `notify_trans.report` 时仍经过统一过滤、去重和一次性入库。
+工作台通过显式注入的 `DaemonClient` 调用类型化 Runtime 方法。`dispatch_daemon_request(&str)` 为 `ui.sock` 提供兼容文本入口。互传进度和通知状态经实例内业务接口更新，显式调用 `notify_trans.report` 仍经过统一过滤、去重和入库。
 
 ## 方法
 
@@ -42,19 +42,19 @@ Base64/JSON 二次编解码。
 | `clipboard.history` | 2s | `{}` | 剪贴板记录数组（持久化 DB 或内存快照） |
 | `clipboard.clear_history` | 2s | `{}` | `{"deleted":<count>}` |
 | `mishare.prepare_send` | 2s | `{"path":"/abs/file"}` | 出站元数据（`transfer_id`、`file_name`、`file_size`、`mime_type`、`sha256_hash`、`total_chunks`、`chunk_size`） |
-| `mishare.send` | 立即返回 | `{"path":"/abs/file","paths":["/abs/a",...],"target":"device_id_or_name"}` | `{"status":"transferring","transfer_id":"...","file_name":"...","file_size":N,"target":"...","transport":"initiating"\|"continuity_ble_gatt"}` |
+| `mishare.send` | 立即返回 | `{"path":"/abs/file","paths":["/abs/a",...],"target":"device_id_or_name"}` | `{"status":"accepted","transfer_id":"...","transfer_ids":["...",...],"file_name":"...","file_size":N,"target":"...","transport":"initiating","ble_only_hint":false}` |
 | `mishare.cancel` | 2s | `{"task_id":"..."}`（或 `transfer_id`） | `{"status":"cancelled","task_id":"...","packet_len":N}` |
 | `mishare.status` | 2s | `{}` | `{"enabled":true,"service":"com.xiaomi.mirror:CrossFileShare","active_transfers":[...],"download_dir":"..."}` |
 | `mishare.transfers` | 2s | `{}` | 传输记录组成的**裸 JSON 数组** |
 | `ringfind.start` | 2s | `{"device_id":"...","device_name":"...","user_name":"..."}` | `{"status":<响铃状态>}` |
 | `ringfind.stop` | 2s | `{"device_id":"..."}` | `{"status":<响铃状态>}` |
-| `notify_trans.status` | 2s | `{}` | `{peer_id, phase, attempts, error_code, apps}` 数组，`phase` ∈ `disconnected`/`exchanging_key`/`subscribing`/`ready`/`permission_denied`/`switch_off`/`failed`/`timed_out` |
+| `notify_trans.status` | 2s | `{}` | `{peer_id, phase, attempts, error_code, apps, channel_ready, subscription_delivery}` 数组，`phase` ∈ `disconnected`/`exchanging_key`/`subscribing`/`ready`/`permission_denied`/`switch_off`/`failed`/`timed_out` |
 | `notify_trans.history` | 2s | `{}` | `{"notifications":[...]}` |
 | `notify_trans.delete` | 2s | `{"id":123}` | `{"deleted":true}` |
 | `notify_trans.clear` | 2s | `{}` | `{"cleared":true}` |
-| `plugin.capabilities` | 2s | `{}` | 网卡、地址、属性与支持的业务服务 |
+| `plugin.capabilities` | 2s | `{}` | 网卡、地址、属性、支持的业务服务及当前 BLE 角色状态（`ble`） |
 | `config.device_name.set` | 2s | `{"device_name":str}` | `{"device_name":str}`；首尾空白会去除，名称须为 1–64 个 UTF-8 字节且不含控制字符；写入配置后更新运行中的 BLE 广播，入站 Lyra 广播线程最多每 30 秒读取一次新名称，不会主动断开现有设备连接。 |
-| `mirror.status` | 2s | `{}` | 投屏会话状态、协议、本机 `miplay_id`、当前活跃投屏设备列表（`active_devices`）、按设备索引的 RTSP/MPEG-TS 统计（`device_streams` / `stream_stats`）与信令会话列表 |
+| `mirror.status` | 2s | `{}` | 投屏会话状态、协议、本机 `miplay_id`、当前活跃投屏设备列表（`active_devices`）、按设备索引的 RTSP/MPEG-TS 统计（`device_streams` / `stream_stats`）与信令会话列表。`mirror_cast_sessions[].file_server.status` 为 `unobserved`（未收到认证握手）、`not_advertised`（未声明端口）、`invalid_port`（端口越界）或 `advertised`（同时返回 `file_server.port`）。端口声明不能证明远程目录已授权。 |
 | `mirror.cast` | 2s | `{"device_key":"<ip[:port]>","device_id":"..."}` | 启动指定设备的 WFD RTSP Sink 连接手机 `WifiDisplaySource`（默认端口 `7236`）并接收 MPEG-2 TS 流（支持多设备并发） |
 | `mirror.open_screen` | 2s | `{"device_id":"...","ip":"...","session_id":0,"screen_id":0}` | 发送 `ProtoScreenAction(OPEN_SCREEN)` 控制消息并在提供 IP 时拉起 RTSP 会话（不影响其他已投屏设备） |
 | `mirror.inject_touch` | 2s | `{"device_id":"...","action":"down\|move\|up\|scroll","x":f64,"y":f64,"window_w":f64,"window_h":f64}` | 编码并注入多指触控或滚轮事件至指定设备的投屏控制通道 |
@@ -79,10 +79,11 @@ Base64/JSON 二次编解码。
 
 ### `mishare.send`
 
-处理函数先准备元数据、发出「正在发送」托盘通知、spawn 一个
-`mishare-send-<transfer_id>` 工作线程，然后立即返回。返回的 `status` 恒为
-`"transferring"`。初始 `transport` 为 `"initiating"`；当匹配到的设备既没有广播 IP
-地址也没有 KCP 端口时，为 `"continuity_ble_gatt"`。
+处理函数先为全部文件准备元数据和各自的传输记录，再启动
+`mishare-send-batch` 工作线程并立即返回。批次内文件顺序发送，跨批次也不会并发占用手机互传通道。
+返回的 `transfer_id`、`file_name` 和 `file_size` 保留首文件的兼容字段，
+`transfer_ids` 包含本批次全部任务。返回的 `status` 恒为
+`"accepted"`，仅表示已登记任务，不表示连接、许可或传输已经开始。初始 `transport` 为 `"initiating"`；`ble_only_hint` 为发现信息给出的介质提示，不是最终介质选择结果。
 
 完成、失败与进度都通过 `mishare.transfers` 观察。传输完成后记录的真实通道标签为
 `continuity_kcp`、`express_channel`、`continuity_p2p_kcp`、`continuity_ble_gatt`。
@@ -99,7 +100,8 @@ Base64/JSON 二次编解码。
 | `file_name` | string | 文件名（不含目录） |
 | `total_bytes` / `transferred_bytes` | i64 | 字节统计 |
 | `total_chunks` / `received_chunks` | i32 | 分块统计 |
-| `is_complete` | bool | 终态标志 |
+| `is_complete` | bool | 已确认业务完成 |
+| `phase` | string | `connecting`、`awaiting_acceptance`、`transferring`、`awaiting_confirmation`、`completed`、`failed`、`cancelled`、`outcome_unknown` |
 | `start_time_ms` | u64 | 墙钟时间 |
 | `is_inbound` | bool \| null | 旧版本落盘的记录为 `null` |
 | `peer_device_name` | string | 可能为空 |
@@ -108,12 +110,9 @@ Base64/JSON 二次编解码。
 
 ### `ringfind.start` / `ringfind.stop`
 
-两者都返回 `{"status": ...}`，其中 `status` 是 `RingFindShareChannelImpl` 上报的
-本地响铃状态。`ringfind.start` 带非空 `device_id` 时会在本地响铃并下发远端指令，
-随后安排 30 秒的 `stop_for_timeout`；`device_id` 为空时改为
-`start_ring(user, device)`，使用 `user_name`/`device_name`（默认值来自
-`crate::paths`），此时 30 秒超时由对端负责。`ringfind.stop` 下发远端停止指令并停止
-本地响铃。
+两者都返回 `{"status": ...}`。空 `device_id` 操作本机音频，返回本机结果；非空目标则登记独立远端操作，返回协议常量 `OK` 仅表示已受理，不表示手机已经开始或停止响铃。读取 `ringfind.status.remote_operations` 或完整快照的 `ringfind_operations` 查看按设备、操作 ID 维护的手机确认结果。
+
+完整快照的 `clipboard_apply_outcomes` 分别记录系统写入与历史保存（含领取中的 `pending`，重复投递仅重试失败落点），`clipboard_publications` 记录每个对端的交付状态；`mirror_operation_states` 区分投屏协商、播放、暂停及终止，`mirror_devices` 仍描述已打开的实际窗口。`mirror.status` 的全局阶段、活跃设备及 `operation_states` 取自同一操作快照；直接 `mirror.cast` 返回当前实际阶段，TCP 连接成功时不再固定返回 `streaming`。
 
 `notify_trans.history` 与 `ui.full_snapshot.notifications` 的每条历史记录都含
 `app_icon_path` 字段：可用的本地 PNG 绝对路径，或不可用时的 `null`。图标按 Android
@@ -126,6 +125,10 @@ Base64/JSON 二次编解码。
   "ok": true,
   "result": {
     "running": true,
+    "service_requested": true,
+    "service_running": true,
+    "engine_state": "running",
+    "wlan_listener_error": null,
     "listener_running": true,
     "transport_ready": true,
     "clipboard_monitor_running": true,
@@ -229,16 +232,9 @@ Windows 上 `discoverable` / `pairable` 恒为 `false`（WinRT 无对应可读�
 
 ## 连接语义
 
-`connected_device_count` 取**四个独立信号的的最大值**，不是「已认证路由数」：
+`running` 和 `service_requested` 表示启动意图。`service_running` 表示 SDK 和当前业务端口均在运行，`listener_running` 进一步要求 WLAN 监听已绑定。`engine_state` 为 `created`、`starting`、`running`、`stopping` 或 `stopped`。WLAN 失败时可以继续提供其他介质，具体错误在 `wlan_listener_error` 中。
 
-1. 可见的已发现设备中 `connection_state == Connected` 且 `sync_capable` 的数量；
-2. 已认证的实时路由（`connected_xiaomi_devices`）；
-3. MessageCenter 就绪（`SyncState::MessageCenterReady`）；
-4. BLE 剪贴板就绪（`ble_clipboard_ready`）。
-
-`transport_ready` 是（2）（3）（4）的逻辑或。只有当 `connected_device_count` 大于 0
-时，UI 才应展示「已连接设备」。`devices` 数组还可能包含仍在等待认证的已发现设备，
-它们的 `connection_state` 保持 `not_connected`。
+`connected_device_count` 按短设备 ID 合并当前的认证路由及已连接设备，并归并已知别名。`transport_ready` 要求当前认证 MessageCenter 或专用 BLE 剪贴板通路。仅发现的设备保持 `not_connected`。`ble_clipboard_ready` 表示已认证 BLE Topic 或仍有效的专用剪贴板拉取路径，A2 广播的提交结果通过 `ui.full_snapshot.clipboard_publications` 单独给出。
 
 对小米通用剪贴板而言，发布当前文本只是第一步。内核同时响应由手机发起的 Channel SDK/
 KCP 历史 RPC，包括缩略图元数据与全文拉取。因此 HyperOS 可以把条目写入输入法剪贴板
@@ -281,10 +277,9 @@ aiot_actions, audio_cast_receiver, screen_mirror_cast
 
 GPUI 桌面二进制（`xiaomi_interconnect`）独占剪贴板监视器
 （`host::local_clipboard`）、SQLite 连接（`host::storage`）、小米传输层
-（`runtime::sync`）与入站服务线程（`runtime::service_threads`）。不存在
-`clipboard_sync_daemon`，也没有控制 socket：`Runtime::set_process_runtime` 发布进程级
-`Arc<Runtime>`，所有 UI 调用直接进入 `Runtime::dispatch_daemon_request`。入站服务是
-本进程的一个线程——没有子可执行文件、没有管道、没有 stdin 命令流。
+（`src/runtime/sync`）与入站服务线程（`src/runtime/service_threads.rs`）。不存在
+`clipboard_sync_daemon`，也没有控制 socket：GPUI 在进程内独占发布的
+`Arc<Runtime>`，所有 UI 调用直接进入 `Runtime::dispatch_daemon_request`；底层的协议、发现、认证与平台 BLE/P2P 驱动已迁入 `sdk/crates/`（`interconnect-core` 与 `interconnect-driver-{linux,windows}`）并由 `Runtime` 装配。入站服务是本进程的一个线程——没有子可执行文件、没有管道、没有 stdin 命令流。
 
 `LaunchMode::from_args` 识别三种模式：
 

@@ -4,7 +4,11 @@
 pub mod assets;
 pub mod backend;
 pub mod components;
+mod logging;
+mod single_instance;
 mod store;
+#[cfg(unix)]
+mod ui_socket;
 pub mod theme;
 pub mod tray;
 pub mod views;
@@ -15,10 +19,6 @@ pub use self::views::mishare_window;
 
 use std::env;
 use std::fs;
-#[cfg(unix)]
-use std::io::Write;
-#[cfg(unix)]
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -28,157 +28,14 @@ use gpui::{
 };
 
 use self::backend::DaemonClient;
+use self::logging::init_logging;
 use self::mishare_window::MiShareConfirmWindow;
-use self::workspace::InterconnectWorkspace;
-fn ui_single_instance_socket_path() -> PathBuf {
-    crate::paths::default_data_directory().join("ui.sock")
-}
-
-/// 确保同一用户会话内最多只运行一个 GPUI 主窗口实例；若已有实例运行则唤醒它并返回 `None`。
+use self::single_instance::acquire_single_ui_instance;
 #[cfg(unix)]
-fn acquire_single_ui_instance() -> Option<UnixListener> {
-    let sock_path = ui_single_instance_socket_path();
-    if let Ok(mut stream) = UnixStream::connect(&sock_path) {
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-        let _ = stream.write_all(b"activate\n");
-        let _ = stream.flush();
-        return None;
-    }
-    if let Some(parent) = sock_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::remove_file(&sock_path);
-    let listener = UnixListener::bind(&sock_path).ok()?;
-    let _ = listener.set_nonblocking(true);
-    Some(listener)
-}
-
-/// Windows `std` 不支持 Unix 域套接字，因此改用会话局部命名互斥锁做单实例仲裁；
-/// 二次启动时按窗口标题唤醒已有窗口后退出。
+use self::single_instance::{UiSocketGuard, ui_single_instance_socket_path};
 #[cfg(target_os = "windows")]
-fn acquire_single_ui_instance() -> Option<()> {
-    use windows::core::HSTRING;
-    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
-    use windows::Win32::System::Threading::CreateMutexW;
-
-    unsafe {
-        let name = HSTRING::from("Local\\com.xiaomi.interconnect.ui");
-        let Ok(handle) = CreateMutexW(None, true, &name) else {
-            // 即使创建互斥锁失败也应允许应用启动；宁可多开实例也不拒绝运行。
-            return Some(());
-        };
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            let _ = CloseHandle(handle);
-            activate_existing_window();
-            return None;
-        }
-        // 刻意不关闭该互斥锁句柄：须由当前进程整个生命周期持续持有（仅丢弃 HANDLE 变量不会关闭内核句柄）。
-        let _held = handle;
-        Some(())
-    }
-}
-
-/// 唤醒并置顶已在运行的实例窗口。
-///
-/// `ShowWindow(SW_RESTORE)` 可恢复被 `SW_HIDE` 隐藏的窗口；切换 `HWND_TOPMOST` 再取消
-/// 可绕过其他进程的前台锁限制将其抬至 Z 序顶层；若仍未获得焦点，则用 `AttachThreadInput` 兜底。
-#[cfg(target_os = "windows")]
-fn activate_existing_window() {
-    use windows::core::HSTRING;
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{
-        AttachThreadInput, EVENT_MODIFY_STATE, GetCurrentThreadId, OpenEventW, SetEvent,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, BringWindowToTop, FindWindowW, GetForegroundWindow,
-        GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow, SW_RESTORE,
-    };
-
-    unsafe {
-        let Ok(window) = FindWindowW(None, &HSTRING::from("小米互联")) else {
-            return;
-        };
-        let _ = ShowWindow(window, SW_RESTORE);
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(window, Some(&mut pid));
-        if pid != 0 {
-            let _ = AllowSetForegroundWindow(pid);
-        }
-        if let Ok(event) = OpenEventW(
-            EVENT_MODIFY_STATE,
-            false,
-            &HSTRING::from(UI_ACTIVATE_EVENT_NAME),
-        ) {
-            let _ = SetEvent(event);
-            let _ = CloseHandle(event);
-        }
-        let _ = SetWindowPos(
-            window,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        );
-        let _ = SetWindowPos(
-            window,
-            Some(HWND_NOTOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE,
-        );
-        let _ = BringWindowToTop(window);
-        let _ = SetForegroundWindow(window);
-        if GetForegroundWindow() == window {
-            return;
-        }
-        let foreground = GetForegroundWindow();
-        if foreground.0.is_null() {
-            return;
-        }
-        let foreground_thread = GetWindowThreadProcessId(foreground, None);
-        let current_thread = GetCurrentThreadId();
-        if foreground_thread == 0 || foreground_thread == current_thread {
-            return;
-        }
-        if AttachThreadInput(current_thread, foreground_thread, true).as_bool() {
-            let _ = SetForegroundWindow(window);
-            let _ = AttachThreadInput(current_thread, foreground_thread, false);
-        }
-    }
-}
-
-/// 二次启动时触发的命名事件，通知已运行实例自行抬升窗口（仅靠 `SW_RESTORE` 可能仍被前台窗口遮挡）。
-#[cfg(target_os = "windows")]
-const UI_ACTIVATE_EVENT_NAME: &str = "Local\\com.xiaomi.interconnect.activate";
-
-#[cfg(target_os = "windows")]
-fn create_ui_activate_event() -> Option<windows::Win32::Foundation::HANDLE> {
-    use windows::core::HSTRING;
-    use windows::Win32::System::Threading::CreateEventW;
-
-    unsafe { CreateEventW(None, false, false, &HSTRING::from(UI_ACTIVATE_EVENT_NAME)).ok() }
-}
-
-#[cfg(not(any(unix, target_os = "windows")))]
-fn acquire_single_ui_instance() -> Option<()> {
-    Some(())
-}
-
-struct UiSocketGuard {
-    path: PathBuf,
-}
-
-impl Drop for UiSocketGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
+use self::single_instance::create_ui_activate_event;
+use self::workspace::InterconnectWorkspace;
 fn optimize_gui_process_memory_and_gpu() {
     #[cfg(target_os = "linux")]
     unsafe {
@@ -217,6 +74,7 @@ fn open_mishare_confirm_window_in_app(
     reply: Option<ConfirmationReply>,
     in_process: bool,
     auto_accept: bool,
+    client: Option<DaemonClient>,
     cx: &mut App,
 ) {
     let out_close = out_path.clone();
@@ -271,6 +129,7 @@ fn open_mishare_confirm_window_in_app(
                     win_handle,
                     in_process,
                     auto_accept,
+                    client,
                     cx,
                 )
             });
@@ -303,6 +162,7 @@ pub fn run_mishare_confirm_window(
             None,
             false,
             false,
+            None,
             cx,
         );
         cx.activate(true);
@@ -369,104 +229,6 @@ impl LaunchMode {
     }
 }
 
-/// 非阻塞日志写入器：业务线程只把格式化结果入队，独立线程负责落盘。
-///
-/// 文件写入被杀软/磁盘阻塞时只积压或丢弃日志（队列满丢新条目），
-/// 绝不冻结业务线程——实测一次 2.5 分钟的 `File::write` 阻塞曾让所有
-/// 打日志的线程连同各自持有的业务锁一起冻住，整个应用假死后自行恢复。
-struct LogWriter {
-    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
-}
-
-impl std::io::Write for LogWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let _ = self.tx.try_send(buf.to_vec());
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriter {
-    type Writer = LogWriter;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        LogWriter {
-            tx: self.tx.clone(),
-        }
-    }
-}
-
-/// 日志文件轮转阈值。巨文件会诱发杀软实时扫描反复阻塞追加写（实测 128 MiB 的
-/// `app.log` 连续数分钟写停滞），且无界增长占盘；超过阈值即轮转，保留一份 `.1`。
-const LOG_ROTATE_BYTES: u64 = 32 * 1024 * 1024;
-
-/// 轮转 `app.log`：先删旧备份再重命名（Windows 上重命名到已存在目标会失败）。
-fn rotate_log(data_dir: &std::path::Path, log_path: &std::path::Path) {
-    let _ = fs::remove_file(data_dir.join("app.log.1"));
-    let _ = fs::rename(log_path, data_dir.join("app.log.1"));
-}
-
-/// 单进程日志初始化：由单一订阅器独占写入 `<data_dir>/app.log`，替代旧版多进程各自的 stderr 管道。
-fn init_logging(data_dir: &std::path::Path) {
-    let log_path = data_dir.join("app.log");
-    // 启动时超限先轮转：不把新进程继续拴在已经诱发写阻塞的巨文件上。
-    if fs::metadata(&log_path)
-        .map(|meta| meta.len() >= LOG_ROTATE_BYTES)
-        .unwrap_or(false)
-    {
-        rotate_log(data_dir, &log_path);
-    }
-    let Ok(file) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-    else {
-        return;
-    };
-    let mut written = fs::metadata(&log_path).map(|meta| meta.len()).unwrap_or(0);
-    // 2048 条 × 平均 ~200 字节 ≈ 400 KiB 缓冲；写盘卡住时超过即丢弃。
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2048);
-    let rotate_dir = data_dir.to_path_buf();
-    let rotate_path = log_path.clone();
-    let writer = std::thread::Builder::new()
-        .name("app-log-writer".to_owned())
-        .spawn(move || {
-            use std::io::Write as _;
-            let mut file = Some(file);
-            for buf in rx {
-                let Some(handle) = file.as_mut() else {
-                    break;
-                };
-                let _ = handle.write_all(&buf);
-                written += buf.len() as u64;
-                if written >= LOG_ROTATE_BYTES {
-                    // Windows 上重命名打开中的文件会失败，先关再转。
-                    drop(file.take());
-                    rotate_log(&rotate_dir, &rotate_path);
-                    file = fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&rotate_path)
-                        .ok();
-                    written = 0;
-                }
-            }
-        });
-    if writer.is_err() {
-        return;
-    }
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_ansi(false)
-        .with_writer(LogWriter { tx })
-        .try_init();
-}
-
 pub fn run_main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mode = LaunchMode::from_args(&args);
@@ -489,6 +251,7 @@ pub fn run_main() {
     let Some(ui_listener) = acquire_single_ui_instance() else {
         return;
     };
+    #[cfg(unix)]
     let _guard = UiSocketGuard {
         path: ui_single_instance_socket_path(),
     };
@@ -506,7 +269,10 @@ pub fn run_main() {
         }
     };
     let _ = runtime.load_credential();
-    crate::runtime::set_process_runtime(&runtime);
+    let notification_owner = std::sync::Arc::downgrade(&runtime);
+    crate::host::notify::install_notification_policy(Box::new(move || {
+        notification_owner.upgrade().is_some_and(|runtime| runtime.notifications_enabled())
+    }));
     runtime.file_transfer.install_confirmation_handler(std::sync::Arc::new(enqueue_receive_prompt));
     // 桌面宿主明确选择保留同账号互传免确认体验；只对当前已认证账号授权，
     // 未登录、账号换代或业务关闭时不允许旧连接继续接收。
@@ -524,36 +290,27 @@ pub fn run_main() {
         }
     }));
     if runtime.cross_device_flow_enabled() {
-        let _ = runtime.start_unified_service();
+        if let Err(error) = runtime.start_unified_service() {
+            tracing::warn!(%error, "启动互联服务失败");
+            runtime.set_last_error(format!("启动互联服务失败：{error}"));
+        }
     }
     // 本 GUI 进程是本地剪贴板监听的唯一持有者，必须在此启动采集线程。
     let _ = runtime.start_clipboard_monitor_worker();
 
-    let client = DaemonClient::new();
+    let client = DaemonClient::new(runtime.clone());
     #[cfg(target_os = "linux")]
     let _ = crate::host::desktop_scope::register();
 
-    let mut initial_logged_in = client.fetch_snapshot().logged_in;
-    if !initial_logged_in {
-        let d2d_path = crate::continuity::identity::bootstrap::BootstrapPaths::for_data_dir(
-            &data_dir,
-        )
-        .d2d_keys;
-        if d2d_path.is_file() {
-            for _ in 0..8 {
-                std::thread::sleep(Duration::from_millis(50));
-                if client.fetch_snapshot().logged_in {
-                    initial_logged_in = true;
-                    break;
-                }
-            }
-        }
-    }
+    let initial_logged_in = runtime.is_logged_in() == 1;
 
     #[cfg(not(unix))]
     let _ = &ui_listener;
+    #[cfg(unix)]
+    let ui_socket = ui_socket::UiSocketWorker::start(ui_listener, &runtime);
 
     optimize_gui_process_memory_and_gpu();
+    let tray_owner = std::sync::Arc::downgrade(&runtime);
     gpui_platform::application().with_assets(assets::EmbeddedImages).run(move |cx: &mut App| {
         // 登录态切换（登录页 -> 主工作区）时会替换窗口；若按“最后窗口关闭即退出”会在交接瞬间误退，
         // 因此显式控制退出时机：点标题栏关闭仅隐藏窗口，仅托盘“退出”或显式退出动作才调用 `cx.quit()`。
@@ -563,11 +320,7 @@ pub fn run_main() {
         workspace::bind_workspace_keys(cx);
         mishare_window::bind_mishare_window_keys(cx);
         GPUI_MAIN_LOOP_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
-        let (init_size, min_size) = if initial_logged_in {
-            (size(px(980.0), px(680.0)), size(px(820.0), px(560.0)))
-        } else {
-            (size(px(360.0), px(490.0)), size(px(340.0), px(460.0)))
-        };
+        let (init_size, min_size) = workspace_window_sizes(initial_logged_in);
         let bounds = Bounds::centered(None, init_size, cx);
         let window_handle = cx
             .open_window(
@@ -593,7 +346,7 @@ pub fn run_main() {
                             window.refresh();
                         })
                         .detach();
-                        InterconnectWorkspace::new(cx)
+                        InterconnectWorkspace::new(client.clone(), cx)
                     });
                     if let Ok(mut slot) = ACTIVE_WORKSPACE_VIEW.lock() {
                         *slot = Some(view.clone());
@@ -641,6 +394,7 @@ pub fn run_main() {
                                 req.reply,
                                 true,
                                 auto_accept,
+                                Some(client.clone()),
                                 cx,
                             );
                         }
@@ -663,26 +417,7 @@ pub fn run_main() {
                 }
                 let mut activated = false;
                 #[cfg(unix)]
-                while let Ok((mut stream, _)) = ui_listener.accept() {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                    let mut buf = [0u8; 4096];
-                    let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
-                    let line = std::str::from_utf8(&buf[..n]).unwrap_or("").trim();
-                    if line.starts_with('{') {
-                        if let Some(rt) = crate::runtime::process_runtime() {
-                            let resp = rt.dispatch_daemon_request(line);
-                            if let Ok(mut out) = serde_json::to_vec(&resp) {
-                                out.push(b'\n');
-                                let _ = stream.write_all(&out);
-                                let _ = stream.flush();
-                            }
-                        }
-                    } else {
-                        activated = true;
-                    }
-                }
+                { activated |= ui_socket.take_activation(); }
                 #[cfg(target_os = "windows")]
                 if let Some(event) = activate_event.as_ref() {
                     use windows::Win32::Foundation::WAIT_OBJECT_0;
@@ -696,7 +431,7 @@ pub fn run_main() {
                         || TRAY_OPEN_REQUESTED.store(true, std::sync::atomic::Ordering::Release),
                         || TRAY_QUIT_REQUESTED.store(true, std::sync::atomic::Ordering::Release),
                     );
-                    if let Some(rt) = crate::runtime::process_runtime() {
+                    if let Some(rt) = tray_owner.upgrade() {
                         if rt.tray_flash_enabled() {
                             if rt.take_tray_flash_requested() {
                                 tray.trigger_flash();
@@ -777,9 +512,8 @@ static LAST_WORKSPACE_BOUNDS: std::sync::Mutex<Option<Bounds<gpui::Pixels>>> =
 /// 在平台窗口销毁前记住几何位置，便于从托盘重新打开时在原位置恢复。
 #[cfg(not(target_os = "windows"))]
 fn remember_closed_workspace_window(window: &Window) {
-    if let Ok(mut slot) = LAST_WORKSPACE_BOUNDS.lock() {
-        *slot = Some(window.bounds());
-    }
+    *crate::host::lock_policy::reset_cache(&LAST_WORKSPACE_BOUNDS, "工作台窗口位置") =
+        Some(window.bounds());
     if let Ok(mut slot) = ACTIVE_WORKSPACE_WINDOW.lock() {
         *slot = None;
     }
@@ -832,10 +566,9 @@ fn reopen_active_workspace_window(cx: &mut App) {
     let Some(view) = view else {
         return;
     };
-    let old_bounds = LAST_WORKSPACE_BOUNDS
-        .lock()
-        .ok()
-        .and_then(|slot| *slot)
+    let old_bounds = (*crate::host::lock_policy::reset_cache(
+        &LAST_WORKSPACE_BOUNDS, "工作台窗口位置",
+    ))
         .unwrap_or_default();
     let logged_in = view.read(cx).snapshot(cx).logged_in;
     reopen_centered_workspace_window(view, logged_in, old_bounds, cx);
@@ -861,17 +594,22 @@ fn show_hidden_workspace_window() {
     }
 }
 
+/// 冷启动和切换登录态共用初始尺寸、最小尺寸（逻辑像素）。
+fn workspace_window_sizes(logged_in: bool) -> (gpui::Size<gpui::Pixels>, gpui::Size<gpui::Pixels>) {
+    if logged_in {
+        (size(px(900.0), px(560.0)), size(px(820.0), px(560.0)))
+    } else {
+        (size(px(360.0), px(490.0)), size(px(340.0), px(460.0)))
+    }
+}
+
 pub fn reopen_centered_workspace_window(
     view: gpui::Entity<InterconnectWorkspace>,
     logged_in: bool,
     old_bounds: Bounds<gpui::Pixels>,
     cx: &mut App,
 ) {
-    let (target_size, min_size) = if logged_in {
-        (size(px(980.0), px(680.0)), size(px(820.0), px(560.0)))
-    } else {
-        (size(px(360.0), px(490.0)), size(px(340.0), px(460.0)))
-    };
+    let (target_size, min_size) = workspace_window_sizes(logged_in);
     let bounds = if old_bounds.origin.x > px(0.0) || old_bounds.origin.y > px(0.0) {
         let cx_pt = old_bounds.origin.x + old_bounds.size.width * 0.5;
         let cy_pt = old_bounds.origin.y + old_bounds.size.height * 0.5;

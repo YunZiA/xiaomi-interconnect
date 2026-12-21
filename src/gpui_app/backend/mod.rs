@@ -1,5 +1,6 @@
 pub mod client;
 pub(crate) mod map_tiles;
+mod profile_cache;
 pub mod models;
 
 pub use crate::services::notify_trans::{ClientPhase, ClientStatus};

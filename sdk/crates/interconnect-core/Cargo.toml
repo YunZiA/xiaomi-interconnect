@@ -6,7 +6,8 @@ edition.workspace = true
 
 [features]
 default = []
-account-enrol = ["dep:reqwest", "dep:rustls"]
+test-support = []
+account-enrol = ["dep:reqwest", "dep:rustls", "dep:sha1"]
 
 [dependencies]
 anyhow.workspace = true
@@ -15,7 +16,7 @@ tracing.workspace = true
 aes = "0.9"
 aes-gcm = "0.11"
 base64 = "0.23"
-chrono = { version = "0.4", features = ["serde"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 hex = "0.4"
 kcp = "0.6"
 mdns-sd = "0.21"
@@ -24,7 +25,7 @@ p256 = { version = "0.14", features = ["ecdh"] }
 prost = "0.14"
 rand = "0.10"
 sha2 = "0.11"
-sha1 = "0.11"
+sha1 = { version = "0.11", optional = true }
 socket2 = "0.6"
 uuid = { version = "1", features = ["v4"] }
 serde = { version = "1", features = ["derive"] }
@@ -36,4 +37,4 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", default-features = false, features = ["Win32_Networking_WinSock"] }
+windows-sys = { version = "0.61", default-features = false, features = ["Win32_Networking_WinSock"] }

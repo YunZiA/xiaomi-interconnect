@@ -2,14 +2,15 @@
 //!
 //! 角色资源归 BleRoles 所有，只有本代次的工作线程消费重组后的 GATT 报文。
 
-use super::{wlan::WlanGeneration, EngineInner, HostSnapshot};
+use super::{authenticated::AuthenticatedGeneration, EngineInner, HostSnapshot};
 use crate::{
-    ble_proto::{build_fcc0_service_data_for_type, continuity_gatt_services, BleSessionManager, XiaomiAdvPayloadBuilder, XiaomiBleAdvertisement},
+    ble_proto::{build_fcc0_service_data_for_type, continuity_gatt_services, BleSessionManager, XiaomiAdvPayloadBuilder},
     driver_api::{BleStatus, GattServiceConfig, InboundGattPacket, StopToken},
     message_center::{TopicEnvelope, TopicRouteContext},
     netbus::{peer::PeerIdentity, session_registry::{SessionHandle, SessionRegistration}},
     sdk::{AuthenticatedTrust, ChannelDirection, EngineEvent, MediumKind, PeerMetadata},
     session::{ble_auth::{AuthorizedRoute, GattAuthSession}, ble_topic::{dispatch_ble_module, BleModuleReply}},
+    util::lock_policy::lock_required,
     wire::{
         logical_channel::{encode_connected_module_payload_v2, encode_typed_module_payload, PayloadModule},
         netbus_frame::TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
@@ -18,7 +19,7 @@ use crate::{
     },
 };
 use anyhow::{ensure, Context, Result};
-use std::{collections::{HashMap, HashSet}, sync::Arc, time::Duration};
+use std::{collections::{HashMap, HashSet}, sync::Arc, time::{Duration, Instant}};
 use tokio::sync::mpsc;
 
 mod central;
@@ -27,8 +28,19 @@ mod central;
 mod tests;
 
 pub(super) struct BlePrepared {
-    pub(super) observer: Option<(Arc<BleSessionManager>, mpsc::Receiver<XiaomiBleAdvertisement>)>,
+    pub(super) observer: Option<(Arc<BleSessionManager>, mpsc::Receiver<crate::driver_api::BleScanObservation>)>,
     pub(super) inbound: Option<mpsc::Receiver<InboundGattPacket>>,
+    pub(super) usable: bool,
+}
+
+fn wait_start_role<T>(stop: &StopToken, operation: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    crate::util::async_rt::block_on_borrowed(async {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => Err(crate::driver_api::StopRequested.into()),
+            result = operation => result,
+        }
+    })
 }
 
 fn advertisement(snapshot: &HostSnapshot, a2_payload: &[u8]) -> Result<XiaomiAdvPayloadBuilder> {
@@ -52,20 +64,22 @@ struct RegisteredRoute {
 
 impl EngineInner {
     /// 缺少单个可选角色不会阻止 WLAN；若驱动角色启动失败，发布实际状态而非伪造能力。
-    pub(super) fn prepare_ble(&self, generation: u64, snapshot: &HostSnapshot) -> Result<Option<BlePrepared>> {
-        if !self.config.network.manage_wlan { return Ok(None); }
+    pub(super) fn prepare_ble(&self, generation: u64, snapshot: &HostSnapshot, stop: &StopToken) -> Result<Option<BlePrepared>> {
+        stop.check()?;
         let fixed_driver = self.drivers.ble.clone();
         let factory = self.ble_extensions.driver_factory();
         if fixed_driver.is_none() && factory.is_none() { return Ok(None); }
         crate::util::async_rt::block_on(self.ble.begin(generation).stop());
+        stop.check()?;
         self.ble_extensions.begin(generation, snapshot.identity_revision);
         let driver = match fixed_driver {
             Some(driver) => driver,
             None => {
                 let factory = factory.expect("已检查 BLE 驱动工厂");
-                match crate::util::async_rt::block_on(async move { factory.open().await }) {
+                match wait_start_role(stop, factory.open()) {
                     Ok(driver) => driver,
                     Err(error) => {
+                        stop.check()?;
                         let status = BleStatus::Unsupported { reason: error.to_string() };
                         self.ble.set_failure(generation, status.clone());
                         self.events.publish(EngineEvent::DriverStatusChanged { status });
@@ -74,18 +88,21 @@ impl EngineInner {
                 }
             }
         };
+        stop.check()?;
         let capabilities = driver.capabilities();
         let Some(manager) = self.ble.install_driver(generation, driver.clone()) else { return Ok(None); };
         let mut observer = None;
         let mut inbound = None;
         let mut failed = Vec::new();
+        let mut usable = capabilities.connect;
         if capabilities.observe {
             let (tx, rx) = mpsc::channel(64);
             let roles = self.ble.clone();
-            match crate::util::async_rt::block_on(async move { roles.observe(generation, tx).await }) {
-                Ok(()) => observer = Some((manager, rx)),
+            match wait_start_role(stop, roles.observe(generation, tx)) {
+                Ok(()) => { observer = Some((manager, rx)); usable = true; }
                 Err(error) => failed.push(format!("扫描：{error:#}")),
             }
+            stop.check()?;
         }
         if capabilities.serve {
             let (tx, rx) = mpsc::channel(32);
@@ -93,18 +110,20 @@ impl EngineInner {
             services.extend(self.ble_extensions.peripheral_services());
             let config = GattServiceConfig { services };
             let roles = self.ble.clone();
-            let result = config.validate().and_then(|()| crate::util::async_rt::block_on(async move { roles.peripheral(generation, config).await }));
+            let result = config.validate().and_then(|()| wait_start_role(stop, roles.peripheral(generation, config)));
             match result {
-                Ok(()) => inbound = Some(rx),
+                Ok(()) => { inbound = Some(rx); usable = true; }
                 Err(error) => failed.push(format!("外设：{error:#}")),
             }
+            stop.check()?;
         }
         if capabilities.advertise_manufacturer {
             let roles = self.ble.clone();
             let result = advertisement(snapshot, &[]).and_then(|builder| {
-                crate::util::async_rt::block_on(async move { roles.advertise(generation, &builder).await })
+                wait_start_role(stop, roles.advertise(generation, &builder))
             });
-            if let Err(error) = result { failed.push(format!("广播：{error:#}")); }
+            match result { Ok(()) => usable = true, Err(error) => failed.push(format!("广播：{error:#}")) }
+            stop.check()?;
             // 即使驱动只有广播角色，工作线程仍负责宿主快照变更后刷新广播。
             if inbound.is_none() {
                 let (_, receiver) = mpsc::channel(1);
@@ -115,25 +134,36 @@ impl EngineInner {
             self.ble.set_failure(generation, BleStatus::Failed { error: failed.join("；") });
         }
         self.events.publish(EngineEvent::DriverStatusChanged { status: self.ble.snapshot().0 });
-        Ok(Some(BlePrepared { observer, inbound }))
+        Ok(Some(BlePrepared { observer, inbound, usable }))
     }
 
     pub(super) fn run_ble_worker(
         self: Arc<Self>, generation: u64, stop: StopToken, mut inbound: mpsc::Receiver<InboundGattPacket>,
-        sessions: SessionHandle, wlan: Option<Arc<WlanGeneration>>,
+        sessions: SessionHandle, authenticated: Option<Arc<AuthenticatedGeneration>>,
+        initial_revision: u64, identity_revision: u64,
     ) {
         let mut auth = GattAuthSession::new(generation);
         let mut registered = HashMap::<String, RegisteredRoute>::new();
         let mut seen_connections = HashSet::<String>::new();
-        let mut revision = self.host_snapshot.lock().unwrap().revision;
+        // 广播实际使用的是启动准备时的版本，不是线程首次运行时读取的最新版本。
+        let mut revision = initial_revision;
         let advertise = self.ble.manufacturer_supported(generation);
-        let identity_revision = self.host_snapshot.lock().unwrap().identity_revision;
+        let mut next_device_info = Instant::now() + Duration::from_secs(5);
         let mut advertisement_revision = 1;
         let active = || !stop.is_stopped() && sessions.is_active()
             && self.ble.generation() == Some(generation)
-            && self.host_snapshot.lock().unwrap().identity_revision == identity_revision;
+            && self.host_snapshot.lock().is_ok_and(|host| host.identity_revision == identity_revision)
+            && authenticated.as_ref().is_none_or(|context| !context.stores.is_poisoned() && !context.published.is_poisoned());
         while active() {
-            let snapshot = self.host_snapshot.lock().unwrap().clone();
+            let mut first = super::recv_or_tick(Some(&mut inbound), &stop, Duration::from_millis(10));
+            if !active() { break; }
+            let Ok(snapshot) = lock_required(&self.host_snapshot, "宿主身份快照").map(|host| host.clone()) else { break; };
+            if Instant::now() >= next_device_info {
+                if let Some(context) = authenticated.as_ref() {
+                    if context.refresh_version(&stop).is_err() { break; }
+                }
+                next_device_info = Instant::now() + Duration::from_secs(5);
+            }
             let (payload_revision, a2_payload) = self.ble_extensions.advertisement_payload(generation, identity_revision).unwrap_or_default();
             if advertise && (revision != snapshot.revision || advertisement_revision != payload_revision) {
                 let roles = self.ble.clone();
@@ -154,8 +184,8 @@ impl EngineInner {
             });
             registered.retain(|source, registered| {
                 let current = self.ble.accepts_connection(generation, source) && auth.is_current(source, &registered.route)
-                    && wlan.as_ref().is_some_and(|wlan| {
-                        wlan.stores.lock().unwrap().trusted_peers.get(&registered.route.peer.credential.did) == Some(&registered.route.peer.credential)
+                    && authenticated.as_ref().is_some_and(|context| {
+                        context.stores.lock().is_ok_and(|stores| stores.trusted_peers.get(&registered.route.peer.credential.did) == Some(&registered.route.peer.credential))
                     });
                 if !current {
                     // 同一物理连接上正进行的新认证可能已经撤销旧逻辑绑定；
@@ -166,18 +196,18 @@ impl EngineInner {
                 current
             });
             for _ in 0..32 {
-                let Ok(packet) = inbound.try_recv() else { break; };
+                let Some(packet) = first.take().or_else(|| inbound.try_recv().ok()) else { break; };
                 if !active() { break; }
                 if !self.ble.accepts_connection(generation, &packet.peer) {
                     auth.revoke_connection(&packet.peer);
                     continue;
                 }
                 seen_connections.insert(packet.peer.clone());
-                let Some(wlan) = wlan.as_ref() else { continue; };
-                let local_info = wlan.published.lock().unwrap().1.clone();
+                let Some(context) = authenticated.as_ref() else { continue; };
+                let Ok(local_info) = lock_required(&context.published, "运行代次身份属性").map(|published| published.1.clone()) else { break; };
                 let output = {
-                    let mut stores = wlan.stores.lock().unwrap();
-                    auth.process(&packet.peer, &packet.payload, &wlan.identity, &local_info,
+                    let Ok(mut stores) = lock_required(&context.stores, "运行代次可信存储") else { break; };
+                    auth.process(&packet.peer, &packet.payload, &context.identity, &local_info,
                         &mut stores, &self.p2p, &stop)
                 };
                 let is_auth_transition = output.as_ref().is_ok_and(|output| output.authenticated.is_some());
@@ -209,8 +239,8 @@ impl EngineInner {
                         let Some(registered) = registered.get(&packet.peer) else { return Ok(()); };
                         let route_active = || active() && self.ble.accepts_connection(generation, &packet.peer)
                             && auth.is_current(&packet.peer, &route) && auth.is_current(&packet.peer, &registered.route)
-                            && wlan.stores.lock().unwrap().trusted_peers.get(&route.peer.credential.did) == Some(&route.peer.credential);
-                        self.dispatch_ble_payload(generation, &packet.peer, &route, &registered.identity, &local_info, &clear, wlan, route_active)?;
+                            && context.stores.lock().is_ok_and(|stores| stores.trusted_peers.get(&route.peer.credential.did) == Some(&route.peer.credential));
+                        self.dispatch_ble_payload(generation, &packet.peer, &route, &registered.identity, &local_info, &clear, context, route_active)?;
                     }
                     Ok(())
                 });
@@ -225,20 +255,19 @@ impl EngineInner {
                     }
                 }
             }
-            if let Some(wlan) = wlan.as_ref() {
-                let local_info = wlan.published.lock().unwrap().1.clone();
+            if let Some(context) = authenticated.as_ref() {
+                let Ok(local_info) = lock_required(&context.published, "运行代次身份属性").map(|published| published.1.clone()) else { break; };
                 for (source, registered) in &registered {
                     if !active() || !auth.is_current(source, &registered.route) || !self.ble.accepts_connection(generation, source) { continue; }
-                    for publication in registered.registration.take_topics() {
-                        if !active() || !self.topics.is_enabled(&publication.key) || !auth.is_current(source, &registered.route) { continue; }
-                        if wlan.stores.lock().unwrap().trusted_peers.get(&registered.route.peer.credential.did) != Some(&registered.route.peer.credential) { break; }
-                        if let Err(error) = self.send_ble_topic(generation, source, &registered.route, &registered.identity, &local_info, &publication) {
-                            tracing::debug!(%error, "BLE 主题发布未发送");
+                    for publication in registered.registration.claim_topics() {
+                        if !active() || !self.topics.is_enabled(&publication.payload().key) || !auth.is_current(source, &registered.route) { continue; }
+                        if !context.stores.lock().is_ok_and(|stores| stores.trusted_peers.get(&registered.route.peer.credential.did) == Some(&registered.route.peer.credential)) { break; }
+                        if let Err(error) = publication.submit_with(|publication| self.send_ble_topic(generation, source, &registered.route, &registered.identity, &local_info, publication)) {
+                            tracing::debug!(%error, "BLE 主题发布结果未知");
                         }
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(10));
         }
         for (_, registered) in registered.drain() {
             self.events.message_center_closed(generation, &registered.identity, MediumKind::Ble);
@@ -248,7 +277,7 @@ impl EngineInner {
 
     #[allow(clippy::too_many_arguments)]
     fn dispatch_ble_payload(&self, generation: u64, source: &str, route: &AuthorizedRoute, peer: &PeerIdentity,
-        local_info: &TrustedDeviceInfoFrame, clear: &[u8], wlan: &WlanGeneration, active: impl Fn() -> bool) -> Result<()> {
+        local_info: &TrustedDeviceInfoFrame, clear: &[u8], authenticated: &AuthenticatedGeneration, active: impl Fn() -> bool) -> Result<()> {
         let context = TopicRouteContext { peer: peer.clone(), medium: MediumKind::Ble,
             direction: ChannelDirection::Inbound, trust: AuthenticatedTrust::SameAccount, channel_id: route.conn_id };
         let outcome = dispatch_ble_module(&context, local_info, clear, &self.topics, true, &active)?;
@@ -257,7 +286,7 @@ impl EngineInner {
                 subject: route.peer.credential.subject()?,
                 public_key: route.peer.credential.public_key_bytes()?,
             };
-            wlan.stores.lock().unwrap().record_authenticated_adv_key(&wlan.identity, &verified, key)?;
+            lock_required(&authenticated.stores, "运行代次可信存储")?.record_authenticated_adv_key(&authenticated.identity, &verified, key)?;
         }
         if let Some(metadata) = outcome.metadata.as_ref().filter(|_| active()) {
             self.events.peer_metadata_updated(generation, peer.clone(), MediumKind::Ble,
@@ -267,7 +296,8 @@ impl EngineInner {
             if !active() { break; }
             match reply {
                 BleModuleReply::Networking(body) => self.send_ble_module(generation, source, route, PayloadModule::Networking, &body)?,
-                BleModuleReply::Topic(reply) if self.topics.is_enabled(&reply.key) => self.send_ble_topic(generation, source, route, peer, local_info, &reply)?,
+                BleModuleReply::Topic(reply) if self.topics.is_enabled(&reply.payload().key) => reply.submit_with(|envelope|
+                    self.send_ble_topic(generation, source, route, peer, local_info, envelope))?,
                 BleModuleReply::Topic(_) => {}
             }
         }

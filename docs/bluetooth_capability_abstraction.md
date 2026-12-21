@@ -1,13 +1,9 @@
-# 蓝牙能力抽象与平台适配设计（提案）
+# 蓝牙能力抽象与平台适配设计（历史提案与实现记录）
 
-> 文档状态：**Windows 侧已实现，P1 收口仍未做**。`BleStatus` / `BleCapabilities`
-> （`src/bluetooth/capabilities.rs`）与 WinRT 的 adapter / GATT 客户端 / GATT 服务端
-> （`src/bluetooth/winrt_adapter.rs`、`gatt_client/winrt_backend.rs`、`gatt_server_winrt.rs`）
-> 均已落地，`start_ble_discovery` 在 Windows 上会真正启动扫描、广播与服务端，
-> 状态进入 `service.snapshot` 的 `ble` / `ble_adapter_info` 与设置弹窗的「诊断」标签页。
-> 仍是提案的部分：`BleLink` 角色化 trait、四个入口收敛、移除 `ble_adapter` 字段。
-> 适用范围：`src/bluetooth/`（传输底座）、`src/runtime/sync/`（BLE 调度）与其调用方。
-> 不在范围：协议帧编解码、D2D 加密、业务路由策略（这些已在模块文档中定稿）。
+> **2026-12-06 SDK 分仓注记**：BLE 角色与通用协议已迁到 `sdk/crates/interconnect-core`，
+> BlueZ/WinRT 原生实现已迁到 `sdk/crates/interconnect-driver-{linux,windows}`。设备端点、
+> 通用 GATT 外设契约、当前平台限制和验证范围请以 [SDK BLE 驱动文档](../sdk/docs/ble-driver.md) 与
+> [模块 10 文档](modules/10_sdk_migration.md) 为准。以下保留历史提案、演进脉络与真机实测记录。
 
 ---
 
@@ -44,10 +40,9 @@
 `docs/` 移出归档。本设计**不沿用**那种「把 BlueZ 的类型换个名字分目录」的做法，而是从
 「运行时到底需要什么能力」出发。
 
-> **进展**：上表第 2 条已部分改善——`BleStatus`/`BleCapabilities` 已落地并在
-> `service.snapshot` 的 `ble` / `ble_adapter_info` 可读，设置弹窗新增「诊断」标签页；
-> 但 `ble_adapter: Option<Arc<Adapter>>` 仍与 `BleStatus` 并存，7 处 `lock()` 尚未收敛（见 §7 的
-> P0'' 与 P1）。Windows 的脚本角色已全部落地，见 §7.1。
+> **进展**：上表第 2 条已收口。角色句柄由 `BleRoles` 单独拥有，`service.snapshot`
+> 与 `plugin.capabilities` 从同一状态快照读取；代次变化时立即撤销中心角色入口，
+> 旧线程退出不会清理新代次的角色。业务候选准入与同账号认证仍由原业务层负责。
 
 ### 1.1 实测能力边界：请求上下文决定能否拉取（2026-11）
 
@@ -189,7 +184,7 @@ impl BleLink {
    `extended_advertisement_supported_runtime()`，诊断页据此显示（不再恒为 false）。
    仍未验证：手机是否真的能从扩展广播里读到我们的 A2 载荷（回退后走 GATT 拉取）。
 4. **MTU**：Windows 侧 MTU 由栈协商，长文本/互传吞吐需实测；`mtu_hint` 只作展示，不能当作可设置值。
-5. **RPA 轮换**：BlueZ 的「兄弟地址兜底」（`adapter.device_addresses()` / `alias()`）无 WinRT 等价物。
+5. **RPA 轮换**：BlueZ 的「兄弟地址兜底」按广播短 ID、账号哈希及设备类型关联（不再用 `alias()` 猜测），无 WinRT 等价物。
    已按「广播观测缓存 + 失败后 `winrt::forget_device` 重开句柄」实现（`gatt_client/winrt_backend.rs`）；
    RPA 变化后是否断链仍未在真机上验证。
 6. **配对/加密要求**：本进程**不做蓝牙配对**，也不注册配对代理。
@@ -199,6 +194,7 @@ impl BleLink {
    `Channel/Proxy opened by phone!` → `Received phone TrustedDeviceInfoFrame reply … Xiaomi 15S Pro`），
    系统「已配对设备」里并没有这台手机。
    - 我们自己的 GATT 服务端不设保护等级（默认 `Plain`），不会强制手机配对。
+   - Linux 上电不再修改 `Adapter1.Pairable`、`Discoverable` 与 `DiscoverableTimeout` 全局属性；BLE 可见性由各自的 `LEAdvertisement1` 注册配置管理。BlueZ public 双模设备不再通过通用 `Device1.Connect()` 建链，避免系统选择经典蓝牙 Profile。显式 LE 连接 API 不可用时没有经典蓝牙回退，待真机验证。
    - 历史实现（Linux BlueZ agent 自动确认、Windows 的 `CustomPairing` / `PairWithProtectionLevelAsync`
      与入站注册）已全部删除：Linux agent 会让任何近场设备静默绑定，Windows 两条路径在未打包进程中
      分别返回 `false` 与 `DevicePairingResultStatus(19)=Failed`，都不解决问题。
@@ -218,8 +214,8 @@ impl BleLink {
 | --- | --- | --- | --- |
 | **P0** | 能力探测 + 状态可观测：真的调用 `supports_le_advertising()`（及 WinRT 对应项），把 `Option<Arc<Adapter>>` 换成 `BleStatus`，状态进 `service.snapshot`/`plugin.capabilities` | Windows 快照出现 `Unsupported(..)` 而不是空；Linux 行为不变 | 低（不动协议） |
 | **P0'（已完成）** | 上述的状态部分：新增 `BleStatus`/`BleCapabilities`，启动路径不再静默 `bail`，`service.snapshot` 暴露 `ble` + 三个计数，设置弹窗新增「诊断」标签页展示并复制 | Windows 真机日志出现 `status=NotStarted { capabilities: … }`；快照 `ble` 字段可读 | 低 |
-| **P0''（未完成）** | 移除 `ble_adapter: Option<Arc<Adapter>>`（目前与 `BleStatus` 并存）、把状态加进 `plugin.capabilities` | 全仓库无 `ble_adapter.lock()` 的新增调用 | 低 |
-| **P1** | 角色化收口：`observe()`/`link(peer)`/`peripheral()` 四个入口替换 9 个字段与 7 处 `lock()` | 现有 Linux BLE 功能回归（剪贴板 BLE 拉取、响铃、互传 GATT） | 中 |
+| **P0''（已落地）** | 去除 Runtime 独立适配器与 BLE 状态槽位，`plugin.capabilities` 返回同源角色状态 | 角色快照与代次测试 | 低 |
+| **P1（已落地，待真机验证）** | `BleRoles` 统一扫描、广播、中心角色链接、外设服务与关闭；`GattLink` 统一 ATT 传输 | 编译、代次隔离与模拟链路测试；仍需真机逐项验证 | 中 |
 | **P2（已完成）** | Windows central：保存 notify 特征、`GattSession.MaintainConnection`、通知流接入；协议层（剪贴板长文本 / MiShare / 响铃）与 Linux 共用同一份代码，平台差异只在 `gatt_client/{linux,winrt}_backend.rs` | 真机连接 FDAA/0xFCC0 → 收通知 → 解出剪贴板事件 | 中 |
 | **P3（已完成）** | Windows peripheral：`GattServiceProvider` 注册 0xFCC0 / 0xFDAA / MiShare 0x9955+0x3331，`StartAdvertising(IsConnectable)`；写入事件走专职线程 + deferral | 真机日志 `已注册 Xiaomi 0xFCC0 / 0xFDAA / MiShare GATT 服务（WinRT） advertising=true` | 中高（§6.1/§6.2） |
 | **P4（已完成）** | 业务补齐：`fetch_long_text*`、`send_mishare_file`、响铃 shared_channel 握手（含 D2D 加密与 1 字节 caller 前缀）——实现即 Linux 那份协议代码，Windows 只需提供 `write_payload` / 通知流 | 真机逐项：长文本、图片、互传、响铃 | 高 |
@@ -234,7 +230,7 @@ P0 完成即可回答「这台 Windows 为什么没有 BLE」，也是后续所�
 | 扫描（observe） | `src/bluetooth/ble_scanner.rs` | `BluetoothLEAdvertisementWatcher`（厂商数据 0x038F + 服务数据 0xFCC0） |
 | 广播（advertise） | `src/bluetooth/ble_advertiser.rs` | `BluetoothLEAdvertisementPublisher` + `BluetoothLEManufacturerData` + `BluetoothLEAdvertisementDataSection`（0xFCC0 服务数据）+ `SetUseExtendedAdvertisement` |
 | GATT central（connect） | `src/bluetooth/gatt_client/winrt_backend.rs` | `GetGattServicesForUuidAsync`、`WriteValueWithOptionAsync`、CCCD + `ValueChanged`、`GattSession::MaxPduSize` |
-| 广播密钥刷新 | `src/bluetooth/gatt_client/clipboard_gatt.rs`、`runtime/sync/{ble_inbound,devices}.rs` | `AdvKeyExchange` over `00150323` → 内存缓存 + `adv-keys.json` |
+| 广播密钥刷新 | `src/services/clipboard/ble_gatt.rs`、`runtime/sync/{ble_inbound,devices}.rs` | `AdvKeyExchange` over `00150323` → 内存缓存 + `adv-keys.json` |
 | GATT peripheral（serve） | `src/bluetooth/gatt_server_winrt.rs` | `GattServiceProvider::CreateAsync`、`GattLocalCharacteristic`、`WriteRequested` + `GetDeferral`、`NotifyValueAsync` |
 
 广播策略（两个平台一致）：优先发“厂商数据 + 0xFCC0 服务数据”的扩展广播；平台拒绝时回退到

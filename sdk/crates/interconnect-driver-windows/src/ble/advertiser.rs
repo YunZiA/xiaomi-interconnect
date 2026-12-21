@@ -1,8 +1,8 @@
 //! WinRT 原生广播注册与回退。
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use super::adapter::Adapter;
-use interconnect_core::driver_api::{BleAdvConfig, BleAdvertiseSession, BoxFuture, ble_constants::XIAOMI_MANUFACTURER_ID};
+use interconnect_core::driver_api::{BleAdvConfig, BleAdvertiseSession, BoxFuture};
 
 /// WinRT 原生 BLE 广播发布器句柄及当前扩展广播启用状态。
 pub struct BleAdvertiser {
@@ -23,7 +23,7 @@ impl BleAdvertiser {
             .unwrap_or(false);
 
         // 0xFCC0 服务数据（A2 剪贴板载荷）约 46 字节起，legacy 31 字节装不下。
-        if payload_builder.fcc0_service_data.is_some() && extended_possible {
+        if payload_builder.extended_service_data.is_some() && extended_possible {
             match build_publisher(payload_builder) {
                 Ok(publisher) => match publisher.Start() {
                     Ok(()) => {
@@ -115,14 +115,17 @@ fn build_publisher_with(
     let writer = DataWriter::new()?;
     writer.WriteBytes(&payload)?;
     let buffer = writer.DetachBuffer()?;
-    let manufacturer = BluetoothLEManufacturerData::Create(XIAOMI_MANUFACTURER_ID, &buffer)?;
+    let manufacturer = BluetoothLEManufacturerData::Create(payload_builder.manufacturer_id, &buffer)?;
     adv.ManufacturerData()?.Append(&manufacturer)?;
 
     if include_service_data {
-        if let Some(fcc0) = &payload_builder.fcc0_service_data {
-            let mut data = Vec::with_capacity(2 + fcc0.len());
-            data.extend_from_slice(&[0xC0, 0xFC]); // 0xFCC0 小端
-            data.extend_from_slice(fcc0);
+        if let Some((uuid, bytes)) = &payload_builder.extended_service_data {
+            let value = uuid.as_u128();
+            let short = u16::try_from(value >> 96).context("服务 UUID 非 16 位蓝牙 UUID")?;
+            anyhow::ensure!(value == ((u128::from(short) << 96) | 0x00000000_0000_1000_8000_00805f9b34fb), "服务 UUID 非 16 位蓝牙 UUID");
+            let mut data = Vec::with_capacity(2 + bytes.len());
+            data.extend_from_slice(&short.to_le_bytes());
+            data.extend_from_slice(bytes);
             let writer = DataWriter::new()?;
             writer.WriteBytes(&data)?;
             let buffer = writer.DetachBuffer()?;

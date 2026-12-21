@@ -11,9 +11,9 @@
 
 use anyhow::{Context, Result};
 use std::collections::HashMap;
+use std::future::{Future, IntoFuture, poll_fn};
 use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}};
 
-use windows::core::GUID;
 use windows::Devices::Bluetooth::{
     BluetoothAdapter, BluetoothConnectionStatus, BluetoothLEDevice,
 };
@@ -21,18 +21,37 @@ use windows::Devices::Radios::RadioState;
 use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
 
 use interconnect_core::driver_api::BleAddress as Address;
-use interconnect_core::driver_api::ble_constants::*;
 
 use crate::com::ensure_com_initialized;
 
-/// `00000001-09da-4bed-9652-f507366fcfc5`（0xFCC0 写特征）。
-pub const FCC0_WRITE_CHAR: GUID = GUID::from_u128(GATT_CHAR_FCC0_WRITE_UUID.as_u128());
-/// `00000002-09da-4bed-9652-f507366fcfc5`（0xFCC0 通知特征）。
-pub const FCC0_NOTIFY_CHAR: GUID = GUID::from_u128(GATT_CHAR_FCC0_NOTIFY_UUID.as_u128());
-/// `00000007-09da-4bed-9652-f507366fcfc5`（0xFDAA 写特征）。
-pub const FDAA_WRITE_CHAR: GUID = GUID::from_u128(GATT_CHAR_PRIMARY_UUID.as_u128());
-/// `00000009-09da-4bed-9652-f507366fcfc5`（0xFDAA 通知特征）。
-pub const FDAA_NOTIFY_CHAR: GUID = GUID::from_u128(GATT_CHAR_NOTIFY_UUID.as_u128());
+/// WinRT 的 `AsyncFuture` 可随 Tokio 任务迁移线程；每次轮询都确保当前 COM 公寓已初始化。
+/// 使用原生完成事件唤醒任务，不占用 Tokio worker 同步等待 WinRT 请求。
+pub(super) async fn wait_operation<O, C>(operation: O, cancel: C) -> O::Output
+where
+    O: IntoFuture + Clone,
+    C: FnOnce(O),
+{
+    struct CancelOnDrop<O, C: FnOnce(O)>(Option<(O, C)>);
+    impl<O, C: FnOnce(O)> Drop for CancelOnDrop<O, C> {
+        fn drop(&mut self) {
+            if let Some((operation, cancel)) = self.0.take() {
+                ensure_com_initialized();
+                cancel(operation);
+            }
+        }
+    }
+    ensure_com_initialized();
+    // 调用者取消任务时尽力撤销仍在进行的 WinRT 请求，而不是等待它完成。
+    let mut guard = CancelOnDrop(Some((operation.clone(), cancel)));
+    let mut future = std::pin::pin!(operation.into_future());
+    let result = poll_fn(|cx| {
+        ensure_com_initialized();
+        future.as_mut().poll(cx)
+    })
+    .await;
+    guard.0 = None;
+    result
+}
 
 /// WinRT 的蓝牙地址是 48 位整数，高位在前的 `[u8; 6]` 与它一一对应。
 pub const fn addr_to_u64(addr: Address) -> u64 {
@@ -78,14 +97,18 @@ pub fn vec_to_buffer(data: &[u8]) -> Result<IBuffer> {
 /// 取本机默认蓝牙适配器；没有硬件或无线电被移除时返回 `Err`。
 pub async fn default_adapter() -> Result<BluetoothAdapter> {
     ensure_com_initialized();
-    BluetoothAdapter::GetDefaultAsync()
-        .context("BluetoothAdapter::GetDefaultAsync failed")?
-        .join()
+    wait_operation(
+        BluetoothAdapter::GetDefaultAsync()
+            .context("BluetoothAdapter::GetDefaultAsync failed")?,
+        |op| { let _ = op.Cancel(); },
+    )
+        .await
         .context("no Bluetooth adapter available")
 }
 
 /// 本机蓝牙 MAC（WinRT 只在部分适配器上返回非零值）。
 pub fn local_address(adapter: &BluetoothAdapter) -> Option<Address> {
+    ensure_com_initialized();
     let value = adapter.BluetoothAddress().ok()?;
     (value != 0).then(|| u64_to_addr(value))
 }
@@ -95,7 +118,8 @@ pub fn local_address(adapter: &BluetoothAdapter) -> Option<Address> {
 /// 名字和状态来自同一个 `Radio` 对象；诊断页每两秒刷新一次，
 /// 拆成两次查询等于每轮多一次跨进程调用，也可能读到不一致的组合。
 pub async fn adapter_name_and_powered(adapter: &BluetoothAdapter) -> Option<(String, bool)> {
-    let radio = adapter.GetRadioAsync().ok()?.join().ok()?;
+    ensure_com_initialized();
+    let radio = wait_operation(adapter.GetRadioAsync().ok()?, |op| { let _ = op.Cancel(); }).await.ok()?;
     let name = radio
         .Name()
         .map(|name| name.to_string_lossy().trim().to_string())
@@ -106,8 +130,9 @@ pub async fn adapter_name_and_powered(adapter: &BluetoothAdapter) -> Option<(Str
 
 /// 无线电是否处于开启状态。WinRT 无法「打开」蓝牙，只能读取并如实上报。
 pub async fn radio_is_on(adapter: &BluetoothAdapter) -> bool {
+    ensure_com_initialized();
     match adapter.GetRadioAsync() {
-        Ok(op) => match op.join() {
+        Ok(op) => match wait_operation(op, |op| { let _ = op.Cancel(); }).await {
             Ok(radio) => radio.State().map(|s| s == RadioState::On).unwrap_or(false),
             Err(_) => false,
         },
@@ -166,9 +191,12 @@ impl DeviceCache {
             }
         }
 
-        let device = BluetoothLEDevice::FromBluetoothAddressAsync(key)
-            .with_context(|| format!("FromBluetoothAddressAsync({addr}) failed"))?
-            .join()
+        let device = wait_operation(
+            BluetoothLEDevice::FromBluetoothAddressAsync(key)
+                .with_context(|| format!("FromBluetoothAddressAsync({addr}) failed"))?,
+            |op| { let _ = op.Cancel(); },
+        )
+            .await
             .with_context(|| format!("opening BluetoothLEDevice {addr} failed"))?;
         let old = self.entries.lock().unwrap().insert(key, DeviceRecord {
             lease, device: device.clone(),
@@ -189,6 +217,7 @@ impl DeviceCache {
     }
 
     fn release(&self, addr: Address, lease: u64) {
+        ensure_com_initialized();
         let key = addr_to_u64(addr);
         let mut entries = self.entries.lock().unwrap();
         if entries.get(&key).is_some_and(|record| record.lease == lease) {
@@ -202,3 +231,33 @@ impl DeviceCache {
 // 配对（bond）不在本进程职责内：所有业务认证都是应用层 D2D，BLE 链路无需绑定即可工作
 // （2026-11 真机验证：WinRT 完整握手 + 通道建立 + TrustedDeviceInfoFrame 交换，全程未配对）。
 // 若手机单方面要求绑定，交由操作系统处理；我们不注册配对代理、不主动发起配对。
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::task::Poll;
+
+    #[tokio::test]
+    async fn pending_operation_yields_and_cancels_once_on_drop() {
+        let cancelled = Cell::new(0);
+        let mut waiter = Box::pin(wait_operation(std::future::pending::<()>(), |_| {
+            cancelled.set(cancelled.get() + 1);
+        }));
+        poll_fn(|cx| {
+            assert!(waiter.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        assert_eq!(cancelled.get(), 0);
+        drop(waiter);
+        assert_eq!(cancelled.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn completed_operation_is_not_cancelled() {
+        let result = wait_operation(std::future::ready(42), |_| {
+            panic!("已完成的原生请求不能被取消");
+        }).await;
+        assert_eq!(result, 42);
+    }
+}

@@ -41,12 +41,14 @@ pub struct AppSnapshot {
     pub account_nickname: String,
     pub account_avatar_path: Option<PathBuf>,
     pub ringfind_active: bool,
+    pub ringfind_operations: Vec<crate::services::ringfind::remote_state::RemoteRingSnapshot>,
     pub ringfind_status_event_id: u64,
     pub ringfind_status_message: Option<String>,
     pub mirror_active: bool,
     pub mirror_device: Option<String>,
     /// 当前所有处于活跃投屏状态的设备标识（含 `device_id`、IP 及 `ip:port`）。
     pub mirror_devices: Vec<String>,
+    pub mirror_operation_states: std::collections::HashMap<String, crate::services::mirror::session::CastSessionState>,
     pub mirror_video_frames: u64,
     /// 按设备标识或 IP 统计的投屏接收帧数。
     pub mirror_device_frames: std::collections::HashMap<String, u64>,
@@ -99,11 +101,13 @@ impl Default for AppSnapshot {
             account_nickname: String::new(),
             account_avatar_path: None,
             ringfind_active: false,
+            ringfind_operations: Vec::new(),
             ringfind_status_event_id: 0,
             ringfind_status_message: None,
             mirror_active: false,
             mirror_device: None,
             mirror_devices: Vec::new(),
+            mirror_operation_states: Default::default(),
             mirror_video_frames: 0,
             mirror_device_frames: std::collections::HashMap::new(),
             mirror_audio_enabled: true,
@@ -117,7 +121,7 @@ impl Default for AppSnapshot {
 }
 
 impl AppSnapshot {
-    /// 判断指定设备当前是否处于投屏状态（支持按 `device_id` 或设备局域网 IP 匹配）。
+    /// 判断指定设备是否有可停止的投屏操作（包括正在协商的操作）。
     pub fn is_device_mirroring(&self, device_id: &str, ip_addresses: &[String]) -> bool {
         fn strip_port(s: &str) -> &str {
             let t = s.trim();
@@ -141,6 +145,15 @@ impl AppSnapshot {
                     && (cand.eq_ignore_ascii_case(ip_bare) || bare.eq_ignore_ascii_case(ip_bare))
             })
         };
+        use crate::services::mirror::session::CastSessionState;
+        let active = |state: &CastSessionState| matches!(state,
+            CastSessionState::Negotiating | CastSessionState::Streaming | CastSessionState::Paused);
+        if let Some((_, state)) = self.mirror_operation_states.iter().find(|(id, _)| id.eq_ignore_ascii_case(device_id)) {
+            return active(state);
+        }
+        if self.mirror_operation_states.iter().any(|(id, state)| matches_candidate(id) && active(state)) {
+            return true;
+        }
         if self.mirror_devices.iter().any(|id| matches_candidate(id)) {
             return true;
         }

@@ -12,7 +12,7 @@ use rand::Rng;
 
 use crate::identity::cert_enrol::DeviceIdentity;
 
-pub const ADV_KEY_LEN: usize = 32;
+pub use crate::auth::adv_key_store::ADV_KEY_LEN;
 pub const SAME_ACCOUNT_TRUSTED_TYPE: u32 = 1;
 pub(crate) const CERTIFICATE_CREDENTIAL_TYPE: i32 = 3;
 pub(crate) const CERTIFICATE_CHALLENGE_LEN: usize = 32;
@@ -64,6 +64,53 @@ pub struct BusinessServiceInfoFrame {
     pub flag: u32,
     #[prost(string, tag = "5")]
     pub customized_app_name: String,
+}
+
+impl From<crate::domain::service::BusinessServiceInfo> for BusinessServiceInfoFrame {
+    fn from(value: crate::domain::service::BusinessServiceInfo) -> Self {
+        Self {
+            service_name: value.service_name,
+            package_name: value.package_name,
+            service_data: value.service_data,
+            flag: value.flag,
+            customized_app_name: value.customized_app_name,
+        }
+    }
+}
+
+impl crate::domain::metadata::PeerMetadata {
+    /// 从已验证的线路身份提取展示属性，不向 SDK 消费者暴露原始报文。
+    pub(crate) fn from_device_info(verified_device_type: u32, frame: &TrustedDeviceInfoFrame) -> Self {
+        use crate::domain::{peer::ShortDeviceId, service::BusinessServiceInfo};
+        use std::net::{IpAddr, SocketAddr};
+        let sanitize = |value: &str| value.trim().chars().filter(|ch| !ch.is_control()).take(128).collect::<String>();
+        let advertised_device_id = ShortDeviceId::from_hex(&frame.device_id_short)
+            .or_else(|| ShortDeviceId::from_hex(&frame.device_id)).map(|id| id.to_string());
+        let wlan_endpoint = frame.ip.parse::<IpAddr>().ok().zip(u16::try_from(frame.kcp_port).ok())
+            .filter(|(ip, port)| !ip.is_unspecified() && !ip.is_multicast() && *port != 0)
+            .map(|(ip, port)| SocketAddr::new(ip, port));
+        Self {
+            advertised_device_id,
+            device_name: sanitize(&frame.device_name),
+            device_type: verified_device_type,
+            model_name: sanitize(&frame.model_name),
+            market_name: sanitize(&frame.market_name),
+            lyra_version: sanitize(&frame.lyra_version),
+            ssid: sanitize(&frame.ssid),
+            screen_state: Some(frame.screen_state),
+            wlan_endpoint,
+            business_services: frame.business_services.iter().filter_map(|service| {
+                let service_name = sanitize(&service.service_name);
+                if service_name.is_empty() { return None; }
+                Some(BusinessServiceInfo {
+                    service_name,
+                    package_name: sanitize(&service.package_name),
+                    flag: service.flag,
+                    ..Default::default()
+                })
+            }).collect(),
+        }
+    }
 }
 
 
@@ -375,7 +422,7 @@ pub fn parse_change_notify(bytes: &[u8]) -> anyhow::Result<ParsedChangeNotificat
         }
     }
     if let Some(ss) = frame.screen_state {
-        use crate::netbus::options::screen_state;
+        use crate::domain::screen_state;
         return Ok(ParsedChangeNotification::ScreenState {
             state: if ss.is_screen_on { screen_state::ON } else { screen_state::OFF },
         });

@@ -1,7 +1,7 @@
 //! 宿主供应已部署的证书和合法账号凭据，线路认证仍由协议内核完成。
 
 use super::host_adapter::AccountIdentity;
-use crate::identity::{account::ServiceToken, cert_enrol::DeviceIdentity};
+pub use crate::identity::{account::ServiceToken, cert_enrol::DeviceIdentity};
 
 /// 宿主凭据与已签发设备身份的供应契约。
 pub trait IdentityProvider: Send + Sync + 'static {

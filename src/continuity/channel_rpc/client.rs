@@ -20,24 +20,6 @@ pub struct ReceivedClipboardFile {
     pub data: Vec<u8>,
 }
 
-/// 将私有文件拉取错误链折叠为封闭、无敏感数据的诊断码；绝不向服务事件通道泄露路径、MIME 值、包字节或剪贴板内容。
-pub fn clipboard_file_receive_diagnostic_code(error: &anyhow::Error) -> &'static str {
-    let chain = format!("{error:#}");
-    if chain.contains("persist received Xiaomi clipboard file") {
-        "clipboard_file_persist_failed"
-    } else if chain.contains("file_channel_file_info") {
-        "clipboard_file_info_failed"
-    } else if chain.contains("file_channel_file_metadata") {
-        "clipboard_file_metadata_failed"
-    } else if chain.contains("file_channel_file_stream") {
-        "clipboard_file_stream_failed"
-    } else if chain.contains("file_channel_") {
-        "clipboard_file_channel_failed"
-    } else {
-        "clipboard_file_receive_failed"
-    }
-}
-
 /// 将接收到的远端文件原子落盘至受限数据目录；返回的安全路径可直接经服务事件 API 向上游传递。
 pub fn persist_received_clipboard_file(
     data_dir: &Path,
@@ -115,29 +97,7 @@ impl ChannelRpcClient {
         self.connection_private_data_for_app(app_id)
     }
 
-    /// 从已认证的反向子路由拉取 ResponseFileInfo 声明的全部文件；代次或业务取消后不可继续读取。
-    pub fn fetch_all_files(
-        &self,
-        peer_ip: IpAddr,
-        open_payload: &[u8],
-        sequence_id: u8,
-        advertised_file_name: &str,
-        advertised_mime: &str,
-        stop: &interconnect_core::driver_api::StopToken,
-        route_alive: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-        active: impl Fn() -> bool,
-    ) -> anyhow::Result<Vec<ReceivedClipboardFile>> {
-        anyhow::ensure!(active(), "剪贴板反向路由已关闭");
-        let mut session = self
-            .connect_socket_until(peer_ip, open_payload, stop, route_alive)
-            .context("file_channel_connect")?
-            .session;
-        let mut stream = EncryptedChannelStream::new(&mut session, self.transport_key())
-            .with_transport_liveness(stop.clone(), route_alive.clone());
-        self.fetch_all_files_from_stream(&mut stream, sequence_id, advertised_file_name, advertised_mime, active)
-    }
-
-    /// 已认证数据通道的文件业务拉取，复用于 SDK 原生 Stream 和迁移入口。
+    /// 通过已认证的 SDK 数据通道拉取文件；取消后不可交付部分结果。
     pub(crate) fn fetch_all_files_from_stream(
         &self,
         stream: &mut EncryptedChannelStream<'_>,
@@ -259,27 +219,7 @@ impl ChannelRpcClient {
         Ok(received_files)
     }
 
-    pub fn fetch_text_item(
-        &self,
-        peer_ip: IpAddr,
-        open_payload: &[u8],
-        sequence_id: u8,
-        item_id: i32,
-        mime_code: u8,
-        stop: &interconnect_core::driver_api::StopToken,
-        route_alive: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-        active: impl Fn() -> bool,
-    ) -> anyhow::Result<String> {
-        anyhow::ensure!(active(), "剪贴板反向路由已关闭");
-        let mut session = self
-            .connect_socket_until(peer_ip, open_payload, stop, route_alive)
-            .context("text_channel_connect")?
-            .session;
-        let mut stream = EncryptedChannelStream::new(&mut session, self.transport_key())
-            .with_transport_liveness(stop.clone(), route_alive.clone());
-        self.fetch_text_item_from_stream(&mut stream, sequence_id, item_id, mime_code, active)
-    }
-
+    #[cfg(test)]
     pub fn fetch_text_item_from_session(
         &self,
         session: &mut XiaomiKcpSession,
@@ -381,11 +321,6 @@ pub fn encode_request_text_content(sequence_id: i32, item_id: i32, mime_type: i3
         )),
     }
     .encode_to_vec()
-}
-
-/// 解开小米 Channel 业务包信封以提取内部载荷。
-pub fn unwrap_channel_packet(bytes: &[u8]) -> anyhow::Result<&[u8]> {
-    unwrap_packet_bytes(bytes)
 }
 
 /// 从字节流解码通道消息（兼容原始 `ChannelMessage` 与业务包信封），并从 `ResponseThumbnailInfo` 或 `ResponseTextContent` 提取文本。
@@ -573,6 +508,65 @@ pub fn describe_clipboard_thumbnail_response(bytes: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_reverse_clipboard_file_stream_returns_no_partial_result() {
+        use std::{sync::{atomic::{AtomicBool, Ordering}, Arc, mpsc}, time::{Duration, Instant}};
+        use interconnect_core::driver_api::StopToken;
+        let client = ChannelRpcClient::new();
+        let mut server = interconnect_core::sdk::protocol::channel_rpc::ChannelRpcServer::from_connection_private_data(
+            &client.connection_private_data(),
+        ).unwrap();
+        let open = server.open_response().unwrap();
+        let socket = server.take_socket_job().unwrap();
+        let alive = Arc::new(AtomicBool::new(true));
+        let server_alive = alive.clone();
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let server_worker = std::thread::spawn(move || {
+            let mut connection = socket.accept().unwrap();
+            let key = connection.transport_key;
+            let info_request = receive_encrypted_business_packet(&mut connection.session, &key, Duration::from_secs(3)).unwrap();
+            assert_eq!(ChannelMessage::decode(unwrap_packet_bytes(&info_request).unwrap()).unwrap().message_type,
+                MessageType::RequestFileInfo as i32);
+            let info_reply = ChannelMessage {
+                message_type: MessageType::ResponseFileInfo as i32,
+                body: Some(channel_message::Body::ResponseFileInfo(ResponseFileInfo {
+                    sequence_id: 7, response_status: 0, file_info_map: Default::default(),
+                })),
+            };
+            send_encrypted_packet(&mut connection.session, &key, &wrap_packet_bytes(&info_reply.encode_to_vec()).unwrap()).unwrap();
+            let file_request = receive_encrypted_business_packet(&mut connection.session, &key, Duration::from_secs(3)).unwrap();
+            assert_eq!(ChannelMessage::decode(unwrap_packet_bytes(&file_request).unwrap()).unwrap().message_type,
+                MessageType::RequestFileContent as i32);
+            send_encrypted_packet(&mut connection.session, &key, &wrap_packet_file_metadata(1024, "application/octet-stream", "fixture.bin").unwrap()).unwrap();
+            let permission = receive_encrypted_business_packet(&mut connection.session, &key, Duration::from_secs(3)).unwrap();
+            parse_file_stream_accept(&permission).unwrap();
+            accepted_tx.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while server_alive.load(Ordering::Acquire) && Instant::now() < deadline {
+                let _ = connection.session.pump_keepalive();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let mut connection = client.connect_socket("127.0.0.1".parse().unwrap(), &open).unwrap();
+        let worker_alive = alive.clone();
+        let stop = StopToken::default();
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut stream = EncryptedChannelStream::new(&mut connection.session, connection.transport_key)
+                .with_transport_liveness(stop, worker_alive.clone());
+            let result = client.fetch_all_files_from_stream(
+                &mut stream, 7, "fixture.bin", "application/octet-stream",
+                || worker_alive.load(Ordering::Acquire),
+            );
+            result_tx.send(result.is_err()).unwrap();
+        });
+        accepted_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        alive.store(false, Ordering::Release);
+        assert!(result_rx.recv_timeout(Duration::from_secs(1)).expect("已关闭的反向路由仍在等待十分钟流超时"));
+        worker.join().unwrap();
+        server_worker.join().unwrap();
+    }
 
     #[test]
     fn distributed_file_services_encode_pc_platform_type() {

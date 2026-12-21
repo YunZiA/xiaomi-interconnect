@@ -1,22 +1,23 @@
 use super::*;
+use crate::ble_proto::XiaomiBleAdvertisement;
 use super::super::{tests::{TestHost, TestIdentity}, DriverSet, EngineConfig, InterconnectEngine};
 use crate::{
     auth::d2d_cipher::DirectionalD2dKeys,
     ble_proto::GattFrameReassembler,
     driver_api::{
-        ble_constants::{GATT_CHAR_FCC0_NOTIFY_UUID, GATT_CHAR_FCC0_WRITE_UUID, XIAOMI_BLE_SERVICE_UUID_FCC0},
         BleAdapterInfo, BleAddress, BleAddressKind, BleAdvConfig, BleAdvertiseSession, BleCapabilities, BleDriver,
         BleEndpoint, BleEndpointScope, BleScanConfig, BleScanSession, BoxFuture, ConnectionAdmission,
         GattConnection, GattConnectionContext, GattConnectionId, GattConnector, GattNotification,
         GattNotificationTarget, GattPeripheralLifetime, GattPeripheralNotifier, GattPeripheralSession,
         GattRequestError, GattResult, GattWriteContext, GattWriteKind, encode_ble_0x55aa_fragments,
     },
+    wire::ble_constants::{GATT_CHAR_FCC0_NOTIFY_UUID, GATT_CHAR_FCC0_WRITE_UUID, XIAOMI_BLE_SERVICE_UUID_FCC0},
     identity::{bootstrap::BootstrapPaths, cert_enrol::local_test_identity::TestAuthority,
         profile::account_hash_for_uid, x509::{decode_pem_certificate, verify_xiaomi_leaf}},
     message_center::{decode_compatible_topic_sync_records, TopicContext, TopicHandler, TopicKey},
-    netbus::{ble_session::{encrypted_sync_info, message_center_request, physical_sync_request}, peer::ShortDeviceId},
+    netbus::peer::ShortDeviceId,
     sdk::host_adapter::{AccountIdentity, LocalCapabilities, LocalDeviceDescriptor},
-    session::{ble_auth::tests::GattTestPeer, constants::MESSAGE_CENTER_SYNC_SERVICE, identity::IdentityStores},
+    session::{ble_business::{encrypted_sync_info, message_center_request, physical_sync_request}, ble_auth::tests::GattTestPeer, constants::MESSAGE_CENTER_SYNC_SERVICE, identity::IdentityStores},
     wire::{
         logical_channel::{decode_protocol_logical_frame, decode_typed_module_payload, encode_protocol_miconnect_frame},
         netbus_frame::{build_miconnect_physical_sync_request, decode_miconnect_frame, decode_phys_reuse_payload_v2,
@@ -113,7 +114,7 @@ impl GattConnector for MockDriver {
     fn endpoint_for_address(&self, address: BleAddress) -> Option<BleEndpoint> { Some(self.scope.address_endpoint(address, BleAddressKind::Unknown)) }
     fn owns_endpoint(&self, endpoint: &BleEndpoint) -> bool { self.scope.native_id(endpoint).is_some() }
     fn is_connected<'a>(&'a self, _: &'a BleEndpoint) -> BoxFuture<'a, bool> { Box::pin(async { false }) }
-    fn open<'a>(&'a self, _: BleEndpoint, _: ConnectionAdmission<'a>) -> BoxFuture<'a, Result<GattConnection>> {
+    fn open<'a>(&'a self, _: BleEndpoint, _: ConnectionAdmission<'a>, _: &'a dyn crate::driver_api::BlePeerPolicy) -> BoxFuture<'a, Result<GattConnection>> {
         Box::pin(async { anyhow::bail!("测试仅使用外设角色") })
     }
 }

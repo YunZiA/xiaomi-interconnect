@@ -61,6 +61,19 @@ pub enum GattRequestError {
     Disconnected,
 }
 
+impl std::fmt::Display for GattRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotSupported => "GATT 请求不支持",
+            Self::InvalidOffset => "GATT 偏移无效",
+            Self::Failed => "GATT 请求失败",
+            Self::Disconnected => "GATT 连接已断开",
+        })
+    }
+}
+
+impl std::error::Error for GattRequestError {}
+
 /// GATT 外设操作统一结果类型。
 pub type GattResult<T> = Result<T, GattRequestError>;
 

@@ -1,39 +1,48 @@
 //! BlueZ 原始 GATT 外设映射。
 
+use super::backend::{
+    LocalCharacteristic, LocalNotify, LocalService, LocalWrite, NotificationSink, PlatformAdapter,
+    ReadHandler, Registration, release_registration,
+};
+use super::connection_watch::ConnectionTracker;
+use super::{
+    LinuxNotificationMode,
+    notify_io::{self, IoNotifications, SubscriptionSlot},
+};
 use anyhow::{Context, Result};
-use bluer::gatt::{
-    WriteOp,
-    local::{
-        Application, ApplicationHandle, Characteristic, CharacteristicNotifier, CharacteristicNotify,
-        CharacteristicNotifyMethod, CharacteristicRead, CharacteristicWrite, CharacteristicWriteMethod,
-        ReqError, Service,
-    },
-};
 use interconnect_core::driver_api::{
-    BleEndpointScope, GattCharacteristicDefinition, GattConnectionId,
-    GattNotification, GattNotificationTarget, GattNotifyMode, GattPeripheralLifetime,
-    GattPeripheralNotifier, GattReadContext, GattReadMode, GattRequestError, GattResult,
-    GattServiceConfig, GattServiceDefinition, GattUuid, GattWriteContext, GattWriteKind,
+    BleEndpointScope, BoxFuture, GattCharacteristicDefinition, GattConnectionId, GattNotification,
+    GattNotificationTarget, GattNotifyMode, GattPeripheralLifetime, GattPeripheralNotifier,
+    GattReadContext, GattReadMode, GattRequestError, GattResult, GattServiceConfig,
+    GattServiceDefinition, GattUuid, GattWriteContext,
 };
-use std::{collections::HashMap, sync::{Arc, Mutex}};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 use tokio::sync::mpsc;
 use uuid::Uuid;
-use bluer::Adapter;
-use super::connection_watch::ConnectionTracker;
 
 type NotificationSlot = Arc<Mutex<Option<mpsc::Sender<GattNotification>>>>;
 
 /// 基于 BlueZ GATT Application 的外设（服务端）会话。
 pub struct GattServer {
-    handle: Option<ApplicationHandle>,
+    handle: Option<Box<dyn Registration>>,
     lifetime: GattPeripheralLifetime,
     notifications: HashMap<(GattUuid, GattUuid), NotificationSlot>,
+    io_notifications: IoNotifications,
+    notification_mode: LinuxNotificationMode,
     tracker: ConnectionTracker,
 }
 
 impl GattServer {
     /// 将同一通用定义映射到 BlueZ 的 ATT 服务和特征。
-    pub async fn start(adapter: Arc<Adapter>, endpoints: BleEndpointScope, config: GattServiceConfig) -> Result<Self> {
+    pub async fn start(
+        adapter: Arc<dyn PlatformAdapter>,
+        endpoints: BleEndpointScope,
+        config: GattServiceConfig,
+        notification_mode: LinuxNotificationMode,
+    ) -> Result<Self> {
         config.validate()?;
         let lifetime = GattPeripheralLifetime::default();
         let mut server = Self {
@@ -41,19 +50,38 @@ impl GattServer {
             tracker: ConnectionTracker::new(adapter.clone(), endpoints, lifetime.clone()),
             lifetime,
             notifications: HashMap::new(),
+            io_notifications: HashMap::new(),
+            notification_mode,
         };
-        let services = config.services.iter().map(|definition| Service {
-            uuid: Uuid::from_u128(definition.uuid),
-            primary: definition.primary,
-            characteristics: definition.characteristics.iter().map(|characteristic| {
-                server.characteristic(definition, characteristic)
-            }).collect(),
-            ..Default::default()
-        }).collect();
+        let services = config
+            .services
+            .iter()
+            .map(|definition| LocalService {
+                uuid: Uuid::from_u128(definition.uuid),
+                primary: definition.primary,
+                characteristics: definition
+                    .characteristics
+                    .iter()
+                    .map(|characteristic| server.characteristic(definition, characteristic))
+                    .collect(),
+            })
+            .collect();
 
-        server.handle = Some(adapter.serve_gatt_application(Application {
-            services, ..Default::default()
-        }).await.context("Failed to register GATT application with BlueZ")?);
+        if notification_mode == LinuxNotificationMode::VerifiedAcquireNotify {
+            let slots = server.io_notifications.clone();
+            server
+                .lifetime
+                .install_notification_sink(Arc::new(move |notifications| {
+                    notify_io::queue_notifications(&slots, notifications)
+                }))?;
+        }
+
+        server.handle = Some(
+            adapter
+                .register_application(services)
+                .await
+                .context("Failed to register GATT application with BlueZ")?,
+        );
         Ok(server)
     }
 
@@ -61,90 +89,101 @@ impl GattServer {
         &mut self,
         definition: &GattServiceDefinition,
         ch: &GattCharacteristicDefinition,
-    ) -> Characteristic {
+    ) -> LocalCharacteristic {
         let service_uuid = definition.uuid;
         let characteristic_uuid = ch.uuid;
-        let read = (ch.read != GattReadMode::None).then(|| CharacteristicRead {
-            read: true,
-            fun: Box::new({
+        let read = (ch.read != GattReadMode::None).then(|| {
+            Box::new({
                 let handler = definition.handler.clone();
                 let lifetime = self.lifetime.clone();
                 let tracker = self.tracker.clone();
-                move |request| {
+                move |address, offset| -> BoxFuture<'static, GattResult<Vec<u8>>> {
                     let handler = handler.clone();
                     let lifetime = lifetime.clone();
                     let tracker = tracker.clone();
                     Box::pin(async move {
-                        let connection = tracker.observe(request.device_address, handler.clone()).map_err(request_error)?;
+                        let connection = tracker.observe(address, handler.clone())?;
                         let ctx = GattReadContext {
                             connection: Some(connection),
                             service_uuid,
                             characteristic_uuid,
-                            offset: request.offset as usize,
+                            offset,
                         };
-                        lifetime.read(handler.as_ref(), &ctx).map_err(request_error)
+                        lifetime.read(handler.as_ref(), &ctx)
                     })
                 }
-            }),
-            ..Default::default()
+            }) as ReadHandler
         });
-        let write = (ch.write || ch.write_without_response).then(|| CharacteristicWrite {
-            write: ch.write,
-            write_without_response: ch.write_without_response,
-            method: CharacteristicWriteMethod::Fun(Box::new({
+        let write = (ch.write || ch.write_without_response).then(|| LocalWrite {
+            with_response: ch.write,
+            without_response: ch.write_without_response,
+            handler: Box::new({
                 let handler = definition.handler.clone();
                 let lifetime = self.lifetime.clone();
                 let tracker = self.tracker.clone();
-                move |data, request| {
+                move |data, address, offset, kind| -> BoxFuture<'static, GattResult<()>> {
                     let handler = handler.clone();
                     let lifetime = lifetime.clone();
                     let tracker = tracker.clone();
                     Box::pin(async move {
-                        let connection = tracker.observe(request.device_address, handler.clone()).map_err(request_error)?;
+                        let connection = tracker.observe(address, handler.clone())?;
                         let ctx = GattWriteContext {
                             notifier: lifetime.notifier(&connection.id),
                             connection,
                             service_uuid,
                             characteristic_uuid,
-                            kind: match request.op_type {
-                                WriteOp::Request => GattWriteKind::WithResponse,
-                                WriteOp::Command => GattWriteKind::WithoutResponse,
-                                WriteOp::Reliable => GattWriteKind::Reliable,
-                            },
-                            offset: request.offset as usize,
+                            kind,
+                            offset,
                         };
-                        lifetime.write(handler.as_ref(), &ctx, &data).await.map_err(request_error)
+                        lifetime.write(handler.as_ref(), &ctx, &data).await
                     })
                 }
-            })),
-            ..Default::default()
+            }),
         });
         let notify = match ch.notify {
             GattNotifyMode::None => None,
-            GattNotifyMode::Io => Some(CharacteristicNotify {
-                notify: true, method: CharacteristicNotifyMethod::Io, ..Default::default()
-            }),
+            mode if mode == GattNotifyMode::Io
+                || self.notification_mode == LinuxNotificationMode::VerifiedAcquireNotify =>
+            {
+                let slot = if mode == GattNotifyMode::Managed {
+                    let slot = Arc::new(SubscriptionSlot::default());
+                    self.io_notifications
+                        .insert((service_uuid, characteristic_uuid), slot.clone());
+                    Some(slot)
+                } else {
+                    None
+                };
+                let capacity = ch.notification_queue_capacity;
+                let lifetime = self.lifetime.clone();
+                let tracker = self.tracker.clone();
+                let handler = definition.handler.clone();
+                Some(LocalNotify::Io(Box::new(move |control| {
+                    Box::pin(notify_io::control_loop(
+                        control, slot, capacity, lifetime, tracker, handler,
+                    ))
+                })))
+            }
             GattNotifyMode::Managed => {
                 let slot: NotificationSlot = Default::default();
-                self.notifications.insert((service_uuid, characteristic_uuid), slot.clone());
+                self.notifications
+                    .insert((service_uuid, characteristic_uuid), slot.clone());
                 let lifetime = self.lifetime.clone();
                 let capacity = ch.notification_capacity_hint.max(20);
                 let queue_capacity = ch.notification_queue_capacity.max(1);
-                Some(CharacteristicNotify {
-                    notify: true,
-                    method: CharacteristicNotifyMethod::Fun(Box::new(move |notifier| {
-                        let (tx, rx) = mpsc::channel(queue_capacity);
-                        *slot.lock().unwrap() = Some(tx);
-                        let lifetime = lifetime.clone();
-                        Box::pin(notify_loop(lifetime, notifier, rx, capacity))
-                    })),
-                    ..Default::default()
-                })
+                Some(LocalNotify::Managed(Box::new(move |notifier| {
+                    let (tx, rx) = mpsc::channel(queue_capacity);
+                    *slot.lock().unwrap() = Some(tx);
+                    let lifetime = lifetime.clone();
+                    Box::pin(notify_loop(lifetime, notifier, rx, capacity))
+                })))
             }
+            GattNotifyMode::Io => unreachable!("Io 模式已由前置分支处理"),
         };
-        Characteristic {
+        LocalCharacteristic {
             uuid: Uuid::from_u128(characteristic_uuid),
-            read, write, notify, ..Default::default()
+            read,
+            write,
+            notify,
         }
     }
 
@@ -157,7 +196,8 @@ impl GattServer {
     pub async fn stop(&mut self) {
         self.deactivate();
         self.notifications.clear();
-        drop(self.handle.take());
+        self.io_notifications.clear();
+        release_registration(&mut self.handle).await;
         self.tracker.shutdown().await;
     }
 }
@@ -169,8 +209,10 @@ impl Drop for GattServer {
 }
 
 impl GattPeripheralNotifier for GattServer {
-    // BlueZ CharacteristicNotifier 没有对端标识；不能冒充定向通知能力。
-    fn supports_connection_target(&self) -> bool { false }
+    // 兼容通知 API 不提供对端标识；定向模式必须由部署环境显式选择。
+    fn supports_connection_target(&self) -> bool {
+        self.notification_mode == LinuxNotificationMode::VerifiedAcquireNotify
+    }
     fn connection_active(&self, connection: &GattConnectionId) -> bool {
         self.lifetime.connection_endpoint(connection).is_some()
     }
@@ -179,15 +221,29 @@ impl GattPeripheralNotifier for GattServer {
         if !self.lifetime.is_active() {
             return Err(GattRequestError::Disconnected);
         }
-        if notifications.iter().any(|notification| notification.target != GattNotificationTarget::AllSubscribers ||
-            !self.notifications.contains_key(&(notification.service_uuid, notification.characteristic_uuid))) {
+        if self.supports_connection_target() {
+            if notifications.iter().any(|request| matches!(&request.target, GattNotificationTarget::Connection(id) if !self.connection_active(id))) {
+                return Err(GattRequestError::Disconnected);
+            }
+            return notify_io::queue_notifications(&self.io_notifications, notifications);
+        }
+        if notifications.iter().any(|notification| {
+            notification.target != GattNotificationTarget::AllSubscribers
+                || !self
+                    .notifications
+                    .contains_key(&(notification.service_uuid, notification.characteristic_uuid))
+        }) {
             return Err(GattRequestError::NotSupported);
         }
         let mut result = Ok(());
         for notification in notifications {
-            let slot = &self.notifications[&(notification.service_uuid, notification.characteristic_uuid)];
+            let slot =
+                &self.notifications[&(notification.service_uuid, notification.characteristic_uuid)];
             if let Some(tx) = slot.lock().unwrap().as_ref() {
-                if matches!(tx.try_send(notification), Err(mpsc::error::TrySendError::Full(_))) {
+                if matches!(
+                    tx.try_send(notification),
+                    Err(mpsc::error::TrySendError::Full(_))
+                ) {
                     result = Err(GattRequestError::Failed);
                 }
             }
@@ -196,17 +252,9 @@ impl GattPeripheralNotifier for GattServer {
     }
 }
 
-fn request_error(error: GattRequestError) -> ReqError {
-    match error {
-        GattRequestError::NotSupported => ReqError::NotSupported,
-        GattRequestError::InvalidOffset => ReqError::InvalidOffset,
-        GattRequestError::Failed | GattRequestError::Disconnected => ReqError::Failed,
-    }
-}
-
 async fn notify_loop(
     lifetime: GattPeripheralLifetime,
-    mut notifier: CharacteristicNotifier,
+    mut notifier: Box<dyn NotificationSink>,
     mut rx: mpsc::Receiver<GattNotification>,
     capacity: usize,
 ) {
@@ -218,7 +266,9 @@ async fn notify_loop(
             _ = notifier.stopped() => break,
             batch = rx.recv() => match batch { Some(batch) => batch, None => break },
         };
-        if batch.reset_sequence { seq = 0; }
+        if batch.reset_sequence {
+            seq = 0;
+        }
         let frames = (batch.frames)(capacity, seq);
         seq = seq.wrapping_add(1);
         let multi = frames.len() > 1;
@@ -228,7 +278,9 @@ async fn notify_loop(
                 _ = lifetime.stopped() => return,
                 result = notifier.notify(frame) => result,
             };
-            if sent.is_err() { return; }
+            if sent.is_err() {
+                return;
+            }
             if multi && !batch.inter_fragment_delay.is_zero() {
                 tokio::time::sleep(batch.inter_fragment_delay).await;
             }
@@ -239,8 +291,13 @@ async fn notify_loop(
     }
 }
 impl interconnect_core::driver_api::GattPeripheralSession for GattServer {
-    fn deactivate(&self) { GattServer::deactivate(self); }
+    fn deactivate(&self) {
+        GattServer::deactivate(self);
+    }
     fn stop(&mut self) -> interconnect_core::driver_api::BoxFuture<'_, ()> {
         Box::pin(GattServer::stop(self))
     }
 }
+
+#[cfg(test)]
+mod hardware_tests;

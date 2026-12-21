@@ -15,16 +15,7 @@ use super::{
     },
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SameAccountClientPhase {
-    NotStarted,
-    WaitAuthServerNotify,
-    WaitAuthServerFinished,
-    WaitAccountPairServerNotify,
-    WaitAccountPairServerFinished,
-    Complete,
-    Failed,
-}
+pub use crate::domain::failure::SameAccountClientPhase;
 
 /// 小米有序同账号握手链客户端。
 ///

@@ -1,136 +1,41 @@
 //! 剪贴板控制平面 API（远端发送与本地历史/监听管理）。
 
 use crate::host::storage::ClipboardRecord;
+use crate::runtime::Runtime;
 use crate::runtime::clipboard::local_clipboard_file_record;
 use crate::runtime::clipboard_source::history_with_device_names;
-use crate::runtime::history::pending_event_batch;
-use crate::runtime::Runtime;
-use crate::service_api::failure as service_api_failure;
-use crate::service_api::success as service_api_success;
 use crate::service_api::Request as ServiceApiRequest;
 use crate::service_api::Response as ServiceApiResponse;
+use crate::service_api::failure as service_api_failure;
+use crate::service_api::success as service_api_success;
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 impl Runtime {
     pub(crate) fn daemon_history_records(self: &Arc<Self>) -> anyhow::Result<Vec<ClipboardRecord>> {
-        if self.history_persistence_enabled() {
-            self.history.db.get_history(self.max_history())
-        } else {
-            Ok(self.runtime_history_snapshot())
-        }
+        self.history.records()
     }
 
     pub(super) fn handle_service_clipboard_method(
         self: &Arc<Self>,
         request: &ServiceApiRequest,
     ) -> Option<ServiceApiResponse> {
-        let response = match request.method.as_str() {
-            "clipboard.send_text" => {
-                let Some(text) = request
-                    .params
-                    .get("text")
-                    .and_then(serde_json::Value::as_str)
-                else {
-                    return Some(service_api_failure(
-                        "invalid_params",
-                        "Clipboard text is required",
-                    ));
-                };
-                match self.send_xiaomi_text(text) {
-                    Ok(()) => service_api_success(serde_json::json!({"accepted": true})),
-                    Err(code) => {
-                        let message = self
-                            .last_error
-                            .lock()
-                            .unwrap()
-                            .clone()
-                            .unwrap_or_else(|| "Clipboard send failed".to_owned());
-                        service_api_failure(
-                            if code == -2 {
-                                "not_connected"
-                            } else {
-                                "send_failed"
-                            },
-                            message,
-                        )
-                    }
-                }
-            }
-            "clipboard.send_file" => {
-                let Some(path) = request
-                    .params
-                    .get("path")
-                    .and_then(serde_json::Value::as_str)
-                else {
-                    return Some(service_api_failure(
-                        "invalid_params",
-                        "Clipboard file path is required",
-                    ));
-                };
-                let mime_type = request
-                    .params
-                    .get("mime_type")
-                    .and_then(serde_json::Value::as_str);
-                match self.send_xiaomi_file(path, mime_type) {
-                    Ok(()) => service_api_success(serde_json::json!({"accepted": true})),
-                    Err(code) => {
-                        let message = self
-                            .last_error
-                            .lock()
-                            .unwrap()
-                            .clone()
-                            .unwrap_or_else(|| "Clipboard file send failed".to_owned());
-                        service_api_failure(
-                            if code == -2 {
-                                "not_connected"
-                            } else if code == -1 {
-                                "invalid_file"
-                            } else {
-                                "send_failed"
-                            },
-                            message,
-                        )
-                    }
-                }
-            }
-            "clipboard.send_files" => {
-                let Some(paths) = request
-                    .params
-                    .get("paths")
-                    .and_then(serde_json::Value::as_array)
-                else {
-                    return Some(service_api_failure(
-                        "invalid_params",
-                        "Clipboard file paths array is required",
-                    ));
-                };
-                let paths: Vec<String> = paths
-                    .iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_owned()))
-                    .collect();
-                if paths.is_empty() {
-                    return Some(service_api_failure(
-                        "invalid_params",
-                        "Clipboard file paths array is empty",
-                    ));
-                }
-                if paths.len() == 1 {
-                    match self.send_xiaomi_file(&paths[0], None) {
-                        Ok(()) => service_api_success(serde_json::json!({"accepted": true})),
-                        Err(code) => service_api_failure(
-                            if code == -2 {
-                                "not_connected"
-                            } else {
-                                "send_failed"
-                            },
-                            "Clipboard file send failed",
-                        ),
-                    }
-                } else {
-                    match self.send_xiaomi_files(&paths) {
+        let response =
+            match request.method.as_str() {
+                "clipboard.send_text" => {
+                    let Some(text) = request
+                        .params
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                    else {
+                        return Some(service_api_failure(
+                            "invalid_params",
+                            "Clipboard text is required",
+                        ));
+                    };
+                    match self.send_xiaomi_text(text) {
                         Ok(()) => service_api_success(serde_json::json!({"accepted": true})),
                         Err(code) => {
                             let message = self
@@ -138,9 +43,42 @@ impl Runtime {
                                 .lock()
                                 .unwrap()
                                 .clone()
-                                .unwrap_or_else(|| {
-                                    "Clipboard files send failed".to_owned()
-                                });
+                                .unwrap_or_else(|| "Clipboard send failed".to_owned());
+                            service_api_failure(
+                                if code == -2 {
+                                    "not_connected"
+                                } else {
+                                    "send_failed"
+                                },
+                                message,
+                            )
+                        }
+                    }
+                }
+                "clipboard.send_file" => {
+                    let Some(path) = request
+                        .params
+                        .get("path")
+                        .and_then(serde_json::Value::as_str)
+                    else {
+                        return Some(service_api_failure(
+                            "invalid_params",
+                            "Clipboard file path is required",
+                        ));
+                    };
+                    let mime_type = request
+                        .params
+                        .get("mime_type")
+                        .and_then(serde_json::Value::as_str);
+                    match self.send_xiaomi_file(path, mime_type) {
+                        Ok(()) => service_api_success(serde_json::json!({"accepted": true})),
+                        Err(code) => {
+                            let message = self
+                                .last_error
+                                .lock()
+                                .unwrap()
+                                .clone()
+                                .unwrap_or_else(|| "Clipboard file send failed".to_owned());
                             service_api_failure(
                                 if code == -2 {
                                     "not_connected"
@@ -154,9 +92,63 @@ impl Runtime {
                         }
                     }
                 }
-            }
-            _ => return None,
-        };
+                "clipboard.send_files" => {
+                    let Some(paths) = request
+                        .params
+                        .get("paths")
+                        .and_then(serde_json::Value::as_array)
+                    else {
+                        return Some(service_api_failure(
+                            "invalid_params",
+                            "Clipboard file paths array is required",
+                        ));
+                    };
+                    let paths: Vec<String> = paths
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_owned()))
+                        .collect();
+                    if paths.is_empty() {
+                        return Some(service_api_failure(
+                            "invalid_params",
+                            "Clipboard file paths array is empty",
+                        ));
+                    }
+                    if paths.len() == 1 {
+                        match self.send_xiaomi_file(&paths[0], None) {
+                            Ok(()) => service_api_success(serde_json::json!({"accepted": true})),
+                            Err(code) => service_api_failure(
+                                if code == -2 {
+                                    "not_connected"
+                                } else {
+                                    "send_failed"
+                                },
+                                "Clipboard file send failed",
+                            ),
+                        }
+                    } else {
+                        match self.send_xiaomi_files(&paths) {
+                            Ok(()) => service_api_success(serde_json::json!({"accepted": true})),
+                            Err(code) => {
+                                let message =
+                                    self.last_error.lock().unwrap().clone().unwrap_or_else(|| {
+                                        "Clipboard files send failed".to_owned()
+                                    });
+                                service_api_failure(
+                                    if code == -2 {
+                                        "not_connected"
+                                    } else if code == -1 {
+                                        "invalid_file"
+                                    } else {
+                                        "send_failed"
+                                    },
+                                    message,
+                                )
+                            }
+                        }
+                    }
+                }
+                _ => return None,
+            };
         Some(response)
     }
 
@@ -176,7 +168,7 @@ impl Runtime {
                 }
             },
             "clipboard.events.cursor" => service_api_success(serde_json::json!({
-                "cursor": self.history.next_event_sequence.load(Ordering::Acquire),
+                "cursor": self.history.cursor(),
             })),
             "clipboard.events" => {
                 if let Some(after) = request
@@ -190,8 +182,7 @@ impl Runtime {
                         .and_then(serde_json::Value::as_u64)
                         .and_then(|value| usize::try_from(value).ok())
                         .unwrap_or(64);
-                    let events = self.history.pending_events.lock().unwrap();
-                    let (events, next_cursor, gap) = pending_event_batch(&events, after, limit);
+                    let (events, next_cursor, gap) = self.history.events_after(after, limit);
                     service_api_success(serde_json::json!({
                         "events": events,
                         "next_cursor": next_cursor,
@@ -199,14 +190,7 @@ impl Runtime {
                     }))
                 } else {
                     // 兼容升级前未携带游标的旧调用方；新调用方始终按游标增量读取而不做破坏性排空。
-                    let events = self
-                        .history
-                        .pending_events
-                        .lock()
-                        .unwrap()
-                        .drain(..)
-                        .map(|event| event.record)
-                        .collect::<Vec<_>>();
+                    let events = self.history.drain_events();
                     service_api_success(serde_json::json!(events))
                 }
             }
@@ -256,20 +240,10 @@ impl Runtime {
                         "Clipboard image path is required",
                     ));
                 };
-                match self.write_clipboard_image_path(Path::new(path)) {
-                    Ok(()) => {
-                        let mime = crate::runtime::sync::inferred_clipboard_file_mime(Path::new(path));
-                        let _ = self.send_xiaomi_file(path, Some(mime));
-                        service_api_success(serde_json::json!({"accepted": true}))
-                    }
-                    Err(error) => {
-                        self.set_last_error(format!("Write clipboard image failed: {error}"));
-                        self.daemon_failure(
-                            "clipboard_write_failed",
-                            "Unable to write the local clipboard",
-                        )
-                    }
-                }
+                super::command_response(
+                    self.copy_clipboard_history_image(path),
+                    |_| serde_json::json!({"accepted": true}),
+                )
             }
             "clipboard.record_file" => {
                 let Some(path) = request
@@ -282,44 +256,10 @@ impl Runtime {
                         "Clipboard file path is required",
                     ));
                 };
-                let record = match local_clipboard_file_record(Path::new(path)) {
-                    Ok(record) => record,
-                    Err(error) => {
-                        self.set_last_error(format!("Record local clipboard file failed: {error}"));
-                        return Some(
-                            self.daemon_failure("invalid_file", "Unable to read clipboard file"),
-                        );
-                    }
-                };
-                if let Err(error) = self.write_clipboard_files(&[record.content.clone().into()]) {
-                    self.set_last_error(format!("写入文件剪贴板失败：{error}"));
-                    return Some(self.daemon_failure("clipboard_write_failed", "无法写入文件剪贴板"));
-                }
-                if let Ok(events) = self.history.pending_events.lock() {
-                    if let Some(last) = events.back() {
-                        if last.record.content == record.content
-                            && last.record.mime_type == record.mime_type
-                            && record.created_at_ms.saturating_sub(last.record.created_at_ms) < 2_000
-                        {
-                            return Some(service_api_success(
-                                serde_json::json!({"record": last.record}),
-                            ));
-                        }
-                    }
-                }
-                match self.enqueue_record(record) {
-                    Ok(record) => {
-                        self.forward_local_clipboard_record(&record);
-                        service_api_success(serde_json::json!({"record": record}))
-                    }
-                    Err(error) => {
-                        self.set_last_error(format!("Store local clipboard file failed: {error}"));
-                        self.daemon_failure(
-                            "history_write_failed",
-                            "Unable to record clipboard file",
-                        )
-                    }
-                }
+                super::command_response(
+                    self.copy_clipboard_history_file(path),
+                    |record| serde_json::json!({"record": record}),
+                )
             }
             "clipboard.record_files" => {
                 let Some(paths) = request
@@ -344,18 +284,19 @@ impl Runtime {
                     let Some(raw) = value.as_str() else {
                         continue;
                     };
-                    let record = match local_clipboard_file_record(Path::new(raw)) {
-                        Ok(record) => record,
-                        Err(error) => {
-                            self.set_last_error(format!(
-                                "Record local clipboard file failed: {error}"
-                            ));
-                            return Some(self.daemon_failure(
-                                "invalid_file",
-                                "Unable to read clipboard file",
-                            ));
-                        }
-                    };
+                    let record =
+                        match local_clipboard_file_record(Path::new(raw)) {
+                            Ok(record) => record,
+                            Err(error) => {
+                                self.set_last_error(format!(
+                                    "Record local clipboard file failed: {error}"
+                                ));
+                                return Some(self.daemon_failure(
+                                    "invalid_file",
+                                    "Unable to read clipboard file",
+                                ));
+                            }
+                        };
                     canonical_paths.push(record.content.clone());
                     records.push(record);
                 }
@@ -364,10 +305,15 @@ impl Runtime {
                         self.daemon_failure("invalid_file", "No readable clipboard files"),
                     );
                 }
-                let file_paths: Vec<_> = canonical_paths.iter().map(std::path::PathBuf::from).collect();
+                let file_paths: Vec<_> = canonical_paths
+                    .iter()
+                    .map(std::path::PathBuf::from)
+                    .collect();
                 if let Err(error) = self.write_clipboard_files(&file_paths) {
                     self.set_last_error(format!("写入文件剪贴板失败：{error}"));
-                    return Some(self.daemon_failure("clipboard_write_failed", "无法写入文件剪贴板"));
+                    return Some(
+                        self.daemon_failure("clipboard_write_failed", "无法写入文件剪贴板"),
+                    );
                 }
                 let mut stored = Vec::with_capacity(records.len());
                 for record in &records {
@@ -452,7 +398,7 @@ impl Runtime {
                 }
             },
             "clipboard.history_persistence.get" => service_api_success(
-                serde_json::json!({"enabled": self.history_persistence_enabled()}),
+                serde_json::json!({"enabled": self.history.history_persistence_enabled()}),
             ),
             "clipboard.history_persistence.set" => {
                 let Some(enabled) = request

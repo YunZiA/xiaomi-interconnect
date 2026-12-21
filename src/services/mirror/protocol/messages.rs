@@ -162,6 +162,7 @@ pub struct ProtoHandshake {
     pub control_version: u32,
     #[prost(string, tag = "4")]
     pub os: String,
+    /// 妙享 HTTP 资源端口，0 表示未声明。字段为 uint32，使用前必须校验端口范围。
     #[prost(uint32, tag = "5")]
     pub file_server_port: u32,
     #[prost(uint32, tag = "6")]
@@ -976,96 +977,22 @@ impl ProtoSimpleEvent {
     /// 从 `event = 0 / 21 / 22 / 23`（`EVENT_CALL_KEY` / `EVENT_CHANNEL_KEY` / `EVENT_MIRROR_CALL_KEY`）的 JSON 载荷中解析 MiPlay RTSP 密钥参数。
     ///
     /// 对应 `SimpleEvent.java` 与 `HyperConnectSDK` `LiveScreenBaseViewController.handleDuo_Screen_ProtoSimpleEvent` (`0x8d5ed4..0x8d6b18`)：
-    /// JSON 格式为 `{"keyBytes": [u8, ...]}`（其中前 16 字节为 `aesKey` 与 `authKey`，第 16..32 或 17..33 字节为 `aesIv`），
-    /// 同时兼容直接传递 `"aesKey"` / `"aesIv"` / `"authKey"` 字符串字段。
-    pub fn extract_mirror_call_key(&self) -> Option<MiPlayCallKey> {
+    /// 支持定长密钥字节对及显式字符串字段；其他信令封装不作为媒体密钥使用。
+    pub fn extract_mirror_call_key(&self) -> Option<super::MiPlayCallKey> {
+        match self.media_auth_signal()? {
+            super::media_auth::MediaAuthSignal::Direct(key) => Some(key),
+            super::media_auth::MediaAuthSignal::PublicKey(_) => None,
+        }
+    }
+
+    pub(super) fn media_auth_signal(&self) -> Option<super::media_auth::MediaAuthSignal> {
         if !matches!(self.event, 0 | 21 | 22 | 23) {
             return None;
         }
         let Some(proto_simple_event::Value::VStr(json_str)) = &self.value else {
             return None;
         };
-        MiPlayCallKey::from_json_str(json_str)
-    }
-}
-
-/// MiPlay RTSP 会话鉴权与流加密参数（对应 `LiveScreen.MiPlayAuthParams` / `MPPlayView.authParams`）。
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct MiPlayCallKey {
-    pub aes_key: String,
-    pub aes_iv: String,
-    pub auth_key: String,
-}
-
-impl MiPlayCallKey {
-    pub fn from_json_str(raw: &str) -> Option<Self> {
-        let val: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
-        let obj = val.as_object()?;
-        if let Some(arr) = obj.get("keyBytes").and_then(|v| v.as_array()) {
-            let bytes: Vec<u8> = arr
-                .iter()
-                .filter_map(|item| {
-                    item.as_i64()
-                        .map(|n| (n & 0xff) as u8)
-                        .or_else(|| item.as_u64().map(|n| (n & 0xff) as u8))
-                })
-                .collect();
-            if bytes.len() >= 32 {
-                let key_slice = &bytes[..16];
-                let iv_start = if bytes.len() >= 33 && bytes[16] == 0 {
-                    17
-                } else {
-                    16
-                };
-                if bytes.len() >= iv_start + 16 {
-                    let iv_slice = &bytes[iv_start..iv_start + 16];
-                    let key_str = String::from_utf8_lossy(key_slice)
-                        .trim_end_matches('\0')
-                        .to_string();
-                    let iv_str = String::from_utf8_lossy(iv_slice)
-                        .trim_end_matches('\0')
-                        .to_string();
-                    if !key_str.is_empty() {
-                        return Some(Self {
-                            aes_key: key_str.clone(),
-                            aes_iv: iv_str,
-                            auth_key: key_str,
-                        });
-                    }
-                }
-            }
-        }
-        let aes_key = obj
-            .get("aesKey")
-            .or_else(|| obj.get("aes_key"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let aes_iv = obj
-            .get("aesIv")
-            .or_else(|| obj.get("aes_iv"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let auth_key = obj
-            .get("authKey")
-            .or_else(|| obj.get("auth_key"))
-            .and_then(|v| v.as_str())
-            .unwrap_or(&aes_key)
-            .to_string();
-        if aes_key.is_empty() && auth_key.is_empty() {
-            None
-        } else {
-            Some(Self {
-                aes_key: if aes_key.is_empty() {
-                    auth_key.clone()
-                } else {
-                    aes_key
-                },
-                aes_iv,
-                auth_key,
-            })
-        }
+        super::media_auth::MediaAuthSignal::parse(json_str)
     }
 }
 

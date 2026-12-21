@@ -23,6 +23,22 @@ pub enum ClientPhase {
     TimedOut,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionDelivery {
+    Queued, Claimed, Submitted, NotSent, OutcomeUnknown, Confirmed,
+}
+
+impl From<interconnect_core::sdk::DeliveryState> for SubscriptionDelivery {
+    fn from(value: interconnect_core::sdk::DeliveryState) -> Self {
+        use interconnect_core::sdk::DeliveryState::*;
+        match value {
+            Queued => Self::Queued, Claimed => Self::Claimed, Submitted => Self::Submitted,
+            NotSent => Self::NotSent, OutcomeUnknown => Self::OutcomeUnknown,
+        }
+    }
+}
+
 impl ClientPhase {
     pub fn description(self) -> &'static str {
         match self {
@@ -46,6 +62,10 @@ pub struct ClientStatus {
     pub attempts: u8,
     pub error_code: Option<i32>,
     pub apps: Vec<SubscriptionResult>,
+    #[serde(default)]
+    pub channel_ready: bool,
+    #[serde(default)]
+    pub subscription_delivery: Option<SubscriptionDelivery>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +76,7 @@ pub(super) struct ClientHandshake {
     key_resets: u8,
     /// 关闭通知流转开关时标记待在活跃通道上补发一次 `un_sub` 退订包。
     pending_unsubscribe: bool,
+    subscription_receipts: Vec<interconnect_core::sdk::DeliveryReceipt>,
 }
 
 impl ClientHandshake {
@@ -67,11 +88,14 @@ impl ClientHandshake {
                 attempts: 0,
                 error_code: None,
                 apps: Vec::new(),
+                channel_ready: false,
+                subscription_delivery: None,
             },
             next_retry: None,
             routes: 0,
             key_resets: 0,
             pending_unsubscribe: false,
+            subscription_receipts: Vec::new(),
         }
     }
 
@@ -91,6 +115,20 @@ impl ClientHandshake {
         // HyperOS 在授权确认弹窗打开期间也会返回 -2；授权是异步的，因此在有限窗口内
         // 持续重试同一请求，使用户授权后无需重启应用即可完成握手。
         self.next_retry = (code == CODE_NO_PERMISSION).then(|| Instant::now() + RETRY_DELAY);
+    }
+
+    fn snapshot(&self) -> ClientStatus {
+        let mut status = self.status.clone();
+        if status.phase != ClientPhase::Ready {
+            if let Some(receipt) = self.subscription_receipts.last() {
+                status.subscription_delivery = Some(receipt.snapshot().state.into());
+            }
+        }
+        status
+    }
+
+    pub(super) fn clear_subscription_receipt(&mut self) {
+        for receipt in self.subscription_receipts.drain(..) { receipt.cancel_queued(); }
     }
 }
 
@@ -158,6 +196,9 @@ impl Drop for ClientRouteGuard {
                 return;
             }
             client.status.phase = ClientPhase::Disconnected;
+            client.status.channel_ready = false;
+            client.status.subscription_delivery = None;
+            client.clear_subscription_receipt();
             client.status.apps.clear();
             client.status.error_code = None;
             client.next_retry = None;
@@ -214,7 +255,11 @@ impl NotifyTransService {
             return;
         }
         let affected_peers: Vec<String> = {
-            let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(mut peers) = crate::host::lock_policy::lock_required(&self.peers, "通知流转会话状态") else {
+                self.relay_enabled.store(false, std::sync::atomic::Ordering::Release);
+                self.clear_reported_statuses();
+                return;
+            };
             let mut ids = Vec::new();
             for (peer_id, state) in peers.iter_mut() {
                 let Some(client) = state.client.as_mut() else {
@@ -223,9 +268,11 @@ impl NotifyTransService {
                 if client.routes == 0 {
                     continue;
                 }
+                client.clear_subscription_receipt();
                 if enabled {
                     client.pending_unsubscribe = false;
                     client.status.phase = ClientPhase::ExchangingKey;
+                    client.status.subscription_delivery = None;
                     client.status.attempts = 0;
                     client.status.error_code = None;
                     client.status.apps.clear();
@@ -237,6 +284,8 @@ impl NotifyTransService {
                 } else {
                     client.pending_unsubscribe = true;
                     client.status.phase = ClientPhase::Disconnected;
+                    client.status.channel_ready = false;
+                    client.status.subscription_delivery = None;
                     client.status.attempts = 0;
                     client.status.error_code = None;
                     client.status.apps.clear();
@@ -251,7 +300,7 @@ impl NotifyTransService {
         };
         if !enabled {
             self.clear_reported_statuses();
-            super::mipush_cloud::clear_subscribed_cloud_peers();
+            super::mipush_cloud::clear_subscribed_cloud_peers(&self.cloud);
         }
         for peer_id in affected_peers {
             self.emit_client_status(&peer_id);
@@ -273,12 +322,12 @@ impl NotifyTransService {
                 } else {
                     let mut hs = ClientHandshake::new(&peer_id);
                     if let Some((persisted_key, persisted_num)) =
-                        super::mipush_cloud::load_persisted_peer_key_with_number(&peer_id)
+                        super::mipush_cloud::load_persisted_peer_key_with_number(&self.cloud, &peer_id)
                     {
                         state.encryption_key = Some(persisted_key);
                         state.encryption_number = Some(persisted_num);
-                        hs.status.phase = ClientPhase::Ready;
-                        super::mipush_cloud::ensure_mipush_cloud_subscriber(&peer_id);
+                        // 已保存密钥只允许重新订阅，不证明当前连接的订阅有效。
+                        hs.status.phase = ClientPhase::Subscribing;
                     } else {
                         state.encryption_key = None;
                         state.encryption_number = None;
@@ -297,6 +346,7 @@ impl NotifyTransService {
         }
     }
 
+    #[cfg(test)]
     pub fn mark_peer_ready(&self, peer_id: &str) {
         if !self.is_relay_enabled() {
             return;
@@ -309,11 +359,76 @@ impl NotifyTransService {
                 .client
                 .get_or_insert_with(|| ClientHandshake::new(&peer_id));
             client.status.phase = ClientPhase::Ready;
+            client.status.subscription_delivery = Some(SubscriptionDelivery::Confirmed);
             client.status.error_code = None;
             client.next_retry = None;
         }
-        super::mipush_cloud::ensure_mipush_cloud_subscriber(&peer_id);
+        super::mipush_cloud::ensure_mipush_cloud_subscriber(&self.cloud, &peer_id);
         self.emit_client_status(&peer_id);
+    }
+
+    pub(super) fn set_channel_ready(&self, peer_id: &str, ready: bool) {
+        if ready && !self.is_relay_enabled() { return; }
+        let peer = peer_key(peer_id);
+        let changed = {
+            let mut peers = self.peers.lock().unwrap();
+            let Some(client) = peers.get_mut(&peer).and_then(|state| state.client.as_mut()) else { return; };
+            if client.routes == 0 || client.status.channel_ready == ready { false } else {
+                client.status.channel_ready = ready;
+                true
+            }
+        };
+        if changed { self.emit_client_status(&peer); }
+    }
+
+    pub(super) fn update_subscription_delivery(&self, peer_id: &str, delivery: interconnect_core::sdk::DeliveryState) {
+        if !self.is_relay_enabled() { return; }
+        let peer = peer_key(peer_id);
+        let changed = {
+            let mut peers = self.peers.lock().unwrap();
+            let Some(client) = peers.get_mut(&peer).and_then(|state| state.client.as_mut()) else { return; };
+            let delivery = SubscriptionDelivery::from(delivery);
+            if client.routes == 0 || client.status.phase == ClientPhase::Ready || !client.subscription_receipts.is_empty()
+                || client.status.subscription_delivery == Some(delivery) { false } else {
+                client.status.subscription_delivery = Some(delivery);
+                true
+            }
+        };
+        if changed { self.emit_client_status(&peer); }
+    }
+
+    /// 所有订阅线路登记同一类凭据，状态读取直接查询实际请求而非消费事件。
+    pub(super) fn track_subscription(&self, peer_id: &str, receipt: interconnect_core::sdk::DeliveryReceipt) {
+        let peer = peer_key(peer_id);
+        {
+            let mut peers = self.peers.lock().unwrap();
+            let Some(client) = peers.get_mut(&peer).and_then(|state| state.client.as_mut()) else {
+                receipt.cancel_queued();
+                return;
+            };
+            if !self.is_relay_enabled() || client.routes == 0 || client.status.phase == ClientPhase::Ready {
+                receipt.cancel_queued();
+                return;
+            }
+            // 保留其他线路尚未结算的请求，关闭时一并撤销；已终结的凭据不再累积。
+            client.subscription_receipts.retain(|old| !old.snapshot().state.is_terminal());
+            client.subscription_receipts.push(receipt);
+        }
+        self.emit_client_status(&peer);
+    }
+
+    pub(super) fn mark_peer_subscribing(&self, peer_id: &str) {
+        if !self.is_relay_enabled() { return; }
+        let peer = peer_key(peer_id);
+        {
+            let mut peers = self.peers.lock().unwrap();
+            let Some(client) = peers.get_mut(&peer).and_then(|state| state.client.as_mut()) else { return; };
+            if client.routes == 0 || client.status.phase == ClientPhase::Ready { return; }
+            client.status.phase = ClientPhase::Subscribing;
+            client.status.error_code = None;
+            client.next_retry = Some(Instant::now() + RETRY_DELAY);
+        }
+        self.emit_client_status(&peer);
     }
 
     /// 由各会话轮询循环调用。权限拒绝回调享有独立的有限授权重试窗口；其余阶段仅重试当前请求。
@@ -337,6 +452,9 @@ impl NotifyTransService {
             let Some(client) = state.client.as_mut() else {
                 return Vec::new();
             };
+            if client.subscription_receipts.iter().any(|receipt| !receipt.snapshot().state.is_terminal()) {
+                return Vec::new();
+            }
             if client.routes == 0
                 || !matches!(
                     client.status.phase,
@@ -388,10 +506,14 @@ impl NotifyTransService {
     }
 
     pub fn client_statuses(&self) -> Vec<ClientStatus> {
-        let mut statuses = self.reported_statuses.lock().unwrap().clone();
-        for (id, state) in self.peers.lock().unwrap().iter() {
+        let mut statuses = crate::host::lock_policy::reset_cache(&self.reported_statuses, "通知流转诊断快照").clone();
+        // 对端表含认证协商状态；锁异常时不读内部值，也不展示可能已失效的诊断结果。
+        let Ok(peers) = crate::host::lock_policy::lock_required(&self.peers, "通知流转会话状态") else {
+            return Vec::new();
+        };
+        for (id, state) in peers.iter() {
             if let Some(client) = &state.client {
-                statuses.insert(id.clone(), client.status.clone());
+                statuses.insert(id.clone(), client.snapshot());
             }
         }
         let mut statuses: Vec<_> = statuses.into_values().collect();
@@ -405,16 +527,14 @@ impl NotifyTransService {
         }
         status.peer_id = peer_key(&status.peer_id);
         if status.phase == ClientPhase::Ready {
-            super::mipush_cloud::ensure_mipush_cloud_subscriber(&status.peer_id);
+            super::mipush_cloud::ensure_mipush_cloud_subscriber(&self.cloud, &status.peer_id);
         }
-        self.reported_statuses
-            .lock()
-            .unwrap()
+        crate::host::lock_policy::reset_cache(&self.reported_statuses, "通知流转诊断快照")
             .insert(status.peer_id.clone(), status);
     }
 
     pub fn clear_reported_statuses(&self) {
-        self.reported_statuses.lock().unwrap().clear();
+        crate::host::lock_policy::reset_cache(&self.reported_statuses, "通知流转诊断快照").clear();
     }
 
     fn emit_client_status(&self, peer_id: &str) {
@@ -423,7 +543,7 @@ impl NotifyTransService {
             .lock()
             .unwrap()
             .get(peer_id)
-            .and_then(|state| state.client.as_ref().map(|client| client.status.clone()));
+            .and_then(|state| state.client.as_ref().map(ClientHandshake::snapshot));
         if let Some(status) = status {
             let sink = self.sink.lock().unwrap().clone();
             if let Some(sink) = sink {
@@ -477,6 +597,7 @@ impl NotifyTransService {
                             state.encryption_number = Some(info.encryption_number);
                             state.pending_key = None;
                             super::mipush_cloud::persist_peer_encryption_key(
+                                &self.cloud,
                                 &peer_id,
                                 key,
                                 info.encryption_number,
@@ -544,10 +665,12 @@ impl NotifyTransService {
                         client.status.apps = results;
                         if state.encryption_key.is_some() && accepted {
                             client.status.phase = ClientPhase::Ready;
+                            client.clear_subscription_receipt();
+                            client.status.subscription_delivery = Some(SubscriptionDelivery::Confirmed);
                             client.status.error_code = None;
                             client.next_retry = None;
                             packets.push(Self::build_client_query_packet());
-                            super::mipush_cloud::ensure_mipush_cloud_subscriber(&peer_id);
+                            super::mipush_cloud::ensure_mipush_cloud_subscriber(&self.cloud, &peer_id);
                         } else {
                             client.fail(failure);
                         }

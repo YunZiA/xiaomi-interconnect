@@ -146,6 +146,20 @@ impl XiaomiCertificateSubject {
     }
 }
 
+#[cfg(test)]
+mod subject_tests {
+    use super::XiaomiCertificateSubject;
+
+    #[test]
+    fn certificate_pairwise_uid_is_bound_to_the_original_account() {
+        let account = "fixture-account";
+        let subject = XiaomiCertificateSubject::for_account(account, "fixture-did", 2).unwrap();
+        assert_ne!(subject.uid, account);
+        assert!(subject.matches_account(account));
+        assert!(!subject.matches_account("other-fixture-account"));
+    }
+}
+
 /// 小米 EC 证书的已解析子集。
 #[derive(Clone)]
 pub struct XiaomiCertificate {
@@ -311,7 +325,7 @@ pub fn verify_xiaomi_leaf(
     leaf_der: &[u8],
     enrolled_level2_der: &[u8],
 ) -> anyhow::Result<VerifiedXiaomiPeer> {
-    verify_xiaomi_leaf_at(leaf_der, enrolled_level2_der, Utc::now().timestamp())
+    verify_xiaomi_leaf_at(leaf_der, enrolled_level2_der, crate::util::clock::unix_seconds())
 }
 
 pub fn decode_pem_certificate(pem: &str) -> anyhow::Result<Vec<u8>> {
@@ -418,6 +432,7 @@ fn parse_validity(content: &[u8]) -> anyhow::Result<(i64, i64)> {
 }
 
 fn parse_der_time(tag: u8, bytes: &[u8]) -> anyhow::Result<i64> {
+    anyhow::ensure!(bytes.is_ascii(), "certificate time is not ASCII");
     let text = std::str::from_utf8(bytes).context("certificate time is not ASCII")?;
     let (year, rest) = match tag {
         0x17 if text.len() == 13 && text.ends_with('Z') => {
@@ -451,6 +466,25 @@ fn parse_decimal(value: &str, label: &str) -> anyhow::Result<i32> {
     value
         .parse::<i32>()
         .with_context(|| format!("parse certificate {label}"))
+}
+
+#[cfg(test)]
+mod time_tests {
+    use super::parse_der_time;
+
+    #[test]
+    fn accepts_ascii_der_time_in_both_encodings() {
+        assert_eq!(parse_der_time(0x17, b"700101000000Z").unwrap(), 0);
+        assert_eq!(parse_der_time(0x18, b"19700101000000Z").unwrap(), 0);
+    }
+
+    #[test]
+    fn rejects_non_ascii_and_invalid_calendar_fields() {
+        for tag in [0x17, 0x18] {
+            assert_eq!(parse_der_time(tag, "非 ASCII 时间".as_bytes()).unwrap_err().to_string(), "certificate time is not ASCII");
+        }
+        assert!(parse_der_time(0x17, b"250230000000Z").is_err());
+    }
 }
 
 fn parse_common_name(name_content: &[u8]) -> anyhow::Result<Option<String>> {

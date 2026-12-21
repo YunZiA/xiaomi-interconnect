@@ -1,22 +1,21 @@
-use gpui::{Div, ParentElement, Styled, div, prelude::*, px};
+use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT};
+use gpui::{Div, ParentElement, Styled, div, px};
 
-use super::tokens::{FONT_MD, row_divider_color};
+use super::tokens::FONT_MD;
 use crate::gpui_app::theme::ThemePalette;
 
-/// 键值信息展示行（支持自定义右侧值文本颜色），非末行自动绘制底部分隔线。
+/// 键值信息展示行（支持自定义右侧值文本颜色），通过留白建立行间层次。
 pub fn ui_kv_row_with_color(
     label: &str,
     value: &str,
     value_color: gpui::Hsla,
     palette: ThemePalette,
-    last: bool,
+    _last: bool,
 ) -> Div {
-    let div_col = row_divider_color(palette);
     div()
         .w_full()
         .py_2p5()
         .min_h(px(40.0))
-        .when(!last, |s| s.border_b_1().border_color(div_col))
         .flex()
         .items_center()
         .justify_between()
@@ -40,14 +39,14 @@ pub fn ui_kv_row_with_color(
                     div()
                         .max_w_full()
                         .truncate()
-                        .text_size(px(13.0))
+                        .text_size(px(FONT_BODY_COMPACT))
                         .text_color(value_color)
                         .child(value.to_owned()),
                 ),
         )
 }
 
-/// 键值信息展示行，非末行自动绘制底部分隔线。
+/// 键值信息展示行，使用稳定的间距保持信息组的可读性。
 pub fn ui_kv_row(label: &str, value: &str, palette: ThemePalette, last: bool) -> Div {
     ui_kv_row_with_color(label, value, palette.text_secondary, palette, last)
 }

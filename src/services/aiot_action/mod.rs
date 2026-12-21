@@ -7,7 +7,7 @@
 //! - 响应携带 `{status, msg}`（及可选 `devices` 数组），封装在
 //!   `{target_code, target_out}`（对应 `TARGET_CODE` / `TARGET_OUT`）结果结构中。
 //! - 镜像动作桥接到 `services::mirror::session::CastSession`。
-//! - 音频投射动作驱动 [`AudioCastReceiver`]（TCP PCM 接收端 + `PipeWireAudioSink` 播放钩子）。
+//! - 音频投射动作驱动 [`AudioCastReceiver`]（TCP PCM 接收端，尚未接入实际播放后端）。
 //! - Linux 端对 `upgrade-pkg` / `check-pkgs` 返回 `UNSUPPORTED`。
 
 use anyhow::{Context, Result};
@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::services::{service_mask, InterconnectService};
+use crate::services::InterconnectService;
 
 /// 动作调度支持的完整 URN 常量（对应请求中的 `type` 字段）。
 pub mod urn {
@@ -127,11 +127,10 @@ pub trait MirrorCastBridge: Send + Sync {
     fn discovered_devices(&self) -> Vec<AiActionDevice>;
 }
 
-/// 音频投射接收端：监听 TCP 连接读取带长度前缀的 PCM 帧，并送入 PipeWire 播放钩子。
+/// 音频投射接收端：监听 TCP 连接读取带长度前缀的 PCM 帧，当前仅支持分片回调。
 pub struct AudioCastReceiver {
     listen_port: u16,
     active: Arc<AtomicBool>,
-    sink: Mutex<Option<Arc<crate::platform::audio_pipewire::PipeWireAudioSink>>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// 每收到一段 PCM 分片时触发的附加回调（用于测试或 UI 电平表）。
     chunk_hook: Mutex<Option<Arc<dyn Fn(&[u8]) + Send + Sync>>>,
@@ -142,7 +141,6 @@ impl AudioCastReceiver {
         Self {
             listen_port,
             active: Arc::new(AtomicBool::new(false)),
-            sink: Mutex::new(None),
             task: Mutex::new(None),
             chunk_hook: Mutex::new(None),
         }
@@ -165,7 +163,6 @@ impl AudioCastReceiver {
         let port = listener.local_addr()?.port();
         self.active.store(true, Ordering::Release);
         let active = Arc::clone(&self.active);
-        let sink = self.sink.lock().unwrap().clone();
         let hook = self.chunk_hook.lock().unwrap().clone();
         let handle = tokio::spawn(async move {
             loop {
@@ -182,9 +179,6 @@ impl AudioCastReceiver {
                             .await
                             {
                                 Ok(frame) => {
-                                    if let Some(s) = &sink {
-                                        let _ = s.push_audio_samples(&frame);
-                                    }
                                     if let Some(h) = &hook {
                                         h(&frame);
                                     }
@@ -488,7 +482,8 @@ impl InterconnectService for AiotActionService {
     }
 
     fn service_mask(&self) -> u32 {
-        service_mask::AIOT_ACTION
+        // 保留已有的定向投屏操作，但设备扫描与独立音频传输未完成，不能宣告全量动作能力。
+        0
     }
 
 

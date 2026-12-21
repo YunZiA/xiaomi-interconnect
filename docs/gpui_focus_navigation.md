@@ -1,6 +1,6 @@
 # GPUI 表单焦点与 Tab 导航
 
-> 适用范围：主工作窗口（`workspace.rs` 根节点与登录表单 `views/login.rs`）及 MiShare 接收确认窗（`views/mishare_window/confirm_window.rs`）。
+> 适用范围：主工作窗口（`workspace/window.rs` 根节点、`LoginView` 登录表单及 `ControlCenterModal` 设置弹窗）及 MiShare 接收确认窗（`views/mishare_window/confirm_window.rs`）。
 > 实现位置：`src/gpui_app/components/focus.rs`、`src/gpui_app/components/text_input.rs`
 
 ---
@@ -80,8 +80,8 @@ div()
 | 区域 | group_index | 状态 |
 | :--- | ---: | :--- |
 | 主工作台根节点 | 0 | 已接入 |
-| 登录表单 | 10 | 已接入 |
-| 设置弹窗 | 20 | 预留；弹窗内暂无 tab stop |
+| 登录表单（LoginView） | 10 | 已接入 |
+| 设置弹窗（ControlCenterModal） | 20 | 已接入；本机名称输入框使用局部 tab_index(4) |
 | MiShare 确认窗口 | 30 | 已接入（配合 `MiShareConfirm` key context 支持 `Enter` 接受/打开文件、`Esc`/`Ctrl+W` 关闭） |
 
 子控件的 `tab_index` 是相对于该 scope 的局部序号，不需要全局统一编号。

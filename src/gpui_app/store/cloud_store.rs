@@ -89,13 +89,20 @@ impl CloudStore {
         self.align_account(cx);
         let result = update(Arc::make_mut(&mut self.snapshot));
         if persist {
-            self.runtime
-                .read(cx)
-                .client()
-                .save_cloud_snapshot(&self.snapshot);
+            self.persist_current(cx);
         }
         cx.notify();
         result
+    }
+
+    fn persist_current(&self, cx: &Context<Self>) {
+        self.runtime.read(cx).client().save_cloud_snapshot(&self.snapshot);
+    }
+
+    /// 仅持久化既有快照，不执行空写操作、克隆整份数据或重复发布更新。
+    pub(crate) fn persist(&mut self, cx: &mut Context<Self>) {
+        self.align_account(cx);
+        self.persist_current(cx);
     }
 
     pub(crate) fn sync_all(&mut self, cx: &mut Context<Self>) {

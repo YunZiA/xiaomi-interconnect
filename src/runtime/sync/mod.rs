@@ -4,7 +4,6 @@ use super::Runtime;
 use super::XiaomiInboundService;
 use crate::runtime::sync_state::MilinkClient;
 use anyhow::Context;
-use sha2::Digest;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
@@ -15,6 +14,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 mod ble_run_state;
+mod ble_credentials;
+mod mishare_listener;
 
 
 impl Runtime {
@@ -42,7 +43,7 @@ impl Runtime {
 pub(super) struct TransportState {
     // 串行化服务意图变更、线程启停与身份引导回调。
     pub(super) lifecycle: Mutex<()>,
-    pub(super) client: Mutex<MilinkClient>,
+    pub(super) client: MilinkClient,
     pub(super) discovery:
         Mutex<Option<Arc<crate::continuity::discovery::mdns::ContinuityDiscovery>>>,
     pub(super) ble_roles: Arc<interconnect_core::sdk::ble::BleRoles>,
@@ -57,17 +58,15 @@ pub(super) struct TransportState {
         Mutex<HashMap<String, interconnect_core::driver_api::BleAddress>>,
     pub(super) ble_admission: Mutex<Option<BleAdmission>>,
     pub(super) ble_learned_d2d: Mutex<HashMap<String, ([u8; 32], u32)>>,
+    /// 正在进行的蓝牙响铃会话唤醒信号，供用户点击停止时立即在同连接上发送 StopRing。
+    pub(super) ble_ringfind_sessions: Mutex<HashMap<String, Arc<crate::services::ringfind::remote_state::BleRingAttempt>>>,
     pub(super) xiaomi_inbound: Mutex<Option<XiaomiInboundService>>,
-    pub(super) service_running: AtomicBool,
     pub(super) service_start_count: AtomicU64,
     pub(super) service_requested: AtomicBool,
-    pub(super) mishare_tcp_started: AtomicBool,
+    pub(super) mishare_tcp_listener: Mutex<mishare_listener::MiShareListener>,
     pub(super) ble_run_state: ble_run_state::BleRunState,
     /// 当已认证的 BLE GATT 拉取成功投递过剪贴板文本时置位。
-    pub(super) ble_clipboard_ready: AtomicBool,
-    pub(super) ble_sequence_id: std::sync::atomic::AtomicU8,
-    pub(super) ble_topic_sequence: std::sync::atomic::AtomicU8,
-    pub(super) ble_adv_iv: std::sync::atomic::AtomicU16,
+    pub(super) ble_clipboard_peers: Mutex<HashSet<String>>,
     /// BLE GATT 长文本拉取连续两次未取得正文的累计次数，供诊断页展示。
     pub(super) ble_long_text_refusals: AtomicU64,
 }
@@ -105,7 +104,7 @@ pub(super) fn inferred_clipboard_file_mime(path: &Path) -> &'static str {
 
 pub(crate) use self::devices::{
     default_automatic_device, discovered_device_snapshots, fallback_persisted_kcp_addr,
-    is_same_lan_subnet, load_peer_d2d_key, peer_did_for_short_id, resolve_visible_device,
+    is_same_lan_subnet, load_peer_d2d_key, resolve_visible_device,
     save_peer_d2d_key, select_freshest_d2d, select_mishare_target, DiscoveredDeviceSnapshot,
 };
 
@@ -115,34 +114,9 @@ impl Runtime {
         self.sdk_host.snapshot().local_device.local_ble_short_id.to_bytes()
     }
 
-    pub(super) fn next_ble_broadcast_counters(&self) -> (u8, u8, u16) {
-        let prev_seq = self
-            .transport
-            .ble_sequence_id
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some((cur.wrapping_add(1)) % 127)
-            })
-            .unwrap_or(0);
-        let seq_id = (prev_seq.wrapping_add(1)) % 127;
-        let prev_topic = self
-            .transport
-            .ble_topic_sequence
-            .fetch_add(1, Ordering::AcqRel);
-        let topic_seq = (prev_topic.wrapping_add(1)) & 0x0F;
-        let iv = self
-            .transport
-            .ble_adv_iv
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                let next = cur.wrapping_add(1);
-                Some(if next == 0 { 1 } else { next })
-            })
-            .unwrap_or(1);
-        (seq_id, topic_seq, iv)
-    }
-
     pub(crate) fn identity_is_ready_for_realtime(self: &Arc<Self>) -> bool {
         matches!(
-            self.transport.client.lock().unwrap().state(),
+            self.transport.client.state(),
             crate::runtime::sync_state::SyncState::AwaitingTrustedIdentity {
                 identity_enrolled: true,
                 ..
@@ -155,22 +129,18 @@ impl Runtime {
             anyhow::bail!("runtime is closed");
         }
         self.start_xiaomi_inbound_service().context("启动 SDK 发现与会话代次")?;
+        let stop = self.engine.stop_token().context("互传监听所属 SDK 代次已结束")?;
         self.file_transfer.set_inbound_enabled(self.cross_device_flow_enabled());
-        // 每个 Runtime 实例仅启动一次 14930 端口 MiShare 高速 TCP 监听；
-        // 入站连接准入由 `FileTransferEngine::is_inbound_enabled` 动态门控。
-        if !self
-            .transport
-            .mishare_tcp_started
-            .swap(true, Ordering::AcqRel)
+        let bind_addr = std::net::SocketAddr::from((
+            [0, 0, 0, 0],
+            crate::services::file_transfer::protocol::DEFAULT_FILE_TRANSFER_PORT,
+        ));
+        if let Err(error) = self.transport.mishare_tcp_listener.lock().unwrap_or_else(|e| e.into_inner())
+            .start(self.file_transfer.clone(), bind_addr, stop)
         {
-            let ft = Arc::clone(&self.file_transfer);
-            crate::host::async_rt::spawn(async move {
-                let bind_addr = std::net::SocketAddr::from((
-                    [0, 0, 0, 0],
-                    crate::services::file_transfer::protocol::DEFAULT_FILE_TRANSFER_PORT,
-                ));
-                let _ = ft.start_tcp_listener(bind_addr).await;
-            });
+            // 专用 TCP 不可用不影响其他 SDK 线路；未成功绑定时下次启动可以重试。
+            tracing::warn!(%error, "启动 MiShare TCP 监听失败");
+            self.set_last_error(format!("MiShare TCP 监听失败：{error}"));
         }
         Ok(())
     }
@@ -206,98 +176,35 @@ impl Runtime {
             self.file_transfer.set_inbound_enabled(false);
             return Err(error);
         }
+        self.notify_ui_changed();
         Ok(())
     }
 
     pub(crate) fn stop_unified_service(self: &Arc<Self>) {
+        // 先清除请求意图并向引擎发出非阻塞停止信号，避免正在 `Starting` 中等待硬件/驱动的
+        // `start_unified_service()` 持续占用 `transport.lifecycle`，导致关开关、退登或退出卡死。
+        self.transport
+            .service_requested
+            .store(false, Ordering::Release);
+        self.engine.request_stop();
+        self.file_transfer.cancel_active_transfers();
         let _lifecycle = self.transport.lifecycle.lock().unwrap();
         self.transport
             .service_requested
             .store(false, Ordering::Release);
         self.stop_xiaomi_inbound_service();
         self.file_transfer.set_inbound_enabled(false);
+        self.transport.mishare_tcp_listener.lock().unwrap_or_else(|e| e.into_inner()).stop();
+        self.notify_ui_changed();
     }
 
-    /// 为已认证的 BLE / KCP 握手构建本机的 `TrustedDeviceInfoFrame`。
-    pub(crate) fn build_local_trusted_device_info(
-        &self,
-        id: &crate::continuity::identity::cert_enrol::DeviceIdentity,
-        same_account_cred: Vec<u8>,
-    ) -> crate::continuity::wire::sync_frame::TrustedDeviceInfoFrame {
-        let short_hex = hex::encode_upper(self.local_ble_short_id());
-        let adv_keys_path = crate::continuity::identity::bootstrap::BootstrapPaths::for_data_dir(
-            &self.config.data_dir,
-        )
-        .adv_keys;
-        let local_adv_key =
-            crate::continuity::auth::adv_key_store::AdvKeyStore::read_local_key(&adv_keys_path)
-                .map(|k| k.to_vec())
-                .unwrap_or_else(|| vec![0_u8; 32]);
-        let account_id = {
-            use sha2::Sha256;
-            hex::encode(Sha256::digest(id.uid.as_bytes()))
-        };
-        // 基数从 30000 提到 41000：让手机按“更新的设备信息”刷新缓存里的
-        // medium_types（旧值里有 32，会一直触发 Wi-Fi Direct 询问）。
-        let state_ver = 51000
-            + ((std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-                % 2700) as u32);
-        use crate::continuity::sdk::host_adapter::HostAdapter;
-        let network = self.sdk_host.local_network_identity();
-        let local = self.sdk_host.snapshot().local_device;
-        let mut online_codes = std::collections::HashMap::new();
-        for medium in self.p2p_policy.advertised_online_media() {
-            online_codes.insert(medium, state_ver);
-        }
-        crate::continuity::wire::sync_frame::TrustedDeviceInfoFrame {
-            device_name: local.device_name,
-            device_type: local.device_type as i32,
-            device_id: short_hex.clone(),
-            device_id_short: short_hex,
-            br_mac: network.bluetooth_mac.clone(),
-            wifi_mac: network.wifi_mac,
-            softbus_features: 0xbfef,
-            account_id,
-            business_services: local.capabilities.business_services,
-            adv_key: local_adv_key,
-            trusted_group: Some(crate::continuity::wire::sync_frame::TrustedGroupInfoFrame {
-                trusted_types: crate::continuity::wire::sync_frame::SAME_ACCOUNT_TRUSTED_TYPE,
-                same_account_credential: same_account_cred,
-                ..Default::default()
-            }),
-            state_version: state_ver,
-            mdns_online_code: state_ver,
-            online_codes,
-            build_region: "cn".to_string(),
-            market_name: local.model_name.clone(),
-            medium_types: self.p2p_policy.advertised_medium_types(
-                256 | 128 | 32 | 2,
-            ),
-            model_name: local.model_name,
-            wifi_switch: 1,
-            wifi_connect_status: 1,
-            ble_switch: 1,
-            lyra_switch: 1,
-            bond_ble_mac: network.bluetooth_mac,
-            os_version: std::env::consts::OS.to_string(),
-            origin_account_id: id.uid.clone(),
-            kcp_port: u32::from(crate::continuity::discovery::mdns::FIXED_INBOUND_KCP_PORT),
-            uid: id.uid.parse::<u32>().unwrap_or(0),
-            ip: network.ip,
-            ssid: network.ssid,
-            ..Default::default()
-        }
-    }
 }
 
 mod ble_inbound;
 pub(super) use ble_inbound::BleAdmission;
 mod ble_poll_scheduler;
 mod clipboard_sync;
-mod devices;
+pub(super) mod devices;
 mod mirror_cast;
 mod mishare;
 mod ringfind;

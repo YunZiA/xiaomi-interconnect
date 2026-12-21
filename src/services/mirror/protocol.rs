@@ -12,12 +12,20 @@ use crate::services::mirror::signaling::DEFAULT_MIRROR_RTSP_PORT;
 use crate::services::{service_mask, InterconnectService};
 
 mod messages;
+mod app_relay;
+pub use app_relay::{MirrorScreenKey, ProtoRequestAppScreen};
 pub use messages::*;
+mod media_auth;
+mod window_auth;
+pub use media_auth::MiPlayCallKey;
 mod codec;
 pub use codec::*;
+mod file_server;
+pub use file_server::FileServerAdvertisement;
 mod peer_state;
 pub use peer_state::*;
 mod dispatch;
+pub(crate) mod trace;
 mod outbound;
 
 /// `com.xiaomi.mirror:cast` 业务通道服务处理器（对应 `p194y3/AbstractC1055j.java` 与 `CommonMessageHandler.java`）。
@@ -31,8 +39,7 @@ pub struct MirrorCastChannelService {
     default_audio_to_sink: AtomicBool,
     sessions: RwLock<HashMap<String, MirrorCastPeerSession>>,
     peer_ips: RwLock<HashMap<String, String>>,
-    /// 记录近期已通过活跃 KCP 会话发起 `com.xiaomi.mirror:cast` 子路由的设备时间戳，防止备用直连发起器重复建连抢占。
-    subroute_opening_at: RwLock<HashMap<String, std::time::Instant>>,
+    display_revision: (Mutex<u64>, std::sync::Condvar),
     outbound: Mutex<VecDeque<Vec<u8>>>,
     /// 按设备标识或对端 IP 隔离的反向控制与投屏信令出站队列，防止多设备并发投屏时控制包串流。
     outbound_by_peer: Mutex<HashMap<String, VecDeque<Vec<u8>>>>,
@@ -52,7 +59,7 @@ impl MirrorCastChannelService {
             default_audio_to_sink: AtomicBool::new(true),
             sessions: RwLock::new(HashMap::new()),
             peer_ips: RwLock::new(HashMap::new()),
-            subroute_opening_at: RwLock::new(HashMap::new()),
+            display_revision: (Mutex::new(0), std::sync::Condvar::new()),
             outbound: Mutex::new(VecDeque::new()),
             outbound_by_peer: Mutex::new(HashMap::new()),
             on_screen_ready: Mutex::new(None),
@@ -96,6 +103,9 @@ impl MirrorCastChannelService {
             .unwrap()
             .insert(peer_id.to_string(), ip_str.clone());
         if let Some(sess) = self.sessions.write().unwrap().get_mut(peer_id) {
+            if sess.peer_ip.as_deref() != Some(ip_str.as_str()) {
+                sess.file_server = FileServerAdvertisement::default();
+            }
             sess.peer_ip = Some(ip_str);
         }
     }
@@ -200,7 +210,19 @@ impl MirrorCastChannelService {
     }
 
     pub fn sessions_snapshot(&self) -> Vec<MirrorCastPeerSession> {
-        self.sessions.read().unwrap().values().cloned().collect()
+        self.sessions
+            .read()
+            .unwrap()
+            .values()
+            .cloned()
+            .map(|mut session| {
+                // SDK 撤销通道与工作者回调关闭之间，旧端口已经失效。
+                if !session.signaling_lease_is_live() {
+                    session.file_server = FileServerAdvertisement::default();
+                }
+                session
+            })
+            .collect()
     }
 
     /// 查询指定设备当前是否已开启电脑端播放镜像声音。
@@ -293,48 +315,58 @@ impl MirrorCastChannelService {
             })
         })
     }
-    /// 标记指定设备已通过现有 KCP 会话发起 `com.xiaomi.mirror:cast` 子路由握手。
-    pub fn mark_subroute_opening(&self, target: &str) {
-        let now = std::time::Instant::now();
-        let mut map = self.subroute_opening_at.write().unwrap();
-        for key in self.candidate_keys_for(target) {
-            map.insert(key, now);
-        }
-        let trimmed = Self::strip_port(target);
-        if !trimmed.is_empty() {
-            map.insert(trimmed.to_string(), now);
-        }
+    fn notify_display_change(&self) {
+        let mut revision = self.display_revision.0.lock().unwrap();
+        *revision = revision.wrapping_add(1);
+        self.display_revision.1.notify_all();
     }
 
-    /// 判断指定设备是否在 `within` 时间窗口内已由现有 KCP 会话发起 `mirror:cast` 子路由。
-    pub fn is_subroute_opening(&self, target: &str, within: std::time::Duration) -> bool {
-        let keys = self.candidate_keys_for(target);
-        if keys.is_empty() {
-            return false;
+    /// 等待同一屏幕实例的真实鉴权材料；超时或撤销不返回不完整的配置。
+    pub(crate) fn wait_authenticated_display(&self, peer: &str, initial: &MirrorScreenDisplayConfig,
+        timeout: std::time::Duration, cancelled: impl Fn() -> bool) -> Option<MirrorScreenDisplayConfig> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut revision = self.display_revision.0.lock().unwrap();
+        loop {
+            if cancelled() { return None; }
+            let config = {
+                let sessions = self.sessions.read().unwrap();
+                let session = sessions.get(peer)?;
+                if !session.signaling_lease_is_live() || session.signaling_lease_key() != initial.signaling_lease { return None; }
+                let mut config = session.screens.get(&initial.screen_id)?.clone();
+                config.miplay_auth_params = session.auth_for_display(&config);
+                config
+            };
+            if config.session_id != initial.session_id || config.signaling_lease != initial.signaling_lease { return None; }
+            if config.miplay_auth_params.is_some() { return Some(config); }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() { return None; }
+            let observed = *revision;
+            revision = self.display_revision.1.wait_timeout_while(revision, remaining.min(std::time::Duration::from_millis(100)), |value| *value == observed).unwrap().0;
         }
-        let map = self.subroute_opening_at.read().unwrap();
-        map.iter().any(|(k, ts)| {
-            ts.elapsed() <= within && keys.iter().any(|cand| k.eq_ignore_ascii_case(cand))
-        })
-    }
-
-    /// 仅清除指定设备的子路由握手中标记，不移除已建立的活跃投屏会话。
-    pub fn clear_subroute_opening(&self, target: &str) {
-        let mut keys = self.candidate_keys_for(target);
-        let trimmed = Self::strip_port(target);
-        if !trimmed.is_empty() && !keys.iter().any(|k| k.eq_ignore_ascii_case(trimmed)) {
-            keys.push(trimmed.to_string());
-        }
-        if keys.is_empty() {
-            return;
-        }
-        let mut opening = self.subroute_opening_at.write().unwrap();
-        opening.retain(|k, _| !keys.iter().any(|cand| k.eq_ignore_ascii_case(cand)));
     }
 
     pub fn clear_sessions(&self) {
-        self.sessions.write().unwrap().clear();
-        self.subroute_opening_at.write().unwrap().clear();
+        let mut sessions = self.sessions.write().unwrap();
+        for session in sessions.values() { session.cancel_queued_auth_replies(); }
+        sessions.clear();
+        drop(sessions);
+        self.notify_display_change();
+    }
+
+    /// 旧 RPC 关闭只能撤销它实际拥有的信令材料，不能清除替换租约的新配置。
+    pub(crate) fn close_signaling_lease(&self, peer: &str, lease: interconnect_core::sdk::ChannelLeaseKey) {
+        let mut sessions = self.sessions.write().unwrap();
+        if let Some(entry) = sessions.get_mut(peer).filter(|entry| entry.signaling_lease_key() == Some(lease)) {
+            entry.reset_signaling_lease(None);
+            drop(sessions);
+            self.notify_display_change();
+        }
+    }
+
+    pub(crate) fn owns_signaling_lease(&self, peer: &str, lease: interconnect_core::sdk::ChannelLeaseKey) -> bool {
+        self.sessions.read().unwrap().get(peer).is_some_and(|entry| {
+            entry.signaling_lease_key() == Some(lease) && entry.signaling_lease_is_live()
+        })
     }
 
     /// 仅清理指定设备的会话状态，不影响其他正在投屏的设备。
@@ -343,20 +375,26 @@ impl MirrorCastChannelService {
         if keys.is_empty() {
             return;
         }
-        {
-            let mut opening = self.subroute_opening_at.write().unwrap();
-            opening.retain(|k, _| !keys.iter().any(|cand| k.eq_ignore_ascii_case(cand)));
-        }
         let mut sessions = self.sessions.write().unwrap();
+        if let Some(key) = sessions.keys().find(|peer| peer.eq_ignore_ascii_case(target)).cloned() {
+            if let Some(session) = sessions.remove(&key) { session.cancel_queued_auth_replies(); }
+            drop(sessions);
+            self.notify_display_change();
+            return;
+        }
         sessions.retain(|pid, sess| {
-            !keys.iter().any(|k| {
+            let remove = keys.iter().any(|k| {
                 pid.eq_ignore_ascii_case(k)
                     || sess
                         .peer_ip
                         .as_deref()
                         .is_some_and(|ip| ip.eq_ignore_ascii_case(k))
-            })
+            });
+            if remove { sess.cancel_queued_auth_replies(); }
+            !remove
         });
+        drop(sessions);
+        self.notify_display_change();
     }
     pub fn screen_config(
         &self,
@@ -367,7 +405,11 @@ impl MirrorCastChannelService {
             .read()
             .unwrap()
             .get(peer_id)
-            .and_then(|s| s.screens.get(&screen_id).cloned())
+            .and_then(|s| {
+                let mut config = s.screens.get(&screen_id)?.clone();
+                config.miplay_auth_params = s.auth_for_display(&config);
+                Some(config)
+            })
     }
 
     /// 查询指定设备（`peer_id` 或对端 IP）的投屏画面几何参数；当仅有一台活跃设备时可回退至该设备配置。
@@ -595,9 +637,9 @@ mod tests {
             value: Some(proto_simple_event::Value::VStr(json_payload)),
         };
         let extracted = simple_ev.extract_mirror_call_key().expect("call key");
-        assert_eq!(extracted.aes_key, "0123456789abcdef");
-        assert_eq!(extracted.auth_key, "0123456789abcdef");
-        assert_eq!(extracted.aes_iv, "fedcba9876543210");
+        assert_eq!(extracted.aes_key, b"0123456789abcdef");
+        assert_eq!(extracted.auth_key, b"0123456789abcdef");
+        assert_eq!(extracted.aes_iv, b"fedcba9876543210");
 
         let svc = MirrorCastChannelService::new("PC_01", "MacBook");
         svc.set_peer_ip("192.168.1.88", "192.168.1.88");
@@ -652,6 +694,8 @@ mod tests {
         let mut cfg = MirrorScreenDisplayConfig {
             session_id: 1,
             screen_id: 0,
+            uses_window_auth: false,
+            signaling_lease: None,
             rtsp_port: 7236,
             width: 1080,
             height: 2400,
@@ -897,19 +941,14 @@ mod tests {
     }
 
     #[test]
-    fn clear_subroute_opening_removes_lockout_without_clearing_active_session() {
+    fn clearing_one_peer_does_not_clear_other_screen_sessions() {
         let svc = MirrorCastChannelService::new("DEV_PC_01", "Test Workstation");
         let hs =
             MirrorCastMessage::Handshake(ProtoHandshake::default_pc_sink("AABBCCDD", "Test Phone"))
                 .encode();
         svc.handle_channel_payload("AABBCCDD", &hs).unwrap();
-        svc.mark_subroute_opening("AABBCCDD");
-
-        assert!(svc.is_subroute_opening("AABBCCDD", std::time::Duration::from_secs(10)));
         assert!(svc.has_session_for("AABBCCDD"));
-
-        svc.clear_subroute_opening("AABBCCDD");
-        assert!(!svc.is_subroute_opening("AABBCCDD", std::time::Duration::from_secs(10)));
+        svc.clear_session_for("fixture-other");
         assert!(svc.has_session_for("AABBCCDD"));
     }
 }

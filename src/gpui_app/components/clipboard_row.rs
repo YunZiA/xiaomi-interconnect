@@ -1,5 +1,6 @@
 //! 剪贴板摘要行：通过动作回调供历史列表和设备详情共同使用，不持有页面状态。
 
+use crate::gpui_app::components::tokens::{FONT_CAPTION, FONT_MD, RADIUS_MD, RADIUS_SM};
 use super::ui_detail_icon_button;
 use crate::gpui_app::{
     assets::resolve_clipboard_item_icon, backend::ClipboardItemView, theme::ThemePalette,
@@ -35,7 +36,7 @@ pub(crate) fn render_clipboard_row<T: 'static>(
         .w_full()
         .h(px(40.0))
         .px_3()
-        .rounded(px(8.0))
+        .rounded(px(RADIUS_MD))
         .overflow_hidden()
         .cursor_pointer()
         .hover(|s| s.bg(palette.surface_hover))
@@ -68,7 +69,7 @@ pub(crate) fn render_clipboard_row<T: 'static>(
                         .overflow_hidden()
                         .text_ellipsis()
                         .line_clamp(1)
-                        .text_size(px(13.5))
+                        .text_size(px(FONT_MD))
                         .text_color(palette.text_primary)
                         .child(single_line_preview),
                 ),
@@ -84,7 +85,7 @@ pub(crate) fn render_clipboard_row<T: 'static>(
                         .max_w(px(150.0))
                         .truncate()
                         .pr_1()
-                        .text_size(px(12.0))
+                        .text_size(px(FONT_CAPTION))
                         .text_color(palette.text_muted)
                         .child(meta_text),
                 )
@@ -94,7 +95,7 @@ pub(crate) fn render_clipboard_row<T: 'static>(
                         .w(px(24.0))
                         .h(px(24.0))
                         .flex_shrink_0()
-                        .rounded(px(6.0))
+                        .rounded(px(RADIUS_SM))
                         .cursor_pointer()
                         .hover(|s| s.bg(palette.surface_subtle))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

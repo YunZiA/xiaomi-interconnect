@@ -12,7 +12,8 @@ SDK_MANIFEST = pathlib.Path(__file__).resolve().parents[1] / "Cargo.toml"
 FORBIDDEN = {
     "bluer", "zbus", "rusqlite", "libsqlite3-sys", "arboard", "notify-rust",
     "tray-icon", "x11rb", "wayland-client", "libloading", "image",
-    "interconnect-driver-linux", "interconnect-driver-windows",
+    "interconnect-driver-linux", "interconnect-driver-windows", "windows", "iana-time-zone",
+    "x25519-dalek", "curve25519-dalek", "curve25519-dalek-derive",
 }
 FORBIDDEN_PREFIXES = ("gpui", "wgpu", "wayland-", "x11-")
 WINDOWS_FORBIDDEN_FEATURES = (
@@ -56,12 +57,28 @@ def audit_core(target):
             name for name in graph
             if name in FORBIDDEN or name.startswith(FORBIDDEN_PREFIXES)
         ]
-        for features in graph.get("windows", {}).values():
-            errors.extend(f"windows/{feature}" for feature in features
+        if not all_features and "sha1" in graph:
+            errors.append("sha1（未启用 account-enrol）")
+        for features in graph.get("windows-sys", {}).values():
+            errors.extend(f"windows-sys/{feature}" for feature in features
                           if feature.startswith(WINDOWS_FORBIDDEN_FEATURES))
         if errors:
             raise RuntimeError("Core 存在禁止的依赖或 feature: " + ", ".join(sorted(errors)))
         print(f"Core {target} {'all-features' if all_features else 'default'}：依赖边界通过")
+
+
+def audit_zbus_driver(target):
+    if "-linux-" not in target:
+        return
+    command = ["cargo", "tree", "--locked", "--manifest-path", str(SDK_MANIFEST),
+               "--target", target, "-p", "interconnect-driver-linux", "--no-default-features",
+               "--features", "zbus-backend", "-e", "normal,build", "--prefix", "none", "--format", "{p}|{f}"]
+    graph = subprocess.run(command, check=True, text=True, stdout=subprocess.PIPE).stdout
+    packages = {line.split(" ", 1)[0] for line in graph.splitlines()}
+    forbidden = packages & {"bluer", "dbus", "dbus-tokio", "dbus-crossroads", "libdbus-sys"}
+    if forbidden or "zbus" not in packages:
+        raise RuntimeError(f"zbus 驱动依赖边界失败: {sorted(forbidden)}")
+    print(f"Linux zbus-only {target}：无 bluer/libdbus-sys 依赖")
 
 
 def audit_app(manifest, target):
@@ -90,6 +107,7 @@ def main():
     parser.add_argument("--app-manifest", type=pathlib.Path)
     args = parser.parse_args()
     audit_core(args.target)
+    audit_zbus_driver(args.target)
     if args.app_manifest:
         audit_app(args.app_manifest.resolve(), args.target)
 

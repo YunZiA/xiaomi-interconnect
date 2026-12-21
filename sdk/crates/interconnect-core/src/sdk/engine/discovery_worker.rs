@@ -21,7 +21,7 @@ pub(super) struct BleEndpointCache(Mutex<HashMap<ShortDeviceId, (BleEndpoint, [u
 
 impl BleEndpointCache {
     fn record(&self, peer: ShortDeviceId, endpoint: BleEndpoint, hash: [u8; 2]) {
-        let mut entries = self.0.lock().unwrap();
+        let mut entries = crate::util::lock_policy::reset_cache(&self.0, "BLE 发现候选");
         entries.retain(|_, (_, _, observed)| observed.elapsed() <= Duration::from_secs(60));
         if entries.len() >= 1024 && !entries.contains_key(&peer) {
             if let Some(oldest) = entries
@@ -36,9 +36,7 @@ impl BleEndpointCache {
     }
 
     pub(super) fn get(&self, peer: ShortDeviceId, account_hash: [u8; 2]) -> Option<BleEndpoint> {
-        self.0
-            .lock()
-            .unwrap()
+        crate::util::lock_policy::reset_cache(&self.0, "BLE 发现候选")
             .get(&peer)
             .filter(|(_, hash, observed)| {
                 *hash == account_hash && observed.elapsed() <= Duration::from_secs(60)
@@ -54,19 +52,22 @@ impl EngineInner {
         stop: StopToken,
         mut ble: Option<(
             Arc<BleSessionManager>,
-            mpsc::Receiver<XiaomiBleAdvertisement>,
+            mpsc::Receiver<crate::driver_api::BleScanObservation>,
         )>,
         ble_endpoints: Arc<BleEndpointCache>,
         generation: u64,
     ) {
         let mut observed = HashMap::<String, DiscoveredXiaomiDevice>::new();
         while !stop.is_stopped() {
+            let mut first = super::recv_or_tick(ble.as_mut().map(|(_, receiver)| receiver), &stop, Duration::from_millis(100));
+            if stop.is_stopped() { break; }
             if let Some((manager, receiver)) = ble.as_mut() {
                 // 限制单轮处理量，使持续广播也不会阻塞 mDNS 事件或停止检查。
                 for _ in 0..64 {
-                    let Ok(advertisement) = receiver.try_recv() else {
+                    let Some(observation) = first.take().or_else(|| receiver.try_recv().ok()) else {
                         break;
                     };
+                    let Some(advertisement) = XiaomiBleAdvertisement::from_observation(observation) else { continue; };
                     if let Some(endpoint) = advertisement.endpoint.clone() {
                         if !manager.remember_endpoint(endpoint.clone()) {
                             continue;
@@ -116,7 +117,6 @@ impl EngineInner {
                 });
             }
             observed = current;
-            std::thread::sleep(Duration::from_millis(100));
         }
     }
 }

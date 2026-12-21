@@ -117,17 +117,20 @@ impl Runtime {
     /// 这里复用进程级共享异步运行时按固定间隔重读，只在结果变化时写槽位。
     pub(crate) fn spawn_adapter_info_refresher(self: &Arc<Self>) {
         const INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
-        let runtime = Arc::clone(self);
+        let runtime = Arc::downgrade(self);
         crate::host::async_rt::spawn(async move {
             loop {
-                if runtime.is_closed() {
-                    return;
-                }
-                let generation = runtime.transport.ble_roles.generation();
+                let generation = match runtime.upgrade() {
+                    Some(owner) if !owner.is_closed() => owner.transport.ble_roles.generation(),
+                    _ => return,
+                };
                 let probed = crate::runtime::driver_factory::probe_ble_adapter()
                     .await
                     .ok();
-                runtime.transport.ble_roles.update_info(generation, probed);
+                match runtime.upgrade() {
+                    Some(owner) if !owner.is_closed() => owner.transport.ble_roles.update_info(generation, probed),
+                    _ => return,
+                };
                 tokio::time::sleep(INTERVAL).await;
             }
         });
@@ -230,6 +233,8 @@ impl Runtime {
                         Arc::new(tokio::sync::Mutex::new(HashMap::new()));
                     let learned_d2d_keys: Arc<tokio::sync::Mutex<HashMap<String, ([u8; 32], u32)>>> =
                         Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+                    let consecutive_ble_failures: Arc<std::sync::Mutex<HashMap<String, u8>>> =
+                        Arc::new(std::sync::Mutex::new(HashMap::new()));
                     let last_device_info_sync = Arc::new(identity_refresh::DeviceInfoRefresh::default());
                     let mut pull_tick = tokio::time::interval(std::time::Duration::from_secs(2));
                     pull_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -251,6 +256,7 @@ impl Runtime {
                             break;
                         }
                         tokio::select! {
+                            _ = sdk_stop.cancelled() => break,
                             adv_opt = rx.recv() => {
                                 let Some(observation) = adv_opt else {
                                     break;
@@ -397,6 +403,7 @@ impl Runtime {
                                                     file_name: String::new(),
                                                     mime_type: "text/plain".to_string(),
                                                     sequence_id,
+                                                    sequence_known: true,
                                                     source_device_id: device.device_id.clone(),
                                                     source_device_name: device.device_name.clone(),
                                                     source_device_type: crate::continuity::device_type::source_label(peer.credential.device_type).to_string(),
@@ -447,6 +454,7 @@ impl Runtime {
                                                 Arc::clone(&advertisement_states),
                                                 Arc::clone(&active_gatt_pulls),
                                                 &mut pending_urgent,
+                                                Arc::clone(&consecutive_ble_failures),
                                                 poll_retry_tx.clone(),
                                                 load_d2d_keys,
                                             );
@@ -539,7 +547,7 @@ impl Runtime {
                                     Arc::clone(&runtime), Arc::clone(&adapter), &priority, &admission, &device_id,
                                     Arc::clone(&cached_keys), Arc::clone(&last_polled_text),
                                     Arc::clone(&advertisement_states), Arc::clone(&active_gatt_pulls),
-                                    &mut pending_urgent, poll_retry_tx.clone(), load_d2d_keys,
+                                    &mut pending_urgent, Arc::clone(&consecutive_ble_failures), poll_retry_tx.clone(), load_d2d_keys,
                                 );
                             }
                             Some(wake) = poll_retry_rx.recv() => {
@@ -630,9 +638,21 @@ impl Runtime {
                                     });
                                     if !revoked.is_empty() {
                                         let mut authenticated = runtime.transport.ble_authenticated_devices.lock_or_recover();
+                                        let mut clipboard = runtime.transport.ble_clipboard_peers.lock_or_recover();
+                                        let mut failures = consecutive_ble_failures.lock().unwrap();
+                                        let mut removed_any = false;
                                         for id in revoked {
-                                            authenticated.remove(&id.to_ascii_uppercase());
+                                            let upper = id.to_ascii_uppercase();
+                                            removed_any |= authenticated.remove(&upper);
+                                            removed_any |= clipboard.remove(&upper);
+                                            failures.remove(&upper);
                                             latest_pulls.forget_device(&id);
+                                        }
+                                        drop(failures);
+                                        drop(clipboard);
+                                        drop(authenticated);
+                                        if removed_any {
+                                            runtime.notify_ui_changed();
                                         }
                                     }
                                     peers.clone()
@@ -666,6 +686,7 @@ impl Runtime {
                                         Arc::clone(&advertisement_states),
                                         Arc::clone(&active_gatt_pulls),
                                         &mut pending_urgent,
+                                        Arc::clone(&consecutive_ble_failures),
                                         poll_retry_tx.clone(),
                                         load_d2d_keys,
                                     );
@@ -705,6 +726,7 @@ impl Runtime {
                                         Arc::clone(&active_gatt_pulls),
                                         Arc::clone(&advertisement_states),
                                         Arc::clone(&learned_d2d_keys),
+                                        Arc::clone(&consecutive_ble_failures),
                                         Arc::clone(&last_device_info_sync),
                                         forced_info_sync.contains(&device_id.to_ascii_uppercase()),
                                         poll_retry_tx.clone(),

@@ -2,8 +2,9 @@
 
 use super::wire::{self, DynamicTopicRecord, StaticTopicRecord, TopicRecord, MAX_STATIC_BASE_DATA_LEN, MAX_TOPIC_SEQUENCE};
 use crate::{
-    netbus::peer::PeerIdentity,
-    sdk::{AuthenticatedTrust, ChannelDirection, MediumKind, TrustPolicy},
+    delivery::{ClaimedDelivery, DeliveryReceipt, PendingDelivery},
+    domain::peer::PeerIdentity,
+    domain::channel::{AuthenticatedTrust, ChannelDirection, MediumKind, TrustPolicy},
     wire::sync_frame::build_message_center_sync,
 };
 use anyhow::{ensure, Result};
@@ -13,11 +14,7 @@ use std::{
     sync::{Arc, Mutex, RwLock, atomic::{AtomicBool, Ordering}},
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum TopicKey {
-    Static(u32),
-    Dynamic(String),
-}
+pub use crate::domain::topic::{TopicEnvelope, TopicKey};
 
 impl TopicKey {
     fn validate(&self) -> Result<()> {
@@ -30,15 +27,6 @@ impl TopicKey {
         }
         Ok(())
     }
-}
-
-/// 通用业务发布载荷。静态主题保留两组独立字节；动态主题名称已在 key 内。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TopicEnvelope {
-    pub key: TopicKey,
-    pub sequence: u8,
-    pub base_data: Vec<u8>,
-    pub extend_data: Vec<u8>,
 }
 
 impl From<TopicRecord> for TopicEnvelope {
@@ -96,7 +84,7 @@ pub struct TopicRouteContext {
 struct ReplyState {
     accepting: bool,
     bytes: usize,
-    envelopes: Vec<TopicEnvelope>,
+    envelopes: Vec<PendingDelivery<TopicEnvelope>>,
     outcome: Option<LocalOutcome>,
 }
 
@@ -109,7 +97,7 @@ struct LocalOutcome {
 struct CallbackScope(Arc<Mutex<ReplyState>>);
 
 impl CallbackScope {
-    fn close(&self) -> (Vec<TopicEnvelope>, Option<Box<dyn Any + Send>>) {
+    fn close(&self) -> (Vec<PendingDelivery<TopicEnvelope>>, Option<Box<dyn Any + Send>>) {
         let mut state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         state.accepting = false;
         let outgoing = std::mem::take(&mut state.envelopes);
@@ -152,6 +140,11 @@ impl TopicContext {
     /// 沿当前认证路由应答同一主题。仅在本次同步业务回调内有效；
     /// 异步发布应使用引擎的主题投递能力，而非持有本次应答槽位。
     pub fn reply(&self, base_data: Vec<u8>, extend_data: Vec<u8>) -> Result<()> {
+        self.reply_tracked(base_data, extend_data).map(|_| ())
+    }
+
+    /// 应答与主动发布共用交付凭据，但仍保持原线路的回复序号与认证路由。
+    pub fn reply_tracked(&self, base_data: Vec<u8>, extend_data: Vec<u8>) -> Result<DeliveryReceipt> {
         let mut state = self.replies.lock().unwrap();
         ensure!(state.accepting, "Topic 回调应答窗口已关闭");
         let len = base_data.len().saturating_add(extend_data.len());
@@ -166,8 +159,10 @@ impl TopicContext {
         // 回复采用发送上限，不将接收兼容长度误用为发送能力。
         ensure!(envelope.extend_data.len() <= 0x3fff, "Topic 应答超出发送长度");
         state.bytes += len;
-        state.envelopes.push(envelope);
-        Ok(())
+        let pending = PendingDelivery::new(envelope);
+        let receipt = pending.receipt();
+        state.envelopes.push(pending);
+        Ok(receipt)
     }
 }
 
@@ -214,11 +209,45 @@ impl TopicRegistry {
         self.entries.read().unwrap().get(key).is_some_and(|entry| entry.enabled.load(Ordering::Acquire))
     }
 
+    /// 兼容专用线路上的命名主题。已登记项即使禁用也不会流入旧业务回调。
+    pub fn dispatch_named_topic(
+        &self,
+        route: &TopicRouteContext,
+        record: DynamicTopicRecord,
+        active: impl Fn() -> bool,
+        legacy: impl FnOnce(&str, &str, &[u8]) -> Vec<Vec<u8>>,
+    ) -> Result<Vec<TopicEnvelope>> {
+        let envelope = TopicEnvelope::from(TopicRecord::Dynamic(record));
+        if self.contains(&envelope.key) {
+            return self.dispatch_authenticated(route, envelope, active);
+        }
+        if !active() || route.peer.cert_did.is_empty() || route.channel_id == 0
+            || route.trust != AuthenticatedTrust::SameAccount {
+            return Ok(Vec::new());
+        }
+        envelope.validate()?;
+        let TopicKey::Dynamic(name) = &envelope.key else { unreachable!() };
+        let replies = legacy(name, &route.peer.short_id.to_string(), &envelope.extend_data);
+        if !active() { return Ok(Vec::new()); }
+        Ok(replies.into_iter().take(32).enumerate().map(|(index, extend_data)| TopicEnvelope {
+            key: envelope.key.clone(), sequence: envelope.sequence.wrapping_add(1 + index as u8) & MAX_TOPIC_SEQUENCE,
+            base_data: Vec::new(), extend_data,
+        }).collect())
+    }
+
     /// 只有有效认证路由可投递业务。回调期间路由失效或服务禁用时丢弃待发送回复。
     pub fn dispatch_authenticated(
         &self, route: &TopicRouteContext, payload: TopicEnvelope, is_active: impl Fn() -> bool,
     ) -> Result<Vec<TopicEnvelope>> {
-        self.dispatch_inner(route, payload, is_active, None).map(|(replies, _)| replies)
+        self.dispatch_authenticated_tracked(route, payload, is_active)
+            .map(|replies| replies.into_iter().map(ClaimedDelivery::into_untracked).collect())
+    }
+
+    pub(crate) fn dispatch_authenticated_tracked(
+        &self, route: &TopicRouteContext, payload: TopicEnvelope, is_active: impl Fn() -> bool,
+    ) -> Result<Vec<ClaimedDelivery<TopicEnvelope>>> {
+        self.dispatch_inner(route, payload, is_active, None)
+            .map(|(replies, _)| replies.into_iter().filter_map(PendingDelivery::claim).collect())
     }
 
     /// 迁移期同步适配入口：由注册 Handler 分类后返回本地动作；业务数据不透传到通用协议注册表。
@@ -231,13 +260,13 @@ impl TopicRegistry {
             Some(LocalOutcome { expected: TypeId::of::<T>(), value: None }))?;
         let local = local.map(|value| value.downcast::<T>().map(|value| *value)
             .map_err(|_| anyhow::anyhow!("Topic 本地结果类型不匹配"))).transpose()?;
-        Ok((replies, local))
+        Ok((replies.into_iter().filter_map(PendingDelivery::claim).map(ClaimedDelivery::into_untracked).collect(), local))
     }
 
     fn dispatch_inner(
         &self, route: &TopicRouteContext, payload: TopicEnvelope, is_active: impl Fn() -> bool,
         outcome: Option<LocalOutcome>,
-    ) -> Result<(Vec<TopicEnvelope>, Option<Box<dyn Any + Send>>)> {
+    ) -> Result<(Vec<PendingDelivery<TopicEnvelope>>, Option<Box<dyn Any + Send>>)> {
         ensure!(is_active() && !route.peer.cert_did.is_empty() && route.channel_id != 0, "MessageCenter 未建立认证路由");
         payload.validate()?;
         let Some(entry) = self.entries.read().unwrap().get(&payload.key).cloned() else { return Ok((Vec::new(), None)); };
@@ -275,7 +304,7 @@ impl TopicSequencer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::netbus::peer::ShortDeviceId;
+    use crate::domain::peer::ShortDeviceId;
 
     #[derive(Default)]
     struct Handler(Mutex<Vec<TopicContext>>);
@@ -292,6 +321,37 @@ mod tests {
             peer: PeerIdentity { short_id: ShortDeviceId::from_bytes([1,2,3,4]), cert_did: "fixture-cert".into(), endpoint: None },
             medium: MediumKind::Wlan, direction: ChannelDirection::Inbound, trust, channel_id: 2,
         }
+    }
+
+    #[test]
+    fn tracked_reply_reports_actual_submission_or_revocation() {
+        use crate::sdk::DeliveryState;
+        #[derive(Default)]
+        struct Probe(Mutex<Option<DeliveryReceipt>>);
+        impl TopicHandler for Probe {
+            fn on_payload(&self, ctx: &TopicContext, payload: TopicEnvelope) -> Result<()> {
+                *self.0.lock().unwrap() = Some(ctx.reply_tracked(payload.base_data, payload.extend_data)?);
+                Ok(())
+            }
+        }
+        let topics = TopicRegistry::default();
+        let key = TopicKey::Dynamic("fixture.topic".into());
+        let probe = Arc::new(Probe::default());
+        topics.register(key.clone(), probe.clone()).unwrap();
+        let envelope = TopicEnvelope { key, sequence: 15, base_data: vec![], extend_data: vec![1] };
+        let route = route(AuthenticatedTrust::SameAccount);
+        let claims = topics.dispatch_authenticated_tracked(&route, envelope.clone(), || true).unwrap();
+        let receipt = probe.0.lock().unwrap().clone().unwrap();
+        assert_eq!(receipt.snapshot().state, DeliveryState::Claimed);
+        claims.into_iter().next().unwrap().submit_with(|reply| {
+            assert_eq!(reply.sequence, 0);
+            Ok::<_, std::io::Error>(())
+        }).unwrap();
+        assert_eq!(receipt.snapshot().state, DeliveryState::Submitted);
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let claims = topics.dispatch_authenticated_tracked(&route, envelope, || checks.fetch_add(1, Ordering::AcqRel) == 0).unwrap();
+        assert!(claims.is_empty());
+        assert_eq!(probe.0.lock().unwrap().as_ref().unwrap().snapshot().state, DeliveryState::NotSent);
     }
 
     struct LocalActionProbe {
@@ -389,6 +449,36 @@ mod tests {
         registry.set_enabled(&key, false).unwrap();
         assert!(registry.dispatch_authenticated(&route(AuthenticatedTrust::SameAccount), envelope, || true).unwrap().is_empty());
         assert_eq!(handler.0.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn named_topic_fallback_respects_registration_trust_sequence_and_revocation() {
+        let topics = TopicRegistry::default();
+        let record = DynamicTopicRecord {
+            topic_name: "fixture.legacy".into(), sequence: 15, extend_data: vec![7],
+        };
+        let trusted = route(AuthenticatedTrust::SameAccount);
+        let replies = topics.dispatch_named_topic(&trusted, record.clone(), || true, |name, _, data| {
+            assert_eq!(name, "fixture.legacy");
+            assert_eq!(data, [7]);
+            vec![vec![8], vec![9]]
+        }).unwrap();
+        assert_eq!((replies[0].sequence, replies[1].sequence), (0, 1));
+        let active = AtomicBool::new(true);
+        let revoked = topics.dispatch_named_topic(&trusted, record.clone(), || active.load(Ordering::Acquire), |_, _, _| {
+            active.store(false, Ordering::Release);
+            vec![vec![8]]
+        }).unwrap();
+        assert!(revoked.is_empty());
+        let denied = topics.dispatch_named_topic(&route(AuthenticatedTrust::D2d), record.clone(),
+            || true, |_, _, _| panic!("未验证同账号")).unwrap();
+        assert!(denied.is_empty());
+        let key = TopicKey::Dynamic(record.topic_name.clone());
+        topics.register(key.clone(), Arc::new(Handler::default())).unwrap();
+        topics.set_enabled(&key, false).unwrap();
+        let disabled = topics.dispatch_named_topic(&trusted, record, || true,
+            |_, _, _| panic!("禁用后不能回落到旧回调")).unwrap();
+        assert!(disabled.is_empty());
     }
 
     #[test]

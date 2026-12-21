@@ -7,7 +7,7 @@
 > - `src/services/ringfind/packet.rs`：RingFind 信令编解码（Direction / Method / State）
 > - `src/services/ringfind/service.rs`：本地响铃状态机与音频播放（`DEFAULT_RING_TIMEOUT_MS = 30_000`）
 > - `src/services/shared_channel/protocol.rs`：`caller_id` 前缀与响应 caller 映射
-> - `src/bluetooth/gatt_client/ringfind_gatt.rs`：BLE GATT 通道响铃指令下发
+> - `src/services/ringfind/ble_gatt.rs`：BLE GATT 通道响铃指令下发
 > - `src/runtime/sync/ringfind.rs`：KCP 优先 + BLE 兜底的响铃调度器
 > - `src/host/device_image_cache.rs`：小米机型编码匹配、官方高清渲染图异步下载与本地缓存
 > - `src/gpui_app/views/device_detail.rs` / `views/interconnect.rs`：设备卡片详情与「响铃查找 / 停止响铃」交互
@@ -61,8 +61,9 @@
 | Wi-Fi SSID / 局域网 IP / 拓扑 | 同步帧中的设备信息与本地 `networking` 元数据 |
 | 电量、充电状态 | `deviceprofile` 响应帧 |
 
-桌面端**不**安装 battery provider，也**不**发送 `build_device_info_request`，因此远端电量是
-纯响应态数据：只有手机主动推送/应答后界面才有值，桌面端不会主动查询。
+桌面端通过装配层注入平台电池状态探测；只有读取到有效百分比和充电状态时才响应电量请求，
+没有系统电池或状态未知时不伪造 `0%`。多电池缺少统一总量时暂不响应。此变更尚未进行跨设备实测。
+桌面端仍不主动发送 `build_device_info_request`，远端电量只来自手机主动推送/应答。
 
 UI 联动：亮屏展示绿色呼吸圆点 `● 屏幕已点亮`，息屏展示灰色圆点 `已息屏`。
 
@@ -108,9 +109,9 @@ sequenceDiagram
 
     UI->>Core: 点击「响铃查找」或「停止响铃」
     alt 目标设备有活动 KCP 路由且命令已排队
-        Core->>KCP: 命令总线 XiaomiClipboardCommand::RingFind
+        Core->>KCP: SDK 邮箱入队，关联通道租约
         KCP->>Phone: shared_channel + caller 3 + RingFind 业务帧
-    else KCP 路由或命令总线不可用
+    else KCP 路由不可用、入队失败或本次开通失败
         Core->>GATT: 0xFCC0 连接 + shared_channel 握手 + D2D 加密写入
         GATT->>Phone: 同一 caller 3 + RingFind 业务帧
     end
@@ -125,14 +126,16 @@ sequenceDiagram
 
 ### 4.1 通道选择规则
 
-1. **KCP 优先**：仅当目标设备在 `connected_xiaomi_devices` 中、入站服务运行且命令成功排队时使用 KCP。
-2. **BLE 兜底适用于 start 与 stop**：KCP 路由/命令总线不可用时，通过 BLE GATT 下发相同的业务帧；日志为 `Starting BLE GATT RingFind command`。
+1. **KCP 优先**：读取目标设备实际的 WLAN MessageCenter 就绪快照；入站服务运行且 SDK 认证会话邮箱成功接收命令时使用 KCP。业务等待期限与本机音频 30 秒播放窗口独立。
+2. **BLE 兜底适用于 start 与 stop**：KCP 路由或 SDK 邮箱未接收指令时，通过 BLE GATT 下发相同的业务帧；已入队的开始/停止响铃指令按独立 `DeliveryReceipt` 追踪，只有确认未发送且用户未撤销时才允许回退。即使通知丢失或原租约被替换，也不从通道状态推断交付。已提交或结果未知时不盲目重发；已回退的会话优先在同一 BLE 连接上执行明确关联的停止操作。其他共享通道故障不得触发响铃。
 3. **无 P2P 分支**：响铃的 GATT 路径不做 Wi-Fi P2P 升级；P2P 升级只属于 MiShare 的 GATT 路径（见模块 02）。
+
+2026-12-10 Linux 回归排查：桌面发起响铃后，应用日志显示 WLAN 共享通道开通在约 30 秒后超时，未出现 BLE 回退日志。修复后已通过租约匹配和独立开通期限的回归测试；手机端响铃仍待重新验证。
 
 ### 4.2 手机响应与 UI 复位
 
-- `100`/`101` 更新响铃状态；`200`、`201`、`300`–`303` 清除活动状态并显示明确 toast。`304` 作为停止服务哨兵处理。
-- 本地 30 秒超时仍用于复位桌面 UI；它不会额外向手机发送 STOP 命令。
+- 手机响应按设备、操作实例、租约与方法关联，`service.snapshot.ringfind_operations` 独立暴露各设备的远端结果。本机音频不受远端响应影响。无法关联的重复响应不得确认新请求。
+- 本机 30 秒超时只停止本地音频；远端业务确认超时记录未知，不额外发送 STOP 命令或伪造停止应答。
 
 ### 4.3 BLE 细节
 
@@ -140,7 +143,7 @@ sequenceDiagram
   `00000002-09da-4bed-9652-f507366fcfc5`（另有 primary `...0007...` / notify `...0009...`）。
 - 必须先完成 `shared_channel` 握手（`com.xiaomi.continuity.messagecenter` 的 device-info 交换），
   再用 D2D 密钥加密业务帧，并带上 1 字节 caller 前缀。
-- BLE GATT 响铃在 Linux 与 Windows 上共用同一份协议实现（`gatt_client/ringfind_gatt.rs`），
+- BLE GATT 响铃在 Linux 与 Windows 上共用同一份协议实现（`services/ringfind/ble_gatt.rs`），
   平台差异只在连接与写入（`gatt_client/linux_backend.rs` / `winrt_backend.rs`）。
   Windows 的前置条件是手机可被 WinRT 连接并成功订阅通知。若预先没有可用 KCP 路由，会尝试 BLE；BLE 失败不会再反向重试 KCP。
 

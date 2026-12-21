@@ -4,17 +4,12 @@ use interconnect_core::sdk::{
         AccountIdentity, HostAdapter, HostSnapshot, LocalCapabilities, LocalDeviceDescriptor,
         LocalInterfaceInfo, LocalNetworkIdentity,
     },
-    identity_provider::IdentityProvider,
-    protocol::{
-        channel_rpc::{ChannelRpcClient, ChannelRpcServer},
-        identity::{
-            account::ServiceToken, cert_enrol::DeviceIdentity, profile::LinuxHardwareDescriptor,
-        },
-        peer::{PeerIdentity, ShortDeviceId},
-    },
+    identity_provider::{DeviceIdentity, IdentityProvider, ServiceToken},
+    protocol::channel_rpc::{ChannelRpcClient, ChannelRpcServer},
     AuthenticatedTrust, ChannelContext, ChannelDirection, ChannelProfile, ChannelSendError,
-    CloseReason, DriverSet, EngineEvent, EngineState, InterconnectEngine, MediumKind, MediumPolicy,
-    RpcChannelHandler, ServiceSpec, TrustPolicy,
+    CloseReason, DriverSet, EngineEvent, EngineState, HardwareDescriptor, InterconnectEngine,
+    MediumKind, MediumPolicy, PeerIdentity, RpcChannelHandler, ServiceSpec, ShortDeviceId,
+    TrustPolicy,
 };
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -48,7 +43,7 @@ impl HostAdapter for FixtureHost {
     fn snapshot(&self) -> HostSnapshot {
         self.0.lock().unwrap().clone()
     }
-    fn hardware_descriptor(&self) -> LinuxHardwareDescriptor {
+    fn hardware_descriptor(&self) -> HardwareDescriptor {
         ["fixture", "fixture", "fixture", "fixture"]
             .map(String::from)
             .into()
@@ -72,12 +67,16 @@ impl IdentityProvider for NoAccount {
 }
 
 struct Recorder {
+    submitted: mpsc::Sender<(Vec<u8>, bool)>,
     received: mpsc::Sender<Vec<u8>>,
     closed: mpsc::Sender<CloseReason>,
     responder: bool,
 }
 
 impl RpcChannelHandler for Recorder {
+    fn on_send_result(&self, _: &ChannelContext, payload: &[u8], submitted: bool) {
+        let _ = self.submitted.send((payload.to_vec(), submitted));
+    }
     fn on_open(&self, ctx: &ChannelContext) {
         if self.responder {
             ctx.sender.send(b"fixture-ready".to_vec()).unwrap();
@@ -117,6 +116,7 @@ fn engine(
     InterconnectEngine,
     mpsc::Receiver<Vec<u8>>,
     mpsc::Receiver<CloseReason>,
+    mpsc::Receiver<(Vec<u8>, bool)>,
 ) {
     let mut config = EngineConfig::new(
         std::env::temp_dir().join(format!("sdk-fixture-{}", uuid::Uuid::new_v4())),
@@ -128,17 +128,19 @@ fn engine(
         InterconnectEngine::new(config, host, Arc::new(NoAccount), DriverSet::default()).unwrap();
     let (received, received_rx) = mpsc::channel();
     let (closed, closed_rx) = mpsc::channel();
+    let (submitted, submitted_rx) = mpsc::channel();
     engine
         .register_rpc(
             spec(),
             Arc::new(Recorder {
+                submitted,
                 received,
                 closed,
                 responder,
             }),
         )
         .unwrap();
-    (engine, received_rx, closed_rx)
+    (engine, received_rx, closed_rx, submitted_rx)
 }
 
 /// 用模拟对端身份进入已认证会话边界，再通过真实 KCP 协商和加密 RPC 数据通道收发。
@@ -147,8 +149,8 @@ fn engine(
 fn two_engines_exchange_registered_rpc_and_stop_independently() {
     let left_host = Arc::new(FixtureHost::new([1, 2, 3, 4], "fixture-left"));
     let right_host = Arc::new(FixtureHost::new([5, 6, 7, 8], "fixture-right"));
-    let (left, left_rx, left_closed) = engine(left_host, false);
-    let (right, right_rx, right_closed) = engine(right_host, true);
+    let (left, left_rx, left_closed, left_tx) = engine(left_host, false);
+    let (right, right_rx, right_closed, right_tx) = engine(right_host, true);
     let events = left.subscribe(32);
     left.start().unwrap();
     right.start().unwrap();
@@ -212,6 +214,18 @@ fn two_engines_exchange_registered_rpc_and_stop_independently() {
     ];
     assert!(messages.contains(&b"fixture-ready".to_vec()));
     assert!(messages.contains(&b"fixture-reply".to_vec()));
+    assert_eq!(
+        left_tx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        (b"fixture-request".to_vec(), true)
+    );
+    assert_eq!(
+        right_tx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        (b"fixture-ready".to_vec(), true)
+    );
+    assert_eq!(
+        right_tx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        (b"fixture-reply".to_vec(), true)
+    );
     let old_generation = left.snapshot().generation;
     left.stop().unwrap();
     assert_eq!(left.snapshot().state, EngineState::Stopped);
@@ -254,7 +268,7 @@ impl interconnect_core::sdk::TopicHandler for NoopTopic {
 fn legacy_prepared_topic_keeps_history_sequence_and_current_generation() {
     use interconnect_core::sdk::{TopicEnvelope, TopicKey};
     let host = Arc::new(FixtureHost::new([1, 2, 3, 4], "fixture-host"));
-    let (engine, _, _) = engine(host, false);
+    let (engine, _, _, _) = engine(host, false);
     let key = TopicKey::Static(42);
     engine
         .register_topic(key.clone(), Arc::new(NoopTopic))

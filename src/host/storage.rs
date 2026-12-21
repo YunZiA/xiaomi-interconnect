@@ -2,7 +2,7 @@
 
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::{path::Path, sync::Mutex};
+use std::{path::Path, sync::{Mutex, MutexGuard}};
 
 const DATABASE_SCHEMA_VERSION: i64 = 1;
 
@@ -28,6 +28,11 @@ pub struct Database {
 }
 
 impl Database {
+    /// 不从中断的 SQLite 事务中恢复执行；调用者必须重新打开数据库连接。
+    fn connection(&self) -> anyhow::Result<MutexGuard<'_, Connection>> {
+        crate::host::lock_policy::lock_required(&self.conn, "SQLite 数据库连接")
+    }
+
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -53,7 +58,7 @@ impl Database {
     }
 
     fn init(&self) -> anyhow::Result<()> {
-        let mut connection = self.conn.lock().unwrap();
+        let mut connection = self.connection()?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version > DATABASE_SCHEMA_VERSION {
             anyhow::bail!(
@@ -103,7 +108,7 @@ impl Database {
                 MAX_RECORD_CONTENT_BYTES / (1024 * 1024)
             );
         }
-        let c = self.conn.lock().unwrap();
+        let c = self.connection()?;
         c.execute(
             "INSERT INTO clipboard_history (content,mime_type,is_across_devices,
              source_device_id,source_device_name,source_device_type,created_at_ms,is_favorite)
@@ -123,7 +128,7 @@ impl Database {
     }
 
     pub fn get_history(&self, limit: usize) -> anyhow::Result<Vec<ClipboardRecord>> {
-        let c = self.conn.lock().unwrap();
+        let c = self.connection()?;
         let mut stmt = c.prepare(
             "SELECT id,content,mime_type,is_across_devices,source_device_id,
                     source_device_name,source_device_type,created_at_ms,is_favorite
@@ -152,15 +157,13 @@ impl Database {
     }
 
     pub fn delete_record(&self, id: i64) -> anyhow::Result<()> {
-        self.conn
-            .lock()
-            .unwrap()
+        self.connection()?
             .execute("DELETE FROM clipboard_history WHERE id=?1", params![id])?;
         Ok(())
     }
 
     pub fn toggle_favorite(&self, id: i64) -> anyhow::Result<bool> {
-        let c = self.conn.lock().unwrap();
+        let c = self.connection()?;
         c.execute(
             "UPDATE clipboard_history SET is_favorite = 1 - is_favorite WHERE id=?1",
             params![id],
@@ -175,23 +178,19 @@ impl Database {
 
     pub fn clear_history(&self) -> anyhow::Result<usize> {
         Ok(self
-            .conn
-            .lock()
-            .unwrap()
+            .connection()?
             .execute("DELETE FROM clipboard_history WHERE is_favorite=0", [])?)
     }
 
     pub fn clear_all_history(&self) -> anyhow::Result<usize> {
         Ok(self
-            .conn
-            .lock()
-            .unwrap()
+            .connection()?
             .execute("DELETE FROM clipboard_history", [])?)
     }
 
     pub fn clean_expired(&self, ttl_sec: i64) -> anyhow::Result<usize> {
         let cutoff = chrono::Utc::now().timestamp_millis() - ttl_sec * 1000;
-        Ok(self.conn.lock().unwrap().execute(
+        Ok(self.connection()?.execute(
             "DELETE FROM clipboard_history WHERE created_at_ms < ?1 AND is_favorite=0",
             params![cutoff],
         )?)
@@ -199,7 +198,7 @@ impl Database {
 
 
     pub fn set_kv(&self, key: &str, value: &str) -> anyhow::Result<()> {
-        self.conn.lock().unwrap().execute(
+        self.connection()?.execute(
             "INSERT INTO kv_store (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             params![key, value],
@@ -208,7 +207,7 @@ impl Database {
     }
 
     pub fn get_kv(&self, key: &str) -> anyhow::Result<Option<String>> {
-        let c = self.conn.lock().unwrap();
+        let c = self.connection()?;
         let mut stmt = c.prepare("SELECT value FROM kv_store WHERE key=?1")?;
         match stmt.query_row(params![key], |row| row.get::<_, String>(0)) {
             Ok(v) => Ok(Some(v)),
@@ -218,11 +217,31 @@ impl Database {
     }
 
     pub fn delete_kv(&self, key: &str) -> anyhow::Result<()> {
-        self.conn
-            .lock()
-            .unwrap()
+        self.connection()?
             .execute("DELETE FROM kv_store WHERE key=?1", params![key])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod poison_tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn poisoned_database_connection_rejects_read_and_write() {
+        let db = Database { conn: Mutex::new(Connection::open_in_memory().unwrap()) };
+        db.init().unwrap();
+        db.set_kv("fixture-key", "old").unwrap();
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            let mut conn = db.connection().unwrap();
+            let transaction = conn.transaction().unwrap();
+            transaction.execute("UPDATE kv_store SET value='partial'", []).unwrap();
+            panic!("模拟持久事务中断");
+        })).is_err());
+        assert!(db.get_kv("fixture-key").is_err());
+        assert!(db.set_kv("fixture-key", "new").is_err());
+        assert!(db.conn.is_poisoned());
     }
 }
 

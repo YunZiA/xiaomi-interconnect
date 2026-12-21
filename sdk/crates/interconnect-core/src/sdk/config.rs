@@ -13,7 +13,7 @@ pub struct NetworkConfig {
     pub accept_timeout: Duration,
     /// 无硬件回环测试可关闭 mDNS 浏览；生产保持启用。
     pub discovery_enabled: bool,
-    /// 由 SDK 直接拥有 WLAN 监听、认证和逻辑 RPC。旧应用监听迁移期间可显式关闭。
+    /// 由 SDK 直接拥有 WLAN 监听与逻辑 RPC。关闭 WLAN 不会禁用注入的原生 BLE 驱动或其认证。
     pub manage_wlan: bool,
     /// 当前运行代次允许的最大并发工作线程数；引擎要求至少为 4。
     pub max_workers: usize,

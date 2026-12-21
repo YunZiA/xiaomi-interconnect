@@ -1,5 +1,6 @@
 //! 通用复选框原语（支持方形 `Square` 与圆形 `Circle` 两种外观形态）。
 
+use crate::gpui_app::components::tokens::{RADIUS_XS};
 use crate::gpui_app::theme::ThemePalette;
 use gpui::{
     Div, ElementId, InteractiveElement, ParentElement, Stateful, Styled, div, prelude::*, px, svg,
@@ -23,7 +24,7 @@ pub fn ui_checkbox(
 ) -> Stateful<Div> {
     let base = div().id(id.into()).flex_shrink_0().cursor_pointer();
     let sized = match shape {
-        CheckboxShape::Square => base.w(px(15.0)).h(px(15.0)).rounded(px(4.0)),
+        CheckboxShape::Square => base.w(px(15.0)).h(px(15.0)).rounded(px(RADIUS_XS)),
         CheckboxShape::Circle => base.w(px(18.0)).h(px(18.0)).rounded_full(),
     };
     let check_size = match shape {
@@ -41,12 +42,7 @@ pub fn ui_checkbox(
         } else {
             unchecked_bg
         })
-        .border_1()
-        .border_color(if checked {
-            palette.accent_solid
-        } else {
-            palette.border
-        })
+        .when(!checked, |box_style| box_style.bg(palette.surface_hover))
         .flex()
         .items_center()
         .justify_center()

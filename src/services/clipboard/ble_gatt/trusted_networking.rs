@@ -6,6 +6,28 @@ use crate::continuity::identity::{bootstrap::BootstrapPaths, x509::VerifiedXiaom
 use interconnect_core::sdk::protocol::session::identity::IdentityStores;
 use std::path::Path;
 
+pub(super) fn record_completed_auth(
+    data_dir: &Path,
+    identity: Option<&DeviceIdentity>,
+    auth: &BleAuthentication,
+    topics: &BleTopicServices,
+) {
+    let Some(identity) = identity else { return; };
+    let Some((peer, session_key, local_key_index, peer_key_index)) = auth.completed_auth() else {
+        return;
+    };
+    if let Err(error) = IdentityStores::load_for_generation(
+        BootstrapPaths::for_data_dir(data_dir),
+        identity,
+        topics.stop.clone(),
+    )
+    .and_then(|mut stores| {
+        stores.record_device_auth(identity, &peer, local_key_index, peer_key_index, session_key)
+    }) {
+        tracing::warn!(%error, "持久化 BLE 冷设备同账号认证与 D2D 密钥失败");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_adv_key(data_dir: &Path, identity: Option<&DeviceIdentity>, auth: &BleAuthentication,
     initial: Option<&DirectionalD2dKeys>, topics: &BleTopicServices, payload: &[u8], clear: &[u8], body: &[u8]) {
@@ -25,7 +47,7 @@ pub(super) fn record_adv_key(data_dir: &Path, identity: Option<&DeviceIdentity>,
     let Some(key) = key else { return; };
     let result = (|| -> anyhow::Result<()> {
         let mut stores = IdentityStores::load_for_generation(BootstrapPaths::for_data_dir(data_dir), identity,
-            topics.bindings.p2p.stop.clone())?;
+            topics.stop.clone())?;
         let verified = auth.completed_peer().zip(auth.completed_key()).and_then(|(peer, key)| {
             let candidate = DirectionalD2dKeys::from_shared_session_key(key);
             (candidate.inbound == keys.inbound && candidate.outbound == keys.outbound).then(|| peer.clone())

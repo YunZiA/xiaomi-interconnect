@@ -23,7 +23,6 @@ mod client;
 mod delivery;
 pub use client::{ClientPhase, ClientRouteGuard, ClientStatus};
 pub mod mipush_cloud;
-pub(crate) mod channel_adapter;
 pub(crate) mod rpc_handler;
 pub(crate) mod topic_handler;
 pub(crate) mod session_activity;
@@ -161,7 +160,7 @@ pub struct SubscriptionAppInfo {
 pub struct SubscriptionResult {
     #[serde(rename = "appInfo")]
     pub app_info: SubscriptionAppInfo,
-    #[serde(rename = "resultCode", default)]
+    #[serde(rename = "resultCode")]
     pub result_code: i32,
     #[serde(rename = "reason", default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
@@ -199,12 +198,77 @@ pub struct NotificationMessage {
     pub sender_device_id: String,
     #[serde(rename = "targetDeviceId", default)]
     pub target_device_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_i64_lenient")]
     pub timestamp: i64,
     #[serde(default)]
     pub title: String,
     #[serde(rename = "verifyCode", default)]
     pub verify_code: String,
+}
+
+/// 兼容整数、数字字符串或空值的宽松 `i64` 反序列化，避免端侧字段类型差异导致整条通知丢弃。
+fn deserialize_i64_lenient<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct LenientI64Visitor;
+
+    impl serde::de::Visitor<'_> for LenientI64Visitor {
+        type Value = i64;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("i64 整数或十进制数字字符串")
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            i64::try_from(v).map_err(|_| E::custom("时间戳整数超出 i64 范围"))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Ok(0);
+            }
+            trimmed
+                .parse::<i64>()
+                .map_err(|_| E::custom(format!("无效的整数时间戳字符串: {trimmed}")))
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(0)
+        }
+    }
+
+    deserializer.deserialize_any(LenientI64Visitor)
+}
+
+/// 将外部协议或持久化中的 Unix 时间戳归一化为毫秒（2017-07-14 至 2100-01-01）。
+/// 自动识别秒/毫秒/微秒/纳秒；`0`、负数或 `uptimeMillis` 等非真实 Unix 纪元值返回 `None`。
+pub(crate) fn normalize_wire_timestamp_ms(raw: i64) -> Option<i64> {
+    const MIN_EPOCH_SEC: i64 = 1_500_000_000;
+    const MAX_EPOCH_SEC: i64 = 4_102_444_800;
+
+    if (MIN_EPOCH_SEC..=MAX_EPOCH_SEC).contains(&raw) {
+        Some(raw * 1_000)
+    } else if (MIN_EPOCH_SEC * 1_000..=MAX_EPOCH_SEC * 1_000).contains(&raw) {
+        Some(raw)
+    } else if (MIN_EPOCH_SEC * 1_000_000..=MAX_EPOCH_SEC * 1_000_000).contains(&raw) {
+        Some(raw / 1_000)
+    } else if (MIN_EPOCH_SEC as i128 * 1_000_000_000..=i64::MAX as i128).contains(&(raw as i128)) {
+        Some(raw / 1_000_000)
+    } else {
+        None
+    }
 }
 
 fn is_media_playback_category(category: &str) -> bool {
@@ -339,6 +403,7 @@ pub trait NotificationSink: Send + Sync {
 
 /// `notifi_trans` 跨设备通知流转服务。
 pub struct NotifyTransService {
+    pub(crate) cloud: Arc<mipush_cloud::MiPushCloud>,
     peers: Mutex<HashMap<String, PeerState>>,
     sink: Mutex<Option<Arc<dyn NotificationSink>>>,
     history: Mutex<Vec<NotificationHistoryItem>>,
@@ -364,6 +429,15 @@ impl NotifyTransService {
         };
         let mut items = serde_json::from_slice::<Vec<NotificationHistoryItem>>(&bytes).unwrap_or_default();
         items.retain(|item| !is_media_playback_category(&item.category));
+        for item in &mut items {
+            // 修复历史文件中遗留的秒/微秒/纳秒或异常 `Notification.when` 时间戳；
+            // 若 `id` 由本机接收毫秒 * 1000 生成，可据此恢复真实接收时刻。
+            if let Some(normalized) = normalize_wire_timestamp_ms(item.timestamp_ms) {
+                item.timestamp_ms = normalized;
+            } else if let Some(recovered) = normalize_wire_timestamp_ms(item.id / 1000) {
+                item.timestamp_ms = recovered;
+            }
+        }
         items.truncate(100);
         items
     }
@@ -400,6 +474,7 @@ impl NotifyTransService {
     /// 临时会话与测试仅在内存中保存历史；仅守护进程绑定持久化文件路径，避免多进程竞争写入。
     pub fn new() -> Self {
         Self {
+            cloud: Default::default(),
             peers: Mutex::new(HashMap::new()),
             sink: Mutex::new(None),
             history: Mutex::new(Vec::new()),
@@ -415,6 +490,7 @@ impl NotifyTransService {
     pub fn is_relay_enabled(&self) -> bool {
         self.relay_enabled
             .load(std::sync::atomic::Ordering::Acquire)
+            && !self.peers.is_poisoned()
     }
 
     pub fn with_history_path(path: PathBuf) -> Self {
@@ -428,14 +504,8 @@ impl NotifyTransService {
     fn record_notification(&self, peer_id: &str, message: &NotificationMessage) -> NotificationHistoryItem {
         use std::sync::atomic::{AtomicI64, Ordering};
         static NEXT_ID: AtomicI64 = AtomicI64::new(1);
+        // 统一使用本机接收时刻，避免手机端时钟偏移、陈旧 `Notification.when` 或 `uptimeMillis` 导致展示时间错乱。
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let ts = if message.timestamp > 1_000_000_000_000 {
-            message.timestamp
-        } else if message.timestamp > 1_000_000_000 {
-            message.timestamp * 1000
-        } else {
-            now_ms
-        };
         let id = now_ms.saturating_mul(1000) + (NEXT_ID.fetch_add(1, Ordering::Relaxed) % 1000);
         let item = NotificationHistoryItem {
             id,
@@ -450,7 +520,7 @@ impl NotifyTransService {
                 peer_id.trim().to_string()
             },
             peer_id: peer_id.trim().to_string(),
-            timestamp_ms: ts,
+            timestamp_ms: now_ms,
         };
         let mut guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
         guard.insert(0, item.clone());
@@ -484,10 +554,14 @@ impl NotifyTransService {
 
     /// 账号切换时释放所有通知会话密钥与状态，不能供新账号复用。
     pub(crate) fn clear_account_peers(&self) {
-        let mut peers = self.peers.lock().unwrap();
+        let peers = crate::host::lock_policy::lock_required(&self.peers, "通知流转会话状态");
         self.route_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        peers.clear();
-        drop(peers);
+        if let Ok(mut peers) = peers {
+            for state in peers.values_mut() {
+                if let Some(client) = state.client.as_mut() { client.clear_subscription_receipt(); }
+            }
+            peers.clear();
+        }
         self.clear_reported_statuses();
     }
 
@@ -497,7 +571,9 @@ impl NotifyTransService {
 
     pub fn subscribed_apps(&self, peer_id: &str) -> Vec<String> {
         let peer_id = client::peer_key(peer_id);
-        let peers = self.peers.lock().unwrap();
+        let Ok(peers) = crate::host::lock_policy::lock_required(&self.peers, "通知流转会话状态") else {
+            return Vec::new();
+        };
         let mut apps: Vec<String> = peers
             .get(&peer_id)
             .map(|state| state.apps.iter().cloned().collect())
@@ -507,23 +583,20 @@ impl NotifyTransService {
     }
 
     pub fn has_encryption_key(&self, peer_id: &str) -> bool {
-        self.peers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&client::peer_key(peer_id))
-            .map(|state| state.encryption_key.is_some())
-            .unwrap_or(false)
+        self.encryption_key(peer_id).is_some()
     }
 
     pub fn encryption_key(&self, peer_id: &str) -> Option<[u8; 32]> {
-        let guard = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = crate::host::lock_policy::lock_required(&self.peers, "通知流转会话状态").ok()?;
         guard
             .get(&client::peer_key(peer_id))
             .and_then(|state| state.encryption_key)
     }
     pub fn candidate_keys(&self, peer_id: &str, _enc_number: Option<i32>) -> Vec<[u8; 32]> {
         let mut keys = Vec::new();
-        let guard = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(guard) = crate::host::lock_policy::lock_required(&self.peers, "通知流转会话状态") else {
+            return Vec::new();
+        };
         let norm = client::peer_key(peer_id);
         if let Some(state) = guard.get(&norm) {
             if let Some(k) = state.encryption_key {
@@ -541,7 +614,7 @@ impl NotifyTransService {
             }
         }
         drop(guard);
-        for persisted in mipush_cloud::load_persisted_peer_keys(&norm) {
+        for persisted in mipush_cloud::load_persisted_peer_keys(&self.cloud, &norm) {
             if !keys.contains(&persisted) {
                 keys.push(persisted);
             }
@@ -551,13 +624,15 @@ impl NotifyTransService {
 
     pub fn install_peer_encryption_key(&self, peer_id: &str, key: [u8; 32], number: i32) {
         let norm = client::peer_key(peer_id);
-        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut peers) = crate::host::lock_policy::lock_required(&self.peers, "通知流转会话状态") else {
+            return;
+        };
         let state = peers.entry(norm.clone()).or_default();
         state.encryption_key = Some(key);
         state.encryption_number = Some(number);
         state.pending_key = None;
         drop(peers);
-        mipush_cloud::persist_peer_encryption_key(&norm, key, number);
+        mipush_cloud::persist_peer_encryption_key(&self.cloud, &norm, key, number);
     }
     /// 命名主题传输入口：成功收到 `key_callback` 时按顺序返回 `ack_key` 与 `sub` 报文；
     /// 失败回调绝不触发订阅。
@@ -577,6 +652,9 @@ impl NotifyTransService {
 
     /// 命名主题路由与直连 `publish` 共用的实体分派入口。
     pub fn handle_entity(&self, peer_id: &str, entity: &MessageEntity) -> Option<MessageEntity> {
+        if self.peers.is_poisoned() {
+            return None;
+        }
         let normalized = client::peer_key(peer_id);
         let peer_id = normalized.as_str();
         match entity.class_name.as_str() {
@@ -597,14 +675,14 @@ impl NotifyTransService {
                         {
                             if let Ok(key) = decode_encryption_key(&info.encryption_key) {
                                 {
-                                    let mut peers =
-                                        self.peers.lock().unwrap_or_else(|e| e.into_inner());
+                                    let mut peers = crate::host::lock_policy::lock_required(&self.peers, "通知流转会话状态").ok()?;
                                     let state = peers.entry(peer_id.to_string()).or_default();
                                     state.encryption_key = Some(key);
                                     state.encryption_number = Some(info.encryption_number);
                                     state.pending_key = None;
                                 }
                                 mipush_cloud::persist_peer_encryption_key(
+                                    &self.cloud,
                                     peer_id,
                                     key,
                                     info.encryption_number,
@@ -633,7 +711,7 @@ impl NotifyTransService {
                     let apps = entity.app_list();
                     let mut results = Vec::with_capacity(apps.len());
                     {
-                        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut peers = crate::host::lock_policy::lock_required(&self.peers, "通知流转会话状态").ok()?;
                         let state = peers.entry(peer_id.to_owned()).or_default();
                         for app in &apps {
                             state.apps.insert(app.package_name.clone());
@@ -653,7 +731,7 @@ impl NotifyTransService {
                     let apps = entity.app_list();
                     let mut results = Vec::with_capacity(apps.len());
                     {
-                        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut peers = crate::host::lock_policy::lock_required(&self.peers, "通知流转会话状态").ok()?;
                         let state = peers.entry(peer_id.to_owned()).or_default();
                         for app in &apps {
                             state.apps.remove(&app.package_name);
@@ -696,7 +774,7 @@ impl NotifyTransService {
                     let key = random_encryption_key();
                     let number = next_encryption_number();
                     {
-                        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut peers = crate::host::lock_policy::lock_required(&self.peers, "通知流转会话状态").ok()?;
                         let state = peers.entry(peer_id.to_owned()).or_default();
                         state.pending_key = Some((key, number));
                     }
@@ -716,7 +794,7 @@ impl NotifyTransService {
                 constants::METHOD_ACK_KEY => {
                     // `ackEncryptionKey`：仅当 `enc_number` 与挂起密钥编号匹配时才激活密钥。
                     let number = entity.enc_number();
-                    let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut peers = crate::host::lock_policy::lock_required(&self.peers, "通知流转会话状态").ok()?;
                     let matched = peers
                         .get_mut(peer_id)
                         .and_then(|state| {

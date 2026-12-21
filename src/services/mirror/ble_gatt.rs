@@ -6,35 +6,32 @@
 //! 3. 接收手机创建的 Wi-Fi Direct Group Owner 参数（`WifiP2pConfig`：SSID、密码、频段及 `192.168.49.1` KCP 端口），交由平台 P2P 模块入组后建立高速投屏会话。
 
 use crate::continuity::netbus::ble_session::{
-    encrypted_sync_info, optional_encrypted_sync_info, BlePhysicalBootstrap, BleAuthentication, BlePayloadMode,
+    encrypted_sync_info, BlePhysicalBootstrap, BleAuthentication, BlePayloadMode,
+    business_request, encode_logical_packet, BleBusinessLink, BleOpening, BleBusinessFrame, run_interactive_gatt_retry_with_lease, BleInteractiveRetryPolicy, InteractiveGattLease,
 };
 use anyhow::{bail, Context, Result};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 use tracing::{info, warn};
 
-use interconnect_core::driver_api::BleAddress as Address;
-use interconnect_core::sdk::ble::{BleSessionManager, GattClient, GattFrameReassembler};
+use interconnect_core::driver_api::{BleAddress as Address, GattNotifications};
+use interconnect_core::sdk::ble::{BleSessionManager, GattClient};
 use crate::continuity::auth::d2d_cipher::DirectionalD2dKeys;
 use crate::continuity::channel_rpc::ChannelRpcClient;
 use crate::continuity::identity::cert_enrol::DeviceIdentity;
 use crate::continuity::wire::logical_channel::{
-    decode_protocol_logical_frame, decode_typed_module_payload, encode_protocol_miconnect_frame,
-    PayloadModule,
+    decode_protocol_logical_frame, decode_typed_module_payload, PayloadModule,
 };
 use crate::continuity::wire::netbus_frame::{
-    decode_miconnect_frame,
-    encode_logi_conn_inner_frame, logi_conn_inner_frame, phys_conn_frame, request_inner_frame,
-    sync_info_inner_frame, LogiConnRequestFrame, PhysConnFrameType, WifiP2pConfig,
-    TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
+    encode_logi_conn_inner_frame, logi_conn_inner_frame, request_inner_frame,
+    sync_info_inner_frame, WifiP2pConfig,
 };
 use crate::continuity::wire::sync_frame::{
-    build_device_info_reply, build_device_info_sync, parse_device_info_exchange,
+    build_device_info_reply, parse_device_info_exchange,
     DeviceInfoExchange, TrustedDeviceInfoFrame,
 };
-use crate::continuity::wire::trans_packet::encode_trans_packet;
 use crate::services::mirror::protocol::{
     MIRROR_CAST_FULL_SERVICE_NAME, MIRROR_CAST_PACKAGE, MIRROR_CAST_TRUST_LEVEL,
 };
@@ -67,6 +64,12 @@ pub(crate) fn should_use_ble_lan_shortcut(
     }
 }
 
+/// 对端 `TrustedDeviceInfoFrame` 显式上报 Wi-Fi 开关关闭（`2`）且无局域网 IP 时，
+/// 手机无法建立 LAN 或 Wi-Fi Direct Group Owner，直接快速失败并提示用户。
+fn peer_wifi_disabled(peer_dev: &TrustedDeviceInfoFrame) -> bool {
+    peer_dev.wifi_switch == 2 && peer_dev.ip.trim().is_empty()
+}
+
 /// BLE GATT 投屏建链协商结果。
 #[derive(Debug, Clone)]
 pub enum MirrorBleNegotiatedEndpoint {
@@ -87,7 +90,13 @@ pub enum MirrorBleNegotiatedEndpoint {
     },
 }
 
-pub(crate) struct MirrorGattSession(GattClient);
+/// 收到 GO 参数不等于介质已升级。保留通知订阅及设备独占租约，直到 KCP 数据线路接管。
+pub(crate) struct MirrorBleHandoff {
+    _notifications: GattNotifications,
+    _lease: InteractiveGattLease,
+}
+
+pub(crate) struct MirrorGattSession(Arc<GattClient>);
 
 impl std::ops::Deref for MirrorGattSession {
     type Target = GattClient;
@@ -113,55 +122,43 @@ impl MirrorGattSession {
         lan_policy: BleMirrorLanPolicy,
         can_connect: &(dyn Fn() -> bool + Send + Sync),
         p2p: &crate::continuity::transport::p2p::P2pPolicy,
-    ) -> Result<MirrorBleNegotiatedEndpoint> {
-        let _prio_guard = adapter.enter_interactive()?;
-        let _session_guard = adapter.acquire(addr).await?;
-        let mut last_err = None;
-        for attempt in 0..2 {
-            if !can_connect() {
-                bail!("BLE MirrorCast endpoint admission expired");
-            }
-            let client = match adapter.connect(addr, can_connect).await {
-                Ok(c) => Self(c),
-                Err(err) => {
-                    last_err = Some(err);
-                    if attempt == 0 {
-                        sleep(Duration::from_millis(250)).await;
-                        continue;
-                    }
-                    break;
+    ) -> Result<(MirrorBleNegotiatedEndpoint, MirrorBleHandoff)> {
+        let keys = d2d_keys.as_ref();
+        let credential = local_cred.as_ref();
+        let local_info = local_device_info.as_ref();
+        let lan_policy = &lan_policy;
+        let ((endpoint, notifications), lease) = run_interactive_gatt_retry_with_lease(
+            &adapter,
+            addr,
+            can_connect,
+            BleInteractiveRetryPolicy {
+                operation: "MirrorCast",
+                delay: Duration::from_millis(250),
+                retry_timeout: false,
+            },
+            |client| {
+                let identity = identity.clone();
+                async move {
+                    let session = Self(client);
+                    let mut notifications = session.subscribe_notifications().await
+                        .context("订阅投屏 BLE GATT 通知失败")?;
+                    let endpoint = session.negotiate_mirror_p2p_inner(
+                        fallback_short_id,
+                        local_device_name,
+                        keys,
+                        peer_key_index,
+                        credential,
+                        identity,
+                        local_info,
+                        lan_policy,
+                        p2p,
+                        &mut notifications,
+                    ).await?;
+                    Ok((endpoint, notifications))
                 }
-            };
-            if !can_connect() {
-                bail!("BLE MirrorCast endpoint admission changed");
-            }
-            let res = client
-                .negotiate_mirror_p2p_inner(
-                    fallback_short_id,
-                    local_device_name,
-                    d2d_keys.as_ref(),
-                    peer_key_index,
-                    local_cred.as_ref(),
-                    identity.clone(),
-                    local_device_info.as_ref(),
-                    &lan_policy,
-                    p2p,
-                )
-                .await;
-            match res {
-                Ok(ep) => return Ok(ep),
-                Err(err) => {
-                    let retry = attempt == 0 && interconnect_core::sdk::ble::retry_gatt_transport_error(&err, false);
-                    last_err = Some(err);
-                    if retry {
-                        sleep(Duration::from_millis(250)).await;
-                        continue;
-                    }
-                    break;
-                }
-            }
-        }
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("BLE GATT mirror P2P negotiation failed")))
+            },
+        ).await?;
+        Ok((endpoint, MirrorBleHandoff { _notifications: notifications, _lease: lease }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -176,12 +173,8 @@ impl MirrorGattSession {
         local_device_info: Option<&TrustedDeviceInfoFrame>,
         lan_policy: &BleMirrorLanPolicy,
         p2p: &crate::continuity::transport::p2p::P2pPolicy,
+        notify_stream: &mut GattNotifications,
     ) -> Result<MirrorBleNegotiatedEndpoint> {
-        let mut notify_stream = self
-            .subscribe_notifications()
-            .await
-            .context("Failed to subscribe to BLE GATT notifications for Mirror P2P")?;
-
         // 确保上报给手机的 `TrustedDeviceInfoFrame` 声明支持 P2P (medium 32) 且在线码包含 32
         let local_dev_info_p2p = local_device_info.map(|info| {
             let mut cloned = info.clone();
@@ -199,20 +192,17 @@ impl MirrorGattSession {
         );
         let channel = ChannelRpcClient::new();
         let service_name = MIRROR_CAST_FULL_SERVICE_NAME.to_string();
-        let mc_service_name = "00150323".to_string();
         let p2p_query = p2p.build_p2p_upgrade_query_frame();
 
         let build_cast_request_inner = |ch: &ChannelRpcClient| {
-            let mut inner = request_inner_frame(LogiConnRequestFrame {
-                further_confirm: true,
-                service_name: service_name.clone(),
-                private_data: ch.connection_private_data_for_app(MIRROR_CAST_PACKAGE),
-                trust_level: MIRROR_CAST_TRUST_LEVEL,
-                timeout: 20_000,
-                request_conn_type: 32,
-                field7_enabled: true,
-                options: Vec::new(),
-            });
+            let mut inner = request_inner_frame(business_request(
+                true,
+                service_name.clone(),
+                ch.connection_private_data_for_app(MIRROR_CAST_PACKAGE),
+                MIRROR_CAST_TRUST_LEVEL,
+                20_000,
+                32,
+            ));
             inner.upgrade = Some(p2p_query.clone());
             inner
         };
@@ -222,7 +212,6 @@ impl MirrorGattSession {
 
         let mc_request_inner =
             crate::continuity::netbus::ble_session::message_center_request(false);
-        let mc_request_bytes = encode_logi_conn_inner_frame(&mc_request_inner)?;
 
         let open_mc_first = local_dev_info_p2p.is_some();
         use crate::continuity::netbus::routes::NetBusSessionEngine;
@@ -236,25 +225,12 @@ impl MirrorGattSession {
 
         let mut auth_state = BleAuthentication::new(identity.clone(), d2d_keys, peer_key_index);
 
-        let (first_svc, first_trust, first_req_bytes) = if open_mc_first {
-            (mc_service_name.clone(), 0x10, &mc_request_bytes)
-        } else {
-            (service_name.clone(), MIRROR_CAST_TRUST_LEVEL, &cast_request_bytes)
-        };
-        let first_sync_info = match optional_encrypted_sync_info(20_000, first_trust,
-            first_svc.clone(), first_req_bytes, d2d_keys, peer_key_index, local_cred)? {
-            Some(sync) => Some(sync),
-            None => match local_cred {
-                // 投屏仍选择内联首包证书认证，避免对端忽略无私有认证数据的初始同步。
-                Some((account_uid, _)) => auth_state.initial_auth_sync_info(20_000, first_trust, first_svc, account_uid)?,
-                None => None,
-            },
-        };
-
-        let conn_private_data = first_sync_info
-            .as_ref()
-            .map(prost::Message::encode_to_vec)
-            .unwrap_or_default();
+        // 投屏需要内联认证，不能在缺少凭据时发送裸业务请求。
+        let mut link = BleBusinessLink::prepare(
+            &mut auth_state, 1, first_conn_id,
+            if open_mc_first { &mc_request_inner } else { &cast_request_inner },
+            20_000, peer_key_index, local_cred, BleOpening::SyncOnly,
+        )?;
 
         let account_uid = identity
             .as_ref()
@@ -265,7 +241,7 @@ impl MirrorGattSession {
             local_short_id,
             crate::paths::device_name_or_default(local_device_name),
             account_uid,
-            conn_private_data,
+            link.take_private_data(),
             true,
             p2p.wifi_capabilities(Some(false)),
         );
@@ -278,13 +254,11 @@ impl MirrorGattSession {
         );
         self.write_payload(&phys_packet).await?;
 
-        let mut frame_reassembler = GattFrameReassembler::new();
         let mut learned_d2d: Option<([u8; 32], u32)> = None;
         let mut mc_peer_logical_id = 1_u8;
         let mut peer_logical_id = 1_u8;
         let cast_local_id: u8 = if open_mc_first { 2 } else { 1 };
         let mut cast_route_requested = !open_mc_first;
-        let mut engine = NetBusSessionEngine::default();
         let start = Instant::now();
         let deadline = start + Duration::from_secs(18);
 
@@ -306,58 +280,34 @@ impl MirrorGattSession {
                 )
                 .ok()?,
             );
-            let outer = encode_protocol_miconnect_frame(
+            encode_logical_packet(
                 cast_local_id,
                 0,
                 logi_conn_id_cast,
                 &sync_info,
                 None,
-            )
-            .ok()?;
-            encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer).ok()
+            ).ok()
         };
 
         while Instant::now() < deadline {
-            let wait_dur = if engine.awaiting_physical_sync() {
-                NetBusSessionEngine::BLE_PHYSICAL_SYNC_TIMEOUT
-            } else {
+            let wait_dur = link.wait_duration(|| {
                 Duration::from_millis(1500)
-            };
-            let Some(data) = (match timeout(wait_dur, notify_stream.recv()).await {
-                Ok(Some(d)) => Some(d),
-                Ok(None) => break,
-                Err(_) => {
+            });
+            let raw_payload = match link.reader.receive(notify_stream, wait_dur, |_| {}).await {
+                BleBusinessFrame::Frame(payload) => payload,
+                BleBusinessFrame::Partial => continue,
+                BleBusinessFrame::Closed => break,
+                BleBusinessFrame::Timeout => {
                     // InitialConnectedState 重入处理：450ms 未收到物理层响应则直接发送逻辑层 SyncInfo
-                    if engine.on_physical_sync_timeout() {
+                    if link.on_timeout() {
                         if let Some(update_pkt) = &phys_update_packet {
                             let _ = self.write_payload(update_pkt).await;
                             sleep(Duration::from_millis(60)).await;
                         }
-                        if let Some(sync) = &first_sync_info {
-                            let inner = sync_info_inner_frame(sync.clone());
-                            if let Ok(outer) =
-                                encode_protocol_miconnect_frame(1, 0, first_conn_id, &inner, None)
-                            {
-                                if let Ok(pkt) =
-                                    encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)
-                                {
-                                    info!(
-                                        %self.endpoint,
-                                        "BLE PhysConn already in InitialConnectedState; updated DeviceInfo and sending logical SyncInfo"
-                                    );
-                                    let _ = self.write_payload(&pkt).await;
-                                }
-                            }
-                        }
+                        if let Some(packet) = link.opening() { self.write_payload(packet).await?; }
                     }
                     continue;
                 }
-            }) else {
-                break;
-            };
-
-            let Some(raw_payload) = frame_reassembler.feed(&data) else {
-                continue;
             };
             let payload_mode = BlePayloadMode::RawCompatible;
             let payload = payload_mode.unwrap(&raw_payload);
@@ -379,8 +329,8 @@ impl MirrorGattSession {
                                     build_device_info_reply(0, Some(dev_info.clone()))
                                 {
                                     if let Ok(tp) = crate::continuity::netbus::ble_session::encode_networking_packet(mc_peer_logical_id, &reply_body, keys) {
-    let _ = self.write_payload(&tp).await;
-}
+                                        let _ = self.write_payload(&tp).await;
+                                    }
                                 }
                             }
                             Some(device)
@@ -423,6 +373,15 @@ impl MirrorGattSession {
                                 );
                             }
                         }
+                        if peer_wifi_disabled(&peer_dev) {
+                            warn!(
+                                %self.endpoint,
+                                wifi_switch = peer_dev.wifi_switch,
+                                wifi_connect_status = peer_dev.wifi_connect_status,
+                                "Peer phone Wi-Fi switch is disabled; cannot establish LAN or Wi-Fi Direct MirrorCast"
+                            );
+                            bail!("对端手机未开启 Wi-Fi，无法建立局域网或 Wi-Fi Direct 投屏连接");
+                        }
                     }
 
                     if !cast_route_requested {
@@ -453,58 +412,9 @@ impl MirrorGattSession {
                 }
             }
 
-            if let Ok(mc) = decode_miconnect_frame(payload) {
-                if let Some(v0) = &mc.frame_v0 {
-                    let mut all_logi_frames = v0.logi_conn_frames.clone();
-                    if let Some(phys) = &v0.phys_conn_frame {
-                        if phys.frame_type == PhysConnFrameType::DisconnectRequest as i32 {
-                            return Err(interconnect_core::sdk::ble::GattPeerDisconnected.into());
-                        }
-                        engine.on_physical_sync_response();
-                        if let Some(
-                            crate::continuity::wire::netbus_frame::phys_conn_frame::Frame::SyncDeviceInfoResponse(
-                                resp,
-                            ),
-                        ) = &phys.frame
-                        {
-                            if !resp.conn_private_data.is_empty() {
-                                if let Ok(inner_mc) = decode_miconnect_frame(&resp.conn_private_data)
-                                {
-                                    if let Some(inner_v0) = inner_mc.frame_v0 {
-                                        all_logi_frames.extend(inner_v0.logi_conn_frames);
-                                    }
-                                }
-                            }
-                        }
-                        if phys.frame_type == PhysConnFrameType::SyncDeviceInfoResponse as i32
-                            && all_logi_frames.is_empty()
-                        {
-                            info!(
-                                %self.endpoint,
-                                open_mc_first,
-                                "Physical connection confirmed by phone for Mirror P2P; sending logical SyncInfo"
-                            );
-                            if let Some(sync) = &first_sync_info {
-                                let inner = sync_info_inner_frame(sync.clone());
-                                if let Ok(outer) = encode_protocol_miconnect_frame(
-                                    1,
-                                    0,
-                                    first_conn_id,
-                                    &inner,
-                                    None,
-                                ) {
-                                    if let Ok(pkt) = encode_trans_packet(
-                                        TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
-                                        &outer,
-                                    ) {
-                                        let _ = self.write_payload(&pkt).await;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    for logi in &all_logi_frames {
+            if let Some(control) = link.control(payload)? {
+                if let Some(packet) = control.opening { self.write_payload(packet).await?; }
+                for logi in &control.frames {
                         let is_mc_frame =
                             crate::continuity::netbus::routes::is_ble_message_center_frame(
                                 logi,
@@ -547,6 +457,10 @@ impl MirrorGattSession {
                                             %self.endpoint,
                                             ssid = %p2p_cfg.ssid,
                                             %kcp_addr,
+                                            channel = p2p_cfg.channel,
+                                            band_type = p2p_cfg.band_type,
+                                            auth_type = p2p_cfg.auth_type,
+                                            has_bssid = !p2p_cfg.mac_addr.trim().is_empty(),
                                             "Phone created Wi-Fi Direct P2P Group Owner for MirrorCast!"
                                         );
                                         return Ok(MirrorBleNegotiatedEndpoint::P2p {
@@ -576,26 +490,21 @@ impl MirrorGattSession {
                                 let mut ack_inner =
                                     crate::continuity::netbus::routes::accepted_response_ack();
                                 ack_inner.upgrade = Some(reply_upg);
-                                if let Ok(frame_bytes) = encode_protocol_miconnect_frame(
+                                if let Ok(packet) = encode_logical_packet(
                                     cast_local_id,
                                     peer_logical_id,
                                     logi_conn_id_cast,
                                     &ack_inner,
                                     auth_state.active_keys.as_ref(),
                                 ) {
-                                    if let Ok(packet) = encode_trans_packet(
-                                        TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
-                                        &frame_bytes,
-                                    ) {
-                                        info!(
-                                            %self.endpoint,
-                                            cast_local_id,
-                                            peer_logical_id,
-                                            logi_conn_id_cast,
-                                            "Sent P2P ServerQuery reply (can_be_client=true) in LogiConnResponseAck"
-                                        );
-                                        let _ = self.write_payload(&packet).await;
-                                    }
+                                    info!(
+                                        %self.endpoint,
+                                        cast_local_id,
+                                        peer_logical_id,
+                                        logi_conn_id_cast,
+                                        "Sent P2P ServerQuery reply (can_be_client=true) in LogiConnResponseAck"
+                                    );
+                                    let _ = self.write_payload(&packet).await;
                                 }
                             }
                         }
@@ -609,36 +518,8 @@ impl MirrorGattSession {
                                         mc_peer_logical_id,
                                         "Received LogiConnResponse for 00150323 in Mirror P2P negotiation"
                                     );
-                                    let ack_inner =
-                                        crate::continuity::netbus::routes::accepted_response_ack();
-                                    if let Ok(frame_bytes) = encode_protocol_miconnect_frame(
-                                        1,
-                                        mc_peer_logical_id,
-                                        logi_conn_id_mc,
-                                        &ack_inner,
-                                        auth_state.active_keys.as_ref(),
-                                    ) {
-                                        if let Ok(packet) = encode_trans_packet(
-                                            TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
-                                            &frame_bytes,
-                                        ) {
-                                            let _ = self.write_payload(&packet).await;
-                                        }
-                                    }
-                                    if resp.status == 0 {
-                                        if let (Some(dev_info), Some(keys)) = (
-                                            local_dev_info_p2p.as_ref(),
-                                            auth_state.active_keys.as_ref(),
-                                        ) {
-                                            if let Ok(req_body) =
-                                                build_device_info_sync(dev_info.clone())
-                                            {
-                                                if let Ok(tp) = crate::continuity::netbus::ble_session::encode_networking_packet(mc_peer_logical_id, &req_body, keys) {
-    let _ = self.write_payload(&tp).await;
-}
-                                            }
-                                        }
-                                    }
+                                    let info = local_dev_info_p2p.as_ref().filter(|_| resp.status == 0);
+                                    let _ = auth_state.acknowledge(self, (1, mc_peer_logical_id, logi_conn_id_mc), info).await;
                                 } else {
                                     info!(
                                         %self.endpoint,
@@ -658,103 +539,23 @@ impl MirrorGattSession {
                                         .as_ref()
                                         .is_none_or(|u| u.server_query.is_none())
                                     {
-                                        let ack_inner =
-                                            crate::continuity::netbus::routes::accepted_response_ack();
-                                        if let Ok(frame_bytes) = encode_protocol_miconnect_frame(
-                                            cast_local_id,
-                                            peer_logical_id,
-                                            logi_conn_id_cast,
-                                            &ack_inner,
-                                            auth_state.active_keys.as_ref(),
-                                        ) {
-                                            if let Ok(packet) = encode_trans_packet(
-                                                TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
-                                                &frame_bytes,
-                                            ) {
-                                                let _ = self.write_payload(&packet).await;
-                                            }
-                                        }
+                                        let _ = auth_state.acknowledge(self, (cast_local_id, peer_logical_id, logi_conn_id_cast), None).await;
                                     }
                                 }
                             }
-                            Some(logi_conn_inner_frame::Frame::AuthHandshake(auth)) => {
-                                if let Some(auth_reply) = auth_state.receive(&auth) {
-                                    let (route_local_id, route_peer_id, route_conn_id) =
-                                        crate::continuity::netbus::ble_session::reply_route(
-                                            &logi,
-                                            is_mc_frame,
-                                            cast_local_id,
-                                        );
-                                    if let Ok(frame_bytes) = encode_protocol_miconnect_frame(
-                                        route_local_id,
-                                        route_peer_id,
-                                        route_conn_id,
-                                        &auth_reply,
-                                        None,
-                                    ) {
-                                        if let Ok(packet) = encode_trans_packet(
-                                            TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
-                                            &frame_bytes,
-                                        ) {
-                                            let _ = self.write_payload(&packet).await;
-                                        }
-                                    }
+                            Some(frame @ (logi_conn_inner_frame::Frame::AuthHandshake(_) | logi_conn_inner_frame::Frame::SyncInfo(_))) => {
+                                let route = crate::continuity::netbus::ble_session::reply_route(logi, is_mc_frame, cast_local_id);
+                                if let Some(packet) = auth_state.handshake_reply(frame, route, true) {
+                                    self.write_payload(&packet).await?;
                                 }
-                                if let Some(sk) = auth_state.completed_key() {
+                                if let Some(sk) = auth_state.pending_open_key() {
                                     learned_d2d = Some((sk, auth_state.peer_key_index));
-                                    let keys = DirectionalD2dKeys::from_shared_session_key(sk);
-                                    let (route_local_id, route_peer_id, route_conn_id) =
-                                        crate::continuity::netbus::ble_session::reply_route(
-                                            &logi,
-                                            is_mc_frame,
-                                            cast_local_id,
-                                        );
-                                    let req_in = if open_mc_first && route_local_id == 1 {
+                                    let req_in = if open_mc_first && route.0 == 1 {
                                         crate::continuity::netbus::ble_session::message_center_request(true)
                                     } else {
                                         build_cast_request_inner(&channel)
                                     };
-                                    if let Ok(frame_bytes) = encode_protocol_miconnect_frame(
-                                        route_local_id,
-                                        route_peer_id,
-                                        route_conn_id,
-                                        &req_in,
-                                        Some(&keys),
-                                    ) {
-                                        if let Ok(packet) = encode_trans_packet(
-                                            TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
-                                            &frame_bytes,
-                                        ) {
-                                            let _ = self.write_payload(&packet).await;
-                                        }
-                                    }
-                                    auth_state.active_keys = Some(keys);
-                                }
-                            }
-                            Some(logi_conn_inner_frame::Frame::SyncInfo(sync_info)) => {
-                                if sync_info.device_key == 0 {
-                                    if let Some(auth_frame) = auth_state.start_from_sync(true) {
-                                        let (route_local_id, route_peer_id, route_conn_id) =
-                                            crate::continuity::netbus::ble_session::reply_route(
-                                                &logi,
-                                                is_mc_frame,
-                                                cast_local_id,
-                                            );
-                                        if let Ok(frame_bytes) = encode_protocol_miconnect_frame(
-                                            route_local_id,
-                                            route_peer_id,
-                                            route_conn_id,
-                                            &auth_frame,
-                                            None,
-                                        ) {
-                                            if let Ok(packet) = encode_trans_packet(
-                                                TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
-                                                &frame_bytes,
-                                            ) {
-                                                let _ = self.write_payload(&packet).await;
-                                            }
-                                        }
-                                    }
+                                    auth_state.open_authenticated(self, route, &req_in).await?;
                                 }
                             }
                             Some(logi_conn_inner_frame::Frame::Disconnect(disc)) => {
@@ -796,7 +597,6 @@ impl MirrorGattSession {
                             }
                             _ => {}
                         }
-                    }
                 }
             }
         }
@@ -866,5 +666,20 @@ mod tests {
             P2pPreference::Always,
             &BleMirrorLanPolicy::AllowExcept(Vec::new()),
         ));
+    }
+
+    #[test]
+    fn peer_wifi_disabled_triggers_only_when_switch_off_and_no_ip() {
+        let mut dev = TrustedDeviceInfoFrame::default();
+        assert!(!peer_wifi_disabled(&dev));
+
+        dev.wifi_switch = 1;
+        assert!(!peer_wifi_disabled(&dev));
+
+        dev.wifi_switch = 2;
+        assert!(peer_wifi_disabled(&dev));
+
+        dev.ip = "192.0.2.10".into();
+        assert!(!peer_wifi_disabled(&dev));
     }
 }

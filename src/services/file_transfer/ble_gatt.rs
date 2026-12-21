@@ -1,37 +1,35 @@
 //! BLE GATT 小米互传文件数据面（`com.miui.mishare.connectivity:miShareBasic`）。
 
 use interconnect_core::driver_api::BleAddress as Address;
-use interconnect_core::sdk::ble::{BleSessionManager, GattClient, GattFrameReassembler};
+use interconnect_core::sdk::ble::{BleSessionManager, GattClient};
 use crate::continuity::auth::d2d_cipher::DirectionalD2dKeys;
 use crate::continuity::channel_rpc::{
-    decode_channel_protocol, decode_proxy_channel_business_packet, derive_proxy_channel_secret_key,
-    encode_proxy_channel_business_packets, ChannelRpcClient, CHANNEL_PROTOCOL_EXTERNAL_DATA,
+    decode_channel_protocol, decode_proxy_channel_business_packet,
+    ChannelRpcClient, CHANNEL_PROTOCOL_EXTERNAL_DATA,
     CHANNEL_PROTOCOL_RESPONSE_CREATE_PROXY_CHANNEL, CHANNEL_PROTOCOL_RESPONSE_PEER_PORT,
 };
 use crate::continuity::identity::cert_enrol::DeviceIdentity;
 use crate::continuity::netbus::ble_session::{
-    encrypted_sync_info, optional_encrypted_sync_info, BlePhysicalBootstrap, BleAuthentication, BlePayloadMode,
+    encrypted_sync_info, BlePhysicalBootstrap, BleAuthentication, BlePayloadMode,
+    business_request, encode_logical_packet, BleBusinessLink, BleOpening, BleProxyChannel, BleBusinessFrame, run_interactive_gatt_once,
 };
 use crate::continuity::wire::logical_channel::{
-    decode_protocol_logical_frame, decode_typed_module_payload, encode_connected_module_payload_v2,
-    encode_protocol_miconnect_frame, encode_typed_module_payload, PayloadModule,
+    decode_protocol_logical_frame, decode_typed_module_payload, PayloadModule,
 };
 use crate::continuity::wire::netbus_frame::{
-    decode_miconnect_frame, encode_logi_conn_inner_frame,
-    encode_phys_reuse_payload_v2, logi_conn_inner_frame, request_inner_frame,
-    sync_info_inner_frame, LogiConnRequestFrame, PhysConnFrameType,
-    TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
+    encode_logi_conn_inner_frame,
+    logi_conn_inner_frame, request_inner_frame,
+    sync_info_inner_frame,
 };
 use crate::continuity::wire::sync_frame::{
-    build_device_info_reply, build_device_info_sync, parse_device_info_exchange,
+    build_device_info_reply, parse_device_info_exchange,
     DeviceInfoExchange, TrustedDeviceInfoFrame,
 };
-use crate::continuity::wire::trans_packet::encode_trans_packet;
 use anyhow::{bail, Context, Result};
 use prost::Message;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 use tracing::{debug, info, warn};
 
 pub(crate) struct MiShareGattSession(GattClient);
@@ -62,19 +60,12 @@ impl MiShareGattSession {
         mut progress_cb: impl FnMut(i64, bool),
         cancel: Arc<dyn Fn() -> bool + Send + Sync>,
         can_connect: &(dyn Fn() -> bool + Send + Sync),
-        p2p: Arc<crate::continuity::transport::p2p::P2pTransport>,
+        p2p: &interconnect_core::sdk::P2pPolicy,
+        stop: &interconnect_core::driver_api::StopToken,
     ) -> Result<String> {
-        let _prio_guard = adapter.enter_interactive()?;
-        let _session_guard = adapter.acquire(addr).await?;
         // 互传已经开始后不得隐式重复传输，尤其不能重试对端主动拒连。
-        if !can_connect() {
-            bail!("BLE MiShare endpoint admission expired");
-        }
-        let client = Self(adapter.connect(addr, can_connect).await?);
-        if !can_connect() {
-            bail!("BLE MiShare endpoint admission changed");
-        }
-        client
+        run_interactive_gatt_once(&adapter, addr, can_connect, "MiShare", |client| async move {
+            Self(client)
             .send_mishare_file_inner(
                 ft_engine,
                 fallback_short_id,
@@ -88,9 +79,11 @@ impl MiShareGattSession {
                 local_device_info.as_ref(),
                 &mut progress_cb,
                 cancel.as_ref(),
-                &p2p,
+                p2p,
+                stop,
             )
             .await
+        }).await
     }
 
     async fn send_mishare_file_inner(
@@ -107,16 +100,17 @@ impl MiShareGattSession {
         local_device_info: Option<&TrustedDeviceInfoFrame>,
         mut progress_cb: impl FnMut(i64, bool),
         cancel: &(dyn Fn() -> bool + Send + Sync),
-        p2p: &crate::continuity::transport::p2p::P2pTransport,
+        p2p: &interconnect_core::sdk::P2pPolicy,
+        stop: &interconnect_core::driver_api::StopToken,
     ) -> Result<String> {
         use crate::continuity::channel_rpc::{
-            encode_proxy_channel_raw_frame_packets, parse_file_stream_accept,
+            parse_file_stream_accept,
             parse_file_stream_success, wrap_file_stream_data, wrap_file_stream_state,
             wrap_packet_file_metadata_with_tag,
         };
         use crate::services::file_transfer::protocol::{
             MiShareFileInfo, MiShareFileSendComplete, MiShareFileSendProtocol,
-            MiShareFileSendRequest, MiShareFileSendRequestResponse, MishareControlSession,
+            MiShareFileSendRequest, MiShareFileSendRequestResponse, MiShareFileSendCompleteResponse, MishareControlSession,
             MISHARE_TAG_FILE_SEND_CANCEL, MISHARE_TAG_FILE_SEND_COMPLETE,
             MISHARE_TAG_FILE_SEND_COMPLETE_RESPONSE, MISHARE_TAG_FILE_SEND_ERROR,
             MISHARE_TAG_FILE_SEND_REQUEST, MISHARE_TAG_FILE_SEND_RESPONSE,
@@ -153,37 +147,37 @@ impl MiShareGattSession {
             fallback_short_id,
         );
         let channel = ChannelRpcClient::new();
-        let mut active_proxy_key = channel.user_security_key();
+        let mut proxy = BleProxyChannel::new(channel.user_security_key());
         let service_name = "com.miui.mishare.connectivity:miShareBasic".to_string();
-        let mc_service_name = "00150323".to_string();
         // 策略禁用 Wi-Fi Direct 时保留 BLE 路由；请求介质 32 表示 P2P。
-        let p2p_upgrade = p2p.policy.p2p_upgrade_allowed(false)
-            .then(|| p2p.policy.build_p2p_upgrade_query_frame());
-        let request_frame = LogiConnRequestFrame {
-            further_confirm: false,
-            service_name: service_name.clone(),
-            private_data: channel.connection_private_data_for_app("com.miui.mishare.connectivity"),
-            trust_level: 0x30,
-            timeout: 15_000,
-            request_conn_type: if p2p_upgrade.is_some() { 32 } else { 2 },
-            field7_enabled: true,
-            options: Vec::new(),
-        };
+        let p2p_upgrade = p2p.p2p_upgrade_allowed(false)
+            .then(|| p2p.build_p2p_upgrade_query_frame());
+        let request_frame = business_request(
+            false,
+            service_name.clone(),
+            channel.connection_private_data_for_app("com.miui.mishare.connectivity"),
+            0x30,
+            15_000,
+            if p2p_upgrade.is_some() { 32 } else { 2 },
+        );
         let mut request_inner = request_inner_frame(request_frame);
         request_inner.upgrade = p2p_upgrade;
         let request_inner_bytes = encode_logi_conn_inner_frame(&request_inner)?;
         let mc_request_inner =
             crate::continuity::netbus::ble_session::message_center_request(false);
-        let mc_request_inner_bytes = encode_logi_conn_inner_frame(&mc_request_inner)?;
         let open_mc_first = local_device_info.is_some();
-        let (first_svc, first_trust, first_req_bytes) = if open_mc_first {
-            (mc_service_name.clone(), 0x10, &mc_request_inner_bytes)
+        let mut auth_state = BleAuthentication::new(identity.clone(), d2d_keys, peer_key_index);
+        let logi_conn_id_mc = crate::continuity::netbus::routes::NetBusSessionEngine::new_ble_connection_id();
+        let logi_conn_id = logi_conn_id_mc.wrapping_add(1).max(101);
+        let (local_id, connection_id, first) = if open_mc_first {
+            (1, logi_conn_id_mc, &mc_request_inner)
         } else {
-            (service_name.clone(), 0x30, &request_inner_bytes)
+            (2, logi_conn_id, &request_inner)
         };
-        let conn_private_data = optional_encrypted_sync_info(15_000, first_trust, first_svc,
-            first_req_bytes, d2d_keys, peer_key_index, local_cred)?
-            .map(|sync| sync.encode_to_vec()).unwrap_or_default();
+        let mut link = BleBusinessLink::prepare(
+            &mut auth_state, local_id, connection_id, first,
+            15_000, peer_key_index, local_cred, BleOpening::Request,
+        )?;
         let account_uid = identity
             .as_ref()
             .map(|id| id.uid.as_str())
@@ -193,22 +187,16 @@ impl MiShareGattSession {
             local_short_id,
             crate::paths::device_name_or_default(local_device_name),
             account_uid,
-            conn_private_data,
+            link.take_private_data(),
             false,
-            p2p.policy.wifi_capabilities(Some(false)),
+            p2p.wifi_capabilities(Some(false)),
         ).sync_packet()?;
         self.write_payload(&phys_packet).await?;
 
-        let mut auth_state = BleAuthentication::new(identity.clone(), d2d_keys, peer_key_index);
-        use crate::continuity::netbus::routes::NetBusSessionEngine;
-        let logi_conn_id_mc = NetBusSessionEngine::new_ble_connection_id();
-        let logi_conn_id = logi_conn_id_mc.wrapping_add(1).max(101);
         let mut mc_peer_logical_id = 1_u8;
         let mut peer_logical_id = 1_u8;
-        let mut engine = NetBusSessionEngine::default();
         let mut mishare_route_requested = !open_mc_first;
-        let mut server_channel_id: u32 = 0;
-        let mut frame_reassembler = GattFrameReassembler::new();
+
         let mut control = MishareControlSession::default();
         let mut file_meta_sent = false;
         let mut file_stream_sent = false;
@@ -222,37 +210,25 @@ impl MiShareGattSession {
             .as_secs() as i64;
         let channel_res: Result<String> = async {
             loop {
-                let wait_dur = if engine.awaiting_physical_sync() {
-                    NetBusSessionEngine::BLE_PHYSICAL_SYNC_TIMEOUT
-                } else if stream_acked_by_phone {
+                let wait_dur = link.wait_duration(|| if stream_acked_by_phone {
                     Duration::from_millis(2500)
                 } else if stream_finished_at.is_some() {
                     Duration::from_secs(3)
                 } else {
                     Duration::from_secs(35)
-                };
-                let Some(data) = (match timeout(wait_dur, notify_stream.recv()).await {
-                    Ok(Some(d)) => Some(d),
-                    Ok(None) => None,
-                    Err(_) => {
-                        if engine.on_physical_sync_timeout() {
-                            info!(%self.endpoint, open_mc_first, "PhysConn already in InitialConnectedState for MiShare; sending logical SyncInfo directly");
-                            let (first_local_id, first_conn_id, first_svc, first_trust, first_req_inner) = if open_mc_first {
-                                (1_u8, logi_conn_id_mc, &mc_service_name, 0x10, &mc_request_inner)
-                            } else {
-                                (2_u8, logi_conn_id, &service_name, 0x30, &request_inner)
-                            };
-                            if let Ok(packet) = NetBusSessionEngine::encode_ble_logical_open(
-                                first_local_id, first_conn_id, first_svc, first_trust, 15_000,
-                                first_req_inner, d2d_keys, peer_key_index, local_cred,
-                            ) {
-                                let _ = self.write_payload(&packet).await;
-                            }
+                });
+                let raw_payload = match link.reader.receive(&mut notify_stream, wait_dur, |data| debug!(%self.endpoint, bytes = data.len(), "MiShare GATT notify")).await {
+                    BleBusinessFrame::Frame(payload) => payload,
+                    BleBusinessFrame::Partial => continue,
+                    BleBusinessFrame::Closed => break,
+                    BleBusinessFrame::Timeout => {
+                        if link.on_timeout() {
+                            if let Some(packet) = link.opening() { self.write_payload(packet).await?; }
                             continue;
                         }
                         if stream_finished_at.is_some() && !complete_sent {
                             complete_sent = true;
-                            stream_acked_by_phone = true;
+                            ft_engine.set_transfer_phase(transfer_id, super::engine::TransferPhase::AwaitingConfirmation);
                             info!(%self.endpoint, "Sending deferred MiShare FileSendComplete after stream timeout");
                             let comp_proto = MiShareFileSendProtocol {
                                 tag: MISHARE_TAG_FILE_SEND_COMPLETE,
@@ -264,33 +240,17 @@ impl MiShareGattSession {
                                 version: 1,
                             }
                             .encode_to_vec();
-                            for pkt in encode_proxy_channel_business_packets(
-                                server_channel_id,
-                                &active_proxy_key,
-                                &comp_proto,
-                            )? {
-                                let reuse =
-                                    encode_phys_reuse_payload_v2(peer_logical_id, false, &pkt)?;
-                                let tp = encode_trans_packet(
-                                    TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
-                                    &reuse,
-                                )?;
+                            for packet in proxy.business_packets(peer_logical_id, &comp_proto)? {
+                                let tp = packet?;
                                 self.write_stream_payload(&tp).await?;
                             }
                             continue;
                         }
                         if stream_acked_by_phone {
-                            progress_cb(file_size, true);
-                            return Ok("蓝牙".to_string());
+                            bail!("互传数据已发送，但手机未确认业务完成");
                         }
-                        None
+                        break;
                     }
-                }) else {
-                    break;
-                };
-                debug!(%self.endpoint, bytes = data.len(), hex = hex::encode(&data), "MiShare GATT notify");
-                let Some(raw_payload) = frame_reassembler.feed(&data) else {
-                    continue;
                 };
                 let payload_mode = BlePayloadMode::Channel;
                 let payload = payload_mode.unwrap(&raw_payload);
@@ -312,8 +272,8 @@ impl MiShareGattSession {
                                         build_device_info_reply(0, Some(dev_info.clone()))
                                     {
                                         if let Ok(tp) = crate::continuity::netbus::ble_session::encode_networking_packet(mc_peer_logical_id, &reply_body, keys) {
-    let _ = self.write_payload(&tp).await;
-}
+                                            let _ = self.write_payload(&tp).await;
+                                        }
                                     }
                                 }
                             }
@@ -334,19 +294,8 @@ impl MiShareGattSession {
         15_000, 0x30, service_name.clone(), auth_state.peer_key_index, keys, account_uid, cred, &request_inner_bytes,
     ) {
         let sync_info = sync_info_inner_frame(sync_info);
-                                    if let Ok(outer) = encode_protocol_miconnect_frame(
-                                        2,
-                                        0,
-                                        logi_conn_id,
-                                        &sync_info,
-                                        None,
-                                    ) {
-                                        if let Ok(packet) = encode_trans_packet(
-                                            TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
-                                            &outer,
-                                        ) {
-                                            let _ = self.write_payload(&packet).await;
-                                        }
+                                    if let Ok(packet) = encode_logical_packet(2, 0, logi_conn_id, &sync_info, None) {
+                                        let _ = self.write_payload(&packet).await;
                                     }
                                 }
                             }
@@ -357,17 +306,15 @@ impl MiShareGattSession {
                     if proto.protocol_type == CHANNEL_PROTOCOL_RESPONSE_CREATE_PROXY_CHANNEL
                         || proto.protocol_type == CHANNEL_PROTOCOL_RESPONSE_PEER_PORT
                     {
-                        let (channel_id, key) = crate::continuity::netbus::ble_session::decode_proxy_response(proto.protocol_type, proto.payload)?;
-                    if key.len() == 32 {
-                        active_proxy_key = derive_proxy_channel_secret_key(&channel.user_security_key(), &key);
-                    }
-                    server_channel_id = channel_id;
+                        let server_channel_id = proxy.accept_response(proto.protocol_type, proto.payload)?;
                         info!(
                             %self.endpoint,
                             server_channel_id,
                             file = %file_name,
                             "MiShare channel opened by phone over BLE GATT! Sending FileSendRequest"
                         );
+                        if cancel() { bail!("互传发送已取消"); }
+                        ft_engine.set_transfer_phase(transfer_id, super::engine::TransferPhase::AwaitingAcceptance);
                         let req_proto = MiShareFileSendProtocol {
                             tag: MISHARE_TAG_FILE_SEND_REQUEST,
                             body: MiShareFileSendRequest {
@@ -407,15 +354,8 @@ impl MiShareGattSession {
                             version: 1,
                         }
                         .encode_to_vec();
-                        for pkt in encode_proxy_channel_business_packets(
-                            server_channel_id,
-                            &active_proxy_key,
-                            &req_proto,
-                        )? {
-                            let reuse =
-                                encode_phys_reuse_payload_v2(peer_logical_id, false, &pkt)?;
-                            let tp =
-                                encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, &reuse)?;
+                        for packet in proxy.business_packets(peer_logical_id, &req_proto)? {
+                            let tp = packet?;
                             self.write_payload(&tp).await?;
                         }
                         continue;
@@ -424,7 +364,7 @@ impl MiShareGattSession {
                     {
                         let raw_ext = &proto.payload[4..];
                         let decoded =
-                            decode_proxy_channel_business_packet(raw_ext, &active_proxy_key);
+                            decode_proxy_channel_business_packet(raw_ext, proxy.key());
                         let business = decoded.as_deref().unwrap_or(raw_ext);
 
                         if parse_file_stream_accept(business).is_ok() && !file_stream_sent {
@@ -449,20 +389,8 @@ impl MiShareGattSession {
                                     break;
                                 }
                                 let block = wrap_file_stream_data(0, offset, &chunk_buf[..n])?;
-                                for pkt in encode_proxy_channel_raw_frame_packets(
-                                    server_channel_id,
-                                    &active_proxy_key,
-                                    &block,
-                                )? {
-                                    let reuse = encode_phys_reuse_payload_v2(
-                                        peer_logical_id,
-                                        false,
-                                        &pkt,
-                                    )?;
-                                    let tp = encode_trans_packet(
-                                        TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
-                                        &reuse,
-                                    )?;
+                                for packet in proxy.raw_packets(peer_logical_id, &block)? {
+                                    let tp = packet?;
                                     self.write_stream_payload(&tp).await?;
                                 }
                                 offset += n;
@@ -474,17 +402,8 @@ impl MiShareGattSession {
                                 );
                             }
                             let end_state = wrap_file_stream_state(0, 3, 0xffff);
-                            for pkt in encode_proxy_channel_raw_frame_packets(
-                                server_channel_id,
-                                &active_proxy_key,
-                                &end_state,
-                            )? {
-                                let reuse =
-                                    encode_phys_reuse_payload_v2(peer_logical_id, false, &pkt)?;
-                                let tp = encode_trans_packet(
-                                    TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
-                                    &reuse,
-                                )?;
+                            for packet in proxy.raw_packets(peer_logical_id, &end_state)? {
+                                let tp = packet?;
                                 self.write_stream_payload(&tp).await?;
                             }
                             stream_finished_at = Some(std::time::Instant::now());
@@ -494,6 +413,7 @@ impl MiShareGattSession {
                             stream_acked_by_phone = true;
                             if !complete_sent {
                                 complete_sent = true;
+                                ft_engine.set_transfer_phase(transfer_id, super::engine::TransferPhase::AwaitingConfirmation);
                                 info!(%self.endpoint, "Phone confirmed MiShare file stream! Sending FileSendComplete");
                                 let comp_proto = MiShareFileSendProtocol {
                                     tag: MISHARE_TAG_FILE_SEND_COMPLETE,
@@ -505,17 +425,8 @@ impl MiShareGattSession {
                                     version: 1,
                                 }
                                 .encode_to_vec();
-                                for pkt in encode_proxy_channel_business_packets(
-                                    server_channel_id,
-                                    &active_proxy_key,
-                                    &comp_proto,
-                                )? {
-                                    let reuse =
-                                        encode_phys_reuse_payload_v2(peer_logical_id, false, &pkt)?;
-                                    let tp = encode_trans_packet(
-                                        TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
-                                        &reuse,
-                                    )?;
+                                for packet in proxy.business_packets(peer_logical_id, &comp_proto)? {
+                                    let tp = packet?;
                                     self.write_stream_payload(&tp).await?;
                                 }
                             }
@@ -527,7 +438,9 @@ impl MiShareGattSession {
                                     let resp = MiShareFileSendRequestResponse::decode(
                                         &mishare_proto.body[..],
                                     )?;
+                                    if resp.request_id != 1 || resp.task_id != transfer_id { continue; }
                                     if resp.reject_reason != 0 {
+                                        ft_engine.mark_failed(transfer_id, format!("手机拒绝互传请求 ({})", resp.reject_reason));
                                         bail!(
                                             "手机拒绝了隔空互传请求 (reject_reason={})",
                                             resp.reject_reason
@@ -535,6 +448,7 @@ impl MiShareGattSession {
                                     }
                                     if !file_meta_sent {
                                         file_meta_sent = true;
+                                        ft_engine.set_transfer_phase(transfer_id, super::engine::TransferPhase::Transferring);
                                         info!(%self.endpoint, "Phone accepted FileSendRequest! Sending Packet::FromFile metadata");
                                         let file_meta = wrap_packet_file_metadata_with_tag(
                                             expected_file_len,
@@ -542,25 +456,15 @@ impl MiShareGattSession {
                                             &file_name,
                                             &file_id,
                                         )?;
-                                        for pkt in encode_proxy_channel_raw_frame_packets(
-                                            server_channel_id,
-                                            &active_proxy_key,
-                                            &file_meta,
-                                        )? {
-                                            let reuse = encode_phys_reuse_payload_v2(
-                                                peer_logical_id,
-                                                false,
-                                                &pkt,
-                                            )?;
-                                            let tp = encode_trans_packet(
-                                                TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
-                                                &reuse,
-                                            )?;
+                                        for packet in proxy.raw_packets(peer_logical_id, &file_meta)? {
+                                            let tp = packet?;
                                             self.write_payload(&tp).await?;
                                         }
                                     }
                                 }
                                 MISHARE_TAG_FILE_SEND_COMPLETE_RESPONSE => {
+                                    let response = MiShareFileSendCompleteResponse::decode(mishare_proto.body.as_slice())?;
+                                    if !complete_sent || response.request_id != 1 || response.task_id != transfer_id || cancel() { continue; }
                                     info!(%self.endpoint, "Phone sent FileSendCompleteResponse! MiShare BLE transfer complete");
                                     progress_cb(file_size, true);
                                     sleep(Duration::from_millis(250)).await;
@@ -568,22 +472,10 @@ impl MiShareGattSession {
                                 }
                                 MISHARE_TAG_FILE_SEND_CANCEL | MISHARE_TAG_FILE_SEND_ERROR => {
                                     if let Some(reply_bytes) =
-                                        control.handle(&ft_engine, business, None, || !cancel() && !p2p.stop.is_stopped())
+                                        control.handle(&ft_engine, business, None, || !cancel() && !stop.is_stopped())
                                     {
-                                        for pkt in encode_proxy_channel_business_packets(
-                                            server_channel_id,
-                                            &active_proxy_key,
-                                            &reply_bytes,
-                                        )? {
-                                            let reuse = encode_phys_reuse_payload_v2(
-                                                peer_logical_id,
-                                                false,
-                                                &pkt,
-                                            )?;
-                                            let tp = encode_trans_packet(
-                                                TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
-                                                &reuse,
-                                            )?;
+                                        for packet in proxy.business_packets(peer_logical_id, &reply_bytes)? {
+                                            let tp = packet?;
                                             let _ = self.write_payload(&tp).await;
                                         }
                                     }
@@ -591,22 +483,10 @@ impl MiShareGattSession {
                                 }
                                 _ => {
                                     if let Some(reply_bytes) =
-                                        control.handle(&ft_engine, business, None, || !cancel() && !p2p.stop.is_stopped())
+                                        control.handle(&ft_engine, business, None, || !cancel() && !stop.is_stopped())
                                     {
-                                        for pkt in encode_proxy_channel_business_packets(
-                                            server_channel_id,
-                                            &active_proxy_key,
-                                            &reply_bytes,
-                                        )? {
-                                            let reuse = encode_phys_reuse_payload_v2(
-                                                peer_logical_id,
-                                                false,
-                                                &pkt,
-                                            )?;
-                                            let tp = encode_trans_packet(
-                                                TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
-                                                &reuse,
-                                            )?;
+                                        for packet in proxy.business_packets(peer_logical_id, &reply_bytes)? {
+                                            let tp = packet?;
                                             self.write_payload(&tp).await?;
                                         }
                                     }
@@ -616,29 +496,10 @@ impl MiShareGattSession {
                     }
                 }
 
-                if let Ok(mc) = decode_miconnect_frame(payload) {
-                    if let Some(v0) = &mc.frame_v0 {
-                        if let Some(phys) = &v0.phys_conn_frame {
-                            if phys.frame_type == PhysConnFrameType::DisconnectRequest as i32 {
-                                return Err(interconnect_core::sdk::ble::GattPeerDisconnected.into());
-                            }
-                            if phys.frame_type == PhysConnFrameType::SyncDeviceInfoResponse as i32 && engine.on_physical_sync_response() {
-                                info!(%self.endpoint, open_mc_first, "Physical connection confirmed by phone for MiShare, sending logical SyncInfo");
-                                let (first_local_id, first_conn_id, first_svc, first_trust, first_req_inner) = if open_mc_first {
-                                    (1_u8, logi_conn_id_mc, &mc_service_name, 0x10, &mc_request_inner)
-                                } else {
-                                    (2_u8, logi_conn_id, &service_name, 0x30, &request_inner)
-                                };
-                                if let Ok(packet) = NetBusSessionEngine::encode_ble_logical_open(
-                                    first_local_id, first_conn_id, first_svc, first_trust, 15_000,
-                                    first_req_inner, d2d_keys, peer_key_index, local_cred,
-                                ) {
-                                    let _ = self.write_payload(&packet).await;
-                                }
-                            }
-                        }
+                if let Some(inbound) = link.control(payload)? {
+                        if let Some(packet) = inbound.opening { self.write_payload(packet).await?; }
                         let mishare_local_id: u32 = if open_mc_first { 2 } else { 1 };
-                        for logi in &v0.logi_conn_frames {
+                        for logi in &inbound.frames {
                             let is_mc_frame = crate::continuity::netbus::routes::is_ble_message_center_frame(
                                 logi, open_mc_first, logi_conn_id_mc, mishare_route_requested,
                             );
@@ -656,51 +517,22 @@ impl MiShareGattSession {
                                     if let Some(ref avail) = upg.server_available {
                                         if let Some(ref srv_cfg) = avail.server_config {
                                             if let Some(ref p2p_cfg) = srv_cfg.wifi_p2p_config {
-                                                if let Some(ref kcp_srv) = p2p_cfg.kcp_server {
-                                                    let remote_ip: std::net::IpAddr = kcp_srv
-                                                        .ip_addr
-                                                        .trim()
-                                                        .parse()
-                                                        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 49, 1)));
-                                                    let remote_port = kcp_srv.port as u16;
-                                                    let target_addr = std::net::SocketAddr::new(remote_ip, remote_port);
-                                                    info!(%self.endpoint, %target_addr, "Phone offered P2P Group Owner! Connecting Wi-Fi Direct and upgrading to KCP...");
-                                                    match crate::continuity::transport::p2p::connect_to_phone_p2p_group(p2p.policy.driver(), p2p_cfg, p2p.stop.clone()) {
-                                                        Ok(association) => {
-                                                            let guard = association.guard;
-                                                            info!(%self.endpoint, "Associated with phone P2P Group Owner! Streaming file over P2P KCP session...");
-                                                            let transfer_res = ft_engine.send_file_via_p2p_kcp_with_progress(
-                                                                target_addr,
-                                                                file_path,
-                                                                transfer_id,
-                                                                local_device_name,
-                                                                d2d_keys.cloned(),
-                                                                peer_key_index,
-                                                                local_cred.cloned(),
-                                                                identity.clone(),
-                                                                local_device_info.cloned(),
-                                                                &p2p.policy,
-                                                                &p2p.stop,
-                                                                |done, complete| progress_cb(done, complete),
-                                                            );
-                                                            drop(guard);
-                                                            match transfer_res {
-                                                                Ok(_) => {
-                                                                    info!(%self.endpoint, "Outbound MiShare file transfer completed over Wi-Fi P2P KCP!");
-                                                                    progress_cb(file_size, true);
-                                                                    return Ok("Wi-Fi 直连".to_string());
-                                                                }
-                                                                Err(e) => {
-                                                                    if cancel() || p2p.stop.is_stopped() || e.downcast_ref::<super::engine::MishareBusinessPhaseError>().is_some() {
-                                                                        return Err(e);
-                                                                    }
-                                                                    warn!(%self.endpoint, ?e, "P2P KCP transfer failed, falling back to BLE GATT streaming");
-                                                                }
-                                                            }
-                                                        }
-                                                        Err(e) => {
-                                                            warn!(%self.endpoint, ?e, "Failed to connect to phone P2P Group Owner; continuing with BLE GATT fallback");
-                                                        }
+                                                let result = ft_engine.send_file_via_p2p_kcp_with_progress(
+                                                    p2p_cfg, file_path, transfer_id, local_device_name,
+                                                    fallback_short_id, auth_state.active_keys.as_ref(),
+                                                    auth_state.completed_key().map(|_| auth_state.peer_key_index).or(peer_key_index),
+                                                    local_cred, identity.as_ref(),
+                                                    local_device_info, p2p, stop, cancel, &mut progress_cb,
+                                                );
+                                                match result {
+                                                    Ok(_) => {
+                                                        progress_cb(file_size, true);
+                                                        return Ok("Wi-Fi 直连".to_string());
+                                                    }
+                                                    Err(error) if cancel() || stop.is_stopped()
+                                                        || error.is::<super::engine::MishareBusinessPhaseError>() => return Err(error),
+                                                    Err(error) => {
+                                                        warn!(%error, "互传 P2P 尚未进入业务阶段，继续 BLE 传输");
                                                     }
                                                 }
                                             }
@@ -710,55 +542,8 @@ impl MiShareGattSession {
                                 match &inner.frame {
                                     Some(logi_conn_inner_frame::Frame::Response(resp)) => {
                                         if logi.remote_id == 1 && open_mc_first {
-                                            let ack_inner =
-                                                crate::continuity::netbus::routes::accepted_response_ack();
-                                            if let Ok(frame_bytes) = encode_protocol_miconnect_frame(
-                                                1,
-                                                mc_peer_logical_id,
-                                                logi_conn_id_mc,
-                                                &ack_inner,
-                                                auth_state.active_keys.as_ref(),
-                                            ) {
-                                                if let Ok(packet) = encode_trans_packet(
-                                                    TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
-                                                    &frame_bytes,
-                                                ) {
-                                                    let _ = self.write_payload(&packet).await;
-                                                }
-                                            }
-                                            if resp.status == 0 {
-                                                if let (Some(dev_info), Some(keys)) =
-                                                    (local_device_info, auth_state.active_keys.as_ref())
-                                                {
-                                                    if let Ok(req_body) =
-                                                        build_device_info_sync(dev_info.clone())
-                                                    {
-                                                        if let Ok(mod_payload) =
-                                                            encode_typed_module_payload(
-                                                                PayloadModule::Networking,
-                                                                &req_body,
-                                                            )
-                                                        {
-                                                            if let Ok(connected) =
-                                                                encode_connected_module_payload_v2(
-                                                                    mc_peer_logical_id,
-                                                                    &mod_payload,
-                                                                    keys,
-                                                                )
-                                                            {
-                                                                if let Ok(tp) = encode_trans_packet(
-                                                                    TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
-                                                                    &connected,
-                                                                ) {
-                                                                    let _ = self
-                                                                        .write_payload(&tp)
-                                                                        .await;
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
+                                            let info = local_device_info.filter(|_| resp.status == 0);
+                                            let _ = auth_state.acknowledge(self, (1, mc_peer_logical_id, logi_conn_id_mc), info).await;
                                         } else {
                                             if resp.status != 0 {
                                                 bail!(
@@ -766,108 +551,25 @@ impl MiShareGattSession {
                                                     resp.status
                                                 );
                                             }
-                                            let ack_inner =
-                                                crate::continuity::netbus::routes::accepted_response_ack();
-                                            if let Ok(frame_bytes) = encode_protocol_miconnect_frame(
-                                                2,
-                                                peer_logical_id,
-                                                logi_conn_id,
-                                                &ack_inner,
-                                                auth_state.active_keys.as_ref(),
-                                            ) {
-                                                if let Ok(packet) = encode_trans_packet(
-                                                    TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
-                                                    &frame_bytes,
-                                                ) {
-                                                    let _ = self.write_payload(&packet).await;
-                                                }
-                                            }
+                                            let _ = auth_state.acknowledge(self, (2, peer_logical_id, logi_conn_id), None).await;
                                         }
                                     }
-                                    Some(logi_conn_inner_frame::Frame::AuthHandshake(auth)) => {
-                                        if let Some(auth_reply) = auth_state.receive(&auth) {
-                                                let (route_local_id, route_peer_id, route_conn_id) = crate::continuity::netbus::ble_session::reply_route(&logi, is_mc_frame, mishare_local_id as u8);
-                                                if let Ok(frame_bytes) =
-                                                    encode_protocol_miconnect_frame(
-                                                        route_local_id,
-                                                        route_peer_id,
-                                                        route_conn_id,
-                                                        &auth_reply,
-                                                        None,
-                                                    )
-                                                {
-                                                    if let Ok(packet) = encode_trans_packet(
-                                                        TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
-                                                        &frame_bytes,
-                                                    ) {
-                                                        let _ = self.write_payload(&packet).await;
-                                                    }
-                                                }
-                                            }
-                                        if let Some(sk) = auth_state.completed_key() {
-                                                    let keys =
-                                                        DirectionalD2dKeys::from_shared_session_key(
-                                                            sk,
-                                                        );
-                                                    let (route_local_id, route_peer_id, route_conn_id) = crate::continuity::netbus::ble_session::reply_route(&logi, is_mc_frame, mishare_local_id as u8);
-                                                    let req_in = if open_mc_first && route_local_id == 1 {
-                                                        crate::continuity::netbus::ble_session::message_center_request(true)
-                                                    } else {
-                                                        request_inner_frame(LogiConnRequestFrame {
-                                                            further_confirm: true,
-                                                            service_name: service_name.clone(),
-                                                            private_data: channel
-                                                                .connection_private_data_for_app("com.miui.mishare.connectivity"),
-                                                            trust_level: 0x30,
-                                                            timeout: 15_000,
-                                                            request_conn_type: 2,
-                                                            field7_enabled: true,
-                                                            options: Vec::new(),
-                                                        })
-                                                    };
-                                                    if let Ok(frame_bytes) =
-                                                        encode_protocol_miconnect_frame(
-                                                            route_local_id,
-                                                            route_peer_id,
-                                                            route_conn_id,
-                                                            &req_in,
-                                                            Some(&keys),
-                                                        )
-                                                    {
-                                                        if let Ok(packet) = encode_trans_packet(
-                                                            TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
-                                                            &frame_bytes,
-                                                        ) {
-                                                            let _ =
-                                                                self.write_payload(&packet).await;
-                                                        }
-                                                    }
-                                                    auth_state.active_keys = Some(keys);
-                                                }
-                                    }
-                                    Some(logi_conn_inner_frame::Frame::SyncInfo(sync_info)) => {
-                                        if sync_info.device_key == 0 {
-                                            if let Some(auth_frame) = auth_state.start_from_sync(true) {
-                                                        let (route_local_id, route_peer_id, route_conn_id) = crate::continuity::netbus::ble_session::reply_route(&logi, is_mc_frame, mishare_local_id as u8);
-                                                        if let Ok(frame_bytes) =
-                                                            encode_protocol_miconnect_frame(
-                                                                route_local_id,
-                                                                route_peer_id,
-                                                                route_conn_id,
-                                                                &auth_frame,
-                                                                None,
-                                                            )
-                                                        {
-                                                            if let Ok(packet) = encode_trans_packet(
-                                                                TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
-                                                                &frame_bytes,
-                                                            ) {
-                                                                let _ = self
-                                                                    .write_payload(&packet)
-                                                                    .await;
-                                                            }
-                                                        }
-                                                    }
+                                    Some(frame @ (logi_conn_inner_frame::Frame::AuthHandshake(_) | logi_conn_inner_frame::Frame::SyncInfo(_))) => {
+                                        let route = crate::continuity::netbus::ble_session::reply_route(logi, is_mc_frame, mishare_local_id as u8);
+                                        if let Some(packet) = auth_state.handshake_reply(frame, route, true) {
+                                            self.write_payload(&packet).await?;
+                                        }
+                                        if auth_state.pending_open_key().is_some() {
+                                            let request = if open_mc_first && route.0 == 1 {
+                                                crate::continuity::netbus::ble_session::message_center_request(true)
+                                            } else {
+                                                request_inner_frame(business_request(
+                                                    true, service_name.clone(),
+                                                    channel.connection_private_data_for_app("com.miui.mishare.connectivity"),
+                                                    0x30, 15_000, 2,
+                                                ))
+                                            };
+                                            auth_state.open_authenticated(self, route, &request).await?;
                                         }
                                     }
                                     Some(logi_conn_inner_frame::Frame::Disconnect(disc)) => {
@@ -882,7 +584,6 @@ impl MiShareGattSession {
                                 }
                             }
                         }
-                    }
                 }
             }
             bail!("MiShare BLE GATT channel closed before transfer completed")

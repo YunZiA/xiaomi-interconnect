@@ -1,20 +1,20 @@
+use crate::gpui_app::components::tokens::{
+    FONT_BODY_COMPACT, FONT_BODY_SM, FONT_CAPTION_COMPACT, FONT_LG, FONT_MD, RADIUS_CARD_SM,
+};
 use gpui::{
-    Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, div, img, prelude::*, px, svg, transparent_black,
+    div, img, prelude::*, px, svg, transparent_black, Context, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, StatefulInteractiveElement, Styled,
 };
 
-use crate::gpui_app::assets::{app_icon, avatar_image_sized, sidebar_icon};
+use crate::gpui_app::assets::{app_icon, avatar_image_sized};
 use crate::gpui_app::components::{
-    HEADER_HEIGHT_PX, SIDEBAR_WIDTH_PX, WindowDragExt, ui_icon_button, ui_window_controls,
+    ui_icon_button, ui_window_controls, WindowDragExt, HEADER_HEIGHT_PX, SIDEBAR_WIDTH_PX,
 };
 use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::workspace::{ControlTab, InterconnectWorkspace, SidebarNavItem};
 
 impl InterconnectWorkspace {
-    /// 左侧主导航栏（`196px` 宽，无边框轻底色层次）：
-    /// - 顶部 `44px` 拖拽标题栏（应用图标 + `小米互联`）
-    /// - 中部圆角导航项列表（本地互联与云服务分组）
-    /// - 底部账号状态栏
+    /// 顶部品牌区用于拖动窗口，底部账号入口不随导航项移动。
     pub(crate) fn render_sidebar_pane(
         &self,
         palette: ThemePalette,
@@ -25,12 +25,17 @@ impl InterconnectWorkspace {
 
         div()
             .id("left-sidebar-pane")
+            .debug_selector(|| "workspace-sidebar".into())
             .relative()
             .w(px(SIDEBAR_WIDTH_PX))
             .flex_shrink_0()
             .h_full()
-            .bg(palette.bg_sidebar)
-            .pb_2()
+            .bg(if palette.is_dark {
+                palette.bg_sidebar
+            } else {
+                palette.elevated_bg
+            })
+            .pb(px(12.0))
             .flex()
             .flex_col()
             .justify_between()
@@ -46,22 +51,21 @@ impl InterconnectWorkspace {
                         div()
                             .id("left-sidebar-header-bar")
                             .w_full()
-                            .h(px(HEADER_HEIGHT_PX))
+                            .h(px(54.0))
                             .px_4()
                             .flex()
                             .items_center()
-                            .gap_2p5()
+                            .gap_2()
                             .window_drag_area()
                             .child(
                                 img(app_icon())
-                                    .w(px(20.0))
-                                    .h(px(20.0))
+                                    .size(px(27.0))
                                     .flex_shrink_0()
                                     .object_fit(gpui::ObjectFit::Contain),
                             )
                             .child(
                                 div()
-                                    .text_size(px(14.0))
+                                    .text_size(px(FONT_MD))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(title_col)
                                     .child("小米互联"),
@@ -71,10 +75,10 @@ impl InterconnectWorkspace {
                         div()
                             .w_full()
                             .pt_1()
-                            .px_2p5()
+                            .px(px(12.0))
                             .flex()
                             .flex_col()
-                            .gap_0p5()
+                            .gap_1()
                             .child(self.render_sidebar_item_row(
                                 "sb-interconnect",
                                 SidebarNavItem::FindDevice,
@@ -108,10 +112,10 @@ impl InterconnectWorkspace {
                             .child(
                                 div()
                                     .w_full()
-                                    .pt_3()
-                                    .pb_0p5()
+                                    .pt_4()
+                                    .pb_1()
                                     .px_2p5()
-                                    .text_size(px(11.5))
+                                    .text_size(px(FONT_CAPTION_COMPACT))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(palette.text_muted)
                                     .child("云服务"),
@@ -188,22 +192,30 @@ impl InterconnectWorkspace {
         } else {
             palette.sidebar_item_fg
         };
-        // 与同组 PNG 导航图标（*_muted / *_dark）保持完全一致的四态语义色。
-        let icon_col = if selected {
-            palette.sidebar_item_active_fg
+        let path = item.icon_path(selected);
+        let icon = if path.ends_with(".svg") {
+            svg()
+                .path(path)
+                .size(px(18.0))
+                .text_color(if selected {
+                    text_col
+                } else {
+                    palette.sidebar_item_icon_fg
+                })
+                .into_any_element()
         } else {
-            palette.sidebar_item_icon_fg
+            img(path)
+                .size(px(18.0))
+                .object_fit(gpui::ObjectFit::Contain)
+                .into_any_element()
         };
-        let icon_size = px(17.0);
-        let icon_path = sidebar_icon(item.icon_filename(selected, palette.is_dark));
-        let online_count = self.snapshot(cx).connected_device_count;
 
         div()
             .id(id)
             .w_full()
-            .h(px(34.0))
+            .h(px(36.0))
             .px_2p5()
-            .rounded(px(8.0))
+            .rounded(px(RADIUS_CARD_SM))
             .bg(if selected {
                 active_bg
             } else {
@@ -226,29 +238,16 @@ impl InterconnectWorkspace {
                     .gap_2p5()
                     .child(
                         div()
-                            .w(px(20.0))
-                            .h(px(20.0))
+                            .size(px(20.0))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(if let Some(svg_path) = item.svg_icon_path() {
-                                svg()
-                                    .path(svg_path)
-                                    .size(icon_size)
-                                    .text_color(icon_col)
-                                    .into_any_element()
-                            } else {
-                                img(icon_path)
-                                    .w(icon_size)
-                                    .h(icon_size)
-                                    .object_fit(gpui::ObjectFit::Contain)
-                                    .into_any_element()
-                            }),
+                            .child(icon),
                     )
                     .child(
                         div()
-                            .text_size(px(13.5))
+                            .text_size(px(FONT_BODY_COMPACT))
                             .font_weight(if selected {
                                 gpui::FontWeight::SEMIBOLD
                             } else {
@@ -259,19 +258,6 @@ impl InterconnectWorkspace {
                     ),
             )
             .when(
-                item == SidebarNavItem::FindDevice && online_count > 0,
-                |el| {
-                    el.child(
-                        div()
-                            .pr_0p5()
-                            .text_size(px(11.5))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(palette.text_muted)
-                            .child(format!("{online_count}")),
-                    )
-                },
-            )
-            .when(
                 item == SidebarNavItem::Notifications
                     && !self.snapshot(cx).notifications.is_empty(),
                 |el| {
@@ -279,7 +265,7 @@ impl InterconnectWorkspace {
                     el.child(
                         div()
                             .pr_0p5()
-                            .text_size(px(11.5))
+                            .text_size(px(FONT_CAPTION_COMPACT))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(palette.text_muted)
                             .child(format!("{n_count}")),
@@ -294,13 +280,13 @@ impl InterconnectWorkspace {
         scale_factor: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let logged_in = self.snapshot(cx).logged_in;
-        let display_name = if !logged_in {
+        let snapshot = self.snapshot(cx);
+        let display_name = if !snapshot.logged_in {
             "未登录账号".to_owned()
-        } else if !self.snapshot(cx).account_nickname.is_empty() {
-            self.snapshot(cx).account_nickname.clone()
-        } else if !self.snapshot(cx).account_user_id.is_empty() {
-            self.snapshot(cx).account_user_id.clone()
+        } else if !snapshot.account_nickname.is_empty() {
+            snapshot.account_nickname.clone()
+        } else if !snapshot.account_user_id.is_empty() {
+            snapshot.account_user_id.clone()
         } else {
             "小米账号".to_owned()
         };
@@ -309,11 +295,12 @@ impl InterconnectWorkspace {
 
         div()
             .id("sidebar-account-footer")
+            .debug_selector(|| "sidebar-account-footer".into())
             .w_full()
             .flex_shrink_0()
             .px_2p5()
             .py_1p5()
-            .rounded(px(8.0))
+            .rounded(px(RADIUS_CARD_SM))
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -331,24 +318,22 @@ impl InterconnectWorkspace {
             }))
             .flex()
             .items_center()
-            .gap_2p5()
+            .gap_2()
             .child(
-                if let Some(ref avatar_path) = self.snapshot(cx).account_avatar_path {
-                    avatar_image_sized(avatar_path, 28.0, scale_factor).into_any_element()
+                if let Some(ref avatar_path) = snapshot.account_avatar_path {
+                    avatar_image_sized(avatar_path, 25.0, scale_factor).into_any_element()
                 } else {
                     div()
-                        .w(px(28.0))
-                        .h(px(28.0))
+                        .size(px(25.0))
                         .flex_shrink_0()
                         .rounded_full()
                         .bg(palette.avatar_placeholder_bg)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(12.0))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(gpui::white())
-                        .child(display_name.chars().next().unwrap_or('米').to_string())
+                        .child(
+                            svg()
+                                .path("icons/account.svg")
+                                .size_full()
+                                .text_color(gpui::white()),
+                        )
                         .into_any_element()
                 },
             )
@@ -357,17 +342,17 @@ impl InterconnectWorkspace {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(13.0))
+                    .text_size(px(FONT_BODY_SM))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(palette.sidebar_title)
                     .child(display_name),
             )
             .child(
                 svg()
-                    .path("icons/chevron_right.svg")
-                    .size(px(13.5))
+                    .path("icons/settings.svg")
+                    .size(px(17.0))
                     .flex_shrink_0()
-                    .text_color(palette.text_muted),
+                    .text_color(palette.text_secondary),
             )
     }
 
@@ -416,7 +401,7 @@ impl InterconnectWorkspace {
                         div()
                             .max_w(px(360.0))
                             .truncate()
-                            .text_size(px(14.5))
+                            .text_size(px(FONT_LG))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(palette.text_primary)
                             .child(title),

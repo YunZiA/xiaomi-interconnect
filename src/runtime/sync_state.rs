@@ -37,7 +37,6 @@ pub enum SyncState {
 
 pub struct MilinkClient {
     state: Mutex<SyncState>,
-    account_ready: Mutex<bool>,
 }
 
 impl MilinkClient {
@@ -46,7 +45,6 @@ impl MilinkClient {
             state: Mutex::new(SyncState::DiscoveryOnly {
                 observed_devices: 0,
             }),
-            account_ready: Mutex::new(false),
         }
     }
 
@@ -56,7 +54,6 @@ impl MilinkClient {
 
     /// 仅标记小米账号登录前置条件已满足；service token 并非 Lyra 设备证书，也不代表对端信任。
     pub fn mark_account_ready(&self) {
-        *self.account_ready.lock().unwrap() = true;
         let mut state = self.state.lock().unwrap();
         let observed_devices = observed_device_count(&state);
         *state = SyncState::AwaitingTrustedIdentity {
@@ -69,13 +66,12 @@ impl MilinkClient {
 
     /// 注销后清除所有依赖账号的就绪状态；被动发现仍可继续，但旧账号已不再具备任何可用身份或已认证传输通道。
     pub fn mark_logged_out(&self) {
-        *self.account_ready.lock().unwrap() = false;
-        let observed_devices = observed_device_count(&self.state());
-        *self.state.lock().unwrap() = SyncState::DiscoveryOnly { observed_devices };
+        let mut state = self.state.lock().unwrap();
+        let observed_devices = observed_device_count(&state);
+        *state = SyncState::DiscoveryOnly { observed_devices };
     }
 
     pub fn mark_identity_bootstrapping(&self, stage: BootstrapStage) {
-        *self.account_ready.lock().unwrap() = true;
         let mut state = self.state.lock().unwrap();
         let observed_devices = observed_device_count(&state);
         *state = SyncState::IdentityBootstrapping {
@@ -86,7 +82,6 @@ impl MilinkClient {
     }
 
     pub fn mark_identity_ready(&self) {
-        *self.account_ready.lock().unwrap() = true;
         let mut state = self.state.lock().unwrap();
         if matches!(*state, SyncState::MessageCenterReady { .. }) {
             return;
@@ -101,7 +96,6 @@ impl MilinkClient {
     }
 
     pub fn mark_identity_failed(&self, reason: impl Into<String>) {
-        *self.account_ready.lock().unwrap() = true;
         let mut state = self.state.lock().unwrap();
         let observed_devices = observed_device_count(&state);
         *state = SyncState::Failed {
@@ -111,21 +105,19 @@ impl MilinkClient {
     }
 
     pub fn mark_message_center_ready(&self, trusted_devices: usize) {
-        *self.account_ready.lock().unwrap() = true;
         *self.state.lock().unwrap() = SyncState::MessageCenterReady {
             trusted_devices: trusted_devices.max(1),
         };
     }
 
     pub fn mark_transport_disconnected(&self) {
-        let account_ready = *self.account_ready.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         if !matches!(*state, SyncState::MessageCenterReady { .. }) {
             return;
         }
         *state = SyncState::AwaitingTrustedIdentity {
             observed_devices: 0,
-            account_ready,
+            account_ready: true,
             identity_enrolled: true,
             reason: "Xiaomi identity is ready; waiting for the phone to reconnect to MessageCenter"
                 .into(),

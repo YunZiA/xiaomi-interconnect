@@ -14,6 +14,10 @@ case "$TARGET" in
     *-linux-*)
         cargo check --locked -p interconnect-driver-linux --all-targets --target "$TARGET"
         cargo test --locked -p interconnect-driver-linux --target "$TARGET"
+        cargo check --locked -p interconnect-driver-linux --no-default-features --features zbus-backend --all-targets --target "$TARGET"
+        cargo test --locked -p interconnect-driver-linux --no-default-features --features zbus-backend --target "$TARGET"
+        cargo check --locked -p interconnect-driver-linux --all-features --all-targets --target "$TARGET"
+        cargo test --locked -p interconnect-driver-linux --all-features --target "$TARGET"
         ;;
     *-windows-*)
         cargo check --locked -p interconnect-driver-windows --all-targets --target "$TARGET"

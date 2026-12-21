@@ -186,7 +186,7 @@ impl DeviceIdentity {
         self.validate()?;
         let leaf = self.leaf_certificate_der()?;
         let issuer = self.level2_certificate_der()?;
-        let verified = super::x509::verify_xiaomi_leaf_at(&leaf, &issuer, chrono::Utc::now().timestamp())
+        let verified = super::x509::verify_xiaomi_leaf_at(&leaf, &issuer, crate::util::clock::unix_seconds())
             .context("验证本机小米互联证书")?;
         anyhow::ensure!(verified.subject == self.certificate_subject()?,
             "本机叶证书主体与身份材料不一致");
@@ -536,21 +536,21 @@ fn pem(label: &str, der: &[u8]) -> String {
     output
 }
 
-#[cfg(test)]
-pub(crate) mod local_test_identity {
+#[cfg(any(test, feature = "test-support"))]
+pub mod local_test_identity {
     //! 本地协议测试专用证书材料，不访问系统凭据、真实设备或在线签发服务。
     //! 所有叶证书由本测试临时生成的独立根签发，不能用于实际互联身份。
 
     use super::*;
-    use crate::identity::profile::{LinuxDeviceProfile, LinuxHardwareDescriptor};
+    use crate::identity::profile::{LinuxDeviceProfile, HardwareDescriptor};
 
-    pub(crate) struct TestAuthority {
+    pub struct TestAuthority {
         key: SigningKey,
         certificate: String,
     }
 
     impl TestAuthority {
-        pub(crate) fn new() -> Self {
+        pub fn new() -> Self {
             let key = <SigningKey as p256::elliptic_curve::Generate>::generate_from_rng(&mut rand::rng());
             let certificate = certificate(
                 "interconnect-local-test-authority",
@@ -562,8 +562,8 @@ pub(crate) mod local_test_identity {
             Self { key, certificate }
         }
 
-        pub(crate) fn identity(&self, account: &str) -> (LinuxDeviceProfile, DeviceIdentity) {
-            let profile = LinuxDeviceProfile::create(&LinuxHardwareDescriptor::from([
+        pub fn identity(&self, account: &str) -> (LinuxDeviceProfile, DeviceIdentity) {
+            let profile = LinuxDeviceProfile::create(&HardwareDescriptor::from([
                 "fixture-hardware".into(), "fixture-brand".into(), "fixture-product".into(), "fixture-model".into(),
             ])).unwrap();
             let mut identity = DeviceIdentity::generate_pc(account, &profile.device_id_hash_base64()).unwrap();
@@ -592,7 +592,7 @@ pub(crate) mod local_test_identity {
         ]);
         let mut key_bits = vec![0];
         key_bits.extend_from_slice(public_key);
-        let now = chrono::Utc::now();
+        let now = chrono::DateTime::from_timestamp(crate::util::clock::unix_seconds(), 0).unwrap();
         let earliest = (now - chrono::Duration::days(1)).format("%Y%m%d%H%M%SZ").to_string();
         let latest = (now + chrono::Duration::days(1)).format("%Y%m%d%H%M%SZ").to_string();
         let tbs = der_sequence(&[

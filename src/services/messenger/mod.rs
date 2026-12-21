@@ -174,15 +174,6 @@ pub trait CategoryHandler: Send + Sync {
     fn on_request(&self, from_device: &str, content: &[u8]) -> (i32, Vec<u8>);
 }
 
-/// 入站报文未直接触发回调或作为响应匹配的内部事件记录。
-#[derive(Debug)]
-pub enum InboundEvent {
-    /// 与本端发出的请求关联成功的 `RESPONSE` 报文。
-    Response,
-    /// 未匹配到已注册 category 处理器的报文。
-    Unhandled,
-}
-
 /// 实现 `InterconnectService` 的 `CrossDeviceMessenger` 分类路由器。
 ///
 /// Android 端由调用方通过 `CrossDeviceMessageManager(serviceName, ...)` 指定服务名；
@@ -195,7 +186,6 @@ pub struct MessengerService {
     pending_requests: Mutex<HashMap<i32, String>>,
     outbound: Mutex<std::collections::VecDeque<Vec<u8>>>,
     outbound_by_peer: Mutex<HashMap<String, std::collections::VecDeque<Vec<u8>>>>,
-    inbound: Mutex<std::collections::VecDeque<InboundEvent>>,
 }
 
 impl Default for MessengerService {
@@ -222,7 +212,6 @@ impl MessengerService {
             pending_requests: Mutex::new(HashMap::new()),
             outbound: Default::default(),
             outbound_by_peer: Default::default(),
-            inbound: Mutex::new(std::collections::VecDeque::new()),
         }
     }
 
@@ -302,10 +291,6 @@ impl MessengerService {
                     Some(h) => h.on_message(&packet.from_device, &packet.content),
                     None => {
                         warn!(category = %packet.category, "no client to handle message");
-                        self.inbound
-                            .lock()
-                            .unwrap()
-                            .push_back(InboundEvent::Unhandled);
                     }
                 }
             }
@@ -337,10 +322,6 @@ impl MessengerService {
                     }
                     None => {
                         warn!(category = %packet.category, "no client to handle request");
-                        self.inbound
-                            .lock()
-                            .unwrap()
-                            .push_back(InboundEvent::Unhandled);
                     }
                 }
             }
@@ -351,21 +332,12 @@ impl MessengerService {
                     .unwrap()
                     .remove(&packet.seq_id)
                     .is_some();
-                if known {
-                    self.inbound
-                        .lock()
-                        .unwrap()
-                        .push_back(InboundEvent::Response);
-                } else {
+                if !known {
                     warn!(
                         seq = packet.seq_id,
                         category = %packet.category,
                         "response handler not found for request"
                     );
-                    self.inbound
-                        .lock()
-                        .unwrap()
-                        .push_back(InboundEvent::Unhandled);
                 }
             }
             _ => {}

@@ -1,20 +1,11 @@
 //! 可靠加密 Channel 数据流。不拥有本地文件路径、用户确认或业务记录。
 
 use super::*;
-use crate::{driver_api::StopToken, sdk::ChannelSender};
+use crate::{driver_api::StopToken, netbus::session_registry::ChannelSender};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[derive(Debug)]
-pub struct ChannelStreamCancelled;
-
-impl std::fmt::Display for ChannelStreamCancelled {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Channel file stream cancelled")
-    }
-}
-
-impl std::error::Error for ChannelStreamCancelled {}
+pub use crate::domain::failure::ChannelStreamCancelled;
 
 pub struct EncryptedChannelStream<'a> {
     session: &'a mut XiaomiKcpSession,

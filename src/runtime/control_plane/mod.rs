@@ -6,15 +6,25 @@ mod mirror_api;
 mod mishare_api;
 pub(crate) mod snapshot;
 
+use super::Runtime;
 use super::safe_error_chain;
 use super::sync_lock::MutexExt;
-use super::Runtime;
-use crate::service_api::failure as service_api_failure;
-use crate::service_api::success as service_api_success;
 use crate::service_api::Request as ServiceApiRequest;
 use crate::service_api::Response as ServiceApiResponse;
 use crate::service_api::VERSION as SERVICE_API_VERSION;
+use crate::service_api::failure as service_api_failure;
+use crate::service_api::success as service_api_success;
 use std::sync::Arc;
+
+fn command_response<T>(
+    result: Result<T, super::ui_commands::CommandError>,
+    serialize: impl FnOnce(T) -> serde_json::Value,
+) -> ServiceApiResponse {
+    match result {
+        Ok(value) => service_api_success(serialize(value)),
+        Err(error) => service_api_failure(error.code, error.message),
+    }
+}
 
 impl Runtime {
     pub(crate) fn dispatch_service_api(self: &Arc<Self>, input: &str) -> ServiceApiResponse {
@@ -139,12 +149,6 @@ impl Runtime {
                 }))
             }
             "ringfind.start" => {
-                if !self.cross_device_flow_enabled() {
-                    return service_api_failure(
-                        "cross_device_flow_disabled",
-                        "跨设备流转总开关已关闭，请先在「设置 → 设备互联」中开启",
-                    );
-                }
                 let user = request
                     .params
                     .get("user_name")
@@ -160,16 +164,10 @@ impl Runtime {
                     .get("device_id")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                let status = if !target_device_id.is_empty() {
-                    let handle = self.plugin_host.ringfind.impl_handle();
-                    let st = handle.set_remote_ringing(true);
-                    self.send_xiaomi_ringfind(target_device_id, true);
-                    self.schedule_ringfind_timeout();
-                    st
-                } else {
-                    self.plugin_host.ringfind.impl_handle().start_ring(user, device)
-                };
-                service_api_success(serde_json::json!({ "status": status }))
+                command_response(
+                    self.start_ringfind(user, device, target_device_id),
+                    |status| serde_json::json!({ "status": status }),
+                )
             }
             "ringfind.stop" => {
                 let target_device_id = request
@@ -177,13 +175,12 @@ impl Runtime {
                     .get("device_id")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                self.cancel_ringfind_timeout();
-                self.send_xiaomi_ringfind(target_device_id, false);
-                let status = self.plugin_host.ringfind.impl_handle().stop_ring();
+                let status = self.stop_ringfind(target_device_id);
                 service_api_success(serde_json::json!({ "status": status }))
             }
             "ringfind.status" => service_api_success(serde_json::json!({
                 "status": self.plugin_host.ringfind.impl_handle().status(),
+                "remote_operations": self.plugin_host.ringfind.impl_handle().remote_snapshots(),
             })),
             "deviceprofile.get" => {
                 let device_id = request
@@ -191,28 +188,32 @@ impl Runtime {
                     .get("device_id")
                     .and_then(serde_json::Value::as_str);
                 match device_id {
-                    Some(device_id) => match self.plugin_host.deviceprofile.remote_device_info(device_id) {
-                        Some(info) => service_api_success(serde_json::json!({
-                            "device_id": info.dev_id,
-                            "battery": info.battery,
-                            "charging_state": info.charging_state,
-                            "charging": info.is_charging(),
-                            "update_time": info.update_time,
-                        })),
-                        None => service_api_failure("not_found", "No profile for that device"),
-                    },
+                    Some(device_id) => {
+                        match self.plugin_host.deviceprofile.remote_device_info(device_id) {
+                            Some(info) => service_api_success(serde_json::json!({
+                                "device_id": info.dev_id,
+                                "battery": info.battery,
+                                "charging_state": info.charging_state,
+                                "charging": info.is_charging(),
+                                "update_time": info.update_time,
+                            })),
+                            None => service_api_failure("not_found", "No profile for that device"),
+                        }
+                    }
                     None => {
                         let devices: Vec<serde_json::Value> = self
                             .plugin_host
                             .deviceprofile
                             .remote_devices()
                             .into_iter()
-                            .map(|info| serde_json::json!({
-                                "device_id": info.dev_id,
-                                "battery": info.battery,
-                                "charging_state": info.charging_state,
-                                "update_time": info.update_time,
-                            }))
+                            .map(|info| {
+                                serde_json::json!({
+                                    "device_id": info.dev_id,
+                                    "battery": info.battery,
+                                    "charging_state": info.charging_state,
+                                    "update_time": info.update_time,
+                                })
+                            })
                             .collect();
                         service_api_success(serde_json::json!({
                             "initial_sync": self.plugin_host.deviceprofile.initial_sync_done(),
@@ -222,7 +223,11 @@ impl Runtime {
                 }
             }
             "messenger.send" => {
-                let Some(category) = request.params.get("category").and_then(serde_json::Value::as_str) else {
+                let Some(category) = request
+                    .params
+                    .get("category")
+                    .and_then(serde_json::Value::as_str)
+                else {
                     return service_api_failure("invalid_params", "category is required");
                 };
                 let content = request
@@ -230,10 +235,21 @@ impl Runtime {
                     .get("content")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                let target = request.params.get("device_id").and_then(serde_json::Value::as_str).filter(|id| !id.is_empty());
+                let target = request
+                    .params
+                    .get("device_id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| !id.is_empty());
                 let result = match target {
-                    Some(peer) => self.plugin_host.messenger.send_message_for(peer, category, content.as_bytes()),
-                    None => self.plugin_host.messenger.send_message(category, content.as_bytes()),
+                    Some(peer) => self.plugin_host.messenger.send_message_for(
+                        peer,
+                        category,
+                        content.as_bytes(),
+                    ),
+                    None => self
+                        .plugin_host
+                        .messenger
+                        .send_message(category, content.as_bytes()),
                 };
                 match result {
                     Ok(()) => {
@@ -247,18 +263,44 @@ impl Runtime {
                 }
             }
             "handoff.report" => {
-                let session_id = request.params.get("session_id").and_then(serde_json::Value::as_i64).unwrap_or(0) as i32;
-                let task_id = request.params.get("task_id").and_then(serde_json::Value::as_i64).unwrap_or(0) as i32;
-                let code = request.params.get("code").and_then(serde_json::Value::as_i64).unwrap_or(0) as i32;
+                let session_id = request
+                    .params
+                    .get("session_id")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0) as i32;
+                let task_id = request
+                    .params
+                    .get("task_id")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0) as i32;
+                let code = request
+                    .params
+                    .get("code")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0) as i32;
                 let msg = request
                     .params
                     .get("message")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                if let Some(peer) = request.params.get("device_id").and_then(serde_json::Value::as_str).filter(|id| !id.is_empty()) {
-                    self.plugin_host.handoff.report_result_for(peer, session_id, task_id, code, msg);
-                } else if !self.plugin_host.handoff.report_result(session_id, task_id, code, msg) {
-                    return service_api_failure("invalid_params", "无法唯一确定接续任务的对端，请提供 device_id");
+                if let Some(peer) = request
+                    .params
+                    .get("device_id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    self.plugin_host
+                        .handoff
+                        .report_result_for(peer, session_id, task_id, code, msg);
+                } else if !self
+                    .plugin_host
+                    .handoff
+                    .report_result(session_id, task_id, code, msg)
+                {
+                    return service_api_failure(
+                        "invalid_params",
+                        "无法唯一确定接续任务的对端，请提供 device_id",
+                    );
                 }
                 let (delivered, _) = self.plugin_host.flush_outbound();
                 service_api_success(serde_json::json!({
@@ -267,17 +309,44 @@ impl Runtime {
                 }))
             }
             "kv.put" => {
-                let service_id = request.params.get("service_id").and_then(serde_json::Value::as_str).unwrap_or("kv");
-                let peers = self.plugin_host.session_handle().active_peers();
-                let default_device = if let [peer] = peers.as_slice() { peer.to_string() } else { String::new() };
-                let device = request.params.get("device_id").and_then(serde_json::Value::as_str).unwrap_or(&default_device);
-                let Some(key) = request.params.get("key").and_then(serde_json::Value::as_str) else {
+                let service_id = request
+                    .params
+                    .get("service_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("kv");
+                let peers = self
+                    .engine
+                    .routing_handle()
+                    .map(|routes| routes.active_peers())
+                    .unwrap_or_default();
+                let default_device = if let [peer] = peers.as_slice() {
+                    peer.to_string()
+                } else {
+                    String::new()
+                };
+                let device = request
+                    .params
+                    .get("device_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&default_device);
+                let Some(key) = request
+                    .params
+                    .get("key")
+                    .and_then(serde_json::Value::as_str)
+                else {
                     return service_api_failure("invalid_params", "key is required");
                 };
-                let value = request.params.get("value").and_then(serde_json::Value::as_str).unwrap_or("");
-                self.plugin_host
-                    .kv_sync
-                    .put_and_push(service_id, device, key, value.as_bytes().to_vec());
+                let value = request
+                    .params
+                    .get("value")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                self.plugin_host.kv_sync.put_and_push(
+                    service_id,
+                    device,
+                    key,
+                    value.as_bytes().to_vec(),
+                );
                 let (delivered, _) = self.plugin_host.flush_outbound();
                 service_api_success(serde_json::json!({
                     "stored": true,
@@ -285,11 +354,27 @@ impl Runtime {
                 }))
             }
             "kv.get" => {
-                let service_id = request.params.get("service_id").and_then(serde_json::Value::as_str).unwrap_or("kv");
-                let requested = request.params.get("device_id").and_then(serde_json::Value::as_str).unwrap_or("");
+                let service_id = request
+                    .params
+                    .get("service_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("kv");
+                let requested = request
+                    .params
+                    .get("device_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
                 let local_device = self.plugin_host.kv_sync.local_device_id();
-                let device = if requested.is_empty() { local_device } else { requested };
-                let Some(key) = request.params.get("key").and_then(serde_json::Value::as_str) else {
+                let device = if requested.is_empty() {
+                    local_device
+                } else {
+                    requested
+                };
+                let Some(key) = request
+                    .params
+                    .get("key")
+                    .and_then(serde_json::Value::as_str)
+                else {
                     return service_api_failure("invalid_params", "key is required");
                 };
                 let store = self.plugin_host.kv_sync.store();
@@ -343,7 +428,7 @@ impl Runtime {
         service_api_failure(code, message)
     }
 
-    /// 进程内零字符串序列化派发入口（供 GPUI 前端与内部回调直接调用）。
+    /// 兼容仍使用版本化控制面契约的内部回调与回归测试。
     pub(crate) fn dispatch_daemon_value(
         self: &Arc<Self>,
         method: &str,
@@ -397,6 +482,7 @@ impl Runtime {
                 "clipboard.send_text"
                     | "clipboard.send_file"
                     | "clipboard.send_files"
+                    | "clipboard.set_screen_locked"
                     | "runtime.shutdown"
             )
         {
@@ -412,7 +498,7 @@ impl Runtime {
 
         match request.method.as_str() {
             "runtime.last_error" => service_api_success(serde_json::json!({
-                "message": self.last_error.lock_or_recover().clone().unwrap_or_default(),
+                "message": crate::host::lock_policy::reset_cache(&self.last_error, "运行时诊断").clone().unwrap_or_default(),
             })),
             "runtime.info" => service_api_success(serde_json::json!({
                 "device_name": self.device_name(),

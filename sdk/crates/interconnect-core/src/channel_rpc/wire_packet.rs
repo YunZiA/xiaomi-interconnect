@@ -332,9 +332,18 @@ pub struct ReceivedFileMetadata {
     pub content_type: String,
 }
 
-/// 严格解析固定 TLV 树，避免把普通字节包误判为文件流。
-pub fn parse_packet_file_metadata(bytes: &[u8]) -> anyhow::Result<ReceivedFileMetadata> {
-    if bytes.len() < 100 || bytes.len() > 100 + 255 + 1024 {
+/// 固定 TLV 元数据字段。长度哨兵、字符串编码与关联标签语义由具体业务决定。
+pub struct FilePacketFields<'a> {
+    pub packet_id: u32,
+    pub raw_content_len: u64,
+    pub content_type: &'a [u8],
+    pub file_name: &'a [u8],
+    pub tag: &'a [u8],
+}
+
+/// 严格校验公共文件元数据 TLV 树、加密标记及字段边界，不放宽任何业务流长度限制。
+pub fn decode_file_packet_fields(bytes: &[u8], max_tag_len: usize) -> anyhow::Result<FilePacketFields<'_>> {
+    if bytes.len() < 80 || bytes.len() > (100usize + 255 + 1024).saturating_add(max_tag_len) {
         bail!("invalid Xiaomi Channel Packet::FromFile length");
     }
     let root_len = usize::try_from(u32::from_be_bytes(bytes[4..8].try_into().unwrap()))?;
@@ -383,19 +392,33 @@ pub fn parse_packet_file_metadata(bytes: &[u8]) -> anyhow::Result<ReceivedFileMe
         bail!("invalid Xiaomi Channel file fields length");
     }
 
-    let content_len = usize::try_from(parse_tlv_u64(bytes, &mut offset, 0)?)?;
+    let raw_content_len = parse_tlv_u64(bytes, &mut offset, 0)?;
+    let content_type = parse_tlv_bytes(bytes, &mut offset, 1, 255)?;
+    let file_name = parse_tlv_bytes(bytes, &mut offset, 2, 1024)?;
+    let tag = parse_tlv_bytes(bytes, &mut offset, 3, max_tag_len)?;
+    if offset != bytes.len() {
+        bail!("invalid Xiaomi Channel trailing file metadata");
+    }
+    Ok(FilePacketFields { packet_id, raw_content_len, content_type, file_name, tag })
+}
+
+/// 普通 Channel 文件流仅接受已知且非空的长度、UTF-8 字符串与空关联标签。
+pub fn parse_packet_file_metadata(bytes: &[u8]) -> anyhow::Result<ReceivedFileMetadata> {
+    if bytes.len() < 100 { bail!("invalid Xiaomi Channel Packet::FromFile length"); }
+    let fields = decode_file_packet_fields(bytes, 0)?;
+    let content_len = usize::try_from(fields.raw_content_len)?;
     if content_len == 0 || content_len > MAX_CHANNEL_FILE_LEN {
         bail!("invalid Xiaomi Channel file content length");
     }
-    let content_type = String::from_utf8(parse_tlv_bytes(bytes, &mut offset, 1, 255)?.to_vec())
+    let content_type = String::from_utf8(fields.content_type.to_vec())
         .context("Xiaomi Channel file content type is not UTF-8")?;
-    let _file_name = String::from_utf8(parse_tlv_bytes(bytes, &mut offset, 2, 1024)?.to_vec())
+    let _file_name = std::str::from_utf8(fields.file_name)
         .context("Xiaomi Channel file name is not UTF-8")?;
-    if !parse_tlv_bytes(bytes, &mut offset, 3, 0)?.is_empty() || offset != bytes.len() {
+    if !fields.tag.is_empty() {
         bail!("invalid Xiaomi Channel trailing file metadata");
     }
     Ok(ReceivedFileMetadata {
-        packet_id,
+        packet_id: fields.packet_id,
         content_len,
         content_type,
     })

@@ -1,6 +1,6 @@
 //! 跨端远程文件管理多引擎服务（`com.milink.service:DistributedFile` + `MiDFS/SMB` + `com.xiaomi.mirror` Channel 65538 & `/api/1.0/*` + 兜底引擎）。
 //!
-//! 完整实现四套互补协议与兜底链路：
+//! 各协议的实现范围与目录数据来源如下。
 //! 1. **引擎一A (`milink_rpc`)**：`com.milink.service:DistributedFile` JSON-RPC 2.0 控制面 +
 //!    `com.milink.service:DistributedFileServer` 数据面通道（`getPathInfo` 容量查询、`generateDb` 全量
 //!    MediaStore SQLite 快照、`queryTypeDb` 分类秒开、`search` 跨端全文/文件名搜索、
@@ -8,10 +8,8 @@
 //! 2. **引擎一B (`midfs_smb`)**：通过 `distributedfile.init` 触发手机端 `DFSManager` 拉起系统级
 //!    `DistributedFileService` (`xiaomi.midfs.IMiDfs` / `smbd`)，获取动态 `SambaUserInfo(userName, 16位随机密码, port)`，
 //!    支持系统级原生挂载（Linux `gio mount` / GVFS 直读直写、Windows `net use`）与 `smbclient` 直接命令操作。
-//! 3. **引擎二 (`mirror_65538`)**：`com.xiaomi.mirror` 远程 `ContentProvider` 与 FUSE 随机读写代理
-//!    （Channel `65538`，`/content/<authority>/...` HTTP-over-Netty 协议，`application/x.miuiplus.json+oct`
-//!    复合报文，支持 `query`/`query-pull`/`insert`/`update`/`delete`/`call` 及 `io: open/size/read/write/close`
-//!    按偏移量 `pread`/`pwrite`）。
+//! 3. **妙享远程内容服务 (`mirror_65538`)**：已有查询、文件操作的报文模型和复合帧编解码。
+//!    连接类型 `65538` 依赖独立的资源连接，目录浏览尚未接入。投屏握手声明端口不能证明查询成功。
 //! 4. **引擎三 (`mirror_api_v1`)**：`com.xiaomi.mirror` `/api/1.0/*` 资源通道（`V3.V`），支持跨屏单文件
 //!    `GET` 流式读取与 `POST` 原地回写覆盖保存（`sendResourceDirectBlock`）。
 //! 5. **只读缓存兜底**：使用已同步的索引树或本地文件副本；没有确认结果的 RPC 不用于写入。
@@ -75,7 +73,7 @@ pub struct RemoteFileService {
     cache_lock: Mutex<()>,
     local_device_id: RwLock<String>,
     next_rpc_id: AtomicU64,
-    devices: RwLock<HashMap<String, RemoteDeviceFileState>>,
+    devices: Arc<RwLock<HashMap<String, RemoteDeviceFileState>>>,
     /// 每个设备已索引的文件集合（按标准化的远端绝对路径 `/sdcard/...` 索引）。
     indexed_files: RwLock<HashMap<String, BTreeMap<String, RemoteFileEntry>>>,
     /// 最近一次搜索结果。
@@ -96,7 +94,7 @@ impl RemoteFileService {
             cache_lock: Mutex::new(()),
             local_device_id: RwLock::new(local_device_id.into()),
             next_rpc_id: AtomicU64::new(1000),
-            devices: RwLock::new(HashMap::new()),
+            devices: Arc::new(RwLock::new(HashMap::new())),
             indexed_files: RwLock::new(HashMap::new()),
             search_results: RwLock::new(HashMap::new()),
             outbound_rpc: Mutex::new(HashMap::new()),
@@ -232,6 +230,7 @@ impl RemoteFileService {
                 if state.peer_ip != peer_ip {
                     state.local_mount_path = None;
                     state.samba_info = None;
+                    state.mirror_65538_supported = None;
                     state.active_engine = None;
                 }
                 state.peer_ip = peer_ip.to_string();
@@ -248,7 +247,7 @@ impl RemoteFileService {
             engines.push(RemoteFileEngineKind::MiDfsSmb);
         }
         engines.push(RemoteFileEngineKind::MilinkDistributedRpc);
-        if state.mirror_65538_supported != Some(false) {
+        if state.mirror_65538_supported == Some(true) {
             engines.push(RemoteFileEngineKind::MirrorContentResolver);
         }
         engines.push(RemoteFileEngineKind::MirrorResourceApi);
@@ -256,6 +255,8 @@ impl RemoteFileService {
         state.available_engines = engines;
         if state.active_engine.is_none()
             || state.active_engine == Some(RemoteFileEngineKind::AdbFallback)
+            || (state.active_engine == Some(RemoteFileEngineKind::MirrorContentResolver)
+                && state.mirror_65538_supported != Some(true))
             || (state.active_engine == Some(RemoteFileEngineKind::MilinkDistributedRpc)
                 && state.samba_info.is_some())
         {
@@ -364,6 +365,18 @@ impl RemoteFileService {
         });
         list
     }
+    /// 检查指定设备是否已获取有效的 SMB 会话凭据且具备局域网地址。
+    pub fn has_active_smb(&self, raw_device_id: &str) -> bool {
+        let norm_id = canonical_peer_key(raw_device_id);
+        !norm_id.is_empty()
+            && self
+                .devices
+                .read()
+                .unwrap()
+                .get(&norm_id)
+                .is_some_and(|s| s.samba_info.is_some() && !s.peer_ip.is_empty())
+    }
+
     /// 自动触发连接（带 10 秒防抖冷却，避免 `status` 与 `list` 并发重复触发）。
     pub fn auto_connect_if_needed(&self, raw_device_id: &str) {
         let trimmed = raw_device_id.trim();
@@ -388,7 +401,7 @@ impl RemoteFileService {
         self.request_connect(&id);
     }
 
-    /// 发起或重试目标手机的 `DistributedFile` 连接（默认无授权弹窗，直接同步存储与索引）。
+    /// 发起或重试目标手机的 `DistributedFile` 连接并等待 SMB 凭据就绪或失败诊断。
     pub fn connect_and_authorize(&self, raw_device_id: &str) -> Result<String> {
         let trimmed = raw_device_id.trim();
         if trimmed.is_empty() || trimmed == "default" {
@@ -398,35 +411,32 @@ impl RemoteFileService {
         let device_id = dev_id_owned.as_str();
         self.mark_connecting(device_id);
         self.request_connect(device_id);
-        for _ in 0..16 {
-            std::thread::sleep(Duration::from_millis(250));
+        // 等待实时 SMB 凭据或明确失败诊断，不被旧磁盘 storage_info / 索引缓存短路。
+        for _ in 0..32 {
             let done = self
                 .devices
                 .read()
                 .unwrap()
                 .get(device_id)
-                .is_some_and(|s| {
-                    s.samba_info.is_some()
-                        || (!s.storage_info.is_empty() && s.indexed_file_count > 0)
-                        || s.last_error.is_some()
-                });
+                .is_some_and(|s| s.samba_info.is_some() || s.last_error.is_some());
             if done {
                 break;
             }
+            std::thread::sleep(Duration::from_millis(250));
         }
         let state = self.devices.read().unwrap().get(device_id).cloned();
         if let Some(s) = state {
             if s.samba_info.is_some() {
                 return Ok("已连接手机文件服务（MiDFS/SMB 已就绪）".to_string());
             }
-            if !s.storage_info.is_empty() || s.indexed_file_count > 0 {
-                return Ok("已连接手机文件服务并同步目录索引".to_string());
-            }
             if let Some(err) = s.last_error {
                 return Ok(err);
             }
             if s.peer_ip.is_empty() {
                 return Ok("当前未建立与手机的 WLAN 互联会话，请确认手机与电脑连接同一 Wi-Fi 并开启互联互通".to_string());
+            }
+            if !s.storage_info.is_empty() || s.indexed_file_count > 0 {
+                return Ok("已同步手机存储与目录索引，手机端 SMB 文件服务仍在初始化…".to_string());
             }
         }
         Ok("已发起手机文件服务连接，正在同步目录索引…".to_string())
@@ -575,6 +585,38 @@ mod tests {
             "mock-host",
             &samba
         ));
+    }
+
+    #[test]
+    fn mirror_directory_engine_needs_confirmed_access_on_the_current_address() {
+        let data_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let service = RemoteFileService::new("fixture", &data_dir);
+        let peer = "fixture-phone";
+        let engine = RemoteFileEngineKind::MirrorContentResolver;
+        service.register_peer(peer, "", "192.0.2.1");
+        assert!(!service.list_directory(peer, "/sdcard").unwrap().is_empty());
+        let mut state = service.device_states().pop().unwrap();
+        assert_eq!(state.mirror_65538_supported, None);
+        assert!(!state.available_engines.contains(&engine));
+        state.mirror_65538_supported = Some(true);
+        RemoteFileService::recompute_engines(&mut state);
+        assert!(state.available_engines.contains(&engine));
+        state.active_engine = Some(engine);
+        service
+            .devices
+            .write()
+            .unwrap()
+            .insert(state.device_id.clone(), state.clone());
+        service.register_peer(peer, "", "192.0.2.2");
+        let updated = service.device_states().pop().unwrap();
+        assert_eq!(updated.mirror_65538_supported, None);
+        assert!(!updated.available_engines.contains(&engine));
+        assert_ne!(updated.active_engine, Some(engine));
+
+        state.mirror_65538_supported = Some(false);
+        RemoteFileService::recompute_engines(&mut state);
+        assert!(!state.available_engines.contains(&engine));
+        assert_ne!(state.active_engine, Some(engine));
     }
 
     #[test]
@@ -806,5 +848,151 @@ mod tests {
             .last_error
             .as_deref()
             .is_some_and(|e| e.contains("-32601") && e.contains("Method not found")));
+    }
+
+    #[test]
+    fn samba_share_name_and_gvfs_mount_normalize_slashes_and_case() {
+        let samba = RemoteSambaUserInfo {
+            user_name: "fixture-user".into(),
+            password: "fixture-password".into(),
+            port: 1445,
+            samba_root: Some("/sdcard/".into()),
+            ..Default::default()
+        };
+        assert_eq!(samba.effective_share_name(), "sdcard");
+        assert_eq!(
+            samba.smb_url("192.0.2.10"),
+            "smb://fixture-user@192.0.2.10:1445/sdcard"
+        );
+        assert!(RemoteFileService::matches_gvfs_smb_mount(
+            "smb-share:server=192.0.2.10,share=SDCARD,user=fixture-user,port=1445",
+            "192.0.2.10",
+            &samba
+        ));
+
+        let fallback_samba = RemoteSambaUserInfo {
+            samba_root: Some("  / ".into()),
+            samba_root_list: vec!["/storage/".into()],
+            ..Default::default()
+        };
+        assert_eq!(fallback_samba.effective_share_name(), "storage");
+    }
+
+    #[test]
+    fn on_init_result_parses_stringified_samba_info_and_mount_surfaces_errors() {
+        let root = std::env::temp_dir().join(format!(
+            "remote-file-smb-mount-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let svc = RemoteFileService::new("LOCAL001", &root);
+        svc.register_peer("AABBCCDD", "MockPhone", "");
+
+        // 缺少 peer_ip 时直接报局域网未连接，不伪造 SMB URL。
+        let no_ip_err = svc
+            .mount_and_open_in_system_file_manager("AABBCCDD")
+            .unwrap_err()
+            .to_string();
+        assert!(no_ip_err.contains("局域网连接"));
+
+        // 有 peer_ip 且无 samba_info 但存在明确 last_error 时，透传真实错误。
+        svc.register_peer("AABBCCDD", "MockPhone", "192.0.2.10");
+        svc.record_channel_error("AABBCCDD", "手机端需要确认文件访问");
+        let err_msg = svc
+            .mount_and_open_in_system_file_manager("AABBCCDD")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err_msg, "手机端需要确认文件访问");
+
+        // `params[2]` 为 JSON 字符串时也能解析 SambaUserInfo。
+        let samba_json = json!({
+            "mUserName": "fixture-smb",
+            "mPassword": "fixture-secret-value",
+            "mPort": 4455,
+            "mSambaRoot": "/sdcard/"
+        })
+        .to_string();
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 91,
+            "method": "serverstatuslistener@1.onInitResult",
+            "params": ["AABBCCDD", 0, samba_json]
+        });
+        assert!(svc
+            .handle_rpc_packet("AABBCCDD", &serde_json::to_vec(&init_req).unwrap())
+            .is_some());
+        assert!(svc.has_active_smb("aabbccdd"));
+
+        let st = svc
+            .device_states()
+            .into_iter()
+            .find(|s| s.device_id == "AABBCCDD")
+            .unwrap();
+        let info = st.samba_info.unwrap();
+        assert_eq!(info.effective_share_name(), "sdcard");
+        assert_eq!(info.effective_port(), 4455);
+        assert_eq!(
+            RemoteFileService::redact_mount_secret(
+                "failed with fixture-secret-value",
+                &info.password
+            ),
+            "failed with ***"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn connect_and_authorize_is_not_short_circuited_by_cached_storage_info() {
+        let root = std::env::temp_dir().join(format!(
+            "remote-file-connect-cache-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let svc = Arc::new(RemoteFileService::new("LOCAL001", &root));
+        std::fs::create_dir_all(&svc.cache_dir).unwrap();
+        let dev = "AABBCCDD";
+        let storage_cache = json!([{
+            "mType": 0,
+            "mDiskName": "sdcard",
+            "mAbsolutePath": "sdcard",
+            "mTotalSize": 1000,
+            "mAvailableSize": 500
+        }]);
+        std::fs::write(
+            svc.cache_dir.join(format!("storage_{dev}.json")),
+            serde_json::to_vec(&storage_cache).unwrap(),
+        )
+        .unwrap();
+
+        svc.register_peer(dev, "MockPhone", "192.0.2.10");
+        assert!(!svc.has_active_smb(dev));
+
+        let svc_cb = svc.clone();
+        svc.set_connect_handler(Arc::new(move |peer| {
+            let svc_bg = svc_cb.clone();
+            let peer_id = peer.to_string();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                let init_req = json!({
+                    "jsonrpc": "2.0",
+                    "id": 92,
+                    "method": "serverstatuslistener@1.onInitResult",
+                    "params": [
+                        peer_id,
+                        0,
+                        {
+                            "mUserName": "fixture-smb",
+                            "mPassword": "fixture-password",
+                            "mPort": 4455,
+                            "mSambaRoot": "sdcard"
+                        }
+                    ]
+                });
+                let _ = svc_bg.handle_rpc_packet(&peer_id, &serde_json::to_vec(&init_req).unwrap());
+            });
+        }));
+
+        let msg = svc.connect_and_authorize(dev).unwrap();
+        assert!(msg.contains("MiDFS/SMB 已就绪"), "got: {msg}");
+        assert!(svc.has_active_smb(dev));
+        let _ = std::fs::remove_dir_all(root);
     }
 }

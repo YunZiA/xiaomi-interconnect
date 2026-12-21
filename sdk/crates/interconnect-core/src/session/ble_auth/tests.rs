@@ -81,7 +81,7 @@ impl GattTestPeer {
                             self.auth.handshake.session_key().unwrap(),
                         ));
                         responses.push(self.send_logical(
-                            &crate::netbus::ble_session::message_center_request(self.further_confirm), self.keys(),
+                            &crate::session::ble_business::message_center_request(self.further_confirm), self.keys(),
                         ));
                     }
                 }
@@ -124,7 +124,7 @@ fn candidate() -> KeyCandidate {
     let (_, identity) = authority.identity("fixture-account");
     let peer = verify_xiaomi_leaf_at(
         &identity.leaf_certificate_der().unwrap(), &identity.level2_certificate_der().unwrap(),
-        chrono::Utc::now().timestamp(),
+        crate::util::clock::unix_seconds(),
     ).unwrap();
     (
         DirectionalD2dKeys::from_shared_session_key([7; 32]),
@@ -204,7 +204,7 @@ fn gatt_real_certificate_then_quick_reconnect_accepts_only_authentic_message_cen
     assert!(session.process("fixture-connection", &packet, &server_identity, &local_info, &mut stores, &p2p, &stop).unwrap().payload.is_none());
 
     // 快速连接来自刚刚真正认证并持久化的 D2D 记录，既不注入虚构身份也不跳过认证。
-    let Frame::Request(request) = crate::netbus::ble_session::message_center_request(false).frame.unwrap() else { unreachable!() };
+    let Frame::Request(request) = crate::session::ble_business::message_center_request(false).frame.unwrap() else { unreachable!() };
     let quick = encode_client_subroute_open(
         5, 901, peer.server_key_index().unwrap(), &client_identity.uid,
         &fixture_local_info(&client_profile, &client_identity), request,

@@ -37,7 +37,7 @@ fn metadata_fields(value: &Value) -> (String, bool) {
 
 fn store(data_dir: &Path) -> SystemSecretStore {
     let config = crate::host::config::AppConfig::load_readonly(data_dir);
-    system_secret_store(&format!("saved-login:{}", config.device_id))
+    system_secret_store(&format!("saved-login:{}", config.device_id), data_dir)
 }
 
 fn write_metadata(data_dir: &Path, account: &str, remember: bool) -> Result<()> {

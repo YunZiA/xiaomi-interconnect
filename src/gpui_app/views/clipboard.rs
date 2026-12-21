@@ -1,18 +1,20 @@
 //! 剪贴板历史列表视图与记录详情子页面（单栏极简工具条、虚拟化滚动、单击即复制与清空保护）。
 
+use crate::gpui_app::components::tokens::{FONT_BODY_LG, FONT_BODY_SM, RADIUS_CARD, RADIUS_CARD_SM};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
     Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, div, img, prelude::*, px, svg,
+    StatefulInteractiveElement, Styled, div, img, prelude::*, px,
 };
 
 use crate::gpui_app::backend::{ClipboardItemView, DaemonClient, HistoryFilter};
 use crate::gpui_app::components::{
     ButtonSize, ButtonVariant, HEADER_HEIGHT_PX, SegmentedOption, SegmentedSize,
     WIN_CONTROLS_SAFE_RIGHT_PX, WindowDragExt, render_clipboard_row, reset_scroll, ui_button,
-    ui_empty_state_card, ui_icon_button, ui_segmented_control,
+    ui_empty_state_card, ui_icon_button, ui_segmented_control, ui_search_box,
+    ui_search_clear_button, SearchBoxSize,
 };
 use crate::gpui_app::components::{scroll_view, virtual_scroll_list};
 use crate::gpui_app::store::Confirmable;
@@ -153,7 +155,7 @@ impl WorkspacePage for ClipboardView {
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_now(cx);
-        self.show_toast("已刷新状态", cx);
+        self.show_toast("正在刷新状态", cx);
     }
 }
 impl Render for ClipboardView {
@@ -207,56 +209,20 @@ impl ClipboardView {
                     .gap_2()
                     .window_drag_area()
                     .child(
-                        div()
+                        ui_search_box(self.search_input.clone(), SearchBoxSize::Standard, palette)
                             .flex_1()
                             .min_w_0()
                             .max_w(px(260.0))
-                            .h(px(30.0))
-                            .px_2p5()
-                            .rounded(px(8.0))
-                            .bg(palette.input_bg)
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                svg()
-                                    .path("icons/search.svg")
-                                    .size(px(13.5))
-                                    .flex_shrink_0()
-                                    .text_color(palette.text_muted),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .text_size(px(13.0))
-                                    .text_color(palette.text_primary)
-                                    .child(self.search_input.clone()),
-                            )
                             .when(!self.search_query.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .id("clipboard-search-clear-btn")
-                                        .w(px(18.0))
-                                        .h(px(18.0))
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(palette.surface_subtle))
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                el.child(ui_search_clear_button(
+                                    "clipboard-search-clear-btn", palette,
+                                    cx.listener(|this, _, _, cx| {
                                             this.search_query.clear();
                                             this.search_input.update(cx, |i, cx| i.clear(cx));
                                             reset_scroll("clipboard-virtual-list");
                                             cx.notify();
-                                        }))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(12.0))
-                                        .text_color(palette.text_muted)
-                                        .child("×"),
-                                )
+                                    }),
+                                ))
                             }),
                     )
                     .child(
@@ -457,7 +423,7 @@ impl ClipboardView {
                         .gap_3()
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .text_size(px(FONT_BODY_SM))
                                 .text_color(palette.text_secondary)
                                 .child(if item.is_file() {
                                     format!(
@@ -559,9 +525,9 @@ impl ClipboardView {
                             .w_full()
                             .px_4()
                             .py_2p5()
-                            .rounded(px(10.0))
+                            .rounded(px(RADIUS_CARD_SM))
                             .bg(palette.warning_bg)
-                            .text_size(px(12.5))
+                            .text_size(px(FONT_BODY_SM))
                             .text_color(palette.warning)
                             .child("本地缓存文件已被系统清理或移动，当前仅保留原始路径记录。"),
                     )
@@ -571,7 +537,7 @@ impl ClipboardView {
                         .id("item-detail-content-image")
                         .w_full()
                         .p_4()
-                        .rounded(px(12.0))
+                        .rounded(px(RADIUS_CARD))
                         .bg(palette.surface)
                         .cursor_pointer()
                         .hover(|s| s.bg(palette.surface_hover))
@@ -592,9 +558,9 @@ impl ClipboardView {
                         .w_full()
                         .min_h(px(140.0))
                         .p_4()
-                        .rounded(px(12.0))
+                        .rounded(px(RADIUS_CARD))
                         .bg(palette.surface)
-                        .text_size(px(14.0))
+                        .text_size(px(FONT_BODY_LG))
                         .line_height(px(22.0))
                         .text_color(palette.text_primary)
                         .child(self.item_detail_text_input.clone())

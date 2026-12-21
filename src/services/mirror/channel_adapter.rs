@@ -1,80 +1,216 @@
 //! 投屏数据通道的业务控制、心跳及生命周期。不参与物理会话认证或端口协商。
 
 use super::{protocol::MirrorCastChannelService, session::CastSession};
-use crate::continuity::channel_rpc::SocketBusinessDispatch;
-use crate::continuity::session::client_handlers::{
-    ClientChannel, ClientChannelHandler, ClientChannelHandlers,
+use interconnect_core::sdk::{
+    ChannelContext, ChannelDirection, ChannelProfile, CloseReason, MediumPolicy, RpcChannelHandler,
+    RpcWorkerPoll, ServiceRegistry, ServiceSpec, TrustPolicy,
 };
-use crate::continuity::wire::kcp::XiaomiKcpSession;
-use interconnect_core::sdk::{ChannelContext, ChannelProfile, ChannelDirection, CloseReason,
-    MediumPolicy, RpcChannelHandler, RpcWorkerPoll, ServiceRegistry, ServiceSpec, TrustPolicy};
-use std::{net::IpAddr, sync::Arc, time::{Duration, Instant}};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 struct NativeMirrorChannel {
     cast: Arc<CastSession>,
     service: Arc<MirrorCastChannelService>,
 }
 
+struct OperationOwner {
+    cast: Arc<CastSession>,
+    sender: interconnect_core::sdk::ChannelSender,
+    operation: Option<Arc<interconnect_core::driver_api::StopToken>>,
+}
+
+impl Drop for OperationOwner {
+    fn drop(&mut self) {
+        if self.sender.snapshot().close_reason != Some(CloseReason::Replaced) {
+            if let Some(operation) = self.operation.as_ref() {
+                self.cast.finish_operation(operation);
+            }
+        }
+    }
+}
+
 impl RpcChannelHandler for NativeMirrorChannel {
     fn worker_poll(&self, ctx: &ChannelContext) -> Option<RpcWorkerPoll> {
         let peer = ctx.peer.short_id.to_string();
-        if let Some(endpoint) = ctx.peer.endpoint {
-            self.service.set_peer_ip(&peer, endpoint.ip().to_string());
+        let peer_ip = ctx.peer.endpoint.map(|endpoint| endpoint.ip().to_string());
+        if let Some(ip) = peer_ip.as_deref() {
+            self.service.set_peer_ip(&peer, ip.to_owned());
         }
-        if ctx.direction == ChannelDirection::Outbound {
-            self.cast.prepare_for_device(&peer);
+        let outbound = ctx.direction == ChannelDirection::Outbound;
+        let standby = outbound
+            && ctx.medium == interconnect_core::sdk::MediumKind::Wlan
+            && self.cast.standby.owns(ctx.peer.short_id, ctx.sender.lease_id().key());
+        if standby {
+            tracing::info!(lease=?ctx.sender.lease_id().key(), "应用流转 WLAN 待机通道已就绪");
         }
+        if (!outbound || standby)
+            && ctx.sender.snapshot().state == interconnect_core::sdk::ChannelState::Open
+            && ctx.sender.is_open()
+            && self
+                .cast
+                .prepare_for_inbound_lease(&peer, peer_ip.as_deref())
+        {
+            self.service.clear_session_for(&peer);
+        }
+        // 数据工作者只取得当前操作的身份，不能复位用户已撤销的操作。
         let cast = self.cast.clone();
         let service = self.service.clone();
         let sender = ctx.sender.clone();
-        let outbound = ctx.direction == ChannelDirection::Outbound;
+        let mut owner = OperationOwner {
+            cast: cast.clone(),
+            sender: sender.clone(),
+            operation: cast
+                .operation_for(&peer)
+                .filter(|operation| !operation.is_stopped()),
+        };
         let mut started = None;
         let mut last_heartbeat = Instant::now();
         let mut saw_streaming = false;
         let mut closing = false;
         Some(Box::new(move || {
-            use super::{protocol::{MirrorCastMessage, ProtoTrust}, session::CastSessionState};
+            use super::{
+                protocol::{MirrorCastMessage, ProtoTrust},
+                session::CastSessionState,
+            };
             let now = Instant::now();
+            if let Some(operation) = cast.operation_for(&peer) {
+                if owner
+                    .operation
+                    .as_ref()
+                    .is_some_and(|old| !Arc::ptr_eq(old, &operation))
+                {
+                    // 已经服务过旧操作的工作者不得接管新操作或领取它的反控消息。
+                    sender.close();
+                    return Ok(Vec::new());
+                }
+                if !operation.is_stopped() && owner.operation.is_none() {
+                    owner.operation = Some(operation);
+                    started = None;
+                    saw_streaming = false;
+                    closing = false;
+                }
+            }
             let Some(start) = started else {
                 started = Some(now);
-                return Ok(if outbound {
-                    vec![MirrorCastMessage::Trust(ProtoTrust::query_phone_auth_status()).encode()]
-                } else { Vec::new() });
+                if outbound && !standby {
+                    // `open_native_mirror_cast` 已在邮箱首条写入 OpenMirrorScreen；
+                    // 将信任查询追加到同一邮箱尾部，保持与旧通道一致的发送顺序。
+                    let _ = sender.send(
+                        MirrorCastMessage::Trust(ProtoTrust::query_phone_auth_status()).encode(),
+                    );
+                }
+                return Ok(Vec::new());
             };
-            if closing {
+            let lease = sender.lease_id().key();
+            let pending = service.poll_relay(&peer, lease);
+            let in_use = pending || cast.lease_active(&peer, lease);
+            let stop_requested = cast.is_stop_requested_for(&peer)
+                || owner
+                    .operation
+                    .as_ref()
+                    .is_some_and(|operation| operation.is_stopped())
+                || !in_use
+                    && peer_ip
+                        .as_deref()
+                        .is_some_and(|ip| cast.is_stop_requested_for(ip));
+            if closing && (!in_use || stop_requested) {
                 sender.close();
                 return Ok(Vec::new());
             }
+            closing = false;
+            let mut outbound_packets = service.drain_outbound_for(&peer);
             let state = cast.current_state_for(&peer);
             saw_streaming |= matches!(state, CastSessionState::Streaming);
-            if now.duration_since(start) >= Duration::from_secs(3600)
-                || (outbound && !saw_streaming && now.duration_since(start) >= Duration::from_secs(25))
-                || cast.is_stop_requested_for(&peer)
-                || (saw_streaming && matches!(state, CastSessionState::Terminated | CastSessionState::Idle))
+            if stop_requested
+                || !in_use
+                    && (now.duration_since(start) >= Duration::from_secs(3600)
+                        || (outbound
+                            && (!standby || owner.operation.is_some())
+                            && !saw_streaming
+                            && now.duration_since(start) >= Duration::from_secs(25))
+                        || (saw_streaming
+                            && !matches!(
+                                state,
+                                CastSessionState::Streaming | CastSessionState::Paused
+                            )))
             {
                 // 先由唯一 RPC worker 发送剩余业务命令，下一轮才撤销本次租约。
                 closing = true;
-                return Ok(service.drain_outbound_for(&peer));
+                return Ok(outbound_packets);
             }
             if now.duration_since(last_heartbeat) >= Duration::from_secs(2) {
                 last_heartbeat = now;
-                return Ok(vec![MirrorCastMessage::Heartbeat.encode()]);
+                outbound_packets.push(MirrorCastMessage::Heartbeat.encode());
             }
-            Ok(Vec::new())
+            Ok(outbound_packets)
         }))
     }
 
     fn on_message(&self, ctx: &ChannelContext, payload: &[u8]) -> anyhow::Result<Vec<Vec<u8>>> {
-        use crate::services::rpc_adapters::RpcPayload;
-        Ok(self.service.handle_rpc_payload(&ctx.peer.short_id.to_string(), payload))
+        if !ctx.sender.is_open() {
+            return Ok(Vec::new());
+        }
+        let peer = ctx.peer.short_id.to_string();
+        super::protocol::trace::packet(
+            &peer,
+            ctx.sender.lease_id().key(),
+            "rx",
+            "received",
+            payload,
+        );
+        let mut replies =
+            match self
+                .service
+                .handle_authenticated_channel_payload(&peer, payload, &ctx.sender)
+            {
+                Ok(replies) => replies,
+                Err(error) => {
+                    tracing::warn!(lease=?ctx.sender.lease_id().key(),%error,"投屏信令处理失败");
+                    Vec::new()
+                }
+            };
+        if self
+            .service
+            .owns_signaling_lease(&peer, ctx.sender.lease_id().key())
+        {
+            replies.extend(self.service.drain_outbound_for(&peer));
+        }
+        for reply in &replies {
+            super::protocol::trace::packet(
+                &peer,
+                ctx.sender.lease_id().key(),
+                "tx",
+                "generated",
+                reply,
+            );
+        }
+        Ok(replies)
+    }
+
+    fn on_send_result(&self, ctx: &ChannelContext, payload: &[u8], submitted: bool) {
+        self.service.signal_result(
+            &ctx.peer.short_id.to_string(),
+            ctx.sender.lease_id().key(),
+            payload,
+            submitted,
+        );
     }
 
     fn on_close(&self, ctx: &ChannelContext, _reason: CloseReason) {
-        self.service.clear_subroute_opening(&ctx.peer.short_id.to_string());
+        self.cast
+            .stop_lease(&ctx.peer.short_id.to_string(), ctx.sender.lease_id().key());
+        self.service
+            .close_signaling_lease(&ctx.peer.short_id.to_string(), ctx.sender.lease_id().key());
     }
 }
 
-pub(crate) fn register_native(registry: &ServiceRegistry, cast: Arc<CastSession>, service: Arc<MirrorCastChannelService>) -> anyhow::Result<()> {
+pub(crate) fn register_native(
+    registry: &ServiceRegistry,
+    cast: Arc<CastSession>,
+    service: Arc<MirrorCastChannelService>,
+) -> anyhow::Result<()> {
     use crate::services::InterconnectService;
     registry.register_rpc(
         ServiceSpec {
@@ -92,239 +228,553 @@ pub(crate) fn register_native(registry: &ServiceRegistry, cast: Arc<CastSession>
     )
 }
 
-struct MirrorChannel {
-    cast: Arc<CastSession>,
-    service: Arc<MirrorCastChannelService>,
-    dispatch: Arc<dyn SocketBusinessDispatch>,
-}
-
-impl ClientChannelHandler for MirrorChannel {
-    fn priority(&self) -> u8 {
-        20
-    }
-
-    fn accepts(&self, service_name: &str, _payload: &[u8], _generic_sender: bool) -> bool {
-        service_name.ends_with(":cast") || service_name.ends_with(":car-cast")
-    }
-
-    fn run(&self, channel: ClientChannel<'_>) {
-        run_mirror_cast_subroute(
-            self,
-            channel.socket,
-            channel.transport_key,
-            channel.fallback_key,
-            channel.peer_id,
-            channel.peer_ip,
-            channel.service_name,
-            channel.channel_id,
-        );
-    }
-
-    fn keeps_link_alive(&self) -> bool {
-        self.cast.is_active() || !self.service.sessions_snapshot().is_empty()
-    }
-
-    fn route_opening(&self, service: &str, peers: &[String]) {
-        if matches!(service.rsplit(':').next(), Some("cast" | "car-cast")) {
-            for peer in peers { self.service.mark_subroute_opening(peer); }
-        }
-    }
-
-    fn route_open_failed(&self, service: &str, peers: &[String]) {
-        if matches!(service.rsplit(':').next(), Some("cast" | "car-cast")) {
-            for peer in peers { self.service.clear_subroute_opening(peer); }
-        }
-    }
-
-    fn route_disconnected(&self, service: &str, peer: &str) {
-        if matches!(service.rsplit(':').next(), Some("cast" | "car-cast")) {
-            self.service.clear_session_for(peer);
-        }
-    }
-}
-
-pub(crate) fn register(
-    handlers: &mut ClientChannelHandlers,
-    cast: Arc<CastSession>,
-    service: Arc<MirrorCastChannelService>,
-    dispatch: Arc<dyn SocketBusinessDispatch>,
-) {
-    handlers.register(MirrorChannel {
-        cast,
-        service,
-        dispatch,
-    });
-}
-
-fn run_mirror_cast_subroute(
-    context: &MirrorChannel,
-    sock: &mut XiaomiKcpSession,
-    transport_key: &[u8; 32],
-    user_secret_key: Option<&[u8; 32]>,
-    dev_id: &str,
-    peer_ip: IpAddr,
-    svc_name: &str,
-    channel_id: u32,
-) {
-    let route_sender = context.dispatch.register_route_sender(dev_id, svc_name);
-    let rpc = match context.dispatch.open_registered_rpc(
-        svc_name, dev_id, None, channel_id,
-        interconnect_core::sdk::ChannelDirection::Outbound,
-        route_sender.as_ref().map(crate::continuity::netbus::session_registry::PluginRouteGuard::sender),
-    ) {
-        Ok(Some(rpc)) => rpc,
-        Ok(None) => return,
-        Err(error) => {
-            tracing::debug!(%error, "投屏信令通道未通过注册表准入");
-            return;
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::mirror::protocol::{MirrorCastMessage, ProtoCommand};
+    use interconnect_core::sdk::{
+        protocol::session_registry::PluginRoutes, AuthenticatedTrust, MediumKind, PeerIdentity,
     };
-    {
-        context.cast.prepare_for_device(dev_id);
-        context.service.set_peer_ip(dev_id, peer_ip.to_string());
+
+    fn fixture_context(
+        routes: &PluginRoutes,
+        peer: &PeerIdentity,
+    ) -> (
+        interconnect_core::sdk::protocol::session_registry::PluginRouteGuard,
+        ChannelContext,
+    ) {
+        let route = routes.register(&peer.short_id.to_string(), "com.xiaomi.mirror:cast");
+        let ctx = ChannelContext {
+            peer: peer.clone(),
+            service_name: "com.xiaomi.mirror:cast".into(),
+            channel_id: 1,
+            direction: ChannelDirection::Inbound,
+            medium: MediumKind::Wlan,
+            trust: AuthenticatedTrust::SameAccount,
+            sender: route.sender(),
+        };
+        (route, ctx)
     }
-    let trust_msg = super::protocol::MirrorCastMessage::Trust(
-        super::protocol::ProtoTrust::query_phone_auth_status(),
-    )
-    .encode();
-    if let Ok(w) = crate::continuity::channel_rpc::wrap_packet_bytes(&trust_msg) {
-        if let Ok(frags) = crate::continuity::channel_rpc::encode_encrypted_fragments(
-            &w,
-            transport_key,
-            crate::continuity::channel_rpc::CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-        ) {
-            for frag in frags {
-                let _ = sock.send_message(&frag);
-            }
-        }
+
+    fn fixture_channel_auth(label: &str) -> Vec<u8> {
+        use crate::services::mirror::protocol::{proto_simple_event, ProtoSimpleEvent};
+        MirrorCastMessage::SimpleEvent(ProtoSimpleEvent {
+            session_id: 0, event: 23,
+            value: Some(proto_simple_event::Value::VStr(serde_json::json!({"authKey":label,"aesKey":"test-media-value","aesIv":"test-iv-value"}).to_string())),
+        }).encode()
     }
-    let _ = sock.wait_send_drained(std::time::Duration::from_secs(2));
-    let channel_cipher = crate::continuity::channel_rpc::new_channel_cipher(transport_key);
-    let fallback_cipher = user_secret_key.map(crate::continuity::channel_rpc::new_channel_cipher);
-    const MIRROR_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
-    let start_time = std::time::Instant::now();
-    let mut last_hb = std::time::Instant::now();
-    let mut saw_cast_streaming = false;
-    while start_time.elapsed() < std::time::Duration::from_secs(3600) {
-        if !rpc.is_open() || route_sender
-            .as_ref()
-            .is_some_and(|sender| !sender.is_current())
-        {
-            break;
+
+    fn fixture_display(session_id: u64, configuration: i32) -> Vec<u8> {
+        use crate::services::mirror::protocol::ProtoScreenConfigurationChanged;
+        MirrorCastMessage::ScreenConfigurationChanged(Box::new(ProtoScreenConfigurationChanged {
+            session_id,
+            screen_id: 0,
+            configuration,
+            port: 7236,
+            ..Default::default()
+        }))
+        .encode()
+    }
+
+    #[test]
+    fn relay_on_live_lease_uses_new_offer_once_and_preserves_main_screen() {
+        use crate::services::mirror::protocol::*;
+        use p256::{elliptic_curve::Generate, pkcs8::EncodePublicKey, SecretKey};
+        let service = Arc::new(MirrorCastChannelService::new("FIXTURE_PC", "测试电脑"));
+        let handler = NativeMirrorChannel {
+            cast: Arc::new(CastSession::new()),
+            service: service.clone(),
+        };
+        let routes = PluginRoutes::default();
+        let peer =
+            PeerIdentity::from_authenticated(Some("F1F2F3F4"), "fixture-multi", None).unwrap();
+        let id = peer.short_id.to_string();
+        let (route, ctx) = fixture_context(&routes, &peer);
+        let offer = || {
+            let key = SecretKey::generate_from_rng(&mut rand::rng())
+                .public_key()
+                .to_public_key_der()
+                .unwrap();
+            MirrorCastMessage::SimpleEvent(ProtoSimpleEvent {
+                session_id: 0,
+                event: 23,
+                value: Some(proto_simple_event::Value::VStr(
+                    serde_json::json!({"keyBytes":key.as_bytes()}).to_string(),
+                )),
+            })
+            .encode()
+        };
+        let first = offer();
+        handler.on_message(&ctx, &first).unwrap();
+        let submit = || {
+            let mut deliveries = route.claim_pending();
+            assert_eq!(deliveries.len(), 1);
+            deliveries
+                .pop()
+                .unwrap()
+                .submit_with(|_| anyhow::Ok(()))
+                .unwrap();
+        };
+        submit();
+        handler
+            .on_message(&ctx, &fixture_display(101, screen_config::ON_CREATE))
+            .unwrap();
+        let main = service
+            .screen_config(&id, 0)
+            .unwrap()
+            .miplay_auth_params
+            .unwrap();
+        let prepare = MirrorCastMessage::SimpleEvent(ProtoSimpleEvent {
+            session_id: 202,
+            event: 16,
+            value: Some(proto_simple_event::Value::VUint32(1)),
+        })
+        .encode();
+        let replies = handler.on_message(&ctx, &prepare).unwrap();
+        assert_eq!(replies.len(), 2);
+        for reply in &replies {
+            handler.on_send_result(&ctx, reply, true);
         }
-        if !saw_cast_streaming && start_time.elapsed() >= MIRROR_STARTUP_TIMEOUT {
-            tracing::warn!(
-                %dev_id,
-                "com.xiaomi.mirror:cast data channel timed out before streaming started"
-            );
-            {
-                context.dispatch.flush_route(dev_id, svc_name);
-            }
-            let _ = crate::continuity::channel_rpc::finish_plugin_channel(
-                sock,
-                transport_key,
-                route_sender.as_ref(),
-            );
-            break;
-        }
-        if last_hb.elapsed() >= std::time::Duration::from_secs(2) {
-            last_hb = std::time::Instant::now();
-            let hb = super::protocol::MirrorCastMessage::Heartbeat.encode();
-            if let Ok(w) = crate::continuity::channel_rpc::wrap_packet_bytes(&hb) {
-                if let Ok(frags) =
-                    crate::continuity::channel_rpc::encode_encrypted_fragments_with_cipher(
-                        &w,
-                        &channel_cipher,
-                        crate::continuity::channel_rpc::CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-                    )
-                {
-                    for frag in frags {
-                        let _ = sock.send_message(&frag);
-                    }
-                }
-            }
-        }
-        {
-            context.dispatch.flush_route(dev_id, svc_name);
-            let outbound_pkts = route_sender
-                .as_ref()
-                .map_or_else(Vec::new, |route| route.take_pending());
-            if !outbound_pkts.is_empty() {
-                for out_pkt in outbound_pkts {
-                    if let Ok(w) = crate::continuity::channel_rpc::wrap_packet_bytes(&out_pkt) {
-                        if let Ok(frags) =
-                            crate::continuity::channel_rpc::encode_encrypted_fragments_with_cipher(
-                                &w,
-                                &channel_cipher,
-                                crate::continuity::channel_rpc::CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-                            )
-                        {
-                            for frag in frags {
-                                let _ = sock.send_message(&frag);
-                            }
-                        }
-                    }
-                }
-                if sock.pending_send_segments()
-                    > crate::continuity::wire::kcp::XIAOMI_KCP_STREAM_HIGH_WATERMARK
-                {
-                    let _ = sock.wait_send_below(
-                        crate::continuity::wire::kcp::XIAOMI_KCP_STREAM_HIGH_WATERMARK,
-                        std::time::Duration::from_millis(10),
-                    );
-                }
-            }
-        }
-        if let Ok(pkt) =
-            crate::continuity::channel_rpc::receive_encrypted_business_packet_with_cipher(
-                sock,
-                &channel_cipher,
-                fallback_cipher.as_ref(),
-                std::time::Duration::from_millis(2),
-            )
-        {
-            let inner = crate::continuity::channel_rpc::unwrap_packet_bytes(&pkt).unwrap_or(&pkt);
-            let Ok(replies) = rpc.on_message(inner) else { break; };
-            for reply in replies {
-                if let Ok(w) = crate::continuity::channel_rpc::wrap_packet_bytes(&reply) {
-                    if let Ok(frags) =
-                        crate::continuity::channel_rpc::encode_encrypted_fragments_with_cipher(
-                            &w,
-                            &channel_cipher,
-                            crate::continuity::channel_rpc::CHANNEL_FRAGMENT_PLAINTEXT_LEN,
-                        )
-                    {
-                        for frag in frags {
-                            let _ = sock.send_message(&frag);
-                        }
-                    }
-                }
-            }
-        }
-        {
-            let st = context.cast.current_state_for(dev_id);
-            if matches!(st, super::session::CastSessionState::Streaming) {
-                saw_cast_streaming = true;
-            }
-            if context.cast.is_stop_requested_for(dev_id)
-                || (saw_cast_streaming
-                    && matches!(
-                        st,
-                        super::session::CastSessionState::Terminated
-                            | super::session::CastSessionState::Idle
-                    ))
-            {
-                context.dispatch.flush_route(dev_id, svc_name);
-                let _ = crate::continuity::channel_rpc::finish_plugin_channel(
-                    sock,
-                    transport_key,
-                    route_sender.as_ref(),
+        assert!(
+            matches!(MirrorCastMessage::decode(&replies[0]).unwrap(),MirrorCastMessage::SimpleEvent(e) if e.event==27 && e.session_id==202)
+        );
+        assert!(
+            matches!(MirrorCastMessage::decode(&replies[1]).unwrap(),MirrorCastMessage::ScreenAction(a) if a.open_mirror_screen_from==create_screen_reason::SEND_APP)
+        );
+        handler.on_message(&ctx, &first).unwrap();
+        assert!(route.claim_pending().is_empty());
+        handler.on_message(&ctx, &offer()).unwrap();
+        let app = MirrorCastMessage::ScreenConfigurationChanged(Box::new(
+            ProtoScreenConfigurationChanged {
+                session_id: 303,
+                screen_id: 2,
+                configuration: screen_config::ON_CREATE,
+                on_create_from: create_screen_reason::SEND_APP,
+                ..Default::default()
+            },
+        ))
+        .encode();
+        handler.on_message(&ctx, &app).unwrap();
+        assert!(service
+            .screen_config(&id, 2)
+            .unwrap()
+            .miplay_auth_params
+            .is_none());
+        submit();
+        let cfg = service.screen_config(&id, 2).unwrap();
+        assert_ne!(cfg.miplay_auth_params.as_ref().unwrap(), &main);
+        assert_eq!(handler.on_message(&ctx, &prepare).unwrap().len(), 1);
+        let key = MirrorScreenKey::new(&id, &cfg);
+        service.retire_screen(&key, None);
+        service.retire_screen(&key, None);
+        let mut deliveries = route.claim_pending();
+        assert_eq!(deliveries.len(), 1);
+        deliveries.pop().unwrap().submit_with(|bytes|->anyhow::Result<()>{
+            assert!(matches!(MirrorCastMessage::decode(bytes)?,MirrorCastMessage::ScreenAction(a) if a.action==screen_action::DESTROY_SCREEN && a.screen_id==2 && a.session_id==303));
+            Ok(())
+        }).unwrap();
+        assert_eq!(
+            service
+                .screen_config(&id, 0)
+                .unwrap()
+                .miplay_auth_params
+                .unwrap(),
+            main
+        );
+        let retry = MirrorCastMessage::SimpleEvent(ProtoSimpleEvent {
+            session_id: 404,
+            event: 16,
+            value: Some(proto_simple_event::Value::VUint32(1)),
+        })
+        .encode();
+        let replies = handler.on_message(&ctx, &retry).unwrap();
+        handler.on_send_result(&ctx, &replies[0], false);
+        assert!(!service.poll_relay(&id, ctx.sender.lease_id().key()));
+    }
+
+    #[test]
+    fn public_offer_needs_authenticated_lease_and_submitted_reply_before_display() {
+        use crate::services::mirror::protocol::{
+            proto_simple_event, screen_config, ProtoSimpleEvent,
+        };
+        use p256::{
+            elliptic_curve::Generate,
+            pkcs8::{DecodePublicKey, EncodePublicKey},
+            SecretKey,
+        };
+
+        let service = Arc::new(MirrorCastChannelService::new("FIXTURE_PC", "测试电脑"));
+        let handler = NativeMirrorChannel {
+            cast: Arc::new(CastSession::new()),
+            service: service.clone(),
+        };
+        let phone_secret = SecretKey::generate_from_rng(&mut rand::rng());
+        let offer = phone_secret.public_key().to_public_key_der().unwrap();
+        let octets: Vec<_> = offer.as_bytes().iter().map(|&byte| byte as i8).collect();
+        let event = MirrorCastMessage::SimpleEvent(ProtoSimpleEvent {
+            session_id: 0,
+            event: 23,
+            value: Some(proto_simple_event::Value::VStr(
+                serde_json::json!({"keyBytes": octets}).to_string(),
+            )),
+        })
+        .encode();
+        let display = fixture_display(101, screen_config::ON_CREATE);
+        let routes = PluginRoutes::default();
+        let peer =
+            PeerIdentity::from_authenticated(Some("F1F2F3F4"), "example-cert-exchange", None)
+                .unwrap();
+        let id = peer.short_id.to_string();
+
+        assert!(service
+            .handle_channel_payload(&id, &event)
+            .unwrap()
+            .is_empty());
+        service.handle_channel_payload(&id, &display).unwrap();
+        assert!(service
+            .screen_config(&id, 0)
+            .unwrap()
+            .miplay_auth_params
+            .is_none());
+
+        let (route, mut ctx) = fixture_context(&routes, &peer);
+        ctx.direction = ChannelDirection::Outbound;
+        assert!(handler.on_message(&ctx, &event).unwrap().is_empty());
+        assert!(handler.on_message(&ctx, &event).unwrap().is_empty());
+        handler.on_message(&ctx, &display).unwrap();
+        let initial = service.screen_config(&id, 0).unwrap();
+        assert!(service
+            .wait_authenticated_display(&id, &initial, Duration::ZERO, || false)
+            .is_none());
+
+        let mut deliveries = route.claim_pending();
+        assert_eq!(deliveries.len(), 1);
+        assert!(service
+            .wait_authenticated_display(&id, &initial, Duration::ZERO, || false)
+            .is_none());
+        let mut phone_shared_check = None;
+        deliveries
+            .pop()
+            .unwrap()
+            .submit_with(|packet| -> anyhow::Result<()> {
+                let MirrorCastMessage::SimpleEvent(reply) = MirrorCastMessage::decode(packet)?
+                else {
+                    panic!("期望公钥应答")
+                };
+                assert_eq!(reply.event, 23);
+                assert_eq!(reply.session_id, 0);
+                let Some(proto_simple_event::Value::VStr(json)) = reply.value else {
+                    panic!("期望公开编码")
+                };
+                let value: serde_json::Value = serde_json::from_str(&json)?;
+                let local_der: Vec<_> = value["keyBytes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|byte| byte.as_i64().unwrap() as u8)
+                    .collect();
+                let desktop_pub = p256::PublicKey::from_public_key_der(&local_der)?;
+                assert_ne!(desktop_pub, phone_secret.public_key());
+                let shared = p256::ecdh::diffie_hellman(
+                    phone_secret.to_nonzero_scalar(),
+                    desktop_pub.as_affine(),
                 );
-                break;
-            }
-        }
+                assert!(service
+                    .wait_authenticated_display(&id, &initial, Duration::ZERO, || false)
+                    .is_none());
+                phone_shared_check = Some(shared.raw_secret_bytes().to_vec());
+                Ok(())
+            })
+            .unwrap();
+        let ready = service
+            .wait_authenticated_display(&id, &initial, Duration::ZERO, || false)
+            .unwrap();
+        let auth = ready.miplay_auth_params.unwrap();
+        let shared = phone_shared_check.unwrap();
+        assert_eq!(auth.auth_key, shared[..16]);
+        assert_eq!(auth.aes_iv, shared[16..]);
+        handler
+            .on_message(&ctx, &fixture_display(101, screen_config::ON_HIDE))
+            .unwrap();
+        handler.on_message(&ctx, &event).unwrap();
+        assert!(route.claim_pending().is_empty());
+        handler
+            .on_message(&ctx, &fixture_display(102, screen_config::ON_CREATE))
+            .unwrap();
+        assert!(service
+            .screen_config(&id, 0)
+            .unwrap()
+            .miplay_auth_params
+            .is_none());
     }
-    {
-        context.service.clear_subroute_opening(dev_id);
+
+    #[test]
+    fn authenticated_channel_auth_without_session_binds_one_display_in_both_arrival_orders() {
+        use crate::services::mirror::protocol::screen_config;
+        let service = Arc::new(MirrorCastChannelService::new("FIXTURE_PC", "测试电脑"));
+        let handler = NativeMirrorChannel {
+            cast: Arc::new(CastSession::new()),
+            service: service.clone(),
+        };
+        let routes = PluginRoutes::default();
+        let peer =
+            PeerIdentity::from_authenticated(Some("F1F2F3F4"), "example-cert-display-a", None)
+                .unwrap();
+        let id = peer.short_id.to_string();
+        let (route, ctx) = fixture_context(&routes, &peer);
+        handler
+            .on_message(&ctx, &fixture_channel_auth("test-first"))
+            .unwrap();
+        handler
+            .on_message(&ctx, &fixture_display(101, screen_config::ON_CREATE))
+            .unwrap();
+        let initial = service.screen_config(&id, 0).unwrap();
+        assert_eq!(initial.signaling_lease, Some(ctx.sender.lease_id().key()));
+        let ready = service
+            .wait_authenticated_display(&id, &initial, Duration::ZERO, || false)
+            .unwrap();
+        assert_eq!(ready.miplay_auth_params.unwrap().auth_key, b"test-first");
+        handler
+            .on_message(&ctx, &fixture_display(101, screen_config::ON_HIDE))
+            .unwrap();
+        handler
+            .on_message(&ctx, &fixture_channel_auth("test-first"))
+            .unwrap();
+        handler
+            .on_message(&ctx, &fixture_display(102, screen_config::ON_CREATE))
+            .unwrap();
+        assert!(service
+            .screen_config(&id, 0)
+            .unwrap()
+            .miplay_auth_params
+            .is_none());
+        drop(route);
+        handler.on_close(&ctx, CloseReason::LocalClosed);
+        let (_next, next) = fixture_context(&routes, &peer);
+        handler
+            .on_message(&next, &fixture_display(103, screen_config::ON_CREATE))
+            .unwrap();
+        let initial = service.screen_config(&id, 0).unwrap();
+        assert!(initial.miplay_auth_params.is_none());
+        handler
+            .on_message(&next, &fixture_channel_auth("test-next"))
+            .unwrap();
+        let ready = service
+            .wait_authenticated_display(&id, &initial, Duration::ZERO, || false)
+            .unwrap();
+        assert_eq!(ready.miplay_auth_params.unwrap().auth_key, b"test-next");
+    }
+
+    #[test]
+    fn unassigned_auth_is_not_shared_across_leases_or_guessed_when_ambiguous() {
+        use crate::services::mirror::protocol::screen_config;
+        let service = Arc::new(MirrorCastChannelService::new("FIXTURE_PC", "测试电脑"));
+        let handler = NativeMirrorChannel {
+            cast: Arc::new(CastSession::new()),
+            service: service.clone(),
+        };
+        let routes = PluginRoutes::default();
+        let peer =
+            PeerIdentity::from_authenticated(Some("F1F2F3F4"), "example-cert-display-b", None)
+                .unwrap();
+        let id = peer.short_id.to_string();
+        let (_old, old) = fixture_context(&routes, &peer);
+        handler
+            .on_message(&old, &fixture_channel_auth("test-obsolete"))
+            .unwrap();
+        let (_new, new) = fixture_context(&routes, &peer);
+        handler
+            .on_message(&new, &fixture_display(101, screen_config::ON_CREATE))
+            .unwrap();
+        handler
+            .on_message(&old, &fixture_channel_auth("test-obsolete"))
+            .unwrap();
+        handler.on_close(&old, CloseReason::Replaced);
+        let initial = service.screen_config(&id, 0).unwrap();
+        assert_eq!(initial.signaling_lease, Some(new.sender.lease_id().key()));
+        assert!(service
+            .wait_authenticated_display(&id, &initial, Duration::ZERO, || false)
+            .is_none());
+        handler
+            .on_message(&new, &fixture_channel_auth("test-current"))
+            .unwrap();
+        assert!(service
+            .wait_authenticated_display(&id, &initial, Duration::ZERO, || false)
+            .is_some());
+        let (_last, last) = fixture_context(&routes, &peer);
+        handler
+            .on_message(&last, &fixture_channel_auth("test-alpha"))
+            .unwrap();
+        handler
+            .on_message(&last, &fixture_channel_auth("test-beta"))
+            .unwrap();
+        handler
+            .on_message(&last, &fixture_display(101, screen_config::ON_CREATE))
+            .unwrap();
+        handler
+            .on_message(&last, &fixture_channel_auth("test-gamma"))
+            .unwrap();
+        let current = service.screen_config(&id, 0).unwrap();
+        assert!(current.miplay_auth_params.is_none());
+        assert!(service
+            .wait_authenticated_display(&id, &initial, Duration::ZERO, || false)
+            .is_none());
+        assert!(service
+            .wait_authenticated_display(&id, &current, Duration::ZERO, || false)
+            .is_none());
+    }
+
+    #[test]
+    fn wlan_standby_waits_for_phone_prepare_without_opening_the_main_display() {
+        use crate::services::mirror::protocol::*;
+        let cast = Arc::new(CastSession::new());
+        let handler = NativeMirrorChannel {
+            cast: cast.clone(),
+            service: Arc::new(MirrorCastChannelService::new("FIXTURE_PC", "测试电脑")),
+        };
+        let routes = PluginRoutes::default();
+        let peer = PeerIdentity::from_authenticated(Some("F1F2F3F4"), "fixture-phone", None).unwrap();
+        let (route, mut ctx) = fixture_context(&routes, &peer);
+        ctx.direction = ChannelDirection::Outbound;
+        let id = peer.short_id.to_string();
+        let old = cast.begin_operation(&[&id], &interconnect_core::driver_api::StopToken::default());
+        cast.stop_device(&id);
+        cast.standby.track_fixture(peer.short_id, ctx.sender.clone());
+        assert!(route.mark_established());
+        let mut poll = handler.worker_poll(&ctx).unwrap();
+        assert!(poll().unwrap().is_empty());
+        assert!(poll().unwrap().is_empty());
+        assert!(route.take_pending().is_empty());
+        assert!(old.is_stopped());
+        assert!(cast.operation_for(&id).is_none());
+        let request = MirrorCastMessage::SimpleEvent(ProtoSimpleEvent {
+            session_id: 42, event: 16, value: Some(proto_simple_event::Value::VUint32(1)),
+        }).encode();
+        let replies = handler.on_message(&ctx, &request).unwrap();
+        assert!(matches!(MirrorCastMessage::decode(&replies[0]).unwrap(),
+            MirrorCastMessage::SimpleEvent(e) if e.event == 27 && e.session_id == 42));
+        assert!(matches!(MirrorCastMessage::decode(replies.last().unwrap()).unwrap(),
+            MirrorCastMessage::ScreenAction(a) if a.action == screen_action::OPEN_MIRROR_SCREEN
+                && a.open_mirror_screen_from == create_screen_reason::SEND_APP));
+        cast.standby.clear();
+        assert!(!ctx.sender.is_open());
+    }
+
+    #[test]
+    fn outbound_mirror_poll_queues_trust_after_open_and_drains_control_commands() {
+        let cast = Arc::new(CastSession::new());
+        let service = Arc::new(MirrorCastChannelService::new("FIXTUREPC", "Fixture PC"));
+        let handler = NativeMirrorChannel {
+            cast,
+            service: service.clone(),
+        };
+        let routes = PluginRoutes::default();
+        let peer = PeerIdentity::from_authenticated(Some("F1F2F3F4"), "fixture-did", None).unwrap();
+        let route = routes.register(&peer.short_id.to_string(), "com.xiaomi.mirror:cast");
+        let sender = route.sender();
+        // 模拟 `open_native_mirror_cast` 预先入队的 OpenMirrorScreen，与一个运行时反向控制命令。
+        sender.send(b"fixture-open-screen".to_vec()).unwrap();
+        let ctx = ChannelContext {
+            peer: peer.clone(),
+            service_name: "com.xiaomi.mirror:cast".into(),
+            channel_id: 1,
+            direction: ChannelDirection::Outbound,
+            medium: MediumKind::Wlan,
+            trust: AuthenticatedTrust::SameAccount,
+            sender,
+        };
+        let mut poll = handler.worker_poll(&ctx).unwrap();
+
+        // 首轮 `worker_poll` 将 QueryPhoneAuthStatus 附在邮箱尾部并清空当前批次返回值，确保 OpenMirrorScreen 先发。
+        assert!(poll().unwrap().is_empty());
+        let pending = route.take_pending();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0], b"fixture-open-screen");
+        let decoded = MirrorCastMessage::decode_all(&pending[1]).unwrap();
+        assert!(matches!(decoded.as_slice(), [MirrorCastMessage::Trust(_)]));
+
+        // 活跃轮询直接排空定向投屏控制命令，不再等到通道关闭才发送。
+        service.queue_message_for(
+            &peer.short_id.to_string(),
+            &MirrorCastMessage::Command(ProtoCommand {
+                screen_id: 0,
+                down: true,
+                command_type: 4,
+            }),
+        );
+        let active_outbound = poll().unwrap();
+        assert_eq!(active_outbound.len(), 1);
+        let cmds = MirrorCastMessage::decode_all(&active_outbound[0]).unwrap();
+        assert!(matches!(cmds.as_slice(), [MirrorCastMessage::Command(_)]));
+    }
+
+    #[test]
+    fn stopped_inbound_worker_cannot_revive_but_new_authenticated_lease_can() {
+        let cast = Arc::new(CastSession::new());
+        let service = Arc::new(MirrorCastChannelService::new("FIXTUREPC", "Fixture PC"));
+        let handler = NativeMirrorChannel {
+            cast: cast.clone(),
+            service,
+        };
+        let routes = PluginRoutes::default();
+        let peer = PeerIdentity::from_authenticated(
+            Some("F1F2F3F4"),
+            "fixture-did",
+            Some("192.0.2.10:52117".parse().unwrap()),
+        )
+        .unwrap();
+        let route = routes.register(&peer.short_id.to_string(), "com.xiaomi.mirror:cast");
+        assert!(route.mark_established());
+        let sender = route.sender();
+        let ctx = ChannelContext {
+            peer,
+            service_name: "com.xiaomi.mirror:cast".into(),
+            channel_id: 2,
+            direction: ChannelDirection::Inbound,
+            medium: MediumKind::Wlan,
+            trust: AuthenticatedTrust::SameAccount,
+            sender: sender.clone(),
+        };
+        let old_operation = cast.begin_operation(
+            &[&ctx.peer.short_id.to_string(), "192.0.2.10"],
+            &interconnect_core::driver_api::StopToken::default(),
+        );
+        let mut old_poll = handler.worker_poll(&ctx).unwrap();
+        old_poll().unwrap();
+        cast.stop_device("192.0.2.10");
+        for _ in 0..3 {
+            old_poll().unwrap();
+        }
+        assert!(!sender.is_open(), "旧通道不能复活已停止的操作");
+        assert!(old_operation.is_stopped());
+        drop(old_poll);
+        let route = routes.register(&ctx.peer.short_id.to_string(), "com.xiaomi.mirror:cast");
+        assert!(route.mark_established());
+        let sender = route.sender();
+        let ctx = ChannelContext {
+            sender: sender.clone(),
+            ..ctx
+        };
+        let mut poll = handler.worker_poll(&ctx).unwrap();
+        let operation = cast
+            .admit_display(&ctx.peer.short_id.to_string(), "192.0.2.10")
+            .unwrap();
+        assert!(!Arc::ptr_eq(&old_operation, &operation));
+
+        assert!(poll().unwrap().is_empty());
+        assert!(poll().unwrap().is_empty());
+        assert!(poll().unwrap().is_empty());
+        assert!(
+            sender.is_open(),
+            "入站投屏通道不得因历史全局或同 IP 停止标记首轮自关"
+        );
+
+        // 新一轮运行期间用户从原生窗口按 IP 停止投屏，应进入关闭并撤销租约。
+        cast.stop_device("192.0.2.10");
+        let _ = poll().unwrap();
+        assert!(sender.is_open());
+        let _ = poll().unwrap();
+        assert!(!sender.is_open());
+        assert!(operation.is_stopped());
     }
 }

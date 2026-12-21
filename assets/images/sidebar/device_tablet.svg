@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="243" height="165" viewBox="-0.5 -0.5 81 55">
+  <defs>
+    <linearGradient id="rim" x2="1" y2=".08">
+      <stop stop-color="#666d74"/><stop offset=".1" stop-color="#caced3"/>
+      <stop offset=".4" stop-color="#8c9299"/><stop offset=".8" stop-color="#e8edf2"/><stop offset="1" stop-color="#707680"/>
+    </linearGradient>
+    <linearGradient id="teal" x1=".16" y1="0" x2=".78" y2=".97">
+      <stop stop-color="#89b8c5"/><stop offset=".38" stop-color="#b2e2dc"/>
+      <stop offset=".85" stop-color="#ffe8d3"/><stop offset="1" stop-color="#ffd1b2"/>
+    </linearGradient>
+    <linearGradient id="pale" x1=".04" y1=".5" x2=".84" y2=".87">
+      <stop stop-color="#fff1cd"/><stop offset=".52" stop-color="#c7eae3"/>
+      <stop offset=".89" stop-color="#9cd9de"/><stop offset="1" stop-color="#71c3d3"/>
+    </linearGradient>
+    <linearGradient id="mint" x1=".7" y1=".07" x2=".25" y2=".89">
+      <stop stop-color="#d8f4e9"/><stop offset=".55" stop-color="#76c8ce"/><stop offset="1" stop-color="#509eb9"/>
+    </linearGradient>
+    <clipPath id="screen"><rect x="2.9" y="2.9" width="74.2" height="48.2" rx="3.5"/></clipPath>
+  </defs>
+  <rect width="80" height="54" rx="5.5" fill="#151619" stroke="url(#rim)"/>
+  <g clip-path="url(#screen)">
+    <rect width="80" height="54" fill="url(#teal)"/>
+    <path d="M-1 54C4 34 30 32 35-1H0" fill="url(#mint)"/>
+    <path d="M-1 54C48 45 35-3 89 1v57" fill="url(#pale)"/>
+    <path d="M28 54C70 37 36 7 83 1v55" fill="url(#mint)"/>
+    <path d="M37 54C55 36 79 48 80 12v42" fill="url(#teal)"/>
+  </g>
+</svg>

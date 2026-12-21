@@ -1,3 +1,4 @@
+use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT, FONT_BODY_LG, FONT_CAPTION};
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -58,9 +59,9 @@ impl MiShareConfirmWindow {
         window_handle: gpui::AnyWindowHandle,
         in_process: bool,
         auto_accept: bool,
+        client: Option<DaemonClient>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let client = DaemonClient::try_new();
         let size_label = MiShareTransferView::format_bytes(file_size);
         let initial_phase = if auto_accept {
             ConfirmPhase::Receiving {
@@ -327,7 +328,7 @@ impl Render for MiShareConfirmWindow {
             ConfirmPhase::Confirming | ConfirmPhase::Completed { .. } => div()
                 .w_full()
                 .truncate()
-                .text_size(px(12.0))
+                .text_size(px(FONT_CAPTION))
                 .text_color(palette.text_secondary)
                 .child(sender_line)
                 .into_any_element(),
@@ -350,7 +351,7 @@ impl Render for MiShareConfirmWindow {
                         div()
                             .w_full()
                             .truncate()
-                            .text_size(px(12.0))
+                            .text_size(px(FONT_CAPTION))
                             .text_color(palette.text_secondary)
                             .child(prog_text),
                     )
@@ -459,15 +460,12 @@ impl Render for MiShareConfirmWindow {
 
         div()
             .id("mishare-confirm-root")
-            .key_context("MiShareConfirm")
-            .focus_scope(30, cx)
+            .focus_scope_with_context(30, "MiShareConfirm", cx)
             .track_focus(&self.focus_handle(cx))
             .on_action(cx.listener(Self::on_close))
             .on_action(cx.listener(Self::on_accept_or_open))
             .size_full()
             .bg(palette.bg_canvas)
-            .border_1()
-            .border_color(palette.border)
             .overflow_hidden()
             .flex()
             .flex_col()
@@ -490,7 +488,7 @@ impl Render for MiShareConfirmWindow {
                             .window_drag_area()
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(FONT_BODY_COMPACT))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(palette.text_primary)
                                     .child(title_str),
@@ -548,7 +546,7 @@ impl Render for MiShareConfirmWindow {
                                 div()
                                     .w_full()
                                     .truncate()
-                                    .text_size(px(14.0))
+                                    .text_size(px(FONT_BODY_LG))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(palette.text_primary)
                                     .child(self.file_name.clone()),

@@ -14,7 +14,8 @@ use crate::{
     driver_api::StopToken,
     identity::{cert_enrol::DeviceIdentity, profile::LinuxDeviceProfile, x509::VerifiedXiaomiPeer},
     netbus::peer::{PeerIdentity, ShortDeviceId},
-    sdk::{AuthenticatedTrust, ChannelDirection, MediumKind, ServiceRegistry},
+    domain::channel::{AuthenticatedTrust, ChannelDirection, MediumKind},
+    service_contract::ServiceRegistry,
     transport::p2p::{addr_is_lan, P2pPolicy},
     wire::{
         kcp::XiaomiKcpSession,
@@ -93,7 +94,7 @@ fn push_logical_tail(pending: &mut VecDeque<Vec<u8>>, frame: LogiConnFrame) -> R
 
 fn poll_wait(stop: &StopToken, deadline: Instant) -> Result<()> {
     stop.check()?;
-    ensure!(Instant::now() < deadline, "WLAN 物理认证超时");
+    ensure!(Instant::now() < deadline, std::io::Error::new(std::io::ErrorKind::TimedOut, "WLAN 物理认证超时"));
     std::thread::sleep(Duration::from_millis(5));
     Ok(())
 }
@@ -125,24 +126,40 @@ pub fn connect_authenticated_for_peer(
     expected: Option<ShortDeviceId>,
     timeout: Duration,
 ) -> Result<AuthenticatedWlan> {
+    connect_authenticated_for_peer_tracked(endpoint, identity, profile, device_name, stores, p2p, stop, expected, timeout, &|| {})
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn connect_authenticated_for_peer_tracked(
+    endpoint: SocketAddr,
+    identity: &DeviceIdentity,
+    profile: &LinuxDeviceProfile,
+    device_name: &str,
+    stores: &mut IdentityStores,
+    p2p: &P2pPolicy,
+    stop: &StopToken,
+    expected: Option<ShortDeviceId>,
+    timeout: Duration,
+    authenticating: &impl Fn(),
+) -> Result<AuthenticatedWlan> {
     stop.check()?;
     stores.reload_from_disk(identity)?;
     let (quick, expected_did) = OutboundQuick::select(expected, stores)?;
     if quick.is_some() {
         let started = Instant::now();
         match connect_with_bootstrap(endpoint, identity, profile, device_name, stores, p2p,
-            stop, quick, expected, expected_did.as_deref(), timeout.min(Duration::from_secs(8))) {
+            stop, quick, expected, expected_did.as_deref(), timeout.min(Duration::from_secs(8)), authenticating) {
             Ok(auth) => return Ok(auth),
             Err(error) => {
                 stop.check()?;
-                tracing::debug!(%error, "可信快速连接未完成，重新进行证书认证");
+                tracing::warn!(%error, "可信快速连接未完成，重新进行证书认证");
                 return connect_with_bootstrap(endpoint, identity, profile, device_name, stores, p2p,
-                    stop, None, expected, expected_did.as_deref(), timeout.saturating_sub(started.elapsed()));
+                    stop, None, expected, expected_did.as_deref(), timeout.saturating_sub(started.elapsed()), authenticating);
             }
         }
     }
     connect_with_bootstrap(endpoint, identity, profile, device_name, stores, p2p,
-        stop, None, expected, expected_did.as_deref(), timeout)
+        stop, None, expected, expected_did.as_deref(), timeout, authenticating)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -158,9 +175,10 @@ fn connect_with_bootstrap(
     expected: Option<ShortDeviceId>,
     expected_did: Option<&str>,
     timeout: Duration,
+    authenticating: &impl Fn(),
 ) -> Result<AuthenticatedWlan> {
     stop.check()?;
-    ensure!(!timeout.is_zero(), "WLAN 物理认证超时");
+    ensure!(!timeout.is_zero(), std::io::Error::new(std::io::ErrorKind::TimedOut, "WLAN 物理认证超时"));
     let mut state = ClientAuthSession::new(identity, None)?;
     let initial = match &quick {
         Some(candidate) => candidate.initial(&state, identity, super::shared_routes::master_message_center_request())?,
@@ -171,6 +189,8 @@ fn connect_with_bootstrap(
         Some(addr_is_lan(endpoint)), p2p,
     )?;
     let mut session = XiaomiKcpSession::connect(endpoint)?;
+    authenticating();
+    stop.check()?;
     session.send_message(&request)?;
     let deadline = Instant::now() + timeout;
     let mut display = None;
@@ -178,7 +198,7 @@ fn connect_with_bootstrap(
     let mut quick_peer_id = None;
     loop {
         stop.check()?;
-        ensure!(Instant::now() < deadline, "WLAN 物理认证超时");
+        ensure!(Instant::now() < deadline, std::io::Error::new(std::io::ErrorKind::TimedOut, "WLAN 物理认证超时"));
         for message in session.poll_messages()? {
             if state.is_complete() || quick_peer_id.is_some() {
                 pending.push_back(message);
@@ -283,13 +303,19 @@ fn handle_outbound_logical(
         match candidate.handle(state, &logical, account_uid)? {
             QuickProgress::AwaitingResponse => {}
             QuickProgress::Connected(peer_id) => *quick_peer_id = Some(peer_id),
-            QuickProgress::Rejected(peer_id) => {
+            QuickProgress::Rejected {
+                peer_id,
+                embedded_auth,
+            } => {
                 // 明确的快速拒绝只允许回退到完整 AccountPair，不能把拒绝本身当成已认证。
                 *quick = None;
                 state.peer_id = Some(peer_id);
                 let notify = state.handshake.start()?;
                 state.send_auth_payload(session, &notify)?;
                 state.client_auth_payloads = state.client_auth_payloads.saturating_add(1);
+                if let Some(auth_frame) = embedded_auth {
+                    state.handle_auth(session, auth_frame)?;
+                }
             }
         }
         Ok(())
@@ -321,6 +347,29 @@ pub(crate) fn accept_authenticated_for_services(
     stop: &StopToken, timeout: Duration, registry: &ServiceRegistry,
 ) -> Result<AuthenticatedWlan> {
     accept_authenticated_inner(session, identity, profile, device_name, stores, p2p, stop, timeout, Some(registry))
+}
+
+fn same_canonical_wlan_service(
+    sync_service: &str,
+    request_service: &str,
+    registry: Option<&ServiceRegistry>,
+) -> bool {
+    sync_service == request_service
+        || registry.is_some_and(|registry| {
+            let Ok(sync_spec) =
+                registry.admitted_spec(sync_service, AuthenticatedTrust::SameAccount, MediumKind::Wlan)
+            else {
+                return false;
+            };
+            let Ok(req_spec) = registry.admitted_spec(
+                request_service,
+                AuthenticatedTrust::SameAccount,
+                MediumKind::Wlan,
+            ) else {
+                return false;
+            };
+            sync_spec.canonical_name == req_spec.canonical_name
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -362,10 +411,15 @@ fn accept_authenticated_inner(
                 let preparation = prepare_inbound_authentication(initial, &candidates, display, identity.clone(), stores,
                     |bytes| decode_authenticated_request(bytes, service_allowed),
                     |initial, resolved| {
-                        ensure!(resolved.request.service_name == initial.sync_info.service_name
-                            && resolved.request.timeout == initial.sync_info.timeout
-                            && resolved.request.trust_level == initial.sync_info.trust_level,
-                            "快速连接请求与根线路 SyncInfo 不匹配");
+                        if initial.sync_info.service_name == MESSAGE_CENTER_SYNC_SERVICE {
+                            ensure!(resolved.request.service_name == initial.sync_info.service_name
+                                && resolved.request.timeout == initial.sync_info.timeout
+                                && resolved.request.trust_level == initial.sync_info.trust_level,
+                                "快速连接请求与根线路 SyncInfo 不匹配");
+                        } else {
+                            ensure!(same_canonical_wlan_service(&initial.sync_info.service_name, &resolved.request.service_name, registry),
+                                "快速连接请求与根线路 SyncInfo 不匹配");
+                        }
                         validate_root_request(&resolved.request, registry)
                     })?;
                 let peer_on_lan = session.peer_addr().ok().map(addr_is_lan);
@@ -411,8 +465,13 @@ fn accept_authenticated_inner(
             }
             let accepted_request = authenticated.pending_request.take();
             if let Some(request) = accepted_request.as_ref() {
-                ensure!(request.service_name == wire.0 && request.timeout == wire.1 && request.trust_level == wire.2,
-                    "已认证 Request 与根线路 SyncInfo 不匹配");
+                if wire.0 == MESSAGE_CENTER_SYNC_SERVICE {
+                    ensure!(request.service_name == wire.0 && request.timeout == wire.1 && request.trust_level == wire.2,
+                        "已认证 Request 与根线路 SyncInfo 不匹配");
+                } else {
+                    ensure!(same_canonical_wlan_service(&wire.0, &request.service_name, registry),
+                        "已认证 Request 与根线路 SyncInfo 不匹配");
+                }
                 validate_root_request(request, registry)?;
                 super::shared_routes::send_subroute_accept_response_with_upgrade(
                     &mut session, authenticated.local_id, authenticated.peer_id,
@@ -581,6 +640,208 @@ mod tests {
             assert_eq!(stores.d2d_keys.len(), 0);
             server.join().unwrap();
         });
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn outbound_quick_accepts_hyperos_minimal_reciprocal_and_enforces_encrypted_response() {
+        use crate::wire::{
+            logical_channel::encode_protocol_miconnect_frame,
+            netbus_frame::{
+                build_miconnect_logical_frame, encode_logi_conn_inner_frame,
+                response_inner_frame, sync_info_inner_frame, LogiConnResponseFrame,
+                LogiConnSyncInfoFrame, UidFeatureInfo,
+            },
+        };
+
+        let authority = TestAuthority::new();
+        let (_, server_identity) = authority.identity("fixture-account");
+        let (_, client_identity) = authority.identity("fixture-account");
+        let expected = ShortDeviceId::from_cert_did(&server_identity.did).unwrap();
+        let root = std::env::temp_dir().join(format!("sdk-quick-hyperos-{}", uuid::Uuid::new_v4()));
+        let mut stores = IdentityStores::load_for_generation(
+            BootstrapPaths::for_data_dir(&root),
+            &client_identity,
+            StopToken::default(),
+        )
+        .unwrap();
+        let (leaf, issuer) = server_identity.verified_enrolled_material().unwrap();
+        let verified_peer =
+            crate::identity::x509::verify_xiaomi_leaf_at(&leaf, &issuer, crate::util::clock::unix_seconds())
+                .unwrap();
+        stores
+            .record_device_auth(&client_identity, &verified_peer, 11, 22, [0x42; 32])
+            .unwrap();
+
+        let (Some(mut quick), _) = OutboundQuick::select(Some(expected), &stores).unwrap() else {
+            panic!("应当找到已持久化的快速连接候选");
+        };
+        let auth = ClientAuthSession::new(&client_identity, None).unwrap();
+        let reverse_keys = crate::auth::d2d_cipher::DirectionalD2dKeys::from_shared_session_key([0x42; 32]);
+
+        // 正例：真实 HyperOS 互惠 SyncInfo 可能携带 remote_id=0、空 service_name、trust_level=0、timeout=0 且省略 encrypted_cred。
+        let sync_body = encode_logi_conn_inner_frame(&sync_info_inner_frame(LogiConnSyncInfoFrame {
+            timeout: 0,
+            trust_level: 0,
+            device_key: 11,
+            service_name: String::new(),
+            uid_feature: Some(UidFeatureInfo::for_account_uid(&server_identity.uid).unwrap()),
+            encrypted_cred: Vec::new(),
+            field7_unknown: 0,
+            field8_unknown: Vec::new(),
+        }))
+        .unwrap();
+        let sync_frame = LogiConnFrame {
+            local_id: 9,
+            remote_id: 0,
+            logi_conn_id: auth.logi_conn_id,
+            encrypt: false,
+            data: sync_body,
+        };
+        assert!(matches!(
+            quick.handle(&auth, &sync_frame, &client_identity.uid).unwrap(),
+            QuickProgress::AwaitingResponse
+        ));
+
+        // 负例：未开启 D2D 加密的 Response 不得推进为已连接。
+        let plain_resp_body = encode_logi_conn_inner_frame(&response_inner_frame(LogiConnResponseFrame {
+            status: 0,
+            description: String::new(),
+            private_data: Vec::new(),
+            field3_enabled: true,
+            tunnel_capacity: None,
+        }))
+        .unwrap();
+        let plain_resp = LogiConnFrame {
+            local_id: 9,
+            remote_id: u32::from(auth.local_id),
+            logi_conn_id: auth.logi_conn_id,
+            encrypt: false,
+            data: plain_resp_body,
+        };
+        assert!(quick.handle(&auth, &plain_resp, &client_identity.uid).is_err());
+
+        // 正例：经对端 D2D 出站密钥加密认证的 Response(status=0) 完成快连。
+        let resp_outer = encode_protocol_miconnect_frame(
+            9,
+            auth.local_id,
+            auth.logi_conn_id,
+            &response_inner_frame(LogiConnResponseFrame {
+                status: 0,
+                description: String::new(),
+                private_data: Vec::new(),
+                field3_enabled: true,
+                tunnel_capacity: None,
+            }),
+            Some(&reverse_keys),
+        )
+        .unwrap();
+        let enc_resp = decode_miconnect_frame(&resp_outer)
+            .unwrap()
+            .frame_v0
+            .unwrap()
+            .logi_conn_frames
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(matches!(
+            quick.handle(&auth, &enc_resp, &client_identity.uid).unwrap(),
+            QuickProgress::Connected(9)
+        ));
+
+        // 负例：账号不匹配的 SyncInfo 仍被严格拒绝。
+        let (Some(mut mismatch_quick), _) = OutboundQuick::select(Some(expected), &stores).unwrap() else {
+            panic!("应当重新选出快速连接候选");
+        };
+        let bad_sync = encode_logi_conn_inner_frame(&sync_info_inner_frame(LogiConnSyncInfoFrame {
+            timeout: 0,
+            trust_level: 0,
+            device_key: 11,
+            service_name: String::new(),
+            uid_feature: Some(UidFeatureInfo::for_account_uid("other-account").unwrap()),
+            encrypted_cred: Vec::new(),
+            field7_unknown: 0,
+            field8_unknown: Vec::new(),
+        }))
+        .unwrap();
+        let bad_bytes = build_miconnect_logical_frame(9, 0, auth.logi_conn_id, false, &bad_sync).unwrap();
+        let bad_frame = decode_miconnect_frame(&bad_bytes)
+            .unwrap()
+            .frame_v0
+            .unwrap()
+            .logi_conn_frames
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(mismatch_quick.handle(&auth, &bad_frame, &client_identity.uid).is_err());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn outbound_quick_rejection_preserves_embedded_auth_and_stays_unauthenticated() {
+        use crate::wire::netbus_frame::{
+            auth_handshake_inner_frame, encode_logi_conn_inner_frame, sync_info_inner_frame,
+            AuthHandshakeFrame, LogiConnSyncInfoFrame, UidFeatureInfo,
+        };
+
+        let authority = TestAuthority::new();
+        let (_, server_identity) = authority.identity("fixture-account");
+        let (_, client_identity) = authority.identity("fixture-account");
+        let expected = ShortDeviceId::from_cert_did(&server_identity.did).unwrap();
+        let root = std::env::temp_dir().join(format!("sdk-quick-reject-{}", uuid::Uuid::new_v4()));
+        let mut stores = IdentityStores::load_for_generation(
+            BootstrapPaths::for_data_dir(&root),
+            &client_identity,
+            StopToken::default(),
+        )
+        .unwrap();
+        let (leaf, issuer) = server_identity.verified_enrolled_material().unwrap();
+        let verified_peer =
+            crate::identity::x509::verify_xiaomi_leaf_at(&leaf, &issuer, crate::util::clock::unix_seconds())
+                .unwrap();
+        stores
+            .record_device_auth(&client_identity, &verified_peer, 11, 22, [0x42; 32])
+            .unwrap();
+
+        let (Some(mut quick), _) = OutboundQuick::select(Some(expected), &stores).unwrap() else {
+            panic!("应当找到快速连接候选");
+        };
+        let auth = ClientAuthSession::new(&client_identity, None).unwrap();
+        let embedded = encode_logi_conn_inner_frame(&auth_handshake_inner_frame(AuthHandshakeFrame {
+            key_index: 99,
+            data: vec![1, 2, 3, 4],
+        }))
+        .unwrap();
+        let reject_body = encode_logi_conn_inner_frame(&sync_info_inner_frame(LogiConnSyncInfoFrame {
+            timeout: 0,
+            trust_level: 0,
+            device_key: 0,
+            service_name: String::new(),
+            uid_feature: Some(UidFeatureInfo::for_account_uid(&server_identity.uid).unwrap()),
+            encrypted_cred: Vec::new(),
+            field7_unknown: 0,
+            field8_unknown: embedded,
+        }))
+        .unwrap();
+        let reject_frame = LogiConnFrame {
+            local_id: 7,
+            remote_id: 0,
+            logi_conn_id: auth.logi_conn_id,
+            encrypt: false,
+            data: reject_body,
+        };
+        match quick.handle(&auth, &reject_frame, &client_identity.uid).unwrap() {
+            QuickProgress::Rejected {
+                peer_id: 7,
+                embedded_auth: Some(auth_frame),
+            } => {
+                assert_eq!(auth_frame.key_index, 99);
+                assert_eq!(auth_frame.data, vec![1, 2, 3, 4]);
+            }
+            _ => panic!("快连拒绝帧必须保留 peer_id 与内嵌握手载荷且不得认证通过"),
+        }
+
         let _ = std::fs::remove_dir_all(root);
     }
 }

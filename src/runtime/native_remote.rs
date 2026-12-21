@@ -1,17 +1,15 @@
 //! 将远程文件服务的顺序开通计划绑定到当前 SDK 运行代次。
-//! 不持有物理会话或直接读取线路帧；仅消费已认证路由事件和取消租约。
+//! 不持有物理会话或直接读取线路帧；以实际租约状态推进双通道编排。
 
-use crate::continuity::session::route_orchestration::RouteOrchestrator;
 use crate::services::remote_file::{
     orchestrator::{is_distributed_file_control_service, is_distributed_file_data_service, RemoteFileRouteOrchestrator},
     RemoteFileService,
 };
-use interconnect_core::sdk::{ChannelLeaseId, ChannelSender, EngineEvent, EngineRoutes, StreamOpenHandle, protocol::peer::ShortDeviceId};
+use interconnect_core::sdk::{ChannelSender, ChannelSnapshot, ChannelState, EngineRoutes, StreamOpenHandle, protocol::peer::ShortDeviceId};
 use std::{collections::HashMap, sync::Arc, time::{Duration, Instant}};
 
-// 逻辑协商 30 秒后另有数据 Socket 协商窗口。事件有界队列遗漏时必须主动回收。
+// 逻辑协商和数据 Socket 的总期限；它只用于取消，不作为就绪依据。
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(55);
-const FAILURE_EVENT_GRACE: Duration = Duration::from_millis(250);
 
 enum Lease {
     Rpc(ChannelSender),
@@ -19,16 +17,10 @@ enum Lease {
 }
 
 impl Lease {
-    fn lease_id(&self) -> ChannelLeaseId {
+    fn snapshot(&self) -> ChannelSnapshot {
         match self {
-            Self::Rpc(sender) => sender.lease_id(),
-            Self::Stream(stream) => stream.lease_id(),
-        }
-    }
-    fn is_open(&self) -> bool {
-        match self {
-            Self::Rpc(sender) => sender.is_open(),
-            Self::Stream(stream) => stream.is_open(),
+            Self::Rpc(sender) => sender.snapshot(),
+            Self::Stream(stream) => stream.snapshot(),
         }
     }
     fn close(&self) {
@@ -44,8 +36,6 @@ struct Attempt {
     trust: u32,
     lease: Lease,
     started: Instant,
-    closed_since: Option<Instant>,
-    socket_open: bool,
 }
 
 struct PeerPlan {
@@ -65,63 +55,46 @@ impl NativeRemotePlans {
     }
 
     pub(super) fn start(&mut self, peer: &str) {
+        self.tick();
         let Some(identity) = self.routes.resolve_peer(peer) else {
             self.service.record_channel_error(peer, "远程文件对端尚未完成 WLAN 认证");
             return;
         };
         let key = identity.short_id;
-        if self.peers.get(&key).is_some_and(|plan| {
-            !plan.planner.has_terminal_error()
-                && (plan.planner.has_pending_actions()
-                    || plan.attempts.values().any(|attempt| !attempt.socket_open)
-                    || (plan.attempts.len() == 2 && plan.attempts.values().all(|attempt| attempt.lease.is_open())))
-        }) {
-            return;
+        let peer = key.to_string();
+        if let Some(plan) = self
+            .peers
+            .get(&key)
+            .filter(|plan| !plan.planner.has_terminal_error())
+        {
+            if plan.planner.has_pending_actions()
+                || plan.attempts.values().any(|attempt| !matches!(attempt.lease.snapshot().state, ChannelState::Open))
+            {
+                return;
+            }
+            if plan.attempts.len() == 2
+                && plan.attempts.values().all(|attempt| attempt.lease.snapshot().state == ChannelState::Open)
+            {
+                // 双通道已连通但尚未拿到 SMB 凭据时，补发初始化 RPC 重新拉起手机端 MiDFS/SMB。
+                if !self.service.has_active_smb(&peer) {
+                    self.service.mark_connecting(&peer);
+                    for pkt in self.service.build_initial_control_rpcs() {
+                        self.service.enqueue_rpc(&peer, pkt);
+                    }
+                }
+                return;
+            }
         }
         if let Some(plan) = self.peers.remove(&key) {
             for attempt in plan.attempts.values() { attempt.lease.close(); }
         }
-        let peer = key.to_string();
         let endpoint = identity.endpoint.map(|address| address.ip().to_string()).unwrap_or_default();
         self.service.register_peer(&peer, "", &endpoint);
         self.service.mark_connecting(&peer);
-        let mut planner = RemoteFileRouteOrchestrator::with_service(self.service.clone(), Default::default());
+        let mut planner = RemoteFileRouteOrchestrator::with_service(self.service.clone());
         planner.request_connect_at(&peer, Instant::now());
         self.peers.insert(key, PeerPlan { planner, attempts: HashMap::new() });
         self.tick();
-    }
-
-    pub(super) fn on_event(&mut self, event: &EngineEvent) {
-        let now = Instant::now();
-        match event {
-            EngineEvent::LogicalChannelConfirmed { peer, service_name, trust_level, lease_id } => {
-                let Some(plan) = self.peers.get_mut(&peer.short_id) else { return; };
-                if plan.attempts.get(service_name).is_some_and(|attempt| attempt.trust == *trust_level && attempt.lease.lease_id() == *lease_id && attempt.lease.is_open()) {
-                    plan.planner.on_route_confirmed_at(service_name, &peer.short_id.to_string(), *trust_level, now);
-                }
-            }
-            EngineEvent::LogicalChannelFailed { peer, service_name, trust_level, status, detail, lease_id } => {
-                let Some(plan) = self.peers.get_mut(&peer.short_id) else { return; };
-                if plan.attempts.get(service_name).is_some_and(|attempt| attempt.trust == *trust_level && attempt.lease.lease_id() == *lease_id && !attempt.socket_open) {
-                    plan.attempts.remove(service_name);
-                    plan.planner.on_route_failed_at(service_name, &peer.short_id.to_string(), *trust_level, *status, detail, now);
-                }
-            }
-            EngineEvent::ChannelOpened { peer, service_name, lease_id, .. } => {
-                let Some(plan) = self.peers.get_mut(&peer.short_id) else { return; };
-                let Some(attempt) = plan.attempts.get_mut(service_name).filter(|attempt| attempt.lease.lease_id() == *lease_id) else { return; };
-                attempt.socket_open = true;
-                // 若成功逻辑应答事件因队列满而丢失，数据通道实际开启也是更强的确认。
-                plan.planner.on_route_confirmed_at(service_name, &peer.short_id.to_string(), attempt.trust, now);
-            }
-            EngineEvent::PeerDisconnected { peer } => {
-                if let Some(plan) = self.peers.remove(&peer.short_id) {
-                    for attempt in plan.attempts.values() { attempt.lease.close(); }
-                    self.service.record_channel_error(&peer.short_id.to_string(), "远程文件对端连接已断开");
-                }
-            }
-            _ => {}
-        }
     }
 
     pub(super) fn tick(&mut self) {
@@ -137,23 +110,36 @@ impl NativeRemotePlans {
                 continue;
             }
             let mut failed = Vec::new();
-            let mut closed = Vec::new();
-            for (service, attempt) in &mut plan.attempts {
-                if !attempt.lease.is_open() {
-                    if attempt.socket_open {
-                        closed.push(service.clone());
-                    } else if now.duration_since(*attempt.closed_since.get_or_insert(now)) >= FAILURE_EVENT_GRACE {
-                        failed.push(service.clone());
-                    }
-                } else if !attempt.socket_open && now.duration_since(attempt.started) >= ATTEMPT_TIMEOUT {
+            let mut interrupted = false;
+            for (service, attempt) in &plan.attempts {
+                let snapshot = attempt.lease.snapshot();
+                if snapshot.state.is_terminal() {
+                    if snapshot.was_established { interrupted = true; }
+                    else { failed.push((service.clone(), snapshot.wire_status, snapshot.detail.unwrap_or_else(|| "远程文件通道协商关闭".into()))); }
+                } else if snapshot.state != ChannelState::Open && now.duration_since(attempt.started) >= ATTEMPT_TIMEOUT {
                     attempt.lease.close();
-                    failed.push(service.clone());
+                    failed.push((service.clone(), None, "远程文件通道协商超时".into()));
+                } else if matches!(snapshot.state, ChannelState::Confirmed | ChannelState::Open) {
+                    plan.planner.on_route_confirmed_at(service, &peer.to_string(), attempt.trust, now);
                 }
             }
-            for service in closed { plan.attempts.remove(&service); }
-            for service in failed {
+            if interrupted {
+                for attempt in plan.attempts.values() { attempt.lease.close(); }
+                plan.attempts.clear();
+                plan.planner.interrupt(&peer.to_string(), "远程文件已建立的通道断开");
+                continue;
+            }
+            // 控制通道失败时撤销依赖它的本轮数据租约及开通计划。
+            if failed.iter().any(|(service, _, _)| is_distributed_file_control_service(service)) {
+                plan.attempts.retain(|service, attempt| {
+                    if !is_distributed_file_data_service(service) { return true; }
+                    attempt.lease.close();
+                    false
+                });
+            }
+            for (service, status, detail) in failed {
                 if let Some(attempt) = plan.attempts.remove(&service) {
-                    plan.planner.on_route_failed_at(&attempt.service_name, &peer.to_string(), attempt.trust, None, "远程文件通道关闭或协商超时", now);
+                    plan.planner.on_route_failed_at(&attempt.service_name, &peer.to_string(), attempt.trust, status, &detail, now);
                 }
             }
             if plan.planner.has_terminal_error() {
@@ -174,8 +160,6 @@ impl NativeRemotePlans {
                             trust: action.trust_level,
                             lease,
                             started: now,
-                            closed_since: None,
-                            socket_open: false,
                         });
                     }
                     Err(error) => plan.planner.on_route_failed_at(&action.service_name, &peer.to_string(), action.trust_level, None, &error.to_string(), now),

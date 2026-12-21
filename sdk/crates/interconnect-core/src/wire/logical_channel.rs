@@ -176,6 +176,18 @@ pub fn encode_protocol_miconnect_frame(
     )
 }
 
+/// 为完整 MiConnect 逻辑协议帧附加 TransPacket 类型头；保持调用者所选择的加密状态。
+pub fn encode_logical_transport_packet(
+    local_id: u8,
+    peer_id: u8,
+    connection_id: u32,
+    frame: &LogiConnInnerFrame,
+    keys: Option<&DirectionalD2dKeys>,
+) -> anyhow::Result<Vec<u8>> {
+    let outer = encode_protocol_miconnect_frame(local_id, peer_id, connection_id, frame, keys)?;
+    super::trans_packet::encode_trans_packet(super::netbus_frame::TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)
+}
+
 
 /// 解码单条已路由的 protobuf 逻辑帧。
 pub fn decode_protocol_logical_frame(

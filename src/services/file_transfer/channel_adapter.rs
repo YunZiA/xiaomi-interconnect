@@ -1,7 +1,7 @@
 //! 已认证互传数据通道登记。控制、ExpressDataSocket 和落盘仍由文件传输业务处理。
 
 use super::FileTransferEngine;
-use crate::continuity::session::inline_business::{
+use interconnect_core::sdk::{
     InlineBusinessHandler, InlineBusinessRegistry, InlineRouteContext, InlineTrustPolicy,
 };
 use interconnect_core::sdk::{

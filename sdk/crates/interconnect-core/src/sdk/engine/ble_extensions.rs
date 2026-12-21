@@ -1,10 +1,11 @@
 //! SDK BLE 原生角色的可公开业务扩展入口。扩展只提供驱动、特征定义、观察与广播业务字节，
 //! 扫描、GATT 外设和广播注册始终由当前 Engine 代次所有。
 
-use super::{EngineState, InterconnectEngine};
+use super::{authenticated::AuthenticatedGeneration, EngineState, InterconnectEngine};
+use super::super::{SdkResult, error::sdk_require};
 use crate::{ble_proto::XiaomiBleAdvertisement, driver_api::{BleDriver, BoxFuture, GattServiceDefinition, StopToken}};
-use anyhow::{ensure, Result};
-use std::{collections::VecDeque, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use anyhow::Result;
+use std::{collections::VecDeque, sync::{Arc, Mutex, Weak}, time::{Duration, Instant}};
 use tokio::sync::mpsc;
 
 /// 每次引擎启动打开实际平台驱动；不存在适配器时 WLAN 仍可独立运行。
@@ -27,6 +28,7 @@ struct RunState {
     generation: Option<u64>,
     identity_revision: u64,
     advertisement_revision: u64,
+    last_a2_iv: u16,
     a2_payload: Vec<u8>,
     observations: VecDeque<BleObservation>,
     subscribers: Vec<mpsc::Sender<BleObservation>>,
@@ -97,46 +99,78 @@ pub struct BleAdvertisementPublisher {
     generation: u64,
     identity_revision: u64,
     stop: StopToken,
+    roles: Arc<crate::ble_proto::BleRoles>,
+    authenticated: Option<Weak<AuthenticatedGeneration>>,
 }
 
 impl BleAdvertisementPublisher {
     pub fn generation(&self) -> u64 { self.generation }
 
     /// 成功表示更新已进入当前广播工作者的最新值槽；不是原生广播送达保证。
-    pub fn publish_a2(&self, payload: Vec<u8>) -> Result<()> {
-        ensure!(payload.is_empty() || (8..=u8::MAX as usize).contains(&payload.len()), "FCC0 广播业务数据长度无效");
-        self.update(Some(payload))
+    pub fn publish_a2(&self, payload: Vec<u8>) -> SdkResult<()> {
+        sdk_require!(payload.is_empty() || (8..=u8::MAX as usize).contains(&payload.len()), InvalidArgument, "FCC0 广播业务数据长度无效");
+        self.update(|state| {
+            if !payload.is_empty() { self.require_business_advertising()?; }
+            state.a2_payload = payload;
+            Ok(())
+        })
+    }
+
+    /// 用当前认证代次的密钥提交 FCC0 A2 明文，密钥及协议 IV 由 SDK 管理。
+    pub fn publish_encrypted_a2(&self, clear: &[u8]) -> SdkResult<()> {
+        sdk_require!((1..=u8::MAX as usize - 8).contains(&clear.len()), InvalidArgument, "FCC0 广播业务数据长度无效");
+        self.update(|state| {
+            let authenticated = self.require_business_advertising()?;
+            let key = authenticated.advertising_key().ok_or_else(|| {
+                super::super::SdkError::new(super::super::SdkErrorCode::AuthenticationFailed, "认证代次密钥不可用")
+            })?;
+            state.last_a2_iv = state.last_a2_iv.wrapping_add(1).max(1);
+            let mut encryptor = crate::wire::adv_crypto::AdvertisingEncryptor::new(key, state.last_a2_iv);
+            state.a2_payload = encryptor.encrypt_fcc0_payload(clear);
+            Ok(())
+        })
+    }
+
+    /// 当前角色须实际支持扩展广播，legacy 广播无法承载 A2。
+    pub fn can_publish_a2(&self) -> bool {
+        !self.stop.is_stopped() && self.require_business_advertising().is_ok()
+    }
+
+    fn require_business_advertising(&self) -> SdkResult<Arc<AuthenticatedGeneration>> {
+        sdk_require!(self.roles.extended_advertising_active(self.generation), ServiceUnavailable, "FCC0 扩展广播不可用");
+        self.authenticated.as_ref().and_then(Weak::upgrade).filter(|auth| auth.is_usable())
+            .ok_or_else(|| super::super::SdkError::new(super::super::SdkErrorCode::AuthenticationFailed, "BLE 广播身份尚未认证"))
     }
 
     /// 宿主属性变更后可重新生成当前广播，同时保留最近的业务 A2 数据。
-    pub fn refresh(&self) -> Result<()> { self.update(None) }
+    pub fn refresh(&self) -> SdkResult<()> { self.update(|_| Ok(())) }
 
-    fn update(&self, payload: Option<Vec<u8>>) -> Result<()> {
-        self.stop.check()?;
+    fn update(&self, update: impl FnOnce(&mut RunState) -> SdkResult<()>) -> SdkResult<()> {
+        sdk_require!(!self.stop.is_stopped(), Disconnected, "BLE 广播更新句柄已失效");
         let mut state = self.extensions.state.lock().unwrap();
-        self.stop.check()?;
-        ensure!(state.generation == Some(self.generation) && state.identity_revision == self.identity_revision, "BLE 广播更新句柄已失效");
-        if let Some(payload) = payload { state.a2_payload = payload; }
+        sdk_require!(!self.stop.is_stopped(), Disconnected, "BLE 广播更新句柄已失效");
+        sdk_require!(state.generation == Some(self.generation) && state.identity_revision == self.identity_revision, Disconnected, "BLE 广播更新句柄已失效");
+        update(&mut state)?;
         state.advertisement_revision = state.advertisement_revision.wrapping_add(1);
         Ok(())
     }
 }
 
 impl InterconnectEngine {
-    pub fn register_ble_driver_factory(&self, factory: Arc<dyn BleDriverFactory>) -> Result<()> {
+    pub fn register_ble_driver_factory(&self, factory: Arc<dyn BleDriverFactory>) -> SdkResult<()> {
         let lifecycle = self.inner.lifecycle.lock().unwrap();
-        ensure!(matches!(lifecycle.state, EngineState::Created | EngineState::Stopped), "BLE 驱动工厂应在启动前注册");
-        ensure!(self.inner.drivers.ble.is_none(), "已提供固定 BLE 驱动");
+        sdk_require!(matches!(lifecycle.state, EngineState::Created | EngineState::Stopped), InvalidState, "BLE 驱动工厂应在启动前注册");
+        sdk_require!(self.inner.drivers.ble.is_none(), InvalidState, "已提供固定 BLE 驱动");
         let mut slot = self.inner.ble_extensions.driver_factory.lock().unwrap();
-        ensure!(slot.is_none(), "BLE 驱动工厂已注册");
+        sdk_require!(slot.is_none(), InvalidState, "BLE 驱动工厂已注册");
         *slot = Some(factory);
         Ok(())
     }
 
     /// 工厂每代次只构造一次业务特征定义；SDK 将其与通用外设配置合并后原子注册。
-    pub fn register_ble_peripheral_factory(&self, factory: Arc<BlePeripheralFactory>) -> Result<()> {
+    pub fn register_ble_peripheral_factory(&self, factory: Arc<BlePeripheralFactory>) -> SdkResult<()> {
         let lifecycle = self.inner.lifecycle.lock().unwrap();
-        ensure!(matches!(lifecycle.state, EngineState::Created | EngineState::Stopped), "BLE 外设扩展应在启动前注册");
+        sdk_require!(matches!(lifecycle.state, EngineState::Created | EngineState::Stopped), InvalidState, "BLE 外设扩展应在启动前注册");
         self.inner.ble_extensions.peripheral_factories.lock().unwrap().push(factory);
         Ok(())
     }
@@ -159,8 +193,10 @@ impl InterconnectEngine {
         let lifecycle = self.inner.lifecycle.lock().unwrap();
         let run = lifecycle.run.as_ref()?;
         let snapshot = self.inner.host_snapshot.lock().unwrap();
-        if snapshot.account.is_none() || run.stop.is_stopped() || !self.inner.ble.manufacturer_active(lifecycle.generation) { return None; }
+        if snapshot.account.is_none() || run.identity_revision != snapshot.identity_revision
+            || run.stop.is_stopped() || !self.inner.ble.manufacturer_active(lifecycle.generation) { return None; }
         Some(BleAdvertisementPublisher { extensions: self.inner.ble_extensions.clone(), generation: lifecycle.generation,
-            identity_revision: snapshot.identity_revision, stop: run.stop.clone() })
+            identity_revision: snapshot.identity_revision, stop: run.stop.clone(),
+            roles: self.inner.ble.clone(), authenticated: run.authenticated.as_ref().map(Arc::downgrade) })
     }
 }

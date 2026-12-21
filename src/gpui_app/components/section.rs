@@ -1,3 +1,4 @@
+use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT, FONT_CAPTION};
 use gpui::{Div, ParentElement, SharedString, Styled, div, px, relative};
 
 use crate::gpui_app::theme::ThemePalette;
@@ -8,7 +9,7 @@ pub fn ui_section_label(title: impl Into<SharedString>, palette: ThemePalette) -
         .px_4()
         .mb_1p5()
         .whitespace_nowrap()
-        .text_size(px(12.0))
+        .text_size(px(FONT_CAPTION))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(palette.text_muted)
         .child(title.into())
@@ -18,7 +19,7 @@ pub fn ui_section_label(title: impl Into<SharedString>, palette: ThemePalette) -
 pub fn ui_section_title(title: impl Into<SharedString>, palette: ThemePalette) -> Div {
     div()
         .whitespace_nowrap()
-        .text_size(px(13.0))
+        .text_size(px(FONT_BODY_COMPACT))
         .font_weight(gpui::FontWeight::BOLD)
         .text_color(palette.text_secondary)
         .child(title.into())

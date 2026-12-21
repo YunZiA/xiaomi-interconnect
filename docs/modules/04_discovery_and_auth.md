@@ -2,15 +2,15 @@
 
 > 文档状态：已跑通验证（生产可用）
 > 核心协议服务：`_lyra-mdns._udp.local.` / Passport `miconnect` / `AuthType4` / `AccountPairType4`
-> 涉及关键源码：
-> - `src/continuity/discovery/mdns.rs`：局域网 mDNS 发现、TXT `AppData` 解析与同账号哈希初筛
-> - `src/bluetooth/ble_scanner.rs` 与 `ble_advertiser.rs`：`0xFCC0` / `0xFDAA` 蓝牙低功耗广播发现与注册
-> - `src/continuity/identity/account.rs` 与 `bootstrap.rs`：小米账号 STS 凭据兑换与云端身份引导
-> - `src/continuity/identity/cert_enrol.rs` 与 `x509.rs`：P-256 CSR 证书生成、云端签发与证书链校验
-> - `src/continuity/auth/chain.rs`：`AuthType4` → `AccountPairType4` 握手链
-> - `src/continuity/auth/key_agree.rs`：ECDH 基元与 `HandshakeFrame` 帧类型（**不是**独立握手阶段）
-> - `src/continuity/auth/account_pair.rs` 与 `trusted_auth.rs`：Type 4 证书级身份认证实现
-> - `src/continuity/auth/d2d_store.rs` 与 `d2d_cipher.rs`：D2D 会话密钥落盘与报文加解密
+> 涉及关键源码（底层已迁入 `sdk/crates/interconnect-core/src/`，主仓 `src/continuity/` 保留过渡重导出）：
+> - `sdk/crates/interconnect-core/src/discovery/mdns.rs`：局域网 mDNS 发现、TXT `AppData` 解析与同账号哈希初筛
+> - `sdk/crates/interconnect-driver-{linux,windows}/src/ble/` 与 `ble_proto/advertisement.rs`：`0xFCC0` / `0xFDAA` 蓝牙低功耗广播发现、注册与帧编解码
+> - `sdk/crates/interconnect-core/src/identity/{account.rs,bootstrap.rs}`：小米账号 STS 凭据兑换与云端身份引导
+> - `sdk/crates/interconnect-core/src/identity/{cert_enrol.rs,x509.rs}`：P-256 CSR 证书生成、云端签发与证书链校验
+> - `sdk/crates/interconnect-core/src/auth/chain.rs`：`AuthType4` → `AccountPairType4` 握手链
+> - `sdk/crates/interconnect-core/src/auth/key_agree.rs`：ECDH 基元与 `HandshakeFrame` 帧类型（**不是**独立握手阶段）
+> - `sdk/crates/interconnect-core/src/auth/{account_pair.rs,trusted_auth.rs}`：Type 4 证书级身份认证实现
+> - `sdk/crates/interconnect-core/src/auth/{d2d_store.rs,d2d_cipher.rs}`：D2D 会话密钥落盘与报文加解密
 
 ---
 
@@ -55,10 +55,9 @@ sequenceDiagram
 
 ### 连接状态与缓存边界
 
-「设备互联」卡片的连接状态由运行时当前认证的 WLAN、BLE 路由集合决定。
-`ble-wlan-endpoints.json` 中的历史地址、同网段判断，以及发现协议为 BLE，都只提供发现或重连线索，不能单独证明设备在线。最后一条认证路由断开后，卡片应显示未连接并清除在线通道标记；已知设备名称与磁盘重连信息仍保留。
-
-离线卡片的通道徽标明确显示「未连接」，详情不再宣称正在连接，并隐藏缓存的屏幕亮灭状态。在线设备保留实时通道和屏幕状态展示。
+「设备互联」可见设备列表仅展示当前实时发现（mDNS 或有效观测窗口内的 BLE 广播）或存在活跃 WLAN、BLE 认证路由的设备。
+`ble-wlan-endpoints.json` 中的离线历史缓存不再合成为设备卡片，只用于后台自动重连线索以及在线/实时发现设备的名称、型号等元数据补全。
+实时发现窗口内尚无活跃认证路由的设备，卡片通道徽标显示「未连接」，详情不宣称正在连接，并隐藏缓存的屏幕亮灭状态；一旦设备既无活跃认证路由又退出实时发现窗口，便不再出现在设备列表中。在线设备保留实时通道和屏幕状态展示。
 
 2026-11-11：四项回归测试通过，覆盖带旧地址的 BLE 发现记录无路由时离线、双通道逐一断开及重新连接，以及卡片离线与在线的徽标和屏幕状态。REDMI K90 Pro Max / HyperOS 4 离开电脑、未连接原局域网时，初版运行时修复后用户截图仍显示「局域网」与旧亮屏状态，定位为界面默认文案与缓存屏幕展示未受连接状态约束。补充界面修复并重启测试版后，用户确认卡片显示「未连接」；手机返回电脑身边后，用户确认连接状态显示正常。重新连接后再次离开的自动断开切换仍待真机验证。
 

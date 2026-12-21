@@ -15,7 +15,7 @@ use crate::services::hotspot::HotspotDeviceState;
 use crate::services::mirror::session::MiPlayStreamStats;
 use crate::services::notify_trans::{ClientStatus, NotificationHistoryItem};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -98,7 +98,12 @@ pub(crate) struct UiRecentAppSnapshot {
 /// 对外 `service.snapshot` 强类型快照。
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct ServiceApiSnapshot {
+    /// v1 兼容字段，表示应用已请求运行服务。
     pub running: bool,
+    pub service_requested: bool,
+    pub service_running: bool,
+    pub engine_state: &'static str,
+    pub wlan_listener_error: Option<String>,
     pub cross_device_flow_enabled: bool,
     pub notification_relay_enabled: bool,
     pub mirror_relay_enabled: bool,
@@ -135,16 +140,20 @@ pub(crate) struct UiFullSnapshot {
     pub local_device_name: String,
     pub local_device_id: String,
     pub history: Vec<ClipboardRecord>,
+    pub clipboard_apply_outcomes: Vec<crate::runtime::clipboard_store::ClipboardApplyOutcome>,
+    pub clipboard_publications: Vec<crate::runtime::clipboard_publication::ClipboardPublicationSnapshot>,
     pub transfers: Vec<TransferProgress>,
     pub notifications: Vec<UiNotificationHistoryItem>,
     pub notification_relay: Vec<ClientStatus>,
     pub device_profiles: Vec<UiDeviceProfileSnapshot>,
     pub ringfind_active: bool,
+    pub ringfind_operations: Vec<crate::services::ringfind::remote_state::RemoteRingSnapshot>,
     pub ringfind_status_event_id: u64,
     pub ringfind_status_message: Option<String>,
     pub mirror_active: bool,
     pub mirror_device: Option<String>,
     pub mirror_devices: Vec<String>,
+    pub mirror_operation_states: HashMap<String, crate::services::mirror::session::CastSessionState>,
     pub mirror_stats: Option<MiPlayStreamStats>,
     pub mirror_device_stats: HashMap<String, MiPlayStreamStats>,
     pub hotspot_devices: Vec<HotspotDeviceState>,
@@ -178,29 +187,41 @@ impl Runtime {
 
     pub(crate) fn service_api_snapshot_typed(self: &Arc<Self>) -> ServiceApiSnapshot {
         let devices = self.current_visible_discovered_devices();
-        let authenticated_routes = self.engine.snapshot().message_center_peers.iter()
-            .filter(|entry| entry.medium == interconnect_core::sdk::MediumKind::Wlan)
-            .count();
-        let state = self.transport.client.lock_or_recover().state();
-        let message_center_ready = matches!(state, SyncState::MessageCenterReady { .. });
-        // 仅看到 BLE 广播不代表剪贴板就绪；必须已建立经过认证的逻辑路由或 BLE 剪贴板通路。
-        let ble_clipboard_ready = self.transport.ble_clipboard_ready.load(Ordering::Acquire);
-        let transport_ready =
-            message_center_ready || authenticated_routes > 0 || ble_clipboard_ready;
-        let listener_running = self.transport.service_running.load(Ordering::Acquire);
-        let last_error = self.last_error.lock_or_recover().clone();
-        let visible_connected = devices
-            .iter()
-            .filter(|d| {
-                d.connection_state
-                    == crate::continuity::discovery::mdns::ConnectionState::Connected
-                    && d.sync_capable
-            })
-            .count();
-        let connected_device_count = visible_connected
-            .max(authenticated_routes)
-            .max(usize::from(message_center_ready))
-            .max(usize::from(ble_clipboard_ready));
+        use interconnect_core::sdk::{EngineState, MediumKind};
+        let sdk = self.engine.snapshot();
+        let service_requested = self.transport.service_requested.load(Ordering::Acquire);
+        let service_running = sdk.state == EngineState::Running && self.service_bus.active_events().is_some();
+        let listener_running = service_running && sdk.wlan_endpoint.is_some();
+        let engine_state = match sdk.state {
+            EngineState::Created => "created", EngineState::Starting => "starting", EngineState::Running => "running",
+            EngineState::Stopping => "stopping", EngineState::Stopped => "stopped",
+        };
+        let ble_clipboard_ready = service_running && self.cross_device_flow_enabled() && self.clipboard_sync_enabled()
+            && (sdk.message_center_peers.iter().any(|entry| entry.medium == MediumKind::Ble)
+                || !self.transport.ble_clipboard_peers.lock_or_recover().is_empty());
+        let transport_ready = service_running && (!sdk.message_center_peers.is_empty() || ble_clipboard_ready);
+        let mut state = self.transport.client.state();
+        if !sdk.message_center_peers.is_empty() && service_running {
+            let peers: HashSet<_> = sdk.message_center_peers.iter().map(|entry| entry.peer.short_id).collect();
+            state = SyncState::MessageCenterReady { trusted_devices: peers.len() };
+        } else if matches!(state, SyncState::MessageCenterReady { .. }) {
+            state = SyncState::AwaitingTrustedIdentity {
+                observed_devices: sdk.peers.len(), account_ready: self.current_credential().is_some(),
+                identity_enrolled: sdk.local_identity_ready, reason: String::new(),
+            };
+        }
+        let last_error = crate::host::lock_policy::reset_cache(&self.last_error, "运行时诊断").clone();
+        let connected_device_count = if service_running {
+            let aliases = self.transport.sdk_peer_aliases.lock_or_recover();
+            let mut ids: HashSet<_> = sdk.message_center_peers.iter().map(|entry| entry.peer.short_id.to_string()).collect();
+            ids.extend(devices.iter().filter(|device| {
+                device.connection_state == crate::continuity::discovery::mdns::ConnectionState::Connected && device.sync_capable
+            }).map(|device| {
+                let short_id = device.device_id.to_ascii_uppercase();
+                aliases.get(&short_id).map_or(short_id, ToString::to_string)
+            }));
+            ids.len()
+        } else { 0 };
         let (ble_status, adapter_info) = self.transport.ble_roles.snapshot();
         let admitted_addresses = self.admitted_ble_addresses();
         let ble_observed_devices = admitted_addresses.len();
@@ -214,7 +235,7 @@ impl Runtime {
                 .map(|(device_id, address)| UiBleObservedRow { device_id, address })
                 .collect()
         };
-        let ble_authenticated_peers = self.authenticated_ble_device_ids().len();
+        let ble_authenticated_peers = if service_running { self.authenticated_ble_device_ids().len() } else { 0 };
         let ble_adapter_info = adapter_info.as_ref()
             .map(|info| UiBleAdapterInfo {
                 name: info.name.clone(),
@@ -228,13 +249,14 @@ impl Runtime {
             &devices,
             &self.config.data_dir,
             credential.as_ref().map(|token| token.user_id.as_str()),
+            &self.device_images,
         );
         let p2p = {
             let status = self.p2p_driver.status();
             let preference = match self.p2p_policy.p2p_preference() {
-                crate::continuity::transport::p2p::P2pPreference::Auto => "auto",
-                crate::continuity::transport::p2p::P2pPreference::Always => "always",
-                crate::continuity::transport::p2p::P2pPreference::Never => "never",
+                interconnect_core::sdk::P2pPreference::Auto => "auto",
+                interconnect_core::sdk::P2pPreference::Always => "always",
+                interconnect_core::sdk::P2pPreference::Never => "never",
             };
             let wifi = self.p2p_policy.local_wifi_info();
             #[cfg(target_os = "windows")]
@@ -268,7 +290,11 @@ impl Runtime {
             }
         };
         ServiceApiSnapshot {
-            running: self.transport.service_requested.load(Ordering::Acquire),
+            running: service_requested,
+            service_requested,
+            service_running,
+            engine_state,
+            wlan_listener_error: sdk.wlan_listener_error,
             cross_device_flow_enabled: self.cross_device_flow_enabled(),
             notification_relay_enabled: self.notification_relay_enabled(),
             mirror_relay_enabled: self.mirror_relay_enabled(),
@@ -296,7 +322,7 @@ impl Runtime {
             wlan_clipboard_deliveries: self.service_bus.wlan_count.load(std::sync::atomic::Ordering::Relaxed),
             p2p,
             service_start_count: self.transport.service_start_count.load(Ordering::Acquire),
-            pending_event_count: self.history.pending_events.lock_or_recover().len(),
+            pending_event_count: self.history.event_count(),
             logged_in: self.is_logged_in() == 1,
             state,
             devices: device_snapshots,
@@ -335,16 +361,13 @@ impl Runtime {
             .and_then(|token| token.user_name.clone())
             .unwrap_or_else(|| "未登录".to_string());
         let ringfind = self.plugin_host.ringfind.impl_handle();
-        let peer_status = ringfind.latest_peer_status();
-        let ringfind_status_event_id = peer_status.map_or(0, |(sequence, _)| sequence);
-        let ringfind_status_message = peer_status
-            .and_then(|(_, status)| {
-                crate::services::ringfind::packet::ring_state::user_message(status)
-            })
-            .map(str::to_owned);
-        // 投屏生命周期严格取决于投屏子窗口是否打开。
-        let mut active_mirror_devices =
-            crate::services::mirror::wgpu_window::active_mirror_window_ips();
+        let status_event = ringfind.latest_status_event();
+        let ringfind_status_event_id = status_event.as_ref().map_or(0, |(sequence, _)| *sequence);
+        let ringfind_status_message = status_event.map(|(_, message)| message);
+        // 窗口列表描述实际渲染窗口，业务操作状态另从会话协调器读取。
+        let mut active_mirror_devices = self.plugin_host.cast.miplay_sink()
+            .map(|sink| sink.active_window_ips())
+            .unwrap_or_default();
         if !active_mirror_devices.is_empty() {
             for sess in self.plugin_host.mirror_cast.sessions_snapshot() {
                 let ip_matches = sess.peer_ip.as_deref().is_some_and(|ip| {
@@ -388,6 +411,8 @@ impl Runtime {
 
         UiFullSnapshot {
             service,
+            clipboard_apply_outcomes: self.clipboard_apply_outcomes(),
+            clipboard_publications: self.clipboard.outbound.snapshots(),
             local_device_name: self.device_name(),
             local_device_id: self.config.device_id.clone(),
             history,
@@ -395,21 +420,23 @@ impl Runtime {
             notifications,
             notification_relay: self.plugin_host.notify_trans.client_statuses(),
             device_profiles,
-            ringfind_active: ringfind.is_ringing(),
+            ringfind_active: ringfind.is_ringing() || ringfind.has_remote_activity(),
+            ringfind_operations: ringfind.remote_snapshots(),
             ringfind_status_event_id,
             ringfind_status_message,
             mirror_active: !active_mirror_devices.is_empty(),
             mirror_device: active_mirror_devices.first().cloned(),
             mirror_devices: active_mirror_devices,
+            mirror_operation_states: self.plugin_host.cast.operation_states(),
             mirror_stats,
             mirror_device_stats,
             hotspot_devices: self.plugin_host.hotspot.all_device_states(),
             recent_apps,
-            history_persistence_enabled: self.history_persistence_enabled(),
-            history_ttl_seconds: self.history.history_ttl_seconds.load(Ordering::Acquire),
+            history_persistence_enabled: self.history.history_persistence_enabled(),
+            history_ttl_seconds: i64::from(self.get_history_ttl_seconds()),
             spoof_as_pad: self.spoof_as_pad(),
             notifications_enabled: self.notifications_enabled(),
-            tray_flash_enabled: self.tray_flash_enabled.load(Ordering::Acquire),
+            tray_flash_enabled: self.tray_flash_enabled(),
             clipboard_sync_enabled: self.clipboard_sync_enabled(),
             mishare_save_dir: self
                 .mishare_save_dir()

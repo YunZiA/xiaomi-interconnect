@@ -12,6 +12,8 @@
 - Linux/Windows 驱动把扫描端点和系统报告的地址类型随广播观察交给 Core。
   `BleSessionManager` 保留本代次的观察端点，既有地址型业务调用优先使用该端点。
   驱动在原生连接前校验签发域和地址一致性；不同实例不能复用彼此的端点。
+- 过滤条件、厂商标识、广播服务字段、中心角色候选特征组及帧头开销由 Core 注入；
+  驱动交付原始广播观察及物理端点，Core 负责解释业务字段与候选策略。
 - `BleRoles` 分别持有扫描、广播、外设角色资源；中心角色的连接锁、交互优先级、
   已建立链路、观察端点由所属代次的 `BleSessionManager` 持有。
 - `ble_proto` 中的纯广播字节编解码、0x55AA/FDAA 分帧及重组不依赖平台硬件库。
@@ -38,13 +40,24 @@ Windows 沿用静态值注册方式，Linux 仍在读取时请求上层。
 均清理所属缓存，并防止旧句柄移除新的缓存记录。蓝牙控制器地址诊断也使用
 实例级缓存，不属于 Wi-Fi P2P。
 
+Linux 的内部 `Backend` 统一适配器会话所有权，通过中立适配器、广播、发现、物理连接、
+GATT 特征和外设回调契约处理全部角色。bluer 与 zbus 各自在边缘转换原生配置，
+公共工作器不依赖具体绑定类型；双 feature 支持明确的实例级后端选择。
+Windows 原生异步操作使用事件等待，取消时撤销待完成操作和临时订阅；专用请求/通知线程的同步等待不运行在 Tokio worker 上。
+
 ## 通知与资源释放边界
 
 - Windows 支持用订阅者的 GATT Session DeviceId 定向通知，并按实际 ATT 通知容量分片。
   0x55AA 的帧头空间由 Core 扣除。通知工作线程等待原生发送完成，不额外添加 BlueZ 节流延时。
-- 当前 BlueZ `CharacteristicNotifier`（`bluer` 0.17.4）不提供订阅者地址，仍保留
+- 默认 BlueZ `CharacteristicNotifier`（`bluer` 0.17.4）不提供订阅者地址，仍保留
   已有的特征级通知行为，明确声明不支持单连接定向。Core 的兼容互联路径保留原有广播，
   但通用驱动不会把定向请求悄悄转为广播。此限制不代表已经满足多连接定向通知的最终验收。
+- Linux 新增 `LinuxNotificationMode::VerifiedAcquireNotify`，将公共 `Managed` 通知特征映射到连接级 Io 订阅；
+  原有仅声明兼容形状的 `Io` 特征也消费控制事件并随连接关闭 fd，但不加入业务发送表。
+  每个特征、连接 ID 独立持有有界队列、协商可写容量及序号。旧订阅被替换、fd 关闭、连接断开或注册失效时撤销其队列；
+  不支持或缺少相应订阅时明确拒绝定向发送，不自动降级广播。默认 `CompatibleBroadcast` 不宣称支持定向。
+  上游 BlueZ [a08ec1a](https://github.com/bluez/bluez/commit/a08ec1a4e93b7805cdda33600d83d946969acb47)（2024-04）
+  修正了 AcquireNotify 的连接级定向；仍可能因部署版本或回退行为存在差异，不能单凭 fd 的地址字段或版本号启用定向。
 - 关闭注册资源前先撤销本代次的准入和通知队列。WinRT 注销事件并等待原生工作线程退出；
   若原生调用超过等待窗口，会记录警告，失效线程不再处理后续请求。
 - 外设驱动报告原生连接与断开，Core 按 `GattConnectionId` 管理连接绑定的通知句柄、
@@ -55,6 +68,35 @@ Windows 沿用静态值注册方式，Linux 仍在读取时请求上层。
 
 物理连接、原生设备标识、端点准入和 ATT 写入都不等于经认证的业务连接；
 逻辑通道仍需经过 Core 的认证与路由门禁。
+
+## Linux D-Bus 后端迁移
+
+`bluer-backend` 是默认配置，`zbus-backend` 为可独立编译的纯 Rust 替代后端。`ble/backend/` 持有中立的适配器、广播、发现事件、物理设备、远端 GATT 特征、外设回调和注册租约契约，两个 binding adapter 将具体原生 API 映射到这些契约；共享角色不再直接导入任一 D-Bus 绑定。`ble/zbus_backend/` 按适配器、设备、远端 GATT、本地 GATT、广播和原生租约拆分，
+复用现有上层 BLE 角色、端点准入、分片、序号及通知队列。双 feature 模式编译两套映射，默认 bluer，实例可通过 `LinuxBleDriver::with_backend` 明确选择已编译的绑定；不会在失败时静默改用另一种。单次驱动使用一个系统 D-Bus 连接，注册对象绑定实际 bluetoothd 的唯一总线名称；
+中心角色使用同一连接的扫描及通知租约，外设对象通过 ObjectManager 注册，停止时显式撤销。不用替换 D-Bus 绑定来规避 BlueZ GATT 限制。
+
+SDK 选择方法见 [README](../README.md)。桌面宿主可在仓库根使用 `--no-default-features --features linux-zbus` 选择纯 zbus 路径。双 feature 中 `LinuxBleDriver::with_backend_and_notification_mode` 同时显式选择绑定和通知策略。
+两种后端默认都保持兼容通知；仅在目标环境通过双设备验收以后，宿主才可显式使用 `LinuxBleDriver::with_notification_mode(VerifiedAcquireNotify)`，
+或为桌面端构建附加 `linux-acquire-notify` feature。后端选择与通知策略互相独立，生产切换前需验证与默认后端功能等价。
+
+### 双设备验收
+
+在本机蓝牙已开启、两台自有 BLE 客户端可配合操作时，从 `sdk/` 执行：
+
+```sh
+cargo test -p interconnect-driver-linux manual_acquire_notify_two_devices -- --ignored --nocapture
+cargo test -p interconnect-driver-linux --no-default-features --features zbus-backend manual_acquire_notify_two_devices -- --ignored --nocapture
+```
+
+测试仅注册虚构 SDK 测试特征（无账号或业务数据），分别验证两台客户端的正常订阅、独立通知、实际可写容量及断开后重新订阅。
+在两台客户端同时连接期间，分别提交不同的测试标签，确认每台客户端只收到本连接对应的标签与测试帧；改变 MTU、重复订阅、断开一台并重新订阅后再次确认。
+测试程序只能确认独立的本地订阅/入队，空口接收隔离须由客户端实测确认。若任何一项失败，不得启用连接级通知模式；也不得以单个订阅 fd 或连接地址字段作为隔离证据。
+
+不依赖系统 BlueZ 的 D-Bus 合约测试可在隔离会话总线上运行：
+
+```sh
+dbus-run-session -- cargo test -p interconnect-driver-linux --no-default-features --features zbus-backend dbus_acquire_notify_keeps_independent_fds_and_capacity -- --ignored
+```
 
 ## 原生 Engine 的 MessageCenter 入口
 
@@ -104,3 +146,12 @@ Windows 沿用静态值注册方式，Linux 仍在读取时请求上层。
 
 待验证：Linux/Windows 实机上的扫描、广播热更新、各 GATT 角色启停、长载荷交换以及
 现有不同设备的兼容路径。不得从交叉编译或 Mock 测试推断真实硬件全部通过。
+
+**2026-12-06，Linux，BlueZ 5.85：**
+
+- 独立 SDK Core 默认和 `account-enrol` 全 feature 各通过 154 项单测、2 项集成测试；Windows MSVC Driver 全目标与 Core 全 feature 交叉编译通过。
+- Linux bluer 与 zbus-only 分别通过 16 项、18 项普通单测；连接级队列测试覆盖目标隔离、旧订阅替换、队列背压与缺少订阅拒绝。
+- 桌面应用默认后端 298 项回归测试通过；Linux 两种后端（包括 zbus 的显式定向配置）、Windows MSVC 全目标编译及架构门禁通过。zbus-only 宿主的正常与构建依赖均不包含 bluer、libdbus-sys。
+- 隔离 D-Bus 会话中，zbus 的实际 ObjectManager 属性签名、两份 AcquireNotify fd、不同协商容量、独立收包及单 fd 关闭通过（非真实蓝牙链路）。
+- 本机系统 BlueZ：zbus 只读适配器探测通过，连续两轮 LE 发现启停通过；bluer 与 zbus 均实际注册并撤销了虚构 GATT 服务、兼容通知/Io 通知两种配置和短时广告。未使用小米业务数据。
+- 未进行两台客户端同时订阅、真实链路通知隔离、手机端中心角色建链或端到端业务回归。因此默认 bluer 兼容通知策略不变，zbus 与定向模式不作为已经通过真机验收的生产默认。
