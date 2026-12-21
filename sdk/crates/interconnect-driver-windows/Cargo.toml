@@ -1,0 +1,31 @@
+[package]
+name = "interconnect-driver-windows"
+description = "小米互联 SDK 的 Windows 硬件驱动"
+version.workspace = true
+edition.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+interconnect-core = { path = "../interconnect-core" }
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+if-addrs = "0.15"
+uuid = { version = "1", features = ["v4"] }
+windows = { version = "0.62", features = [
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_Advertisement",
+    "Devices_Bluetooth_GenericAttributeProfile",
+    "Devices_Enumeration",
+    "Devices_WiFiDirect",
+    "Devices_Radios",
+    "Foundation",
+    "Foundation_Collections",
+    "Storage_Streams",
+    "Win32_System_Com",
+    "Win32_Foundation",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }
+

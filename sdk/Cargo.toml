@@ -1,0 +1,16 @@
+[workspace]
+members = [
+    "crates/interconnect-core",
+    "crates/interconnect-driver-linux",
+    "crates/interconnect-driver-windows",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+anyhow = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
+tracing = "0.1"

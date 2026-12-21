@@ -1,0 +1,17 @@
+//! 蓝牙广播与 ATT 之上的平台无关字节协议。
+
+mod advertisement;
+mod client;
+mod framing;
+pub(crate) mod ingress;
+mod peripheral;
+mod session_manager;
+mod roles;
+pub use roles::{BleRoles, RoleResources};
+pub use session_manager::{BleSessionManager, InteractiveGattGuard};
+pub use peripheral::{continuity_gatt_services, continuity_gatt_notifications};
+
+pub use advertisement::{build_fcc0_service_data, XiaomiAdvPayloadBuilder, XiaomiBleAdvertisement};
+pub(crate) use advertisement::build_fcc0_service_data_for_type;
+pub use client::GattClient;
+pub use framing::*;

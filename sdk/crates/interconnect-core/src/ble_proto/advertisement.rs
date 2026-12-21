@@ -1,0 +1,546 @@
+//! 小米广播的纯字节编解码，不调用平台 API。
+
+use crate::driver_api::BleAddress as Address;
+use crate::driver_api::BleEndpoint;
+
+/// 从小米 BLE 广播中提取的观察数据；这些字段不是认证凭据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XiaomiBleAdvertisement {
+    pub address: Address,
+    /// 纯字节解码器不签发外设标识；实际扫描驱动在转交观察事件前填充。
+    pub endpoint: Option<BleEndpoint>,
+    pub rssi: Option<i16>,
+    pub version: Option<(u8, u8)>,
+    pub id_hash: Option<Vec<u8>>,
+    pub device_type: Option<u8>,
+    pub uid_hash: Option<[u8; 2]>,
+    pub name: Option<String>,
+    pub apps_data: Option<Vec<u8>>,
+    pub raw_data: Vec<u8>,
+    pub is_fcc0: bool,
+    pub fcc0_a2_payload: Option<Vec<u8>>,
+}
+
+impl XiaomiBleAdvertisement {
+    /// 解析小米厂商数据（0x038F）的 TLV 字节。
+    pub fn parse(address: Address, rssi: Option<i16>, bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() {
+            return None;
+        }
+
+        if bytes.starts_with(&[0x03, 0x49]) {
+            if let Some(fcc0) = Self::parse_fcc0(address, rssi, bytes) {
+                return Some(fcc0);
+            }
+        }
+
+        let mut parsed = Self {
+            address,
+            endpoint: None,
+            rssi,
+            version: None,
+            id_hash: None,
+            device_type: None,
+            uid_hash: None,
+            name: None,
+            apps_data: None,
+            raw_data: bytes.to_vec(),
+            is_fcc0: false,
+            fcc0_a2_payload: None,
+        };
+        // 若存在 12 字节 MiNearby 块则跳过（bt/l.java:58-79）。
+        let after_nearby = if bytes.len() >= 2 && bytes[1] == 0x10 {
+            let nearby_len = (bytes[0] as usize) + 2;
+            if bytes.len() > nearby_len {
+                &bytes[nearby_len..]
+            } else {
+                return None;
+            }
+        } else {
+            bytes
+        };
+
+        // 去除小米 0x038F 头部：[len, 0x11]（IDM）或 [len, 0x12]（Lyra）。
+        let payload = if after_nearby.len() >= 2
+            && (after_nearby[1] == 0x11 || after_nearby[1] == 0x12)
+        {
+            &after_nearby[2..]
+        } else if after_nearby.len() >= 2 && after_nearby[0] == 0x10 && after_nearby[1] == 0x20 {
+            after_nearby
+        } else {
+            return None;
+        };
+
+        let mut name_chunks: Vec<u8> = Vec::new();
+        let mut idx = 0;
+        while idx < payload.len() {
+            let header = payload[idx];
+            let tag = header & 0x0F;
+            let len_code = (header >> 4) & 0x0F;
+            idx += 1;
+
+            match tag {
+                0 => {
+                    // 版本（f1.java:59-94）
+                    if len_code == 0 {
+                        parsed.version = Some((0, 0));
+                    } else if len_code == 1 && idx < payload.len() {
+                        let b = payload[idx];
+                        parsed.version = Some(((b >> 4) & 0x0F, b & 0x0F));
+                        idx += 1;
+                    } else if len_code >= 2 && idx + 2 <= payload.len() {
+                        parsed.version = Some((payload[idx], payload[idx + 1]));
+                        idx += (len_code as usize).min(payload.len().saturating_sub(idx));
+                    } else {
+                        idx = payload.len();
+                    }
+                }
+                1 => {
+                    // 应用位图（f1.java:95-164）
+                    if len_code == 0 {
+                        if idx >= payload.len() {
+                            break;
+                        }
+                        let count = payload[idx] as usize;
+                        idx += 1;
+                        for _ in 0..count {
+                            if idx >= payload.len() {
+                                break;
+                            }
+                            if (payload[idx] & 0x80) != 0 || ((payload[idx] >> 6) & 0x03) == 1 {
+                                idx = (idx + 2).min(payload.len());
+                            } else {
+                                idx += 1;
+                            }
+                        }
+                    }
+                }
+                2 => {
+                    // 标志位（f1.java:165-182）
+                    if (len_code & 0x08) != 0 {
+                        idx = (idx + 1).min(payload.len());
+                    }
+                }
+                3 => {
+                    // 设备名称片段（f1.java:183-201）
+                    let len = (len_code as usize).min(payload.len().saturating_sub(idx));
+                    name_chunks.extend_from_slice(&payload[idx..idx + len]);
+                    idx += len;
+                }
+                4 => {
+                    // 发现 ID / ID 哈希（f1.java:202-221）
+                    let len = (len_code as usize).min(payload.len().saturating_sub(idx));
+                    if len >= 1 {
+                        parsed.id_hash = Some(payload[idx..idx + len].to_vec());
+                    }
+                    idx += len;
+                }
+                5 => {
+                    // 设备类型（f1.java:222-288）
+                    if len_code == 13 {
+                        if idx < payload.len() {
+                            parsed.device_type = Some(payload[idx].saturating_add(16));
+                            idx += 1;
+                        }
+                    } else if len_code == 14 {
+                        if idx < payload.len() {
+                            parsed.device_type = Some(payload[idx]);
+                        }
+                        idx = (idx + 3).min(payload.len());
+                    } else {
+                        parsed.device_type = Some(len_code);
+                    }
+                }
+                6 => {
+                    // 安全模式（f1.java:289-295），无额外字节。
+                }
+                7 => {
+                    // 应用数据（f1.java:296-324）
+                    let actual_len = if len_code == 0 {
+                        if idx >= payload.len() {
+                            break;
+                        }
+                        let ext_len = payload[idx] as usize;
+                        idx += 1;
+                        ext_len
+                    } else {
+                        len_code as usize
+                    };
+                    let len = actual_len.min(payload.len().saturating_sub(idx));
+                    parsed.apps_data = Some(payload[idx..idx + len].to_vec());
+                    idx += len;
+                }
+                8 => {
+                    // 公共数据（f1.java:325-355），每个 0x_8 字节无额外数据。
+                }
+                9 => {
+                    // 账号 UID 哈希（f1.java:356-371）
+                    let len = (len_code as usize).min(payload.len().saturating_sub(idx));
+                    if len >= 2 {
+                        let mut uid = [0u8; 2];
+                        uid.copy_from_slice(&payload[idx..idx + 2]);
+                        parsed.uid_hash = Some(uid);
+                    }
+                    idx += len;
+                }
+                _ => {
+                    let skip_len = len_code as usize;
+                    if idx + skip_len <= payload.len() {
+                        idx += skip_len;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        if !name_chunks.is_empty() {
+            let clean_str = String::from_utf8_lossy(&name_chunks)
+                .trim_matches(|c: char| c.is_control() || c == '\0')
+                .trim()
+                .to_string();
+            if !clean_str.is_empty() {
+                parsed.name = Some(clean_str);
+            }
+        }
+
+        if parsed.id_hash.is_some() || parsed.uid_hash.is_some() {
+            Some(parsed)
+        } else {
+            None
+        }
+    }
+
+    /// 解析已知格式的 0xFCC0 扩展广播；未识别的格式不得推断设备类型。
+    pub fn parse_fcc0(address: Address, rssi: Option<i16>, bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 9 || bytes[0] != 0x03 {
+            return None;
+        }
+
+        // 该格式第三字节是设备类型，与 build_fcc0_service_data 对应；0 表示未知。
+        let device_type = (bytes[2] != 0).then_some(bytes[2]);
+        let id_hash = bytes[3..7].to_vec();
+        let uid_hash = [bytes[7], bytes[8]];
+
+        let mut a2_payload = None;
+        let mut name = None;
+
+        // 查找 0xA2 标签（MessageCenter 密文载荷）。
+        let mut a2_range: Option<std::ops::Range<usize>> = None;
+        for i in 0..bytes.len().saturating_sub(2) {
+            if bytes[i] == 0xA2 {
+                let len = bytes[i + 1] as usize;
+                if i + 2 + len <= bytes.len() && len >= 8 {
+                    a2_range = Some(i..(i + 2 + len));
+                    a2_payload = Some(bytes[i + 2..i + 2 + len].to_vec());
+                    break;
+                }
+            }
+        }
+        // 在 0xA2 之前查找 UTF-8 设备名。
+        if let Some(pos_x) = bytes
+            .windows(6)
+            .position(|w| w == b"Xiaomi" || w == b"xiaomi")
+        {
+            let mut end = pos_x + 6;
+            while end < bytes.len()
+                && bytes[end] != 0xA2
+                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b' ')
+            {
+                end += 1;
+            }
+
+            let mut start = pos_x;
+            while start > 9 {
+                let prev = bytes[start - 1];
+                if (prev.is_ascii_alphanumeric()
+                    || prev >= 0x80
+                    || prev == b' '
+                    || prev == b'-'
+                    || prev == b'_')
+                    && prev != b'/'
+                    && prev != b'\\'
+                    && prev != b':'
+                {
+                    start -= 1;
+                } else {
+                    break;
+                }
+            }
+
+            if let Ok(base_name) = std::str::from_utf8(&bytes[start..end]) {
+                let trimmed = base_name.trim();
+                if !trimmed.is_empty() {
+                    let mut full_name = trimmed.to_string();
+                    if full_name.ends_with("Xiaomi") || full_name.ends_with("xiaomi") {
+                        for j in 0..bytes.len().saturating_sub(6) {
+                            if a2_range.as_ref().is_some_and(|r| r.contains(&j)) {
+                                continue;
+                            }
+                            if bytes[j] == 0xBC && j + 2 <= bytes.len() {
+                                let len = bytes[j + 1] as usize;
+                                if j + 2 + len <= bytes.len() && len >= 3 {
+                                    let suffix_bytes = &bytes[j + 2..j + 2 + len];
+                                    for s_idx in 0..suffix_bytes.len() {
+                                        if let Ok(suffix_str) =
+                                            std::str::from_utf8(&suffix_bytes[s_idx..])
+                                        {
+                                            let s_trim = suffix_str.trim();
+                                            if !s_trim.is_empty()
+                                                && s_trim
+                                                    .chars()
+                                                    .next()
+                                                    .is_some_and(|c| c.is_ascii_digit())
+                                                && s_trim
+                                                    .chars()
+                                                    .all(|c| c.is_ascii_alphanumeric() || c == ' ')
+                                            {
+                                                if !full_name.ends_with(s_trim) {
+                                                    full_name = format!("{full_name} {s_trim}");
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    name = Some(full_name);
+                }
+            }
+        }
+
+        Some(Self {
+            address,
+            endpoint: None,
+            rssi,
+            version: None,
+            id_hash: Some(id_hash),
+            device_type,
+            uid_hash: Some(uid_hash),
+            name,
+            apps_data: a2_payload.clone(),
+            raw_data: bytes.to_vec(),
+            is_fcc0: true,
+            fcc0_a2_payload: a2_payload,
+        })
+    }
+}
+
+#[cfg(test)]
+mod device_type_tests {
+    use super::*;
+    use crate::ble_proto::{build_fcc0_service_data, XiaomiAdvPayloadBuilder};
+
+    #[test]
+    fn fcc0_reads_native_type_without_treating_it_as_version() {
+        let mut bytes = build_fcc0_service_data([1, 2, 3, 4], [5, 6], "示例设备", &[]);
+        for kind in [1, 2, 3, 4, 5, 19, 255] {
+            bytes[2] = kind;
+            for parsed in [
+                XiaomiBleAdvertisement::parse_fcc0(Address::default(), None, &bytes),
+                XiaomiBleAdvertisement::parse(Address::default(), None, &bytes),
+            ] {
+                let parsed = parsed.unwrap();
+                assert_eq!(parsed.device_type, Some(kind));
+                assert_eq!(parsed.version, None);
+                assert_eq!(parsed.id_hash, Some(vec![1, 2, 3, 4]));
+                assert_eq!(parsed.uid_hash, Some([5, 6]));
+                assert!(parsed.is_fcc0);
+            }
+        }
+        bytes[2] = 0;
+        assert_eq!(XiaomiBleAdvertisement::parse_fcc0(Address::default(), None, &bytes).unwrap().device_type, None);
+        assert!(XiaomiBleAdvertisement::parse_fcc0(Address::default(), None, &bytes[..8]).is_none());
+        bytes[0] = 0xff;
+        assert!(XiaomiBleAdvertisement::parse_fcc0(Address::default(), None, &bytes).is_none());
+    }
+
+    #[test]
+    fn legacy_preserves_explicit_and_missing_device_type() {
+        let bytes = XiaomiAdvPayloadBuilder::new(2, [1, 2, 3, 4]).build();
+        assert_eq!(XiaomiBleAdvertisement::parse(Address::default(), None, &bytes).unwrap().device_type, Some(2));
+        let bytes = [5, 0x11, 0x44, 1, 2, 3, 4];
+        assert_eq!(XiaomiBleAdvertisement::parse(Address::default(), None, &bytes).unwrap().device_type, None);
+    }
+}
+
+/// 按照 HyperOS `MiConnectAdvData` 生成 0x038F 厂商广播载荷。
+#[derive(Debug, Clone)]
+pub struct XiaomiAdvPayloadBuilder {
+    pub version_major: u8,
+    pub version_minor: u8,
+    pub device_type: u8,
+    pub id_hash: [u8; 4],
+    pub uid_hash: Option<[u8; 2]>,
+    pub device_name: Option<String>,
+    pub apps_data: Vec<u8>,
+    pub fcc0_service_data: Option<Vec<u8>>,
+}
+impl XiaomiAdvPayloadBuilder {
+    pub fn new(device_type: u8, id_hash: [u8; 4]) -> Self {
+        Self {
+            version_major: 2,
+            version_minor: 0,
+            device_type,
+            id_hash,
+            uid_hash: None,
+            device_name: None,
+            apps_data: Vec::new(),
+            fcc0_service_data: None,
+        }
+    }
+
+    pub fn with_uid_hash(mut self, uid_hash: [u8; 2]) -> Self {
+        self.uid_hash = Some(uid_hash);
+        self
+    }
+
+    pub fn with_device_name(mut self, name: impl Into<String>) -> Self {
+        self.device_name = Some(name.into());
+        self
+    }
+
+    pub fn with_fcc0_service_data(mut self, data: Vec<u8>) -> Self {
+        self.fcc0_service_data = Some(data);
+        self
+    }
+
+    /// 将已编码的广播交给驱动，避免原生后端重复构造协议字节。
+    pub fn driver_config(&self) -> crate::driver_api::BleAdvConfig {
+        crate::driver_api::BleAdvConfig {
+            manufacturer_data: self.build(),
+            fcc0_service_data: self.fcc0_service_data.clone(),
+            local_name: self.device_name.clone(),
+        }
+    }
+
+    /// 构造小米厂商数据（0x038F）的二进制 TLV。
+    ///
+    /// 字段布局（`MiConnectAdvData.java`、`f1.java`）：
+    /// - 头部：          `[tlv_body.len() as u8, 0x11]`
+    /// - Tag 0 (Version): `[0x10][(major << 4) | minor]`
+    /// - Tag 1 (Apps):    `[0x11]`
+    /// - Tag 2 (Flags):   `[0x22]`
+    /// - Tag 4 (IdHash):  `[0x44][4 字节 id_hash]`
+    /// - Tag 5 (DevType): `[device_type << 4 | 0x05]` 或 `[0xD5, device_type - 16]`
+    /// - Tag 9 (UidHash): `[0x29][2 字节 uid_hash]` （存在时）
+    /// - Tag 7 (AppsData):`[len << 4 | 0x07][载荷字节]` 或 `[0x07, len][载荷字节]` （非空时）
+    /// - Tag 3 (Name):    `[len << 4 | 0x03][name_utf8]` （存在且空间足够时）
+    pub fn build(&self) -> Vec<u8> {
+        let mut tlv_body = Vec::with_capacity(32);
+
+        // 标签 0：版本（高四位主版本、低四位次版本）。
+        tlv_body.push(0x10);
+        tlv_body.push(((self.version_major & 0x0F) << 4) | (self.version_minor & 0x0F));
+
+        // 标签 1：应用位图为 1，无额外字节。
+        tlv_body.push(0x11);
+
+        // 标签 2：标志位为 2，无额外字节。
+        tlv_body.push(0x22);
+
+        // 标签 4：发现 ID / ID 哈希（4 字节）。
+        tlv_body.push(0x44);
+        tlv_body.extend_from_slice(&self.id_hash);
+
+        // 标签 5：设备类型。
+        if self.device_type < 16 && self.device_type != 13 && self.device_type != 14 {
+            tlv_body.push(((self.device_type << 4) & 0xF0) | 0x05);
+        } else {
+            tlv_body.push(0xD5);
+            tlv_body.push(self.device_type.saturating_sub(16));
+        }
+
+        // 标签 9：账号 UID 哈希（2 字节）。
+        if let Some(uid_hash) = self.uid_hash {
+            tlv_body.push(0x29);
+            tlv_body.extend_from_slice(&uid_hash);
+        }
+
+        // 标签 7：应用数据。
+        if !self.apps_data.is_empty() {
+            let len = self.apps_data.len();
+            if len <= 15 {
+                tlv_body.push(((len as u8) << 4) | 0x07);
+            } else {
+                tlv_body.push(0x07);
+                tlv_body.push(len as u8);
+            }
+            tlv_body.extend_from_slice(&self.apps_data);
+        }
+
+        // 标签 3：可选设备名，按 UTF-8 边界截断，最多 15 字节且不超过剩余容量。
+        if let Some(name) = &self.device_name {
+            let max_name_len = 24usize.saturating_sub(tlv_body.len()).min(15);
+            if max_name_len > 0 {
+                let mut end = name.len().min(max_name_len);
+                while end > 0 && !name.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let name_slice = &name.as_bytes()[..end];
+                if !name_slice.is_empty() {
+                    let tag_header = ((name_slice.len() as u8) << 4) | 0x03;
+                    tlv_body.push(tag_header);
+                    tlv_body.extend_from_slice(name_slice);
+                }
+            }
+        }
+
+        let mut buf = Vec::with_capacity(2 + tlv_body.len());
+        buf.push(tlv_body.len() as u8);
+        buf.push(0x11);
+        buf.extend_from_slice(&tlv_body);
+        buf
+    }
+}
+
+/// 构造完整的 0xFCC0 BLE 5.0 扩展广播服务数据。
+pub fn build_fcc0_service_data(
+    id_hash: [u8; 4],
+    uid_hash: [u8; 2],
+    device_name: &str,
+    a2_payload: &[u8],
+) -> Vec<u8> {
+    build_fcc0_service_data_for_type(4, id_hash, uid_hash, device_name, a2_payload)
+}
+
+/// FCC0 的设备类型字段来自当前宿主快照，而非固定的电脑类型。
+pub(crate) fn build_fcc0_service_data_for_type(
+    device_type: u8,
+    id_hash: [u8; 4],
+    uid_hash: [u8; 2],
+    device_name: &str,
+    a2_payload: &[u8],
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(64 + a2_payload.len());
+    buf.push(0x03);
+    buf.push(0x49);
+    buf.push(device_type);
+    buf.extend_from_slice(&id_hash);
+    buf.extend_from_slice(&uid_hash);
+    buf.extend_from_slice(&[
+        0x09, 0xdb, 0x3f, 0x00, 0x34, 0x11, 0x07, 0x01, 0x01, 0x10, 0xa3, 0x03, 0x00, 0xcf, 0x8e,
+    ]);
+    let mut end = device_name.len().min(15);
+    while end > 0 && !device_name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let name_slice = &device_name.as_bytes()[..end];
+    if !name_slice.is_empty() {
+        buf.push(0x20 | (name_slice.len() as u8 & 0x0F));
+        buf.extend_from_slice(name_slice);
+    }
+    let effective_a2: &[u8] = if a2_payload.is_empty() {
+        &[0x00, 0x00, 0x27, 0x02, 0x00, 0x00, 0x00, 0x00]
+    } else {
+        a2_payload
+    };
+    buf.push(0xA2);
+    buf.push(effective_a2.len() as u8);
+    buf.extend_from_slice(effective_a2);
+    buf.extend_from_slice(&[
+        0xA6, 0x06, 0x00, 0x04, 0x1A, 0xA5, 0x70, 0xCD, 0xB1, 0x02, 0x01, 0x01,
+    ]);
+    buf
+}

@@ -1,0 +1,1089 @@
+//! 小米 Lyra mDNS 设备发现与本机认证身份广播。
+//!
+//! 当前 HyperOS 设备广播 `_lyra-mdns._udp.local.` 记录。SRV 记录中的端口为 UDP 发现端口，
+//! **并非** TCP NetBus 或剪贴板端点；TXT `AppData` 载荷中包含紧凑的 `wifi_lan1` 链路地址 TLV，
+//! 其端口才是对端的 KCP 服务端端口。本模块解析该候选端点，但绝不将其视为已认证或已连接通道，
+//! 也绝不广播伪造的小米身份。
+//!
+//! 设备只有走完独立的小米身份、信任、Networking 与 MessageCenter 层之后才具备剪贴板同步能力；
+//! 在此之前，发现结果明确标记为 `observed` / `not_connected`。仅当调用方提供已申请证书的
+//! 小米身份及匹配的持久化原始 DeviceId 时才允许对外广播。小米原生 `GetShortDeviceIdHashInt()`
+//! 取 `SHA-256(raw DeviceId)` 的前四字节；若对证书 DID 再次哈希会广播出另一个设备 ID，
+//! 导致快速连接 D2D 上下文查找失败。本模块绝不凭空生成或复制对端身份。
+
+use anyhow::{bail, Context};
+use base64::Engine;
+use mdns_sd::{ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use crate::sdk::host_adapter::HostAdapter;
+
+pub const LYRA_SERVICE: &str = "_lyra-mdns._udp.local.";
+
+/// 小米在 SRV 记录中固定广播 5353，而将实际的动态 KCP 监听端口放在 AppData `wifi_lan1` TLV 中。
+pub const LYRA_MDNS_SRV_PORT: u16 = 5353;
+pub const LYRA_MEDIUM_TYPE_WIFI_LAN: u32 = 256;
+/// 写入 Lyra AppData 的固定入站 KCP 监听端口。手机端会缓存广播过的链路地址，
+/// 并在对端监听重启后持续重试旧端口；使用固定端口可让其缓存收敛。
+pub const FIXED_INBOUND_KCP_PORT: u16 = 52117;
+pub const LYRA_MESSAGE_CENTER_TYPE_FLAG: u8 = 0x23;
+pub const LYRA_PC_DEVICE_TYPE: u8 = 0x04;
+
+const LYRA_MAX_DEVICE_ID_BYTES: usize = 512;
+const LYRA_MAX_DEVICE_NAME_BYTES: usize = 64;
+const LYRA_COMMON_FLAGS_HIGH: u8 = 0x02;
+// bit 0：后跟第一个（小米账号）16-bit 账号哈希；bit 6 由小米正常网络广播路径置位。
+const LYRA_COMMON_FLAGS_LOW_WITH_ACCOUNT: u8 = 0x41;
+const LYRA_HEAD_EXT_TAG: u8 = 0x00;
+const LYRA_HEAD_EXT_LEN: u8 = 0x05;
+const LYRA_HEAD_EXT_FLAGS: [u8; 3] = [0x19, 0x2F, 0x17];
+const LYRA_HEAD_EXT_TAIL: u8 = 0x03;
+const LYRA_CORE_NETWORKING_TYPE_FLAG: u8 = 0x01;
+const LYRA_CORE_NETWORKING_CAPABILITY: [u8; 2] = [0x01, 0x20];
+
+/// 发现记录的 UTF-8 名称有 64 字节上限；截断只影响显示，不改变证书或设备标识。
+pub(crate) fn bounded_advertisement_name(value: &str) -> String {
+    let mut result = String::new();
+    for character in value.trim().chars().filter(|ch| !ch.is_control()) {
+        if result.len() + character.len_utf8() > LYRA_MAX_DEVICE_NAME_BYTES {
+            break;
+        }
+        result.push(character);
+    }
+    if result.is_empty() { "Xiaomi Device".into() } else { result }
+}
+
+/// 单条真实小米 Lyra 广播的输入参数。`device_id` 为持久化的原始小米 DeviceId，
+/// 而非写入证书的哈希/Base64 DID。因 DeviceId 与账号哈希均属身份材料，本类型刻意不实现 `Debug`。
+#[derive(Clone)]
+pub struct LyraAdvertisementConfig {
+    pub device_id: String,
+    pub device_name: String,
+    pub device_type: u8,
+    pub account_hash: [u8; 2],
+    pub state_version: i16,
+    pub kcp_port: u16,
+    pub advertising_index: u8,
+    /// 本机驱动和策略允许声明 P2P 介质；默认不声明。
+    pub advertise_p2p: bool,
+    /// 业务提供的已编码扩展 TLV；发现层无需识别载荷的业务结构。
+    pub extensions: Vec<(u8, Vec<u8>)>,
+}
+
+impl LyraAdvertisementConfig {
+    pub fn new(
+        device_id: impl Into<String>,
+        device_name: impl Into<String>,
+        device_type: u8,
+        account_hash: [u8; 2],
+        state_version: i16,
+        kcp_port: u16,
+        advertising_index: u8,
+    ) -> anyhow::Result<Self> {
+        let config = Self {
+            device_id: device_id.into(),
+            device_name: device_name.into(),
+            device_type,
+            account_hash,
+            state_version,
+            kcp_port,
+            advertising_index,
+            advertise_p2p: false,
+            extensions: Vec::new(),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// 由匹配的已申请证书及持久化 Linux DeviceId 档案构造发现身份。
+    /// `uid` 在本地哈希，既不会将原始 `uid` 也不会将原始 DeviceId 放入 mDNS 报文。
+    ///
+    /// 小米原生 `DeviceModuleImpl::UpdateDeviceId()` 计算 `SHA-256(raw DeviceId)`
+    /// 并取前 4 字节作为 32 位广播设备 ID。证书 `did` 为完整摘要的 Base64，
+    /// 若在此处使用 `identity.did` 会对摘要文本二次哈希，导致快速连接密钥落入不同的设备命名空间。
+    pub fn from_profile_and_enrolled_identity(
+        profile: &crate::identity::profile::LinuxDeviceProfile,
+        identity: &crate::identity::cert_enrol::DeviceIdentity,
+        device_name: impl Into<String>,
+        state_version: i16,
+        kcp_port: u16,
+        advertising_index: u8,
+    ) -> anyhow::Result<Self> {
+        if identity.did != profile.device_id_hash_base64() {
+            bail!("Linux Xiaomi profile does not match enrolled certificate DID");
+        }
+        let device_type = identity.device_type as u8;
+        Self::new(
+            profile.did(),
+            device_name,
+            device_type,
+            account_hash_for_uid(&identity.uid),
+            state_version,
+            kcp_port,
+            advertising_index,
+        )
+    }
+
+    pub fn short_device_id(&self) -> [u8; 4] {
+        let digest = Sha256::digest(self.device_id.as_bytes());
+        [digest[0], digest[1], digest[2], digest[3]]
+    }
+
+    pub fn short_device_id_hex(&self) -> String {
+        hex::encode_upper(self.short_device_id())
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        let did = self.device_id.trim();
+        if did.is_empty()
+            || did.len() > LYRA_MAX_DEVICE_ID_BYTES
+            || did.chars().any(char::is_control)
+        {
+            bail!("invalid Xiaomi DID for Lyra advertising");
+        }
+        let name = self.device_name.trim();
+        if name.is_empty()
+            || name.len() > LYRA_MAX_DEVICE_NAME_BYTES
+            || name.chars().any(char::is_control)
+        {
+            bail!("invalid device name for Lyra advertising");
+        }
+        if self.device_type == 0 {
+            bail!("Lyra device type must not be zero");
+        }
+        if self.kcp_port == 0 {
+            bail!("Lyra KCP port must not be zero");
+        }
+        Ok(())
+    }
+}
+
+/// 小米 Lyra 在 mDNS AppData 中暴露账号 UID 的前两个 SHA-256 字节。
+/// 此字段仅作发现阶段预过滤，刻意不作为信任凭据，因为短哈希存在碰撞与伪造风险。
+pub use crate::identity::profile::account_hash_for_uid;
+
+/// 已注册的 mDNS 服务。Drop 时自动注销记录并停止守护线程，防止继续广播过期的 KCP 端口。
+pub struct ContinuityAdvertiser {
+    daemon: ServiceDaemon,
+    fullname: String,
+    active: bool,
+}
+
+impl ContinuityAdvertiser {
+    pub fn register(config: &LyraAdvertisementConfig, host: &dyn HostAdapter) -> anyhow::Result<Self> {
+        let service = build_lyra_service_info(config, host)?;
+        let daemon = ServiceDaemon::new().context("create Lyra mDNS daemon")?;
+        exclude_proxy_interfaces(&daemon, host);
+
+        let fullname = service.get_fullname().to_string();
+        daemon
+            .register(service)
+            .context("register Lyra mDNS service")?;
+
+        Ok(Self {
+            daemon,
+            fullname,
+            active: true,
+        })
+    }
+
+    pub fn update(&mut self, config: &LyraAdvertisementConfig, host: &dyn HostAdapter) -> anyhow::Result<()> {
+        let service = build_lyra_service_info(config, host)?;
+        let fullname = service.get_fullname().to_string();
+        self.daemon
+            .register(service)
+            .context("update Lyra mDNS service")?;
+        self.fullname = fullname;
+        self.active = true;
+        Ok(())
+    }
+
+fn unregister(&mut self) {
+        if self.active {
+            let _ = self.daemon.unregister(&self.fullname);
+            let _ = self.daemon.shutdown();
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for ContinuityAdvertiser {
+    fn drop(&mut self) {
+        self.unregister();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryProtocol {
+    XiaomiLyraMdns,
+    XiaomiBle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustState {
+    /// mDNS 本身不包含任何对端信任本机 Linux 设备的证明。
+    Unknown,
+    /// 已建立同账号且经过认证的 MessageCenter 路由。
+    Authenticated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionState {
+    /// 仅在 mDNS 中观测到，尚未建立经认证的小米传输。
+    NotConnected,
+    /// 已具备经认证且授权剪贴板能力的 MessageCenter 路由。
+    Connected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredXiaomiDevice {
+    /// Lyra mDNS 实例标签。可用作发现标识，但不可与经认证的完整小米设备 ID 混淆。
+    pub device_id: String,
+    /// 仅解析用于同账号候选过滤；短账号哈希绝不跨守护进程 IPC 边界，也不授予信任。
+    #[serde(skip)]
+    pub account_hash: Option<[u8; 2]>,
+    pub device_name: String,
+    pub name_source: String,
+    /// mDNS 广播不暴露经校验的 Android 设备类型。
+    pub device_type: String,
+    #[serde(default)]
+    pub model_name: String,
+    #[serde(default)]
+    pub market_name: String,
+    pub ip_addresses: Vec<String>,
+    pub hostname: String,
+    /// Lyra 发现使用的 UDP SRV 端口，绝不可作为数据端点使用。
+    pub discovery_port: u16,
+    /// 从 TXT `AppData` 的 `wifi_lan1` 链路地址解码得到的动态 UDP/KCP 服务端端口。
+    /// 在完成小米物理、逻辑与身份握手前，仅作为传输候选端点。
+    pub kcp_port: Option<u16>,
+    pub kcp_endpoint_source: Option<String>,
+    pub service_type: String,
+    pub service_fullname: String,
+    pub protocol: DiscoveryProtocol,
+    pub transport: String,
+    pub medium_type: Option<u32>,
+    pub wifi_channel: Option<u16>,
+    pub advertised_at_ms: Option<i64>,
+    pub observed_at_ms: i64,
+    pub app_data_len: Option<usize>,
+    /// 仅记录摘要；原始 AppData 可能包含用户可见的设备信息。
+    pub app_data_sha256: Option<String>,
+    pub trust_state: TrustState,
+    pub connection_state: ConnectionState,
+    pub sync_capable: bool,
+}
+
+impl DiscoveredXiaomiDevice {
+    pub fn matches_account_hash(&self, expected: [u8; 2]) -> bool {
+        self.account_hash == Some(expected)
+    }
+
+    /// 仅手机和平板支持当前桌面端的后台互联会话；不限制设备发现和手动业务。
+    pub fn supports_automatic_session(&self) -> bool {
+        crate::device_type::supports_automatic_session_label(&self.device_type)
+    }
+
+    /// 将 mDNS A/AAAA 地址与 AppData 携带的动态 KCP 端口组合为候选套接字地址；
+    /// 返回地址并不代表已建立信任或连通性。
+    pub fn kcp_socket_addresses(&self) -> Vec<SocketAddr> {
+        let Some(port) = self.kcp_port else {
+            return Vec::new();
+        };
+        self.ip_addresses
+            .iter()
+            .filter_map(|value| match value.parse::<IpAddr>().ok()? {
+                IpAddr::V4(v4) => Some(SocketAddr::new(IpAddr::V4(v4), port)),
+                IpAddr::V6(_) => None,
+            })
+            .collect()
+    }
+
+    pub fn has_wlan(&self) -> bool {
+        self.kcp_port.is_some() || !self.ip_addresses.is_empty()
+    }
+
+    pub fn has_ble(&self) -> bool {
+        self.protocol == DiscoveryProtocol::XiaomiBle || self.medium_type == Some(2)
+    }
+
+    pub fn from_ble_advertisement(
+        adv: &crate::sdk::ble::XiaomiBleAdvertisement,
+    ) -> Option<Self> {
+        let id_hex = adv
+            .id_hash
+            .as_ref()
+            .map(hex::encode_upper)
+            .unwrap_or_else(|| adv.address.to_string().replace(':', "").to_uppercase());
+        let fallback_name = format!("Xiaomi Device ({id_hex})");
+
+        let dev_type_str = lyra_device_type_label(adv.device_type.unwrap_or(0));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+
+        let display_name = adv.name.clone().unwrap_or(fallback_name);
+
+        Some(Self {
+            device_id: id_hex.clone(),
+            account_hash: adv.uid_hash,
+            device_name: display_name,
+            name_source: "ble_advertisement".to_string(),
+            device_type: dev_type_str,
+            model_name: String::new(),
+            market_name: String::new(),
+            ip_addresses: Vec::new(),
+            hostname: format!("{id_hex}.ble.local."),
+            discovery_port: 0,
+            kcp_port: None,
+            kcp_endpoint_source: None,
+            service_type: "_xiaomi-ble._ble.local.".to_string(),
+            service_fullname: format!("{id_hex}._xiaomi-ble._ble.local."),
+            protocol: DiscoveryProtocol::XiaomiBle,
+            transport: "ble".to_string(),
+            medium_type: Some(crate::driver_api::ble_constants::medium_type::BLE),
+            wifi_channel: None,
+            advertised_at_ms: None,
+            observed_at_ms: now,
+            app_data_len: Some(adv.raw_data.len()),
+            app_data_sha256: None,
+            trust_state: TrustState::Unknown,
+            connection_state: ConnectionState::NotConnected,
+            sync_capable: false,
+        })
+    }
+}
+
+/// 当前后台互联会话支持的原生设备类型。
+pub fn supports_automatic_session_type(device_type: u32) -> bool {
+    crate::device_type::supports_automatic_session_type(device_type)
+}
+
+const LYRA_APP_DATA_FIXED_HEADER_LEN: usize = 16;
+const LYRA_APP_DATA_FORMAT_VERSION: u8 = 0x02;
+const LYRA_APP_DATA_TAG_DEVICE_NAME: u8 = 0x02;
+const LYRA_APP_DATA_TAG_LINK_ADDRESS: u8 = 0x0A;
+const LYRA_LINK_ADDRESS_WIFI_LAN1: u8 = 0x01;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LyraAppData {
+    short_device_id: String,
+    account_hash: Option<[u8; 2]>,
+    device_type: u8,
+    device_name: Option<String>,
+    kcp_port: Option<u16>,
+}
+
+fn build_lyra_service_info(config: &LyraAdvertisementConfig, host: &dyn HostAdapter) -> anyhow::Result<ServiceInfo> {
+    config.validate()?;
+    let app_data = build_lyra_app_data(config)?;
+    let app_data_b64 = base64::engine::general_purpose::STANDARD.encode(app_data);
+    let timestamp_ms = chrono::Utc::now().timestamp_millis();
+    if timestamp_ms <= 0 {
+        bail!("system clock is invalid for Lyra advertising");
+    }
+    let timestamp = timestamp_ms.to_string();
+    // 不声明本平台无法加入的 Wi-Fi Direct（32），否则手机会先问 P2P 升级、
+    // 被拒后再等 ~15 秒超时才回落 WLAN（MiShare 起传慢的直接原因）。
+    let medium_type = (LYRA_MEDIUM_TYPE_WIFI_LAN | 2 | if config.advertise_p2p { 32 } else { 0 })
+        .to_string();
+    let properties = [
+        ("AppData", app_data_b64.as_str()),
+        ("MediumType", medium_type.as_str()),
+        ("TS", timestamp.as_str()),
+    ];
+    let instance = config.short_device_id_hex();
+    let hostname = format!("{instance}.local.");
+    // 不可在此使用 `enable_addr_auto()`：在本机上该 API 还会发布代理/TUN 地址（如 198.18.x.x），
+    // HyperOS 可能将首个地址缓存为 PC 的 KCP 路由，导致手机端（如 Xiaomi 17）持续向
+    // 不可达隧道发起连接而不走 Wi-Fi 监听。此处改用与 TrustedDeviceInfo 一致的选定局域网 IPv4 地址。
+    let lan_address = super::lan_ip::preferred_lan_ipv4(host.local_interfaces())
+        .map(|address| address.to_string())
+        .context("select LAN IPv4 address for Lyra advertising")?;
+    let mut service = ServiceInfo::new(
+        LYRA_SERVICE,
+        &instance,
+        &hostname,
+        &lan_address,
+        LYRA_MDNS_SRV_PORT,
+        &properties[..],
+    )
+    .context("construct Lyra mDNS service")?;
+    // Lyra 广播仅携带单个 IPv4 端点。限制为支持 IPv4 的接口可避免 mdns-sd
+    // 在纯 IPv6 适配器上尝试响应 TYPE_A 查询（每轮都会记录错误日志）。
+    service.set_interfaces(vec![mdns_sd::IfKind::IPv4]);
+    Ok(service)
+}
+
+fn build_lyra_app_data(config: &LyraAdvertisementConfig) -> anyhow::Result<Vec<u8>> {
+    config.validate()?;
+    let name = config.device_name.trim().as_bytes();
+    u8::try_from(name.len()).context("Lyra device name is too long")?;
+    let short_device_id = config.short_device_id();
+
+    let mut data = Vec::with_capacity(LYRA_APP_DATA_FIXED_HEADER_LEN + 19 + name.len());
+    // 对应 AdvertisingProtocolBase::GenerateCommon + GenerateAccount。
+    data.extend_from_slice(&[
+        LYRA_COMMON_FLAGS_HIGH,
+        LYRA_COMMON_FLAGS_LOW_WITH_ACCOUNT,
+        config.device_type,
+    ]);
+    data.extend_from_slice(&short_device_id);
+    data.extend_from_slice(&config.account_hash);
+    // 对应 AdvertisingProtocolMdns::GenerateHeadExt。
+    data.extend_from_slice(&[LYRA_HEAD_EXT_TAG, LYRA_HEAD_EXT_LEN]);
+    data.extend_from_slice(&LYRA_HEAD_EXT_FLAGS);
+    data.push(config.advertising_index);
+    data.push(LYRA_HEAD_EXT_TAIL);
+    debug_assert_eq!(data.len(), LYRA_APP_DATA_FIXED_HEADER_LEN);
+
+    push_lyra_tlv(
+        &mut data,
+        LYRA_APP_DATA_TAG_LINK_ADDRESS,
+        &[
+            LYRA_LINK_ADDRESS_WIFI_LAN1,
+            (config.kcp_port >> 8) as u8,
+            config.kcp_port as u8,
+        ],
+    )?;
+    push_lyra_tlv(
+        &mut data,
+        LYRA_CORE_NETWORKING_TYPE_FLAG,
+        &LYRA_CORE_NETWORKING_CAPABILITY,
+    )?;
+    // MessageCenter 服务 0x041F0323：空信息加上 2 字节小端序 TrustedDeviceInfo 状态版本。
+    push_lyra_tlv(&mut data, LYRA_MESSAGE_CENTER_TYPE_FLAG, &[])?;
+    push_lyra_tlv(
+        &mut data,
+        LYRA_MESSAGE_CENTER_TYPE_FLAG,
+        &config.state_version.to_le_bytes(),
+    )?;
+    // 业务扩展由宿主注册，按提供顺序保留重复标签和空记录。
+    for (tag, payload) in &config.extensions {
+        push_lyra_tlv(&mut data, *tag, payload)?;
+    }
+    push_lyra_tlv(&mut data, LYRA_APP_DATA_TAG_DEVICE_NAME, name)?;
+    Ok(data)
+}
+
+fn push_lyra_tlv(output: &mut Vec<u8>, tag: u8, value: &[u8]) -> anyhow::Result<()> {
+    let length = u8::try_from(value.len()).context("Lyra TLV value is too long")?;
+    output.push(tag);
+    output.push(length);
+    output.extend_from_slice(value);
+    Ok(())
+}
+
+/// 解析当前 HyperOS 设备发出的紧凑发现载荷。
+///
+/// 实测布局：
+/// - byte 0：格式版本（`0x02`）
+/// - byte 2：小米设备类型（`0x01` 手机、`0x04` PC）
+/// - bytes 3..7：完整 DID 的 SHA-256 前四字节
+/// - bytes 16..：重复的 `[tag:u8][length:u8][value...]` 记录
+/// - tag `0x0A`，value `[0x01, port_be16]`：`wifi_lan1` KCP 端点
+/// - tag `0x02`：UTF-8 显示名称
+///
+/// 未知 TLV 仅做结构级长度校验并跳过，以在无需猜测语义的前提下保持前向兼容。
+fn parse_lyra_app_data(data: &[u8]) -> Option<LyraAppData> {
+    if data.len() < 11
+        || (data[0] != LYRA_APP_DATA_FORMAT_VERSION && data[0] != 0x03)
+        || data[2] == 0
+    {
+        return None;
+    }
+
+    let short_device_id = hex::encode_upper(&data[3..7]);
+    let account_hash = (data[1] & 0x01 != 0).then(|| [data[7], data[8]]);
+    let device_type = data[2];
+    let mut device_name = None;
+    let mut kcp_port = None;
+    let mut offset = if data[0] == 0x03 {
+        10_usize.checked_add(data[9] as usize)?
+    } else {
+        let ext_len = u16::from_be_bytes([data[9], data[10]]) as usize;
+        11_usize.checked_add(ext_len)?
+    };
+    if offset > data.len() {
+        return None;
+    }
+    while offset < data.len() {
+        if data.len() - offset < 2 {
+            return None;
+        }
+        let tag = data[offset];
+        let value_len = data[offset + 1] as usize;
+        offset += 2;
+        let end = offset.checked_add(value_len)?;
+        if end > data.len() {
+            return None;
+        }
+        let value = &data[offset..end];
+
+        match tag {
+            LYRA_APP_DATA_TAG_LINK_ADDRESS
+                if value.len() == 3 && value[0] == LYRA_LINK_ADDRESS_WIFI_LAN1 =>
+            {
+                let port = u16::from_be_bytes([value[1], value[2]]);
+                if port != 0 {
+                    kcp_port = Some(port);
+                }
+            }
+            LYRA_APP_DATA_TAG_DEVICE_NAME if device_name.is_none() => {
+                if let Ok(candidate) = std::str::from_utf8(value) {
+                    if is_plausible_name(candidate) {
+                        device_name = Some(candidate.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+        offset = end;
+    }
+
+    Some(LyraAppData {
+        short_device_id,
+        account_hash,
+        device_type,
+        device_name,
+        kcp_port,
+    })
+}
+
+/// 长生命周期被动浏览器。广播职责拆分至 [`ContinuityAdvertiser`]，
+/// 防止调用方在已申请证书的身份与 KCP 监听就绪前意外对外发布。
+pub struct ContinuityDiscovery {
+    daemon: Option<ServiceDaemon>,
+    discovered: Arc<Mutex<BTreeMap<String, DiscoveredXiaomiDevice>>>,
+    p2p_policy: Arc<crate::transport::p2p::P2pPolicy>,
+    host: Arc<dyn HostAdapter>,
+    stopped: Arc<AtomicBool>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl ContinuityDiscovery {
+    pub fn record_ble_device(&self, device: DiscoveredXiaomiDevice) {
+        let key = device.service_fullname.clone();
+        let mut map = self.discovered.lock().unwrap();
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        // 名称可以重名，不能据此继承其他设备的账号、类型或 WLAN 端点。
+        if let Some(existing) = map.values_mut().find(|d| {
+            super::endpoint_cache::same_device_id(&d.device_id, &device.device_id)
+        }) {
+            existing.observed_at_ms = device.observed_at_ms;
+            if existing.protocol == DiscoveryProtocol::XiaomiBle {
+                existing.device_type = device.device_type.clone();
+                existing.account_hash = device.account_hash;
+            } else if existing.account_hash.is_none() && device.account_hash.is_some() {
+                existing.account_hash = device.account_hash;
+            }
+            if existing.has_wlan() {
+                existing.medium_type = Some(256 | 2);
+                existing.transport = "wlan + ble".to_string();
+            }
+            if existing.device_name.is_empty()
+                || existing.name_source == "mdns_instance"
+                || existing.device_name.starts_with("O/")
+                || (existing.name_source != "ble_00150323"
+                    && existing.name_source != "ble_MessageCenter"
+                    && !device.device_name.is_empty()
+                    && !device.device_name.starts_with("O/")
+                    && !device.device_name.starts_with("Xiaomi Device")
+                    && (device.device_name.len() > existing.device_name.len()
+                        || existing.device_name.starts_with("Xiaomi Device")))
+            {
+                existing.device_name = device.device_name;
+                existing.name_source = device.name_source;
+            }
+            if existing.model_name.is_empty() && !device.model_name.is_empty() {
+                existing.model_name = device.model_name;
+            }
+            if existing.market_name.is_empty() && !device.market_name.is_empty() {
+                existing.market_name = device.market_name;
+            }
+        } else {
+            tracing::info!(device_id = %device.device_id, name = %device.device_name, "Registered newly discovered BLE Xiaomi device");
+            map.insert(key, device);
+        }
+    }
+
+    pub fn touch_ble_device(
+        &self,
+        device_id: &str,
+        account_hash: Option<[u8; 2]>,
+    ) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let mut map = self.discovered.lock().unwrap();
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(existing) = map.values_mut().find(|d| super::endpoint_cache::same_device_id(&d.device_id, device_id)) {
+            existing.observed_at_ms = now_ms;
+            if existing.account_hash.is_none() && account_hash.is_some() {
+                existing.account_hash = account_hash;
+            }
+        }
+    }
+
+    pub fn update_device_wlan_endpoint(
+        &self,
+        device_id: &str,
+        device_name: &str,
+        ip: &str,
+        kcp_port: u16,
+    ) {
+        if ip.is_empty() || kcp_port == 0 {
+            return;
+        }
+        if let (Some(local_ip), Ok(peer_ip)) = (
+            super::lan_ip::preferred_lan_ipv4(self.host.local_interfaces()),
+            ip.parse::<std::net::Ipv4Addr>(),
+        ) {
+            if local_ip.octets()[..3] != peer_ip.octets()[..3] {
+                return;
+            }
+        }
+        let mut map = self.discovered.lock().unwrap();
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(existing) = map.values_mut().find(|d| super::endpoint_cache::same_device_id(&d.device_id, device_id)) {
+            if !existing.ip_addresses.iter().any(|existing_ip| existing_ip == ip) {
+                existing.ip_addresses.push(ip.to_string());
+            }
+            existing.kcp_port = Some(kcp_port);
+            existing.kcp_endpoint_source = Some("ble_00150323".to_string());
+            existing.medium_type = Some(256 | 2);
+            existing.transport = "wlan + ble".to_string();
+            if !device_name.is_empty()
+                && (existing.device_name.is_empty()
+                    || existing.device_name.starts_with("Xiaomi Device"))
+            {
+                existing.device_name = device_name.to_string();
+            }
+            tracing::info!(
+                device_id = %existing.device_id,
+                name = %existing.device_name,
+                %ip,
+                kcp_port,
+                "Updated discovered Xiaomi device with WLAN KCP endpoint from BLE 00150323"
+            );
+            // 同网段校验已通过：对端就在本机局域网内，不需要 Wi-Fi Direct。
+            self.p2p_policy.note_lan_peer_visible();
+        }
+    }
+
+    pub fn clear_device_wlan_endpoint(&self, device_id: &str) {
+        let Ok(mut map) = self.discovered.lock() else {
+            return;
+        };
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        for existing in map.values_mut() {
+            if super::endpoint_cache::same_device_id(&existing.device_id, device_id) {
+                existing.ip_addresses.clear();
+                existing.kcp_port = None;
+                existing.kcp_endpoint_source = None;
+                existing.medium_type = Some(2);
+                existing.transport = "ble".to_string();
+            }
+        }
+    }
+
+    pub fn update_device_metadata(
+        &self,
+        device_id: &str,
+        device_name: &str,
+        model_name: &str,
+        market_name: &str,
+    ) {
+        let Ok(mut map) = self.discovered.lock() else {
+            return;
+        };
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        for existing in map.values_mut() {
+            if super::endpoint_cache::same_device_id(&existing.device_id, device_id) {
+                if !device_name.is_empty()
+                    && (existing.device_name.is_empty()
+                        || existing.device_name.starts_with("Xiaomi Device")
+                        || existing.name_source == "instance"
+                        || existing.name_source == "ble_advertisement")
+                {
+                    existing.device_name = device_name.to_string();
+                    existing.name_source = "ble_00150323".to_string();
+                }
+                if !model_name.is_empty() && !crate::device_type::is_generic_pc_name(model_name) {
+                    existing.model_name = model_name.to_string();
+                }
+                if !market_name.is_empty() && !crate::device_type::is_generic_pc_name(market_name) {
+                    existing.market_name = market_name.to_string();
+                }
+            }
+        }
+    }
+
+    pub fn new(p2p_policy: Arc<crate::transport::p2p::P2pPolicy>, host: Arc<dyn HostAdapter>) -> anyhow::Result<Self> {
+        let daemon = ServiceDaemon::new()?;
+        exclude_proxy_interfaces(&daemon, host.as_ref());
+        Ok(Self {
+            daemon: Some(daemon),
+            discovered: Arc::new(Mutex::new(BTreeMap::new())),
+            p2p_policy,
+            host,
+            stopped: Arc::new(AtomicBool::new(false)),
+            worker: Mutex::new(None),
+        })
+    }
+
+    /// 无 mDNS 的观察实例供 BLE 或无硬件回环使用，不创建任何监听 socket。
+    pub fn passive(p2p_policy: Arc<crate::transport::p2p::P2pPolicy>, host: Arc<dyn HostAdapter>) -> Self {
+        Self {
+            daemon: None,
+            discovered: Arc::new(Mutex::new(BTreeMap::new())),
+            p2p_policy,
+            host,
+            stopped: Arc::new(AtomicBool::new(false)),
+            worker: Mutex::new(None),
+        }
+    }
+
+    pub fn start_browsing(&self) -> anyhow::Result<()> {
+        let mut worker = self.worker.lock().unwrap();
+        anyhow::ensure!(!self.stopped.load(Ordering::Acquire) && worker.is_none(), "mDNS 浏览代次不可重复启动");
+        let discovered = Arc::clone(&self.discovered);
+        let receiver = self.daemon.as_ref().ok_or_else(|| anyhow::anyhow!("当前未启用 mDNS"))?.browse(LYRA_SERVICE)?;
+        tracing::info!("Lyra discovery: browsing {LYRA_SERVICE}");
+
+        let stopped = self.stopped.clone();
+        *worker = Some(std::thread::spawn(move || {
+            while !stopped.load(Ordering::Acquire) {
+                let event = match receiver.recv_timeout(std::time::Duration::from_millis(200)) {
+                    Ok(event) => event,
+                    Err(_) if receiver.is_disconnected() => break,
+                    Err(_) => continue,
+                };
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                match event {
+                    ServiceEvent::ServiceResolved(info) => {
+                        let Some(device) = parse_service(&*info) else {
+                            continue;
+                        };
+                        let key = device.service_fullname.clone();
+                        tracing::debug!(
+                            "Lyra discovery: observed instance={} address_count={} medium={:?}",
+                            device.device_id,
+                            device.ip_addresses.len(),
+                            device.medium_type,
+                        );
+                        discovered.lock().unwrap().insert(key, device);
+                    }
+                    ServiceEvent::ServiceRemoved(_, fullname) => {
+                        discovered.lock().unwrap().remove(&fullname);
+                    }
+                    _ => {}
+                }
+            }
+        }));
+        Ok(())
+    }
+
+    pub fn get_discovered(&self) -> Vec<DiscoveredXiaomiDevice> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let mut map = self.discovered.lock().unwrap();
+        map.retain(|_, d| {
+            d.protocol != DiscoveryProtocol::XiaomiBle
+                || d.observed_at_ms <= 0
+                || now_ms.saturating_sub(d.observed_at_ms) <= 60_000
+        });
+        map.values().cloned().collect()
+    }
+
+    pub fn get_xiaomi_candidates(&self) -> Vec<DiscoveredXiaomiDevice> {
+        self.get_discovered()
+    }
+
+    pub fn shutdown(&self) {
+        let mut worker = self.worker.lock().unwrap();
+        if self.stopped.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(daemon) = self.daemon.as_ref() {
+            let _ = daemon.stop_browse(LYRA_SERVICE);
+            let _ = daemon.shutdown();
+        }
+        if let Some(worker) = worker.take() {
+            let _ = worker.join();
+        }
+        self.discovered.lock().unwrap().clear();
+    }
+}
+
+impl Drop for ContinuityDiscovery {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn exclude_proxy_interfaces(daemon: &ServiceDaemon, host: &dyn HostAdapter) {
+    use mdns_sd::IfKind;
+    use std::net::Ipv4Addr;
+
+    // 常见 clash/sing-box TUN 接口；真实网卡仍保留在 mdns-sd 浏览范围内。
+    let _ = daemon.disable_interface(IfKind::Name("Meta".into()));
+    let _ = daemon.disable_interface(IfKind::Name("utun".into()));
+    let _ = daemon.disable_interface(IfKind::Name("FlClash".into()));
+    let _ = daemon.disable_interface(IfKind::Name("clash".into()));
+    let _ = daemon.disable_interface(IfKind::Name("tun0".into()));
+    let _ = daemon.disable_interface(IfKind::Name("sing-box".into()));
+    let _ = daemon.disable_interface(IfKind::Addr(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))));
+
+    for interface in host.network_interfaces() {
+        if interface.point_to_point || is_proxy_or_tunnel_interface_name(&interface.name) {
+            let _ = daemon.disable_interface(IfKind::Name(interface.name.into()));
+        }
+    }
+}
+
+fn is_proxy_or_tunnel_interface_name(name: &str) -> bool {
+    ["utun", "tun", "tap", "wg", "tailscale", "Meta", "clash", "FlClash", "sing-box"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+fn parse_service(info: &ResolvedService) -> Option<DiscoveredXiaomiDevice> {
+    let mut address_set = HashSet::new();
+    let mut has_valid_ipv4 = false;
+    for address in info.get_addresses() {
+        let address = address.to_ip_addr();
+        if !address.is_loopback() && !address.is_unspecified() && !address.is_multicast() {
+            if address.is_ipv4() {
+                has_valid_ipv4 = true;
+            }
+            address_set.insert(address.to_string());
+        }
+    }
+    if !has_valid_ipv4 || address_set.is_empty() {
+        return None;
+    }
+    let mut ip_addresses: Vec<_> = address_set.into_iter().collect();
+    ip_addresses.sort();
+
+    let service_fullname = info.get_fullname().to_string();
+    let instance = service_fullname
+        .strip_suffix(LYRA_SERVICE)
+        .unwrap_or_else(|| service_fullname.split('.').next().unwrap_or(""))
+        .trim_end_matches('.')
+        .to_string();
+    if instance.is_empty() {
+        return None;
+    }
+
+    let app_data = info
+        .get_property_val_str("AppData")
+        .and_then(b64_decode_lenient);
+    let parsed_app_data = app_data.as_deref().and_then(parse_lyra_app_data);
+    // 遇到瞬时名称冲突时，mDNS 实现可能会给服务实例名加后缀。
+    // AppData 携带小米规范的四字节发现身份，过滤与去重时应优先采用该值。
+    let device_id = parsed_app_data
+        .as_ref()
+        .map(|parsed| parsed.short_device_id.clone())
+        .unwrap_or_else(|| instance.clone());
+    let (device_name, name_source) = match parsed_app_data
+        .as_ref()
+        .and_then(|parsed| parsed.device_name.clone())
+    {
+        Some(name) => (name, "app_data_tlv".to_string()),
+        None => {
+            let instance_prefix = instance
+                .split('_')
+                .next()
+                .filter(|prefix| !prefix.is_empty())
+                .unwrap_or(&instance);
+            (instance_prefix.to_string(), "instance".to_string())
+        }
+    };
+    let (app_data_len, app_data_sha256) = match app_data {
+        Some(data) => {
+            let digest = Sha256::digest(&data);
+            (Some(data.len()), Some(hex::encode(digest)))
+        }
+        None => (None, None),
+    };
+
+    Some(DiscoveredXiaomiDevice {
+        device_id,
+        account_hash: parsed_app_data
+            .as_ref()
+            .and_then(|parsed| parsed.account_hash),
+        device_name,
+        name_source,
+        device_type: parsed_app_data
+            .as_ref()
+            .map(|parsed| lyra_device_type_label(parsed.device_type))
+            .unwrap_or_else(|| "xiaomi_unknown".to_string()),
+        model_name: String::new(),
+        market_name: String::new(),
+        ip_addresses,
+        hostname: info.get_hostname().trim_end_matches('.').to_string(),
+        discovery_port: info.get_port(),
+        kcp_port: parsed_app_data.as_ref().and_then(|parsed| parsed.kcp_port),
+        kcp_endpoint_source: parsed_app_data
+            .as_ref()
+            .and_then(|parsed| parsed.kcp_port)
+            .map(|_| "app_data_wifi_lan1".to_string()),
+        service_type: LYRA_SERVICE.to_string(),
+        service_fullname,
+        protocol: DiscoveryProtocol::XiaomiLyraMdns,
+        transport: "udp_mdns".to_string(),
+        medium_type: parse_property(info, "MediumType"),
+        wifi_channel: parse_property(info, "CH"),
+        advertised_at_ms: parse_property(info, "TS"),
+        observed_at_ms: chrono::Utc::now().timestamp_millis(),
+        app_data_len,
+        app_data_sha256,
+        trust_state: TrustState::Unknown,
+        connection_state: ConnectionState::NotConnected,
+        sync_capable: false,
+    })
+}
+
+fn parse_property<T>(info: &ResolvedService, key: &str) -> Option<T>
+where
+    T: std::str::FromStr,
+{
+    info.get_property_val_str(key)?.trim().parse().ok()
+}
+
+/// 统一 BLE、mDNS 与已认证设备信息使用的原生设备类型。
+pub fn lyra_device_type_label(device_type: u8) -> String {
+    crate::device_type::discovery_label(u32::from(device_type))
+}
+
+fn is_plausible_name(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return false;
+    }
+    value
+        .chars()
+        .any(|c| c.is_alphabetic() || ('\u{4E00}'..='\u{9FFF}').contains(&c))
+}
+
+fn b64_decode_lenient(value: &str) -> Option<Vec<u8>> {
+    let cleaned: String = value.chars().filter(|c| !c.is_whitespace()).collect();
+    // HyperOS 3（含 Xiaomi 17）在 AppData TXT 值中会省略末尾 `=` 填充。
+    // 标准 `STANDARD` 解码会拒绝该合法载荷，导致浏览器静默丢失广播的 wifi_lan1 KCP 端口
+    // 从而完全不会尝试连接手机。
+    base64::engine::general_purpose::STANDARD
+        .decode(cleaned.as_bytes())
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(cleaned.as_bytes()))
+        .ok()
+}
+
+
+#[cfg(test)]
+mod ble_advertisement_tests {
+    use super::DiscoveredXiaomiDevice;
+    use crate::sdk::ble::XiaomiBleAdvertisement;
+    use std::str::FromStr;
+
+    #[test]
+    fn advertised_name_obeys_utf8_byte_budget_and_rejects_empty_name() {
+        let value = format!(" {}\n ", "示例".repeat(20));
+        let bounded = super::bounded_advertisement_name(&value);
+        assert_eq!(bounded, "示例".repeat(10) + "示");
+        assert!(bounded.len() <= 64);
+        assert_eq!(super::bounded_advertisement_name(" \n "), "Xiaomi Device");
+    }
+
+    fn advertisement(id_hash: Vec<u8>, name: Option<&str>) -> XiaomiBleAdvertisement {
+        XiaomiBleAdvertisement {
+            address: crate::driver_api::BleAddress::from_str("01:02:03:04:05:06")
+                .unwrap(),
+            endpoint: None,
+            rssi: None,
+            version: None,
+            id_hash: Some(id_hash),
+            device_type: Some(1),
+            uid_hash: None,
+            name: name.map(str::to_owned),
+            apps_data: None,
+            raw_data: Vec::new(),
+            is_fcc0: false,
+            fcc0_a2_payload: None,
+        }
+    }
+
+    #[test]
+    fn uses_advertised_name_and_id_without_model_prefix_overrides() {
+        for id_hash in [b"\x01Ei\x04".to_vec(), b"\x01Za\x04".to_vec()] {
+            let expected_id = hex::encode_upper(&id_hash);
+            let device = DiscoveredXiaomiDevice::from_ble_advertisement(&advertisement(
+                id_hash,
+                Some("Phone name from advertisement"),
+            ))
+            .unwrap();
+
+            assert_eq!(device.device_id, expected_id);
+            assert_eq!(device.device_name, "Phone name from advertisement");
+            assert!(device.model_name.is_empty());
+            assert!(device.market_name.is_empty());
+        }
+    }
+
+    #[test]
+    fn missing_advertised_name_uses_generic_id_based_name() {
+        let device = DiscoveredXiaomiDevice::from_ble_advertisement(&advertisement(
+            vec![0xAA, 0xBB],
+            None,
+        ))
+        .unwrap();
+
+        assert_eq!(device.device_id, "AABB");
+        assert_eq!(device.device_name, "Xiaomi Device (AABB)");
+        assert!(device.model_name.is_empty());
+        assert!(device.market_name.is_empty());
+    }
+
+    #[test]
+    fn ble_and_mdns_use_the_same_mobile_whitelist_and_unknown_type() {
+        for (kind, label, allowed) in [
+            (None, "xiaomi_unknown", false),
+            (Some(1), "xiaomi_phone", true),
+            (Some(2), "xiaomi_pad", true),
+            (Some(3), "xiaomi_tv", false),
+            (Some(4), "xiaomi_pc", false),
+            (Some(5), "xiaomi_sound", false),
+            (Some(19), "xiaomi_watch", false),
+            (Some(255), "xiaomi_type_255", false),
+        ] {
+            let mut adv = advertisement(vec![1, 2, 3, 4], Some("示例设备"));
+            adv.device_type = kind;
+            let device = DiscoveredXiaomiDevice::from_ble_advertisement(&adv).unwrap();
+            assert_eq!(device.device_type, label);
+            assert_eq!(device.supports_automatic_session(), allowed);
+            assert_eq!(super::supports_automatic_session_type(u32::from(kind.unwrap_or(0))), allowed);
+        }
+    }
+}

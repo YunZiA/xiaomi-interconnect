@@ -1,0 +1,21 @@
+//! 小米互联协议内核。
+//!
+//! 对外公开两个核心入口：
+//! - [`sdk`]：面向宿主应用与业务层的 SDK 引擎、服务注册表、主题消息与会话契约。
+//! - [`driver_api`]：平台无关的 BLE、Wi-Fi P2P 与网络接口硬件驱动抽象。
+
+mod ble_proto;
+mod message_center;
+mod channel_rpc;
+mod wire;
+mod netbus;
+mod networking;
+mod auth;
+mod identity;
+mod device_type;
+mod discovery;
+mod session;
+mod util;
+mod transport;
+pub mod driver_api;
+pub mod sdk;

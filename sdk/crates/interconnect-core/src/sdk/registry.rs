@@ -1,0 +1,519 @@
+//! 独立的逻辑服务注册表。查找与启停属于注册表，业务回调始终在注册锁外执行。
+
+use super::context::{AuthenticatedTrust, ChannelContext, ChannelSender, CloseReason, MediumKind, StreamContext};
+use crate::{channel_rpc::{ChannelSocketConnection, EncryptedChannelStream}, driver_api::StopToken};
+use anyhow::{ensure, Result};
+use std::collections::{HashMap, HashSet};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, RwLock,
+};
+use std::time::Duration;
+
+/// 逻辑服务对已认证对端会话的信任级别要求。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrustPolicy {
+    /// 任意已完成协议认证的对端（包含 D2D 与同账号会话）。
+    Authenticated,
+    /// 仅允许通过同账号证书与密钥认证的对端。
+    SameAccount,
+}
+
+/// 逻辑服务允许建立通道的物理传输介质限制。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediumPolicy {
+    Any,
+    WlanOnly,
+    BleOnly,
+    WifiP2pOnly,
+}
+
+impl MediumPolicy {
+    pub fn admits(self, medium: MediumKind) -> bool {
+        matches!((self, medium),
+            (Self::Any, _) |
+            (Self::WlanOnly, MediumKind::Wlan) |
+            (Self::BleOnly, MediumKind::Ble) |
+            (Self::WifiP2pOnly, MediumKind::WifiP2p))
+    }
+}
+
+/// 逻辑服务的准入策略与空闲超时配置。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelProfile {
+    pub trust_policy: TrustPolicy,
+    pub medium_policy: MediumPolicy,
+    /// 通道无有效流量时的空闲超时时长；注册时不允许为零。
+    pub idle_timeout: Duration,
+}
+
+/// 已认证 WLAN 路由的线路兼容参数，不改变服务认证及介质准入策略。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WlanChannelProfile {
+    pub app_id: Option<String>,
+    pub platform_type: u32,
+    pub proxy_conn_type: u32,
+    pub allowed_wire_trust_levels: Vec<u32>,
+    pub default_wire_trust: u32,
+    /// 线路 SyncInfo/Request 的回传超时值（毫秒），不改变本地协商资源上限。
+    pub wire_timeout_ms: u32,
+    pub further_confirm: bool,
+    /// 仅明确登记的服务可接受旧端口应答省略用户密钥的格式。
+    pub compatible_socket_response: bool,
+    /// 部分旧 RPC 业务返回未套 Packet::Bytes 的已加密业务正文。
+    pub allow_unwrapped_rpc: bool,
+}
+
+impl Default for WlanChannelProfile {
+    fn default() -> Self {
+        Self {
+            app_id: None,
+            platform_type: 1,
+            proxy_conn_type: 2,
+            allowed_wire_trust_levels: vec![0x10],
+            default_wire_trust: 0x10,
+            wire_timeout_ms: 10_000,
+            further_confirm: true,
+            compatible_socket_response: false,
+            allow_unwrapped_rpc: false,
+        }
+    }
+}
+
+impl WlanChannelProfile {
+    pub(crate) fn wire_trust(&self, requested: Option<u32>) -> Result<u32> {
+        let trust = requested.unwrap_or(self.default_wire_trust);
+        ensure!(self.allowed_wire_trust_levels.contains(&trust), "未登记的 WLAN 线路信任值");
+        Ok(trust)
+    }
+}
+
+/// 随服务声明附加到 mDNS 发现广播的 TLV 扩展记录。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdvExtensionRecord {
+    pub tag: u8,
+    /// 扩展载荷字节；受线路单字节长度限制，不得超过 255 字节。
+    pub payload: Vec<u8>,
+}
+
+/// 逻辑服务的规范描述、别名、能力位与广播扩展。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceSpec {
+    /// 规范服务名，作为注册表中的唯一主键及路由归一化结果；不能为空。
+    pub canonical_name: String,
+    /// 别名为完整名称或显式注册的裸名称。未注册的前缀/子串不构成服务。
+    pub aliases: Vec<String>,
+    /// 本服务贡献给设备能力位图的掩码；仅在服务处于启用状态时聚合。
+    pub capability_mask: u32,
+    pub profile: ChannelProfile,
+    pub mdns_extensions: Vec<AdvExtensionRecord>,
+}
+
+/// 面向请求-响应语义的逻辑 RPC 通道处理器契约。
+///
+/// 同一逻辑服务可同时服务多条并发通道，所有回调均在注册表锁外执行。
+pub trait RpcChannelHandler: Send + Sync + 'static {
+    /// 通道完成准入并在工作线程就绪后触发一次。
+    fn on_open(&self, _ctx: &ChannelContext) {}
+    /// 原生 RPC 工作线程可安装独占的周期回调。回调先于邮箱发送轮询，
+    /// 用于有启动消息、阶段门禁和定时业务请求的服务；返回的消息由同一线程发送。
+    fn worker_poll(&self, _ctx: &ChannelContext) -> Option<RpcWorkerPoll> { None }
+    /// 收到对端发送的业务载荷；返回的每个元素将依次加密发送回对端，返回错误将终止该通道。
+    fn on_message(&self, ctx: &ChannelContext, payload: &[u8]) -> Result<Vec<Vec<u8>>>;
+    /// 通道关闭或 `RpcChannel` 释放时保证至多触发一次。
+    fn on_close(&self, _ctx: &ChannelContext, _reason: CloseReason) {}
+}
+
+/// 单条 RPC 工作线程独占的业务轮询状态；不要求服务在全局表保存协议阶段。
+pub type RpcWorkerPoll = Box<dyn FnMut() -> Result<Vec<Vec<u8>>>>;
+
+/// 同一逻辑服务只能注册一种线路处理器。未声明协议判别字段时不混合分派。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceChannelKind {
+    Rpc,
+    Stream,
+}
+
+/// 面向长连接或大块字节流传输的加密流通道处理器契约。
+pub trait StreamChannelHandler: Send + Sync + 'static {
+    /// 独占该已认证通道的 `EncryptedChannelStream` 进行读写；方法返回即结束本次流通道。
+    fn on_stream(&self, ctx: StreamContext, stream: EncryptedChannelStream<'_>) -> Result<()>;
+}
+
+enum RegisteredHandler {
+    Rpc(Arc<dyn RpcChannelHandler>),
+    Stream(Arc<dyn StreamChannelHandler>),
+}
+
+impl RegisteredHandler {
+    fn kind(&self) -> ServiceChannelKind {
+        match self {
+            Self::Rpc(_) => ServiceChannelKind::Rpc,
+            Self::Stream(_) => ServiceChannelKind::Stream,
+        }
+    }
+}
+
+struct RegisteredService {
+    spec: ServiceSpec,
+    handler: RegisteredHandler,
+    enabled: AtomicBool,
+    senders: Mutex<Vec<ChannelSender>>,
+    wlan_profile: RwLock<WlanChannelProfile>,
+}
+
+#[derive(Default)]
+struct RegistryState {
+    services: HashMap<String, Arc<RegisteredService>>,
+    aliases: HashMap<String, String>,
+}
+
+/// 每个引擎独占的逻辑服务注册表；服务处理器可以在不同通道并发执行。
+///
+/// 注册冲突与准入规则：
+/// - `canonical_name` 与所有 `aliases` 均不能为空白，且同一注册内不能重复。
+/// - `profile.idle_timeout` 不得为零；`mdns_extensions` 单条载荷不得超过 255 字节。
+/// - 按 `rsplit(':')` 提取的**裸名称**全局唯一：不同服务的规范名或别名即使完整前缀不同，只要裸名称冲突也会被拒绝，避免路由租约互相覆盖。
+/// - 同一服务只能注册为 RPC 或 Stream 之一，不得混合。
+#[derive(Default)]
+pub struct ServiceRegistry {
+    state: RwLock<RegistryState>,
+}
+
+impl ServiceRegistry {
+    /// 注册一条 RPC 逻辑服务；违反命名、超时、扩展长度或裸名称冲突规则时返回错误。
+    pub fn register_rpc(&self, spec: ServiceSpec, handler: Arc<dyn RpcChannelHandler>) -> Result<()> {
+        self.register(spec, RegisteredHandler::Rpc(handler))
+    }
+
+    /// 注册一条加密流逻辑服务；违反命名、超时、扩展长度或裸名称冲突规则时返回错误。
+    pub fn register_stream(&self, spec: ServiceSpec, handler: Arc<dyn StreamChannelHandler>) -> Result<()> {
+        self.register(spec, RegisteredHandler::Stream(handler))
+    }
+
+    fn register(&self, spec: ServiceSpec, handler: RegisteredHandler) -> Result<()> {
+        ensure!(!spec.canonical_name.trim().is_empty(), "服务名不能为空");
+        ensure!(!spec.profile.idle_timeout.is_zero(), "服务空闲超时不能为空");
+        let mut names = HashSet::new();
+        for name in std::iter::once(&spec.canonical_name).chain(&spec.aliases) {
+            ensure!(!name.trim().is_empty() && names.insert(name.as_str()), "重复或空服务别名");
+        }
+        for extension in &spec.mdns_extensions {
+            ensure!(extension.payload.len() <= u8::MAX.into(), "广播扩展记录超过字节长度上限");
+        }
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        // SessionHandle 的路由键按裸名称归一化。不同服务的裸名称也不能重叠，
+        // 否则 RPC 与 Stream 会互相取代发送租约，即使其完整服务名不同。
+        for name in &names {
+            let bare = name.rsplit(':').next().unwrap_or(name);
+            ensure!(!state.aliases.keys().any(|existing| existing.rsplit(':').next() == Some(bare)), "服务裸名称冲突: {name}");
+        }
+        let canonical = spec.canonical_name.clone();
+        for name in names {
+            state.aliases.insert(name.to_string(), canonical.clone());
+        }
+        state.services.insert(canonical, Arc::new(RegisteredService {
+            spec,
+            handler,
+            enabled: AtomicBool::new(true),
+            senders: Mutex::new(Vec::new()),
+            wlan_profile: RwLock::new(WlanChannelProfile::default()),
+        }));
+        Ok(())
+    }
+
+    fn lookup(&self, service: &str) -> Option<Arc<RegisteredService>> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let key = state.aliases.get(service).or_else(|| {
+            state.aliases.get(service.rsplit(':').next().unwrap_or(service))
+        })?;
+        state.services.get(key).cloned()
+    }
+
+    /// 查询给定服务名（完整名、已注册别名或匹配已注册裸名称）是否已注册。
+    pub fn contains(&self, service: &str) -> bool {
+        self.lookup(service).is_some()
+    }
+
+    /// 读取既有注册的线路策略（包含已禁用服务）。该查询不构成认证或开通许可。
+    pub fn profile(&self, service: &str) -> Option<ChannelProfile> {
+        self.lookup(service).map(|entry| entry.spec.profile.clone())
+    }
+
+    /// 注册服务的 WLAN 线路差异；只接受明确支持的信任值，不改变实际认证等级。
+    pub fn set_wlan_profile(&self, service: &str, profile: WlanChannelProfile) -> Result<()> {
+        let entry = self.lookup(service).ok_or_else(|| anyhow::anyhow!("服务未注册: {service}"))?;
+        ensure!(profile.allowed_wire_trust_levels.iter().all(|trust| matches!(trust, 0x10 | 0x28 | 0x30)),
+            "不支持的 WLAN 线路信任值");
+        profile.wire_trust(None)?;
+        ensure!(profile.app_id.as_ref().is_none_or(|app| !app.trim().is_empty()), "WLAN 应用标识为空");
+        ensure!(matches!(profile.platform_type, 1 | 2) && profile.proxy_conn_type == 2,
+            "不支持的 WLAN Socket 协商参数");
+        ensure!(matches!(profile.wire_timeout_ms, 10_000 | 15_000), "不支持的 WLAN 线路协商时限");
+        *entry.wlan_profile.write().unwrap_or_else(|e| e.into_inner()) = profile;
+        Ok(())
+    }
+
+    pub fn wlan_profile(&self, service: &str) -> Option<WlanChannelProfile> {
+        self.lookup(service).map(|entry| entry.wlan_profile.read().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    /// 返回已注册服务的通道类型（`Rpc` 或 `Stream`）；未注册时返回 `None`。
+    pub fn channel_kind(&self, service: &str) -> Option<ServiceChannelKind> {
+        self.lookup(service).map(|entry| entry.handler.kind())
+    }
+
+    /// 返回服务是否已注册且处于启用状态。
+    pub fn is_enabled(&self, service: &str) -> bool {
+        self.lookup(service).is_some_and(|entry| entry.enabled.load(Ordering::Acquire))
+    }
+
+    /// 逻辑通道分配资源前查询服务准入策略；数据通道交付时仍须重新检查。
+    pub(crate) fn admitted_spec(
+        &self,
+        service: &str,
+        trust: AuthenticatedTrust,
+        medium: MediumKind,
+    ) -> Result<ServiceSpec> {
+        let entry = self.lookup(service).ok_or_else(|| anyhow::anyhow!("逻辑服务未注册"))?;
+        ensure!(entry.enabled.load(Ordering::Acquire), "逻辑服务已禁用");
+        ensure!(entry.spec.profile.trust_policy != TrustPolicy::SameAccount || trust == AuthenticatedTrust::SameAccount,
+            "对端未满足同账号认证策略");
+        ensure!(entry.spec.profile.medium_policy.admits(medium), "通道介质不符合服务策略");
+        Ok(entry.spec.clone())
+    }
+
+    /// 动态切换已注册服务的启用状态；禁用时立即关闭该服务当前持有的全部通道发送句柄。
+    pub fn set_enabled(&self, service: &str, enabled: bool) -> Result<()> {
+        let entry = self.lookup(service).ok_or_else(|| anyhow::anyhow!("服务未注册: {service}"))?;
+        let mut senders = entry.senders.lock().unwrap_or_else(|e| e.into_inner());
+        entry.enabled.store(enabled, Ordering::Release);
+        if !enabled {
+            for sender in senders.drain(..) {
+                sender.close();
+            }
+        }
+        Ok(())
+    }
+
+    /// 聚合所有当前已启用服务的 `capability_mask` 位图。
+    pub fn capability_mask(&self) -> u32 {
+        self.state.read().unwrap_or_else(|e| e.into_inner()).services.values().filter(|entry| entry.enabled.load(Ordering::Acquire))
+            .fold(0, |mask, entry| mask | entry.spec.capability_mask)
+    }
+
+    /// 返回当前已启用的全部服务规范（按 `canonical_name` 升序排列）。
+    pub fn specifications(&self) -> Vec<ServiceSpec> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut specs: Vec<_> = state.services.values().filter(|entry| entry.enabled.load(Ordering::Acquire))
+            .map(|entry| entry.spec.clone()).collect();
+        specs.sort_by(|a, b| a.canonical_name.cmp(&b.canonical_name));
+        specs
+    }
+
+    pub(crate) fn route_specifications(&self) -> Vec<ServiceSpec> {
+        self.state.read().unwrap_or_else(|e| e.into_inner()).services.values()
+            .map(|entry| entry.spec.clone()).collect()
+    }
+
+    /// 协议会话认证完成后调用。未注册、关闭、认证或介质策略不匹配时不启动回调。
+    /// 迁移期间由应用已有认证会话桥接，最终由 SDK 会话管理器独占调用。
+    pub fn attach_authenticated_rpc(&self, ctx: ChannelContext) -> Result<RpcChannel> {
+        let (entry, ctx) = self.attach(ctx, ServiceChannelKind::Rpc)?;
+        let RegisteredHandler::Rpc(handler) = &entry.handler else { unreachable!() };
+        let handler = handler.clone();
+        handler.on_open(&ctx);
+        Ok(RpcChannel { entry, handler, ctx, closed: false })
+    }
+
+    /// 与 RPC 一致的认证、介质与运行代次准入。回调在数据 Socket worker 中执行。
+    pub(crate) fn attach_authenticated_stream(&self, ctx: ChannelContext) -> Result<StreamChannel> {
+        let (entry, ctx) = self.attach(ctx, ServiceChannelKind::Stream)?;
+        let RegisteredHandler::Stream(handler) = &entry.handler else { unreachable!() };
+        let handler = handler.clone();
+        Ok(StreamChannel { entry, handler, ctx, closed: false })
+    }
+
+    /// 迁移入口：由既有已认证会话交付其独立数据 Socket 及代次令牌。
+    /// Registry 仍负责通道类型、身份上下文匹配、启停与信任/介质策略，不将 Socket 连通视为认证。
+    pub fn serve_authenticated_stream(
+        &self,
+        ctx: ChannelContext,
+        connection: &mut ChannelSocketConnection,
+        stop: &StopToken,
+        alive: Arc<AtomicBool>,
+    ) -> Result<()> {
+        self.serve_authenticated_stream_for_account(ctx, connection, stop, alive, None)
+    }
+
+    /// 旧业务的同账号自动接收必须由已验证证书明确提供账号主体，不使用宿主当前账号替代。
+    pub fn serve_authenticated_stream_for_account(
+        &self,
+        ctx: ChannelContext,
+        connection: &mut ChannelSocketConnection,
+        stop: &StopToken,
+        alive: Arc<AtomicBool>,
+        authenticated_account: Option<&str>,
+    ) -> Result<()> {
+        ensure!(authenticated_account.is_none() || ctx.trust == AuthenticatedTrust::SameAccount,
+            "同账号证明与通道信任级别不匹配");
+        self.attach_authenticated_stream(ctx)?.serve_for_account(connection, stop, alive, authenticated_account)
+    }
+
+    /// 兼容客户端已协商的借用 Socket。候选密钥必须来自同一次已认证路由的 Channel 协商。
+    pub fn serve_authenticated_borrowed_stream(
+        &self,
+        ctx: ChannelContext,
+        session: &mut crate::wire::kcp::XiaomiKcpSession,
+        transport_key: &[u8; 32],
+        fallback_key: Option<&[u8; 32]>,
+        stop: &StopToken,
+        alive: Arc<AtomicBool>,
+    ) -> Result<()> {
+        self.attach_authenticated_stream(ctx)?.serve_borrowed(session, transport_key, fallback_key, stop, alive, None)
+    }
+
+    fn attach(&self, mut ctx: ChannelContext, kind: ServiceChannelKind) -> Result<(Arc<RegisteredService>, ChannelContext)> {
+        let entry = self.lookup(&ctx.service_name).ok_or_else(|| anyhow::anyhow!("逻辑服务未注册"))?;
+        ensure!(entry.handler.kind() == kind, "已注册通道类型不匹配");
+        ensure!(entry.enabled.load(Ordering::Acquire), "逻辑服务已禁用");
+        ensure!(!ctx.peer.cert_did.is_empty() && ctx.channel_id != 0 && ctx.sender.is_open()
+            && ctx.sender.matches(ctx.peer.short_id, &ctx.service_name), "通道未建立或上下文不匹配");
+        ensure!(entry.spec.profile.trust_policy != TrustPolicy::SameAccount || ctx.trust == AuthenticatedTrust::SameAccount,
+            "对端未满足同账号认证策略");
+        ensure!(entry.spec.profile.medium_policy.admits(ctx.medium), "通道介质不符合服务策略");
+        ctx.service_name = entry.spec.canonical_name.clone();
+        {
+            let mut senders = entry.senders.lock().unwrap_or_else(|e| e.into_inner());
+            ensure!(entry.enabled.load(Ordering::Acquire), "逻辑服务已禁用");
+            senders.retain(ChannelSender::is_open);
+            senders.push(ctx.sender.clone());
+        }
+        Ok((entry, ctx))
+    }
+}
+
+/// 单条 RPC 的业务生命周期与发送句柄。通道被替换或者服务被关闭时不可继续分发。
+pub struct RpcChannel {
+    entry: Arc<RegisteredService>,
+    handler: Arc<dyn RpcChannelHandler>,
+    ctx: ChannelContext,
+    closed: bool,
+}
+
+impl RpcChannel {
+    /// 返回归一化后的通道上下文。
+    pub fn context(&self) -> &ChannelContext {
+        &self.ctx
+    }
+
+    /// 返回该服务配置的空闲超时时长。
+    pub fn idle_timeout(&self) -> Duration {
+        self.entry.spec.profile.idle_timeout
+    }
+
+    pub(crate) fn worker_poll(&self) -> Option<RpcWorkerPoll> {
+        self.handler.worker_poll(&self.ctx)
+    }
+
+    /// 返回本 RPC 通道是否仍处于可分发状态（未关闭、服务启用且底层发送句柄有效）。
+    pub fn is_open(&self) -> bool {
+        !self.closed && self.entry.enabled.load(Ordering::Acquire) && self.ctx.sender.is_open()
+    }
+
+    /// 将入站业务载荷分发给已注册的 `RpcChannelHandler`；通道已关闭时返回错误。
+    pub fn on_message(&self, payload: &[u8]) -> Result<Vec<Vec<u8>>> {
+        ensure!(self.is_open(), "RPC 通道已关闭");
+        self.handler.on_message(&self.ctx, payload)
+    }
+
+    /// 关闭通道、释放发送句柄并幂等地触发 `RpcChannelHandler::on_close`。
+    pub fn close(&mut self, reason: CloseReason) {
+        if !self.closed {
+            self.closed = true;
+            self.ctx.sender.close();
+            self.handler.on_close(&self.ctx, reason);
+        }
+    }
+}
+
+/// 运行代次内的一次性加密流业务。Handler 返回即结束通道。
+pub(crate) struct StreamChannel {
+    entry: Arc<RegisteredService>,
+    handler: Arc<dyn StreamChannelHandler>,
+    ctx: ChannelContext,
+    closed: bool,
+}
+
+impl StreamChannel {
+    pub(crate) fn is_open(&self) -> bool {
+        !self.closed && self.entry.enabled.load(Ordering::Acquire) && self.ctx.sender.is_open()
+    }
+
+    pub(crate) fn context(&self) -> StreamContext {
+        StreamContext::from(&self.ctx)
+    }
+
+    pub(crate) fn serve_for_account(
+        &self,
+        connection: &mut ChannelSocketConnection,
+        stop: &StopToken,
+        alive: Arc<AtomicBool>,
+        authenticated_account: Option<&str>,
+    ) -> Result<()> {
+        self.serve_for_account_with_fallback(connection, stop, alive, authenticated_account, None)
+    }
+
+    pub(crate) fn serve_for_account_with_fallback(
+        &self,
+        connection: &mut ChannelSocketConnection,
+        stop: &StopToken,
+        alive: Arc<AtomicBool>,
+        authenticated_account: Option<&str>,
+        fallback_key: Option<&[u8; 32]>,
+    ) -> Result<()> {
+        ensure!(connection.server_channel_id == self.ctx.channel_id, "流通道协商标识不一致");
+        self.serve_borrowed(&mut connection.session, &connection.transport_key, fallback_key, stop, alive, authenticated_account)
+    }
+
+    fn serve_borrowed(
+        &self,
+        session: &mut crate::wire::kcp::XiaomiKcpSession,
+        transport_key: &[u8; 32],
+        fallback_key: Option<&[u8; 32]>,
+        stop: &StopToken,
+        alive: Arc<AtomicBool>,
+        authenticated_account: Option<&str>,
+    ) -> Result<()> {
+        ensure!(self.is_open() && !stop.is_stopped() && alive.load(Ordering::Acquire), "流通道已关闭");
+        let stream = EncryptedChannelStream::new(session, *transport_key)
+            .with_fallback_key(fallback_key)
+            .with_admission(stop.clone(), self.ctx.sender.clone(), alive, self.entry.spec.profile.idle_timeout);
+        let mut ctx = self.context();
+        ctx.authenticated_account = authenticated_account.filter(|account| !account.is_empty()).map(str::to_owned);
+        self.handler.on_stream(ctx, stream)
+    }
+}
+
+impl Drop for StreamChannel {
+    fn drop(&mut self) {
+        self.closed = true;
+        self.ctx.sender.close();
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+impl Drop for RpcChannel {
+    fn drop(&mut self) {
+        let reason = if !self.entry.enabled.load(Ordering::Acquire) {
+            CloseReason::ServiceDisabled
+        } else if !self.ctx.sender.is_open() {
+            CloseReason::Replaced
+        } else {
+            CloseReason::LocalClosed
+        };
+        self.close(reason);
+    }
+}

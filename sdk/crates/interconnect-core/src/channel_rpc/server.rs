@@ -1,0 +1,447 @@
+//! 通用 Channel SDK 服务端协商、加密 Socket 及可靠发送循环。
+
+use super::*;
+
+/// 已认证逻辑会话显式通告物理数据端点。租约由 KCP 监听器及连接持有。
+fn bind_channel_kcp_listener() -> anyhow::Result<XiaomiKcpListener> {
+    XiaomiKcpListener::bind_channel().context("bind Xiaomi Channel socket")
+}
+
+/// Channel SDK 服务端协商状态。已认证逻辑连接协商端口和密钥，业务 RPC 通过代理通道或独立 KCP 连接传输。
+pub struct ChannelRpcServer {
+    pub(crate) client_channel_id: u32,
+    pub(crate) server_channel_id: u32,
+    pub(crate) socket_port: u16,
+    pub(crate) transport_key: [u8; 32],
+    pub(crate) response_user_security_key: [u8; 32],
+    pub(crate) proxy_secret_key: Option<[u8; 32]>,
+    pub(crate) listener: Option<XiaomiKcpListener>,
+}
+
+pub struct ChannelSocketEndpoint {
+    pub address: SocketAddr,
+    pub channel_id: u32,
+}
+
+impl ChannelRpcServer {
+    pub fn from_connection_private_data(bytes: &[u8]) -> anyhow::Result<Self> {
+        let user_info = ChannelUserInfo::decode(bytes)
+            .context("decode Xiaomi Channel UserInfo private data")?;
+        if !user_info.peer_port_request.is_empty() {
+            let request = RequestOfPeerPort::decode(user_info.peer_port_request.as_slice())
+                .context("decode Xiaomi Channel peer-port request")?;
+            return Self::from_peer_port_request(request);
+        }
+        if !user_info.proxy_channel_request.is_empty() {
+            let request =
+                RequestOfCreateProxyChannel::decode(user_info.proxy_channel_request.as_slice())
+                    .context("decode Xiaomi Channel proxy-channel request")?;
+            return Self::from_proxy_channel_request(request);
+        }
+        bail!("Xiaomi Channel UserInfo has neither peer-port nor proxy-channel request");
+    }
+
+    pub(crate) fn from_peer_port_request(request: RequestOfPeerPort) -> anyhow::Result<Self> {
+        if request.client_channel_id == 0 {
+            bail!("Xiaomi Channel peer-port request has no client channel id");
+        }
+        if request.trans_key.len() != 32 {
+            bail!("invalid Xiaomi Channel transport key length");
+        }
+        if !request.user_security_key.is_empty() && request.user_security_key.len() != 32 {
+            bail!("invalid Xiaomi Channel user-security-key length");
+        }
+
+        let mut random = [0_u8; 36];
+        rand::rng().fill_bytes(&mut random);
+        let server_channel_id =
+            (u32::from_le_bytes(random[..4].try_into().expect("four bytes")) & 0x7fff_ffff).max(1);
+        let listener = bind_channel_kcp_listener()?;
+        let socket_port = listener
+            .local_addr()
+            .context("read Xiaomi Channel socket port")?
+            .port();
+        // SocketPacket 双向使用客户端 transKey；ResponseOfPeerPort 的字段 7 为服务端用户密钥，不是 SocketPacket AES 密钥。
+        let transport_key = request
+            .trans_key
+            .as_slice()
+            .try_into()
+            .expect("transport key length checked above");
+        let response_user_security_key = random[4..]
+            .try_into()
+            .expect("random response key is 32 bytes");
+
+        Ok(Self {
+            client_channel_id: request.client_channel_id,
+            server_channel_id,
+            socket_port,
+            transport_key,
+            response_user_security_key,
+            proxy_secret_key: None,
+            listener: Some(listener),
+        })
+    }
+
+    fn from_proxy_channel_request(request: RequestOfCreateProxyChannel) -> anyhow::Result<Self> {
+        if request.client_channel_id == 0 {
+            bail!("Xiaomi Channel proxy-channel request has no client channel id");
+        }
+        if request.user_security_key.len() != 32 {
+            bail!("invalid Xiaomi Channel proxy user-security-key length");
+        }
+        let mut random = [0_u8; 36];
+        rand::rng().fill_bytes(&mut random);
+        let server_channel_id =
+            (u32::from_le_bytes(random[..4].try_into().expect("four bytes")) & 0x7fff_ffff).max(1);
+        let response_user_security_key: [u8; 32] = random[4..]
+            .try_into()
+            .expect("random response key is 32 bytes");
+        let client_random: [u8; 32] = request
+            .user_security_key
+            .as_slice()
+            .try_into()
+            .expect("client random length checked above");
+        let proxy_key =
+            derive_proxy_channel_secret_key(&client_random, &response_user_security_key);
+        Ok(Self {
+            client_channel_id: request.client_channel_id,
+            server_channel_id,
+            socket_port: 0,
+            transport_key: proxy_key,
+            response_user_security_key,
+            proxy_secret_key: Some(proxy_key),
+            listener: None,
+        })
+    }
+
+    /// 从已认证逻辑载荷解析普通端口请求（2）或代理通道请求（5）。
+    pub fn from_channel_protocol_request(plaintext: &[u8]) -> anyhow::Result<Option<Self>> {
+        let Ok(proto) = decode_channel_protocol(plaintext) else {
+            return Ok(None);
+        };
+        match proto.protocol_type {
+            CHANNEL_PROTOCOL_REQUEST_PEER_PORT => {
+                let req = RequestOfPeerPort::decode(proto.payload)
+                    .context("decode Xiaomi Channel peer-port request")?;
+                Ok(Some(Self::from_peer_port_request(req)?))
+            }
+            CHANNEL_PROTOCOL_REQUEST_CREATE_PROXY_CHANNEL => {
+                let req = RequestOfCreateProxyChannel::decode(proto.payload)
+                    .context("decode Xiaomi Channel proxy-channel request")?;
+                Ok(Some(Self::from_proxy_channel_request(req)?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub fn matches_socket_request(&self, other: &Self) -> bool {
+        self.proxy_secret_key.is_none()
+            && other.proxy_secret_key.is_none()
+            && self.client_channel_id == other.client_channel_id
+            && self.transport_key == other.transport_key
+    }
+
+    /// 解码已认证逻辑路由上的代理外部数据帧。
+    pub fn decode_external_data(&self, plaintext: &[u8]) -> Option<Vec<u8>> {
+        let proto = decode_channel_protocol(plaintext).ok()?;
+        if proto.protocol_type != CHANNEL_PROTOCOL_EXTERNAL_DATA || proto.payload.len() <= 4 {
+            return None;
+        }
+        let key = self
+            .proxy_secret_key
+            .as_ref()
+            .unwrap_or(&self.transport_key);
+        decode_proxy_channel_business_packet(&proto.payload[4..], key)
+    }
+
+    /// 将业务应答封装为发往对应客户端通道 ID 的外部数据帧。
+    pub fn encode_external_data_packets(
+        &self,
+        business_payload: &[u8],
+    ) -> anyhow::Result<Vec<Vec<u8>>> {
+        let key = self
+            .proxy_secret_key
+            .as_ref()
+            .unwrap_or(&self.transport_key);
+        encode_proxy_channel_business_packets(self.client_channel_id, key, business_payload)
+    }
+
+    /// 构造端口协商应答（3）或代理通道协商应答（6）。
+    pub fn open_response(&self) -> anyhow::Result<Vec<u8>> {
+        if self.proxy_secret_key.is_some() {
+            let response = ResponseOfCreateProxyChannel {
+                client_channel_id: self.client_channel_id,
+                server_channel_id: self.server_channel_id,
+                status: 0,
+                user_security_key: self.response_user_security_key.to_vec(),
+            };
+            tracing::info!(
+                client_channel_id = self.client_channel_id,
+                server_channel_id = self.server_channel_id,
+                "Building ChannelProtocol ResponseOfCreateProxyChannel"
+            );
+            return encode_channel_protocol(
+                CHANNEL_PROTOCOL_RESPONSE_CREATE_PROXY_CHANNEL,
+                0,
+                &response.encode_to_vec(),
+            );
+        }
+        let response = ResponseOfPeerPort {
+            client_channel_id: self.client_channel_id,
+            server_channel_id: self.server_channel_id,
+            port: u32::from(self.socket_port),
+            field4_unknown: 0,
+            sdk_socket: 1,
+            status: 0,
+            user_security_key: self.response_user_security_key.to_vec(),
+        };
+        tracing::info!(
+            client_channel_id = self.client_channel_id,
+            server_channel_id = self.server_channel_id,
+            socket_port = self.socket_port,
+            "Building ChannelProtocol ResponseOfPeerPort"
+        );
+        encode_channel_protocol(
+            CHANNEL_PROTOCOL_RESPONSE_PEER_PORT,
+            0,
+            &response.encode_to_vec(),
+        )
+    }
+
+    /// 取得一次性 Socket 协商任务；调用方发送协商应答后方可启动任务。
+    pub fn take_socket_job(&mut self) -> Option<ChannelSocketJob> {
+        if self.proxy_secret_key.is_some() {
+            return None;
+        }
+        self.listener.take().map(|listener| ChannelSocketJob {
+            listener,
+            server_channel_id: self.server_channel_id,
+            transport_key: self.transport_key,
+        })
+    }
+
+    /// 返回实际线程句柄以便引擎追踪任务生命周期。
+    pub fn start_socket_worker(
+        &mut self,
+        worker: ChannelSocketWorker,
+    ) -> anyhow::Result<Option<thread::JoinHandle<()>>> {
+        let Some(job) = self.take_socket_job() else {
+            return Ok(None);
+        };
+        let server_channel_id = self.server_channel_id;
+        let handle = thread::Builder::new()
+            .name("xiaomi-channel-rpc".into())
+            .spawn(move || match worker(job) {
+                Ok(()) => tracing::info!(server_channel_id, "RPC socket completed"),
+                Err(error) => tracing::error!(server_channel_id, "RPC socket error: {error:#}"),
+            })
+            .context("start Xiaomi socket worker")?;
+        Ok(Some(handle))
+    }
+}
+
+/// 已绑定的 Socket 任务，只能消费一次。accept 完成数据通道协商，不代替逻辑路由身份认证。
+pub type ChannelSocketWorker =
+    std::sync::Arc<dyn Fn(ChannelSocketJob) -> anyhow::Result<()> + Send + Sync>;
+
+pub struct ChannelSocketJob {
+    listener: XiaomiKcpListener,
+    server_channel_id: u32,
+    transport_key: [u8; 32],
+}
+
+pub struct ChannelSocketConnection {
+    pub session: XiaomiKcpSession,
+    pub server_channel_id: u32,
+    pub transport_key: [u8; 32],
+}
+
+impl ChannelSocketJob {
+    pub fn accept(self) -> anyhow::Result<ChannelSocketConnection> {
+        let mut session = self.listener.accept(NEGOTIATION_TIMEOUT)?;
+        let request = session.receive_message(NEGOTIATION_TIMEOUT)?;
+        parse_negotiation_request(&request, self.server_channel_id)?;
+        session.send_message(&build_negotiation_response(self.server_channel_id))?;
+        Ok(ChannelSocketConnection {
+            session,
+            server_channel_id: self.server_channel_id,
+            transport_key: self.transport_key,
+        })
+    }
+
+    /// 数据通道只接收与已认证物理连接地址一致的对端，等待由运行代次和逻辑路由共同取消。
+    pub(crate) fn accept_until(
+        self,
+        expected_peer_ip: IpAddr,
+        stop: &crate::driver_api::StopToken,
+        alive: &std::sync::atomic::AtomicBool,
+    ) -> anyhow::Result<ChannelSocketConnection> {
+        self.accept_with_liveness(Some(expected_peer_ip), stop, alive)
+    }
+
+    /// 已认证逻辑通道可限定对端地址，并在逻辑通道或运行代次失效时取消。
+    /// 不指定地址不等价于认证；旧通道的业务准入仍由上游负责。
+    pub fn accept_with_liveness(
+        mut self,
+        expected_peer_ip: Option<IpAddr>,
+        stop: &crate::driver_api::StopToken,
+        alive: &std::sync::atomic::AtomicBool,
+    ) -> anyhow::Result<ChannelSocketConnection> {
+        let deadline = std::time::Instant::now() + NEGOTIATION_TIMEOUT;
+        let mut session = loop {
+            super::check_negotiation_running(stop, alive)?;
+            anyhow::ensure!(std::time::Instant::now() < deadline, "RPC 数据通道接收超时");
+            match self.listener.accept_next(Duration::from_millis(50)) {
+                Ok(session) if expected_peer_ip.is_none() || Some(session.peer_addr()?.ip()) == expected_peer_ip => break session,
+                Ok(_) => continue,
+                Err(error) if error.downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut) => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        let request = super::receive_negotiation_until(&mut session, deadline, stop, alive)?;
+        parse_negotiation_request(&request, self.server_channel_id)?;
+        super::check_negotiation_running(stop, alive)?;
+        session.send_message(&build_negotiation_response(self.server_channel_id))?;
+        Ok(ChannelSocketConnection {
+            session,
+            server_channel_id: self.server_channel_id,
+            transport_key: self.transport_key,
+        })
+    }
+}
+
+pub fn is_kcp_timeout(err: &anyhow::Error) -> bool {
+    err.to_string()
+        .contains("timed out waiting for a Xiaomi KCP message")
+}
+
+/// 运行通用 RPC 接收与主动发送循环，业务决定如何分派请求和轮询时序。
+pub fn serve_rpc_socket(
+    connection: ChannelSocketConnection,
+    handler: impl SocketRpcHandler,
+) -> anyhow::Result<()> {
+    serve_rpc_socket_while(connection, handler, || true)
+}
+
+/// 路由失效时终止业务读取、应答和流发送。
+pub fn serve_rpc_socket_while(
+    mut connection: ChannelSocketConnection,
+    mut handler: impl SocketRpcHandler,
+    mut alive: impl FnMut() -> bool,
+) -> anyhow::Result<()> {
+    let cipher = new_channel_cipher(&connection.transport_key);
+    loop {
+        if !alive() { return Ok(()); }
+        let deadline = std::time::Instant::now() + BUSINESS_PACKET_TIMEOUT;
+        let request = loop {
+            if !alive() { return Ok(()); }
+            if std::time::Instant::now() >= deadline {
+                bail!("timed out waiting for business packet");
+            }
+            let Some(poll) = handler.poll() else {
+                return Ok(());
+            };
+            // 主动消息原先采用尽力发送；应答及文件流出错则关闭本次任务。
+            for outbound in poll.outbound {
+                if !alive() { return Ok(()); }
+                if let Ok(wrapped) = wrap_packet_bytes(&outbound) {
+                    let _ = send_encrypted_packet_with_cipher(
+                        &mut connection.session,
+                        &cipher,
+                        &wrapped,
+                    );
+                }
+            }
+            match receive_encrypted_business_packet_with_cipher_while(
+                &mut connection.session,
+                &cipher,
+                None,
+                poll.receive_timeout,
+                &mut alive,
+            ) {
+                Ok(packet) => break packet,
+                Err(error) if is_kcp_timeout(&error) => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        if !alive() { return Ok(()); }
+        let payload = match unwrap_packet_bytes(&request) {
+            Ok(payload) => payload,
+            Err(error) => {
+                tracing::warn!(
+                    server_channel_id = connection.server_channel_id,
+                    "RPC packet ignored: {error:#}"
+                );
+                continue;
+            }
+        };
+        let responses = match handler.handle_request(payload) {
+            Ok(responses) => responses,
+            Err(error) => {
+                tracing::warn!(
+                    server_channel_id = connection.server_channel_id,
+                    "RPC request ignored: {error:#}"
+                );
+                continue;
+            }
+        };
+        for response in responses {
+            if !alive() { return Ok(()); }
+            match response {
+                ChannelResponse::Bytes(bytes) => send_encrypted_packet_with_cipher(
+                    &mut connection.session,
+                    &cipher,
+                    &wrap_packet_bytes(&bytes)?,
+                )?,
+                ChannelResponse::File(file) => {
+                    let metadata = wrap_packet_file_metadata(
+                        file.data.len(),
+                        &file.mime_type,
+                        &file.file_name,
+                    )?;
+                    send_encrypted_packet_with_cipher(&mut connection.session, &cipher, &metadata)?;
+                    let control = receive_encrypted_business_packet_with_cipher_while(
+                        &mut connection.session,
+                        &cipher,
+                        None,
+                        BUSINESS_PACKET_TIMEOUT,
+                        &mut alive,
+                    )?;
+                    EncryptedChannelStream::new(&mut connection.session, connection.transport_key).send_from_reader(
+                        &mut std::io::Cursor::new(file.data.as_ref()),
+                        file.data.len(),
+                        &control,
+                        CHANNEL_FILE_BLOCK_TIMEOUT,
+                        |_, _| alive(),
+                    )?;
+                }
+            }
+        }
+    }
+}
+
+pub fn send_encrypted_packet(
+    session: &mut XiaomiKcpSession,
+    key: &[u8; 32],
+    plaintext: &[u8],
+) -> anyhow::Result<()> {
+    let cipher = new_channel_cipher(key);
+    send_encrypted_packet_with_cipher(session, &cipher, plaintext)
+}
+
+pub fn send_file_after_control(
+    session: &mut XiaomiKcpSession,
+    transport_key: &[u8; 32],
+    file: &ChannelStreamPayload,
+    control: &[u8],
+) -> anyhow::Result<()> {
+    EncryptedChannelStream::new(session, *transport_key).send_from_reader(
+        &mut std::io::Cursor::new(file.data.as_ref()),
+        file.data.len(),
+        control,
+        CHANNEL_FILE_BLOCK_TIMEOUT,
+        |_, _| true,
+    )?;
+    Ok(())
+}

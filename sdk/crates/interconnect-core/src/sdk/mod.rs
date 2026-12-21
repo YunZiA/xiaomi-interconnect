@@ -1,0 +1,70 @@
+//! 供宿主与会话管理层使用的 SDK 契约。
+
+pub mod config;
+pub mod host_adapter;
+pub mod identity_provider;
+pub mod context;
+pub mod registry;
+mod engine;
+mod events;
+mod routing;
+pub use routing::EngineRoutes;
+pub use engine::{DriverSet, EngineSnapshot, EngineState, InterconnectEngine};
+pub use events::{EngineEvent, MessageCenterPeer, PeerMetadata, PeerMetadataSnapshot};
+pub use config::{EngineConfig, NetworkConfig};
+pub use context::*;
+/// 主题消息中心（MessageCenter）路由、序列与处理器契约。
+pub mod topic {
+    pub use crate::message_center::*;
+}
+pub use topic::{TopicContext, TopicEnvelope, TopicHandler, TopicKey, TopicRegistry, TopicRouteContext, TopicSequencer};
+pub use registry::{AdvExtensionRecord, ChannelProfile, MediumPolicy, RpcChannel, RpcChannelHandler, RpcWorkerPoll, ServiceRegistry, ServiceSpec, TrustPolicy, ServiceChannelKind, StreamChannelHandler, WlanChannelProfile};
+pub use crate::channel_rpc::{ChannelStreamLiveness, EncryptedChannelStream};
+
+/// BLE 广播编解码、GATT 客户端与角色会话管理原语。
+pub mod ble {
+    pub use super::engine::ble_extensions::{BleDriverFactory, BleObservation, BleAdvertisementPublisher, BlePeripheralFactory};
+    pub use crate::session::ble_central::{connect_authenticated_ble, AuthenticatedBle};
+    pub use crate::ble_proto::{
+        build_fcc0_service_data, decode_ble_data_formatter, decode_fdaa_payload,
+        encode_ble_data_formatter, encode_fdaa_payload, is_gatt_peer_disconnected,
+        retry_gatt_transport_error, GattClient, GattFrameReassembler, GattPeerDisconnected,
+        XiaomiAdvPayloadBuilder, XiaomiBleAdvertisement,
+        continuity_gatt_services, continuity_gatt_notifications,
+        BleSessionManager, InteractiveGattGuard,
+        BleRoles, RoleResources,
+    };
+    pub use crate::ble_proto::ingress::InboundGattPacket;
+}
+
+/// 现有协议调用方的线路原语。业务 Handler 收口后逐步缩小暴露范围。
+pub mod protocol {
+    pub mod session {
+        pub use crate::session::*;
+    }
+    pub use crate::discovery::{lan_ip, mdns, endpoint_cache};
+    pub use crate::transport::local_medium;
+    pub mod channel_rpc {
+        pub use crate::channel_rpc::*;
+    }
+    pub use crate::transport::p2p;
+    pub use crate::netbus::{options, peer, session_registry, ble_session, routes};
+    pub use crate::networking::{property, registry, PropertyValue};
+    pub use crate::wire::{adv_crypto, kcp, netbus_frame, trans_packet, sync_frame, logical_channel};
+    pub mod auth {
+        pub use crate::auth::*;
+    }
+    pub mod identity {
+        pub use crate::identity::*;
+    }
+    pub mod device_type {
+        pub use crate::device_type::*;
+    }
+}
+
+/// 与宿主共用的基础设施，不包含应用路径或凭据策略。
+pub mod util {
+    pub use crate::util::{async_rt, atomic_file, clock, framed_io};
+    #[cfg(feature = "account-enrol")]
+    pub use crate::util::tls;
+}

@@ -1,0 +1,224 @@
+//! WLAN 物理同步请求及发现端点排序；不读取业务配置或应用目录。
+
+use super::constants::{WIFI_LAN1_MEDIUM_TYPE, WIFI_LAN_MEDIUM_GROUP};
+use super::{identity::{local_device_info_with_uid, local_network_infos}, protocol::{linux_monotonic_ms, unix_timestamp_ms, random_nonzero_u32}};
+use crate::discovery::mdns as discovery;
+use crate::{
+    identity::{cert_enrol::DeviceIdentity, profile::LinuxDeviceProfile},
+    wire::{
+        netbus_frame::{build_miconnect_physical_sync_request, build_miconnect_physical_sync_response,
+            build_miconnect_physical_keep_alive_request, build_miconnect_physical_keep_alive_response,
+            build_miconnect_physical_disconnect_response, decode_miconnect_frame, phys_conn_frame,
+            PhysConnSyncDeviceInfoRequestFrame, PhysConnSyncDeviceInfoResponseFrame, DeviceInfo,
+            WifiCapabilites, OptionalBool, PhysConnExtOptions, PhysConnKeepAliveRequestFrame,
+            PhysConnDisconnectionRequestFrame, TRANS_DATA_TYPE_PHYSICAL_PROTOCOL},
+        trans_packet::encode_trans_packet,
+    }
+};
+use anyhow::Context;
+use std::{collections::HashSet, net::{IpAddr, SocketAddr}};
+
+pub fn make_physical_request(
+    device_name: &str,
+    physical_device_id: &str,
+    account_uid: &str,
+    private_data: &[u8],
+    peer_on_lan: Option<bool>,
+    p2p: &crate::transport::p2p::P2pPolicy,
+) -> anyhow::Result<PhysConnSyncDeviceInfoRequestFrame> {
+    let uid_hash_hex = if !account_uid.is_empty() {
+        hex::encode_upper(crate::identity::profile::account_hash_for_uid(
+            account_uid,
+        ))
+    } else {
+        String::new()
+    };
+    Ok(PhysConnSyncDeviceInfoRequestFrame {
+        timestamp_ms: unix_timestamp_ms()?,
+        device_info: Some(DeviceInfo {
+            field1_unknown: 0,
+            // 物理路由使用八位 Lyra 发现短 ID，原始 UUID 仅用于证书和受信设备身份。
+            device_id: physical_device_id.to_owned(),
+            has_temp_device_id: !uid_hash_hex.is_empty(),
+            temp_device_id: uid_hash_hex,
+            device_type: 4,
+            device_name: device_name.to_owned(),
+            field7_unknown: 0,
+            field8_unknown: String::new(),
+            group_id: 0,
+            wifi_capabilities: Some(WifiCapabilites {
+                value: p2p.wifi_capabilities(peer_on_lan),
+            }),
+            field11_unknown: None,
+            field12_unknown: None,
+            field13_unknown: 0,
+            field14_unknown: 0,
+            field15_unknown: String::new(),
+            field16_unknown: String::new(),
+        }),
+        local_medium_type: WIFI_LAN1_MEDIUM_TYPE,
+        conn_private_data: private_data.to_vec(),
+        request_medium_group: WIFI_LAN_MEDIUM_GROUP,
+        network_infos: local_network_infos(peer_on_lan, p2p),
+        ext_options: Some(PhysConnExtOptions {
+            exclusive_conn: Some(OptionalBool { value: false }),
+        }),
+    })
+}
+
+/// 完整主动 WLAN 物理同步帧。首次证书引导与加密快速引导共用同一物理协议。
+pub fn encode_wlan_sync_request(
+    device_name: &str, physical_device_id: &str, account_uid: &str, private_data: &[u8],
+    peer_on_lan: Option<bool>, p2p: &crate::transport::p2p::P2pPolicy,
+) -> anyhow::Result<Vec<u8>> {
+    let request = make_physical_request(device_name, physical_device_id, account_uid, private_data, peer_on_lan, p2p)?;
+    let outer = build_miconnect_physical_sync_request(random_nonzero_u32(), request)?;
+    encode_trans_packet(TRANS_DATA_TYPE_PHYSICAL_PROTOCOL, &outer)
+}
+
+/// 解析物理协议中的初始同步请求。其他物理消息由所属会话阶段决定如何处理。
+pub fn decode_wlan_sync_request(payload: &[u8]) -> anyhow::Result<Option<PhysConnSyncDeviceInfoRequestFrame>> {
+    let physical = decode_miconnect_frame(payload)?.frame_v0.and_then(|v0| v0.phys_conn_frame)
+        .context("物理同步缺少物理层正文")?;
+    Ok(match physical.frame {
+        Some(phys_conn_frame::Frame::SyncDeviceInfoRequest(request)) => Some(request),
+        _ => None,
+    })
+}
+
+/// HyperOS 首联和快速连接都在物理请求中携带逻辑引导，接受端物理私有字段保持为空，
+/// 其逻辑响应随后单独发送。介质能力仍取决于实际 P2P 驱动策略。
+pub fn encode_wlan_sync_response(
+    device_name: &str, profile: &LinuxDeviceProfile, identity: &DeviceIdentity,
+    peer_on_lan: Option<bool>, p2p: &crate::transport::p2p::P2pPolicy,
+) -> anyhow::Result<Vec<u8>> {
+    let response = PhysConnSyncDeviceInfoResponseFrame {
+        timestamp_ms: unix_timestamp_ms()?,
+        device_info: Some(local_device_info_with_uid(device_name, profile, identity.device_type, &identity.uid, peer_on_lan, p2p)),
+        local_medium_type: WIFI_LAN1_MEDIUM_TYPE,
+        conn_private_data: Vec::new(),
+        result_code: 0,
+        network_infos: local_network_infos(peer_on_lan, p2p),
+        field7_unknown: Vec::new(),
+    };
+    let outer = build_miconnect_physical_sync_response(random_nonzero_u32(), response)?;
+    encode_trans_packet(TRANS_DATA_TYPE_PHYSICAL_PROTOCOL, &outer)
+}
+
+fn heartbeat_timestamp() -> u64 {
+    linux_monotonic_ms().unwrap_or_else(|| unix_timestamp_ms().unwrap_or(1))
+}
+
+pub fn encode_keepalive_request() -> anyhow::Result<Vec<u8>> {
+    let outer = build_miconnect_physical_keep_alive_request(PhysConnKeepAliveRequestFrame {
+        timestamp_ms: heartbeat_timestamp(),
+        heartbeat_flags: 0,
+        reference_timestamp_ms: 0,
+        field4_unknown: 0,
+    })?;
+    encode_trans_packet(TRANS_DATA_TYPE_PHYSICAL_PROTOCOL, &outer)
+}
+
+pub fn encode_keepalive_response(request: &PhysConnKeepAliveRequestFrame) -> anyhow::Result<Vec<u8>> {
+    let outer = build_miconnect_physical_keep_alive_response(request, heartbeat_timestamp())?;
+    encode_trans_packet(TRANS_DATA_TYPE_PHYSICAL_PROTOCOL, &outer)
+}
+
+pub fn encode_disconnect_response(request: &PhysConnDisconnectionRequestFrame) -> anyhow::Result<Vec<u8>> {
+    let outer = build_miconnect_physical_disconnect_response(request)?;
+    encode_trans_packet(TRANS_DATA_TYPE_PHYSICAL_PROTOCOL, &outer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn physical_info_only_lists_p2p_medium_when_supported() {
+        let policy = crate::transport::p2p::P2pPolicy::default();
+        let request = make_physical_request("示例设备", "DEV12345", "", b"", Some(true), &policy)
+            .expect("request");
+        assert!(request.device_info.is_some());
+        let declares_p2p = request
+            .network_infos
+            .iter()
+            .any(|entry| entry.medium_type == crate::transport::p2p::P2P_MEDIUM_TYPE);
+        assert_eq!(
+            declares_p2p,
+            policy.p2p_advertise_medium_for(Some(true))
+        );
+        assert!(request
+            .network_infos
+            .iter()
+            .any(|entry| entry.medium_type == WIFI_LAN1_MEDIUM_TYPE));
+    }
+
+    /// 平台支持 P2P 时，物理同步帧即使在同一局域网也保留 P2P 能力位与 medium 32，
+    /// 避免手机端 `pcmanager:miLyraShareTransfer` 因 36018 拒绝建链并显示「PC正忙」。
+    #[test]
+    fn lan_peer_retains_p2p_capabilities_when_supported() {
+        let policy = crate::transport::p2p::P2pPolicy::default();
+        let request = make_physical_request("示例设备", "DEV12345", "", b"", Some(true), &policy)
+            .expect("request");
+        let caps = request
+            .device_info
+            .and_then(|info| info.wifi_capabilities)
+            .expect("wifi capabilities")
+            .value;
+        assert_eq!(
+            caps,
+            policy.wifi_capabilities(Some(true))
+        );
+        assert_eq!(
+            request.network_infos.iter().any(
+                |entry| entry.medium_type == crate::transport::p2p::P2P_MEDIUM_TYPE
+            ),
+            policy.p2p_advertise_medium_for(Some(true))
+        );
+    }
+}
+
+pub fn unique_kcp_endpoints(
+    devices: &[discovery::DiscoveredXiaomiDevice],
+    target_ip: Option<IpAddr>,
+) -> Vec<SocketAddr> {
+    let mut seen = HashSet::new();
+    let mut endpoints = Vec::new();
+    // 同设备的实时 mDNS AppData 优先于可能保留旧端口的 BLE 缓存；
+    // mDNS 缺少可用地址时仍保留缓存回退。
+    let live_peers: HashSet<_> = devices
+        .iter()
+        .filter(|device| device.protocol == discovery::DiscoveryProtocol::XiaomiLyraMdns)
+        .filter(|device| {
+            device.kcp_socket_addresses().iter().any(|endpoint| {
+                endpoint.is_ipv4()
+                    && endpoint.port() != 0
+                    && target_ip.map_or(true, |target| endpoint.ip() == target)
+            })
+        })
+        .map(|device| device.device_id.to_ascii_lowercase())
+        .collect();
+    for endpoint in devices
+        .iter()
+        .filter(|device| {
+            device.protocol != discovery::DiscoveryProtocol::XiaomiBle
+                || !live_peers.contains(&device.device_id.to_ascii_lowercase())
+        })
+        .flat_map(discovery::DiscoveredXiaomiDevice::kcp_socket_addresses)
+    {
+        // HyperOS 4 也会在 IPv6 上广播相同的 KCP 端口，但其原生传输层将该路由归类为
+        // `wifi_lan`（0x80）而非广播声明的 `wifi_lan1`（0x100），导致手机端以 16037
+        // 拒绝物理同步。Lyra 可用的剪贴板路由为 IPv4 `wifi_lan1` 端点，故跳过注定失败的 IPv6 尝试。
+        if endpoint.is_ipv6() || endpoint.port() == 0 {
+            continue;
+        }
+        if target_ip.is_some_and(|target| endpoint.ip() != target) {
+            continue;
+        }
+        if seen.insert(endpoint) {
+            endpoints.push(endpoint);
+        }
+    }
+    endpoints.sort_by_key(|endpoint| endpoint.is_ipv6());
+    endpoints
+}

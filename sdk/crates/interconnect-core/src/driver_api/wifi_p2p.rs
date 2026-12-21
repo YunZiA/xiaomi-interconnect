@@ -1,0 +1,110 @@
+//! 无线网络关联驱动契约。驱动不处理协议协商、认证或者逻辑通道。
+
+use super::StopToken;
+use std::net::{IpAddr, Ipv4Addr};
+mod diagnostics;
+pub use diagnostics::*;
+
+/// 手机下发的网络关联参数；协议层负责解析控制帧及网段。
+#[derive(Clone, Default)]
+pub struct P2pJoinConfig {
+    pub ssid: String,
+    pub pwd: String,
+    pub auth_type: u32,
+    pub band_type: u32,
+    pub channel: u32,
+    pub local_ip: String,
+    pub mac_addr: String,
+    pub peer_ipv4: Option<Ipv4Addr>,
+}
+
+/// 本机 Wi-Fi P2P 驱动能力声明。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct P2pCapabilities {
+    /// 可作为客户端关联对端的无线热点；不保证具体组的准入成功。
+    pub join_legacy_ap: bool,
+    pub discover_group: bool,
+}
+
+/// 驱动观测到的无线网卡基础设施连接状态。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WifiConnectionState {
+    Connected,
+    Disconnected,
+    /// 驱动无法观察物理网络状态；不能视为已证实断网。
+    #[default]
+    Unknown,
+}
+
+/// 由驱动定义、在相应物理接口有效期间稳定的标识。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NetworkInterfaceId(pub String);
+
+/// 本机无线接口状态、MAC 与工作频段快照。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WifiInterfaceInfo {
+    pub state: WifiConnectionState,
+    /// 无法获取时为空。格式为高位在前的大写冒号分隔 MAC。
+    pub mac_addr: String,
+    /// 当前频率（MHz），零表示未知；驱动可按已有兼容策略提供回退值。
+    pub frequency_mhz: u32,
+    pub interface: Option<NetworkInterfaceId>,
+}
+
+/// 独占关联所需资源并在释放时恢复网络。守卫仅由取得它的工作线程持有，
+/// 以兼容具有线程约束的原生 API 句柄。驱动不得将恢复责任转移给业务。
+pub trait P2pJoinGuard {}
+
+/// 成功加入对端 Wi-Fi Direct 组后返回的已建立关联及其生命周期守卫。
+pub struct P2pAssociation {
+    /// 本机在 P2P 网段内获得的可用 IP 地址。
+    pub local_addr: IpAddr,
+    pub interface: NetworkInterfaceId,
+    /// 持有至 P2P 传输结束；Drop 时清理临时配置并恢复原网络。
+    pub guard: Box<dyn P2pJoinGuard>,
+}
+
+/// 关联成功不等于对端认证通过。取消和失败均应释放临时资源并尽力恢复原网络。
+pub trait WifiP2pDriver: Send + Sync + 'static {
+    /// 返回驱动静态/运行时探测的 P2P 能力。
+    fn capabilities(&self) -> P2pCapabilities;
+    /// 查询本机无线接口当前状态与工作频率；不可用时返回 `None`。
+    fn local_wifi_info(&self) -> Option<WifiInterfaceInfo>;
+    /// 按给定参数加入对端 GO 组；在 `stop` 触发时须尽快中止并返回错误。
+    fn join_group(&self, config: &P2pJoinConfig, stop: StopToken)
+        -> anyhow::Result<P2pAssociation>;
+}
+
+/// 无无线网卡或未装配驱动时使用，保持 WLAN 等其他介质仍可用。
+#[derive(Default)]
+pub struct NoWifiP2pDriver;
+
+impl WifiP2pDriver for NoWifiP2pDriver {
+    fn capabilities(&self) -> P2pCapabilities {
+        P2pCapabilities::default()
+    }
+
+    fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+        None
+    }
+
+    fn join_group(&self, _: &P2pJoinConfig, stop: StopToken) -> anyhow::Result<P2pAssociation> {
+        stop.check()?;
+        anyhow::bail!("未装配 Wi-Fi P2P 驱动")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absent_driver_reports_no_capability_or_association() {
+        let driver: &dyn WifiP2pDriver = &NoWifiP2pDriver;
+        assert!(!driver.capabilities().join_legacy_ap);
+        assert!(driver.local_wifi_info().is_none());
+        assert!(driver
+            .join_group(&P2pJoinConfig::default(), StopToken::default())
+            .is_err());
+    }
+}
