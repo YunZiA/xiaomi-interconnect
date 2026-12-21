@@ -1,0 +1,623 @@
+#![allow(unused_imports)]
+use super::*;
+
+impl ClientInitiatedClipboardRoute {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open(
+        session: &mut XiaomiKcpSession,
+        account_uid: &str,
+        local_id: u8,
+        peer_key_index: u32,
+        target: ClipboardFetchTarget,
+        peer_ip: IpAddr,
+        data_dir: PathBuf,
+        source_device_id: String,
+        source_device_name: String,
+        source_device_type: String,
+        identity: &DeviceIdentity,
+        local_device_info: &TrustedDeviceInfoFrame,
+        keys: &DirectionalD2dKeys,
+    ) -> Result<Self, AttemptFailure> {
+        let local_credential = local_device_info
+            .trusted_group
+            .as_ref()
+            .ok_or(AttemptFailure::EncodeLogicalOpen)?
+            .encode_to_vec();
+        validate_quick_device_credential(&local_credential)?;
+        let channel = UniversalClipboardChannelClient::new();
+        let fallback_handshake =
+            SameAccountClientHandshake::new(identity.clone(), Vec::new(), None)
+                .map_err(|_| AttemptFailure::EncodeLogicalOpen)?;
+        let request = request_inner_frame(LogiConnRequestFrame {
+            further_confirm: true,
+            service_name: MILINK_UNIVERSAL_CLIPBOARD_CHANNEL_SERVICE.to_owned(),
+            private_data: channel.connection_private_data(),
+            trust_level: SAME_ACCOUNT_TRUST_LEVEL,
+            timeout: LOGICAL_SYNC_TIMEOUT_MS,
+            request_conn_type: WIFI_LAN_MEDIUM_GROUP,
+            field7_enabled: true,
+            options: Vec::new(),
+        });
+        let request = encode_logi_conn_inner_frame(&request)
+            .map_err(|_| AttemptFailure::EncodeLogicalOpen)?;
+        let logi_conn_id = random_nonzero_u32();
+        let sync_info = sync_info_inner_frame(LogiConnSyncInfoFrame {
+            timeout: LOGICAL_SYNC_TIMEOUT_MS,
+            trust_level: SAME_ACCOUNT_TRUST_LEVEL,
+            // The selector belongs to the receiving phone. It was learned
+            // from that phone's authenticated DeviceAuth continuation.
+            device_key: peer_key_index,
+            service_name: MILINK_UNIVERSAL_CLIPBOARD_CHANNEL_SERVICE.to_owned(),
+            uid_feature: Some(
+                UidFeatureInfo::for_account_uid(account_uid)
+                    .map_err(|_| AttemptFailure::EncodeLogicalOpen)?,
+            ),
+            encrypted_cred: keys
+                .seal_outbound(&local_credential)
+                .map_err(|_| AttemptFailure::EncodeLogicalOpen)?,
+            field7_unknown: 0,
+            field8_unknown: keys
+                .seal_outbound(&request)
+                .map_err(|_| AttemptFailure::EncodeLogicalOpen)?,
+        });
+        let outer = encode_protocol_miconnect_frame(local_id, 0, logi_conn_id, &sync_info, None)
+            .map_err(|_| AttemptFailure::EncodeLogicalOpen)?;
+        send_protocol_packet(session, &outer)?;
+        Ok(Self {
+            local_id,
+            peer_id: None,
+            logi_conn_id,
+            phase: ClientClipboardRoutePhase::SyncSent,
+            channel,
+            fallback_handshake,
+            fallback_local_key_index: random_nonzero_u32(),
+            fallback_peer_key_index: None,
+            route_keys: None,
+            target,
+            peer_ip,
+            data_dir,
+            identity: identity.clone(),
+            source_device_id,
+            source_device_name,
+            source_device_type,
+            transfer_done: Arc::new(AtomicBool::new(false)),
+            disconnect_sent: false,
+            service_name: MILINK_UNIVERSAL_CLIPBOARD_CHANNEL_SERVICE.to_owned(),
+            trust_level: SAME_ACCOUNT_TRUST_LEVEL,
+            shared_channel_payload: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_shared_channel(
+        session: &mut XiaomiKcpSession,
+        account_uid: &str,
+        local_id: u8,
+        peer_key_index: u32,
+        peer_ip: IpAddr,
+        data_dir: PathBuf,
+        source_device_id: String,
+        source_device_name: String,
+        source_device_type: String,
+        identity: &DeviceIdentity,
+        local_device_info: &TrustedDeviceInfoFrame,
+        keys: &DirectionalD2dKeys,
+        trusted_peer: Option<TrustedPeerCredential>,
+        payload: Vec<u8>,
+        svc_override: &str,
+        trust_override: u32,
+    ) -> Result<Self, AttemptFailure> {
+        let local_credential = local_device_info
+            .trusted_group
+            .as_ref()
+            .ok_or(AttemptFailure::EncodeLogicalOpen)?
+            .encode_to_vec();
+        validate_quick_device_credential(&local_credential)?;
+        let channel = UniversalClipboardChannelClient::new();
+        let fallback_handshake =
+            SameAccountClientHandshake::new(identity.clone(), Vec::new(), trusted_peer)
+                .map_err(|_| AttemptFailure::EncodeLogicalOpen)?;
+        let svc = svc_override.to_string();
+        let trust = trust_override;
+        let app_pkg = svc.split(':').next().unwrap_or("com.milink.service");
+        let request = request_inner_frame(LogiConnRequestFrame {
+            further_confirm: true,
+            service_name: svc.clone(),
+            private_data: channel.connection_private_data_for_app(app_pkg),
+            trust_level: trust,
+            timeout: LOGICAL_SYNC_TIMEOUT_MS,
+            request_conn_type: WIFI_LAN_MEDIUM_GROUP,
+            field7_enabled: true,
+            options: Vec::new(),
+        });
+        let request = encode_logi_conn_inner_frame(&request)
+            .map_err(|_| AttemptFailure::EncodeLogicalOpen)?;
+        let logi_conn_id = random_nonzero_u32();
+        let sync_info = sync_info_inner_frame(LogiConnSyncInfoFrame {
+            timeout: LOGICAL_SYNC_TIMEOUT_MS,
+            trust_level: trust,
+            device_key: peer_key_index,
+            service_name: svc.clone(),
+            uid_feature: Some(
+                UidFeatureInfo::for_account_uid(account_uid)
+                    .map_err(|_| AttemptFailure::EncodeLogicalOpen)?,
+            ),
+            encrypted_cred: keys
+                .seal_outbound(&local_credential)
+                .map_err(|_| AttemptFailure::EncodeLogicalOpen)?,
+            field7_unknown: 0,
+            field8_unknown: keys
+                .seal_outbound(&request)
+                .map_err(|_| AttemptFailure::EncodeLogicalOpen)?,
+        });
+        let outer = encode_protocol_miconnect_frame(local_id, 0, logi_conn_id, &sync_info, None)
+            .map_err(|_| AttemptFailure::EncodeLogicalOpen)?;
+        send_protocol_packet(session, &outer)?;
+        Ok(Self {
+            local_id,
+            peer_id: None,
+            logi_conn_id,
+            phase: ClientClipboardRoutePhase::SyncSent,
+            channel,
+            fallback_handshake,
+            fallback_local_key_index: random_nonzero_u32(),
+            fallback_peer_key_index: None,
+            route_keys: None,
+            target: ClipboardFetchTarget::Text {
+                sequence_id: 250,
+                item_id: 0,
+                mime_code: crate::services::clipboard::topic_payload::MimeCode::OctetStream,
+            },
+            peer_ip,
+            data_dir,
+            identity: identity.clone(),
+            source_device_id,
+            source_device_name,
+            source_device_type,
+            transfer_done: Arc::new(AtomicBool::new(false)),
+            disconnect_sent: false,
+            service_name: svc,
+            trust_level: trust,
+            shared_channel_payload: Some(payload),
+        })
+    }
+
+    pub(super) fn matches_protocol_route(&self, logical: &LogiConnFrame) -> bool {
+        logical.logi_conn_id == self.logi_conn_id
+            && (logical.remote_id == 0 || logical.remote_id == u32::from(self.local_id))
+            && self
+                .peer_id
+                .is_none_or(|peer_id| logical.local_id == u32::from(peer_id))
+    }
+
+    pub(super) fn send_fallback_auth_payload(
+        &self,
+        session: &mut XiaomiKcpSession,
+        payload: &[u8],
+    ) -> Result<(), AttemptFailure> {
+        let peer_id = self.peer_id.ok_or(AttemptFailure::LogicalRouteMismatch)?;
+        let auth = auth_handshake_inner_frame(AuthHandshakeFrame {
+            key_index: self.fallback_local_key_index,
+            data: payload.to_vec(),
+        });
+        let outer =
+            encode_protocol_miconnect_frame(self.local_id, peer_id, self.logi_conn_id, &auth, None)
+                .map_err(|_| AttemptFailure::SendAuthPayload)?;
+        send_protocol_packet(session, &outer)
+    }
+
+    pub(super) fn send_channel_request(
+        &self,
+        session: &mut XiaomiKcpSession,
+        keys: &DirectionalD2dKeys,
+    ) -> Result<(), AttemptFailure> {
+        let peer_id = self.peer_id.ok_or(AttemptFailure::LogicalRouteMismatch)?;
+        let app_pkg = self.service_name.split(':').next().unwrap_or("com.milink.service");
+        let request = request_inner_frame(LogiConnRequestFrame {
+            further_confirm: true,
+            service_name: self.service_name.clone(),
+            private_data: if self.shared_channel_payload.is_some() {
+                self.channel.connection_private_data_for_app(app_pkg)
+            } else {
+                self.channel.connection_private_data()
+            },
+            trust_level: self.trust_level,
+            timeout: LOGICAL_SYNC_TIMEOUT_MS,
+            request_conn_type: WIFI_LAN_MEDIUM_GROUP,
+            field7_enabled: true,
+            options: Vec::new(),
+        });
+        let outer = encode_protocol_miconnect_frame(
+            self.local_id,
+            peer_id,
+            self.logi_conn_id,
+            &request,
+            Some(keys),
+        )
+        .map_err(|_| AttemptFailure::EncodeLogicalOpen)?;
+        send_protocol_packet(session, &outer)
+    }
+
+    pub(super) fn start_fallback_auth(
+        &mut self,
+        session: &mut XiaomiKcpSession,
+    ) -> Result<(), AttemptFailure> {
+        if self.fallback_handshake.phase() != SameAccountClientPhase::NotStarted {
+            return Ok(());
+        }
+        let payload = self
+            .fallback_handshake
+            .start()
+            .map_err(|_| AttemptFailure::EncodeLogicalOpen)?;
+        self.send_fallback_auth_payload(session, &payload)
+    }
+
+    pub(super) fn handle_fallback_auth(
+        &mut self,
+        session: &mut XiaomiKcpSession,
+        auth: AuthHandshakeFrame,
+    ) -> Result<(), AttemptFailure> {
+        if self.fallback_handshake.phase() == SameAccountClientPhase::NotStarted {
+            return Err(AttemptFailure::LogicalRouteMismatch);
+        }
+        let post_auth = matches!(
+            self.fallback_handshake.phase(),
+            SameAccountClientPhase::WaitAccountPairServerNotify
+                | SameAccountClientPhase::WaitAccountPairServerFinished
+        );
+        if auth.key_index != 0 {
+            match self.fallback_peer_key_index {
+                Some(index) if index != auth.key_index && !post_auth => {
+                    return Err(AttemptFailure::PeerKeyIndexChanged)
+                }
+                _ => self.fallback_peer_key_index = Some(auth.key_index),
+            }
+        }
+        if let Some(code) = handshake_alert(&auth.data) {
+            return Err(AttemptFailure::HandshakeAlert(code));
+        }
+        let phase = self.fallback_handshake.phase();
+        let next = self
+            .fallback_handshake
+            .handle_server_payload(&auth.data)
+            .map_err(|error| {
+                AttemptFailure::HandshakeValidationFailed(phase, classify_handshake_error(&error))
+            })?;
+        if phase == SameAccountClientPhase::WaitAuthServerFinished
+            && self.fallback_handshake.uses_trusted_auth()
+        {
+            self.fallback_handshake
+                .complete_after_auth()
+                .map_err(|_| {
+                    AttemptFailure::HandshakeValidationFailed(
+                        SameAccountClientPhase::Complete,
+                        HandshakeFailureKind::Other,
+                    )
+                })?;
+        } else if let Some(payload) = next {
+            self.send_fallback_auth_payload(session, &payload)?;
+        }
+        if self.fallback_handshake.phase() == SameAccountClientPhase::Complete
+            && self.route_keys.is_none()
+        {
+            let session_key = *self.fallback_handshake.session_key().ok_or(
+                AttemptFailure::HandshakeValidationFailed(
+                    SameAccountClientPhase::Complete,
+                    HandshakeFailureKind::Other,
+                ),
+            )?;
+            if let (Some(peer), Some(peer_key_index)) =
+                (self.fallback_handshake.peer(), self.fallback_peer_key_index)
+            {
+                let _ = persist_outbound_device_auth(
+                    &self.data_dir,
+                    &self.identity,
+                    peer,
+                    self.fallback_local_key_index,
+                    peer_key_index,
+                    session_key,
+                );
+            }
+            self.route_keys = Some(DirectionalD2dKeys::from_shared_session_key(session_key));
+            self.send_channel_request(
+                session,
+                self.route_keys
+                    .as_ref()
+                    .expect("reverse clipboard route keys installed above"),
+            )?;
+            self.phase = ClientClipboardRoutePhase::AwaitingResponse;
+        }
+        Ok(())
+    }
+
+    pub(super) fn active_keys<'a>(&'a self, root_keys: &'a DirectionalD2dKeys) -> &'a DirectionalD2dKeys {
+        self.route_keys.as_ref().unwrap_or(root_keys)
+    }
+
+    pub(super) fn send_disconnect(&mut self, session: &mut XiaomiKcpSession) -> Result<(), AttemptFailure> {
+        if self.disconnect_sent {
+            return Ok(());
+        }
+        let Some(peer_id) = self.peer_id else {
+            return Ok(());
+        };
+        self.disconnect_sent = true;
+        let disconnect = disconnect_inner_frame(LogiConnDisconnectFrame {
+            status: 0,
+            reason: String::new(),
+        });
+        let outer = encode_protocol_miconnect_frame(
+            self.local_id,
+            peer_id,
+            self.logi_conn_id,
+            &disconnect,
+            None,
+        )
+        .map_err(|_| AttemptFailure::EncodeLogicalOpen)?;
+        send_protocol_packet(session, &outer)
+    }
+
+    pub(super) fn handle_logical(
+        &mut self,
+        session: &mut XiaomiKcpSession,
+        logical: LogiConnFrame,
+        account_uid: &str,
+        local_key_index: u32,
+        peer_key_index: u32,
+        keys: &DirectionalD2dKeys,
+    ) -> Result<bool, AttemptFailure> {
+        if !self.matches_protocol_route(&logical) || logical.local_id == 0 {
+            return Err(AttemptFailure::LogicalRouteMismatch);
+        }
+        let incoming_peer_id =
+            u8::try_from(logical.local_id).map_err(|_| AttemptFailure::LogicalRouteMismatch)?;
+        self.peer_id.get_or_insert(incoming_peer_id);
+
+        if !logical.encrypt {
+            let inner = decode_logi_conn_inner_frame(&logical.data)
+                .map_err(|_| AttemptFailure::DecodeLogical)?;
+            match inner.frame {
+                Some(logi_conn_inner_frame::Frame::SyncInfo(sync_info)) => {
+                    tracing::info!(
+                        svc = %self.service_name,
+                        sync_trust = sync_info.trust_level,
+                        self_trust = self.trust_level,
+                        sync_svc = %sync_info.service_name,
+                        dev_key = sync_info.device_key,
+                        cred_len = sync_info.encrypted_cred.len(),
+                        f8_len = sync_info.field8_unknown.len(),
+                        "ClientInitiatedClipboardRoute received SyncInfo from phone"
+                    );
+                    if sync_info.timeout != LOGICAL_SYNC_TIMEOUT_MS
+                        || (sync_info.trust_level != self.trust_level
+                            && sync_info.trust_level != 0x30)
+                        || !sync_info
+                            .uid_feature
+                            .as_ref()
+                            .is_some_and(|feature| feature.matches_account_uid(account_uid))
+                    {
+                        return Err(AttemptFailure::LogicalRouteMismatch);
+                    }
+                    if sync_info.service_name.is_empty()
+                        && sync_info.device_key == 0
+                        && sync_info.encrypted_cred.is_empty()
+                        && sync_info.field8_unknown.is_empty()
+                    {
+                        self.start_fallback_auth(session)?;
+                        return Ok(true);
+                    }
+                    if (sync_info.device_key != 0
+                        && sync_info.device_key != local_key_index
+                        && sync_info.device_key != peer_key_index)
+                        || supported_logical_service(&sync_info.service_name).is_none()
+                    {
+                        return Err(AttemptFailure::LogicalRouteMismatch);
+                    }
+                    if !sync_info.encrypted_cred.is_empty() {
+                        let credential = keys
+                            .open_inbound(&sync_info.encrypted_cred)
+                            .map_err(|_| AttemptFailure::DecodeLogical)?;
+                        validate_quick_device_credential(&credential)?;
+                    }
+                    if let Some(embedded) = decode_sync_info_embedded_frame(&sync_info)
+                        .map_err(|_| AttemptFailure::DecodeLogical)?
+                    {
+                        let Some(logi_conn_inner_frame::Frame::AuthHandshake(auth)) =
+                            embedded.frame
+                        else {
+                            return Err(AttemptFailure::UnexpectedLogicalFrame(
+                                embedded.frame_type,
+                            ));
+                        };
+                        self.start_fallback_auth(session)?;
+                        self.handle_fallback_auth(session, auth)?;
+                    } else {
+                        self.phase = ClientClipboardRoutePhase::AwaitingResponse;
+                    }
+                    return Ok(true);
+                }
+                Some(logi_conn_inner_frame::Frame::AuthHandshake(auth)) => {
+                    self.handle_fallback_auth(session, auth)?;
+                    return Ok(true);
+                }
+                Some(logi_conn_inner_frame::Frame::Disconnect(disc)) => {
+                    tracing::info!(
+                        svc = %self.service_name,
+                        logi_conn_id = self.logi_conn_id,
+                        status = disc.status,
+                        reason = %disc.reason,
+                        "ClientInitiatedClipboardRoute received unencrypted Disconnect"
+                    );
+                    return Ok(false);
+                }
+                _ => {
+                    return Err(AttemptFailure::UnexpectedLogicalFrame(inner.frame_type));
+                }
+            }
+        }
+
+        let active_keys = self.active_keys(keys);
+        let inner = decode_protocol_logical_frame(&logical, Some(active_keys))
+            .map_err(|_| AttemptFailure::DecodeLogical)?;
+        match inner.frame {
+            Some(logi_conn_inner_frame::Frame::Response(response)) => {
+                if !matches!(
+                    self.phase,
+                    ClientClipboardRoutePhase::SyncSent
+                        | ClientClipboardRoutePhase::AwaitingResponse
+                ) {
+                    return Err(AttemptFailure::LogicalRouteMismatch);
+                }
+                if response.status != 0 {
+                    return Err(AttemptFailure::LogicalOpenRejected(response.status));
+                }
+                let peer_id = self.peer_id.ok_or(AttemptFailure::LogicalRouteMismatch)?;
+                let ack = response_ack_inner_frame(LogiConnResponseAckFrame {
+                    status: 0,
+                    private_data: Vec::new(),
+                    first_sequence: 0,
+                    options: None,
+                });
+                let outer = encode_protocol_miconnect_frame(
+                    self.local_id,
+                    peer_id,
+                    self.logi_conn_id,
+                    &ack,
+                    Some(active_keys),
+                )
+                .map_err(|_| AttemptFailure::EncodeLogicalOpen)?;
+                send_protocol_packet(session, &outer)?;
+                self.phase = ClientClipboardRoutePhase::AwaitingChannelOpen;
+                Ok(true)
+            }
+            Some(logi_conn_inner_frame::Frame::Disconnect(disc)) => {
+                tracing::info!(
+                    svc = %self.service_name,
+                    logi_conn_id = self.logi_conn_id,
+                    status = disc.status,
+                    reason = %disc.reason,
+                    "ClientInitiatedClipboardRoute received encrypted Disconnect"
+                );
+                Ok(false)
+            }
+            _ => Err(AttemptFailure::UnexpectedLogicalFrame(inner.frame_type)),
+        }
+    }
+
+    pub(super) fn handle_connected_payload(
+        &mut self,
+        trans_data_type: u8,
+        bytes: &[u8],
+        keys: &DirectionalD2dKeys,
+    ) -> Result<(), AttemptFailure> {
+        if self.phase != ClientClipboardRoutePhase::AwaitingChannelOpen {
+            return Err(AttemptFailure::ApplicationRouteMismatch);
+        }
+        let active_keys = self.active_keys(keys);
+        let (destination, plaintext) = match trans_data_type {
+            TRANS_DATA_TYPE_LOGICAL_PAYLOAD => decode_connected_payload(bytes, active_keys),
+            TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2 => {
+                decode_connected_raw_payload_v2(bytes, active_keys)
+            }
+            _ => return Err(AttemptFailure::DecodeApplicationPayload),
+        }
+        .map_err(|_| AttemptFailure::DecodeApplicationPayload)?;
+        if destination != self.local_id {
+            return Err(AttemptFailure::ApplicationRouteMismatch);
+        }
+
+        if let Some(sc_payload) = self.shared_channel_payload.clone() {
+            tracing::info!(
+                dev_id = %self.source_device_id,
+                open_len = plaintext.len(),
+                open_hex = %hex::encode(&plaintext),
+                "shared_channel subroute received channel open payload!"
+            );
+            let channel = self.channel.clone();
+            let peer_ip = self.peer_ip;
+            let dev_id = self.source_device_id.clone();
+            let done = Arc::clone(&self.transfer_done);
+            std::thread::Builder::new()
+                .name("xiaomi-shared-channel".into())
+                .spawn(move || {
+                    if let Ok(proto) = crate::continuity::channel_rpc::decode_channel_protocol(&plaintext) {
+                        if proto.protocol_type == crate::continuity::channel_rpc::CHANNEL_PROTOCOL_RESPONSE_PEER_PORT {
+                            if let Ok(resp) = crate::continuity::channel_rpc::ResponseOfPeerPort::decode(proto.payload) {
+                                if resp.status == 0 && resp.port > 0 && resp.port <= u32::from(u16::MAX) {
+                                    let addr = std::net::SocketAddr::new(peer_ip, resp.port as u16);
+                                    if let Ok(mut sock) = crate::continuity::wire::kcp::XiaomiKcpSession::connect(addr) {
+                                        let _ = sock.send_message(&crate::continuity::channel_rpc::build_negotiation_request(resp.server_channel_id));
+                                        if let Ok(neg_reply) = sock.receive_message(std::time::Duration::from_secs(5)) {
+                                            if crate::continuity::channel_rpc::parse_negotiation_response(&neg_reply, resp.server_channel_id).is_ok() {
+                                                if let Ok(wrapped) = crate::continuity::channel_rpc::wrap_packet_bytes(&sc_payload) {
+                                                    if let Ok(frags) = crate::continuity::channel_rpc::encode_encrypted_fragments(
+                                                        &wrapped,
+                                                        &channel.transport_key(),
+                                                        crate::continuity::channel_rpc::CHANNEL_FRAGMENT_PLAINTEXT_LEN,
+                                                    ) {
+                                                        for frag in frags {
+                                                            let _ = sock.send_message(&frag);
+                                                        }
+                                                        let _ = sock.wait_send_drained(std::time::Duration::from_secs(3));
+                                                        tracing::info!(%dev_id, %addr, "Sent shared_channel payload over KCP socket, waiting for response...");
+                                                        if let Ok(reply_pkt) = crate::continuity::channel_rpc::receive_encrypted_business_packet(
+                                                            &mut sock,
+                                                            &channel.transport_key(),
+                                                            std::time::Duration::from_secs(5),
+                                                        ) {
+                                                            if let Ok(inner) = crate::continuity::channel_rpc::unwrap_packet_bytes(&reply_pkt) {
+                                                                tracing::info!(
+                                                                    %dev_id,
+                                                                    reply_len = inner.len(),
+                                                                    reply_hex = %hex::encode(inner),
+                                                                    "Received shared_channel response from phone!"
+                                                                );
+                                                            }
+                                                        }
+                                                        if let Ok(notify_pkt) = crate::continuity::channel_rpc::receive_encrypted_business_packet(
+                                                            &mut sock,
+                                                            &channel.transport_key(),
+                                                            std::time::Duration::from_millis(600),
+                                                        ) {
+                                                            if let Ok(inner) = crate::continuity::channel_rpc::unwrap_packet_bytes(&notify_pkt) {
+                                                                tracing::info!(
+                                                                    %dev_id,
+                                                                    notify_len = inner.len(),
+                                                                    notify_hex = %hex::encode(inner),
+                                                                    "Received shared_channel notify from phone!"
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    done.store(true, Ordering::Release);
+                })
+                .ok();
+            self.phase = ClientClipboardRoutePhase::ChannelOpenConsumed;
+            return Ok(());
+        }
+        crate::continuity::session::shared_routes::spawn_reverse_clipboard_receiver(
+            "xiaomi-clipboard-receiver",
+            self.channel.clone(),
+            self.peer_ip,
+            plaintext,
+            self.target.clone(),
+            self.data_dir.clone(),
+            self.source_device_id.clone(),
+            self.source_device_name.clone(),
+            self.source_device_type.clone(),
+            Arc::clone(&self.transfer_done),
+        )
+        .map_err(|_| AttemptFailure::DecodeLogical)?;
+        self.phase = ClientClipboardRoutePhase::ChannelOpenConsumed;
+        Ok(())
+    }
+}
+

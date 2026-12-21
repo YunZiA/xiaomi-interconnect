@@ -1,0 +1,164 @@
+syntax = "proto3";
+
+package com.xiaomi.dist.universalclipboardservice.proto;
+
+option java_package = "com.xiaomi.dist.universalclipboardservice.proto";
+option java_outer_classname = "Messages";
+
+message message {
+
+  enum MessageType {
+    //文本内容
+    REQUEST_TEXT_CONTENT = 0;
+    //文件描述信息
+    REQUEST_FILE_INFO = 1;
+    //文本内容
+    RESPONSE_TEXT_CONTENT = 2;
+    //文件描述信息
+    RESPONSE_FILE_INFO = 3;
+    //文件内容
+    REQUEST_FILE_CONTENT = 4;
+    //文件内容
+    RESPONSE_FILE_CONTENT = 5;
+    //缩略内容
+    REQUEST_THUMBNAIL_INFO = 6;
+    //缩略内容
+    RESPONSE_THUMBNAIL_INFO = 7;
+  }
+
+  MessageType messageType = 1;
+
+  oneof body {
+    //请求
+    RequestTextContent requestTextContent = 2;
+    //回复
+    RequestFileInfo requestFileInfo = 3;
+
+    ResponseTextContent ResponseTextContent = 4;
+
+    ResponseFileInfo responseFileInfo = 5;
+
+    RequestFileContent requestFileContent = 6;
+
+    ResponseFileContent responseFileContent = 7;
+
+    RequestThumbnailInfo requestThumbnailInfo = 8;
+
+    ResponseThumbnailInfo responseThumbnailInfo = 9;
+
+  }
+}
+
+message RequestTextContent {
+
+  //第几次复制
+  int32 sequenceId = 1;
+
+  //第几条数据
+  int32 itemId = 2;
+
+  int32 mimeType = 3;
+
+}
+
+message ResponseTextContent {
+
+  enum ResponseStatus{
+    SUCCESS = 0;
+    TEXT_NOT_EXIST = 1;
+  }
+
+  int32 sequenceId = 1;
+
+  int32 itemId = 2;
+
+  int32 mimeType = 3;
+
+  int32 responseStatus = 4;
+
+  string TextContent = 5;
+}
+
+message RequestFileInfo {
+
+  int32 sequenceId = 1;
+
+}
+
+message ResponseFileInfo {
+
+  enum ResponseStatus{
+    SUCCESS = 0;
+    FILE_NOT_EXIST = 1;
+  }
+
+  message FileInfo {
+
+    string fileNames = 1;
+
+    uint64 fileSizes = 2;
+  }
+
+  int32 sequenceId = 1;
+
+  int32 responseStatus = 2;
+
+  map<int32, FileInfo> fileInfoMap = 3;
+
+}
+
+message RequestFileContent {
+
+  int32 sequenceId = 1;
+
+  int32 itemId = 2;
+
+}
+
+message ResponseFileContent {
+
+  enum ResponseStatus{
+    SUCCESS = 0;
+    FILE_NOT_EXIST = 1;
+  }
+
+  int32 sequenceId = 1;
+
+  int32 itemId = 2;
+
+  int32 responseStatus = 3;
+}
+
+message RequestThumbnailInfo{
+  //本地收到远端设备的最新记录时间戳
+  uint64 timestamp = 1;
+}
+
+message ResponseThumbnailInfo{
+
+  enum ResponseStatus{
+    SUCCESS = 0;
+    INFO_NOT_EXIST = 1;
+  }
+
+  message ThumbnailData{
+    int32 mimeType = 1;
+    string fileName = 2;
+    uint64 dataSize = 3;
+    //短文本直接放，长文本放前26个汉字，图片放缩略图base64
+    bytes transferData = 4;
+    //短文本true，其他false
+    bool isCompleteData = 5;
+  }
+  message DetailData{
+    //第几次复制
+    int32 sequenceId = 1;
+    uint64 timestamp = 2;
+    repeated ThumbnailData thumbnailData = 3;
+  }
+
+  int32 lastestSequenceId = 1;
+  repeated DetailData detailData = 2;
+  //map<int32, DetailData> detailDataMap = 2;//<sequenceId
+  int32 responseStatus = 3;
+}

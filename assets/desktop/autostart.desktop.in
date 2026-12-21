@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=小米互联
+Name[zh_CN]=小米互联
+Comment=在 Linux 登录后后台运行剪贴板同步服务
+Exec=@EXEC@
+Icon=@ICON@
+Terminal=false
+StartupNotify=false
+X-GNOME-Autostart-enabled=true

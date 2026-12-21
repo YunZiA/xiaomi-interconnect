@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=小米互联
+Name[zh_CN]=小米互联
+Comment=在 Linux 与受信小米设备之间同步剪贴板与隔空互传
+Exec=@EXEC@
+Icon=@ICON@
+Terminal=false
+StartupNotify=true
+StartupWMClass=com.xiaomi.interconnect
+DBusActivatable=true
+Categories=Utility;FileTransfer;
+MimeType=application/octet-stream;image/*;video/*;audio/*;text/*;application/pdf;application/zip;
+Actions=MiShareSend;
+
+[Desktop Action MiShareSend]
+Name=隔空互传到小米设备 (MiShare)
+Name[zh_CN]=隔空互传到小米设备 (MiShare)
+Name[en]=Send to Xiaomi Device (MiShare)
+Icon=@ICON@
+Exec=@MISHARE_EXEC@ %U
