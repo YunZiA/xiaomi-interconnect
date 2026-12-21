@@ -8,7 +8,7 @@
 > **不采用** WinRT `Windows.Devices.WiFiDirect` 作为接入手段：它绕开手机给出的
 > SSID/口令自己做 GO 协商，与协议模型不符（其能力另作诊断展示，见 §2.2）。
 
-> - 2026-12-06 后续迁出：`src/platform/wifi_p2p/` 原生后端（Linux NetworkManager / Windows `wlanapi`）已迁入 `sdk/crates/interconnect-driver-{linux,windows}/src/wifi_p2p/`，P2P 协商与会话已迁入 `sdk/crates/interconnect-core/src/transport/p2p/`，主仓 `src/platform/wifi_p2p/mod.rs` 与 `src/continuity/transport/p2p/` 保留桥接/重导出。以下保留设计原文与历史实测证据。
+> - 2026-12-06 后续迁出：`src/platform/wifi_p2p/` 原生后端（Linux NetworkManager / Windows `wlanapi`）已迁入 `interconnect-sdk/crates/interconnect-driver-{linux,windows}/src/wifi_p2p/`，P2P 协商与会话已迁入 `interconnect-sdk/crates/interconnect-core/src/transport/p2p/`，主仓 `src/platform/wifi_p2p/mod.rs` 与 `src/continuity/transport/p2p/` 保留桥接/重导出。以下保留设计原文与历史实测证据。
 
 ## 实施状态（2026-11-06）
 

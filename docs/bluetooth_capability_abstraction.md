@@ -1,8 +1,8 @@
 # 蓝牙能力抽象与平台适配设计（历史提案与实现记录）
 
-> **2026-12-06 SDK 分仓注记**：BLE 角色与通用协议已迁到 `sdk/crates/interconnect-core`，
-> BlueZ/WinRT 原生实现已迁到 `sdk/crates/interconnect-driver-{linux,windows}`。设备端点、
-> 通用 GATT 外设契约、当前平台限制和验证范围请以 [SDK BLE 驱动文档](../sdk/docs/ble-driver.md) 与
+> **2026-12-06 SDK 迁移记录**　BLE 角色与通用协议已迁到 `interconnect-sdk/crates/interconnect-core`，
+> BlueZ/WinRT 原生实现已迁到 `interconnect-sdk/crates/interconnect-driver-{linux,windows}`。设备端点、
+> 通用 GATT 外设契约、当前平台限制和验证范围请以 [SDK BLE 驱动文档](../interconnect-sdk/docs/ble-driver.md) 与
 > [模块 10 文档](modules/10_sdk_migration.md) 为准。以下保留历史提案、演进脉络与真机实测记录。
 
 ---

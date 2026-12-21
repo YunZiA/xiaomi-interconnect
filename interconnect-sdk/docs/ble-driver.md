@@ -81,7 +81,7 @@ SDK 选择方法见 [README](../README.md)。桌面宿主可在仓库根使用 `
 
 ### 双设备验收
 
-在本机蓝牙已开启、两台自有 BLE 客户端可配合操作时，从 `sdk/` 执行：
+在本机蓝牙已开启、两台自有 BLE 客户端可配合操作时，从互联 SDK 的 Workspace 根目录执行以下命令。
 
 ```sh
 cargo test -p interconnect-driver-linux manual_acquire_notify_two_devices -- --ignored --nocapture

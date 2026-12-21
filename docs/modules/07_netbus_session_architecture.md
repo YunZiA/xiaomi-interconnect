@@ -1,9 +1,9 @@
 # NetBus 会话与业务出站边界
 
-> [SDK Core](../../sdk/crates/interconnect-core/src/lib.rs) 持有 NetBus、会话注册表、P2P 会话和 BLE GATT 传输。Wi-Fi P2P 原生驱动位于 `sdk/crates/interconnect-driver-{linux,windows}`。主仓保留业务处理器与运行代次装配。最新边界与验收见[模块 10](10_sdk_migration.md)与 [SDK 架构文档](../../sdk/docs/architecture.md)。
+> [SDK Core](../../interconnect-sdk/crates/interconnect-core/src/lib.rs) 持有 NetBus、会话注册表、P2P 会话和 BLE GATT 传输。Wi-Fi P2P 原生驱动位于 `interconnect-sdk/crates/interconnect-driver-{linux,windows}`。主仓保留业务处理器与运行代次装配。最新边界与验收见[模块 10](10_sdk_migration.md)与 [SDK 架构文档](../../interconnect-sdk/docs/architecture.md)。
 
 本文说明原生 SDK 普通 WLAN 路线与应用专用 BLE/P2P 业务适配的模块契约。下文 SDK 内部路径相对
-`sdk/crates/interconnect-core/src`；应用路径相对 `src`。线路字段和时序仍以 [线路不变量规范](../xiaomi_continuity_wire_invariants.md) 为准。
+`interconnect-sdk/crates/interconnect-core/src`；应用路径相对 `src`。线路字段和时序仍以 [线路不变量规范](../xiaomi_continuity_wire_invariants.md) 为准。
 
 ## 公共协议状态
 
@@ -38,7 +38,7 @@
 1. SDK 原生 WLAN 先注册已认证身份（`PeerAuthenticated`），但此时连接仍可能处于 MessageCenter 初始化中，不具有业务开通或 Topic 邮箱所有权。只有完成初始化后才原子提交 `MessageCenterReady` 并接管尚未被旧就绪连接取走的任务。未就绪连接不能抢占已就绪连接，也不能维持已断开的业务租约。
 2. 业务层按 `ShortDeviceId` 和服务名请求 `send_or_open_channel`。已有或正在创建的业务通道接收出站数据；未打开通道由所属物理会话线程消费一次创建请求。
 3. 通用 RPC 的通道工作线程只处理所注册服务的入站包和出站邮箱。投屏、远程文件等具有专用启动或流式数据流程的业务保留原有协商，从协商完成的通道注册出站邮箱。
-4. 邮箱使用 RAII 注册守卫。替换通道时，只有当前注册可领取排队请求；旧守卫退出不能注销新通道。`ChannelSender` 的租约快照区分协商、确认、实际工作者建立及终止；`DeliveryReceipt` 独立跟踪 RPC 与 Topic 的请求领取、提交、明确未发送或结果未知，未领取消息迁移时保留请求身份。宿主不能凭有界异步通知或通道状态决定重试。远程文件读取控制通道确认后开通数据通道，并以实际数据租约而非延迟计时判定就绪；通知流转读取实际通道与订阅交付状态。热点、接续、KV 同步、Messenger 的定向数据按对端分桶。详见 [SDK 可靠性契约](../../sdk/docs/reliability.md)。
+4. 邮箱使用 RAII 注册守卫。替换通道时，只有当前注册可领取排队请求；旧守卫退出不能注销新通道。`ChannelSender` 的租约快照区分协商、确认、实际工作者建立及终止；`DeliveryReceipt` 独立跟踪 RPC 与 Topic 的请求领取、提交、明确未发送或结果未知，未领取消息迁移时保留请求身份。宿主不能凭有界异步通知或通道状态决定重试。远程文件读取控制通道确认后开通数据通道，并以实际数据租约而非延迟计时判定就绪；通知流转读取实际通道与订阅交付状态。热点、接续、KV 同步、Messenger 的定向数据按对端分桶。详见 [SDK 可靠性契约](../../interconnect-sdk/docs/reliability.md)。
 
 投递计数表示数据已交给会话/通道邮箱，不代表手机业务层已确认。
 

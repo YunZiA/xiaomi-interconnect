@@ -1,17 +1,17 @@
-# 互联 SDK 分仓迁移与验收记录
+# 互联 SDK 迁移与验收记录
 
-本记录对应《小米互联 SDK 架构重构与独立分仓实施方案》的分阶段验收。实施路径是先建立真实 crate 边界，逐条迁移实际业务，再进行硬件回归和物理分仓。未通过的项保持未完成，不以目录名称变更或测试替代真机证据。
+桌面应用和互联 SDK 保留在同一个 Git 仓库中，SDK 使用独立的 Cargo Workspace。构建边界、业务迁移和真机回归分别记录验收结果。
 
 ## 已建立的编译边界
 
 ```text
 clipboard_sync
-  ├── sdk/crates/interconnect-core
-  ├── sdk/crates/interconnect-driver-linux       仅 Linux
-  └── sdk/crates/interconnect-driver-windows     仅 Windows
+  ├── interconnect-sdk/crates/interconnect-core
+  ├── interconnect-sdk/crates/interconnect-driver-linux       仅 Linux
+  └── interconnect-sdk/crates/interconnect-driver-windows     仅 Windows
 ```
 
-`sdk/Cargo.toml` 为独立 Cargo Workspace，使用独立 `Cargo.lock` 和 CI 入口。原 BLE 帧、GATT、KCP、Channel、D2D、身份及 P2P 协议实现已按职责迁移；桌面过渡模块通过 Core 导出协议原语。在线证书申请受 `account-enrol` feature 控制，默认 Core 不依赖在线申请组件。Core 不包含文件确认、剪贴板 MIME/历史、投屏渲染或桌面配置。
+`interconnect-sdk/Cargo.toml` 为独立 Cargo Workspace，使用独立 `Cargo.lock` 和 CI 入口。原 BLE 帧、GATT、KCP、Channel、D2D、身份及 P2P 协议实现已按职责迁移；桌面过渡模块通过 Core 导出协议原语。在线证书申请受 `account-enrol` feature 控制，默认 Core 不依赖在线申请组件。Core 不包含文件确认、剪贴板 MIME/历史、投屏渲染或桌面配置。
 
 原生 BLE 和 Wi-Fi P2P 平台操作分别留在两个驱动。业务使用 opaque BLE endpoint、对象安全 `GattLink` 及实例级 `BleSessionManager`，不能持有平台原生连接类型。P2P 取消和恢复、端口资源租约及 GATT 分片隔离由所属层维护。
 
@@ -40,7 +40,7 @@ clipboard_sync
 | Stage 2 SDK 契约首条链路 | 真实测试证书认证、逻辑通道、双 Engine KCP RPC、主动发送、关闭及停止通过 |
 | Stage 3 独立 Workspace | SDK 独立构建/测试、默认和可选 feature、Linux/Windows 依赖图、关键公共类型版本审计已建立 |
 | Stage 4 业务与多实例 | 双 Engine RPC、Stream、静态/动态 Topic、证书及 D2D 重连，BLE Mock 中心端/外设端认证 Topic、队列限额、身份代次失效和停止均有确定性回归。桌面默认切换为 `manage_wlan=true`，旧 WLAN 监听和集中式会话装配已删除 |
-| Stage 5 真机与物理分仓 | **未验收**。需 Linux 与 Windows 硬件/手机组合回归及明确版本库操作授权 |
+| Stage 5 真机回归 | 采用同仓独立 Workspace。Linux 与 Windows 硬件及手机组合仍需回归 |
 
 桌面默认原生模式由 SDK 独占 WLAN 监听、发现、认证根线路和 BLE 平台角色。业务线程从 SDK 快照及已认证事件同步状态，不能在认证失败或不可用时自动启动旧物理监听；过渡装配仅保留业务专用端口。原生迁移不能以选项切换代替真机行为验收。
 
@@ -85,11 +85,15 @@ clipboard_sync
 
 当前没有新增 Linux 或 Windows 真机验证记录。实际硬件回归应至少独立记录下列行为：BLE 发现及角色启停、双向 GATT 长文本与认证、WLAN 剪贴板与 Topic、MiShare 接收许可/取消及完整落盘、投屏控制与退出、手机文件先控后数、P2P 成功入组和失败 WLAN 回退。记录公开型号、系统版本、测试步骤、日期和实际结果；不记录真实设备标识、专有参数或个人目录。
 
-独立远程仓库创建、提交、推送及将 `sdk/` 替换为 Git Submodule 均未执行。只有 Stage 0–4 完整验收并完成 Stage 5 真机验证后才能执行，并保存 SDK 固定版本与两份锁文件的构建记录。
+### 2026-12-21 同仓独立 Workspace
+
+应用和 SDK 的源码由同一个 Git 版本固定。应用依赖声明同时指定本地路径和 SDK 版本，升级时需要同步修改应用清单。版本号相同的 API 变更仍需通过应用编译与回归测试。
+
+应用与 SDK 分别使用各自的锁文件。依赖检查从两份清单独立解析 Core 的直接依赖，比较公共类型的版本，允许内部依赖按需选用不同版本。SDK 成员与其声明的路径依赖必须位于 SDK 目录内。仓库根目录的 `bash scripts/verify.sh` 同时运行应用测试和 SDK 验证，避免只测试应用而遗漏 SDK。
 
 ### 2026-12-11 可靠性架构收口
 
-在现有 SDK 分层之上，以独立连接任务、逻辑通道租约、RPC/Topic 请求凭据和各业务状态机作为权威状态。响铃、投屏、远程文件、通知、MiShare 与剪贴板的迁移边界与自动化验收见 [可靠性契约](../../sdk/docs/reliability.md)。专用 GATT、文件与媒体协议保持独立，不引入第二套旧 WLAN 实现；本次亦不涉及物理分仓。新增协议行为仍须做手机及平台硬件回归。
+在现有 SDK 分层之上，以独立连接任务、逻辑通道租约、RPC/Topic 请求凭据和各业务状态机作为权威状态。响铃、投屏、远程文件、通知、MiShare 与剪贴板的迁移边界与自动化验收见 [可靠性契约](../../interconnect-sdk/docs/reliability.md)。专用 GATT、文件与媒体协议保持独立，不引入第二套旧 WLAN 实现。新增协议行为仍须做手机及平台硬件回归。
 
 ### 2026-12-07 结构债清理
 

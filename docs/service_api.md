@@ -279,7 +279,7 @@ GPUI 桌面二进制（`xiaomi_interconnect`）独占剪贴板监视器
 （`host::local_clipboard`）、SQLite 连接（`host::storage`）、小米传输层
 （`src/runtime/sync`）与入站服务线程（`src/runtime/service_threads.rs`）。不存在
 `clipboard_sync_daemon`，也没有控制 socket：GPUI 在进程内独占发布的
-`Arc<Runtime>`，所有 UI 调用直接进入 `Runtime::dispatch_daemon_request`；底层的协议、发现、认证与平台 BLE/P2P 驱动已迁入 `sdk/crates/`（`interconnect-core` 与 `interconnect-driver-{linux,windows}`）并由 `Runtime` 装配。入站服务是本进程的一个线程——没有子可执行文件、没有管道、没有 stdin 命令流。
+`Arc<Runtime>`，所有 UI 调用直接进入 `Runtime::dispatch_daemon_request`；底层的协议、发现、认证与平台 BLE/P2P 驱动已迁入 `interconnect-sdk/crates/`（`interconnect-core` 与 `interconnect-driver-{linux,windows}`）并由 `Runtime` 装配。入站服务是本进程的一个线程——没有子可执行文件、没有管道、没有 stdin 命令流。
 
 `LaunchMode::from_args` 识别三种模式：
 

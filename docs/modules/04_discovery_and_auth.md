@@ -2,15 +2,15 @@
 
 > 文档状态：已跑通验证（生产可用）
 > 核心协议服务：`_lyra-mdns._udp.local.` / Passport `miconnect` / `AuthType4` / `AccountPairType4`
-> 涉及关键源码（底层已迁入 `sdk/crates/interconnect-core/src/`，主仓 `src/continuity/` 保留过渡重导出）：
-> - `sdk/crates/interconnect-core/src/discovery/mdns.rs`：局域网 mDNS 发现、TXT `AppData` 解析与同账号哈希初筛
-> - `sdk/crates/interconnect-driver-{linux,windows}/src/ble/` 与 `ble_proto/advertisement.rs`：`0xFCC0` / `0xFDAA` 蓝牙低功耗广播发现、注册与帧编解码
-> - `sdk/crates/interconnect-core/src/identity/{account.rs,bootstrap.rs}`：小米账号 STS 凭据兑换与云端身份引导
-> - `sdk/crates/interconnect-core/src/identity/{cert_enrol.rs,x509.rs}`：P-256 CSR 证书生成、云端签发与证书链校验
-> - `sdk/crates/interconnect-core/src/auth/chain.rs`：`AuthType4` → `AccountPairType4` 握手链
-> - `sdk/crates/interconnect-core/src/auth/key_agree.rs`：ECDH 基元与 `HandshakeFrame` 帧类型（**不是**独立握手阶段）
-> - `sdk/crates/interconnect-core/src/auth/{account_pair.rs,trusted_auth.rs}`：Type 4 证书级身份认证实现
-> - `sdk/crates/interconnect-core/src/auth/{d2d_store.rs,d2d_cipher.rs}`：D2D 会话密钥落盘与报文加解密
+> 涉及关键源码（底层已迁入 `interconnect-sdk/crates/interconnect-core/src/`，主仓 `src/continuity/` 保留过渡重导出）：
+> - `interconnect-sdk/crates/interconnect-core/src/discovery/mdns.rs`：局域网 mDNS 发现、TXT `AppData` 解析与同账号哈希初筛
+> - `interconnect-sdk/crates/interconnect-driver-{linux,windows}/src/ble/` 与 `ble_proto/advertisement.rs`：`0xFCC0` / `0xFDAA` 蓝牙低功耗广播发现、注册与帧编解码
+> - `interconnect-sdk/crates/interconnect-core/src/identity/{account.rs,bootstrap.rs}`：小米账号 STS 凭据兑换与云端身份引导
+> - `interconnect-sdk/crates/interconnect-core/src/identity/{cert_enrol.rs,x509.rs}`：P-256 CSR 证书生成、云端签发与证书链校验
+> - `interconnect-sdk/crates/interconnect-core/src/auth/chain.rs`：`AuthType4` → `AccountPairType4` 握手链
+> - `interconnect-sdk/crates/interconnect-core/src/auth/key_agree.rs`：ECDH 基元与 `HandshakeFrame` 帧类型（**不是**独立握手阶段）
+> - `interconnect-sdk/crates/interconnect-core/src/auth/{account_pair.rs,trusted_auth.rs}`：Type 4 证书级身份认证实现
+> - `interconnect-sdk/crates/interconnect-core/src/auth/{d2d_store.rs,d2d_cipher.rs}`：D2D 会话密钥落盘与报文加解密
 
 ---
 

@@ -90,7 +90,7 @@ pub fn ui_button(
         .child(label.into())
 }
 
-/// 「详情」图标按钮：24×24 圆角热区内的清晰 `icons/info.svg` 矢量图标，悬停出现底色。
+/// 「详情」图标按钮：24×24 圆角热区内的 14px `icons/info.svg` 矢量图标，悬停出现底色。
 ///
 /// 剪贴板行与设备卡片的详情入口共用这一份实现，避免样式漂移。
 pub fn ui_detail_icon_button(id: impl Into<ElementId>, palette: ThemePalette) -> Stateful<Div> {
@@ -108,12 +108,12 @@ pub fn ui_detail_icon_button(id: impl Into<ElementId>, palette: ThemePalette) ->
         .child(
             svg()
                 .path("icons/info.svg")
-                .size(px(15.0))
+                .size(px(14.0))
                 .text_color(palette.text_muted),
         )
 }
 
-/// 28×28 的图标按钮：图标由 `text_color` 着色，悬停出现底色。
+/// 28×28 的图标按钮：使用 14px 线性图标，图标由 `text_color` 着色，悬停出现底色。
 ///
 /// 用于列表行或顶栏内的轻量操作（刷新 / 取消 / 删除），与文字按钮同高，不挤占行内空间。
 pub fn ui_icon_button(
@@ -133,7 +133,7 @@ pub fn ui_icon_button(
         .items_center()
         .justify_center()
         .hover(move |s| s.bg(subtle_button_hover_bg(palette)))
-        .child(svg().path(icon).size(px(16.0)).text_color(tint))
+        .child(svg().path(icon).size(px(14.0)).text_color(tint))
 }
 
 /// 用于整卡可点击容器内部的静态按钮视觉标签。

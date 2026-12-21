@@ -52,7 +52,7 @@
 
 ## 架构概览（桌面应用 + 独立互联 SDK Workspace）
 
-项目采用**「主应用与具体业务（`src/`） + 可插拔互联协议内核（`sdk/` Workspace）」**分层结构，并通过 [`scripts/check_arch.sh`](scripts/check_arch.sh) 与独立 Crate 依赖图锁死单向依赖：
+桌面应用和[互联 SDK](interconnect-sdk/README.md) 由同一 Git 仓库管理。应用位于 `src/`，通过 Cargo 路径依赖接入 `interconnect-sdk/` 下的独立 Workspace。[`scripts/check_arch.sh`](scripts/check_arch.sh) 和 SDK 依赖检查负责验证单向依赖。
 
 1. **桌面前端与入口层 (`src/gpui_app/` & `src/main.rs`)**：
    - `LaunchMode::from_args` 解析 3 种启动角色：`MainWorkspace`（主界面 + 托盘）、`MiShareConfirm`（入站接收确认弹窗）、`Hidden`（静默自启；窗口最小化启动，关闭后隐藏到托盘）。
@@ -62,7 +62,7 @@
    - 入站与控制线程和业务通道经强类型总线交换事件与命令，`services/` 不反向查询全局 `Runtime` 单例。
 3. **互联业务服务层 (`src/services/`)**：
    - 15 个业务域平行解耦：`clipboard/`、`file_transfer/`、`mirror/`、`remote_file/`、`ringfind/`、`notify_trans/`、`micloud/` 等；各自持有自身的协议适配器与 `ble_gatt.rs`，通过 SDK `ServiceRegistry`、`TopicRegistry` 与流式/RPC 通道接入互联能力。
-4. **跨平台互联 SDK (`sdk/crates/`)**：
+4. **跨平台互联 SDK (`interconnect-sdk/crates/`)**：
    - **`interconnect-core`**：零 UI、零业务、零硬件库依赖的纯协议与会话内核，提供 `InterconnectEngine`、设备发现（mDNS）、证书与 D2D 认证、KCP / P2P 协商、Channel RPC / Stream、`MessageCenter` Topic 与 BLE/P2P 驱动契约（`driver_api`）。
    - **`interconnect-driver-linux` / `interconnect-driver-windows`**：通过实现 `BleDriver`、`WifiP2pDriver`、`GattLink` 封装各自平台的 BlueZ D-Bus / NetworkManager 与 WinRT BLE / WLAN API 原生细节。
 5. **系统宿主与媒体平台层 (`src/host/` & `src/platform/`)**：
@@ -77,7 +77,7 @@
 │  Runtime 装配与服务层 (src/runtime,      │          │                              │
 │    src/services/*, src/host, src/platform│          │                              │
 ├──────────────────────────────────────────┤          │                              │
-│  interconnect-core (sdk/crates/...)      │◄─ WLAN ─►│  Xiaomi Account / Cert / D2D │
+│ interconnect-sdk/crates/interconnect-core│◄─ WLAN ─►│  Xiaomi Account / Cert / D2D │
 │    ├─ sdk::InterconnectEngine / Registry │   KCP /  │  UniversalClipboardService   │
 │    ├─ wire / auth / identity / discovery │   TCP    │  MiShare / Cast / RemoteFile │
 │    ├─ netbus / channel_rpc / p2p / topic │          │  SharedChannel / RingFind    │
@@ -90,6 +90,8 @@
 ---
 
 ## 构建与安装
+
+普通克隆即可获取应用和 SDK 源码。仓库内两者共用根目录的 `target/`，Cargo 会按目标平台、构建配置和 feature 区分产物。运行 `cargo clean` 会同时清理这份共享缓存。
 
 ### 1. 系统依赖（首次准备）
 
@@ -119,8 +121,9 @@ rustup default stable-x86_64-pc-windows-msvc
 | `cargo run` | 编译并在前台启动客户端（Debug，日志最详细） |
 | `cargo run -- --hidden` | 以静默自启模式运行（窗口以最小化状态创建，关闭后隐藏到托盘） |
 | `cargo test --bin xiaomi_interconnect` | 运行桌面主仓全部内联测试与架构回归测试 |
+| `bash scripts/verify.sh` | 运行架构检查、公共依赖版本检查、应用测试和 SDK 独立验证 |
 | `./scripts/check_arch.sh` | 执行全仓架构防回退静态门禁检查 |
-| `(cd sdk && bash scripts/verify.sh)` | 验证 `sdk/` Workspace 的 Core 编译、可选 feature、依赖图与平台驱动 |
+| `bash interconnect-sdk/scripts/verify.sh` | 验证互联 SDK 的 Core 编译、可选 feature、依赖图与平台驱动 |
 | `cargo clean` | 清理编译产物 |
 | `./scripts/package_release.sh` | Linux 发布流水线 → `dist/`（tar.gz / deb / AppImage） |
 | `scripts/package_release.ps1` | Windows 发布流水线 → `dist/*.zip` |
@@ -170,7 +173,7 @@ Linux 在 `dist/` 目录下生成：
 
 ```text
 xiaomi-interconnect/
-├── sdk/                                # ★ 独立跨平台互联 SDK Workspace（Cargo path 依赖，待分仓）
+├── interconnect-sdk/                   # 互联 SDK，独立 Cargo Workspace
 │   ├── Cargo.toml / Cargo.lock         # 独立 Workspace 清单与锁文件
 │   ├── crates/
 │   │   ├── interconnect-core/          # 协议内核（wire/auth/identity/discovery/netbus/p2p/channel_rpc/sdk/driver_api）
@@ -227,7 +230,7 @@ xiaomi-interconnect/
 │   ├── xiaomi_continuity_wire_invariants.md # 字节级线路不变量规范
 │   ├── service_api.md                  # 进程内服务 API 契约
 │   └── ui_architecture_and_modal_invariants.md # GPUI 桌面端 UI 架构与模态弹窗规范
-├── Cargo.toml / Cargo.lock             # 主应用清单与锁文件（通过 path 依赖 sdk/）
+├── Cargo.toml / Cargo.lock             # 主应用清单与锁文件（通过 path 依赖 interconnect-sdk/）
 ├── build.rs                            # 注入 build_id 与 git revision
 ├── assets/                             # 源图片、桌面模板；assets/images 编译期内嵌到二进制
 ├── packaging/                          # Linux 桌面入口模板、安装与卸载脚本
@@ -235,7 +238,7 @@ xiaomi-interconnect/
 └── README.md
 ```
 
-主仓保留单一 bin target（`src/main.rs`），底层协议、驱动及其独立单测已迁入 `sdk/` Workspace 各自维护锁文件与构建检查。
+桌面应用保留单一 bin target（`src/main.rs`）。应用构建使用根目录的 `Cargo.lock`，独立验证 SDK 时使用 `interconnect-sdk/Cargo.lock`。升级 SDK 版本时，同步更新应用清单中的版本要求，并运行 `bash scripts/verify.sh`。
 
 ---
 
@@ -277,13 +280,11 @@ cargo build --release --bin xiaomi_interconnect
 # 前台运行，观察完整日志
 RUST_LOG=info cargo run --bin xiaomi_interconnect
 
-# 架构门禁 + 主仓全部测试 + SDK Workspace 校验
-./scripts/check_arch.sh
-cargo test --bin xiaomi_interconnect
-(cd sdk && bash scripts/verify.sh)
+# 同时验证应用与 SDK
+bash scripts/verify.sh
 ```
 
-> 注：以上单元测试与交叉编译覆盖协议不变量、Mock 硬件与双 Engine 回环（主仓 298 项 + SDK Core 152 项 + Linux 驱动 15 项）；跨设备真机兼容性仍以实际真机联调记录为准（详见 `docs/modules/10_sdk_migration.md`）。
+> 自动化测试覆盖协议不变量、Mock 硬件与双 Engine 回环。跨设备兼容性见[真机联调记录](docs/modules/10_sdk_migration.md)。
 
 手工验证步骤：
 

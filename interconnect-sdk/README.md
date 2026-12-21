@@ -1,6 +1,6 @@
-# Xiaomi Interconnect SDK
+# 互联 SDK（Interconnect SDK）
 
-这是从桌面应用中物理迁出的跨平台互联协议 SDK。当前目录已经是可脱离主应用目录构建的 Cargo Workspace；仍位于应用仓库中，尚未执行物理 Git 分仓。
+互联 SDK 提供跨平台互联协议内核与平台驱动。本目录是独立的 Cargo Workspace，与小米互联桌面应用共用 Git 仓库。应用通过带版本要求的 Cargo 路径依赖接入各个 crate。
 
 ## Workspace
 
@@ -54,4 +54,4 @@ cargo test --locked -p interconnect-driver-linux --no-default-features --feature
 - [连接、通道和请求交付可靠性契约](docs/reliability.md)
 - [BLE 驱动契约](docs/ble-driver.md)
 
-本目录的逻辑边界和平台编译验证不是实际设备联调的替代品。拆除应用的剩余兼容装配、真机回归、独立仓库及固定 Submodule 版本完成后，才视为整个迁移方案验收通过。
+从桌面应用根目录执行 `bash scripts/verify.sh` 可同时验证应用和 SDK，并比较两份锁文件中公共类型的实际解析版本。单独使用 SDK 时，只需本目录内的清单、锁文件、源码及验证脚本。

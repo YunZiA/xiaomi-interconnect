@@ -3,7 +3,7 @@
 > 文档状态：已跑通验证（WLAN 长文本可用；纯 BLE 支持广播内联短文本及按广告元数据 GATT 拉取长文本，Windows + K60 Pro 已验证）
 > 核心协议服务：`com.milink.service:universalClipboard` / MessageCenter 静态 `topic_id = 2`（`UNIVERSAL_CLIPBOARD_TOPIC_ID`）
 > 涉及关键源码：
-> - `sdk/crates/interconnect-core/src/message_center/`：MessageCenter 通用静态/动态 Topic 记录编解码和认证后路由
+> - `interconnect-sdk/crates/interconnect-core/src/message_center/`：MessageCenter 通用静态/动态 Topic 记录编解码和认证后路由
 > - `src/services/clipboard/topic_payload.rs`：BaseData / ExtendData 编解码与 243 项 MIME 字典映射
 > - `src/services/clipboard/topic_handler.rs`：已注册静态 Topic 2 的业务解析和内联/反向拉取分类
 > - `src/services/clipboard/history.rs`：出站历史缓存、发布文件封装与按需粘贴提供器

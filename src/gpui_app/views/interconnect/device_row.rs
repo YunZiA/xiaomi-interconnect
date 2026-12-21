@@ -210,7 +210,7 @@ impl InterconnectView {
                 svg()
                     .path("icons/chevron_right.svg")
                     .ml(px(if tight { 3.0 } else { 10.0 }))
-                    .size(px(16.0))
+                    .size(px(14.0))
                     .text_color(palette.offline_dot),
             )
     }

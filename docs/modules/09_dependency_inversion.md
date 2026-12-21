@@ -1,6 +1,6 @@
 # 模块依赖反转与会话装配
 
-> SDK Core 和平台驱动位于 `sdk/crates/`。主仓按运行代次注入各业务所需的接口，演进记录见[模块 10](10_sdk_migration.md)。
+> SDK Core 和平台驱动位于 `interconnect-sdk/crates/`。主仓按运行代次注入各业务所需的接口，演进记录见[模块 10](10_sdk_migration.md)。
 
 ## 模块契约
 

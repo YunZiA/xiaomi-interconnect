@@ -17,8 +17,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-        with:
-          submodules: recursive
 
       - name: Install system dependencies
         # 本机无免密 sudo 时跳过安装；构建依赖需提前在本机装好，缺失则后续构建报错。
@@ -40,16 +38,8 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Architecture Anti-Drift Gate
-        run: |
-          chmod +x scripts/check_arch.sh
-          ./scripts/check_arch.sh
-
-      - name: Run Test Suite
-        run: cargo test --locked --all-targets
-
-      - name: SDK 公共类型依赖审计
-        run: python3 sdk/scripts/check_dependencies.py --target x86_64-unknown-linux-gnu --app-manifest Cargo.toml
+      - name: 验证桌面应用、互联 SDK 与依赖边界
+        run: bash scripts/verify.sh
 
       - name: Build Release Packages (tar.gz, DEB, AppImage)
         run: |
@@ -68,8 +58,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-        with:
-          submodules: recursive
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -84,7 +72,7 @@ jobs:
 
       - name: Windows 全目标与 SDK 依赖门禁
         run: |
-          python3 sdk/scripts/check_dependencies.py --target x86_64-pc-windows-msvc --app-manifest Cargo.toml
+          python3 interconnect-sdk/scripts/check_dependencies.py --target x86_64-pc-windows-msvc --app-manifest Cargo.toml
           cargo xwin check --locked --all-targets --target x86_64-pc-windows-msvc
 
       - name: Build Windows release zip (cargo-xwin cross)

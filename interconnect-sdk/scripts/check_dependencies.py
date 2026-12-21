@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""审计独立 Core 实际依赖图，并核对应用与 Core 的公共类型依赖解析。"""
+"""检查 SDK 的目录边界、Core 依赖图以及两份锁文件中的公共类型版本。"""
 
 import argparse
+import json
 import pathlib
 import re
 import subprocess
@@ -50,6 +51,25 @@ def cargo_tree(manifest, target, package, *, all_features=False, depth=None, kin
     return result
 
 
+def audit_workspace():
+    # --no-deps 仍包含成员声明的可选依赖、开发依赖和其他平台依赖。
+    output = subprocess.check_output([
+        "cargo", "metadata", "--locked", "--no-deps", "--format-version", "1",
+        "--manifest-path", str(SDK_MANIFEST),
+    ])
+    metadata = json.loads(output)
+    root = SDK_MANIFEST.parent
+    if pathlib.Path(metadata["workspace_root"]).resolve() != root:
+        raise RuntimeError("互联 SDK 必须保留独立的 Cargo Workspace")
+    for package in metadata["packages"]:
+        if not pathlib.Path(package["manifest_path"]).resolve().is_relative_to(root):
+            raise RuntimeError(f"SDK 成员位于 Workspace 外部: {package['name']}")
+        for dependency in package["dependencies"]:
+            path = dependency.get("path")
+            if path and not pathlib.Path(path).resolve().is_relative_to(root):
+                raise RuntimeError(f"SDK 路径依赖越界: {package['name']} -> {dependency['name']}")
+
+
 def audit_core(target):
     for all_features in (False, True):
         graph = cargo_tree(SDK_MANIFEST, target, "interconnect-core", all_features=all_features, kinds="normal,build")
@@ -81,15 +101,27 @@ def audit_zbus_driver(target):
     print(f"Linux zbus-only {target}：无 bluer/libdbus-sys 依赖")
 
 
+def audit_public_types(app, core, standalone):
+    # 比较 Core 对外暴露的直接依赖，允许桌面应用的其他传递依赖使用不同版本。
+    for name in sorted(PUBLIC_TYPES & core.keys()):
+        versions = {
+            "应用中的 Core": sorted(core[name]),
+            "独立 SDK": sorted(standalone.get(name, {})),
+        }
+        if name in app:
+            versions["应用"] = sorted(app[name])
+        expected = versions["应用中的 Core"]
+        if len(expected) != 1 or any(actual != expected for actual in versions.values()):
+            raise RuntimeError(f"公共类型依赖 {name} 解析不一致: {versions}")
+        print(f"公共类型 {name}: {expected[0]}")
+
+
 def audit_app(manifest, target):
     app = cargo_tree(manifest, target, "xiaomi_interconnect", depth=1)
     core = cargo_tree(manifest, target, "interconnect-core", depth=1)
-    # 只比较穿越 Core 公共契约且双方直接使用的类型；独立的桌面传递依赖可保留合理重复版本。
-    for name in sorted(PUBLIC_TYPES & app.keys() & core.keys()):
-        app_versions, core_versions = set(app[name]), set(core[name])
-        if app_versions != core_versions or len(app_versions) != 1:
-            raise RuntimeError(f"公共类型依赖 {name} 解析不一致: app={app_versions}, core={core_versions}")
-        print(f"公共类型 {name}: {next(iter(app_versions))}")
+    # 在应用清单下选择 Core 仍然使用应用锁文件，必须再从 SDK 清单独立解析一次。
+    standalone = cargo_tree(SDK_MANIFEST, target, "interconnect-core", depth=1, all_features=True)
+    audit_public_types(app, core, standalone)
     duplicates = subprocess.run([
         "cargo", "tree", "--locked", "--manifest-path", str(manifest),
         "--target", target, "-d", "-e", "normal",
@@ -106,6 +138,7 @@ def main():
     parser.add_argument("--target", required=True)
     parser.add_argument("--app-manifest", type=pathlib.Path)
     args = parser.parse_args()
+    audit_workspace()
     audit_core(args.target)
     audit_zbus_driver(args.target)
     if args.app_manifest:

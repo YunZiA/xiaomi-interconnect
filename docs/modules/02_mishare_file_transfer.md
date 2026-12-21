@@ -7,7 +7,7 @@
 > - `src/services/file_transfer/engine/`：双向传输引擎（`mod.rs` 状态与分块、`inbound_tcp.rs` 入站监听、`outbound_express.rs` Express 通道、`outbound_kcp.rs` Continuity KCP 通道）
 > - `src/runtime/sync/mishare.rs`：路由调度器（KCP → Express TCP → BLE GATT；P2P KCP 为 GATT 内升级）
 > - `src/services/file_transfer/ble_gatt.rs`：BLE GATT 流式分块传输与 ATT WriteRequest 硬件确认流控
-> - `src/platform/wifi_p2p/` 与 `sdk/crates/interconnect-driver-{linux,windows}/src/wifi_p2p/`：NetworkManager / Windows WLAN 临时网络关联、能力探测及恢复守卫（平台桥接位于 `src/platform/wifi_p2p/mod.rs`，原生实现位于 SDK 驱动 crate）
+> - `src/platform/wifi_p2p/` 与 `interconnect-sdk/crates/interconnect-driver-{linux,windows}/src/wifi_p2p/`：NetworkManager / Windows WLAN 临时网络关联、能力探测及恢复守卫（平台桥接位于 `src/platform/wifi_p2p/mod.rs`，原生实现位于 SDK 驱动 crate）
 > - SDK Core 的 `transport/p2p/` 负责介质协商，`session/p2p/` 负责 KCP 会话与通道交接，应用 `src/runtime/p2p_services.rs` 提供准入与保活策略
 > - `src/gpui_app/views/mishare.rs`：主工作台设备卡片、拖拽投送与历史列表视图
 > - `src/gpui_app/views/mishare_window/`：入站接收确认窗 (`confirm_window.rs`)，支持进程内直接弹出与独立子进程回退
@@ -76,7 +76,7 @@ graph TD
 - **设备级能力宣告（`p2p_advertise_medium` / `wifi_capabilities`）**：只要平台 P2P 后端可用（`p2p_supported()`）且 `MISHARE_P2P != never`，物理同步帧始终宣告完整能力值 `0x0078_BCEF`（`WIFI_CAPABILITIES_BASE | WIFI_CAPABILITIES_P2P_BITS`）与 medium `32`，确保手机在电脑模式下发起互传时通过 `36018` 校验。
 - **路由级升级判定**由 `P2pPolicy` 结合平台能力、偏好和当前路由的同网证据决定。独立的 BLE 被动升级没有已认证 WLAN 父路由，不能承诺失败后自动恢复 WLAN 业务。
 - **端口协商与退出恢复**。手机可以在 `LogiConnRequestFrame.private_data` 中仅携带 `NfcShareClientInfo` JSON，完成引入后再通过逻辑载荷发送 `RequestOfPeerPort` 或 `RequestOfCreateProxyChannel`。SDK 在识别到请求后创建通道。断开时撤销对应逻辑路由，若同一对端仍在共享网络投屏则继续保活。会话结束后入组守卫负责恢复原网络。
-- **Linux 临时连接生命周期**：Linux P2P 原生驱动（原 `platform/wifi_p2p/linux.rs`，现迁入 `sdk/crates/interconnect-driver-linux/src/wifi_p2p/native.rs`）为每次协商使用独立 profile，直接对已知 SSID 定向探测，并在配置提供有效单播 BSSID 和 2.4/5 GHz 频道时限定目标与频段。一次配置只激活一次，`nmcli` 等待 18 秒，子进程另有 20 秒上限，给首次扫描和随后认证保留余量。失败时主动停止该 profile 的激活并删除它，再恢复原连接；如果 NetworkManager 已自动恢复则不重复切网。网卡独占令牌在清理结束后释放，不修改原 Wi-Fi profile 或 Windows 后端。
+- **Linux 临时连接生命周期**：Linux P2P 原生驱动（原 `platform/wifi_p2p/linux.rs`，现迁入 `interconnect-sdk/crates/interconnect-driver-linux/src/wifi_p2p/native.rs`）为每次协商使用独立 profile，直接对已知 SSID 定向探测，并在配置提供有效单播 BSSID 和 2.4/5 GHz 频道时限定目标与频段。一次配置只激活一次，`nmcli` 等待 18 秒，子进程另有 20 秒上限，给首次扫描和随后认证保留余量。失败时主动停止该 profile 的激活并删除它，再恢复原连接；如果 NetworkManager 已自动恢复则不重复切网。网卡独占令牌在清理结束后释放，不修改原 Wi-Fi profile 或 Windows 后端。
 
 2026-11-10，REDMI K90 Pro Max / HyperOS 4 的 Linux 现场诊断：电脑模式已完成认证并收到 `ServerAvailable`，多次关联被手机以 `ASSOC-REJECT status_code=1` 拒绝；旧流程在同一 SSID 上连续重试，使后续请求遭遇会话占用。首轮修复试用中首次激活在刚结束扫描时被 8 秒上限中断，第二次约 8.6 秒成功入组并完整接收图片。
 

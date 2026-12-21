@@ -55,6 +55,6 @@ flowchart LR
 - `RuntimeServiceBus::install` 注入当前代次的 `ServiceEventSink` 和 `XiaomiServiceCommandBus`，业务协调线程消费入站剪贴板和远程文件连接计划等事件。GPUI 通过 watch 修订号刷新权威快照。
 - 停止时先撤销 `ServiceStopToken`，再关闭旧端口并清理缓冲的未接收文件。运行线程的职责与专用路径见 [模块 11](modules/11_runtime_ownership.md)。
 
-### 3.4 宿主与平台适配层 (`src/host/`、`src/platform/` 与 `sdk/crates/interconnect-driver-*`)
+### 3.4 宿主与平台适配层 (`src/host/`、`src/platform/` 与 `interconnect-sdk/crates/interconnect-driver-*`)
 - `src/host/`：提供跨平台一致的本机剪贴板监听与防回环（`local_clipboard.rs`）、SQLite 历史库（`storage.rs`）、凭据保管（`credential_vault.rs`）、可交互通知（`notify.rs`）及图标/机型渲染图缓存。
-- `src/platform/` 与业务媒体模块持有本机媒体、输入和系统资源。BLE 与 Wi-Fi Direct P2P 平台驱动通过 `sdk/crates/interconnect-driver-{linux,windows}` 接入 `InterconnectEngine`。
+- `src/platform/` 与业务媒体模块持有本机媒体、输入和系统资源。BLE 与 Wi-Fi Direct P2P 平台驱动通过 `interconnect-sdk/crates/interconnect-driver-{linux,windows}` 接入 `InterconnectEngine`。

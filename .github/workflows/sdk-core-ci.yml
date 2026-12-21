@@ -3,13 +3,19 @@ name: SDK workspace CI
 on:
   push:
     paths:
-      - 'sdk/**'
+      - 'interconnect-sdk/**'
+      - '.cargo/config.toml'
+      - 'scripts/verify.sh'
+      - 'scripts/check_arch.sh'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/sdk-core-ci.yml'
   pull_request:
     paths:
-      - 'sdk/**'
+      - 'interconnect-sdk/**'
+      - '.cargo/config.toml'
+      - 'scripts/verify.sh'
+      - 'scripts/check_arch.sh'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/sdk-core-ci.yml'
@@ -28,16 +34,20 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v5
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: sdk
+          key: ${{ hashFiles('interconnect-sdk/Cargo.lock') }}
       - name: Linux 驱动系统依赖
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config ripgrep
+      - name: 检查架构与两份锁文件的公共类型
+        if: runner.os == 'Linux'
+        run: |
+          bash scripts/check_arch.sh
+          python3 interconnect-sdk/scripts/check_dependencies.py --target x86_64-unknown-linux-gnu --app-manifest Cargo.toml
+          python3 interconnect-sdk/scripts/check_dependencies.py --target x86_64-pc-windows-msvc --app-manifest Cargo.toml
       - name: 独立构建测试
         shell: bash
-        run: bash sdk/scripts/verify.sh
+        run: bash interconnect-sdk/scripts/verify.sh

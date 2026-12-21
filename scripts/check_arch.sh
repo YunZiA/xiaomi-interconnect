@@ -5,9 +5,14 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
-CORE_SRC="sdk/crates/interconnect-core/src"
-LINUX_DRIVER_SRC="sdk/crates/interconnect-driver-linux/src"
-WINDOWS_DRIVER_SRC="sdk/crates/interconnect-driver-windows/src"
+CORE_SRC="interconnect-sdk/crates/interconnect-core/src"
+LINUX_DRIVER_SRC="interconnect-sdk/crates/interconnect-driver-linux/src"
+WINDOWS_DRIVER_SRC="interconnect-sdk/crates/interconnect-driver-windows/src"
+
+if [[ ! -f interconnect-sdk/Cargo.toml || ! -f interconnect-sdk/Cargo.lock ]]; then
+    echo "错误：仓库中的 interconnect-sdk/ 缺少 Cargo.toml 或独立的 Cargo.lock" >&2
+    exit 2
+fi
 
 if ! command -v rg >/dev/null 2>&1; then
     echo "错误：未找到 rg (ripgrep)，无法执行架构门禁检查" >&2

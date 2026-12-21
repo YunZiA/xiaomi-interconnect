@@ -1,6 +1,6 @@
 # 持久化、UI 与模块职责边界
 
-> **2026-12-06 SDK 分仓注记**：`endpoint_cache.rs`、`atomic_file.rs` 与 `clock.rs` 已迁入 `sdk/crates/interconnect-core`（主仓 `src/host/` 保留 `atomic_file`/`clock` 重导出），BLE 角色与平台驱动已迁入 `sdk/crates/`。详见 [模块 10 文档](10_sdk_migration.md)。
+> **2026-12-06 SDK 迁移记录**　`endpoint_cache.rs`、`atomic_file.rs` 与 `clock.rs` 已迁入 `interconnect-sdk/crates/interconnect-core`（主仓 `src/host/` 保留 `atomic_file`/`clock` 重导出），BLE 角色与平台驱动已迁入 `interconnect-sdk/crates/`。详见 [模块 10 文档](10_sdk_migration.md)。
 
 ## 数据目录与账号缓存
 

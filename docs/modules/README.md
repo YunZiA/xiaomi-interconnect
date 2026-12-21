@@ -1,6 +1,6 @@
 # 小米互联 (Xiaomi Interconnect) 核心模块技术实现文档集
 
-本文档集记录 Linux 与 Windows 平台的核心业务实现及历史真机验证。2026-12-11 的可靠性架构收口另见 [SDK 可靠性契约](../../sdk/docs/reliability.md)；历史实测不代表本次改造后的手机与平台硬件回归已经完成。
+本文档集记录 Linux 与 Windows 平台的核心业务实现及历史真机验证。2026-12-11 的可靠性架构收口另见 [SDK 可靠性契约](../../interconnect-sdk/docs/reliability.md)；历史实测不代表本次改造后的手机与平台硬件回归已经完成。
 
 所有文档均基于当前仓库实际 Rust 源码编写，包含数据流时序、二进制与 Protobuf 报文布局、状态机转换规则、桌面宿主集成机制与调试验证指令。
 
@@ -19,7 +19,7 @@
 | **07** | [**NetBus 会话与业务出站边界**](07_netbus_session_architecture.md) | 公共物理同步、逻辑路由、对端身份及业务通道邮箱 | `NetBusSessionEngine` / `SessionHandle` | **⚠️ 共享基础与 WLAN 投递入口已接入；保留专用传输适配器，待真机回归** |
 | **08** | [**持久化、UI 与模块职责边界**](08_storage_and_ui_boundaries.md) | 账号隔离、数据目录、原子写入、角色与前后端分层 | `data_dir` / `BleRoles` | **已落地；待真机回归** |
 | **09** | [**模块依赖反转与会话装配**](09_dependency_inversion.md) | 互传确认、通道业务注册、平台分层与实例隔离 | `P2pServices` / `ServiceEventSink` | **已落地；待真机回归** |
-| **10** | [**互联 SDK 分仓迁移与验收记录**](10_sdk_migration.md) | Core/驱动编译边界、Engine 原生模式、业务兼容适配与分仓验收 | `sdk/` / `InterconnectEngine` / `ServiceRegistry` | **独立 Workspace 已落地；剩余兼容路径与真机、物理分仓验收未完成** |
+| **10** | [**互联 SDK 迁移与验收记录**](10_sdk_migration.md) | Core/驱动编译边界、Engine 原生模式、业务兼容适配与独立构建 | `interconnect-sdk/` / `InterconnectEngine` / `ServiceRegistry` | **同仓独立 Workspace，剩余兼容路径及真机回归待验收** |
 | **11** | [**运行时与 SDK 的资源所有权**](11_runtime_ownership.md) | 介质独立性、桌面状态、发布回执、专用路线与生命周期 | `Runtime` / `InterconnectEngine` / `P2pClient` | **桌面模拟驱动与本地回环已覆盖，待真机回归** |
 
 ---
@@ -38,11 +38,11 @@ graph TD
         M6[模块 06: 妙享投屏与反向控制 mirror]
     end
 
-    subgraph SDK_CORE [跨平台互联内核: sdk/crates/interconnect-core]
+    subgraph SDK_CORE [跨平台互联内核: interconnect-sdk/crates/interconnect-core]
         M4[模块 04 & 10: 发现 / 认证 / 证书 / 会话 / KCP / Channel RPC / MessageCenter]
     end
 
-    subgraph SDK_DRIVERS [可插拔平台驱动: sdk/crates/interconnect-driver-*]
+    subgraph SDK_DRIVERS [可插拔平台驱动: interconnect-sdk/crates/interconnect-driver-*]
         DRV[BlueZ/WinRT BLE 驱动 & NM/WLAN API Wi-Fi P2P 驱动]
     end
 
@@ -70,7 +70,7 @@ graph TD
 - [《小米连续性底层协议逆向记录》](../xiaomi_protocol.md)：底层 Lyra 协议与抓包验证点细节。
 - [《小米连续性线路不变量规范》](../xiaomi_continuity_wire_invariants.md)：字节级不变量与反回归约束。
 - [《进程内服务 API 契约》](../service_api.md)：版式化 JSON 请求/响应信封（`{"version":1,"method":...,"params":...}`）的方法与字段说明。
-- [《蓝牙能力抽象与平台适配设计（历史提案）》](../bluetooth_capability_abstraction.md)：BLE 角色拆分早期提案与 2026-11 实测证据；当前 SDK 驱动契约与角色实现见 [《BLE 驱动契约》](../../sdk/docs/ble-driver.md) 与 [模块 10 文档](10_sdk_migration.md)。
+- [《蓝牙能力抽象与平台适配设计（历史提案）》](../bluetooth_capability_abstraction.md)：BLE 角色拆分早期提案与 2026-11 实测证据；当前 SDK 驱动契约与角色实现见 [《BLE 驱动契约》](../../interconnect-sdk/docs/ble-driver.md) 与 [模块 10 文档](10_sdk_migration.md)。
 - [《Windows Wi-Fi Direct（P2P）实施方案》](../windows_wifi_direct_implementation_plan.md)：用 WLAN API 以 legacy 客户端加入手机 GO，替代当前“声明支持却只能回退 WLAN”的路径。
 
 ---
