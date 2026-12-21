@@ -6,26 +6,10 @@ DATA_HOME=${XDG_DATA_HOME:-"$HOME/.local/share"}
 CONFIG_HOME=${XDG_CONFIG_HOME:-"$HOME/.config"}
 INSTALL_DIR=${XIAOMI_INSTALL_DIR:-$SCRIPT_DIR}
 APP_DESKTOP="$DATA_HOME/applications/com.xiaomi.interconnect.desktop"
-DBUS_SERVICE="$DATA_HOME/dbus-1/services/com.xiaomi.interconnect.service"
 LEGACY_APP_DESKTOP="$DATA_HOME/applications/com.example.clipboard_sync.desktop"
 AUTOSTART_DESKTOP="$CONFIG_HOME/autostart/com.xiaomi.interconnect.desktop"
 LEGACY_AUTOSTART_DESKTOP="$CONFIG_HOME/autostart/clipboard-sync.desktop"
 ICON_CACHE="$DATA_HOME/icons/hicolor/256x256/apps/xiaomi-interconnect.png"
-
-reload_session_bus() {
-  [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]] || return 0
-  if command -v gdbus >/dev/null 2>&1; then
-    gdbus call --session \
-      --dest org.freedesktop.DBus \
-      --object-path /org/freedesktop/DBus \
-      --method org.freedesktop.DBus.ReloadConfig >/dev/null 2>&1 || true
-  elif command -v dbus-send >/dev/null 2>&1; then
-    dbus-send --session --type=method_call \
-      --dest=org.freedesktop.DBus \
-      /org/freedesktop/DBus org.freedesktop.DBus.ReloadConfig \
-      >/dev/null 2>&1 || true
-  fi
-}
 
 app_pids() {
   local proc pid exe
@@ -64,11 +48,11 @@ fi
 if [[ -f "$LEGACY_AUTOSTART_DESKTOP" ]] && desktop_owned_by_this_install "$LEGACY_AUTOSTART_DESKTOP"; then
   rm -f -- "$LEGACY_AUTOSTART_DESKTOP"
 fi
-if [[ -f "$DBUS_SERVICE" ]] && \
-   (grep -Fq "Exec=$INSTALL_DIR/xiaomi_interconnect" "$DBUS_SERVICE" || \
-    grep -Fq "Exec=\"$INSTALL_DIR/xiaomi_interconnect\"" "$DBUS_SERVICE"); then
-  rm -f -- "$DBUS_SERVICE"
-fi
+# Legacy D-Bus activation entries are never functional for this app.
+rm -f -- "$DATA_HOME/dbus-1/services/com.xiaomi.interconnect.service"
+rm -f -- "$DATA_HOME/applications/com.xiaomi.interconnect.mishare.desktop" \
+  "$HOME/.local/bin/mishare_send" "$HOME/.local/bin/mishare-send" \
+  "$DATA_HOME/nautilus/scripts/发送到小米设备 (MiShare)"
 rm -f -- "$ICON_CACHE"
 rm -f -- "$DATA_HOME/icons/hicolor/512x512/apps/xiaomi-interconnect.png"
 rm -f -- "$LEGACY_APP_DESKTOP"
@@ -76,7 +60,6 @@ rm -f -- "$LEGACY_APP_DESKTOP"
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$DATA_HOME/applications" >/dev/null 2>&1 || true
 fi
-reload_session_bus
 
 # Keep ~/.local/share/clipboard-sync so uninstalling does not delete history or
 # the Xiaomi account credentials.

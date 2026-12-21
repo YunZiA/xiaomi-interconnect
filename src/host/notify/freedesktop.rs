@@ -1,0 +1,167 @@
+//! Linux 通知共用一条长连接，保证 GNOME 不因发送者离线而立即销毁通知来源。
+//!
+//! 本模块接收宿主构造的标准 hint，每次创建新通知，保留互传通知的点击动作。
+
+use anyhow::{Context, Result};
+use notify_rust::Notification;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use zbus::blocking::{Connection, MessageIterator};
+use zbus::message::{Message, Type};
+use zbus::zvariant::Value;
+use zbus::MatchRule;
+
+const SERVICE: &str = "org.freedesktop.Notifications";
+const PATH: &str = "/org/freedesktop/Notifications";
+static CONNECTION: LazyLock<Mutex<Option<Connection>>> = LazyLock::new(|| Mutex::new(None));
+
+fn connection() -> Result<Connection> {
+    let mut slot = CONNECTION.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_none_or(Connection::is_closed) {
+        *slot = Some(Connection::session().context("连接桌面通知会话失败")?);
+    }
+    Ok(slot
+        .as_ref()
+        .expect("notification connection initialized")
+        .clone())
+}
+
+type NotifyBody<'a> = (
+    &'a str,
+    u32,
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a Vec<String>,
+    HashMap<&'a str, Value<'a>>,
+    i32,
+);
+
+fn body(notification: &Notification) -> NotifyBody<'_> {
+    (
+        &notification.appname,
+        0,
+        &notification.icon,
+        &notification.summary,
+        &notification.body,
+        &notification.actions,
+        notification.hints.iter().map(Into::into).collect(),
+        i32::from(notification.timeout),
+    )
+}
+
+pub(super) struct Handle {
+    id: u32,
+    signals: Option<MessageIterator>,
+}
+
+/// 使用进程持有的同一个发送者；丢弃返回的通知句柄不会关闭会话连接。
+pub(super) fn show(notification: &Notification) -> Result<Handle> {
+    let connection = connection()?;
+    // 先订阅再发送，避免用户立即点击或服务立即关闭时漏掉动作。
+    let signals = if notification.actions.is_empty() {
+        None
+    } else {
+        let rule = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender(SERVICE)?
+            .interface(SERVICE)?
+            .path(PATH)?
+            .build();
+        Some(MessageIterator::for_match_rule(
+            rule,
+            &connection,
+            Some(64),
+        )?)
+    };
+    let id = connection
+        .call_method(
+            Some(SERVICE),
+            PATH,
+            Some(SERVICE),
+            "Notify",
+            &body(notification),
+        )?
+        .body()
+        .deserialize::<u32>()?;
+    Ok(Handle { id, signals })
+}
+
+fn response(message: &Message, expected_id: u32) -> Option<String> {
+    match message.header().member()?.as_str() {
+        "ActionInvoked" => {
+            let (id, action) = message.body().deserialize::<(u32, String)>().ok()?;
+            (id == expected_id).then_some(action)
+        }
+        "NotificationClosed" => {
+            let (id, _) = message.body().deserialize::<(u32, u32)>().ok()?;
+            (id == expected_id).then(|| "__closed".into())
+        }
+        _ => None,
+    }
+}
+
+impl Handle {
+    /// 仅处理该通知的点击或关闭信号，保持原有互传提示的动作接口。
+    pub(super) fn wait_for_action(mut self, callback: impl FnOnce(&str)) {
+        let Some(signals) = self.signals.as_mut() else {
+            return;
+        };
+        for message in signals {
+            let Ok(message) = message else { break };
+            if let Some(action) = response(&message, self.id) {
+                callback(&action);
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notify_wire_shape_preserves_icon_hints_actions_and_creates_a_new_item() {
+        let mut notification = Notification::new();
+        notification
+            .appname("示例应用")
+            .summary("测试标题")
+            .body("测试正文")
+            .icon("example-icon")
+            .image_path("/example/app-icon.png")
+            .action("default", "打开")
+            .hint(notify_rust::Hint::DesktopEntry("org.example.app".into()));
+        let request = body(&notification);
+        assert_eq!(request.1, 0);
+        assert_eq!(request.2, "example-icon");
+        assert_eq!(request.5, &["default", "打开"]);
+        assert!(request.6.contains_key("desktop-entry"));
+        assert_eq!(
+            request.6.get("image-path"),
+            Some(&Value::from("/example/app-icon.png"))
+        );
+        let message = Message::method_call(PATH, "Notify")
+            .unwrap()
+            .build(&request)
+            .unwrap();
+        // zvariant 用结构类型表示整个方法参数元组。
+        assert_eq!(message.body().signature().to_string(), "(susssasa{sv}i)");
+    }
+
+    #[test]
+    fn unrelated_notifications_cannot_trigger_an_open_action() {
+        let clicked = Message::signal(PATH, SERVICE, "ActionInvoked")
+            .unwrap()
+            .build(&(7u32, "default"))
+            .unwrap();
+        assert_eq!(response(&clicked, 7), Some("default".into()));
+        assert_eq!(response(&clicked, 8), None);
+        let closed = Message::signal(PATH, SERVICE, "NotificationClosed")
+            .unwrap()
+            .build(&(7u32, 2u32))
+            .unwrap();
+        assert_eq!(response(&closed, 7), Some("__closed".into()));
+        assert_eq!(response(&closed, 8), None);
+    }
+}

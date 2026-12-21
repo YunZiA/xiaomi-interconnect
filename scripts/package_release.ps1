@@ -1,0 +1,132 @@
+﻿#requires -Version 5.1
+<#
+.SYNOPSIS
+  构建 Windows (MSVC) 发布包。
+
+.DESCRIPTION
+  编译唯一的 xiaomi_interconnect.exe（GUI + 托盘 + 运行时 + 入站服务线程 + 内嵌图片资源），
+  装配到 dist/ 并打包为 zip。
+  等价于 Linux 侧的 scripts/package_release.sh。
+
+.PARAMETER SkipBuild
+  复用已有的 target/release 产物，只重新装配与打包。
+
+.PARAMETER NoZip
+  只装配目录，不压缩。
+
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File scripts/package_release.ps1
+
+.EXAMPLE
+  pwsh ./scripts/package_release.ps1 -SkipBuild
+#>
+[CmdletBinding()]
+param(
+    [switch]$SkipBuild,
+    [switch]$NoZip
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+$RootDir = Split-Path -Parent $PSScriptRoot
+$DistDir = Join-Path $RootDir 'dist'
+
+function Get-CargoVersion {
+    $line = Select-String -Path (Join-Path $RootDir 'Cargo.toml') `
+        -Pattern '^version = "([^"]+)"$' | Select-Object -First 1
+    if (-not $line) {
+        throw '无法从 Cargo.toml 读取版本号'
+    }
+    return $line.Matches[0].Groups[1].Value
+}
+
+function Get-HostTriple {
+    $hostLine = & rustc -vV | Select-String -Pattern '^host: (.+)$'
+    if (-not $hostLine) {
+        throw '无法确定 Rust 宿主三元组（rustc 是否已在 PATH 中？）'
+    }
+    return $hostLine.Matches[0].Groups[1].Value
+}
+
+$Version = Get-CargoVersion
+$Triple = Get-HostTriple
+if ($Triple -notmatch '^x86_64-pc-windows-') {
+    Write-Warning "当前宿主三元组为 $Triple，仅 x86_64-pc-windows-msvc 经过验证。"
+}
+$ArchName = if ($Triple -like 'aarch64*') { 'arm64' } elseif ($Triple -like 'i686*') { 'x86' } else { 'x64' }
+$ReleaseName = "xiaomi-interconnect-$Version-windows-$ArchName"
+
+$GitRevision = 'source'
+try {
+    $revision = & git -C $RootDir rev-parse --short=12 HEAD 2>$null
+    if ($LASTEXITCODE -eq 0 -and $revision) {
+        $GitRevision = $revision.Trim()
+    }
+} catch {
+    # 非 git 检出目录也能打包。
+}
+$BuildId = "$Version+$GitRevision.$(Get-Date -Format 'yyyyMMddHHmmss')"
+
+if (-not $SkipBuild) {
+    Write-Host '构建 Rust 原生二进制与 GPUI 客户端...'
+    $env:CLIPBOARD_SYNC_BUILD_ID = $BuildId
+    Push-Location $RootDir
+    try {
+        & cargo build --release `
+            --bin xiaomi_interconnect
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build 失败（退出码 $LASTEXITCODE）"
+        }
+    } finally {
+        Pop-Location
+    }
+}
+
+$ReleaseDir = Join-Path $DistDir $ReleaseName
+
+$Required = @(
+    (Join-Path $RootDir 'target/release/xiaomi_interconnect.exe')
+)
+foreach ($file in $Required) {
+    if (-not (Test-Path -LiteralPath $file)) {
+        throw "缺少构建产物：$file（去掉 -SkipBuild 重新构建）"
+    }
+}
+
+if (Test-Path -LiteralPath $ReleaseDir) {
+    Remove-Item -LiteralPath $ReleaseDir -Recurse -Force
+}
+New-Item -ItemType Directory -Path $ReleaseDir -Force | Out-Null
+
+Copy-Item -LiteralPath $Required[0] -Destination $ReleaseDir
+
+$Readme = @"
+小米互联 Windows 发布包 $Version
+
+直接运行：xiaomi_interconnect.exe
+  首次登录后可用「设置 → 开机自启」写入注册表自启项（带 --hidden，窗口最小化到托盘）。
+
+目录说明：
+  xiaomi_interconnect.exe  桌面客户端 / 托盘 / 运行时 / 入站服务（单进程多线程，图片已内嵌）
+
+构建信息：
+  build_id  = $BuildId
+  host      = $Triple
+"@
+Set-Content -LiteralPath (Join-Path $ReleaseDir 'README.txt') -Value $Readme -Encoding UTF8
+
+$ZipPath = Join-Path $DistDir "$ReleaseName.zip"
+if (-not $NoZip) {
+    if (Test-Path -LiteralPath $ZipPath) {
+        Remove-Item -LiteralPath $ZipPath -Force
+    }
+    Compress-Archive -Path $ReleaseDir -DestinationPath $ZipPath -CompressionLevel Optimal
+    $hash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash
+    $size = [math]::Round((Get-Item -LiteralPath $ZipPath).Length / 1MB, 1)
+    Write-Host "已生成 $ZipPath ($size MB)"
+    Write-Host "SHA256 $hash"
+} else {
+    Write-Host "已装配 $ReleaseDir"
+}
+Write-Host "版本 $Version / 宿主 $Triple"

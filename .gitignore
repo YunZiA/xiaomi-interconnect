@@ -1,11 +1,10 @@
 # Rust
-rust/target/
+/target/
 **/*.rs.bk
 
 # Build outputs
-build/
 dist/
-tools/appimagetool
+/tools/
 # IDE
 .idea/
 .vscode/
@@ -18,12 +17,10 @@ tools/appimagetool
 # 逆向分析用的厂商 APK 与反编译源码 (不入库)
 apks/
 decompiled/
-# Android oracle probe build cache & local config
-tools/android_continuity_probe/.gradle/
-tools/android_continuity_probe/local.properties
-tools/android_continuity_probe/app/build/
-tools/appimagetool
+mac/
 
 # OS
 .DS_Store
 Thumbs.db
+.deadcode
+ignore.md

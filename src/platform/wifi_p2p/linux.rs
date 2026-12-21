@@ -1,0 +1,517 @@
+//! Linux 以临时 NetworkManager profile 加入手机 GO，并在失败或会话结束后恢复原连接。
+//!
+//! 每份手机配置只激活一次，避免旧 SSID 的重复关联占用无线网卡。
+//! 已知 SSID 直接交给 NetworkManager 定向探测，不在激活前等待全频段扫描。
+
+use super::{P2pSessionToken, DEFAULT_P2P_CLIENT_IP};
+use crate::continuity::wire::netbus_frame::WifiP2pConfig;
+use anyhow::{bail, Context, Result};
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+// 首次发现可能消耗约 8 秒，需为随后的认证留出余量；仍只执行一次激活。
+const JOIN_TIMEOUT: Duration = Duration::from_secs(20);
+
+trait Nmcli: Send + Sync {
+    fn run(&self, args: &[&str], timeout: Duration) -> Result<Output>;
+}
+
+struct SystemNmcli;
+
+impl Nmcli for SystemNmcli {
+    fn run(&self, args: &[&str], timeout: Duration) -> Result<Output> {
+        let mut command = Command::new("nmcli");
+        command.args(args).env("LC_ALL", "C");
+        run_bounded(command, timeout)
+    }
+}
+
+fn run_bounded(mut command: Command, timeout: Duration) -> Result<Output> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("启动 NetworkManager 命令失败")?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child
+                    .wait_with_output()
+                    .context("读取 NetworkManager 命令结果失败")
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error).context("查询 NetworkManager 命令状态失败");
+            }
+            Ok(None) => {}
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("等待 NetworkManager 命令超时");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// 会话期间保留原 Wi-Fi 信息；清理临时连接后才释放独占网卡的令牌。
+pub struct P2pNmConnectionGuard {
+    _connection: TemporaryConnection,
+    _session: P2pSessionToken,
+}
+
+struct TemporaryConnection {
+    runner: Arc<dyn Nmcli>,
+    profile: String,
+    iface: String,
+    previous_uuid: Option<String>,
+    activation_attempted: bool,
+}
+
+impl Drop for TemporaryConnection {
+    fn drop(&mut self) {
+        if self.activation_attempted {
+            // --wait 超时只代表客户端停止等待，必须主动取消仍在进行的激活。
+            let _ = self.runner.run(
+                &["--wait", "2", "connection", "down", "id", &self.profile],
+                COMMAND_TIMEOUT,
+            );
+        }
+        let _ = self.runner.run(
+            &["--wait", "2", "connection", "delete", "id", &self.profile],
+            COMMAND_TIMEOUT,
+        );
+        let Some(previous) = self
+            .previous_uuid
+            .as_deref()
+            .filter(|_| self.activation_attempted)
+        else {
+            return;
+        };
+        let already_restored = self
+            .runner
+            .run(
+                &["-g", "GENERAL.CON-UUID", "device", "show", &self.iface],
+                COMMAND_TIMEOUT,
+            )
+            .is_ok_and(|out| {
+                out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == previous
+            });
+        if already_restored {
+            return;
+        }
+        match self.runner.run(
+            &[
+                "--wait",
+                "3",
+                "connection",
+                "up",
+                "uuid",
+                previous,
+                "ifname",
+                &self.iface,
+            ],
+            Duration::from_secs(4),
+        ) {
+            Ok(out) if out.status.success() => {
+                tracing::info!("Restored previous Wi-Fi connection after P2P session")
+            }
+            _ => tracing::warn!("Previous Wi-Fi restoration is not confirmed after P2P session"),
+        }
+    }
+}
+
+fn active_wifi(text: &str) -> Option<(String, String)> {
+    text.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let uuid = fields.next()?;
+        let kind = fields.next()?;
+        let iface = fields.next()?;
+        (!uuid.is_empty() && kind == "802-11-wireless" && !iface.is_empty())
+            .then(|| (uuid.to_owned(), iface.to_owned()))
+    })
+}
+
+fn valid_bssid(value: &str) -> bool {
+    let bytes: Option<Vec<u8>> = value
+        .split(':')
+        .map(|part| {
+            (part.len() == 2)
+                .then(|| u8::from_str_radix(part, 16).ok())
+                .flatten()
+        })
+        .collect();
+    bytes.is_some_and(|bytes| {
+        bytes.len() == 6 && bytes[0] & 1 == 0 && bytes.iter().any(|&byte| byte != 0)
+    })
+}
+
+/// 仅识别明确的 2.4/5 GHz 频道或 MHz 频率；未知值不限制频段，交由驱动发现。
+fn band_and_channel(value: u32) -> Option<(&'static str, u32)> {
+    let channel = match value {
+        2412..=2472 if (value - 2407) % 5 == 0 => (value - 2407) / 5,
+        2484 => 14,
+        5180..=5885 if value % 5 == 0 => (value - 5000) / 5,
+        _ => value,
+    };
+    match channel {
+        1..=14 => Some(("bg", channel)),
+        36..=177 => Some(("a", channel)),
+        _ => None,
+    }
+}
+
+pub(super) fn connect(cfg: &WifiP2pConfig) -> Result<(String, P2pNmConnectionGuard)> {
+    if cfg.ssid.trim().is_empty() {
+        bail!("WifiP2pConfig omitted SSID");
+    }
+    let session = P2pSessionToken::acquire()?;
+    let runner: Arc<dyn Nmcli> = Arc::new(SystemNmcli);
+    // 不读取 NAME 列，避免含冒号的 Wi-Fi 名称破坏字段解析。
+    let active = runner.run(
+        &[
+            "-t",
+            "-f",
+            "UUID,TYPE,DEVICE",
+            "connection",
+            "show",
+            "--active",
+        ],
+        COMMAND_TIMEOUT,
+    )?;
+    if !active.status.success() {
+        bail!("无法读取 NetworkManager 的活动连接");
+    }
+    let previous = active_wifi(&String::from_utf8_lossy(&active.stdout));
+    let iface = previous
+        .as_ref()
+        .map(|(_, iface)| iface.clone())
+        .or_else(|| {
+            std::fs::read_dir("/sys/class/net")
+                .ok()?
+                .flatten()
+                .find_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    (entry.path().join("wireless").is_dir()).then_some(name)
+                })
+        })
+        .context("未找到可用的 Wi-Fi 网卡")?;
+    let previous_uuid = previous.map(|(uuid, _)| uuid);
+    let (ip, connection) = activate(cfg, iface, previous_uuid, runner)?;
+    Ok((
+        ip,
+        P2pNmConnectionGuard {
+            _connection: connection,
+            _session: session,
+        },
+    ))
+}
+
+fn activate(
+    cfg: &WifiP2pConfig,
+    iface: String,
+    previous_uuid: Option<String>,
+    runner: Arc<dyn Nmcli>,
+) -> Result<(String, TemporaryConnection)> {
+    let local_ip = if cfg.local_ip.trim().is_empty() {
+        DEFAULT_P2P_CLIENT_IP.to_string()
+    } else {
+        cfg.local_ip.trim().to_owned()
+    };
+    let address = format!("{local_ip}/24");
+    let mut connection = TemporaryConnection {
+        runner,
+        profile: format!("xiaomi-p2p-gc-{}", uuid::Uuid::new_v4()),
+        iface,
+        previous_uuid,
+        activation_attempted: false,
+    };
+    // NetworkManager 的 hidden 选项允许对已知 SSID 定向探测；不等待扫描缓存更新。
+    // 仅本次临时 profile 保持协商时的 MAC，不修改用户已有的连接配置。
+    let band_channel = band_and_channel(cfg.channel);
+    let channel = band_channel
+        .map(|(_, channel)| channel.to_string())
+        .unwrap_or_default();
+    let mut add = vec![
+        "--wait",
+        "2",
+        "connection",
+        "add",
+        "type",
+        "wifi",
+        "con-name",
+        &connection.profile,
+        "ifname",
+        &connection.iface,
+        "autoconnect",
+        "no",
+        "ssid",
+        cfg.ssid.trim(),
+        "wifi.hidden",
+        "yes",
+        "wifi.cloned-mac-address",
+        "preserve",
+        "wifi-sec.key-mgmt",
+        "wpa-psk",
+        "wifi-sec.psk",
+        cfg.pwd.trim(),
+        "ipv4.method",
+        "manual",
+        "ipv4.addresses",
+        &address,
+        "ipv4.never-default",
+        "yes",
+        "ipv4.route-metric",
+        "50",
+        "ipv6.method",
+        "ignore",
+    ];
+    if valid_bssid(cfg.mac_addr.trim()) {
+        add.extend(["wifi.bssid", cfg.mac_addr.trim()]);
+    }
+    if let Some((band, _)) = band_channel {
+        // 手机已给出 GO 频道，避免首次激活仍遍历所有频段。
+        add.extend(["wifi.band", band, "wifi.channel", &channel]);
+    }
+    let added = connection.runner.run(&add, COMMAND_TIMEOUT)?;
+    if !added.status.success() {
+        bail!(
+            "创建 Wi-Fi Direct 临时连接失败：{}",
+            String::from_utf8_lossy(&added.stderr).trim()
+        );
+    }
+    drop(add);
+    connection.activation_attempted = true;
+    let started = Instant::now();
+    let activated = connection.runner.run(
+        &[
+            "--wait",
+            "18",
+            "connection",
+            "up",
+            "id",
+            &connection.profile,
+            "ifname",
+            &connection.iface,
+        ],
+        JOIN_TIMEOUT,
+    )?;
+    if !activated.status.success() {
+        tracing::warn!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            exit_code = activated.status.code(),
+            "Phone P2P association failed; cancelling this temporary connection"
+        );
+        bail!(
+            "手机 Wi-Fi Direct 关联未完成：{}",
+            String::from_utf8_lossy(&activated.stderr).trim()
+        );
+    }
+    tracing::info!(
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "Associated with phone's Wi-Fi Direct P2P Group Owner"
+    );
+    Ok((local_ip, connection))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::sync::Mutex;
+
+    struct FakeNmcli {
+        calls: Mutex<Vec<Vec<String>>>,
+        activation_succeeds: bool,
+        profile_creation_succeeds: bool,
+        already_restored: bool,
+    }
+
+    impl Nmcli for FakeNmcli {
+        fn run(&self, args: &[&str], _timeout: Duration) -> Result<Output> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(args.iter().map(|s| (*s).to_owned()).collect());
+            let success = if args.contains(&"add") {
+                self.profile_creation_succeeds
+            } else if args.contains(&"up") && args.contains(&"id") {
+                self.activation_succeeds
+            } else {
+                true
+            };
+            Ok(Output {
+                status: std::process::ExitStatus::from_raw(if success { 0 } else { 3 << 8 }),
+                stdout: if self.already_restored {
+                    b"previous-wifi\n".to_vec()
+                } else {
+                    Vec::new()
+                },
+                stderr: Vec::new(),
+            })
+        }
+    }
+
+    fn fake(
+        activation_succeeds: bool,
+        profile_creation_succeeds: bool,
+        already_restored: bool,
+    ) -> Arc<FakeNmcli> {
+        Arc::new(FakeNmcli {
+            calls: Mutex::new(Vec::new()),
+            activation_succeeds,
+            profile_creation_succeeds,
+            already_restored,
+        })
+    }
+
+    fn cfg() -> WifiP2pConfig {
+        WifiP2pConfig {
+            ssid: "DIRECT-example-phone".into(),
+            pwd: "example-passphrase".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn stalled_command_is_terminated_within_its_deadline() {
+        let mut command = Command::new("/bin/sleep");
+        command.arg("5");
+        let started = Instant::now();
+        assert!(run_bounded(command, Duration::from_millis(40)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn failed_activation_is_not_retried_and_is_cancelled_before_wifi_restore() {
+        let runner = fake(false, true, false);
+        assert!(activate(
+            &cfg(),
+            "wlan-test".into(),
+            Some("previous-wifi".into()),
+            runner.clone()
+        )
+        .is_err());
+        let calls = runner.calls.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|args| args.iter().any(|v| v == "up") && args.iter().any(|v| v == "id"))
+                .count(),
+            1
+        );
+        let down = calls
+            .iter()
+            .position(|args| args.iter().any(|v| v == "down"))
+            .unwrap();
+        let delete = calls
+            .iter()
+            .position(|args| args.iter().any(|v| v == "delete"))
+            .unwrap();
+        let restore = calls
+            .iter()
+            .position(|args| args.iter().any(|v| v == "uuid"))
+            .unwrap();
+        assert!(down < delete && delete < restore);
+    }
+
+    #[test]
+    fn successful_join_keeps_network_until_guard_is_dropped_and_preserves_auto_restore() {
+        let runner = fake(true, true, true);
+        let (_, connection) = activate(
+            &cfg(),
+            "wlan-test".into(),
+            Some("previous-wifi".into()),
+            runner.clone(),
+        )
+        .unwrap();
+        assert!(!runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|args| args.iter().any(|v| v == "down")));
+        drop(connection);
+        let calls = runner.calls.lock().unwrap();
+        assert!(calls.iter().any(|args| args.iter().any(|v| v == "delete")));
+        assert!(!calls.iter().any(|args| args.iter().any(|v| v == "uuid")));
+    }
+
+    #[test]
+    fn profile_failure_does_not_disconnect_or_reactivate_users_wifi() {
+        let runner = fake(false, false, false);
+        assert!(activate(
+            &cfg(),
+            "wlan-test".into(),
+            Some("previous-wifi".into()),
+            runner.clone()
+        )
+        .is_err());
+        let calls = runner.calls.lock().unwrap();
+        assert!(!calls
+            .iter()
+            .any(|args| args.iter().any(|v| v == "down" || v == "up")));
+        assert!(calls.iter().any(|args| args.iter().any(|v| v == "delete")));
+    }
+
+    #[test]
+    fn concurrent_profiles_do_not_delete_each_others_connection() {
+        let runner = fake(true, true, true);
+        let (_, first) = activate(&cfg(), "wlan-test".into(), None, runner.clone()).unwrap();
+        let (_, second) = activate(&cfg(), "wlan-test".into(), None, runner.clone()).unwrap();
+        assert_ne!(first.profile, second.profile);
+        let first_profile = first.profile.clone();
+        drop(first);
+        let calls = runner.calls.lock().unwrap();
+        let deleted = calls
+            .iter()
+            .find(|args| args.iter().any(|v| v == "delete"))
+            .unwrap();
+        assert_eq!(deleted.last(), Some(&first_profile));
+        assert!(!deleted.contains(&second.profile));
+    }
+
+    #[test]
+    fn active_wifi_selection_ignores_wired_and_p2p_devices() {
+        assert_eq!(active_wifi("wired:802-3-ethernet:eth-test\np2p:wifi-p2p:p2p-test\nwifi:802-11-wireless:wlan-test\n"),
+            Some(("wifi".into(), "wlan-test".into())));
+        assert!(active_wifi("::\n").is_none());
+    }
+
+    #[test]
+    fn bssid_accepts_only_nonzero_unicast_addresses() {
+        assert!(valid_bssid("02:00:00:00:00:01"));
+        for value in [
+            "",
+            "00:00:00:00:00:00",
+            "FF:FF:FF:FF:FF:FF",
+            "01:00:00:00:00:01",
+            "02:00:00:00:00",
+            "02:00:00:00:00:GG",
+        ] {
+            assert!(!valid_bssid(value));
+        }
+    }
+
+    #[test]
+    fn advertised_channel_and_mhz_frequency_choose_the_same_band() {
+        for (channel, frequency, band) in [
+            (1, 2412, "bg"),
+            (6, 2437, "bg"),
+            (14, 2484, "bg"),
+            (36, 5180, "a"),
+            (149, 5745, "a"),
+            (161, 5805, "a"),
+        ] {
+            assert_eq!(band_and_channel(channel), Some((band, channel)));
+            assert_eq!(band_and_channel(frequency), Some((band, channel)));
+        }
+        for value in [0, 18, 200, 2413, 6000] {
+            assert!(band_and_channel(value).is_none());
+        }
+    }
+}

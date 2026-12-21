@@ -1,0 +1,82 @@
+# 小米互联 (Xiaomi Interconnect) 核心模块技术实现文档集
+
+本文档集系统性记录已在 Linux 与 Windows 平台上完成协议逆向、代码实现并在小米手机/平板（HyperOS 4 / K90 Pro Max 等）上**端到端跑通验证**的核心业务模块。
+
+所有文档均基于当前仓库实际 Rust 源码编写，包含数据流时序、二进制与 Protobuf 报文布局、状态机转换规则、桌面宿主集成机制与调试验证指令。
+
+---
+
+## 模块技术文档索引
+
+| 序号 | 模块文档 | 业务领域 | 核心协议服务 / Topic | 运行状态 |
+| :---: | :--- | :--- | :--- | :---: |
+| **01** | [**跨端剪贴板同步 (`universalClipboard`)**](01_clipboard_sync.md) | 双向文本、富文本 HTML、图片、大文件剪贴板同步与按需拉取（WLAN 与 BLE GATT 长文本均有实测） | `com.milink.service:universalClipboard`<br>MessageCenter 静态 `topic_id = 2` | **✅ 生产可用（BLE 长文本实测范围见模块文档）** |
+| **02** | [**小米互传与隔空投送 (`MiShare`)**](02_mishare_file_transfer.md) | 局域网 KCP / Express TCP / BLE GATT 与可选 Wi-Fi P2P 升级 | `com.xiaomi.mirror:CrossFileShare`<br>`miShareBasic` GATT | **✅ WLAN/Express 可用；Windows P2P 入组待真机验证** |
+| **03** | [**跨端通知流转 (`notifi_trans`)**](03_notification_relay.md) | 手机短信/微信/QQ实时通知转发、AES-256-GCM解密、应用商店高清图标解析 | `com.xiaomi.dist.notification.trans`<br>动态 Topic `notifi_trans`（`topic_id = 0xFE`，名称随帧下发） | **✅ 生产可用** |
+| **04** | [**设备发现、账号身份与安全认证 (`discovery_and_auth`)**](04_discovery_and_auth.md) | mDNS/BLE 广播发现、Passport STS、X.509 证书链与 Type 4 D2D 动态密钥协商 | `_lyra-mdns._udp.local.`<br>`AuthType4` / `AccountPairType4` | **✅ 生产可用** |
+| **05** | [**设备状态感知与双向响铃查找 (`device_status_and_ringfind`)**](05_device_status_and_ringfind.md) | 手机屏幕亮灭感知、网络拓扑/机型渲染图解析、双通道蜂鸣响铃查找（KCP 优先，BLE 回退；Linux/Windows 同实现） | `shared_channel` 业务 `deviceprofile` / `ringfind`<br>（Android 包名 `com.milink.deviceprofile` / `com.miui.circulate.ringfind.sc`） | **✅ 生产可用（Linux）；Windows BLE 通路待真机验证** |
+| **06** | [**妙享投屏与反向控制 (`screen_mirroring`)**](06_screen_mirroring.md) | Lyra `00070727` 广播、`miplayService` 信令、WFD RTSP 1.0 M1–M7、MPEG-2 TS 解复用、反向触控与独立 `wgpu` 硬件渲染窗口 | `com.milink.service:miplayService`<br>`com.xiaomi.mirror:cast` | **⚠️ 协议栈与独立渲染窗已实现；待多机型与主工作台收口** |
+
+---
+
+## 模块间调用拓扑与层次关系
+
+```mermaid
+graph TD
+    UI[桌面前端层: GPUI 原生客户端 / 托盘 / 独立弹窗] --> RP[运行时中枢层: Arc<Runtime> / control_plane / service_threads]
+
+    subgraph 互联业务服务层 [已跑通业务服务]
+        M1[模块 01: 跨端剪贴板 universalClipboard]
+        M2[模块 02: 小米互传 MiShare]
+        M3[模块 03: 跨端通知流转 notifi_trans]
+        M5[模块 05: 设备状态 deviceprofile / 响铃 ringfind]
+        M6[模块 06: 妙享投屏与反向控制 mirror]
+    end
+
+    subgraph 底层连接与安全底座 [协议与连接基础]
+        M4[模块 04: 设备发现 mDNS / 认证 Auth / 证书 Identity]
+        KCP[局域网 WLAN KCP / TCP 引擎]
+        BLE[BlueZ 蓝牙 GATT Client / 广播 Server]
+    end
+
+    RP --> M1
+    RP --> M2
+    RP --> M3
+    RP --> M5
+    RP --> M6
+
+    M1 --> M4
+    M2 --> M4
+    M3 --> M4
+    M5 --> M4
+    M6 --> M4
+
+    M4 --> KCP
+    M4 --> BLE
+```
+
+---
+
+## 相关补充规范
+
+- [《GPUI 桌面端 UI 架构与模态弹窗设计规范》](../ui_architecture_and_modal_invariants.md)：规定了视图状态机、正交路由、导航栈保持与 LIFO 键盘退栈规范。
+- [《GPUI 表单焦点与 Tab 导航》](../gpui_focus_navigation.md)：规定了 `FocusScope`、`with_tab_index` 与 Tab/Shift+Tab 的接入方式。
+- [《小米连续性底层协议逆向记录》](../xiaomi_protocol.md)：底层 Lyra 协议与抓包验证点细节。
+- [《小米连续性线路不变量规范》](../xiaomi_continuity_wire_invariants.md)：字节级不变量与反回归约束。
+- [《进程内服务 API 契约》](../service_api.md)：版式化 JSON 请求/响应信封（`{"version":1,"method":...,"params":...}`）的方法与字段说明。
+- [《蓝牙能力抽象与平台适配设计（提案）》](../bluetooth_capability_abstraction.md)：BLE 角色拆分与 Linux/Windows 映射；Windows 的 WinRT adapter/central/peripheral 已落地，P1 角色化收口仍是提案。
+- [《Windows Wi-Fi Direct（P2P）实施方案》](../windows_wifi_direct_implementation_plan.md)：用 WLAN API 以 legacy 客户端加入手机 GO，替代当前“声明支持却只能回退 WLAN”的路径。
+
+---
+
+## 平台差异
+
+| 能力 | Linux | Windows |
+| :--- | :---: | :---: |
+| WLAN KCP 剪贴板 / MiShare / 响铃 | ✅ | ✅ |
+| BLE 广播扫描与广播注册 | ✅ (`bluer`) | ✅ (WinRT) |
+| BLE GATT 剪贴板 | ⚠️ 短文本可（广播 A2 内联）；长文本未在 Linux 实测 | ✅ 短文本内联；K60 Pro 已通过 GATT 接收 20,812 字节，并在手机 Wi-Fi 关闭时验证 161 字节（2026-11）；其他机型待验证 |
+| BLE GATT MiShare 代理 | ✅ | ❌ 回退 LAN / P2P |
+| BLE GATT 响铃查找 (`ringfind`) | ✅（shared_channel 握手 + D2D 加密） | ❌ 仅 WLAN KCP |
+| mDNS 局域网发现 | ✅ | ✅ |
+| Wi-Fi P2P 直连升级 | ✅（NetworkManager / `nmcli`） | ⚠️ WLAN API 后端已实现；手机 GO 入组成功路径待验证 |

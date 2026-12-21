@@ -1,0 +1,141 @@
+[package]
+name = "xiaomi_interconnect"
+version = "0.1.10"
+edition = "2021"
+description = "Xiaomi Interconnect (Continuity & MiShare) native runtime and GPUI desktop client for Linux and Windows"
+
+
+[dependencies]
+# 异步运行时与任务调度
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }  # Tokio 异步运行时
+
+# 图片解码/编码：剪贴板图片、应用图标、机型渲染图
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff"] }
+
+# 网络发现 (mDNS)
+mdns-sd = "0.21"  # Lyra mDNS 服务发现与广告
+
+# 数据库
+rusqlite = { version = "0.41", features = ["bundled"] }  # SQLite 历史与状态持久化
+
+# 加密
+aes-gcm = "0.11"  # 标准 AES-GCM（D2D/通道/通知）
+# 手工 GCM (小米封套用 2 字节 IV + 4 字节截断 tag, aes-gcm 高层 API 不支持)
+aes = "0.9"  # AES 块加密；小米 2 字节 IV GCM 与 MiPush CBC
+ctr = "0.10"  # AES-CTR；MiShare BLE P2P 信息加密
+x25519-dalek = { version = "3", features = ["static_secrets"] }  # legacy X25519 剪贴板密钥
+p256 = { version = "0.14", features = ["ecdh"] }  # P-256 ECDH/ECDSA；证书与握手
+rand = "0.10"  # CSPRNG；nonce/密钥生成
+sha2 = "0.11"  # SHA-256；哈希、证书与 HKDF
+hmac = "0.13"  # HMAC-SHA256；HKDF
+base64 = "0.23"  # 小米协议字段 Base64
+sha1 = "0.11"  # SHA-1；Passport 签名与账号哈希
+urlencoding = "2"  # URI/表单百分号编码
+
+# 序列化
+serde = { version = "1", features = ["derive"] }  # 结构体序列化
+serde_json = "1"  # JSON 配置与云 API
+
+# 工具
+uuid = { version = "1", features = ["v4"] }  # 设备/临时文件 ID
+chrono = { version = "0.4", features = ["serde"] }  # 时间戳与本地时间格式化
+anyhow = "1"  # 错误上下文
+hex = "0.4"  # 十六进制字段与哈希
+directories = "6"  # 跨平台下载目录解析
+tracing = "0.1"  # 结构化日志
+
+# HTTP 客户端 (小米云 API)
+reqwest = { version = "0.13", features = ["json", "query", "form", "http2", "rustls-no-provider"], default-features = false }  # 小米云 API / MiPush HTTPS
+# reqwest 0.13 默认使用 aws-lc-rs（需要 cmake/nasm）；这里固定用 ring provider。
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }  # rustls ring 加密后端
+
+# Protobuf 序列化
+prost = "0.14"  # 小米协议 Protobuf 编解码
+
+# 解压 MiPush 云推送载荷（gzip/zlib）
+flate2 = "1"  # gzip/zlib 解压
+
+# 底层 socket 控制 (组播接口绑定, 绕过 TUN 代理)
+socket2 = "0.6"  # UDP SO_REUSEADDR / 组播 socket 控制
+kcp = "0.6.0"  # KCP 可靠传输
+# Enumerate active LAN interfaces without relying on a public-route probe.
+tokio-stream = "0.1.19"  # StreamExt；BlueZ/mDNS 流适配
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }  # 日志输出与 RUST_LOG 过滤
+# 跨平台系统托盘与系统通知
+notify-rust = "4.11"  # 桌面通知
+if-addrs = "0.15"  # 网卡枚举
+auto-launch = "0.6"  # 开机自启
+unicode-segmentation = "1.11"  # 字素分割（密码掩码与光标）
+
+# 编译期把 assets/images 嵌入二进制；debug-embed 保证 debug 构建也不依赖外部图片
+rust-embed = { version = "8.13", features = ["debug-embed"] }
+
+# GPUI 界面栈。`gpui_platform` 只声明一次：它的特性只是向目标平台专属的子 crate 转发
+# （x11/wayland → gpui_linux，font-kit/runtime_shaders → gpui_macos/ios），
+# 未参与当前目标平台的转发是空操作，所以两个平台可以共用同一份声明。
+gpui = { package = "gpui-pre", version = "=0.3.11" }  # GPUI 桌面 UI 框架
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.11", features = ["font-kit", "runtime_shaders", "x11", "wayland"] }  # 平台后端与字体/着色器特性
+raw-window-handle = "0.6"  # 独立投屏窗口原生句柄桥接
+bytemuck = { version = "1", features = ["derive"] }  # wgpu uniform / vertex 零拷贝转换
+pollster = "0.4"  # wgpu 异步初始化同步等待
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5.19"  # 保持桌面通知的会话连接，避免发送后立即断开导致通知消失
+# BlueZ D-Bus 蓝牙栈（Windows 由 WinRT 实现替代）
+bluer = { version = "0.17.4", features = ["bluetoothd"] }  # BlueZ BLE 扫描/广播/GATT
+libc = "0.2"  # Linux getifaddrs / mallopt / uinput / ioctl
+tray-icon = { version = "0.26", default-features = false, features = ["ksni"] }
+wgpu = { version = "30.0.1", default-features = false, features = ["std", "metal", "gles", "vulkan", "wgsl", "webgpu"] }
+arboard = { version = "3", features = ["wayland-data-control"] }
+x11rb = { version = "0.13", features = ["xfixes"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+libc = "0.2"
+tray-icon = "0.26"
+wgpu = "30.0.1"
+arboard = "3"
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winresource = "0.1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# WinRT BLE（扫描、广播、GATT）与 Win32 单实例/窗口 API
+windows = { version = "0.62", features = [
+    "Devices_Bluetooth",
+    "Devices_Enumeration",
+    "Devices_Bluetooth_Advertisement",
+    "Devices_Bluetooth_GenericAttributeProfile",
+    "Devices_Radios",
+    "Devices_WiFiDirect",
+    "Foundation",
+    "Foundation_Collections",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_UI_Shell",
+] }
+
+[dev-dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.11", features = ["test-support"] }
+
+# gpui-pre-windows 交叉编译补丁：让 gpui-pre-windows 的 build.rs 在非 Windows
+# 宿主机（如 Linux + cargo-xwin）上 include 预生成的着色器常量文件
+# （src/shaders_bytes.generated.rs，由 scripts/gen_gpui_shaders.sh 通过
+# Wine 包装的 fxc.exe 生成），原生 Windows 构建行为不变。
+[patch.crates-io]
+gpui-pre-windows = { path = "gpui_windows_patch" }

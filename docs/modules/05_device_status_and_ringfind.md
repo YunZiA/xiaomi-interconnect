@@ -1,0 +1,176 @@
+# 模块 05：设备状态感知与双向响铃查找 (`device_status_and_ringfind`)
+
+> 文档状态：Linux 双向响铃已跑通；Windows BLE 已收到手机 RingFind 回复；KCP 实际链路仍需设备端验证。
+> 核心协议服务：`shared_channel` 业务 `deviceprofile` / `ringfind`（Android 侧包名 `com.milink.deviceprofile` / `com.miui.circulate.ringfind.sc`）
+> 涉及关键源码：
+> - `src/services/deviceprofile/mod.rs`：`deviceprofile` 请求/响应包编解码与 `RemoteDeviceInfo` 缓存
+> - `src/services/ringfind/packet.rs`：RingFind 信令编解码（Direction / Method / State）
+> - `src/services/ringfind/service.rs`：本地响铃状态机与音频播放（`DEFAULT_RING_TIMEOUT_MS = 30_000`）
+> - `src/services/shared_channel/protocol.rs`：`caller_id` 前缀与响应 caller 映射
+> - `src/bluetooth/gatt_client/ringfind_gatt.rs`：BLE GATT 通道响铃指令下发
+> - `src/runtime/sync/ringfind.rs`：KCP 优先 + BLE 兜底的响铃调度器
+> - `src/host/device_image_cache.rs`：小米机型编码匹配、官方高清渲染图异步下载与本地缓存
+> - `src/gpui_app/views/device_detail.rs` / `views/interconnect.rs`：设备卡片详情与「响铃查找 / 停止响铃」交互
+
+---
+
+## 1. 业务全景与能力概述
+
+本模块承担小米互联网络中的**硬件上下文感知**与**跨端交互查找**双重职责：
+
+1. **设备状态感知**：
+   - 屏幕亮灭状态：来自 NetBus `ChangeNotify` 的 `ScreenState` 变体与同步帧，**不是** `deviceprofile`；
+   - 电量与充电状态：来自 `deviceprofile` 响应帧（仅响应态）；
+   - Wi-Fi SSID、局域网 IP、连接媒介与设备拓扑：来自同步帧中的设备信息与本地元数据。
+2. **机型形象渲染 (`device_image_cache`)**：识别小米/红米机型代码（如 `corot`、`manet`、`houji`），异步拉取官方渲染图。
+3. **双向响铃查找 (`ringfind`)**：
+   - **电脑查找手机**：在电脑点击「响铃查找」，手机无视静音模式以最大音量循环播放预警音并震动；
+   - **手机查找电脑**：手机端发起反向查找时，桌面端播放提醒音频并弹出通知。
+
+---
+
+## 2. 设备状态感知 (`deviceprofile`)
+
+`deviceprofile` 是 `shared_channel`（`ServerChannelOptions(48)`）上的一个业务，服务类型
+`DEVICE_INFO_SERVICE_TYPE = 128`（`serviceType & 0x80` 为真时响应才携带电量字节）。
+
+### 2.1 协议数据帧格式
+
+```text
+请求： [0x00, serviceType]
+响应： [0x01, serviceType, battery, chargingState]        // 4 字节形态
+响应： [0x01, serviceType, battery, chargingState, 0,0,0,0,0,0]  // 10 字节零填充形态（Android 侧）
+```
+
+- **Byte 0: Command**：`0x00`（`CMD_REQUEST`）/ `0x01`（`CMD_RESPONSE`）；
+- **Byte 1: ServiceType**：`0x80`（`DEVICE_INFO_SERVICE_TYPE`，`u8`）；
+- **Byte 2: Battery**：电量百分比（`0..=100`）；
+- **Byte 3: ChargingState**：`0` 放电 / 非 `0` 充电。
+
+**帧内没有屏幕状态字节。** 早期文档把屏幕状态画在这个帧里是错的：码流里第 5 字节起只是零填充/保留扩展。
+
+`RemoteDeviceInfo{dev_id, battery, charging_state, update_time}` 按对端缓存；`InitialSync`
+会阻塞调用方直到首次同步完成或超时。
+
+### 2.2 屏幕状态、网络拓扑与电量来源
+
+| 展示项 | 真实来源 |
+| --- | --- |
+| 屏幕亮/灭 | NetBus `ChangeNotify` 的 `ScreenState` 变体与同步帧 screen state |
+| 设备名/在线服务 | `ChangeNotify`（设备名变更、`onServiceOnline`） |
+| Wi-Fi SSID / 局域网 IP / 拓扑 | 同步帧中的设备信息与本地 `networking` 元数据 |
+| 电量、充电状态 | `deviceprofile` 响应帧 |
+
+桌面端**不**安装 battery provider，也**不**发送 `build_device_info_request`，因此远端电量是
+纯响应态数据：只有手机主动推送/应答后界面才有值，桌面端不会主动查询。
+
+UI 联动：亮屏展示绿色呼吸圆点 `● 屏幕已点亮`，息屏展示灰色圆点 `已息屏`。
+
+---
+
+## 3. 双向响铃查找协议规范 (`ringfind`)
+
+### 3.1 信令帧格式 (`packet.rs`)
+
+```text
+ 0                   1                   2 ...
+ 0 1 2 3 4 5 6 7 8 9
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+--...
+| Direction (0/1)|  Method (1..=4)| Payload ...
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+--...
+```
+
+- **Byte 0: Direction**：`0`（`REQUEST`）/ `1`（`RESPONSE`）；
+- **Byte 1: Method**：`1`（`START_RING`）、`2`（`STOP_RING`）、`3`（`GET_STATUS`）、`4`（`STOP_SERVICE`）；
+- **Payload**：
+  - 请求时：UTF-8 字符串 `"user_name/device_name/timestamp"`（`StopRing` 只带 `timestamp`）；
+- 响应状态码（大端最小长度整数）：`0 OK` / `100 RINGING` / `101 IDLE` / `200 ERROR` / `201 NOT_SUPPORT` / `300 RING_INTERRUPT` / `301 LOSS_AUDIO_FOCUS` / `302 RING_TIMEOUT` / `303 STOP_RING_BY_USER`。`304` 是停止请求处理器的内部哨兵，不是普通状态。
+
+### 3.2 `shared_channel` 封装
+
+发往 `shared_channel` 的业务载荷前有一个 1 字节 `caller_id`
+（`CALLER_RINGFIND = 3`，响应 `CALLER_RINGFIND_RESPONSE = 6`），由
+`shared_channel::protocol::wrap_caller_payload` 添加；对端 `SharedChannelImpl.resolvePacket`
+读取后剥离。
+
+---
+
+## 4. 传输路径与执行时序
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as PC 客户端 (GPUI)
+    participant Core as 响铃中枢 (sync/ringfind.rs)
+    participant KCP as 局域网 KCP 通道
+    participant GATT as BLE GATT 通道
+    participant Phone as 小米手机 (HyperOS)
+
+    UI->>Core: 点击「响铃查找」或「停止响铃」
+    alt 目标设备有活动 KCP 路由且命令已排队
+        Core->>KCP: 命令总线 XiaomiClipboardCommand::RingFind
+        KCP->>Phone: shared_channel + caller 3 + RingFind 业务帧
+    else KCP 路由或命令总线不可用
+        Core->>GATT: 0xFCC0 连接 + shared_channel 握手 + D2D 加密写入
+        GATT->>Phone: 同一 caller 3 + RingFind 业务帧
+    end
+    Phone->>Phone: 处理响铃/停止请求
+    Phone-->>Core: caller 6 + [direction=1, method, status]
+    Core-->>UI: 同步响铃状态；错误/终止状态显示 toast
+
+    opt 本地响铃 30 秒超时
+        Core->>Core: stop_for_timeout() 复位本地状态
+    end
+```
+
+### 4.1 通道选择规则
+
+1. **KCP 优先**：仅当目标设备在 `connected_xiaomi_devices` 中、入站服务运行且命令成功排队时使用 KCP。
+2. **BLE 兜底适用于 start 与 stop**：KCP 路由/命令总线不可用时，通过 BLE GATT 下发相同的业务帧；日志为 `Starting BLE GATT RingFind command`。
+3. **无 P2P 分支**：响铃的 GATT 路径不做 Wi-Fi P2P 升级；P2P 升级只属于 MiShare 的 GATT 路径（见模块 02）。
+
+### 4.2 手机响应与 UI 复位
+
+- `100`/`101` 更新响铃状态；`200`、`201`、`300`–`303` 清除活动状态并显示明确 toast。`304` 作为停止服务哨兵处理。
+- 本地 30 秒超时仍用于复位桌面 UI；它不会额外向手机发送 STOP 命令。
+
+### 4.3 BLE 细节
+
+- GATT 服务 `0xFCC0`，写入特征 `00000001-09da-4bed-9652-f507366fcfc5`，通知特征
+  `00000002-09da-4bed-9652-f507366fcfc5`（另有 primary `...0007...` / notify `...0009...`）。
+- 必须先完成 `shared_channel` 握手（`com.xiaomi.continuity.messagecenter` 的 device-info 交换），
+  再用 D2D 密钥加密业务帧，并带上 1 字节 caller 前缀。
+- BLE GATT 响铃在 Linux 与 Windows 上共用同一份协议实现（`gatt_client/ringfind_gatt.rs`），
+  平台差异只在连接与写入（`gatt_client/linux_backend.rs` / `winrt_backend.rs`）。
+  Windows 的前置条件是手机可被 WinRT 连接并成功订阅通知。若预先没有可用 KCP 路由，会尝试 BLE；BLE 失败不会再反向重试 KCP。
+
+- BLE 响铃回复现在按 caller 6 和 RingFind 包结构解析；IDLE、304 哨兵和已知终止/错误状态会结束 GATT 会话。
+- GATT notify 的通用四字节前缀回退规则仍未由原始 notify 抓包确认，不能视为已证实的协议格式。
+
+---
+
+## 5. 服务命名对照
+
+| 层次 | 名称 |
+| --- | --- |
+| `shared_channel` 业务名（线协议） | `deviceprofile`、`ringfind`（及 `headset`、`open_note`、`open_camera_sharing` 等） |
+| `caller_id` | `2` deviceprofile / `3` ringfind / `5` deviceprofileResponse / `6` ringfindResponse |
+| Android 包名（仅作来源说明） | `com.milink.deviceprofile`、`com.miui.circulate.ringfind.sc` |
+
+---
+
+## 6. 调试与验证方法
+
+当前仓库只有一个 bin target，没有 `tests/`、`[lib]` 与 `[[test]]`，不存在可运行的
+`cargo test --test ...` 目标。
+
+```bash
+RUST_LOG=info,xiaomi_interconnect::runtime::sync::ringfind=debug,xiaomi_interconnect::continuity=debug \
+  ./target/release/xiaomi_interconnect
+```
+
+1. 点亮/熄灭手机屏幕：观察 `Peer screen state updated via ChangeNotify`，`screen_state=` 随手机变化。
+2. 在设备详情页点击「响铃查找」：观察 `Routed RingFind command over active WLAN KCP session`
+   （有 KCP 会话）或 `Starting BLE GATT RingFind command`（回退 BLE）。
+3. 点击「停止响铃」：观察本地 `stop_ring` 后 UI 立即复位；不依赖手机返回码。
+4. 等待 30 秒不操作：`stop_for_timeout` 自动复位 UI 并停止本地播放。

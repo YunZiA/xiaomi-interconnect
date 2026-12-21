@@ -1,0 +1,170 @@
+use gpui::{
+    Div, ElementId, Hsla, InteractiveElement, ParentElement, SharedString, Stateful, Styled, div,
+    prelude::*, px, svg,
+};
+
+use super::tokens::{accent_tint_bg, subtle_button_bg, subtle_button_hover_bg};
+use crate::gpui_app::theme::ThemePalette;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonVariant {
+    /// 实心澎湃蓝（`#3478F6`），白色文字
+    Primary,
+    /// 浅蓝底色（`palette.accent_bg`），蓝色文字，悬停转为实心蓝
+    AccentTint,
+    /// 柔和中性按钮（`palette.subtle_btn_bg`），次级文字色
+    Subtle,
+    /// 无底色幽灵按钮，悬停浮现柔和中性底色
+    Ghost,
+    /// 危险操作浅红按钮（`palette.danger_bg` / `palette.danger`）
+    DangerTint,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonSize {
+    /// 紧凑顶栏/内联按钮（`h: 28px`, `px: 12px`, `text: 12px`, `rounded: 7px`）
+    Sm,
+    /// 标准行内/卡片按钮（`h: 30px`, `px: 12px`, `text: 12px`, `rounded: 7px`）
+    Md,
+    /// 卡片主行动按钮（`h: 32px`, `px: 16px`, `text: 12.5px`, `rounded: 8px`）
+    Lg,
+    /// 全宽表单提交按钮（`h: 40px`, `px: 20px`, `text: 14.5px`, `rounded: 8px`）
+    Xl,
+}
+
+/// 单行交互按钮（`Stateful<Div>`），固定 `.flex_shrink_0()` 与 `.whitespace_nowrap()` 防止中文折行。
+pub fn ui_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    variant: ButtonVariant,
+    size: ButtonSize,
+    palette: ThemePalette,
+) -> Stateful<Div> {
+    let (h_px, px_val, radius_px, font_px, weight) = match size {
+        ButtonSize::Sm => (28.0, 12.0, 7.0, 12.0, gpui::FontWeight::MEDIUM),
+        ButtonSize::Md => (30.0, 12.0, 7.0, 12.0, gpui::FontWeight::MEDIUM),
+        ButtonSize::Lg => (32.0, 16.0, 8.0, 12.5, gpui::FontWeight::MEDIUM),
+        ButtonSize::Xl => (40.0, 20.0, 8.0, 14.5, gpui::FontWeight::BOLD),
+    };
+
+    let (bg_col, fg_col): (gpui::Hsla, gpui::Hsla) = match variant {
+        ButtonVariant::Primary => (palette.accent_solid, gpui::white().into()),
+        ButtonVariant::AccentTint => (accent_tint_bg(palette), palette.accent),
+        ButtonVariant::Subtle => (subtle_button_bg(palette), palette.text_secondary),
+        ButtonVariant::Ghost => (gpui::transparent_black(), palette.text_secondary),
+        ButtonVariant::DangerTint => (palette.danger_bg, palette.danger),
+    };
+
+    let subtle_hover = subtle_button_hover_bg(palette);
+
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .h(px(h_px))
+        .px(px(px_val))
+        .rounded(px(radius_px))
+        .bg(bg_col)
+        .cursor_pointer()
+        .hover(move |s| match variant {
+            ButtonVariant::Primary => s.bg(palette.accent_hover),
+            ButtonVariant::AccentTint => s.bg(palette.accent_solid).text_color(gpui::white()),
+            ButtonVariant::Subtle | ButtonVariant::Ghost => s.bg(subtle_hover),
+            ButtonVariant::DangerTint => s.opacity(0.88),
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(font_px))
+        .font_weight(weight)
+        .text_color(fg_col)
+        .child(label.into())
+}
+
+/// 「详情」图标按钮：24×24 圆角热区内的清晰 `icons/info.svg` 矢量图标，悬停出现底色。
+///
+/// 剪贴板行与设备卡片的详情入口共用这一份实现，避免样式漂移。
+pub fn ui_detail_icon_button(id: impl Into<ElementId>, palette: ThemePalette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(24.0))
+        .h(px(24.0))
+        .flex_shrink_0()
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(palette.subtle_btn_hover))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            svg()
+                .path("icons/info.svg")
+                .size(px(15.0))
+                .text_color(palette.text_muted),
+        )
+}
+
+/// 28×28 的图标按钮：图标由 `text_color` 着色，悬停出现底色。
+///
+/// 用于列表行或顶栏内的轻量操作（刷新 / 取消 / 删除），与文字按钮同高，不挤占行内空间。
+pub fn ui_icon_button(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    tint: Hsla,
+    palette: ThemePalette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .w(px(28.0))
+        .h(px(28.0))
+        .rounded(px(8.0))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(move |s| s.bg(subtle_button_hover_bg(palette)))
+        .child(svg().path(icon).size(px(16.0)).text_color(tint))
+}
+
+/// 用于整卡可点击容器内部的静态按钮视觉标签。
+pub fn ui_button_label(
+    label: impl Into<SharedString>,
+    variant: ButtonVariant,
+    size: ButtonSize,
+    hover_fill_accent: bool,
+    palette: ThemePalette,
+) -> Div {
+    let (h_px, px_val, radius_px, font_px, weight) = match size {
+        ButtonSize::Sm => (28.0, 12.0, 7.0, 12.0, gpui::FontWeight::MEDIUM),
+        ButtonSize::Md => (30.0, 12.0, 7.0, 12.0, gpui::FontWeight::MEDIUM),
+        ButtonSize::Lg => (32.0, 16.0, 8.0, 12.5, gpui::FontWeight::MEDIUM),
+        ButtonSize::Xl => (40.0, 20.0, 8.0, 14.5, gpui::FontWeight::BOLD),
+    };
+
+    let (bg_col, fg_col): (gpui::Hsla, gpui::Hsla) = match variant {
+        ButtonVariant::Primary => (palette.accent_solid, gpui::white().into()),
+        ButtonVariant::AccentTint => (accent_tint_bg(palette), palette.accent),
+        ButtonVariant::Subtle => (subtle_button_bg(palette), palette.text_secondary),
+        ButtonVariant::Ghost => (gpui::transparent_black(), palette.text_secondary),
+        ButtonVariant::DangerTint => (palette.danger_bg, palette.danger),
+    };
+
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .h(px(h_px))
+        .px(px(px_val))
+        .rounded(px(radius_px))
+        .bg(bg_col)
+        .when(hover_fill_accent, |b| {
+            b.hover(move |s| s.bg(palette.accent_solid).text_color(gpui::white()))
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(font_px))
+        .font_weight(weight)
+        .text_color(fg_col)
+        .child(label.into())
+}

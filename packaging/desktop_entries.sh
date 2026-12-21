@@ -27,15 +27,18 @@ desktop_exec() {
 }
 
 render_desktop_entry() {
-  local template=$1 executable=$2 icon=$3 line
-  local mishare_exec=${4:-}
-  if [[ -z "$mishare_exec" ]]; then
-    mishare_exec=$executable
-  fi
+  local template=$1 executable=$2 icon=$3 args=${4:-} line
   while IFS= read -r line || [[ -n "$line" ]]; do
+    # Tolerate templates checked out with CRLF (Windows / core.autocrlf).
+    line=${line%$'\r'}
     case "$line" in
-      'Exec=@EXEC@') printf 'Exec=%s\n' "$(desktop_exec "$executable")" ;;
-      'Exec=@MISHARE_EXEC@ %U') printf 'Exec=%s %%U\n' "$(desktop_exec "$mishare_exec")" ;;
+      'Exec=@EXEC@')
+        if [[ -n "$args" ]]; then
+          printf 'Exec=%s %s\n' "$(desktop_exec "$executable")" "$args"
+        else
+          printf 'Exec=%s\n' "$(desktop_exec "$executable")"
+        fi
+        ;;
       'Icon=@ICON@') printf 'Icon=%s\n' "$(desktop_value "$icon")" ;;
       *) printf '%s\n' "$line" ;;
     esac

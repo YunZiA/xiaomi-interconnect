@@ -1,0 +1,7 @@
+# Keep portable text portable: shell/desktop templates must be LF even on a
+# Windows checkout, PowerShell scripts must stay CRLF for Windows PowerShell 5.1.
+* text=auto
+*.sh text eol=lf
+*.in text eol=lf
+Makefile text eol=lf
+*.ps1 text eol=crlf

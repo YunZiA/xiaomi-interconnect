@@ -1,0 +1,390 @@
+//! 本地配置与小米账号凭据控制平面 API。
+
+use crate::continuity::identity::account::ServiceToken;
+use crate::runtime::sync_state::XIAOMI_ACCOUNT_SID;
+use crate::runtime::Runtime;
+use crate::service_api::failure as service_api_failure;
+use crate::service_api::success as service_api_success;
+use crate::service_api::Request as ServiceApiRequest;
+use crate::service_api::Response as ServiceApiResponse;
+use std::sync::Arc;
+
+impl Runtime {
+    pub(super) fn handle_config_account_method(
+        self: &Arc<Self>,
+        request: &ServiceApiRequest,
+    ) -> Option<ServiceApiResponse> {
+        let response = match request.method.as_str() {
+            "config.device_name.set" => {
+                let Some(device_name) = request
+                    .params
+                    .get("device_name")
+                    .and_then(serde_json::Value::as_str)
+                else {
+                    return Some(service_api_failure(
+                        "invalid_params",
+                        "Device name is required",
+                    ));
+                };
+                if let Err(error) =
+                    crate::host::config::AppConfig::validate_device_name(device_name)
+                {
+                    return Some(service_api_failure("invalid_device_name", error.to_string()));
+                }
+                match self.set_device_name(device_name) {
+                    Ok(()) => service_api_success(serde_json::json!({
+                        "device_name": self.device_name(),
+                    })),
+                    Err(error) => {
+                        self.set_last_error(format!("Save device name failed: {error}"));
+                        self.daemon_failure(
+                            "settings_save_failed",
+                            "Unable to save local device name",
+                        )
+                    }
+                }
+            }
+            "config.notifications.get" => service_api_success(serde_json::json!({
+                "enabled": self.notifications_enabled(),
+            })),
+            "config.notifications.set" => {
+                let Some(enabled) = request
+                    .params
+                    .get("enabled")
+                    .and_then(serde_json::Value::as_bool)
+                else {
+                    return Some(service_api_failure(
+                        "invalid_params",
+                        "Notification enabled state is required",
+                    ));
+                };
+                match self.set_notifications_enabled(enabled) {
+                    Ok(()) => service_api_success(serde_json::json!({"enabled": enabled})),
+                    Err(error) => {
+                        self.set_last_error(format!("Save notifications setting failed: {error}"));
+                        self.daemon_failure(
+                            "settings_save_failed",
+                            "Unable to save notification setting",
+                        )
+                    }
+                }
+            }
+            "config.cross_device_flow.get" => service_api_success(serde_json::json!({
+                "enabled": self.cross_device_flow_enabled(),
+            })),
+            "config.cross_device_flow.set" => {
+                let Some(enabled) = request
+                    .params
+                    .get("enabled")
+                    .and_then(serde_json::Value::as_bool)
+                else {
+                    return Some(service_api_failure(
+                        "invalid_params",
+                        "cross_device_flow enabled state is required",
+                    ));
+                };
+                match self.set_cross_device_flow_enabled(enabled) {
+                    Ok(()) => service_api_success(serde_json::json!({ "enabled": enabled })),
+                    Err(error) => {
+                        self.set_last_error(format!(
+                            "Save cross_device_flow setting failed: {error}"
+                        ));
+                        self.daemon_failure(
+                            "settings_save_failed",
+                            "Unable to save cross-device flow setting",
+                        )
+                    }
+                }
+            }
+            "config.notification_relay.get" => service_api_success(serde_json::json!({
+                "enabled": self.notification_relay_enabled(),
+            })),
+            "config.notification_relay.set" => {
+                let Some(enabled) = request
+                    .params
+                    .get("enabled")
+                    .and_then(serde_json::Value::as_bool)
+                else {
+                    return Some(service_api_failure(
+                        "invalid_params",
+                        "notification_relay enabled state is required",
+                    ));
+                };
+                match self.set_notification_relay_enabled(enabled) {
+                    Ok(()) => service_api_success(serde_json::json!({ "enabled": enabled })),
+                    Err(error) => {
+                        self.set_last_error(format!(
+                            "Save notification_relay setting failed: {error}"
+                        ));
+                        self.daemon_failure(
+                            "settings_save_failed",
+                            "Unable to save notification relay setting",
+                        )
+                    }
+                }
+            }
+            "config.mirror_relay.get" => service_api_success(serde_json::json!({
+                "enabled": self.mirror_relay_enabled(),
+            })),
+            "config.mirror_relay.set" => {
+                let Some(enabled) = request
+                    .params
+                    .get("enabled")
+                    .and_then(serde_json::Value::as_bool)
+                else {
+                    return Some(service_api_failure(
+                        "invalid_params",
+                        "mirror_relay enabled state is required",
+                    ));
+                };
+                match self.set_mirror_relay_enabled(enabled) {
+                    Ok(()) => service_api_success(serde_json::json!({ "enabled": enabled })),
+                    Err(error) => {
+                        self.set_last_error(format!(
+                            "Save mirror_relay setting failed: {error}"
+                        ));
+                        self.daemon_failure(
+                            "settings_save_failed",
+                            "Unable to save mirror relay setting",
+                        )
+                    }
+                }
+            }
+            "config.spoof_as_pad.set" => {
+                let Some(enabled) = request
+                    .params
+                    .get("enabled")
+                    .and_then(serde_json::Value::as_bool)
+                else {
+                    return Some(service_api_failure(
+                        "invalid_params",
+                        "spoof_as_pad enabled state is required",
+                    ));
+                };
+                match self.set_spoof_as_pad(enabled) {
+                    Ok(()) => service_api_success(serde_json::json!({"spoof_as_pad": enabled})),
+                    Err(error) => {
+                        self.set_last_error(format!("Save spoof_as_pad failed: {error}"));
+                        self.daemon_failure("settings_save_failed", "Unable to save spoof_as_pad")
+                    }
+                }
+            }
+            "config.tray_flash.get" => service_api_success(serde_json::json!({
+                "enabled": self.tray_flash_enabled(),
+            })),
+            "config.tray_flash.set" => {
+                let Some(enabled) = request
+                    .params
+                    .get("enabled")
+                    .and_then(serde_json::Value::as_bool)
+                else {
+                    return Some(service_api_failure(
+                        "invalid_params",
+                        "Tray flash enabled state is required",
+                    ));
+                };
+                match self.set_tray_flash_enabled(enabled) {
+                    Ok(()) => service_api_success(serde_json::json!({"enabled": enabled})),
+                    Err(error) => {
+                        self.set_last_error(format!("Save tray flash setting failed: {error}"));
+                        self.daemon_failure(
+                            "settings_save_failed",
+                            "Unable to save tray flash setting",
+                        )
+                    }
+                }
+            }
+            "account.load" => match self.load_credential() {
+                1 => service_api_success(serde_json::json!({"logged_in": true})),
+                0 => service_api_success(serde_json::json!({"logged_in": false})),
+                _ => self.daemon_failure("credential_load_failed", "无法读取系统密钥环"),
+            },
+            "account.logged_in" => service_api_success(serde_json::json!({
+                "logged_in": self.is_logged_in() == 1,
+            })),
+            "account.logout" => {
+                if self.logout() == 0 {
+                    service_api_success(serde_json::json!({"accepted": true}))
+                } else {
+                    self.daemon_failure(
+                        "logout_failed",
+                        "Unable to clear Xiaomi account credentials",
+                    )
+                }
+            }
+            "account.store" => {
+                let Some(user_id) = request
+                    .params
+                    .get("user_id")
+                    .and_then(serde_json::Value::as_str)
+                else {
+                    return Some(service_api_failure(
+                        "invalid_params",
+                        "Xiaomi user id is required",
+                    ));
+                };
+                let Some(service_token) = request
+                    .params
+                    .get("service_token")
+                    .and_then(serde_json::Value::as_str)
+                else {
+                    return Some(service_api_failure(
+                        "invalid_params",
+                        "Xiaomi service token is required",
+                    ));
+                };
+                let c_user_id = request
+                    .params
+                    .get("c_user_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let ssecurity = request
+                    .params
+                    .get("ssecurity")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let pass_token = request
+                    .params
+                    .get("pass_token")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned);
+                let token = ServiceToken {
+                    sid: XIAOMI_ACCOUNT_SID.into(),
+                    service_token: service_token.to_owned(),
+                    user_id: user_id.to_owned(),
+                    c_user_id: c_user_id.to_owned(),
+                    ssecurity: ssecurity.to_owned(),
+                    pass_token,
+                    user_name: Some(user_id.to_owned()),
+                };
+                match self.install_credential(token, true) {
+                    Ok(()) => service_api_success(serde_json::json!({"accepted": true})),
+                    Err(error) => {
+                        self.set_last_error(format!("Xiaomi credential storage failed: {error}"));
+                        self.daemon_failure(
+                            "credential_store_failed",
+                            "Unable to save Xiaomi credentials",
+                        )
+                    }
+                }
+            }
+            "account.user_name" => service_api_success(serde_json::json!({
+                "name": self
+                    .account
+                    .credential
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|token| token.user_name.as_deref())
+                    .unwrap_or("未登录"),
+            })),
+            _ => return None,
+        };
+        Some(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::runtime::Runtime;
+    use crate::service_api::VERSION;
+
+    fn call(runtime: &std::sync::Arc<Runtime>, method: &str, params: serde_json::Value) -> crate::service_api::Response {
+        let req = serde_json::json!({
+            "version": VERSION,
+            "method": method,
+            "params": params,
+        })
+        .to_string();
+        runtime.dispatch_daemon_request(&req)
+    }
+
+    #[test]
+    fn cross_device_flow_switches_persist_independently_and_gate_actions() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "xiaomi-interconnect-flow-api-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let runtime = Runtime::open(&data_dir).expect("open runtime");
+
+        // 连续修改不同配置项不得互相覆盖
+        assert!(call(&runtime, "config.notifications.set", serde_json::json!({"enabled": false})).ok);
+        assert!(call(&runtime, "config.notification_relay.set", serde_json::json!({"enabled": false})).ok);
+        assert!(call(&runtime, "config.mirror_relay.set", serde_json::json!({"enabled": false})).ok);
+
+        let snap = call(&runtime, "service.snapshot", serde_json::json!({}));
+        assert!(snap.ok);
+        let res = snap.result.unwrap();
+        assert_eq!(res["cross_device_flow_enabled"], serde_json::json!(true));
+        assert_eq!(res["notification_relay_enabled"], serde_json::json!(false));
+        assert_eq!(res["mirror_relay_enabled"], serde_json::json!(false));
+
+        // 投屏开关关闭时拒绝投屏请求
+        let mirror_resp = call(
+            &runtime,
+            "mirror.open_screen",
+            serde_json::json!({"device_id": "AABBCCDD", "ip": "198.51.100.10"}),
+        );
+        assert!(!mirror_resp.ok);
+        assert_eq!(
+            mirror_resp.error.as_ref().map(|e| e.code),
+            Some("mirror_relay_disabled")
+        );
+
+        // 通知流转关闭时过滤入站通知上报
+        let notify_resp = call(
+            &runtime,
+            "notify_trans.report",
+            serde_json::json!({
+                "peer_id": "AABBCCDD",
+                "package_name": "org.example.chat",
+                "title": "示例标题",
+                "content": "示例内容"
+            }),
+        );
+        assert!(notify_resp.ok);
+        assert_eq!(
+            notify_resp.result.unwrap()["reason"],
+            serde_json::json!("relay_disabled")
+        );
+
+        // 关闭总开关并验证持久化和拦截行为
+        assert!(call(&runtime, "config.cross_device_flow.set", serde_json::json!({"enabled": false})).ok);
+        let ring_resp = call(
+            &runtime,
+            "ringfind.start",
+            serde_json::json!({"device_id": "AABBCCDD"}),
+        );
+        assert!(!ring_resp.ok);
+        assert_eq!(
+            ring_resp.error.as_ref().map(|e| e.code),
+            Some("cross_device_flow_disabled")
+        );
+
+        let mishare_resp = call(
+            &runtime,
+            "mishare.send",
+            serde_json::json!({"path": "/tmp/nonexistent"}),
+        );
+        assert!(!mishare_resp.ok);
+        assert_eq!(
+            mishare_resp.error.as_ref().map(|e| e.code),
+            Some("cross_device_flow_disabled")
+        );
+
+        // 重新打开 Runtime 验证所有开关持久化且互不覆盖
+        let reopened = Runtime::open(&data_dir).expect("reopen runtime");
+        assert!(!reopened.notifications_enabled());
+        assert!(!reopened.cross_device_flow_enabled());
+        assert!(!reopened.notification_relay_enabled());
+        assert!(!reopened.mirror_relay_enabled());
+        assert!(!reopened.plugin_host.notify_trans.is_relay_enabled());
+        assert!(!reopened.plugin_host.is_mirror_relay_enabled());
+        assert!(!reopened.file_transfer.is_inbound_enabled());
+
+        reopened.shutdown_daemon_runtime();
+        runtime.shutdown_daemon_runtime();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+}

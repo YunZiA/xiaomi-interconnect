@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Install the relocatable Flutter bundle for the current user.  No sudo is
+# Install the relocatable native bundle for the current user.  No sudo is
 # needed: the bundle goes under ~/.local/opt and desktop integration is stored
 # in the current user's XDG directories.
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -11,7 +11,6 @@ DATA_HOME=${XDG_DATA_HOME:-"$HOME/.local/share"}
 CONFIG_HOME=${XDG_CONFIG_HOME:-"$HOME/.config"}
 INSTALL_DIR=${XIAOMI_INSTALL_DIR:-"$HOME/.local/opt/xiaomi-interconnect"}
 APP_DESKTOP="$DATA_HOME/applications/com.xiaomi.interconnect.desktop"
-DBUS_SERVICE="$DATA_HOME/dbus-1/services/com.xiaomi.interconnect.service"
 LEGACY_APP_DESKTOP="$DATA_HOME/applications/com.example.clipboard_sync.desktop"
 AUTOSTART_DESKTOP="$CONFIG_HOME/autostart/com.xiaomi.interconnect.desktop"
 LEGACY_AUTOSTART_DESKTOP="$CONFIG_HOME/autostart/clipboard-sync.desktop"
@@ -43,8 +42,7 @@ if [[ -z "${HOME:-}" || "$HOME" != /* ]]; then
   echo '无法确定用户 HOME 目录' >&2
   exit 1
 fi
-if [[ ! -x "$SOURCE_BUNDLE/xiaomi_interconnect" ||
-      ! -x "$SOURCE_BUNDLE/lib/clipboard_sync_daemon" ]]; then
+if [[ ! -x "$SOURCE_BUNDLE/xiaomi_interconnect" ]]; then
   echo "未找到完整 release bundle: $SOURCE_BUNDLE" >&2
   exit 1
 fi
@@ -91,21 +89,6 @@ write_atomic() {
   mv -f -- "$temporary" "$destination"
 }
 
-reload_session_bus() {
-  [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]] || return 0
-  if command -v gdbus >/dev/null 2>&1; then
-    gdbus call --session \
-      --dest org.freedesktop.DBus \
-      --object-path /org/freedesktop/DBus \
-      --method org.freedesktop.DBus.ReloadConfig >/dev/null 2>&1 || true
-  elif command -v dbus-send >/dev/null 2>&1; then
-    dbus-send --session --type=method_call \
-      --dest=org.freedesktop.DBus \
-      /org/freedesktop/DBus org.freedesktop.DBus.ReloadConfig \
-      >/dev/null 2>&1 || true
-  fi
-}
-
 configure_firewall() {
   if [[ "${XIAOMI_SKIP_FIREWALL:-0}" == "1" ]]; then
     return 0
@@ -148,8 +131,7 @@ mv -- "$temporary_install" "$INSTALL_DIR"
 bundled_icon=""
 for candidate in \
   "$INSTALL_DIR/data/assets/images/app_icon.png" \
-  "$INSTALL_DIR/assets/images/app_icon.png" \
-  "$INSTALL_DIR/data/flutter_assets/assets/images/app_icon.png"; do
+  "$INSTALL_DIR/assets/images/app_icon.png"; do
   if [[ -f "$candidate" ]]; then
     bundled_icon="$candidate"
     break
@@ -157,28 +139,29 @@ for candidate in \
 done
 
 exec_path="$INSTALL_DIR/xiaomi_interconnect"
-daemon_path="$INSTALL_DIR/lib/clipboard_sync_daemon"
-mishare_path="$INSTALL_DIR/lib/mishare_send"
 icon_cache="$ICON_CACHE_DIR/xiaomi-interconnect.png"
 
 templates=""
 for candidate in \
   "$INSTALL_DIR/data/assets/desktop" \
-  "$INSTALL_DIR/assets/desktop" \
-  "$INSTALL_DIR/data/flutter_assets/assets/desktop"; do
+  "$INSTALL_DIR/assets/desktop"; do
   if [[ -d "$candidate" ]]; then
     templates="$candidate"
     break
   fi
 done
-desktop_contents=$(render_desktop_entry "$templates/application.desktop.in" "$exec_path" "xiaomi-interconnect" "$mishare_path")
+desktop_contents=$(render_desktop_entry "$templates/application.desktop.in" "$exec_path" "xiaomi-interconnect")
 write_atomic "$APP_DESKTOP" "$desktop_contents"$'\n'
-dbus_service_contents="[D-BUS Service]
-Name=com.xiaomi.interconnect
-Exec=$(shell_exec "$exec_path")
-"
-write_atomic "$DBUS_SERVICE" "$dbus_service_contents"
+# The app exports no org.freedesktop.Application interface, so a D-Bus
+# activation service file could never start it; drop anything older installs
+# left behind.
+rm -f -- "$DATA_HOME/dbus-1/services/com.xiaomi.interconnect.service"
 rm -f -- "$LEGACY_APP_DESKTOP"
+# The MiShare CLI and its desktop/nautilus integrations were removed with the
+# daemon; drop anything a previous install left behind.
+rm -f -- "$DATA_HOME/applications/com.xiaomi.interconnect.mishare.desktop" \
+  "$HOME/.local/bin/mishare_send" "$HOME/.local/bin/mishare-send" \
+  "$DATA_HOME/nautilus/scripts/发送到小米设备 (MiShare)"
 
 for size in 16 24 32 48 64 128 256 512; do
   mkdir -p "$DATA_HOME/icons/hicolor/${size}x${size}/apps"
@@ -205,21 +188,9 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
   gtk-update-icon-cache -f -t "$DATA_HOME/icons/hicolor" >/dev/null 2>&1 || true
 fi
 
-if [[ -f "$mishare_path" ]]; then
-  mkdir -p "$HOME/.local/bin"
-  install -m 0755 "$mishare_path" "$HOME/.local/bin/mishare_send"
-  ln -sf "$HOME/.local/bin/mishare_send" "$HOME/.local/bin/mishare-send"
-  mkdir -p "$DATA_HOME/nautilus/scripts"
-  cat <<'EOF' > "$DATA_HOME/nautilus/scripts/发送到小米设备 (MiShare)"
-#!/usr/bin/env bash
-exec "$HOME/.local/bin/mishare-send" "$@"
-EOF
-  chmod +x "$DATA_HOME/nautilus/scripts/发送到小米设备 (MiShare)"
-fi
-
 rm -f -- "$LEGACY_AUTOSTART_DESKTOP"
 if "$enable_autostart"; then
-  autostart_contents=$(render_desktop_entry "$templates/autostart.desktop.in" "$daemon_path" "xiaomi-interconnect")
+  autostart_contents=$(render_desktop_entry "$templates/autostart.desktop.in" "$exec_path" "xiaomi-interconnect" "--hidden")
   write_atomic "$AUTOSTART_DESKTOP" "$autostart_contents"$'\n'
 else
   rm -f -- "$AUTOSTART_DESKTOP"
@@ -228,10 +199,6 @@ fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$DATA_HOME/applications" >/dev/null 2>&1 || true
 fi
-# The session bus caches activation-service paths. Reload it before starting
-# the new daemon so a coexisting system package cannot keep activating an
-# older /opt executable instead of this higher-priority per-user install.
-reload_session_bus
 configure_firewall
 
 if "$start_after_install"; then
@@ -240,21 +207,21 @@ if "$start_after_install"; then
   # because an older source-tree instance may still own the GTK application ID.
   mkdir -p "$DATA_HOME/clipboard-sync"
   if command -v setsid >/dev/null 2>&1; then
-    setsid -f "$daemon_path" </dev/null >"$DATA_HOME/clipboard-sync/daemon.log" 2>&1
+    setsid -f "$exec_path" --hidden </dev/null >"$DATA_HOME/clipboard-sync/app.log" 2>&1
   else
-    nohup "$daemon_path" </dev/null >"$DATA_HOME/clipboard-sync/daemon.log" 2>&1 &
+    nohup "$exec_path" --hidden </dev/null >"$DATA_HOME/clipboard-sync/app.log" 2>&1 &
   fi
 
   running=false
   for _ in {1..30}; do
     while read -r pid; do
-      [[ "$(readlink "/proc/$pid/exe" 2>/dev/null || true)" == "$daemon_path" ]] && running=true
+      [[ "$(readlink "/proc/$pid/exe" 2>/dev/null || true)" == "$exec_path" ]] && running=true
     done < <(app_pids)
     "$running" && break
     sleep 0.1
   done
   if ! "$running"; then
-    echo '安装完成，但后台服务未能启动，请直接运行安装目录中的 clipboard_sync_daemon 查看错误。' >&2
+    echo '安装完成，但后台服务未能启动，请直接运行安装目录中的 xiaomi_interconnect --hidden 查看错误。' >&2
     exit 1
   fi
 fi

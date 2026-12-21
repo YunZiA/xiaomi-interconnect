@@ -3,9 +3,9 @@ set -euo pipefail
 
 ROOT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 source "$ROOT_DIR/packaging/desktop_entries.sh"
-VERSION=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$ROOT_DIR/rust/Cargo.toml" | head -1)
+VERSION=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$ROOT_DIR/Cargo.toml" | head -1)
 if [[ -z "$VERSION" ]]; then
-  echo "无法从 rust/Cargo.toml 读取版本号" >&2
+  echo "无法从 Cargo.toml 读取版本号" >&2
   exit 1
 fi
 ARCH=$(dpkg --print-architecture 2>/dev/null || uname -m)
@@ -27,21 +27,14 @@ echo '构建 Rust 原生二进制与 GPUI 客户端...'
 GIT_REVISION=$(git -C "$ROOT_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo source)
 BUILD_ID="${VERSION}+${GIT_REVISION}.$(date -u +%Y%m%d%H%M%S)"
 
-(cd "$ROOT_DIR/rust" && CLIPBOARD_SYNC_BUILD_ID="$BUILD_ID" cargo build --release --features gpui-ui \
-  --bin xiaomi_interconnect \
-  --bin clipboard_sync_daemon \
-  --bin xiaomi_inbound_service \
-  --bin xiaomi_inbound_probe \
-  --bin mishare_send)
+(cd "$ROOT_DIR" && CLIPBOARD_SYNC_BUILD_ID="$BUILD_ID" cargo build --release \
+  --bin xiaomi_interconnect)
 
-mkdir -p "$BUNDLE_DIR/lib" "$BUNDLE_DIR/data/assets"
-install -s -m 0755 "$ROOT_DIR/rust/target/release/xiaomi_interconnect" "$BUNDLE_DIR/xiaomi_interconnect"
-install -s -m 0755 "$ROOT_DIR/rust/target/release/clipboard_sync_daemon" "$BUNDLE_DIR/lib/clipboard_sync_daemon"
-install -s -m 0755 "$ROOT_DIR/rust/target/release/xiaomi_inbound_service" "$BUNDLE_DIR/lib/xiaomi_inbound_service"
-install -s -m 0755 "$ROOT_DIR/rust/target/release/xiaomi_inbound_probe" "$BUNDLE_DIR/lib/xiaomi_inbound_probe"
-install -s -m 0755 "$ROOT_DIR/rust/target/release/mishare_send" "$BUNDLE_DIR/lib/mishare_send"
-ln -sf clipboard_sync_daemon "$BUNDLE_DIR/lib/xiaomi_interconnect_daemon"
-cp -a "$ROOT_DIR/assets/." "$BUNDLE_DIR/data/assets/"
+mkdir -p "$BUNDLE_DIR/data/assets/desktop" "$BUNDLE_DIR/data/assets/images"
+install -s -m 0755 "$ROOT_DIR/target/release/xiaomi_interconnect" "$BUNDLE_DIR/xiaomi_interconnect"
+cp -a "$ROOT_DIR/assets/desktop/." "$BUNDLE_DIR/data/assets/desktop/"
+install -m 0644 "$ROOT_DIR/assets/images/app_icon.png" \
+  "$BUNDLE_DIR/data/assets/images/app_icon.png"
 
 mkdir -p "$STAGE_DIR"
 cp -a "$BUNDLE_DIR" "$STAGE_DIR/bundle"
@@ -61,7 +54,7 @@ cat > "$STAGE_DIR/README.txt" <<EOF
   ~/.local/opt/xiaomi-interconnect/uninstall.sh
 
 本安装包会保留 ~/.local/share/clipboard-sync 中的历史和账号数据。
-登录自启动时只启动 Rust 守护进程和轻量 GTK 托盘，不加载主窗口。
+登录自启动时以 --hidden 启动同一进程，主窗口最小化，托盘与运行时继续工作。
 EOF
 
 tar -C "$DIST_DIR" -czf "$DIST_DIR/$RELEASE_NAME.tar.gz" "$RELEASE_NAME"
@@ -71,7 +64,6 @@ mkdir -p \
   "$DEB_ROOT/DEBIAN" \
   "$DEB_ROOT/opt/xiaomi-interconnect" \
   "$DEB_ROOT/usr/share/applications" \
-  "$DEB_ROOT/usr/share/dbus-1/services" \
   "$DEB_ROOT/usr/bin" \
   "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps" \
   "$DEB_ROOT/usr/share/doc/xiaomi-interconnect" \
@@ -82,10 +74,8 @@ render_desktop_entry "$ROOT_DIR/assets/desktop/application.desktop.in" \
   /opt/xiaomi-interconnect/xiaomi_interconnect xiaomi-interconnect \
   > "$DEB_ROOT/usr/share/applications/com.xiaomi.interconnect.desktop"
 render_desktop_entry "$ROOT_DIR/assets/desktop/autostart.desktop.in" \
-  /opt/xiaomi-interconnect/lib/clipboard_sync_daemon xiaomi-interconnect \
+  /opt/xiaomi-interconnect/xiaomi_interconnect xiaomi-interconnect --hidden \
   > "$DEB_ROOT/opt/xiaomi-interconnect/data/autostart.desktop"
-install -m 0644 "$ROOT_DIR/packaging/com.xiaomi.interconnect.service" \
-  "$DEB_ROOT/usr/share/dbus-1/services/com.xiaomi.interconnect.service"
 install -m 0644 "$ROOT_DIR/assets/images/app_icon.png" \
   "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/xiaomi-interconnect.png"
 install -m 0644 "$STAGE_DIR/README.txt" \
@@ -143,12 +133,7 @@ for user_home in /home/*; do
        grep -Fxq 'StartupWMClass=Com.xiaomi.interconnect' "$application_desktop"; then
       stale_wm_class=true
     fi
-    stale_dbus_metadata=false
-    if "$system_install_entry" && \
-       ! grep -Fxq 'DBusActivatable=true' "$application_desktop"; then
-      stale_dbus_metadata=true
-    fi
-    if "$stale_user_install" || "$stale_wm_class" || "$stale_dbus_metadata"; then
+    if "$stale_user_install" || "$stale_wm_class"; then
       rm -f -- "$application_desktop"
     fi
   fi
@@ -193,12 +178,6 @@ for proc in /proc/[0-9]*; do
   pid=${proc##*/}
   exe=$(readlink "$proc/exe" 2>/dev/null || true)
   case "$exe" in
-    /opt/xiaomi-interconnect/lib/clipboard_sync_daemon*)
-      kill -TERM "$pid" 2>/dev/null || true
-      ;;
-    /opt/xiaomi-interconnect/lib/xiaomi_inbound_probe*)
-      kill -TERM "$pid" 2>/dev/null || true
-      ;;
     /opt/xiaomi-interconnect/xiaomi_interconnect|/opt/xiaomi-interconnect/xiaomi_interconnect\ \(deleted\))
       kill -TERM "$pid" 2>/dev/null || true
       ;;
@@ -232,8 +211,7 @@ mkdir -p \
   "$APPDIR/usr/bin" \
   "$APPDIR/usr/lib" \
   "$APPDIR/usr/share/applications" \
-  "$APPDIR/usr/share/icons/hicolor/256x256/apps" \
-  "$APPDIR/usr/share/dbus-1/services"
+  "$APPDIR/usr/share/icons/hicolor/256x256/apps"
 
 cp -a "$BUNDLE_DIR/." "$APPDIR/bundle/"
 cp -f "$ROOT_DIR/assets/images/app_icon.png" "$APPDIR/xiaomi-interconnect.png"
@@ -243,12 +221,8 @@ render_desktop_entry "$ROOT_DIR/assets/desktop/application.desktop.in" \
   "xiaomi_interconnect" "xiaomi-interconnect" \
   > "$APPDIR/com.xiaomi.interconnect.desktop"
 cp -f "$APPDIR/com.xiaomi.interconnect.desktop" "$APPDIR/usr/share/applications/"
-install -m 0644 "$ROOT_DIR/packaging/com.xiaomi.interconnect.service" \
-  "$APPDIR/usr/share/dbus-1/services/com.xiaomi.interconnect.service"
 
 ln -s ../../bundle/xiaomi_interconnect "$APPDIR/usr/bin/xiaomi_interconnect"
-ln -s ../../bundle/lib/clipboard_sync_daemon "$APPDIR/usr/bin/clipboard_sync_daemon"
-ln -s ../../bundle/lib/mishare_send "$APPDIR/usr/bin/mishare_send"
 
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/usr/bin/env bash
@@ -267,20 +241,22 @@ chmod +x "$APPDIR/AppRun"
 APPIMAGE_TOOL=""
 if command -v appimagetool >/dev/null 2>&1; then
   APPIMAGE_TOOL="appimagetool"
-elif [ -x "$ROOT_DIR/tools/appimagetool" ]; then
-  APPIMAGE_TOOL="$ROOT_DIR/tools/appimagetool"
+elif [ -x "$DIST_DIR/appimagetool" ]; then
+  APPIMAGE_TOOL="$DIST_DIR/appimagetool"
 else
-  mkdir -p "$ROOT_DIR/tools"
   echo "正在获取 appimagetool..."
-  if curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" -o "$ROOT_DIR/tools/appimagetool"; then
-    chmod +x "$ROOT_DIR/tools/appimagetool"
-    APPIMAGE_TOOL="$ROOT_DIR/tools/appimagetool"
+  if curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" -o "$DIST_DIR/appimagetool"; then
+    chmod +x "$DIST_DIR/appimagetool"
+    APPIMAGE_TOOL="$DIST_DIR/appimagetool"
   fi
 fi
 
 if [ -n "$APPIMAGE_TOOL" ]; then
-  ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGE_TOOL" --no-appstream "$APPDIR" "$DIST_DIR/$RELEASE_NAME.AppImage" >/dev/null
-  chmod +x "$DIST_DIR/$RELEASE_NAME.AppImage"
+  if ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGE_TOOL" --no-appstream "$APPDIR" "$DIST_DIR/$RELEASE_NAME.AppImage" >/dev/null 2>&1; then
+    chmod +x "$DIST_DIR/$RELEASE_NAME.AppImage"
+  else
+    echo "提示: AppImage 生成失败（可能缺少运行时依赖或网络不可达），跳过 AppImage 打包。" >&2
+  fi
   rm -rf -- "$APPDIR"
 else
   echo "提示: 未找到 appimagetool，跳过 AppImage 打包。" >&2
