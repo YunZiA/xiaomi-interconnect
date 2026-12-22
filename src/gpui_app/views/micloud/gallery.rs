@@ -19,7 +19,10 @@ use crate::gpui_app::views::page::{WorkspacePage, impl_page_services};
 
 mod actions;
 mod grid;
+mod index;
 mod lightbox;
+#[cfg(test)]
+mod tests;
 mod transfers;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -46,6 +49,10 @@ pub(crate) struct CloudGalleryView {
     lightbox_info_open: bool,
     transfer_subtab: u8,
     gallery_scope_menu_open: bool,
+    index: index::GalleryIndex,
+    timeline: crate::gpui_app::components::MeasuredList,
+    #[cfg(test)]
+    tiles_built: std::cell::Cell<usize>,
 }
 
 impl_page_services!(CloudGalleryView);
@@ -64,6 +71,10 @@ impl CloudGalleryView {
             let generation = cloud.read(cx).account_generation();
             if this.account_generation != generation {
                 this.account_generation = generation;
+                this.index = Default::default();
+                this.timeline.top();
+                reset_scroll("gal-albums-wall-scroll");
+                reset_scroll("gal-trash-grid-scroll");
                 this.selected_album_id = None;
                 this.lightbox_media_id = None;
                 this.lightbox_info_open = false;
@@ -91,6 +102,10 @@ impl CloudGalleryView {
             lightbox_info_open: false,
             transfer_subtab: 2,
             gallery_scope_menu_open: false,
+            index: Default::default(),
+            timeline: Default::default(),
+            #[cfg(test)]
+            tiles_built: Default::default(),
         }
     }
 }
@@ -188,19 +203,15 @@ impl Render for CloudGalleryView {
 
 impl CloudGalleryView {
     pub(crate) fn render_cloud_gallery_view(
-        &self,
+        &mut self,
         palette: ThemePalette,
         window_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let subtab = self.gallery_subtab;
-        let active_album_name = self.selected_album_id.as_ref().and_then(|aid| {
-            self.cloud_snapshot(cx)
-                .albums
-                .iter()
-                .find(|a| &a.album_id == aid)
-                .map(|a| a.name.clone())
-        });
+        let snapshot = self.cloud_snapshot(cx);
+        self.refresh_index(&snapshot);
+        let active_album_name = self.index.album_name.clone();
 
         let scope_title = if let Some(ref aname) = active_album_name {
             aname.clone()
@@ -229,15 +240,8 @@ impl CloudGalleryView {
                 .into_any_element(),
         };
 
-        let snapshot = self.cloud_snapshot(cx);
-        let lightbox_media = self.lightbox_media_id.as_ref().and_then(|fid| {
-            snapshot
-                .medias
-                .iter()
-                .find(|m| &m.file_id == fid)
-                .or_else(|| snapshot.deleted_medias.iter().find(|m| &m.file_id == fid))
-                .cloned()
-        });
+        let lightbox_media = self.lightbox_media_id.as_deref()
+            .and_then(|fid| self.index.media(&snapshot, fid, 0)).cloned();
 
         div()
             .relative()
@@ -412,7 +416,9 @@ impl CloudGalleryView {
                                                 this.gallery_subtab = tab;
                                                 this.selected_album_id = None;
                                                 this.confirm.clear();
-                                                reset_scroll("gal-timeline-grid-scroll");
+                                                this.timeline.top();
+                                                reset_scroll("gal-albums-wall-scroll");
+                                                reset_scroll("gal-trash-grid-scroll");
                                                 cx.notify();
                                             }),
                                         )

@@ -9,7 +9,7 @@ use gpui::{
 
 use super::render_cloud_error_banner;
 use super::{format_official_editor_meta, format_official_note_list_date};
-use crate::gpui_app::backend::CloudNoteView;
+use crate::application_api::CloudNoteView;
 use crate::gpui_app::components::reset_scroll;
 use crate::gpui_app::components::{
     ButtonSize, ButtonVariant, HEADER_HEIGHT_PX, WIN_CONTROLS_SAFE_RIGHT_PX, WindowDragExt,

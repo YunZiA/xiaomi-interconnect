@@ -130,12 +130,10 @@ impl Runtime {
                         "Notification id is required",
                     ));
                 };
-                let deleted = self.plugin_host.notify_trans.delete_history_item(id);
-                service_api_success(serde_json::json!({ "deleted": deleted }))
+                super::command_response(self.delete_notification(id), |deleted| serde_json::json!({ "deleted": deleted }))
             }
             "notify_trans.clear" => {
-                self.plugin_host.notify_trans.clear_history();
-                service_api_success(serde_json::json!({ "cleared": true }))
+                super::command_response(self.clear_notifications(), |_| serde_json::json!({ "cleared": true }))
             }
             "notify_trans.subscribed" => {
                 let device_id = request

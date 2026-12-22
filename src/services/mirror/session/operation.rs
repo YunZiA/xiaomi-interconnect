@@ -5,7 +5,7 @@ use crate::services::mirror::protocol::MirrorScreenKey;
 use interconnect_core::driver_api::StopToken;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{atomic::AtomicBool, Arc, Mutex},
 };
 
 struct OperationState {
@@ -15,18 +15,25 @@ struct OperationState {
 }
 
 pub(super) struct CastOperation {
+    observer: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(super) screen: std::sync::OnceLock<MirrorScreenKey>,
     pub(super) aspect_ratio: Mutex<Option<f32>>,
+    /// 已分配屏幕和其 RTSP 工作者共享控制位，同设备的其他操作不会继承。
+    pub(super) audio_enabled: Arc<AtomicBool>,
+    pub(super) idr_requested: Arc<AtomicBool>,
     pub(super) token: Arc<StopToken>,
     pub(super) media_start: Mutex<()>,
     state: Mutex<OperationState>,
 }
 
 impl CastOperation {
-    pub(super) fn new(parent: &StopToken) -> Arc<Self> {
+    pub(super) fn new(parent: &StopToken, observer: Option<Arc<dyn Fn() + Send + Sync>>) -> Arc<Self> {
         Arc::new(Self {
+            observer,
             screen: Default::default(),
             aspect_ratio: Mutex::new(None),
+            audio_enabled: Arc::new(AtomicBool::new(true)),
+            idr_requested: Arc::default(),
             token: Arc::new(parent.child()),
             media_start: Mutex::new(()),
             state: Mutex::new(OperationState {
@@ -64,9 +71,21 @@ impl CastOperation {
         (state.phase, state.endpoint.clone())
     }
 
+    pub(super) fn changed(&self) {
+        if let Some(observer) = &self.observer {
+            observer();
+        }
+    }
+
     pub(super) fn stop(&self) {
-        self.state.lock().unwrap().phase = CastSessionState::Terminated;
+        let mut state = self.state.lock().unwrap();
+        let changed = state.phase != CastSessionState::Terminated;
+        state.phase = CastSessionState::Terminated;
+        drop(state);
         self.token.request_stop();
+        if changed {
+            self.changed();
+        }
     }
 
     pub(super) fn report_synchronous_sink(&self, endpoint: &str, streaming: bool) {
@@ -80,6 +99,8 @@ impl CastOperation {
         } else {
             CastSessionState::Negotiating
         };
+        drop(state);
+        self.changed();
     }
 
     /// 新媒体工作者必须领取代次；旧 RTSP 线程即使晚退出也不能覆盖接管后的状态。
@@ -91,10 +112,13 @@ impl CastOperation {
         state.media_generation = state.media_generation.wrapping_add(1);
         state.endpoint = Some(endpoint.into());
         state.phase = CastSessionState::Negotiating;
-        Some(MediaTicket {
+        let ticket = MediaTicket {
             operation: self.clone(),
             generation: state.media_generation,
-        })
+        };
+        drop(state);
+        self.changed();
+        Some(ticket)
     }
 }
 
@@ -105,11 +129,9 @@ pub(crate) struct MediaTicket {
 }
 
 impl MediaTicket {
-    #[cfg(test)]
-    pub(crate) fn fixture(screen: MirrorScreenKey) -> Self {
-        let operation = CastOperation::new(&StopToken::default());
-        operation.screen.set(screen).unwrap();
-        operation.attach_media("fixture").unwrap()
+    pub(crate) fn screen_audio_enabled(&self) -> Option<bool> {
+        self.screen()?;
+        self.is_current().then(|| self.operation.audio_enabled.load(std::sync::atomic::Ordering::Acquire))
     }
 
     pub(crate) fn screen(&self) -> Option<&MirrorScreenKey> {
@@ -152,11 +174,16 @@ impl MediaTicket {
         {
             return;
         }
-        state.phase = match phase {
+        let next = match phase {
             RtspPhase::Playing => CastSessionState::Streaming,
             RtspPhase::Paused => CastSessionState::Paused,
             _ => CastSessionState::Negotiating,
         };
+        if state.phase != next {
+            state.phase = next;
+            drop(state);
+            self.operation.changed();
+        }
     }
 
     pub(super) fn finish(&self) {
@@ -184,6 +211,7 @@ impl MediaTicket {
         if changed {
             before_stop();
             self.operation.token.request_stop();
+            self.operation.changed();
         }
         changed
     }
@@ -192,12 +220,15 @@ impl MediaTicket {
 /// 单一索引持有共享操作记录；全局停止门禁只约束无操作的入站请求，并不是第二份业务阶段。
 #[derive(Default)]
 pub(super) struct OperationBook {
+    pub(super) observer: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(super) screens: HashMap<MirrorScreenKey, ScreenOperation>,
     pub(super) aliases: HashMap<String, Arc<CastOperation>>,
     pub(super) admission_closed: bool,
 }
 
 pub(super) struct ScreenOperation {
+    /// 只在本地使用。即使手机复用会话号，更换端口也会生成新的操作身份。
+    pub(super) id: uuid::Uuid,
     pub(super) parent: Option<Arc<CastOperation>>,
     pub(super) operation: Arc<CastOperation>,
     pub(super) ip: String,
@@ -250,7 +281,7 @@ impl OperationBook {
         targets: &[&str],
         parent: &StopToken,
     ) -> (Arc<CastOperation>, Vec<Arc<CastOperation>>) {
-        let operation = CastOperation::new(parent);
+        let operation = CastOperation::new(parent, self.observer.clone());
         let mut replaced = Vec::new();
         self.admission_closed = false;
         for (index, key) in targets
@@ -275,6 +306,7 @@ impl OperationBook {
             }
             self.aliases.insert(key, operation.clone());
         }
+        operation.changed();
         (operation, replaced)
     }
 
@@ -347,8 +379,9 @@ impl OperationBook {
             if self.stopped_for(endpoint) {
                 return None;
             }
-            let operation = CastOperation::new(&StopToken::default());
+            let operation = CastOperation::new(&StopToken::default(), self.observer.clone());
             self.bind(&operation, peer);
+            operation.changed();
             operation
         };
         self.bind(&operation, endpoint);
@@ -360,7 +393,7 @@ impl OperationBook {
             operation.stop();
             operation
         } else {
-            let operation = CastOperation::new(&StopToken::default());
+            let operation = CastOperation::new(&StopToken::default(), self.observer.clone());
             operation.stop();
             self.aliases.insert(Self::key(target), operation.clone());
             operation
@@ -466,6 +499,29 @@ pub(super) fn rank(phase: CastSessionState) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observer_ignores_duplicate_phases_and_replaced_media() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = count.clone();
+        let mut book = OperationBook {
+            observer: Some(Arc::new(move || { observed.fetch_add(1, Ordering::Relaxed); })),
+            ..Default::default()
+        };
+        let (operation, _) = book.begin(&["fixture-peer"], &StopToken::default());
+        let old = operation.attach_media("fixture-a").unwrap();
+        let next = operation.attach_media("fixture-b").unwrap();
+        count.store(0, Ordering::Relaxed);
+        old.finish();
+        old.report_rtsp(RtspPhase::Playing);
+        for _ in 0..1000 {
+            next.report_rtsp(RtspPhase::Playing);
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        next.finish();
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn media_callbacks_update_the_only_operation_and_old_worker_cannot_finish_replacement() {

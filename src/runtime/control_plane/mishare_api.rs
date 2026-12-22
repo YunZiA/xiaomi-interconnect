@@ -27,8 +27,7 @@ impl Runtime {
                 service_api_success(serde_json::json!(transfers))
             }
             "mishare.clear_transfers" => {
-                self.file_transfer.clear_transfers();
-                service_api_success(serde_json::json!({ "cleared": true }))
+                super::command_response(self.clear_mishare_transfers(), |_| serde_json::json!({ "cleared": true }))
             }
             "mishare.cancel_transfer" => {
                 let Some(transfer_id) = request
@@ -41,8 +40,7 @@ impl Runtime {
                         "Missing 'transfer_id' parameter",
                     ));
                 };
-                self.file_transfer.request_cancel(transfer_id);
-                service_api_success(serde_json::json!({
+                super::command_response(self.cancel_mishare_transfer(transfer_id), |_| serde_json::json!({
                     "cancelled": true,
                     "transfer_id": transfer_id,
                 }))
@@ -58,8 +56,7 @@ impl Runtime {
                         "Missing 'transfer_id' parameter",
                     ));
                 };
-                self.file_transfer.remove_transfer(transfer_id);
-                service_api_success(serde_json::json!({
+                super::command_response(self.remove_mishare_transfer(transfer_id), |_| serde_json::json!({
                     "removed": true,
                     "transfer_id": transfer_id,
                 }))

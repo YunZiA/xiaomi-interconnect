@@ -17,7 +17,7 @@ use crate::gpui_app::theme::ThemePalette;
 /// 全部位于「蓝牙 (BLE)」段落内，Wi-Fi / Wi-Fi Direct 相关条目位于「局域网与 Wi-Fi
 /// Direct」段落内。每个段落标题右侧提供独立「复制」，页面顶部提供「复制全部」。
 ///
-/// 数据全部来自 `service.snapshot` 的 `ble` / `p2p` 字段；视图层不直接访问底层协议句柄。
+/// 设备与无线电状态共用同一轮采样，复制文本和当前展示的状态保持一致。
 impl ControlCenterModal {
     pub(super) fn render_control_tab_diagnostics(
         &self,
@@ -27,19 +27,12 @@ impl ControlCenterModal {
         let val_col = palette.text_primary;
         let muted = palette.text_muted;
         let ok_col = palette.connected;
-        let ble = &self.snapshot(cx).ble;
-        let p2p = &self.snapshot(cx).p2p;
+        let snapshot = self.snapshot(cx);
+        let ble = &snapshot.ble;
+        let p2p = &snapshot.p2p;
 
         // 三段复制文本：整页 / 蓝牙 / 局域网（Wi-Fi）。
-        let all_line = format!(
-            "version={} build={} platform={} service_running={}\n{}\n{}",
-            self.snapshot(cx).app_version,
-            self.snapshot(cx).build_id,
-            std::env::consts::OS,
-            self.snapshot(cx).service_running,
-            ble.diagnostic_line(),
-            p2p.diagnostic_line(),
-        );
+        let all_line = self.client.diagnostics().summary(&snapshot);
         let ble_line = {
             let mut text = ble.diagnostic_line();
             for device in &ble.observed {

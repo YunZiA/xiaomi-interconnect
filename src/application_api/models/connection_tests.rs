@@ -1,10 +1,10 @@
 //! 离线卡片不能把缓存的网络端点与屏幕状态当作实时状态。
 
-use super::SyncDeviceView;
+use super::DeviceInfo;
 use crate::continuity::netbus::options::screen_state;
 
-fn device(connected: bool) -> SyncDeviceView {
-    SyncDeviceView::from_json(&serde_json::json!({
+fn device(connected: bool) -> DeviceInfo {
+    DeviceInfo::from_json(&serde_json::json!({
         "device_id": "AABBCCDD", "device_name": "示例手机",
         "transport": "wlan + ble", "ip_addresses": ["192.0.2.10"],
         "medium_type": 258, "screen_state": screen_state::ON,

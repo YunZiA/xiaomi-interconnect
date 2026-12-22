@@ -150,7 +150,7 @@ impl FileTransferEngine {
                     .context("Invalid MiShareFileSendRequestResponse")?;
                 anyhow::ensure!(send_resp.request_id == 1 && send_resp.task_id == transfer_id, "互传接收确认身份不匹配");
                 if send_resp.reject_reason != 0 {
-                    self.mark_failed(&transfer_id, format!("手机拒绝互传请求 ({})", send_resp.reject_reason));
+                    self.mark_rejected(&transfer_id, &send_resp.reject_reason);
                     bail!(
                         "Peer rejected MiShare FileSendRequest with reject_reason={}",
                         send_resp.reject_reason

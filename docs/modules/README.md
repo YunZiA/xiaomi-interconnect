@@ -21,6 +21,7 @@
 | **09** | [**模块依赖反转与会话装配**](09_dependency_inversion.md) | 互传确认、通道业务注册、平台分层与实例隔离 | `P2pServices` / `ServiceEventSink` | **已落地；待真机回归** |
 | **10** | [**互联 SDK 迁移与验收记录**](10_sdk_migration.md) | Core/驱动编译边界、Engine 原生模式、业务兼容适配与独立构建 | `interconnect-sdk/` / `InterconnectEngine` / `ServiceRegistry` | **同仓独立 Workspace，剩余兼容路径及真机回归待验收** |
 | **11** | [**运行时与 SDK 的资源所有权**](11_runtime_ownership.md) | 介质独立性、桌面状态、发布回执、专用路线与生命周期 | `Runtime` / `InterconnectEngine` / `P2pClient` | **桌面模拟驱动与本地回环已覆盖，待真机回归** |
+| **12** | [**应用接口与业务订阅**](12_application_api.md) | 强类型命令、分页读取、任务合并、投屏会话与兼容入口 | `AppClient` / `Domain` / `AppError` | **已接入 GPUI，跨端业务待真机回归** |
 
 ---
 
@@ -28,7 +29,11 @@
 
 ```mermaid
 graph TD
-    UI[桌面前端层: GPUI 原生客户端 / 托盘 / 独立弹窗] --> RP[运行时装配层: Arc<Runtime> / control_plane / service_threads]
+    UI[GPUI 页面和窗口] --> Store[按业务订阅的 Store]
+    Store --> API[Application API]
+    Tray[托盘] --> API
+    Compat[Unix 单实例与 JSON v1 适配器] --> API
+    API --> RP[Runtime 装配、控制面与服务线程]
 
     subgraph 互联业务服务层 [业务服务与协议适配]
         M1[模块 01: 跨端剪贴板 universalClipboard]

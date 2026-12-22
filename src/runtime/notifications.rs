@@ -6,7 +6,7 @@ use crate::services::notify_trans::NotificationMessage;
 impl Runtime {
     /// 只负责桌面提示；历史写入和去重由 NotifyTransService 的接收入口负责。
     pub(crate) fn present_phone_notification(&self, peer_id: &str, message: &NotificationMessage) {
-        self.notify_ui_changed();
+        self.changes.notify(super::Domain::Notification);
         let icon = self.notification_icons.resolve(&message.package_name);
         if !self.notifications_enabled() {
             tracing::info!(

@@ -214,6 +214,7 @@ sequenceDiagram
 
 - 进度通过 `mishare.transfers` 的 `TransferProgress` 暴露（`total_bytes`/`transferred_bytes`/
   `total_chunks`/`received_chunks`/`is_complete`/`phase`/`transport_channel`）。同一个任务 ID 贯穿 WLAN、Express 或 BLE 介质选择，`phase` 区分连接、等待许可、传输、等待完成确认、完成、失败、取消和结果未知。出站完成必须关联本任务的真实完成应答，不能只凭字节进度、超时或断连宣布成功。
+- 手机明确拒绝接收时，任务保持 `phase=failed` 并携带 `rejected=true`。旧记录缺少该字段时按普通失败处理。桌面通过 [Application API](12_application_api.md) 订阅任务变更，按任务 ID 合并进度，拒收对应 `AppError::TransferRejected`。
 - **介质回退白名单**：WLAN 建连阶段仅 `NotFound`、`NotSupported`、`ServiceUnavailable`、`Timeout`、`Transport` 允许尝试备用介质。认证失败、取消、非法参数/状态、代次断开、背压、内部错误和未来未识别分类均终止本任务；缺少认证对端或结构化失败原因也不能回退。等待期限到达时必须成功撤销未就绪任务，若终态并发到达则读取真实失败。Express 仅明确的 TCP 建连不可用错误允许回退，协议握手、文件 IO、权限及已进入业务阶段的失败均不允许。
 - 桌面通知只覆盖**开始**（`mishare_sending`）与**结束**（`mishare_sent`）两个时刻；没有逐百分比、
   逐速率的通知推送。

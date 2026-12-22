@@ -311,6 +311,7 @@ impl FileTransferEngine {
                             phase: super::TransferPhase::Transferring,
                             failed: false,
                             error_message: String::new(),
+                            rejected: false,
                             start_time_ms: now,
                             speed_bps: 0,
                             is_inbound: Some(true),
@@ -319,6 +320,7 @@ impl FileTransferEngine {
                             local_path: final_path.to_string_lossy().into_owned(),
                         },
                     );
+                    self.progress_changed(&transfer_id);
                     crate::host::notify::mishare_receiving(
                         &safe_name,
                         &format_bytes_human(snd.content_length.max(0)),
@@ -392,6 +394,7 @@ impl FileTransferEngine {
                         }
                     }
 
+                    self.progress_changed(&st.transfer_id);
                     if is_done {
                         st.file.flush()?;
                         if !st.expected_sha256.trim().is_empty() {

@@ -140,19 +140,11 @@ impl ControlCenterModal {
                             this.set_busy_message(Some("正在退出小米账号…".into()), cx);
                             cx.notify();
                             let client = this.client.clone();
-                            let snapshot_client = client.clone();
                             cx.spawn(async move |this, cx| {
-                                let result = cx
-                                    .background_executor()
-                                    .spawn(async move { client.logout() })
-                                    .await;
-                                let Ok(command) = this.update(cx, |this, cx| this.begin_snapshot_command(cx)) else { return; };
-                                let snap = cx.background_executor()
-                                    .spawn(async move { snapshot_client.fetch_snapshot() })
-                                    .await;
+                                let result = client.account().logout().await;
                                 let _ = this.update(cx, |this, cx| {
                                     this.set_busy_message(None, cx);
-                                    this.replace_snapshot(&command, snap, cx);
+                                    this.align_account(cx);
                                     match result {
                                         Ok(()) => this.show_toast("已退出小米账号", cx),
                                         Err(err) => {
@@ -324,24 +316,16 @@ impl ControlCenterModal {
         self.device_name_saving = true;
         cx.notify();
         let client = self.client.clone();
-        let command = self.begin_snapshot_command(cx);
+        let command = self.begin_snapshot_command(crate::application_api::events::Domain::Settings, cx);
         let submitted_name = name.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    client
-                        .set_device_name(&name)
-                        .map_err(|error| error.to_string())?;
-                    Ok::<_, String>(client.fetch_snapshot())
-                })
-                .await;
+            let result = client.settings().set_device_name(name).await;
+            drop(command);
             let _ = this.update(cx, |this, cx| {
                 this.device_name_saving = false;
                 match result {
-                    Ok(snapshot) => {
-                        let confirmed_name = snapshot.device_name.clone();
-                        this.replace_snapshot(&command, snapshot, cx);
+                    Ok(()) => {
+                        let confirmed_name = submitted_name.clone();
                         this.last_synced_device_name = confirmed_name.clone();
                         // 只回写本次提交的输入，保留请求期间产生的尚未提交草稿。
                         if this.device_name_input.read(cx).text().trim() == submitted_name {
@@ -363,7 +347,7 @@ impl ControlCenterModal {
         let next = !self.snapshot(cx).spoof_as_pad;
         self.update_setting(
             |snapshot| snapshot.spoof_as_pad = next,
-            move |client| client.set_spoof_as_pad(next),
+            move |client| async move { client.settings().set_spoof_as_pad(next).await },
             Some(if next { "已切换为平板标识，正在同步至手机" } else { "已切换为电脑标识，正在同步至手机" }),
             "保存设备标识失败", cx,
         );

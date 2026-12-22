@@ -1118,7 +1118,8 @@ fn hyperos_outbound_empty_reciprocal_service_and_plain_v2_port_response_succeed(
                             let rpc_server =
                                 ChannelRpcServer::from_connection_private_data(&req.private_data)
                                     .unwrap();
-                            let server_local_id = 14u8;
+                            // 根线路编号由握手分配，回环服务端的子线路也必须避开它。
+                            let server_local_id = WlanRpcSession::new(&auth).local_id().unwrap();
                             // 模拟真实 HyperOS：快速重连回传 SyncInfo 的 service_name 为空串。
                             let reciprocal = encode_quick_reciprocal_sync_info(
                                 server_local_id,
@@ -1257,8 +1258,10 @@ fn hyperos_outbound_empty_reciprocal_service_and_plain_v2_port_response_succeed(
         field7_unknown: 0,
         field8_unknown: Vec::new(),
     });
+    // 保持线路编号合法，让负例只验证服务名不匹配。
+    let peer_id = (1..=u8::MAX).find(|id| bad_session.peer_id_available(*id)).unwrap();
     let wrong_frame = decode_miconnect_frame(
-        &encode_protocol_miconnect_frame(14, bad_local_id, bad_conn_id, &wrong_service_sync, None)
+        &encode_protocol_miconnect_frame(peer_id, bad_local_id, bad_conn_id, &wrong_service_sync, None)
             .unwrap(),
     )
     .unwrap()
@@ -1289,7 +1292,7 @@ fn hyperos_outbound_empty_reciprocal_service_and_plain_v2_port_response_succeed(
         424242,
         Route {
             local_id: 22,
-            peer_id: Some(14),
+            peer_id: Some(peer_id),
             service: SERVICE.into(),
             wire_service: SERVICE.into(),
             direction: ChannelDirection::Outbound,
@@ -1319,7 +1322,7 @@ fn hyperos_outbound_empty_reciprocal_service_and_plain_v2_port_response_succeed(
         424243,
         Route {
             local_id: 23,
-            peer_id: Some(14),
+            peer_id: Some(peer_id),
             service: SERVICE.into(),
             wire_service: SERVICE.into(),
             direction: ChannelDirection::Outbound,
@@ -1949,11 +1952,12 @@ fn outbound_subroute_preserves_unencrypted_52019_rejection_and_rejects_unencrypt
                         if let Some(Frame::SyncInfo(sync)) = inner.frame {
                             if sync.service_name == SERVICE {
                                 let peer_id = logical.local_id as u8;
+                                let server_local_id = WlanRpcSession::new(&auth).local_id().unwrap();
                                 if !matches!(kind, RejectionKind::EarlyResponse52019) {
                                     let info = local_info(&server_identity);
                                     let cred = info.trusted_group.unwrap().encode_to_vec();
                                     let reciprocal = encode_quick_reciprocal_sync_info(
-                                        12,
+                                        server_local_id,
                                         peer_id,
                                         logical.logi_conn_id,
                                         &server_identity.uid,
@@ -1996,7 +2000,7 @@ fn outbound_subroute_preserves_unencrypted_52019_rejection_and_rejects_unencrypt
                                     }
                                 };
                                 let plain_outer = encode_protocol_miconnect_frame(
-                                    12,
+                                    server_local_id,
                                     peer_id,
                                     logical.logi_conn_id,
                                     &frame,

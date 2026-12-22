@@ -31,7 +31,8 @@ pub(crate) struct InterconnectView {
 impl_page_services!(InterconnectView);
 impl InterconnectView {
     pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
-        services.observe_runtime(cx);
+        use crate::application_api::events::Domain::*;
+        services.observe_domains(&[Account, Device, Settings, Clipboard, Ring, Mirror, Hotspot], cx);
         Self {
             services,
             confirm: Default::default(),
@@ -41,6 +42,13 @@ impl InterconnectView {
         }
     }
     pub(crate) fn show_detail(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Some(device) = self.snapshot(cx).devices.iter().find(|dev| dev.id == id) {
+            self.query_history(
+                crate::application_api::events::Domain::Clipboard,
+                crate::application_api::HistoryQuery::Device { id: id.clone(), name: device.name.clone() },
+                cx,
+            );
+        }
         self.detail = Some(id);
         reset_scroll("device-detail-scroll");
         cx.notify();

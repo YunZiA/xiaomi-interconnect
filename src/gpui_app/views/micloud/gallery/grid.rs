@@ -7,10 +7,10 @@ use super::super::{
     format_duration_sec, format_official_date_group, icon_svg, remain_days_from_delete_time,
 };
 use crate::gpui_app::assets::sidebar_icon;
-use crate::gpui_app::backend::CloudMediaView;
+use crate::application_api::CloudMediaView;
 use crate::gpui_app::components::{
-    ButtonSize, ButtonVariant, SIDEBAR_WIDTH_PX, card_bg as comp_card_bg, reset_scroll,
-    scroll_view, ui_button, ui_empty_state_card,
+    ButtonSize, ButtonVariant, SIDEBAR_WIDTH_PX, card_bg as comp_card_bg,
+    virtual_scroll_list, ui_button, ui_empty_state_card,
 };
 use crate::gpui_app::store::Confirmable;
 use crate::gpui_app::theme::ThemePalette;
@@ -21,25 +21,12 @@ use gpui::{
 
 impl CloudGalleryView {
     pub(super) fn render_gallery_timeline_grid(
-        &self,
+        &mut self,
         palette: ThemePalette,
         window_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let only_videos = self.gallery_subtab == CloudGalleryTab::Videos;
-        let filtered = self.active_gallery_media_list(cx);
-
-        let mut groups: Vec<(String, Vec<CloudMediaView>)> = Vec::new();
-        for media in &filtered {
-            let day_label = format_official_date_group(media.date_taken);
-            if let Some(last) = groups.last_mut().filter(|(d, _)| d == &day_label) {
-                last.1.push(media.clone());
-            } else {
-                groups.push((day_label, vec![media.clone()]));
-            }
-        }
-
-        let avail_w = (window_width - SIDEBAR_WIDTH_PX - 52.0).max(520.0);
+        let avail_w = (window_width - SIDEBAR_WIDTH_PX - 52.0).max(160.0);
         let cols: usize = if avail_w >= 920.0 {
             6
         } else if avail_w >= 640.0 {
@@ -50,101 +37,67 @@ impl CloudGalleryView {
         let gap_px = 4.0_f32;
         let tile_px = ((avail_w - gap_px * (cols as f32 - 1.0)) / cols as f32).floor() - 1.0;
 
-        scroll_view(
-            "gal-timeline-grid-scroll",
-            div()
-                .w_full()
-                .px_6()
-                .pb_6()
-                .gap_3()
-                .when(groups.is_empty(), |col| {
+        let anchor = self.timeline.state.logical_scroll_top();
+        let first = self.index.rows.get(anchor.item_ix).map(|r| r.items.start);
+        let changed = self.index.reflow(cols, tile_px);
+        self.timeline.update(self.index.rows.len(), tile_px + gap_px, changed);
+        if changed {
+            if let Some(first) = first {
+                let item_ix = self.index.rows.partition_point(|row| row.items.end <= first);
+                self.timeline.state.scroll_to(gpui::ListOffset { item_ix, ..anchor });
+            }
+        }
+        if self.index.rows.is_empty() {
+            return div().w_full().py_24().flex().justify_center()
+                .text_size(px(FONT_BODY_LG)).text_color(palette.text_muted)
+                .child(if self.cloud_syncing(cx) {
+                    "正在同步云相册…"
+                } else if self.gallery_subtab == CloudGalleryTab::Videos {
+                    "暂无视频"
+                } else {
+                    "暂无照片"
+                }).into_any_element();
+        }
+        let snapshot = self.cloud_snapshot(cx);
+        self.timeline.render("gal-timeline-grid-scroll", cx.processor(move |this, idx: usize, _, cx| {
+            let row = &this.index.rows[idx];
+            let media = |pos: usize| &snapshot.medias[this.index.order[pos]];
+            div().w_full().px_6().pb(px(gap_px)).flex().flex_col()
+                .when_some(row.group_count, |col, count| {
+                    let day = format_official_date_group(media(row.items.start).date_taken);
                     col.child(
-                        div()
-                            .w_full()
-                            .py_24()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(FONT_BODY_LG))
-                            .text_color(palette.text_muted)
-                            .child(if self.cloud_syncing(cx) {
-                                "正在同步云相册…"
-                            } else if only_videos {
-                                "暂无视频"
-                            } else {
-                                "暂无照片"
-                            }),
+                        div().w_full().h(px(38.0)).flex().items_center().gap_2()
+                            .child(div().text_size(px(FONT_BODY_LG))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary).child(day))
+                            .child(div().text_size(px(FONT_CAPTION))
+                                .text_color(palette.text_muted).child(format!("{count} 项"))),
                     )
                 })
-                .children(
-                    groups
-                        .into_iter()
-                        .enumerate()
-                        .map(|(g_idx, (day_title, items))| {
-                            let count_str = format!("{} 项", items.len());
-                            div()
-                                .id(("gal-date-group", g_idx))
-                                .w_full()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(38.0))
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_size(px(FONT_BODY_LG))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(palette.text_primary)
-                                                .child(day_title),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(FONT_CAPTION))
-                                                .text_color(palette.text_muted)
-                                                .child(count_str),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .gap(px(gap_px))
-                                        .children(items.into_iter().enumerate().map(
-                                            |(m_idx, media)| {
-                                                self.render_gallery_square_tile(
-                                                    g_idx * 1000 + m_idx,
-                                                    tile_px,
-                                                    media,
-                                                    palette,
-                                                    cx,
-                                                )
-                                            },
-                                        )),
-                                )
-                        }),
-                ),
-        )
+                .child(div().w_full().flex().gap(px(gap_px))
+                    .children(row.items.clone().map(|pos| {
+                        this.render_gallery_square_tile(pos, tile_px, media(pos), palette, cx)
+                    })))
+                .into_any_element()
+        })).into_any_element()
     }
 
     fn render_gallery_square_tile(
         &self,
         tile_idx: usize,
         tile_px: f32,
-        media: CloudMediaView,
+        media: &CloudMediaView,
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        #[cfg(test)]
+        self.tiles_built.set(self.tiles_built.get() + 1);
         let fid_click = media.file_id.clone();
         let is_video = media.media_type == "video";
 
         div()
             .id(("gal-sq-tile", tile_idx))
+            .debug_selector(|| format!("gal-tile-{tile_idx}"))
             .relative()
             .w(px(tile_px))
             .h(px(tile_px))
@@ -211,10 +164,14 @@ impl CloudGalleryView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let card_bg = comp_card_bg(palette);
-        let albums = &self.cloud_snapshot(cx).albums;
+        let snapshot = self.cloud_snapshot(cx);
 
-        let avail_w = (window_width - SIDEBAR_WIDTH_PX - 52.0).max(520.0);
-        let cols: usize = if avail_w >= 860.0 { 5 } else { 4 };
+        let avail_w = (window_width - SIDEBAR_WIDTH_PX - 52.0).max(160.0);
+        let cols = if avail_w >= 860.0 {
+            5
+        } else {
+            (avail_w / 144.0).floor().clamp(1.0, 4.0) as usize
+        };
         let card_w = ((avail_w - 16.0 * (cols as f32 - 1.0)) / cols as f32).floor() - 1.0;
         let cover_w = (card_w - 20.0).max(112.0);
 
@@ -277,39 +234,29 @@ impl CloudGalleryView {
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
-                    .child(scroll_view(
+                    .child(virtual_scroll_list(
                         "gal-albums-wall-scroll",
-                        div().w_full().px_6().pb_6().pt_1().gap_4().child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap_4()
-                                .children(albums.iter().enumerate().map(|(idx, alb)| {
+                        snapshot.albums.len().div_ceil(cols),
+                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                            range.map(|row| {
+                                let end = ((row + 1) * cols).min(snapshot.albums.len());
+                                let cards = (row * cols..end).map(|idx| {
+                                    let alb = &snapshot.albums[idx];
                                     let aid = alb.album_id.clone();
                                     let del_aid = alb.album_id.clone();
                                     let del_tag = alb.tag.clone();
                                     let is_sys = alb.is_system;
                                     let confirm_key = format!("album_del:{del_aid}");
                                     let confirming =
-                                        self.confirm.as_deref() == Some(confirm_key.as_str());
+                                        this.confirm.as_deref() == Some(confirm_key.as_str());
 
-                                    let cover_thumb = self
-                                        .cloud_snapshot(cx)
-                                        .medias
-                                        .iter()
-                                        .find(|m| {
-                                            (if aid == "100" {
-                                                m.media_type == "video"
-                                            } else {
-                                                m.group_id == aid
-                                            }) && m.local_thumb_path.is_some()
-                                        })
+                                    let cover_thumb = this.index.covers.get(&aid)
+                                        .and_then(|&i| snapshot.medias.get(i))
                                         .and_then(|m| m.local_thumb_path.clone());
 
                                     div()
                                         .id(("gal-album-card", idx))
+                                        .debug_selector(|| format!("gal-album-{idx}"))
                                         .w(px(card_w))
                                         .p_2p5()
                                         .rounded(px(RADIUS_CARD))
@@ -322,7 +269,7 @@ impl CloudGalleryView {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.selected_album_id = Some(aid.clone());
                                             this.gallery_subtab = CloudGalleryTab::Photos;
-                                            reset_scroll("gal-timeline-grid-scroll");
+                                            this.timeline.top();
                                             cx.notify();
                                         }))
                                         .flex()
@@ -385,6 +332,7 @@ impl CloudGalleryView {
                                                             )
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
                                                                     if this.request_confirm(
                                                                         confirm_key.clone(),
                                                                         cx,
@@ -411,8 +359,18 @@ impl CloudGalleryView {
                                                 .text_color(palette.text_muted)
                                                 .child(format!("{} 项", alb.count)),
                                         )
-                                })),
-                        ),
+                                });
+                                div()
+                                    .w_full()
+                                    .px_6()
+                                    .h(px(cover_w + 98.0))
+                                    .flex()
+                                    .items_start()
+                                    .gap_4()
+                                    .children(cards)
+                                    .into_any_element()
+                            }).collect()
+                        }),
                     )),
             )
     }
@@ -423,56 +381,49 @@ impl CloudGalleryView {
         window_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let deleted = &self.cloud_snapshot(cx).deleted_medias;
+        let snapshot = self.cloud_snapshot(cx);
+        let count = snapshot.deleted_medias.len();
         let card_bg = comp_card_bg(palette);
 
-        let avail_w = (window_width - SIDEBAR_WIDTH_PX - 52.0).max(520.0);
-        let cols: usize = if avail_w >= 860.0 { 5 } else { 4 };
+        let avail_w = (window_width - SIDEBAR_WIDTH_PX - 52.0).max(160.0);
+        let cols = if avail_w >= 860.0 {
+            5
+        } else {
+            (avail_w / 160.0).floor().clamp(1.0, 4.0) as usize
+        };
         let card_w = ((avail_w - 12.0 * (cols as f32 - 1.0)) / cols as f32).floor() - 1.0;
         let thumb_w = (card_w - 16.0).max(108.0);
 
-        scroll_view(
+        let panel = div().size_full().flex().flex_col().py_3().gap_4();
+        if count == 0 {
+            return panel.px_6().child(ui_empty_state_card(
+                "暂无删除的内容",
+                "最近删除的照片和视频将在此保留 30 天",
+                false,
+                palette,
+            ));
+        }
+        let list = virtual_scroll_list(
             "gal-trash-grid-scroll",
-            div()
-                .w_full()
-                .px_6()
-                .py_3()
-                .gap_4()
-                .when(!deleted.is_empty(), |col| {
-                    col.child(
-                        div()
-                            .text_size(px(FONT_BODY_SM))
-                            .text_color(palette.text_muted)
-                            .child("最近删除内容最多保留 30 天，逾期将自动永久删除"),
-                    )
-                })
-                .when(deleted.is_empty(), |col| {
-                    col.child(ui_empty_state_card(
-                        "暂无删除的内容",
-                        "最近删除的照片和视频将在此保留 30 天",
-                        false,
-                        palette,
-                    ))
-                })
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap_3()
-                        .children(deleted.iter().enumerate().map(|(idx, media)| {
+            count.div_ceil(cols),
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|row| {
+                        let end = ((row + 1) * cols).min(count);
+                        let cards = (row * cols..end).map(|idx| {
+                            let media = &snapshot.deleted_medias[idx];
                             let view_id = media.file_id.clone();
                             let rec_id = media.file_id.clone();
                             let rec_tag = media.tag.clone();
                             let purge_id = media.file_id.clone();
                             let purge_tag = media.tag.clone();
                             let confirm_key = format!("media_purge:{purge_id}");
-                            let confirming = self.confirm.as_deref() == Some(confirm_key.as_str());
+                            let confirming = this.confirm.as_deref() == Some(confirm_key.as_str());
                             let remain = remain_days_from_delete_time(media.delete_time);
 
                             div()
                                 .id(("gal-trash-card", idx))
+                                .debug_selector(|| format!("gal-trash-{idx}"))
                                 .w(px(card_w))
                                 .p_2()
                                 .rounded(px(RADIUS_CARD_SM))
@@ -576,8 +527,29 @@ impl CloudGalleryView {
                                             ),
                                         ),
                                 )
-                        })),
-                ),
-        )
+                        });
+                        div()
+                            .w_full()
+                            .px_6()
+                            .h(px(thumb_w + 68.0))
+                            .flex()
+                            .items_start()
+                            .gap_3()
+                            .children(cards)
+                            .into_any_element()
+                    })
+                    .collect()
+            }),
+        );
+        panel
+            .child(
+                div()
+                    .px_6()
+                    .flex_shrink_0()
+                    .text_size(px(FONT_BODY_SM))
+                    .text_color(palette.text_muted)
+                    .child("最近删除内容最多保留 30 天，逾期将自动永久删除"),
+            )
+            .child(div().flex_1().min_h_0().w_full().child(list))
     }
 }

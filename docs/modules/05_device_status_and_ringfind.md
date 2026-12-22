@@ -134,7 +134,8 @@ sequenceDiagram
 
 ### 4.2 手机响应与 UI 复位
 
-- 手机响应按设备、操作实例、租约与方法关联，`service.snapshot.ringfind_operations` 独立暴露各设备的远端结果。本机音频不受远端响应影响。无法关联的重复响应不得确认新请求。
+- 手机响应按设备、操作实例、租约与方法关联，`ui.full_snapshot.ringfind_operations` 和 `ringfind.status.remote_operations` 暴露各设备的远端结果。本机音频不受远端响应影响。无法关联的重复响应不得确认新请求。
+- [应用接口](12_application_api.md) 的响铃订阅由实例回调驱动。注册操作、手机回执、本机超时和后台失败会通知订阅者，工作台按事件序号去重提示。
 - 本机 30 秒超时只停止本地音频；远端业务确认超时记录未知，不额外发送 STOP 命令或伪造停止应答。
 
 ### 4.3 BLE 细节

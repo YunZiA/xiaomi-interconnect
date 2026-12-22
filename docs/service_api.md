@@ -1,7 +1,7 @@
 # 剪贴板同步服务 API v1
 
 每个操作都是一对 UTF-8 JSON 请求/响应，由 `Runtime::dispatch_daemon_request`
-处理（它把协议方法转发给 `dispatch_service_api`）。请求必须携带显式 API 版本；
+解析后交给类型化分发器。请求必须携带显式 API 版本。
 响应固定为 `{"version":1,"ok":true,"result":{...}}` 或
 `{"version":1,"ok":false,"error":{"code":"...","message":"..."}}`。
 
@@ -11,21 +11,23 @@
 
 ## 传输方式
 
-没有守护进程、没有控制 socket、没有 stdin/stdout 协议、也没有 C ABI：GPUI 进程
-独占 `Runtime`，在进程内直接调用处理函数。
+主实例在同一进程内持有 `Runtime`。GPUI 通过 [Application API](modules/12_application_api.md) 的 `AppClient` 发起 Rust 原生命令。Unix 下已有的 `ui.sock` 同时承担单实例唤醒和本地 v1 调试。Windows 的单实例唤醒使用会话内命名对象。
+
+Unix 监听器将套接字权限设为 `0600`，读取命令前校验内核报告的对端 UID。每个连接只接受一条 `activate` 或 JSON 命令，推荐以换行结束。最多同时处理 16 个连接，命令上限为 1 MiB，读写分别限时 2 秒。读写超时不能作为业务取消的凭据。
+
+同一用户的本地程序仍能查询历史和设备信息并执行写命令。不要转发到网络或共享给其他用户。套接字输出会清空热点口令和远程挂载口令，字段形状保留。诊断记录应避免收集原始请求、历史正文、设备标识和本地路径。
 
 入站服务是同一进程内的线程（`src/runtime/service_threads.rs`，线程名
 `xiaomi-inbound-service`），事件与命令经 `src/runtime/service_bus.rs` 的强类型枚举
 （`XiaomiServiceMessage` 与 `XiaomiServiceCommand`）在内存通道中直接交换，无字符串前缀或
 Base64/JSON 二次编解码。
 
-工作台通过显式注入的 `DaemonClient` 调用类型化 Runtime 方法。`dispatch_daemon_request(&str)` 为 `ui.sock` 提供兼容文本入口。互传进度和通知状态经实例内业务接口更新，显式调用 `notify_trans.report` 仍经过统一过滤、去重和入库。
+两种入口共享 Runtime 的业务校验与状态写入。互传进度和通知状态经实例内业务接口更新，显式调用 `notify_trans.report` 仍经过统一过滤、去重和入库。
 
 ## 方法
 
-下表是**稳定子集**，不是完整路由清单。完整路由集合见
-`src/runtime/control_plane/mod.rs::dispatch_daemon_request` 的 `match`（以及它委派的各领域子模块与
-`dispatch_service_api` 路由）。
+下表列出**稳定子集**。完整路由见 `src/runtime/control_plane/mod.rs` 中的
+`dispatch_daemon_request_typed`、`dispatch_service_api_typed` 及各领域子模块。
 
 | 方法 | 预期阻塞 | 参数 | 结果 |
 | --- | --- | --- | --- |
@@ -41,6 +43,7 @@ Base64/JSON 二次编解码。
 | `clipboard.write_text` | 2s | `{"text":"..."}` | `{"accepted":true}`（本地写入，3 秒自抑制） |
 | `clipboard.history` | 2s | `{}` | 剪贴板记录数组（持久化 DB 或内存快照） |
 | `clipboard.clear_history` | 2s | `{}` | `{"deleted":<count>}` |
+| `remote_file.rename` | 等待挂载或 SMB 返回 | `{"device_id":"fixture-peer","src_path":"/sdcard/示例.txt","dst_path":"/sdcard/新名称.txt"}` | 成功返回 `{"ok":true}`。仅允许同一设备内的文件或目录重命名和移动。确认目标重名时返回 `remote_file_already_exists`，其他失败返回 `remote_file_rename_failed` |
 | `mishare.prepare_send` | 2s | `{"path":"/abs/file"}` | 出站元数据（`transfer_id`、`file_name`、`file_size`、`mime_type`、`sha256_hash`、`total_chunks`、`chunk_size`） |
 | `mishare.send` | 立即返回 | `{"path":"/abs/file","paths":["/abs/a",...],"target":"device_id_or_name"}` | `{"status":"accepted","transfer_id":"...","transfer_ids":["...",...],"file_name":"...","file_size":N,"target":"...","transport":"initiating","ble_only_hint":false}` |
 | `mishare.cancel` | 2s | `{"task_id":"..."}`（或 `transfer_id`） | `{"status":"cancelled","task_id":"...","packet_len":N}` |
@@ -60,7 +63,7 @@ Base64/JSON 二次编解码。
 | `mirror.inject_touch` | 2s | `{"device_id":"...","action":"down\|move\|up\|scroll","x":f64,"y":f64,"window_w":f64,"window_h":f64}` | 编码并注入多指触控或滚轮事件至指定设备的投屏控制通道 |
 | `mirror.inject_command` | 2s | `{"device_id":"...","command":"back\|home\|menu\|power","key_code":u32,"down":bool}` | 向指定设备的投屏通道注入系统导航指令或 Android KeyEvent 按键消息 |
 | `mirror.stop` | 2s | `{"device_id":"..."}`（可选） | 若指定 `device_id`/`ip` 则仅终止该设备的投屏会话与窗口；未指定则终止全部投屏会话 |
-| `mirror.request_idr` | 2s | `{"device_id":"..."}`（可选） | 发送 RTSP `SET_PARAMETER`（`wfd_idr_request`）请求指定（或全部）手机立即编码 IDR 关键帧 |
+| `mirror.request_idr` | 2s | `{"device_id":"..."}`（可选） | 通过 RTSP `SET_PARAMETER`（`wfd_idr_request`）请求指定设备的关键帧。空目标请求全部流，非空目标未匹配时不广播 |
 | `mirror.set_audio_routing` | 2s | `{"device_id":"...","ip":"...","audio_to_pc":bool,"toggle":bool}` | 切换指定设备投屏声音输出端（下发 `EVENT_PAD_SOUND_ON (32)` 并同步桌面音频播放器静音/恢复），返回 `{"audio_to_pc":bool,"delivered":N}` |
 | `config.notifications.get` / `.set` | 2s | `{}` / `{"enabled":bool}` | `{"enabled":bool}` |
 | `config.tray_flash.get` / `.set` | 2s | `{}` / `{"enabled":bool}` | `{"enabled":bool}` |
@@ -277,9 +280,8 @@ aiot_actions, audio_cast_receiver, screen_mirror_cast
 
 GPUI 桌面二进制（`xiaomi_interconnect`）独占剪贴板监视器
 （`host::local_clipboard`）、SQLite 连接（`host::storage`）、小米传输层
-（`src/runtime/sync`）与入站服务线程（`src/runtime/service_threads.rs`）。不存在
-`clipboard_sync_daemon`，也没有控制 socket：GPUI 在进程内独占发布的
-`Arc<Runtime>`，所有 UI 调用直接进入 `Runtime::dispatch_daemon_request`；底层的协议、发现、认证与平台 BLE/P2P 驱动已迁入 `interconnect-sdk/crates/`（`interconnect-core` 与 `interconnect-driver-{linux,windows}`）并由 `Runtime` 装配。入站服务是本进程的一个线程——没有子可执行文件、没有管道、没有 stdin 命令流。
+（`src/runtime/sync`）与入站服务线程（`src/runtime/service_threads.rs`）。
+`src/bootstrap.rs` 在取得单实例锁后装配并注入客户端。协议、发现、认证与平台 BLE/P2P 驱动位于同仓独立的 `interconnect-sdk/crates/`，由 `Runtime` 装配。应用无需额外守护进程。
 
 `LaunchMode::from_args` 识别三种模式：
 

@@ -14,7 +14,7 @@ use gpui::{
 };
 
 use crate::gpui_app::assets::app_icon;
-use crate::gpui_app::backend::{AppSnapshot, DaemonClient};
+use crate::application_api::{events::Domain, AppResult, AppSnapshot, AppClient};
 use crate::gpui_app::components::{FocusScopeExt, reset_scroll};
 use crate::gpui_app::components::{
     HEADER_HEIGHT_PX, WindowDragExt, ui_icon_button, ui_popover_backdrop, ui_window_controls,
@@ -59,7 +59,7 @@ mod tests {
                 let writes = writes.clone();
                 view.update_setting(
                     |snapshot| snapshot.spoof_as_pad = enabled,
-                    move |_| {
+                    move |_| async move {
                         writes.lock().unwrap().push(id);
                         Ok(())
                     },
@@ -81,9 +81,11 @@ mod tests {
     }
 }
 
+type SettingWrite = std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<()>>>>;
+
 struct SettingCommand {
     revision: SnapshotCommand,
-    write: Box<dyn FnOnce(DaemonClient) -> anyhow::Result<()> + Send>,
+    write: Box<dyn FnOnce(AppClient) -> SettingWrite>,
     success: Option<&'static str>,
     failure: &'static str,
 }
@@ -92,18 +94,18 @@ impl_page_services!(ControlCenterModal);
 
 impl ControlCenterModal {
     /// 设置变更统一使用 Store 的命令租约：先展示乐观值，再由后台写入及读取确认状态。
-    fn update_setting(
+    fn update_setting<F: std::future::Future<Output = AppResult<()>> + 'static>(
         &mut self,
         optimistic: impl FnOnce(&mut AppSnapshot),
-        write: impl FnOnce(DaemonClient) -> anyhow::Result<()> + Send + 'static,
+        write: impl FnOnce(AppClient) -> F + 'static,
         success: Option<&'static str>,
         failure: &'static str,
         cx: &mut Context<Self>,
     ) {
-        self.update_snapshot(cx, optimistic);
-        let revision = self.begin_snapshot_command(cx);
+        self.update_snapshot(Domain::Settings, cx, optimistic);
+        let revision = self.begin_snapshot_command(Domain::Settings, cx);
         self.pending_settings.push_back(SettingCommand {
-            revision, write: Box::new(write), success, failure,
+            revision, write: Box::new(move |client| Box::pin(write(client))), success, failure,
         });
         cx.notify();
         self.run_next_setting(cx);
@@ -118,15 +120,9 @@ impl ControlCenterModal {
         self.setting_in_progress = true;
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
-            let (result, snapshot) = cx
-                .background_executor()
-                .spawn(async move {
-                    let result = write(client.clone());
-                    (result, client.fetch_snapshot())
-                })
-                .await;
+            let result = write(client).await;
+            drop(revision);
             let _ = this.update(cx, |this, cx| {
-                this.replace_snapshot(&revision, snapshot, cx);
                 match result {
                     Ok(()) => {
                         if let Some(message) = success {
@@ -159,7 +155,8 @@ impl ControlCenterModal {
             },
         )
         .detach();
-        cx.observe(&services.runtime, |this, _, cx| {
+        cx.subscribe(&services.runtime, |this, _, domain, cx| {
+            if !matches!(domain, Domain::Account | Domain::Device | Domain::Settings) { return; }
             let snapshot_name = this.snapshot(cx).device_name.clone();
             // 用户正在编辑时保留未提交的草稿；只同步仍等于上次已知值的输入框。
             if snapshot_name != this.last_synced_device_name
@@ -213,7 +210,7 @@ impl ControlCenterModal {
                         let display = dir.to_string_lossy().into_owned();
                         this.update_setting(
                             |snapshot| snapshot.mishare_save_dir = display,
-                            move |client| client.set_mishare_save_dir(&dir),
+                            move |client| async move { client.settings().set_mishare_save_dir(dir).await },
                             Some("已更新小米互传保存位置"), "设置保存目录失败", cx,
                         );
                     });

@@ -1,7 +1,7 @@
 //! 互传任务进度与本地文件路径。
 
 use super::*;
-use crate::services::file_transfer::engine::TransferPhase;
+use crate::application_api::AppError;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MiShareTransferView {
@@ -13,7 +13,7 @@ pub struct MiShareTransferView {
     pub phase: TransferPhase,
     /// 传输失败（记录保留，供用户查看原因或删除）。
     pub failed: bool,
-    pub error_message: String,
+    pub error: Option<AppError>,
     pub start_time_ms: i64,
     /// 当前传输速度（字节/秒）；0 表示暂无有效采样（未开始/已完成）。
     pub speed_bps: u64,
@@ -22,7 +22,6 @@ pub struct MiShareTransferView {
     pub transport_channel: String,
     pub time_label: String,
     pub file_path: Option<PathBuf>,
-    pub icon_path: SharedString,
 }
 
 /// 将 Unix 时间戳（兼容秒/毫秒/微秒/纳秒）格式化为本地时间文本；无效或非真实纪元值返回空串。
@@ -56,7 +55,7 @@ impl MiShareTransferView {
         transferred_bytes: u64,
         is_complete: bool,
         failed: bool,
-        error_message: String,
+        error: Option<AppError>,
         start_time_ms: i64,
         speed_bps: u64,
         is_inbound: bool,
@@ -74,16 +73,21 @@ impl MiShareTransferView {
             .map(PathBuf::from);
         let peer_device_name = strip_owner_prefix(raw_peer_name.trim());
         let time_label = format_local_transfer_time(start_time_ms);
-        let icon_path = resolve_file_name_icon(&file_name);
         Self {
             transfer_id,
             file_name,
             total_bytes,
             transferred_bytes,
             is_complete,
-            phase: if is_complete { TransferPhase::Completed } else if failed { TransferPhase::Failed } else { TransferPhase::Connecting },
+            phase: if is_complete {
+                TransferPhase::Completed
+            } else if failed {
+                TransferPhase::Failed
+            } else {
+                TransferPhase::Connecting
+            },
             failed,
-            error_message,
+            error,
             start_time_ms,
             speed_bps,
             is_inbound,
@@ -91,7 +95,6 @@ impl MiShareTransferView {
             transport_channel: transport_channel.trim().to_owned(),
             time_label,
             file_path,
-            icon_path,
         }
     }
 
@@ -114,14 +117,24 @@ impl MiShareTransferView {
             transferred_bytes,
             progress.is_complete,
             progress.failed,
-            progress.error_message.clone(),
+            if progress.rejected {
+                Some(AppError::TransferRejected)
+            } else if progress.phase
+                == crate::services::file_transfer::engine::TransferPhase::Cancelled
+            {
+                Some(AppError::Cancelled)
+            } else {
+                progress
+                    .failed
+                    .then(|| AppError::Internal("transfer_failed".into()))
+            },
             i64::try_from(progress.start_time_ms).unwrap_or(0),
             progress.speed_bps.max(0) as u64,
             is_inbound,
             &progress.peer_device_name,
             progress.transport_channel.clone(),
         );
-        view.phase = progress.phase;
+        view.phase = progress.phase.into();
         view
     }
 
@@ -153,10 +166,10 @@ impl MiShareTransferView {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             val.get("failed").and_then(Value::as_bool).unwrap_or(false),
-            val.get("error_message")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
+            val.get("rejected")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                .then_some(AppError::TransferRejected),
             val.get("start_time_ms")
                 .and_then(Value::as_i64)
                 .unwrap_or(0),
@@ -194,6 +207,9 @@ impl MiShareTransferView {
             TransferPhase::Transferring => "正在传输",
             TransferPhase::AwaitingConfirmation => "等待完成确认",
             TransferPhase::Completed => "已完成",
+            TransferPhase::Failed if self.error == Some(AppError::TransferRejected) => {
+                "对端已拒绝接收"
+            }
             TransferPhase::Failed => "传输失败",
             TransferPhase::Cancelled => "已取消",
             TransferPhase::OutcomeUnknown => "远端结果未知",

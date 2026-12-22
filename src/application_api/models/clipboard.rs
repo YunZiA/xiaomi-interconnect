@@ -12,6 +12,20 @@ pub enum HistoryFilter {
 }
 
 impl HistoryFilter {
+    fn accepts(self, kind: ContentKind, favorite: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Text => kind == ContentKind::Text,
+            Self::Image => kind == ContentKind::Image,
+            Self::File => kind == ContentKind::File,
+            Self::Favorites => favorite,
+        }
+    }
+
+    pub(crate) fn matches_header(self, record: &ClipboardRecord) -> bool {
+        self.accepts(ContentKind::from_mime(&record.mime_type), record.is_favorite)
+    }
+
     pub const ALL: [HistoryFilter; 5] = [
         Self::All,
         Self::Text,
@@ -36,6 +50,19 @@ pub enum ContentKind {
     Text,
     Image,
     File,
+}
+
+impl ContentKind {
+    fn from_mime(mime: &str) -> Self {
+        let lower = mime.to_ascii_lowercase();
+        if lower.is_empty() || lower.starts_with("text/") {
+            Self::Text
+        } else if lower.starts_with("image/") {
+            Self::Image
+        } else {
+            Self::File
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,14 +94,7 @@ impl ClipboardItemView {
         created_at_ms: i64,
         is_favorite: bool,
     ) -> Self {
-        let lower_mime = mime_type.to_ascii_lowercase();
-        let kind = if lower_mime.starts_with("text/") {
-            ContentKind::Text
-        } else if lower_mime.starts_with("image/") {
-            ContentKind::Image
-        } else {
-            ContentKind::File
-        };
+        let kind = ContentKind::from_mime(&mime_type);
         let kind_label = match kind {
             ContentKind::Image => "图片",
             ContentKind::File => "文件",
@@ -129,20 +149,20 @@ impl ClipboardItemView {
     }
 
     /// 从强类型 [`ClipboardRecord`] 构造剪贴板条目视图。
-    pub fn from_record(record: &ClipboardRecord) -> Self {
+    pub fn from_record(record: ClipboardRecord) -> Self {
         let mime_type = if record.mime_type.is_empty() {
             "text/plain".to_owned()
         } else {
-            record.mime_type.clone()
+            record.mime_type
         };
         Self::build(
             record.id,
-            record.content.clone(),
+            record.content,
             mime_type,
             record.is_across_devices,
-            record.source_device_id.clone().filter(|s| !s.is_empty()),
-            record.source_device_name.clone().filter(|s| !s.is_empty()),
-            record.source_device_type.clone().filter(|s| !s.is_empty()),
+            record.source_device_id.filter(|s| !s.is_empty()),
+            record.source_device_name.filter(|s| !s.is_empty()),
+            record.source_device_type.filter(|s| !s.is_empty()),
             record.created_at_ms,
             record.is_favorite,
         )
@@ -198,14 +218,7 @@ impl ClipboardItemView {
     }
 
     pub fn kind(&self) -> ContentKind {
-        let lower = self.mime_type.to_ascii_lowercase();
-        if lower.starts_with("text/") {
-            ContentKind::Text
-        } else if lower.starts_with("image/") {
-            ContentKind::Image
-        } else {
-            ContentKind::File
-        }
+        ContentKind::from_mime(&self.mime_type)
     }
 
     pub fn is_image(&self) -> bool {
@@ -233,18 +246,12 @@ impl ClipboardItemView {
     }
 
     pub fn source_label(&self) -> String {
-        if !self.is_across_devices {
-            return "本机".to_owned();
-        }
-        if let Some(name) = self.source_device_name.as_deref().filter(|s| !s.is_empty()) {
-            return format!("来自 {name}");
-        }
-        match self.source_device_type.as_deref() {
-            Some("phone") => "来自手机".to_owned(),
-            Some("pad") => "来自平板".to_owned(),
-            Some("pc") => "来自电脑".to_owned(),
-            _ => "来自其他设备".to_owned(),
-        }
+        source_label(self.is_across_devices, self.source_device_name.as_deref(), self.source_device_type.as_deref())
+    }
+
+    pub(crate) fn matches_source(record: &ClipboardRecord, query: &str) -> bool {
+        source_label(record.is_across_devices, record.source_device_name.as_deref(), record.source_device_type.as_deref())
+            .to_lowercase().contains(query)
     }
 
     pub fn relative_time(&self) -> String {
@@ -264,23 +271,25 @@ impl ClipboardItemView {
         }
     }
 
-    pub fn matches_filter(&self, filter: HistoryFilter, query: &str) -> bool {
-        let filter_ok = match filter {
-            HistoryFilter::All => true,
-            HistoryFilter::Text => self.kind() == ContentKind::Text,
-            HistoryFilter::Image => self.kind() == ContentKind::Image,
-            HistoryFilter::File => self.kind() == ContentKind::File,
-            HistoryFilter::Favorites => self.is_favorite,
-        };
-        if !filter_ok {
-            return false;
-        }
-        let q = query.trim().to_lowercase();
-        if q.is_empty() {
-            return true;
-        }
-        self.content.to_lowercase().contains(&q)
-            || self.source_label().to_lowercase().contains(&q)
-            || self.file_name().to_lowercase().contains(&q)
+    /// 查询词由调用方统一去除两侧空格并转换为小写。
+    pub(crate) fn matches_search(&self, query: &str) -> bool {
+        self.content.to_lowercase().contains(query)
+            || self.source_label().to_lowercase().contains(query)
+            || self.file_name().to_lowercase().contains(query)
+    }
+}
+
+fn source_label(across_devices: bool, name: Option<&str>, kind: Option<&str>) -> String {
+    if !across_devices {
+        return "本机".into();
+    }
+    if let Some(name) = name.filter(|s| !s.is_empty()) {
+        return format!("来自 {name}");
+    }
+    match kind {
+        Some("phone") => "来自手机".into(),
+        Some("pad") => "来自平板".into(),
+        Some("pc") => "来自电脑".into(),
+        _ => "来自其他设备".into(),
     }
 }

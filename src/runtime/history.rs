@@ -7,6 +7,7 @@ use crate::host::config::DEFAULT_TTL_SECONDS;
 use crate::host::storage::ClipboardRecord;
 use crate::host::storage::Database;
 use crate::host::storage::MAX_RECORD_CONTENT_BYTES;
+use crate::host::storage::{SearchCandidates, SearchIndex, SearchProbe};
 use anyhow::Context;
 use image::codecs::png::PngEncoder;
 use image::ExtendedColorType;
@@ -37,13 +38,19 @@ pub(super) struct HistoryState {
     data_dir: PathBuf,
     limit: usize,
     settings: Arc<Configuration>,
-    runtime_history: Mutex<VecDeque<ClipboardRecord>>,
+    runtime_history: Mutex<VecDeque<MemoryRecord>>,
     runtime_record_id: AtomicI64,
     pending_events: Mutex<VecDeque<PendingClipboardEvent>>,
     next_event_sequence: AtomicU64,
     history_write_lock: Mutex<()>,
     /// 清理持久历史的过渡状态；与持久化设置本身不是同一个值。
     persistence_suspended: AtomicBool,
+}
+
+/// 临时历史的索引随记录一起淘汰，关闭持久化时不会写入数据库。
+struct MemoryRecord {
+    record: ClipboardRecord,
+    index: SearchIndex,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -131,23 +138,63 @@ impl HistoryState {
             && self.settings.read().is_ok_and(|config| config.persist_clipboard_history)
     }
 
-    fn prune_runtime_history(&self, history: &mut VecDeque<ClipboardRecord>) {
+    fn prune_runtime_history(&self, history: &mut VecDeque<MemoryRecord>) {
         let Ok(settings) = self.settings.read() else { return; };
         let cutoff = chrono::Utc::now().timestamp_millis() - settings.ttl_seconds * 1000;
         drop(settings);
-        history.retain(|record| record.is_favorite || record.created_at_ms >= cutoff);
+        history.retain(|item| item.record.is_favorite || item.record.created_at_ms >= cutoff);
         while history.len() > self.limit {
             history.pop_front();
         }
     }
 
     pub(super) fn records(&self) -> anyhow::Result<Vec<ClipboardRecord>> {
+        self.page(0, self.limit)
+    }
+
+    pub(super) fn page(&self, offset: usize, limit: usize) -> anyhow::Result<Vec<ClipboardRecord>> {
+        let limit = limit.min(self.limit.saturating_sub(offset));
+        if limit == 0 { return Ok(Vec::new()); }
         if self.history_persistence_enabled() {
-            return self.db.get_history(self.limit);
+            let cutoff_ms = chrono::Utc::now().timestamp_millis() - i64::from(self.ttl_seconds()) * 1000;
+            return self.db.history_page(offset, limit, cutoff_ms);
         }
         let mut history = self.runtime_history.lock().unwrap();
         self.prune_runtime_history(&mut history);
-        Ok(history.iter().cloned().collect())
+        Ok(history.iter().skip(offset).take(limit).map(|item| item.record.clone()).collect())
+    }
+
+    /// 工作台只在配置允许的最近记录范围内筛选。临时历史按写入顺序保存，展示时从最新项开始。
+    pub(super) fn headers(&self, offset: usize, limit: usize) -> anyhow::Result<Vec<ClipboardRecord>> {
+        let limit = limit.min(self.limit.saturating_sub(offset));
+        if self.history_persistence_enabled() {
+            let cutoff = chrono::Utc::now().timestamp_millis() - i64::from(self.ttl_seconds()) * 1000;
+            return self.db.history_headers(offset, limit, cutoff);
+        }
+        let mut history = self.runtime_history.lock().unwrap();
+        self.prune_runtime_history(&mut history);
+        Ok(history.iter().rev().skip(offset).take(limit).map(|item| &item.record).map(|r| ClipboardRecord {
+            id: r.id, content: String::new(), mime_type: r.mime_type.clone(),
+            is_across_devices: r.is_across_devices,
+            source_device_id: r.source_device_id.clone(),
+            source_device_name: r.source_device_name.clone(),
+            source_device_type: r.source_device_type.clone(),
+            created_at_ms: r.created_at_ms, is_favorite: r.is_favorite,
+        }).collect())
+    }
+
+    pub(super) fn fill_content(&self, records: &mut [ClipboardRecord]) -> anyhow::Result<()> {
+        if self.history_persistence_enabled() {
+            return self.db.fill_history_content(records);
+        }
+        let history = self.runtime_history.lock().unwrap();
+        for record in records {
+            // 临时主键在写锁内递增，过期淘汰和删除均保持队列顺序。
+            let pos = history.binary_search_by_key(&record.id, |item| item.record.id)
+                .ok().context("剪贴板历史已变化")?;
+            record.content.clone_from(&history[pos].record.content);
+        }
+        Ok(())
     }
 
     pub(super) fn cursor(&self) -> u64 {
@@ -188,9 +235,10 @@ impl HistoryState {
             record.id = self
                 .runtime_record_id
                 .fetch_add(1, Ordering::Relaxed);
+            let index = SearchIndex::new(&record.content);
             let mut history = self.runtime_history.lock().unwrap();
             self.prune_runtime_history(&mut history);
-            history.push_back(record.clone());
+            history.push_back(MemoryRecord { record: record.clone(), index });
             self.prune_runtime_history(&mut history);
         }
         let record_bytes = pending_record_bytes(&record);
@@ -288,7 +336,7 @@ impl HistoryState {
         if self.history_persistence_enabled() {
             self.db.delete_record(id)?;
         } else {
-            self.runtime_history.lock().unwrap().retain(|record| record.id != id);
+            self.runtime_history.lock().unwrap().retain(|item| item.record.id != id);
         }
         Ok(())
     }
@@ -299,7 +347,8 @@ impl HistoryState {
             return self.db.toggle_favorite(id);
         }
         let mut history = self.runtime_history.lock().unwrap();
-        let record = history.iter_mut().find(|record| record.id == id).context("剪贴板记录不存在")?;
+        let record = history.iter_mut().map(|item| &mut item.record)
+            .find(|record| record.id == id).context("剪贴板记录不存在")?;
         record.is_favorite = !record.is_favorite;
         Ok(record.is_favorite)
     }
@@ -311,7 +360,7 @@ impl HistoryState {
         }
         let mut history = self.runtime_history.lock().unwrap();
         let before = history.len();
-        history.retain(|record| record.is_favorite);
+        history.retain(|item| item.record.is_favorite);
         Ok(before - history.len())
     }
 
@@ -360,19 +409,42 @@ impl HistoryState {
 }
 
 impl Runtime {
+    /// 仅用于排除一定不含查询词的正文。动态来源名和最终的精确匹配仍由调用方处理。
+    pub(crate) fn clipboard_search_candidates(
+        &self, ids: &[i64], query: &str,
+    ) -> anyhow::Result<SearchCandidates> {
+        let probe = SearchProbe::new(query);
+        if self.history.history_persistence_enabled() {
+            return self.history.db.search_candidates(ids, &probe);
+        }
+        let requested: std::collections::HashSet<_> = ids.iter().copied().collect();
+        let history = self.history.runtime_history.lock().unwrap();
+        let hits = history.iter()
+            .filter(|item| requested.contains(&item.record.id) && item.index.may_match(&probe))
+            .map(|item| item.record.id).collect();
+        Ok(SearchCandidates::from_indexed(hits))
+    }
+
+    pub(crate) fn fill_clipboard_search_results(
+        &self, candidates: &SearchCandidates, records: &mut [ClipboardRecord],
+    ) -> anyhow::Result<()> {
+        self.history.fill_content(records)?;
+        candidates.index_loaded(&self.history.db, records)
+    }
+
     pub(crate) fn enqueue_record(self: &Arc<Self>, record: ClipboardRecord) -> anyhow::Result<ClipboardRecord> {
         self.enqueue_record_with_storage(record).map(|(record, _)| record)
     }
 
     pub(crate) fn enqueue_record_with_storage(self: &Arc<Self>, record: ClipboardRecord) -> anyhow::Result<(ClipboardRecord, bool)> {
         let result = self.history.enqueue_record_with_storage(record)?;
-        self.notify_ui_changed();
+        self.changes.notify(super::Domain::Clipboard);
         Ok(result)
     }
 
     fn history_operation_result(self: &Arc<Self>, result: anyhow::Result<i32>, operation: &str) -> i32 {
         match result {
-            Ok(value) => { self.notify_ui_changed(); value }
+            Ok(value) => { self.changes.notify(super::Domain::Clipboard); value }
             Err(error) => { self.set_last_error(format!("{operation}：{error:#}")); -1 }
         }
     }
@@ -411,7 +483,7 @@ impl Runtime {
         match result {
             Ok(()) => {
                 *crate::host::lock_policy::reset_cache(&self.last_error, "运行时诊断") = None;
-                self.notify_ui_changed();
+                self.changes.notify(super::Domain::Clipboard);
                 0
             }
             Err(error) => { self.set_last_error(format!("{error:#}")); -1 }

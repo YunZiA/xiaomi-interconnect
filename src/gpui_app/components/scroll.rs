@@ -1,4 +1,4 @@
-//! 滚动视口、固定行高虚拟滚动列表与滚动位置复位辅助。
+//! 滚动视口、等高和可变行高虚拟列表与共用滚动条。
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -34,7 +34,43 @@ pub fn reset_scroll(id: &'static str) {
     });
 }
 
-fn render_scrollbar_track(id: &'static str, handle: ScrollHandle) -> Stateful<Div> {
+#[derive(Clone)]
+enum ScrollTarget {
+    View(ScrollHandle),
+    List(gpui::ListState),
+}
+
+impl ScrollTarget {
+    fn bounds(&self) -> gpui::Bounds<gpui::Pixels> {
+        match self {
+            Self::View(handle) => handle.bounds(),
+            Self::List(state) => state.viewport_bounds(),
+        }
+    }
+
+    fn max_offset(&self) -> gpui::Point<gpui::Pixels> {
+        match self {
+            Self::View(handle) => handle.max_offset(),
+            Self::List(state) => state.max_offset_for_scrollbar(),
+        }
+    }
+
+    fn offset(&self) -> gpui::Point<gpui::Pixels> {
+        match self {
+            Self::View(handle) => handle.offset(),
+            Self::List(state) => state.scroll_px_offset_for_scrollbar(),
+        }
+    }
+
+    fn set_offset(&self, offset: gpui::Point<gpui::Pixels>) {
+        match self {
+            Self::View(handle) => handle.set_offset(offset),
+            Self::List(state) => state.set_offset_from_scrollbar(offset),
+        }
+    }
+}
+
+fn render_scrollbar_track(id: &'static str, handle: ScrollTarget) -> Stateful<Div> {
     div()
         .id((id, 2usize))
         .absolute()
@@ -126,7 +162,7 @@ pub fn scroll_view(id: &'static str, inner: Div) -> Stateful<Div> {
                 .track_scroll(&handle)
                 .child(inner.w_full().flex().flex_col()),
         )
-        .child(render_scrollbar_track(id, handle))
+        .child(render_scrollbar_track(id, ScrollTarget::View(handle)))
 }
 
 /// 等高列表项的虚拟滚动视口（基于 `gpui::uniform_list` 按可视区域惰性渲染，右侧共用自绘滚动条）。
@@ -155,5 +191,63 @@ where
                 .size_full()
                 .track_scroll(&uhandle),
         )
-        .child(render_scrollbar_track(id, base_handle))
+        .child(render_scrollbar_track(id, ScrollTarget::View(base_handle)))
+}
+
+/// 页面持有测量结果。仅在数据或尺寸变化时重建高度估计，保留续页前的行内偏移。
+pub(crate) struct MeasuredList {
+    pub(crate) state: gpui::ListState,
+    estimate: gpui::Pixels,
+}
+
+impl Default for MeasuredList {
+    fn default() -> Self {
+        Self {
+            state: gpui::ListState::new(0, gpui::ListAlignment::Top, px(80.0)),
+            estimate: px(0.0),
+        }
+    }
+}
+
+impl MeasuredList {
+    pub(crate) fn top(&self) {
+        self.state.scroll_to(Default::default());
+    }
+
+    pub(crate) fn update(&mut self, count: usize, estimate: f32, changed: bool) {
+        self.estimate = px(estimate);
+        if changed || count != self.state.item_count() {
+            let mut anchor = self.state.logical_scroll_top();
+            anchor.item_ix = anchor.item_ix.min(count.saturating_sub(1));
+            self.state.reset_with_uniform_height(count, self.estimate);
+            self.state.scroll_to(anchor);
+        }
+    }
+
+    pub(crate) fn render(
+        &self,
+        id: &'static str,
+        render: impl FnMut(usize, &mut Window, &mut App) -> gpui::AnyElement + 'static,
+    ) -> Stateful<Div> {
+        let state = self.state.clone();
+        let previous_width = state.viewport_bounds().size.width;
+        let estimate = self.estimate;
+        // gpui-pre 0.3.14 的 List::prepaint 在首帧和宽度变化时清空行高提示。
+        // 在滚动条读取总高度前补回屏外行的估值，保留刚测出的可见行高度。
+        let restore_estimates = gpui::canvas(
+            move |_, _, _| {
+                if previous_width != state.viewport_bounds().size.width {
+                    state.with_uniform_item_height(estimate);
+                }
+            },
+            |_, _, _, _| {},
+        );
+        div()
+            .id(id)
+            .relative()
+            .size_full()
+            .child(gpui::list(self.state.clone(), render).size_full())
+            .child(restore_estimates.absolute().size(px(0.0)))
+            .child(render_scrollbar_track(id, ScrollTarget::List(self.state.clone())))
+    }
 }

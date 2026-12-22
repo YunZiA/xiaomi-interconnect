@@ -1,0 +1,23 @@
+name: Application architecture
+
+on:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'scripts/check_arch.sh'
+      - '.github/workflows/application-architecture.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  architecture:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: 检查桌面应用和互联 SDK 依赖方向
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep
+          bash scripts/check_arch.sh

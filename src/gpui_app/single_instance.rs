@@ -30,8 +30,10 @@ pub(super) fn acquire_single_ui_instance() -> Option<UnixListener> {
         let _ = fs::create_dir_all(parent);
     }
     let _ = fs::remove_file(&sock_path);
+    use std::os::unix::fs::PermissionsExt;
     let listener = UnixListener::bind(&sock_path).ok()?;
-    let _ = listener.set_nonblocking(true);
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).ok()?;
+    listener.set_nonblocking(true).ok()?;
     Some(listener)
 }
 
@@ -138,12 +140,53 @@ fn activate_existing_window() {
 #[cfg(target_os = "windows")]
 const UI_ACTIVATE_EVENT_NAME: &str = "Local\\com.xiaomi.interconnect.activate";
 
+/// 由系统线程池等待自动复位事件。回调只发唤醒通知，不持有窗口或 GPUI 上下文。
 #[cfg(target_os = "windows")]
-pub(super) fn create_ui_activate_event() -> Option<windows::Win32::Foundation::HANDLE> {
-    use windows::core::HSTRING;
-    use windows::Win32::System::Threading::CreateEventW;
+pub(super) struct ActivationWait {
+    event: windows::Win32::Foundation::HANDLE,
+    wait: windows::Win32::Foundation::HANDLE,
+}
 
-    unsafe { CreateEventW(None, false, false, &HSTRING::from(UI_ACTIVATE_EVENT_NAME)).ok() }
+#[cfg(target_os = "windows")]
+impl ActivationWait {
+    pub(super) fn register() -> windows::core::Result<Self> {
+        use windows::core::HSTRING;
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::System::Threading::{
+            CreateEventW, RegisterWaitForSingleObject, INFINITE, WT_EXECUTEDEFAULT,
+        };
+
+        unsafe extern "system" fn activate(_: *mut std::ffi::c_void, _: bool) {
+            super::desktop_events::OPEN.notify_one();
+        }
+
+        unsafe {
+            let event = CreateEventW(None, false, false, &HSTRING::from(UI_ACTIVATE_EVENT_NAME))?;
+            let mut wait = HANDLE::default();
+            if let Err(error) = RegisterWaitForSingleObject(
+                &mut wait, event, Some(activate), None, INFINITE, WT_EXECUTEDEFAULT,
+            ) {
+                let _ = CloseHandle(event);
+                return Err(error);
+            }
+            Ok(Self { event, wait })
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ActivationWait {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows::Win32::System::Threading::UnregisterWaitEx;
+
+        // 必须先等待回调退出，再关闭被等待的句柄。
+        unsafe {
+            if UnregisterWaitEx(self.wait, Some(INVALID_HANDLE_VALUE)).is_ok() {
+                let _ = CloseHandle(self.event);
+            }
+        }
+    }
 }
 
 #[cfg(not(any(unix, target_os = "windows")))]

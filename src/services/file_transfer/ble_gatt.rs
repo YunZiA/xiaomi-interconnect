@@ -440,7 +440,7 @@ impl MiShareGattSession {
                                     )?;
                                     if resp.request_id != 1 || resp.task_id != transfer_id { continue; }
                                     if resp.reject_reason != 0 {
-                                        ft_engine.mark_failed(transfer_id, format!("手机拒绝互传请求 ({})", resp.reject_reason));
+                                        ft_engine.mark_rejected(transfer_id, &resp.reject_reason);
                                         bail!(
                                             "手机拒绝了隔空互传请求 (reject_reason={})",
                                             resp.reject_reason

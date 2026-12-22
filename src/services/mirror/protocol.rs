@@ -28,6 +28,14 @@ mod dispatch;
 pub(crate) mod trace;
 mod outbound;
 
+/// 已分配屏幕的控制意图。应用窗口的声音开关仅控制该窗口的本地播放。
+#[derive(Clone, Copy)]
+pub(crate) enum ScreenControl {
+    Navigate(i32),
+    RequestIdr,
+    Audio(bool),
+}
+
 /// `com.xiaomi.mirror:cast` 业务通道服务处理器（对应 `p194y3/AbstractC1055j.java` 与 `CommonMessageHandler.java`）。
 pub struct MirrorCastChannelService {
     local_device_id: String,

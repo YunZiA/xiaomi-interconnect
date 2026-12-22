@@ -88,7 +88,7 @@ impl Runtime {
         for (token, target, start) in fallbacks {
             self.send_xiaomi_ringfind_ble(&target, start, token);
         }
-        if changed { self.notify_ui_changed(); }
+        if changed { self.changes.notify(crate::application_events::Domain::Ring); }
     }
 
     /// 显式经 BLE GATT 共享通道发送开始/停止响铃指令（供无 WLAN 路由或 WLAN 子路由失败回退调用）。
@@ -197,11 +197,9 @@ impl Runtime {
                                 }
                                 Ok(())
                             });
-                            runtime.notify_ui_changed();
                         }
                         Err(err) => {
                             tracing::warn!(%addr, %dev_id_upper, ?err, "BLE GATT RingFind command failed");
-                            runtime.notify_ui_changed();
                         }
                     }
                 });
@@ -211,7 +209,6 @@ impl Runtime {
                 if sessions.get(&dev_id_upper).is_some_and(|current| Arc::ptr_eq(current, &attempt)) { sessions.remove(&dev_id_upper); }
                 drop(sessions);
                 ring.remote_failure(&token, RemoteRingPhase::Failed, format!("无法启动蓝牙响铃任务：{err}"));
-                self.notify_ui_changed();
             }
         } else {
             tracing::warn!(
@@ -221,7 +218,6 @@ impl Runtime {
                 "RingFind 没有可用的 BLE 路由（设备尚未被广播观测到或 BLE 运行时未启动）"
             );
             ring.remote_failure(&token, RemoteRingPhase::Failed, "未找到可用的蓝牙连接，无法向手机发送响铃指令");
-            self.notify_ui_changed();
         }
     }
 }

@@ -3,6 +3,54 @@
 use super::*;
 
 impl MirrorCastChannelService {
+    /// 按下和抬起必须发往同一屏幕。声音事件没有屏幕字段，仅允许主屏改变手机的发声端。
+    pub(crate) fn control_screen(
+        &self,
+        key: &MirrorScreenKey,
+        port: u16,
+        control: ScreenControl,
+    ) -> Option<()> {
+        let mut sessions = self.sessions.write().unwrap();
+        let peer = sessions.get_mut(&key.peer_id)?;
+        let cfg = peer.screens.get(&key.screen_id)?;
+        if !key.matches(cfg) || cfg.rtsp_port != port
+            || peer.signaling_lease_key() != key.signaling_lease || !peer.signaling_lease_is_live()
+        {
+            return None;
+        }
+        let frames = match control {
+            ScreenControl::Navigate(command_type) => [true, false].map(|down| {
+                MirrorCastMessage::Command(ProtoCommand {
+                    screen_id: key.screen_id, command_type, down,
+                }).encode()
+            }).into_iter().collect::<Vec<_>>(),
+            ScreenControl::Audio(enabled) if key.screen_id == 0 => vec![
+                MirrorCastMessage::SimpleEvent(
+                    ProtoSimpleEvent::pad_sound_routing(key.session_id, enabled)
+                ).encode()
+            ],
+            ScreenControl::Audio(_) | ScreenControl::RequestIdr => return Some(()),
+        };
+        if let Some(sender) = peer.signaling_sender() {
+            for frame in frames {
+                sender.send_lease_bound(frame).ok()?;
+            }
+        } else {
+            if let ScreenControl::Audio(enabled) = control {
+                peer.audio_to_sink = enabled;
+            }
+            // 无租约的本地分发沿用定向队列，先释放会话锁以保持队列锁顺序。
+            drop(sessions);
+            self.outbound_by_peer.lock().unwrap()
+                .entry(key.peer_id.clone()).or_default().extend(frames);
+            return Some(());
+        }
+        if let ScreenControl::Audio(enabled) = control {
+            peer.audio_to_sink = enabled;
+        }
+        Some(())
+    }
+
     /// 窗口输入不能在租约替换时迁移。已撤销的屏幕不回退到设备级队列。
     pub(crate) fn send_screen_input(
         &self,

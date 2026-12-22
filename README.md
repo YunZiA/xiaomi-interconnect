@@ -56,7 +56,7 @@
 
 1. **桌面前端与入口层 (`src/gpui_app/` & `src/main.rs`)**：
    - `LaunchMode::from_args` 解析 3 种启动角色：`MainWorkspace`（主界面 + 托盘）、`MiShareConfirm`（入站接收确认弹窗）、`Hidden`（静默自启；窗口最小化启动，关闭后隐藏到托盘）。
-   - `views/` 与 `components/` 仅通过 `gpui_app/backend/` 访问业务能力，不直接引用 `services/`、`runtime/` 或硬编码颜色。
+   - 页面按业务订阅 Store，通过 [Application API](docs/modules/12_application_api.md) 的 `AppClient` 访问账号、设备、互传等能力。托盘与主窗口共享同一实例。
 2. **运行时装配与控制面 (`src/runtime/`)**：
    - **单进程架构**：GUI 进程独占 `Arc<Runtime>`，集中实现 SDK 所需的 `HostAdapter`、`IdentityProvider`、`DriverFactory`、`ServiceRegistration` 与 `control_plane/`，负责生命周期管理与全局快照聚合。
    - 入站与控制线程和业务通道经强类型总线交换事件与命令，`services/` 不反向查询全局 `Runtime` 单例。
@@ -72,7 +72,7 @@
 ```text
 ┌──────────────────────────────────────────┐          ┌──────────────────────────────┐
 │  GPUI Desktop UI / Tray (src/gpui_app)   │          │  小米手机 / 平板 (HyperOS)   │
-│    │ 经 backend/ 与 control_plane/       │          │                              │
+│    │ Store → Application API (AppClient) │          │                              │
 │    ▼                                     │          │  milink / mi_connect_service │
 │  Runtime 装配与服务层 (src/runtime,      │          │                              │
 │    src/services/*, src/host, src/platform│          │                              │
@@ -190,9 +190,9 @@ xiaomi-interconnect/
 │   │   ├── tray.rs                     # 系统状态栏托盘 (Linux SNI / Windows Win32) 与剪贴板桥
 │   │   ├── assets.rs                   # 图标解析、机型渲染图与头像缓存
 │   │   ├── theme.rs                    # 亮/暗色语义色板与主题令牌（唯一颜色数据源）
-│   │   ├── store/                      # 异步云端数据状态存储
+│   │   ├── store/                      # 分业务订阅、账号云快照与交互反馈
 │   │   ├── components/                 # 基础 UI 组件库 (button/badge/card/checkbox/focus/popover/row/scroll/section/segmented/switch/text_input/tile_map)
-│   │   ├── views/                      # 主界面视图与独立弹窗
+│   │   └── views/                      # 主界面视图与独立弹窗
 │   │   │   ├── clipboard.rs            # 「剪贴板」列表与详情视图
 │   │   │   ├── mishare.rs              # 「小米互传」设备卡片与传输记录视图
 │   │   │   ├── interconnect.rs         # 「设备互联」在线设备视图
@@ -203,7 +203,8 @@ xiaomi-interconnect/
 │   │   │   ├── login.rs                # 账号登录与二次验证视图
 │   │   │   ├── control_center/         # 设置中心模态弹窗 (account/general/interconnect/diagnostics/about)
 │   │   │   └── mishare_window/         # 入站接收确认窗 (confirm_window.rs)
-│   │   └── backend/                    # 后端门面（client / map_tiles / 按域拆分的 models/）
+│   ├── bootstrap.rs                    # 主实例的运行时装配与依赖注入
+│   ├── application_api/                # AppClient、业务接口、模型、错误、订阅与 Unix 兼容入口
 │   ├── runtime/                        # ★ 2. 运行时装配、控制面与生命周期中枢
 │   │   ├── mod.rs                      # Arc<Runtime> 运行时聚合根
 │   │   ├── host_adapter.rs / identity_provider.rs / driver_factory.rs / service_registration.rs

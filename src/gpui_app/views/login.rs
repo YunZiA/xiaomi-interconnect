@@ -5,7 +5,7 @@ use gpui::{
 };
 
 use crate::gpui_app::assets::{app_icon, sidebar_icon};
-use crate::gpui_app::backend::{LoginStepOutcome, PassportLoginSession, VerifyChannel};
+use crate::application_api::{LoginAction, LoginOutcome, LoginSession, VerifyChannel};
 use crate::gpui_app::components::{
     ui_button, ui_checkbox, ui_icon_button, ButtonSize, ButtonVariant, CheckboxShape,
     FocusScopeExt, InputFrameStyle, WindowDragExt, ui_input_frame,
@@ -15,7 +15,7 @@ use crate::gpui_app::text_input::{TextInput, TextInputEvent};
 use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page::{impl_page_services, PageEvent, WorkspacePage};
 use gpui::{Entity, Render};
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LoginStage {
@@ -31,7 +31,7 @@ pub(crate) struct LoginView {
     resend_cooldown_secs: u32,
     login_stage: LoginStage,
     login_error: Option<String>,
-    login_session: Arc<std::sync::Mutex<PassportLoginSession>>,
+    login_session: LoginSession,
     account_input: Entity<TextInput>,
     password_input: Entity<TextInput>,
     code_input: Entity<TextInput>,
@@ -60,7 +60,8 @@ impl LoginView {
         })
         .detach();
 
-        services.observe_runtime(cx);
+        services.observe_domains(&[crate::application_api::events::Domain::Account], cx);
+        let login_session = services.client.account().login_session();
         Self {
             services,
             confirm: ConfirmGuard::default(),
@@ -69,7 +70,7 @@ impl LoginView {
             resend_cooldown_secs: 0,
             login_stage: LoginStage::Credentials,
             login_error: None,
-            login_session: Arc::new(std::sync::Mutex::new(PassportLoginSession::new())),
+            login_session,
             account_input,
             password_input,
             code_input,
@@ -80,7 +81,7 @@ impl LoginView {
         let client = self.client.clone();
         cx.background_executor()
             .spawn(async move {
-                if let Err(error) = client.migrate_saved_login() {
+                if let Err(error) = client.account().migrate_saved_login().await {
                     tracing::warn!(%error, "迁移旧版登录缓存失败，请重新输入密码");
                 }
             })
@@ -92,7 +93,7 @@ impl LoginView {
     fn open_login_view(&mut self, cx: &mut Context<Self>) {
         self.login_stage = LoginStage::Credentials;
         self.login_error = None;
-        let (saved_acc, saved_rem) = self.client.load_saved_login_metadata();
+        let (saved_acc, saved_rem) = self.client.account().load_saved_login_metadata();
         self.remember_password = saved_rem;
         if !saved_acc.is_empty() {
             self.account_input
@@ -100,14 +101,13 @@ impl LoginView {
         }
         self.password_input.update(cx, |input, cx| input.clear(cx));
         self.code_input.update(cx, |input, cx| input.clear(cx));
-        self.login_session = Arc::new(std::sync::Mutex::new(PassportLoginSession::new()));
+        self.login_session = self.client.account().login_session();
         self.active = true;
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
-            let (account, password, remember) = cx
-                .background_executor()
-                .spawn(async move { client.load_saved_login_credentials() })
-                .await;
+            let Ok((account, password, remember)) = client.account().load_saved_login_credentials().await else {
+                return;
+            };
             let _ = this.update(cx, |this, cx| {
                 if this.active
                     && matches!(this.login_stage, LoginStage::Credentials)
@@ -146,48 +146,29 @@ impl LoginView {
             cx.notify();
             return;
         }
+        let action = match stage {
+            LoginStage::Credentials => LoginAction::SignIn,
+            LoginStage::EnterCode(_) => LoginAction::Verify(code),
+        };
+        self.request_login(action, account, password, cx);
+    }
+
+    fn request_login(&mut self, action: LoginAction, account: String, secret: String, cx: &mut Context<Self>) {
         let remember = self.remember_password;
-
+        let resend = matches!(action, LoginAction::Resend);
         self.login_error = None;
-        self.set_busy_message(Some("正在连接小米账号服务…".to_owned()), cx);
+        let message = if resend { "正在重新发送验证码…" } else { "正在连接小米账号服务…" };
+        self.set_busy_message(Some(message.into()), cx);
         cx.notify();
-        let session_arc = self.login_session.clone();
-        let client = self.client.clone();
-        let snapshot_client = client.clone();
+        let session = self.login_session.clone();
         cx.spawn(async move |this, cx| {
-            let outcome = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut guard = session_arc
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("会话锁繁忙"))?;
-                    let step = match stage {
-                        LoginStage::Credentials => guard.login_blocking(&account, &password)?,
-                        LoginStage::EnterCode(_) => guard.verify_code_blocking(&code)?,
-                    };
-                    if let LoginStepOutcome::Authenticated(ref cred) = step {
-                        client.store_credential(cred)?;
-                        if let Err(error) = client.save_login_credentials(account.trim(), &password, remember) {
-                            tracing::warn!(%error, "无法在系统密钥环保存登录凭据");
-                        }
-                    }
-                    Ok::<(LoginStepOutcome, Option<VerifyChannel>), anyhow::Error>((
-                        step,
-                        guard.channel,
-                    ))
-                })
-                .await;
+            let outcome = session.submit(action, account, secret, remember).await;
 
-            // 登录网络步骤不占有快照租约；无论成功或失败，完成后重新读取权威状态。
-            let Ok(command) = this.update(cx, |this, cx| this.begin_snapshot_command(cx)) else { return; };
-            let snap = cx.background_executor()
-                .spawn(async move { snapshot_client.fetch_snapshot() })
-                .await;
             let _ = this.update(cx, |this, cx| {
                 this.set_busy_message(None, cx);
-                this.replace_snapshot(&command, snap, cx);
+                this.align_account(cx);
                 match outcome {
-                    Ok((LoginStepOutcome::Authenticated(_), _)) => {
+                    Ok(LoginOutcome::Authenticated) => {
                         this.password_input.update(cx, |i, cx| i.clear(cx));
                         this.code_input.update(cx, |i, cx| i.clear(cx));
                         this.active = false;
@@ -195,20 +176,16 @@ impl LoginView {
                         this.show_toast("小米账号已连接并开启同步", cx);
                         this.sync_cloud_all(cx);
                     }
-                    Ok((
-                        LoginStepOutcome::CodeSent {
-                            cooldown_secs,
-                            rate_limited,
-                        },
-                        ch,
-                    )) => {
-                        this.login_stage =
-                            LoginStage::EnterCode(ch.unwrap_or(VerifyChannel::Sms));
+                    Ok(LoginOutcome::CodeSent { channel, cooldown_secs, rate_limited }) => {
+                        this.login_stage = LoginStage::EnterCode(channel);
                         this.start_resend_countdown(cooldown_secs, cx);
                         if rate_limited {
                             this.login_error = Some(format!(
-                                "验证码刚已发送，请直接输入手机收到的验证码；或等待 {cooldown_secs} 秒后点击「重新发送」"
+                                "请直接输入已收到的验证码，或等待 {cooldown_secs} 秒后点击「重新发送」"
                             ));
+                        } else if resend {
+                            this.code_input.update(cx, |i, cx| i.clear(cx));
+                            this.show_toast("验证码已重新发送，请查收", cx);
                         } else {
                             this.show_toast("验证码已发送，请查收", cx);
                         }
@@ -256,59 +233,7 @@ impl LoginView {
         }
         let account = self.account_input.read(cx).text();
         let password = self.password_input.read(cx).text();
-        self.login_error = None;
-        self.set_busy_message(Some("正在重新发送验证码…".to_owned()), cx);
-        cx.notify();
-
-        let session_arc = self.login_session.clone();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut guard = session_arc
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("会话锁繁忙"))?;
-                    match guard.send_code_blocking() {
-                        Ok(step) => Ok::<LoginStepOutcome, anyhow::Error>(step),
-                        Err(first_err) => {
-                            if !account.trim().is_empty() && !password.is_empty() {
-                                guard.login_blocking(&account, &password)
-                            } else {
-                                Err(first_err)
-                            }
-                        }
-                    }
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.set_busy_message(None, cx);
-                match res {
-                    Ok(LoginStepOutcome::CodeSent {
-                        cooldown_secs,
-                        rate_limited,
-                    }) => {
-                        this.start_resend_countdown(cooldown_secs, cx);
-                        if rate_limited {
-                            this.login_error = Some(format!(
-                                "发送过于频繁，请直接输入已收到的验证码，或等待 {cooldown_secs} 秒后再试"
-                            ));
-                        } else {
-                            this.code_input.update(cx, |i, cx| i.clear(cx));
-                            this.show_toast("验证码已重新发送，请查收", cx);
-                        }
-                    }
-                    Ok(_) => {
-                        this.start_resend_countdown(60, cx);
-                        this.show_toast("验证码已重新发送，请查收", cx);
-                    }
-                    Err(e) => {
-                        this.login_error = Some(format!("重新发送失败：{e}"));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.request_login(LoginAction::Resend, account, password, cx);
     }
 }
 impl WorkspacePage for LoginView {
@@ -524,7 +449,7 @@ impl LoginView {
                                                 let acc = this.account_input.read(cx).text();
                                                 let client = this.client.clone();
                                                 cx.background_executor().spawn(async move {
-                                                    if let Err(error) = client.save_login_credentials(acc.trim(), "", false) {
+                                                    if let Err(error) = client.account().forget_saved_password(acc).await {
                                                         tracing::warn!(%error, "无法清理系统密钥环中的已记忆密码");
                                                     }
                                                 }).detach();
@@ -668,7 +593,7 @@ impl LoginView {
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(palette.login_link)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                let _ = this.client.shutdown_service();
+                                this.client.system().shutdown();
                                 window.remove_window();
                                 cx.quit();
                             }))

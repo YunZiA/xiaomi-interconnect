@@ -3,7 +3,7 @@
 use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT, FONT_BODY_LG, FONT_BODY_SM, FONT_MD, FONT_TITLE};
 use super::CloudGalleryView;
 use super::super::{format_bytes, format_timestamp_ms};
-use crate::gpui_app::backend::DaemonClient;
+use crate::application_api::SystemApi;
 use crate::gpui_app::components::{ButtonSize, ButtonVariant, scroll_view, ui_button};
 use crate::gpui_app::theme::ThemePalette;
 use gpui::{
@@ -205,7 +205,7 @@ impl CloudGalleryView {
                                             .on_click(
                                                 cx.listener(move |this, _, _, cx| {
                                                     if let Err(err) =
-                                                        DaemonClient::open_local_path(&path)
+                                                        SystemApi::open_local_path(&path)
                                                     {
                                                         this.show_toast(
                                                             format!("打开文件失败：{err}"),

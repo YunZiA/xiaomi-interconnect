@@ -339,6 +339,7 @@ pub struct HotspotDeviceState {
 /// 管理 `com.xiaomi.hyperConnect:LyraAccountApService` 的一键手机热点服务（对应 `HCNCHotspotManager`）。
 pub struct HotspotService {
     devices: RwLock<HashMap<String, HotspotDeviceState>>,
+    observer: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     outbound: Mutex<VecDeque<Vec<u8>>>,
     outbound_by_peer: Mutex<HashMap<String, VecDeque<Vec<u8>>>>,
 }
@@ -353,8 +354,20 @@ impl HotspotService {
     pub fn new() -> Self {
         Self {
             devices: RwLock::new(HashMap::new()),
+            observer: Default::default(),
             outbound: Mutex::new(VecDeque::new()),
             outbound_by_peer: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// 服务装配时注册一次，异步响应与本地请求都在释放设备锁后通知。
+    pub(crate) fn observe_state(&self, callback: impl Fn() + Send + Sync + 'static) {
+        assert!(self.observer.set(Box::new(callback)).is_ok());
+    }
+
+    fn changed(&self) {
+        if let Some(observer) = self.observer.get() {
+            observer();
         }
     }
 
@@ -388,6 +401,7 @@ impl HotspotService {
         })
         .encode();
         self.queue_for_peer(&device_id, frame.clone());
+        self.changed();
         frame
     }
 
@@ -407,6 +421,7 @@ impl HotspotService {
         drop(devs);
         let frame = HotspotMessage::RequestCloseHotspot.encode();
         self.queue_for_peer(&device_id, frame.clone());
+        self.changed();
         frame
     }
 
@@ -529,6 +544,8 @@ impl HotspotService {
             }
             _ => {}
         }
+        drop(devs);
+        self.changed();
         Ok(msg)
     }
 }

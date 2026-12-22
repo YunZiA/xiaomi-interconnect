@@ -146,13 +146,15 @@ impl Runtime {
         device_id: &str,
         category: RemoteFileCategory,
     ) -> Vec<RemoteFileEntry> {
+        let peer = self.resolve_sdk_peer(device_id).map(|id| id.to_string());
         self.plugin_host
             .remote_file
-            .list_by_category(device_id, category)
+            .list_by_category(peer.as_deref().unwrap_or(device_id), category)
     }
 
     pub(crate) fn remote_file_search(&self, device_id: &str, query: &str) -> Vec<RemoteFileEntry> {
-        self.plugin_host.remote_file.search_files(device_id, query)
+        let peer = self.resolve_sdk_peer(device_id).map(|id| id.to_string());
+        self.plugin_host.remote_file.search_files(peer.as_deref().unwrap_or(device_id), query)
     }
 
     pub(crate) fn remote_file_mkdir(&self, device_id: &str, path: &str) -> CommandResult<()> {
@@ -180,10 +182,17 @@ impl Runtime {
         source: &str,
         destination: &str,
     ) -> CommandResult<()> {
+        let peer = self.resolve_sdk_peer(device_id).map(|id| id.to_string());
         self.plugin_host
             .remote_file
-            .rename_or_move_entry(device_id, source, destination)
-            .map_err(|error| CommandError::new("remote_file_rename_failed", error.to_string()))
+            .rename_or_move_entry(peer.as_deref().unwrap_or(device_id), source, destination)
+            .map_err(|error| {
+                let code = match error.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
+                    Some(std::io::ErrorKind::AlreadyExists) => "remote_file_already_exists",
+                    _ => "remote_file_rename_failed",
+                };
+                CommandError::new(code, error.to_string())
+            })
     }
 
     pub(crate) fn remote_file_download(

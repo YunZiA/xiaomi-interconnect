@@ -24,6 +24,7 @@ pub type RingHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// 响铃状态机与状态通知日志（对应 `RingFindServiceImpl4Sharechannel`）。
 pub struct RingFindShareChannelImpl {
+    observer: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// 当前是否处于响铃状态。
     ringing: AtomicBool,
     remote: Mutex<RemoteRingBook>,
@@ -50,6 +51,7 @@ impl Default for RingFindShareChannelImpl {
 impl RingFindShareChannelImpl {
     pub fn new(ring_hook: RingHook) -> Self {
         Self {
+            observer: Default::default(),
             ringing: AtomicBool::new(false),
             remote: Mutex::new(RemoteRingBook::default()),
             ring_hook,
@@ -57,6 +59,17 @@ impl RingFindShareChannelImpl {
             last_peer_status: Mutex::new(None),
             last_local_status: Mutex::new(None),
             peer_status_sequence: AtomicU64::new(0),
+        }
+    }
+
+    /// 装配时注册一次。手机回执、本地音频超时和后台失败均可能脱离命令线程发生。
+    pub(crate) fn observe_state(&self, callback: impl Fn() + Send + Sync + 'static) {
+        assert!(self.observer.set(Box::new(callback)).is_ok());
+    }
+
+    fn changed(&self) {
+        if let Some(observer) = self.observer.get() {
+            observer();
         }
     }
 
@@ -83,7 +96,9 @@ impl RingFindShareChannelImpl {
     }
 
     pub(crate) fn begin_remote(&self, target: &str, peer: &str, start: bool) -> RingToken {
-        self.remote.lock().unwrap().begin(target, peer, start, std::time::Instant::now())
+        let token = self.remote.lock().unwrap().begin(target, peer, start, std::time::Instant::now());
+        self.changed();
+        token
     }
 
     pub(crate) fn remote_is_current(&self, token: &RingToken) -> bool { self.remote.lock().unwrap().is_current(token) }
@@ -97,11 +112,16 @@ impl RingFindShareChannelImpl {
         let mut book = self.remote.lock().unwrap();
         if !book.is_current(token) { return Ok(false); }
         let (sender, receipt) = submit()?;
-        Ok(book.bind(token, sender.lease_id(), receipt))
+        let bound = book.bind(token, sender.lease_id(), receipt);
+        drop(book);
+        if bound { self.changed(); }
+        Ok(bound)
     }
 
     pub(crate) fn remote_phase(&self, token: &RingToken, phase: RemoteRingPhase) -> bool {
-        self.remote.lock().unwrap().set_phase(token, phase)
+        let changed = self.remote.lock().unwrap().set_phase(token, phase);
+        if changed { self.changed(); }
+        changed
     }
 
     pub(crate) fn remote_response(&self, token: &RingToken, lease: Option<&interconnect_core::sdk::ChannelLeaseId>, method: u8, status: i32) {
@@ -127,7 +147,10 @@ impl RingFindShareChannelImpl {
 
     pub(crate) fn has_remote_activity(&self) -> bool { self.remote_snapshots().iter().any(RemoteRingSnapshot::wants_ringing) }
 
-    pub(crate) fn clear_remote(&self) { self.remote.lock().unwrap().clear(); }
+    pub(crate) fn clear_remote(&self) {
+        self.remote.lock().unwrap().clear();
+        self.changed();
+    }
 
     /// 停止响铃（对应 Java `I()`），返回写入 `[1, 2, status]` 响应的状态码。
     pub fn stop_ring(&self) -> i32 {
@@ -154,6 +177,7 @@ impl RingFindShareChannelImpl {
     /// 记录状态通知码（对应 Java `A.a(status)`）。
     pub fn push_notify(&self, status: i32) {
         crate::host::lock_policy::reset_cache(&self.notify_log, "响铃通知诊断").push(status);
+        self.changed();
     }
     /// 只记录已关联的远端响应诊断，不修改本机音频状态。
     pub fn record_peer_response(&self, method: u8, status: i32) {
@@ -168,6 +192,7 @@ impl RingFindShareChannelImpl {
             *last = Some((sequence, status));
             info!(method, status, message, "Remote RingFind status received");
         }
+        self.changed();
     }
 
     /// 记录本地蓝牙/路由失败引发的状态提示，按需终止响铃并更新 UI 事件序号。
@@ -183,6 +208,8 @@ impl RingFindShareChannelImpl {
             .wrapping_add(1)
             .max(1);
         *last = Some((sequence, message));
+        drop(last);
+        self.changed();
     }
 
     /// 返回最近一次终态/错误状态及其事件序号，供快照驱动的 UI 通知消费。

@@ -1,14 +1,14 @@
 //! 通过 GPUI 实际布局和事件冒泡检查首页，不启动设备发现或系统文件选择器。
 
 use super::*;
-use crate::continuity::netbus::options::screen_state;
-use crate::gpui_app::backend::{AppSnapshot, SyncDeviceView};
+use crate::application_api::test_support::screen_state;
+use crate::application_api::{AppSnapshot, DeviceInfo};
 use crate::gpui_app::components::SIDEBAR_WIDTH_PX;
 use crate::gpui_app::store::test_support::TestBackend;
 use gpui::{px, TestAppContext};
 
-fn sample_device() -> SyncDeviceView {
-    SyncDeviceView::from_json(&serde_json::json!({
+fn sample_device() -> DeviceInfo {
+    DeviceInfo::from_json(&serde_json::json!({
         "device_id": "example-phone",
         "device_name": "示例手机",
         "device_type": "phone",
@@ -30,7 +30,7 @@ fn device_status_stays_beside_name_at_default_and_minimum_sizes(cx: &mut TestApp
     let snapshot = AppSnapshot {
         logged_in: true,
         mirror_devices: vec![tablet.id.clone()],
-        devices: vec![sample_device(), tablet],
+        devices: vec![sample_device(), tablet].into(),
         ..Default::default()
     };
     let (workspace, cx) = cx.add_window_view(|_, cx| {
@@ -61,7 +61,7 @@ fn device_status_stays_beside_name_at_default_and_minimum_sizes(cx: &mut TestApp
     }
 
     workspace.update(cx, |root, cx| {
-        root.update_snapshot(cx, |snapshot| {
+        root.update_snapshot(Domain::Device, cx, |snapshot| {
             snapshot.devices[0].screen_state = None;
             snapshot.devices[1].sync_capable = false;
         });
@@ -73,12 +73,49 @@ fn device_status_stays_beside_name_at_default_and_minimum_sizes(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn mirror_audio_controls_stay_inside_their_rows_at_minimum_width(cx: &mut TestAppContext) {
+    use crate::application_api::{MirrorSession, MirrorState, SessionId};
+    let backend = TestBackend::new();
+    let device = sample_device();
+    let sessions = [0, 2].map(|screen_id| MirrorSession {
+        id: SessionId(uuid::Uuid::new_v4()),
+        device_id: device.id.clone(),
+        screen_id,
+        state: MirrorState::Streaming,
+        audio_enabled: true,
+    });
+    let (workspace, cx) = cx.add_window_view(|_, cx| {
+        let snapshot = AppSnapshot {
+            logged_in: true,
+            devices: vec![device.clone()].into(),
+            mirror_sessions: sessions.into(),
+            ..Default::default()
+        };
+        let services = ViewServices::with_snapshot(backend.client.clone(), snapshot, cx);
+        InterconnectWorkspace::with_services(services, cx)
+    });
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
+    workspace.update(cx, |root, cx| {
+        root.on_page_event(PageEvent::OpenDeviceDetail(device.id.clone()), cx);
+    });
+    cx.run_until_parked();
+    let main = cx.debug_bounds("mirror-window-0").unwrap();
+    let app = cx.debug_bounds("mirror-window-1").unwrap();
+    assert!(main.bottom() <= app.top());
+    for (selector, row) in [("mirror-audio-0", main), ("mirror-audio-1", app)] {
+        let audio = cx.debug_bounds(selector).unwrap();
+        assert!(audio.left() >= row.left() && audio.right() <= row.right());
+        assert!(audio.top() >= row.top() && audio.bottom() <= row.bottom());
+    }
+}
+
+#[gpui::test]
 fn send_button_does_not_also_open_device_details(cx: &mut TestAppContext) {
     let backend = TestBackend::new();
     let (page, cx) = cx.add_window_view(|_, cx| {
         let snapshot = AppSnapshot {
             logged_in: true,
-            devices: vec![sample_device()],
+            devices: vec![sample_device()].into(),
             ..Default::default()
         };
         let services = ViewServices::with_snapshot(backend.client.clone(), snapshot, cx);

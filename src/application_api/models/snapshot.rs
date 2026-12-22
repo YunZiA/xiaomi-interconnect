@@ -2,66 +2,125 @@
 
 use super::*;
 
+use crate::application_api::events::Domain;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// 窗口可以跨帧保留旧快照。更新某个列表时只复制这个列表，互传进度不会复制历史正文和设备列表。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AppSnapshot {
-    pub logged_in: bool,
-    pub service_running: bool,
-    pub transport_ready: bool,
-    pub local_monitor_running: bool,
-    pub phase: String,
-    pub connected_device_count: usize,
-    pub device_name: String,
-    pub device_id: String,
-    pub app_version: String,
-    pub build_id: String,
-    pub service_start_count: u64,
-    pub pending_event_count: u64,
-    pub diagnostic: Option<String>,
-    pub last_error: Option<String>,
-    pub devices: Vec<SyncDeviceView>,
-    pub history: Vec<ClipboardItemView>,
-    pub transfers: Vec<MiShareTransferView>,
-    pub notifications: Vec<NotificationHistoryView>,
-    pub notification_relay: Vec<crate::services::notify_trans::ClientStatus>,
-    pub notifications_enabled: bool,
-    pub tray_flash_enabled: bool,
-    /// 跨设备流转总开关。
-    pub cross_device_flow_enabled: bool,
-    /// 跨设备通知流转分项开关。
-    pub notification_relay_enabled: bool,
-    /// 投屏与应用流转分项开关。
-    pub mirror_relay_enabled: bool,
-    pub spoof_as_pad: bool,
-    pub history_persistence_enabled: bool,
-    pub history_ttl_seconds: i32,
-    pub autostart_enabled: bool,
-    pub clipboard_sync_enabled: bool,
-    pub mishare_save_dir: String,
-    pub account_user_id: String,
-    pub account_nickname: String,
-    pub account_avatar_path: Option<PathBuf>,
-    pub ringfind_active: bool,
-    pub ringfind_operations: Vec<crate::services::ringfind::remote_state::RemoteRingSnapshot>,
-    pub ringfind_status_event_id: u64,
-    pub ringfind_status_message: Option<String>,
-    pub mirror_active: bool,
-    pub mirror_device: Option<String>,
-    /// 当前所有处于活跃投屏状态的设备标识（含 `device_id`、IP 及 `ip:port`）。
-    pub mirror_devices: Vec<String>,
-    pub mirror_operation_states: std::collections::HashMap<String, crate::services::mirror::session::CastSessionState>,
-    pub mirror_video_frames: u64,
-    /// 按设备标识或 IP 统计的投屏接收帧数。
-    pub mirror_device_frames: std::collections::HashMap<String, u64>,
-    /// 主投屏流当前是否在电脑端播放音频。
-    pub mirror_audio_enabled: bool,
-    /// 按设备标识或 IP 记录的电脑端投屏音频播放状态。
-    pub mirror_device_audio: std::collections::HashMap<String, bool>,
-    pub hotspot_devices: Vec<HotspotDeviceView>,
-    pub recent_apps: Vec<RecentAppView>,
-    /// BLE 能力与运行时状态（诊断页与复制诊断使用）。
-    pub ble: BleView,
-    /// Wi-Fi Direct 能力与运行时状态（诊断页与复制诊断使用）。
-    pub p2p: P2pView,
+pub(crate) struct SharedList<T>(Arc<Vec<T>>);
+
+impl<T> SharedList<T> {
+    pub(crate) fn shares_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<T> From<Arc<Vec<T>>> for SharedList<T> {
+    fn from(items: Arc<Vec<T>>) -> Self {
+        Self(items)
+    }
+}
+
+impl<T> From<Vec<T>> for SharedList<T> {
+    fn from(items: Vec<T>) -> Self {
+        Self(Arc::new(items))
+    }
+}
+
+impl<T> std::ops::Deref for SharedList<T> {
+    type Target = Vec<T>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: Clone> std::ops::DerefMut for SharedList<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+// 每个字段只属于一个业务。沿用工作台的平铺读取方式，局部更新只比较、移动该业务的字段。
+macro_rules! states {
+    ($($domain:ident($state:ident) { $($(#[$attr:meta])* $field:ident: $ty:ty,)+ })+) => {
+        $(#[derive(Debug, PartialEq, Eq)]
+        pub(crate) struct $state { $($(#[$attr])* pub $field: $ty,)+ })+
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct AppSnapshot { $($($(#[$attr])* pub $field: $ty,)+)+ }
+
+        pub(crate) enum Update {
+            $($domain(Box<$state>),)+
+            Tasks(Vec<(String, Option<MiShareTransferView>)>),
+        }
+
+        $(impl From<$state> for Update {
+            fn from(value: $state) -> Self { Self::$domain(Box::new(value)) }
+        })+
+
+        impl Update {
+            pub(crate) fn domain(&self) -> Domain {
+                match self {
+                    $(Self::$domain(_) => Domain::$domain,)+
+                    Self::Tasks(_) => Domain::Transfer,
+                }
+            }
+
+            pub(crate) fn apply(self, snapshot: &mut AppSnapshot) -> bool {
+                match self {
+                    $(Self::$domain(value) => {
+                        if $(snapshot.$field == value.$field)&&+ { return false; }
+                        $(snapshot.$field = value.$field;)+
+                        true
+                    },)+
+                    Self::Tasks(tasks) => snapshot.merge_tasks(tasks),
+                }
+            }
+        }
+    };
+}
+
+states! {
+    Account(AccountState) {
+        logged_in: bool, account_user_id: String, account_nickname: String, account_avatar_path: Option<PathBuf>,
+    }
+    Device(DeviceState) {
+        service_running: bool, transport_ready: bool, local_monitor_running: bool,
+        phase: String, connected_device_count: usize, device_id: String,
+        app_version: String, build_id: String, service_start_count: u64, pending_event_count: u64,
+        diagnostic: Option<String>, last_error: Option<String>, devices: SharedList<DeviceInfo>,
+        ble: BleView, p2p: P2pView,
+    }
+    Clipboard(ClipboardState) {
+        history: SharedList<ClipboardItemView>, history_more: bool,
+    }
+    Transfer(TransferState) { transfers: SharedList<MiShareTransferView>, }
+    Notification(NotificationState) {
+        notifications: SharedList<NotificationHistoryView>, notifications_more: bool,
+        notification_sources: SharedList<NotificationSource>,
+    }
+    Relay(RelayState) { notification_relay: Vec<ClientStatus>, }
+    Settings(SettingsState) {
+        device_name: String, notifications_enabled: bool, tray_flash_enabled: bool,
+        cross_device_flow_enabled: bool, notification_relay_enabled: bool, mirror_relay_enabled: bool,
+        spoof_as_pad: bool, history_persistence_enabled: bool, history_ttl_seconds: i32,
+        autostart_enabled: bool, clipboard_sync_enabled: bool, mishare_save_dir: String,
+    }
+    Ring(RingState) {
+        ringfind_active: bool, ringfind_operations: Vec<RingOperation>,
+        ringfind_status_event_id: u64, ringfind_status_message: Option<String>,
+    }
+    Mirror(MirrorSnapshot) {
+        mirror_active: bool, mirror_device: Option<String>,
+        /// 活跃窗口的设备标识与地址别名，不能作为独立会话的主键。
+        mirror_devices: Vec<String>, mirror_sessions: Vec<MirrorSession>,
+        mirror_operation_states: HashMap<String, MirrorState>, mirror_video_frames: u64,
+        /// 兼容尚未分配屏幕编号的设备级媒体统计。
+        mirror_device_frames: HashMap<String, u64>, mirror_audio_enabled: bool,
+        mirror_device_audio: HashMap<String, bool>, recent_apps: Vec<RecentAppView>,
+    }
+    Hotspot(HotspotState) { hotspot_devices: Vec<HotspotDeviceView>, }
 }
 
 impl Default for AppSnapshot {
@@ -81,10 +140,13 @@ impl Default for AppSnapshot {
             pending_event_count: 0,
             diagnostic: None,
             last_error: None,
-            devices: Vec::new(),
-            history: Vec::new(),
-            transfers: Vec::new(),
-            notifications: Vec::new(),
+            devices: Vec::new().into(),
+            history: Vec::new().into(),
+            history_more: false,
+            transfers: Vec::new().into(),
+            notifications: Vec::new().into(),
+            notifications_more: false,
+            notification_sources: Vec::new().into(),
             notification_relay: Vec::new(),
             notifications_enabled: true,
             tray_flash_enabled: true,
@@ -107,6 +169,7 @@ impl Default for AppSnapshot {
             mirror_active: false,
             mirror_device: None,
             mirror_devices: Vec::new(),
+            mirror_sessions: Vec::new(),
             mirror_operation_states: Default::default(),
             mirror_video_frames: 0,
             mirror_device_frames: std::collections::HashMap::new(),
@@ -121,6 +184,33 @@ impl Default for AppSnapshot {
 }
 
 impl AppSnapshot {
+    fn merge_tasks(&mut self, tasks: Vec<(String, Option<MiShareTransferView>)>) -> bool {
+        let mut changed = false;
+        for (id, task) in tasks {
+            let index = self.transfers.iter().position(|row| row.transfer_id == id);
+            match (index, task) {
+                (Some(index), Some(row)) if self.transfers[index] != row => {
+                    self.transfers[index] = row
+                }
+                (None, Some(row)) => self.transfers.push(row),
+                (Some(index), None) => {
+                    self.transfers.remove(index);
+                }
+                _ => continue,
+            }
+            changed = true;
+        }
+        if changed {
+            self.transfers.sort_by(|a, b| {
+                (a.is_complete || a.failed)
+                    .cmp(&(b.is_complete || b.failed))
+                    .then_with(|| b.start_time_ms.cmp(&a.start_time_ms))
+                    .then_with(|| a.transfer_id.cmp(&b.transfer_id))
+            });
+        }
+        changed
+    }
+
     /// 判断指定设备是否有可停止的投屏操作（包括正在协商的操作）。
     pub fn is_device_mirroring(&self, device_id: &str, ip_addresses: &[String]) -> bool {
         fn strip_port(s: &str) -> &str {
@@ -145,13 +235,24 @@ impl AppSnapshot {
                     && (cand.eq_ignore_ascii_case(ip_bare) || bare.eq_ignore_ascii_case(ip_bare))
             })
         };
-        use crate::services::mirror::session::CastSessionState;
-        let active = |state: &CastSessionState| matches!(state,
-            CastSessionState::Negotiating | CastSessionState::Streaming | CastSessionState::Paused);
-        if let Some((_, state)) = self.mirror_operation_states.iter().find(|(id, _)| id.eq_ignore_ascii_case(device_id)) {
+        let active = |state: &MirrorState| {
+            matches!(
+                state,
+                MirrorState::Negotiating | MirrorState::Streaming | MirrorState::Paused
+            )
+        };
+        if let Some((_, state)) = self
+            .mirror_operation_states
+            .iter()
+            .find(|(id, _)| id.eq_ignore_ascii_case(device_id))
+        {
             return active(state);
         }
-        if self.mirror_operation_states.iter().any(|(id, state)| matches_candidate(id) && active(state)) {
+        if self
+            .mirror_operation_states
+            .iter()
+            .any(|(id, state)| matches_candidate(id) && active(state))
+        {
             return true;
         }
         if self.mirror_devices.iter().any(|id| matches_candidate(id)) {

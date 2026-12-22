@@ -4,6 +4,9 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::{Mutex, MutexGuard}};
 
+mod search;
+pub(crate) use search::{SearchCandidates, SearchIndex, SearchProbe};
+
 const DATABASE_SCHEMA_VERSION: i64 = 1;
 
 /// 单条剪贴板记录内容上限（4 MiB），避免超大文本在数据库读取、待发送队列与控制面序列化间多份膨胀。
@@ -96,6 +99,13 @@ impl Database {
             );",
             )?;
         }
+        // 派生索引独立标记格式版本，旧版仍能读写主表。启动只建空表，旧记录在搜索时按需补建。
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS clipboard_search_v1 (
+                record_id INTEGER PRIMARY KEY REFERENCES clipboard_history(id) ON DELETE CASCADE,
+                grams BLOB NOT NULL
+            );",
+        )?;
         transaction.pragma_update(None, "user_version", DATABASE_SCHEMA_VERSION)?;
         transaction.commit()?;
         Ok(())
@@ -108,7 +118,9 @@ impl Database {
                 MAX_RECORD_CONTENT_BYTES / (1024 * 1024)
             );
         }
-        let c = self.connection()?;
+        let index = SearchIndex::new(&r.content);
+        let mut connection = self.connection()?;
+        let c = connection.transaction()?;
         c.execute(
             "INSERT INTO clipboard_history (content,mime_type,is_across_devices,
              source_device_id,source_device_name,source_device_type,created_at_ms,is_favorite)
@@ -124,20 +136,38 @@ impl Database {
                 r.is_favorite as i32
             ],
         )?;
-        Ok(c.last_insert_rowid())
+        let id = c.last_insert_rowid();
+        index.save(&c, id)?;
+        c.commit()?;
+        Ok(id)
     }
 
     pub fn get_history(&self, limit: usize) -> anyhow::Result<Vec<ClipboardRecord>> {
+        self.history_page(0, limit, i64::MIN)
+    }
+
+    /// 按时间和主键稳定降序。偏移从零开始，截止时间为 Unix 毫秒，传入 i64::MIN 可禁用时间过滤。
+    pub(crate) fn history_page(&self, offset: usize, limit: usize, cutoff_ms: i64) -> anyhow::Result<Vec<ClipboardRecord>> {
+        self.read_history(offset, limit, cutoff_ms, true)
+    }
+
+    /// 只读用于筛选、排序的字段。正文留空，由调用方对选中的记录调用 fill_history_content。
+    pub(crate) fn history_headers(&self, offset: usize, limit: usize, cutoff_ms: i64) -> anyhow::Result<Vec<ClipboardRecord>> {
+        self.read_history(offset, limit, cutoff_ms, false)
+    }
+
+    fn read_history(&self, offset: usize, limit: usize, cutoff_ms: i64, include_content: bool) -> anyhow::Result<Vec<ClipboardRecord>> {
         let c = self.connection()?;
         let mut stmt = c.prepare(
-            "SELECT id,content,mime_type,is_across_devices,source_device_id,
+            "SELECT id,CASE WHEN ?5 THEN content ELSE '' END,mime_type,is_across_devices,source_device_id,
                     source_device_name,source_device_type,created_at_ms,is_favorite
              FROM clipboard_history
-             WHERE length(CAST(content AS BLOB)) <= ?2
-             ORDER BY created_at_ms DESC, id DESC LIMIT ?1",
+             WHERE octet_length(content) <= ?2
+               AND (is_favorite != 0 OR created_at_ms >= ?4)
+             ORDER BY created_at_ms DESC, id DESC LIMIT ?1 OFFSET ?3",
         )?;
         let rows = stmt.query_map(
-            params![limit as i64, MAX_RECORD_CONTENT_BYTES as i64],
+            params![limit as i64, MAX_RECORD_CONTENT_BYTES as i64, i64::try_from(offset)?, cutoff_ms, include_content],
             |row| {
                 Ok(ClipboardRecord {
                     id: row.get(0)?,
@@ -154,6 +184,30 @@ impl Database {
         )?;
         let records: Result<Vec<_>, _> = rows.collect();
         Ok(records?)
+    }
+
+    /// 以主键补齐选中页，避免并发插入导致正文与来源错配。记录被删除时交由订阅者重读。
+    pub(crate) fn fill_history_content(&self, records: &mut [ClipboardRecord]) -> anyhow::Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let c = self.connection()?;
+        let mut stmt = c.prepare_cached(
+            "SELECT ids.key, h.id, h.content FROM json_each(?1) AS ids
+             CROSS JOIN clipboard_history AS h ON h.id = ids.value
+             WHERE octet_length(h.content) <= ?2"
+        )?;
+        let ids = records.iter().map(|record| record.id).collect::<Vec<_>>();
+        let mut rows = stmt.query(params![serde_json::to_string(&ids)?, MAX_RECORD_CONTENT_BYTES as i64])?;
+        let mut filled = 0;
+        while let Some(row) = rows.next()? {
+            let record = &mut records[usize::try_from(row.get::<_, i64>(0)?)?];
+            anyhow::ensure!(row.get::<_, i64>(1)? == record.id, "剪贴板历史已变化");
+            record.content = row.get(2)?;
+            filled += 1;
+        }
+        anyhow::ensure!(filled == records.len(), "剪贴板历史已变化");
+        Ok(())
     }
 
     pub fn delete_record(&self, id: i64) -> anyhow::Result<()> {
@@ -227,6 +281,28 @@ impl Database {
 mod poison_tests {
     use super::*;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn pages_keep_favorites_and_order_equal_timestamps_by_id() {
+        let db = Database { conn: Mutex::new(Connection::open_in_memory().unwrap()) };
+        db.init().unwrap();
+        for (created_at_ms, is_favorite) in [(10, false), (11, true), (20, false), (20, false)] {
+            db.add_record(&ClipboardRecord {
+                id: 0, content: "fixture".into(), mime_type: "text/plain".into(),
+                is_across_devices: false, source_device_id: None, source_device_name: None,
+                source_device_type: None, created_at_ms, is_favorite,
+            }).unwrap();
+        }
+        let ids = |offset| db.history_page(offset, 2, 20).unwrap().into_iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(ids(0), [4, 3]);
+        assert_eq!(ids(2), [2]);
+        let mut headers = db.history_headers(1, 2, 20).unwrap();
+        assert!(headers.iter().all(|record| record.content.is_empty()));
+        assert_eq!(headers.iter().map(|r| r.id).collect::<Vec<_>>(), [3, 2]);
+        db.fill_history_content(&mut headers).unwrap();
+        assert!(headers.iter().all(|record| record.content == "fixture"));
+        assert_eq!(db.get_history(4).unwrap().len(), 4);
+    }
 
     #[test]
     fn poisoned_database_connection_rejects_read_and_write() {

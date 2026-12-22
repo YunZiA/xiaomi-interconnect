@@ -88,6 +88,9 @@ pub struct TransferProgress {
     /// 传输失败：任务保留在列表里并显示原因，不计入完成记录。
     #[serde(default)]
     pub failed: bool,
+    /// 仅在协议明确返回拒绝接收时设置。旧记录缺失时按普通失败处理。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rejected: bool,
     #[serde(default)]
     pub error_message: String,
     pub start_time_ms: u64,
@@ -122,8 +125,11 @@ struct RateSample {
     bps: f64,
 }
 
+type ProgressObserver = Box<dyn Fn(Option<&str>) + Send + Sync>;
+
 /// 高性能文件传输核心引擎。
 pub struct FileTransferEngine {
+    progress_observer: std::sync::OnceLock<ProgressObserver>,
     pub(super) confirmation: super::confirmation::ConfirmationPort,
     cancelled_transfers: std::sync::Mutex<HashSet<String>>,
     native_sends: std::sync::Mutex<HashMap<interconnect_core::sdk::protocol::peer::ShortDeviceId, outbound_native::NativeSend>>,
@@ -212,6 +218,7 @@ impl FileTransferEngine {
             }
         }
         Self {
+            progress_observer: Default::default(),
             confirmation: Default::default(),
             cancelled_transfers: Default::default(),
             native_sends: Default::default(),
@@ -257,7 +264,17 @@ impl FileTransferEngine {
             .unwrap()
             .retain(|_, p| !p.is_complete && !p.failed);
         self.rate_samples.write().unwrap().clear();
+        if let Some(observer) = self.progress_observer.get() { observer(None); }
         self.save_persisted_transfers();
+    }
+
+    /// 装配时注册一次，只发布任务标识。None 表示列表被清理，回调不能阻塞传输线程。
+    pub(crate) fn observe_progress(&self, observer: impl Fn(Option<&str>) + Send + Sync + 'static) {
+        assert!(self.progress_observer.set(Box::new(observer)).is_ok());
+    }
+
+    fn progress_changed(&self, id: &str) {
+        if let Some(observer) = self.progress_observer.get() { observer(Some(id)); }
     }
 
     /// 根据元数据请求准备接收新的入站文件传输。
@@ -304,6 +321,7 @@ impl FileTransferEngine {
             is_complete: false,
             phase: TransferPhase::Transferring,
             failed: false,
+            rejected: false,
             error_message: String::new(),
             start_time_ms: now,
             speed_bps: 0,
@@ -330,6 +348,7 @@ impl FileTransferEngine {
             .write()
             .unwrap()
             .insert(transfer_id.clone(), progress);
+        self.progress_changed(&transfer_id);
 
         // 同意接收并给出监听端口（0 表示复用带内通道或由动态端口承接）。
         Ok(FileTransferMetaResponse::accept(transfer_id, 0))
@@ -379,6 +398,7 @@ impl FileTransferEngine {
             }
         }
 
+        self.progress_changed(&chunk.transfer_id);
         // 所有分片收齐后先从活动映射移除并关闭文件句柄，避免句柄泄漏及 Windows NTFS rename 共享冲突。
         if inbound.received_count == inbound.meta.total_chunks {
             if let Some(mut completed_inbound) = transfers.remove(&chunk.transfer_id) {
@@ -475,6 +495,7 @@ impl FileTransferEngine {
             rank(a)
                 .cmp(&rank(b))
                 .then_with(|| b.start_time_ms.cmp(&a.start_time_ms))
+                .then_with(|| a.transfer_id.cmp(&b.transfer_id))
         });
         list
     }
@@ -509,6 +530,7 @@ impl FileTransferEngine {
                 is_complete: false,
                 phase: TransferPhase::Transferring,
                 failed: false,
+                rejected: false,
                 error_message: String::new(),
                 start_time_ms: now,
                 speed_bps: 0,
@@ -542,6 +564,7 @@ impl FileTransferEngine {
             entry.speed_bps = 0;
         }
         drop(map);
+        self.progress_changed(transfer_id);
         if is_complete {
             self.save_persisted_transfers();
         }
@@ -578,6 +601,7 @@ impl FileTransferEngine {
             is_complete: false,
             phase: TransferPhase::Connecting,
             failed: false,
+            rejected: false,
             error_message: String::new(),
             start_time_ms: now,
             speed_bps: 0,
@@ -587,6 +611,8 @@ impl FileTransferEngine {
             local_path,
         };
         active.insert(meta.transfer_id.clone(), progress);
+        drop(active);
+        self.progress_changed(&meta.transfer_id);
     }
 
     /// 为已跟踪传输补充对端设备名、传输通道标签与本地文件路径。
@@ -610,6 +636,7 @@ impl FileTransferEngine {
             }
             should_save = p.is_complete;
         }
+        self.progress_changed(transfer_id);
         if should_save {
             self.save_persisted_transfers();
         }
@@ -639,6 +666,7 @@ impl FileTransferEngine {
                 p.speed_bps = 0;
             }
         }
+        self.progress_changed(transfer_id);
         if is_complete {
             self.save_persisted_transfers();
         }
@@ -650,6 +678,7 @@ impl FileTransferEngine {
                 progress.phase = phase;
             }
         }
+        self.progress_changed(id);
     }
 
     pub(crate) fn mark_outcome_unknown(&self, id: &str, error: impl Into<String>) {
@@ -660,6 +689,7 @@ impl FileTransferEngine {
             progress.error_message = error.into();
             progress.speed_bps = 0;
         }
+        self.progress_changed(id);
         self.save_persisted_transfers();
     }
 
@@ -667,6 +697,7 @@ impl FileTransferEngine {
     pub fn remove_progress(&self, transfer_id: &str) {
         self.active_progress.write().unwrap().remove(transfer_id);
         self.rate_samples.write().unwrap().remove(transfer_id);
+        self.progress_changed(transfer_id);
     }
 
     /// 记录一次由外部入站实现上报的失败（对端取消、连接中断）。
@@ -700,14 +731,23 @@ impl FileTransferEngine {
 
     /// 标记传输失败：记录留在列表里并带上原因，供用户判断要不要重发。
     pub fn mark_failed(&self, transfer_id: &str, error: impl Into<String>) {
-        let error = error.into();
+        self.finish_failed(transfer_id, error.into(), false);
+    }
+
+    pub(crate) fn mark_rejected(&self, transfer_id: &str, reason: impl std::fmt::Display) {
+        self.finish_failed(transfer_id, format!("手机拒绝互传请求 ({reason})"), true);
+    }
+
+    fn finish_failed(&self, transfer_id: &str, error: String, rejected: bool) {
         if let Some(p) = self.active_progress.write().unwrap().get_mut(transfer_id) {
             if p.phase.is_terminal() || p.is_complete || p.failed { return; }
             p.failed = true;
+            p.rejected = rejected;
             p.phase = TransferPhase::Failed;
             p.error_message = error;
             p.speed_bps = 0;
         }
+        self.progress_changed(transfer_id);
         self.save_persisted_transfers();
     }
 
@@ -725,6 +765,7 @@ impl FileTransferEngine {
             }
         }
         self.abort_inbound(transfer_id);
+        self.progress_changed(transfer_id);
         self.save_persisted_transfers();
     }
 

@@ -8,7 +8,7 @@ use gpui::{
 
 use super::format_timestamp_ms;
 use super::render_cloud_error_banner;
-use crate::gpui_app::backend::{CloudFindDeviceView, DaemonClient, FIND_CMD_RING, FIND_CMD_STOP_RING};
+use crate::application_api::{CloudFindDeviceView, FindCommand, SystemApi};
 use crate::gpui_app::components::{
     ButtonSize, ButtonVariant, HEADER_HEIGHT_PX, MapMarker, WIN_CONTROLS_SAFE_RIGHT_PX,
     WindowDragExt, tile_map::projection, ui_button, ui_icon_button,
@@ -38,7 +38,7 @@ impl CloudFindView {
         let selected_cloud_find_fid = snapshot.find_devices.first().map(|d| d.fid.clone());
         let markers = build_find_map_markers(&snapshot.find_devices);
         let selected = selected_cloud_find_fid.clone();
-        let cache = services.client.map_tile_cache();
+        let cache = services.client.cloud().map_tile_cache();
         let find_tile_map = cx.new(move |cx| {
             let mut map = TileMap::new(cache);
             if !markers.is_empty() {
@@ -520,7 +520,7 @@ impl CloudFindView {
                                                 cx.listener(move |this, _, _, cx| {
                                                     this.trigger_cloud_find_command(
                                                         ring_dev.clone(),
-                                                        FIND_CMD_RING,
+                                                        FindCommand::Ring,
                                                         "播放声音",
                                                         cx,
                                                     );
@@ -539,7 +539,7 @@ impl CloudFindView {
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.trigger_cloud_find_command(
                                                         stop_dev.clone(),
-                                                        FIND_CMD_STOP_RING,
+                                                        FindCommand::StopRing,
                                                         "停止响铃",
                                                         cx,
                                                     );
@@ -573,7 +573,7 @@ impl CloudFindView {
                                                     palette,
                                                 )
                                                 .on_click(move |_, _, _| {
-                                                    DaemonClient::open_external_url(&u);
+                                                    SystemApi::open_external_url(&u);
                                                 }),
                                             )
                                         })

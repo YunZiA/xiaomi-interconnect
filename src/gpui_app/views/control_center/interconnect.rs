@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use gpui::{Context, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div, px};
 
 use super::ControlCenterModal;
-use crate::gpui_app::backend::DaemonClient;
+use crate::application_api::SystemApi;
 use crate::gpui_app::components::{
     ButtonSize, ButtonVariant, ui_button, ui_grouped_card, ui_section_label, ui_switch_row,
     ui_switch_row_enabled,
@@ -40,19 +40,8 @@ impl ControlCenterModal {
                     cx.listener(|this, _, _, cx| {
                         let next = !this.snapshot(cx).cross_device_flow_enabled;
                         this.update_setting(
-                            |snapshot| {
-                                snapshot.cross_device_flow_enabled = next;
-                                if !next {
-                                    snapshot.service_running = false;
-                                    snapshot.transport_ready = false;
-                                    snapshot.connected_device_count = 0;
-                                    snapshot.devices.clear();
-                                    snapshot.mirror_active = false;
-                                    snapshot.mirror_device = None;
-                                    snapshot.mirror_devices.clear();
-                                }
-                            },
-                            move |client| client.set_cross_device_flow_enabled(next),
+                            |snapshot| snapshot.cross_device_flow_enabled = next,
+                            move |client| async move { client.settings().set_cross_device_flow_enabled(next).await },
                             Some(if next { "已开启跨设备流转" } else { "已关闭跨设备流转，本地互联服务已暂停" }),
                             "保存流转开关失败", cx,
                         );
@@ -79,7 +68,7 @@ impl ControlCenterModal {
                                     let next = !this.snapshot(cx).clipboard_sync_enabled;
                                     this.update_setting(
                                         |snapshot| snapshot.clipboard_sync_enabled = next,
-                                        move |client| client.set_clipboard_sync_enabled(next),
+                                        move |client| async move { client.settings().set_clipboard_sync_enabled(next).await },
                                         Some(if next { "已开启跨设备剪贴板同步" } else { "已关闭跨设备剪贴板同步" }),
                                         "保存剪贴板同步设置失败", cx,
                                     );
@@ -97,7 +86,7 @@ impl ControlCenterModal {
                                     let next = !this.snapshot(cx).notification_relay_enabled;
                                     this.update_setting(
                                         |snapshot| snapshot.notification_relay_enabled = next,
-                                        move |client| client.set_notification_relay_enabled(next),
+                                        move |client| async move { client.settings().set_notification_relay_enabled(next).await },
                                         Some(if next { "已开启跨设备通知流转" } else { "已关闭跨设备通知流转" }),
                                         "保存通知流转设置失败", cx,
                                     );
@@ -114,15 +103,8 @@ impl ControlCenterModal {
                                 cx.listener(|this, _, _, cx| {
                                     let next = !this.snapshot(cx).mirror_relay_enabled;
                                     this.update_setting(
-                                        |snapshot| {
-                                            snapshot.mirror_relay_enabled = next;
-                                            if !next {
-                                                snapshot.mirror_active = false;
-                                                snapshot.mirror_device = None;
-                                                snapshot.mirror_devices.clear();
-                                            }
-                                        },
-                                        move |client| client.set_mirror_relay_enabled(next),
+                                        |snapshot| snapshot.mirror_relay_enabled = next,
+                                        move |client| async move { client.settings().set_mirror_relay_enabled(next).await },
                                         Some(if next { "已开启投屏与应用流转" } else { "已关闭投屏与应用流转" }),
                                         "保存投屏流转设置失败", cx,
                                     );
@@ -196,7 +178,7 @@ impl ControlCenterModal {
                                                 )
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if let Err(err) =
-                                                        DaemonClient::open_local_path(
+                                                        SystemApi::open_local_path(
                                                             &save_dir_to_open,
                                                         )
                                                     {

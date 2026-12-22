@@ -85,18 +85,37 @@ impl<'a> ClipboardDeviceNames<'a> {
 }
 
 pub(super) fn history_with_device_names(runtime: &Arc<Runtime>) -> anyhow::Result<Vec<ClipboardRecord>> {
-    let mut records = runtime.daemon_history_records()?;
+    runtime.clipboard_page(0, usize::MAX)
+}
+
+impl Runtime {
+    /// 只为本次查询解析来源名称，不加载正文。返回值按工作台展示顺序排列。
+    pub(crate) fn clipboard_headers(self: &Arc<Self>, offset: usize, limit: usize) -> anyhow::Result<Vec<ClipboardRecord>> {
+        Ok(resolve_names(self, self.history.headers(offset, limit)?))
+    }
+
+    pub(crate) fn fill_clipboard_content(&self, records: &mut [ClipboardRecord]) -> anyhow::Result<()> {
+        self.history.fill_content(records)
+    }
+
+    pub(crate) fn clipboard_page(self: &Arc<Self>, offset: usize, limit: usize) -> anyhow::Result<Vec<ClipboardRecord>> {
+        let records = self.history.page(offset, limit)?;
+        Ok(resolve_names(self, records))
+    }
+}
+
+fn resolve_names(runtime: &Arc<Runtime>, mut records: Vec<ClipboardRecord>) -> Vec<ClipboardRecord> {
     if !records.iter().any(|record| {
         record.is_across_devices
             && record.source_device_id.as_deref().is_some_and(|id| {
                 needs_device_name(id, record.source_device_name.as_deref().unwrap_or(""))
             })
     }) {
-        return Ok(records);
+        return records;
     }
     let mut names = ClipboardDeviceNames::new(runtime);
     names.apply_history(&mut records);
-    Ok(records)
+    records
 }
 
 #[cfg(test)]

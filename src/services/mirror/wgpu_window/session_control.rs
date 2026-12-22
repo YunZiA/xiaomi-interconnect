@@ -2,7 +2,7 @@
 
 use crate::services::mirror::protocol::{
     FingerCoord, MirrorCastMessage, MirrorScreenDisplayConfig, MirrorScreenKey, ProtoCommand,
-    ProtoFinger,
+    ProtoFinger, ScreenControl,
 };
 
 use crate::services::mirror::{
@@ -150,7 +150,7 @@ mod window_registry_tests {
 
     #[test]
     fn windows_sharing_ip_use_their_own_geometry_and_control_target() {
-        use crate::services::mirror::{protocol::*, session::MediaTicket};
+        use crate::services::mirror::protocol::*;
         let service = Arc::new(MirrorCastChannelService::new("FIXTURE_PC", "测试电脑"));
         let cast = Arc::new(CastSession::new());
         let signaling = Arc::new(MiPlaySignalingService::new(1, "fixture"));
@@ -179,8 +179,9 @@ mod window_registry_tests {
                 )
                 .unwrap();
             let cfg = service.screen_config(peer, screen_id).unwrap();
-            let context =
-                root.for_media(Some(MediaTicket::fixture(MirrorScreenKey::new(peer, &cfg))));
+            let context = root.for_media(Some(
+                cast.fixture_screen(MirrorScreenKey::new(peer, &cfg), cfg.rtsp_port),
+            ));
             let stop = Arc::new(AtomicBool::new(false));
             context.register_window_open(ip, stop.clone());
             (context, stop)
@@ -196,6 +197,10 @@ mod window_registry_tests {
         let commands = service.drain_outbound_for(peer);
         assert_eq!(commands.len(), 2);
         assert!(commands.iter().all(|b|matches!(MirrorCastMessage::decode(b).unwrap(),MirrorCastMessage::Command(c) if c.screen_id==3)));
+        control.toggle_audio_routing();
+        assert!(!query_mirror_audio_enabled(&app, ip));
+        assert!(query_mirror_audio_enabled(&main, ip));
+        assert!(service.drain_outbound_for(peer).is_empty());
         assert!(app.unregister_window(ip, &second));
         assert_eq!(root.active_window_ips(), vec![ip]);
         assert!(main.unregister_window(ip, &first));
@@ -275,6 +280,9 @@ pub(super) fn compute_screen_corner_radii(
 
 /// 查询当前投屏源是否启用了电脑端播放声音（默认 `true`）。
 pub(super) fn query_mirror_audio_enabled(context: &MirrorSessionContext, source_ip: &str) -> bool {
+    if let Some(ticket) = context.ticket.as_ref().filter(|t| t.screen().is_some()) {
+        return ticket.screen_audio_enabled().unwrap_or(false);
+    }
     let Some(host) = context.handles() else {
         return true;
     };
@@ -369,12 +377,10 @@ pub(super) fn close_session(context: &MirrorSessionContext, trimmed: &str, stop:
 
 pub(super) fn request_idr_keyframe_for(context: &MirrorSessionContext, source_ip: &str) {
     if let Some(host) = context.handles() {
-        if let Some(sink) = host.cast.miplay_sink() {
-            if let Some(key) = context.screen() {
-                sink.update_screen(key, None);
-            } else {
-                sink.request_idr_for(source_ip);
-            }
+        if let Some(ticket) = context.ticket.as_ref().filter(|t| t.screen().is_some()) {
+            host.cast.control_window(ticket, &host.mirror_cast, ScreenControl::RequestIdr);
+        } else if let Some(sink) = host.cast.miplay_sink() {
+            sink.request_idr_for(source_ip);
         }
     }
 }
@@ -440,8 +446,14 @@ impl MirrorWindowControl {
     }
 
     pub(super) fn send_android_command(&self, cmd_type: i32) {
-        let (_, _, screen_id) = self.phone_screen_geometry([0.0, 0.0, 720.0, 1600.0]);
         if let Some(host) = self.context.handles() {
+            if let Some(ticket) = self.context.ticket.as_ref().filter(|t| t.screen().is_some()) {
+                if host.cast.control_window(ticket, &host.mirror_cast, ScreenControl::Navigate(cmd_type)).is_some() {
+                    host.flush_outbound();
+                }
+                return;
+            }
+            let (_, _, screen_id) = self.phone_screen_geometry([0.0, 0.0, 720.0, 1600.0]);
             self.send_input(
                 &host.mirror_cast,
                 MirrorCastMessage::Command(ProtoCommand {
@@ -470,6 +482,12 @@ impl MirrorWindowControl {
         if let Some(host) = self.context.handles() {
             let current = query_mirror_audio_enabled(&self.context, &self.source_ip);
             let next = !current;
+            if let Some(ticket) = self.context.ticket.as_ref().filter(|t| t.screen().is_some()) {
+                if host.cast.control_window(ticket, &host.mirror_cast, ScreenControl::Audio(next)).is_some() {
+                    host.flush_outbound();
+                }
+                return;
+            }
             host.mirror_cast
                 .set_audio_to_sink_for(&self.source_ip, next);
             if let Some(sink) = host.cast.miplay_sink() {

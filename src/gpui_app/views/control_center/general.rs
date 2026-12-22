@@ -7,7 +7,7 @@ use gpui::{
 };
 
 use super::ControlCenterModal;
-use crate::gpui_app::backend::RETENTION_OPTIONS;
+use crate::application_api::RETENTION_OPTIONS;
 use crate::gpui_app::components::{
     SegmentedOption, SegmentedSize, ui_grouped_card, ui_popover_surface, ui_section_label,
     ui_segmented_control, ui_switch_row, render_compact_popover_menu_row,
@@ -39,7 +39,7 @@ impl ControlCenterModal {
                             let next = !this.snapshot(cx).autostart_enabled;
                             this.update_setting(
                                 |snapshot| snapshot.autostart_enabled = next,
-                                move |client| client.set_autostart(next),
+                                move |client| async move { client.settings().set_autostart(next).await },
                                 None, "设置自启失败", cx,
                             );
                         }),
@@ -65,7 +65,7 @@ impl ControlCenterModal {
                                     let next = !this.snapshot(cx).notifications_enabled;
                                     this.update_setting(
                                         |snapshot| snapshot.notifications_enabled = next,
-                                        move |client| client.set_notifications(next),
+                                        move |client| async move { client.settings().set_notifications(next).await },
                                         None, "保存桌面通知设置失败", cx,
                                     );
                                 }),
@@ -81,7 +81,7 @@ impl ControlCenterModal {
                                     let next = !this.snapshot(cx).tray_flash_enabled;
                                     this.update_setting(
                                         |snapshot| snapshot.tray_flash_enabled = next,
-                                        move |client| client.set_tray_flash(next),
+                                        move |client| async move { client.settings().set_tray_flash(next).await },
                                         None, "保存图标闪烁设置失败", cx,
                                     );
                                 }),
@@ -110,7 +110,7 @@ impl ControlCenterModal {
                                     }
                                     this.update_setting(
                                         |snapshot| snapshot.history_persistence_enabled = next,
-                                        move |client| client.set_history_persistence(next),
+                                        move |client| async move { client.settings().set_history_persistence(next).await },
                                         None, "保存历史记录开关失败", cx,
                                     );
                                 }),
@@ -256,7 +256,7 @@ impl ControlCenterModal {
                                                 this.ttl_dropdown_open = false;
                                                 this.update_setting(
                                                     |snapshot| snapshot.history_ttl_seconds = target_secs,
-                                                    move |client| client.set_history_ttl(target_secs),
+                                                    move |client| async move { client.settings().set_history_ttl(target_secs).await },
                                                     None, "设置保留时长失败", cx,
                                                 );
                                             }),

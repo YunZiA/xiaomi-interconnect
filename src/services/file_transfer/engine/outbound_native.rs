@@ -138,7 +138,7 @@ impl FileTransferEngine {
                 let response = MiShareFileSendRequestResponse::decode(proto.body.as_slice())?;
                 ensure!(response.request_id == 1 && response.task_id == *transfer_id, "手机确认应答与本次互传任务不匹配");
                 if response.reject_reason != 0 {
-                    self.mark_failed(transfer_id, format!("手机拒绝互传请求 ({})", response.reject_reason));
+                    self.mark_rejected(transfer_id, &response.reject_reason);
                     bail!("手机拒绝了隔空互传请求 (reject_reason={})", response.reject_reason);
                 }
                 break;

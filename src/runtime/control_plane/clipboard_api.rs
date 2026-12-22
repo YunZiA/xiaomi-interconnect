@@ -11,7 +11,6 @@ use crate::service_api::success as service_api_success;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 impl Runtime {
     pub(crate) fn daemon_history_records(self: &Arc<Self>) -> anyhow::Result<Vec<ClipboardRecord>> {
@@ -212,13 +211,7 @@ impl Runtime {
                         "Clipboard text is required",
                     ));
                 };
-                match self
-                    .clipboard
-                    .monitor
-                    .lock()
-                    .unwrap()
-                    .write_and_suppress(text, Duration::from_secs(3))
-                {
+                match self.write_clipboard_text(text) {
                     Ok(()) => service_api_success(serde_json::json!({"accepted": true})),
                     Err(error) => {
                         self.set_last_error(format!("Write clipboard text failed: {error}"));
@@ -366,7 +359,7 @@ impl Runtime {
                         "Clipboard record id is required",
                     ));
                 };
-                if self.delete_record(id) == 0 {
+                if self.delete_clipboard_history_record(id).is_ok() {
                     service_api_success(serde_json::json!({"deleted": true}))
                 } else {
                     self.daemon_failure(
@@ -382,18 +375,17 @@ impl Runtime {
                         "Clipboard record id is required",
                     ));
                 };
-                match self.toggle_favorite(id) {
-                    0 => service_api_success(serde_json::json!({"favorite": false})),
-                    1 => service_api_success(serde_json::json!({"favorite": true})),
-                    _ => self.daemon_failure(
+                match self.toggle_clipboard_favorite(id) {
+                    Ok(favorite) => service_api_success(serde_json::json!({"favorite": favorite})),
+                    Err(_) => self.daemon_failure(
                         "history_write_failed",
                         "Unable to update clipboard history",
                     ),
                 }
             }
-            "clipboard.clear_history" => match self.clear_history() {
-                count if count >= 0 => service_api_success(serde_json::json!({"deleted": count})),
-                _ => {
+            "clipboard.clear_history" => match self.clear_clipboard_history() {
+                Ok(count) => service_api_success(serde_json::json!({"deleted": count})),
+                Err(_) => {
                     self.daemon_failure("history_write_failed", "Unable to clear clipboard history")
                 }
             },
@@ -411,7 +403,7 @@ impl Runtime {
                         "History persistence state is required",
                     ));
                 };
-                if self.set_history_persistence(i32::from(enabled)) == 0 {
+                if self.set_clipboard_history_persistence(enabled).is_ok() {
                     service_api_success(serde_json::json!({"enabled": enabled}))
                 } else {
                     self.daemon_failure(
@@ -435,7 +427,7 @@ impl Runtime {
                         "History retention period is required",
                     ));
                 };
-                if self.set_history_ttl_seconds(seconds) == 0 {
+                if self.set_clipboard_history_ttl(seconds).is_ok() {
                     service_api_success(serde_json::json!({"seconds": seconds}))
                 } else {
                     self.daemon_failure(

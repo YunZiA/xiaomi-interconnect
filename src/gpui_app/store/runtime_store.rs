@@ -1,88 +1,149 @@
-//! 进程内 Runtime 快照的唯一持有者；变更推送、低频兜底及即时刷新共享同一修订号。
+//! 工作台组合各业务的只读状态。每个订阅独立执行，页面只接收自己声明的业务事件。
 
-use super::FeedbackBus;
-use crate::gpui_app::backend::{AppSnapshot, DaemonClient};
-use gpui::{Context, Entity};
-use std::{sync::{Arc, Weak}, time::Duration};
-
-/// 操作发起时捕获修订号，任务取消或页面销毁会释放持有的租约。
-pub(crate) struct SnapshotCommand {
-    revision: u64,
-    _lease: Arc<CommandLease>,
-}
-
-struct CommandLease {
-    released: Arc<tokio::sync::Notify>,
-}
-
-impl Drop for CommandLease {
-    fn drop(&mut self) {
-        // 最后一个强引用释放后唤醒观察器；错误或页面取消同样需要刷新权威状态。
-        self.released.notify_one();
-    }
-}
+use super::{
+    domain_store::{correction_interval, DomainStore},
+    FeedbackBus, SnapshotCommand,
+};
+use crate::application_api::{
+    events::{Domain, Subscription},
+    AppClient, AppSnapshot, Update,
+};
+use gpui::{Context, EventEmitter, Task};
+use std::{sync::Arc, time::Duration};
 
 pub(crate) struct RuntimeStore {
-    snapshot: Arc<AppSnapshot>,
-    client: DaemonClient,
-    feedback: Entity<FeedbackBus>,
-    revision: u64,
-    pending_commands: Vec<(u64, Weak<CommandLease>)>,
-    command_released: Arc<tokio::sync::Notify>,
+    pub(super) snapshot: Arc<AppSnapshot>,
+    client: AppClient,
+    feedback: gpui::Entity<FeedbackBus>,
+    pub(super) domains: [DomainStore; Domain::ALL.len()],
+    observers: Vec<Task<()>>,
     account_generation: u64,
     backend_account_generation: u64,
     hotspot_target_device_id: Option<String>,
 }
 
+impl EventEmitter<Domain> for RuntimeStore {}
+
 impl RuntimeStore {
     pub(crate) fn new(
-        client: DaemonClient,
+        client: AppClient,
         initial: AppSnapshot,
-        feedback: Entity<FeedbackBus>,
+        feedback: gpui::Entity<FeedbackBus>,
     ) -> Self {
-        let backend_account_generation = client.account_session_generation();
+        let backend_account_generation = client.account().generation();
         Self {
             snapshot: Arc::new(initial),
             client,
             feedback,
-            revision: 0,
-            pending_commands: Vec::new(),
-            command_released: Arc::new(tokio::sync::Notify::new()),
+            domains: Default::default(),
+            observers: Vec::new(),
             account_generation: 0,
             backend_account_generation,
             hotspot_target_device_id: None,
         }
     }
 
-    pub(crate) fn start_observing(&self, cx: &mut Context<Self>) {
-        let poll_client = self.client.clone();
-        let mut changes = poll_client.subscribe_runtime_changes();
-        let command_released = self.command_released.clone();
-        cx.spawn(async move |this, cx| {
+    pub(super) fn observe(
+        &mut self,
+        domain: Domain,
+        mut changes: Subscription,
+        cx: &mut Context<Self>,
+    ) {
+        let client = self.client.clone();
+        let refresh = self.domains[domain as usize].refresh.clone();
+        self.observers.push(cx.spawn(async move |this, cx| {
+            let mut committed = None;
             loop {
-                // 尚未接入事件的外部媒体统计和系统设置保留低频兜底；常规状态由 Runtime 唤醒。
-                tokio::select! {
-                    changed = changes.changed() => { if changed.is_err() { break; } },
-                    _ = command_released.notified() => {},
-                    _ = cx.background_executor().timer(Duration::from_secs(2)) => {},
+                let interval = if domain == Domain::Clipboard {
+                    let Ok(delay) = this.read_with(cx, |store, _| {
+                        store.revision(domain)?;
+                        client.clipboard().next_expiry(&store.snapshot.history)
+                    }) else {
+                        break;
+                    };
+                    delay
+                } else {
+                    correction_interval(domain)
+                };
+                let forced = tokio::select! {
+                    // 首读和命令补读优先于增量事件，避免互传只读到启动期间刚变化的任务。
+                    biased;
+                    _ = refresh.notified() => true,
+                    changed = changes.changed() => {
+                        if changed.is_err() { break; }
+                        false
+                    },
+                    _ = async {
+                        if let Some(delay) = interval {
+                            cx.background_executor().timer(delay).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => true,
+                };
+                if domain == Domain::Transfer && !forced {
+                    // 一次突发只读一次有变化的任务，避免每个分片都触发一次绘制。
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
                 }
-                let Ok(revision) = this.read_with(cx, |this, _| (!this.has_pending_commands()).then_some(this.revision)) else {
+                let Ok(revision) = this.read_with(cx, |store, _| store.revision(domain)) else {
                     break;
                 };
-                let Some(revision) = revision else { continue; };
-                let client = poll_client.clone();
-                let snap = cx
+                let Some(revision) = revision else {
+                    continue;
+                };
+                let tasks = changes.take_tasks().filter(|_| !forced);
+                let generation = client.account().generation();
+                let version = (changes.revision(), generation);
+                let unchanged = committed == Some(version);
+                let Ok(history) = this.read_with(cx, |store, _| store.history_read(domain, unchanged)) else {
+                    break;
+                };
+                let append = history.after.is_some();
+                let reader = client.clone();
+                let result = cx
                     .background_executor()
                     .spawn(async move {
-                        client.refresh_account_profile();
-                        client.fetch_snapshot()
+                        if domain == Domain::Account {
+                            reader.account().refresh_profile();
+                        }
+                        reader.read_domain(domain, tasks, history)
                     })
                     .await;
+                // 插入、删除或图标变化使本轮游标失效。立即处理等待中的变更，无需等待失败重试。
+                if matches!(domain, Domain::Clipboard | Domain::Notification) && changes.is_stale() {
+                    continue;
+                }
+                let update = match result {
+                    Ok(update) => update,
+                    Err(crate::application_api::AppError::Cancelled) if append => {
+                        // 过期清理可能只改变可见范围，不一定发布插入或删除事件。
+                        committed = None;
+                        refresh.notify_one();
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(?domain, %error, "读取业务状态失败，保留上次结果");
+                        cx.background_executor().timer(Duration::from_secs(5)).await;
+                        refresh.notify_one();
+                        continue;
+                    }
+                };
                 if this
-                    .update(cx, |this, cx| {
-                        // 读取发出后若已有其他操作发布更新，则下一轮重读，不覆盖较新的乐观状态。
-                        if this.revision == revision && !this.has_pending_commands() {
-                            this.replace(snap, cx);
+                    .update(cx, |store, cx| {
+                        if store.revision(domain) == Some(revision)
+                            && generation == client.account().generation()
+                        {
+                            committed = Some(version);
+                            store.domains[domain as usize].append_after = None;
+                            if append {
+                                store.append_history(update, cx);
+                            } else {
+                                store.apply(update, generation, cx);
+                            }
+                        } else {
+                            refresh.notify_one();
                         }
                     })
                     .is_err()
@@ -90,122 +151,110 @@ impl RuntimeStore {
                     break;
                 }
             }
-        })
-        .detach();
+        }));
     }
 
     pub(crate) fn snapshot(&self) -> Arc<AppSnapshot> {
         self.snapshot.clone()
     }
-
-    fn has_pending_commands(&self) -> bool {
-        self.pending_commands.iter().any(|(_, lease)| lease.strong_count() != 0)
-    }
-
-    pub(crate) fn begin_command(&mut self) -> SnapshotCommand {
-        self.revision = self.revision.wrapping_add(1);
-        self.pending_commands.retain(|(_, lease)| lease.strong_count() != 0);
-        let lease = Arc::new(CommandLease { released: self.command_released.clone() });
-        self.pending_commands.push((self.revision, Arc::downgrade(&lease)));
-        SnapshotCommand { revision: self.revision, _lease: lease }
-    }
-
-    pub(crate) fn finish_command(&mut self, command: &SnapshotCommand, snapshot: AppSnapshot, cx: &mut Context<Self>) {
-        self.pending_commands.retain(|(revision, lease)| *revision != command.revision && lease.strong_count() != 0);
-        if self.has_pending_commands() { return; }
-        if self.revision == command.revision {
-            self.replace(snapshot, cx);
-        } else {
-            // 旧操作即使最后完成，也只能触发一次重新读取，不得覆盖更新的乐观状态。
-            self.refresh(cx);
-        }
-    }
-    pub(crate) fn client(&self) -> DaemonClient {
+    pub(crate) fn client(&self) -> AppClient {
         self.client.clone()
     }
     pub(crate) fn account_generation(&self) -> u64 {
         self.account_generation
     }
+
+    fn revision(&self, domain: Domain) -> Option<u64> {
+        self.domains[domain as usize].readable_revision()
+    }
+
+    pub(super) fn begin_command(&mut self, domain: Domain) -> SnapshotCommand {
+        self.domains[domain as usize].begin()
+    }
+
+    pub(super) fn refresh(&self, domain: Domain) {
+        self.domains[domain as usize].refresh.notify_one();
+    }
+
     pub(crate) fn hotspot_target_device_id(&self) -> Option<&str> {
         self.hotspot_target_device_id.as_deref()
     }
 
     pub(crate) fn set_hotspot_target(&mut self, target: Option<String>, cx: &mut Context<Self>) {
         self.hotspot_target_device_id = target;
-        cx.notify();
+        cx.emit(Domain::Hotspot);
     }
 
-    pub(crate) fn replace(&mut self, snapshot: AppSnapshot, cx: &mut Context<Self>) {
-        let backend_generation = self.client.account_session_generation();
-        let account_changed = self.snapshot.logged_in != snapshot.logged_in
-            || self.snapshot.account_user_id != snapshot.account_user_id
-            || (snapshot.logged_in && self.backend_account_generation != backend_generation);
-        self.backend_account_generation = backend_generation;
-        if *self.snapshot == snapshot && !account_changed {
+    fn account_changed(&mut self, generation: u64) {
+        self.backend_account_generation = generation;
+        self.account_generation = self.account_generation.wrapping_add(1);
+        self.hotspot_target_device_id = None;
+    }
+
+    /// 登录操作完成后立即对齐用户，保证本轮界面事件中启动的云同步拿到新凭据。
+    pub(super) fn align_account(&mut self, cx: &mut Context<Self>) {
+        let generation = self.client.account().generation();
+        let update = self.client.account().snapshot();
+        self.domains[Domain::Account as usize].invalidate();
+        self.apply(update.into(), generation, cx);
+    }
+
+    fn apply(&mut self, update: Update, generation: u64, cx: &mut Context<Self>) {
+        let domain = update.domain();
+        let identity_changed = matches!(&update, Update::Account(next) if
+            self.snapshot.logged_in != next.logged_in ||
+            self.snapshot.account_user_id != next.account_user_id ||
+            (next.logged_in && self.backend_account_generation != generation));
+        let last = self.snapshot.ringfind_status_event_id;
+        let changed = update.apply(Arc::make_mut(&mut self.snapshot));
+        if identity_changed {
+            self.account_changed(generation);
+        }
+        if !changed && !identity_changed {
             return;
         }
-        if account_changed {
-            self.account_generation = self.account_generation.wrapping_add(1);
-            self.hotspot_target_device_id = None;
-        }
-        if self.snapshot.ringfind_status_event_id != snapshot.ringfind_status_event_id {
-            if let Some(message) = snapshot.ringfind_status_message.clone() {
+        if last != self.snapshot.ringfind_status_event_id {
+            if let Some(message) = self.snapshot.ringfind_status_message.clone() {
                 self.feedback.update(cx, |bus, cx| bus.toast(message, cx));
             }
         }
-        self.revision = self.revision.wrapping_add(1);
-        self.snapshot = Arc::new(snapshot);
-        cx.notify();
+        cx.emit(domain);
     }
 
     pub(crate) fn mutate<R>(
         &mut self,
+        domain: Domain,
         update: impl FnOnce(&mut AppSnapshot) -> R,
         cx: &mut Context<Self>,
     ) -> R {
-        self.revision = self.revision.wrapping_add(1);
-        let account = (
-            self.snapshot.logged_in,
-            self.snapshot.account_user_id.clone(),
-        );
-        let result = update(Arc::make_mut(&mut self.snapshot));
-        let backend_generation = self.client.account_session_generation();
-        let backend_changed =
-            self.snapshot.logged_in && self.backend_account_generation != backend_generation;
-        self.backend_account_generation = backend_generation;
-        if account
-            != (
+        self.domains[domain as usize].invalidate();
+        let account = (domain == Domain::Account).then(|| {
+            (
                 self.snapshot.logged_in,
                 self.snapshot.account_user_id.clone(),
             )
-            || backend_changed
-        {
-            self.account_generation = self.account_generation.wrapping_add(1);
-            self.hotspot_target_device_id = None;
+        });
+        let result = update(Arc::make_mut(&mut self.snapshot));
+        if account.is_some_and(|(logged_in, uid)| {
+            logged_in != self.snapshot.logged_in || uid != self.snapshot.account_user_id
+        }) {
+            self.account_changed(self.client.account().generation());
         }
-        cx.notify();
+        cx.emit(domain);
         result
     }
 
-    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.has_pending_commands() { return; }
-        let client = self.client.clone();
-        let revision = self.revision;
-        cx.spawn(async move |this, cx| {
-            let snap = cx
-                .background_executor()
-                .spawn(async move {
-                    client.refresh_account_profile();
-                    client.fetch_snapshot()
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.revision == revision && !this.has_pending_commands() {
-                    this.replace(snap, cx);
-                }
-            });
-        })
-        .detach();
+    #[cfg(test)]
+    pub(crate) fn replace(&mut self, snapshot: AppSnapshot, cx: &mut Context<Self>) {
+        if self.snapshot.logged_in != snapshot.logged_in
+            || self.snapshot.account_user_id != snapshot.account_user_id
+        {
+            self.account_changed(self.client.account().generation());
+        }
+        self.snapshot = Arc::new(snapshot);
+        for domain in Domain::ALL {
+            cx.emit(domain);
+        }
     }
 }
 
@@ -215,42 +264,65 @@ mod tests {
     use gpui::AppContext;
 
     #[gpui::test]
-    fn released_command_reconciles_watch_edge_consumed_during_pending_lease(cx: &mut gpui::TestAppContext) {
+    fn ten_thousand_progress_events_read_only_one_transfer_batch(cx: &mut gpui::TestAppContext) {
         let backend = crate::gpui_app::store::test_support::TestBackend::new();
-        let initial = backend.client.fetch_snapshot();
-        let previous = initial.notifications_enabled;
         let feedback = cx.new(|_| FeedbackBus::default());
         let store = cx.new(|cx| {
-            let store = RuntimeStore::new(backend.client.clone(), initial, feedback);
-            store.start_observing(cx);
+            let mut store = RuntimeStore::new(backend.client.clone(), backend.initial(), feedback);
+            for domain in Domain::ALL {
+                store.observe(domain, backend.client.subscribe(domain), cx);
+            }
             store
         });
-        let command = store.update(cx, |store, _| store.begin_command());
-        backend.client.set_notifications(!previous).unwrap();
+        let previous = store.read_with(cx, |store, _| store.snapshot());
+        for bytes in 1..=10000 {
+            backend.progress("fixture-burst", bytes);
+        }
         cx.run_until_parked();
-        assert_eq!(store.read_with(cx, |store, _| store.snapshot().notifications_enabled), previous);
-
-        // 模拟错误或取消：没有 finish_command，租约释放后仍必须立即补读。
-        drop(command);
+        cx.background_executor
+            .advance_clock(Duration::from_millis(60));
         cx.run_until_parked();
-        assert_eq!(store.read_with(cx, |store, _| store.snapshot().notifications_enabled), !previous);
+        let updated = store.read_with(cx, |store, _| store.snapshot());
+        assert!(previous.transfers.is_empty());
+        assert_eq!(updated.transfers[0].transferred_bytes, 10000);
+        for domain in Domain::ALL {
+            let expected = if domain == Domain::Transfer { 2 } else { 1 };
+            assert_eq!(backend.read_count(domain), expected, "{domain:?}");
+        }
     }
 
     #[gpui::test]
-    fn out_of_order_command_cannot_overwrite_newer_optimistic_snapshot(cx: &mut gpui::TestAppContext) {
+    fn released_command_reconciles_only_its_domain_and_does_not_block_transfers(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let backend = crate::gpui_app::store::test_support::TestBackend::new();
+        let mut initial = backend.initial();
+        let previous = initial.notifications_enabled;
+        initial.device_id = "fixture-no-device-read".into();
         let feedback = cx.new(|_| FeedbackBus::default());
-        let store = cx.new(|_| RuntimeStore::new(backend.client.clone(), AppSnapshot::default(), feedback));
-        store.update(cx, |store, cx| {
-            let first = store.begin_command();
-            store.mutate(|snapshot| snapshot.device_name = "新值".into(), cx);
-            let second = store.begin_command();
-            let stale = AppSnapshot { device_name: "旧值".into(), ..Default::default() };
-            store.finish_command(&first, stale, cx);
-            assert_eq!(store.snapshot().device_name, "新值");
-            let confirmed = AppSnapshot { device_name: "已保存新值".into(), ..Default::default() };
-            store.finish_command(&second, confirmed, cx);
-            assert_eq!(store.snapshot().device_name, "已保存新值");
+        let store = cx.new(|cx| {
+            let mut store = RuntimeStore::new(backend.client.clone(), initial, feedback);
+            for domain in Domain::ALL {
+                store.observe(domain, backend.client.subscribe(domain), cx);
+            }
+            store
+        });
+        let command = store.update(cx, |store, _| store.begin_command(Domain::Settings));
+        backend.set_notifications(!previous);
+        backend.progress("task-a", 42);
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(Duration::from_millis(60));
+        cx.run_until_parked();
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.snapshot().notifications_enabled, previous);
+            assert_eq!(store.snapshot().transfers[0].transferred_bytes, 42);
+        });
+        drop(command);
+        cx.run_until_parked();
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.snapshot().notifications_enabled, !previous);
+            assert_eq!(store.snapshot().device_id, "fixture-no-device-read");
         });
     }
 }

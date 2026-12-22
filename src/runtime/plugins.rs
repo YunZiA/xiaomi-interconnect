@@ -235,7 +235,7 @@ impl PluginHost {
         }
         {
             crate::services::mirror::session::display_ready::register_screen_ready(
-                &mirror_cast, Arc::clone(&cast), Arc::clone(&miplay_sink),
+                &mirror_cast, Arc::clone(&cast),
             );
             let sink_for_resize = Arc::clone(&miplay_sink);
             mirror_cast.set_screen_resize_callback(Arc::new(move |peer_id, cfg| {

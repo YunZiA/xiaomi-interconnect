@@ -20,7 +20,7 @@ use crate::gpui_app::components::{ButtonSize, ButtonVariant, ui_button};
 use crate::gpui_app::store::ViewServices;
 use crate::gpui_app::theme::ThemePalette;
 
-pub(super) use crate::gpui_app::backend::format_bytes;
+pub(super) use crate::application_api::format_bytes;
 
 pub(super) fn icon_svg(path: &'static str, size_px: f32, color: impl Into<gpui::Hsla>) -> Svg {
     svg()

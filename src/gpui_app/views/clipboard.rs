@@ -2,14 +2,13 @@
 
 use crate::gpui_app::components::tokens::{FONT_BODY_LG, FONT_BODY_SM, RADIUS_CARD, RADIUS_CARD_SM};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use gpui::{
     Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, div, img, prelude::*, px,
 };
 
-use crate::gpui_app::backend::{ClipboardItemView, DaemonClient, HistoryFilter};
+use crate::application_api::{events::Domain, ClipboardItemView, SystemApi, HistoryFilter, HistoryQuery};
 use crate::gpui_app::components::{
     ButtonSize, ButtonVariant, HEADER_HEIGHT_PX, SegmentedOption, SegmentedSize,
     WIN_CONTROLS_SAFE_RIGHT_PX, WindowDragExt, render_clipboard_row, reset_scroll, ui_button,
@@ -51,11 +50,13 @@ impl ClipboardView {
         cx.subscribe(&search_input, |this, _, event: &TextInputEvent, cx| {
             let (TextInputEvent::Changed(text) | TextInputEvent::Submitted(text)) = event;
             this.search_query = text.clone();
+            this.update_query(cx);
             reset_scroll("clipboard-virtual-list");
             cx.notify();
         })
         .detach();
-        cx.observe(&services.runtime, |this, runtime, cx| {
+        cx.subscribe(&services.runtime, |this, runtime, domain, cx| {
+            if !matches!(domain, Domain::Clipboard | Domain::Settings | Domain::Account) { return; }
             if let Some(detail_id) = this.detail_id {
                 if !runtime
                     .read(cx)
@@ -114,25 +115,24 @@ impl ClipboardView {
         self.clear_confirmation(cx);
         cx.notify();
     }
-    pub(crate) fn filtered_history(&self, cx: &App) -> Vec<ClipboardItemView> {
-        let mut items: Vec<ClipboardItemView> = self
-            .snapshot(cx)
-            .history
-            .iter()
-            .filter(|item| item.matches_filter(self.filter, &self.search_query))
-            .cloned()
-            .collect();
-        if self.clipboard_sort_asc {
-            items.reverse();
-        }
-        items
+    fn update_query(&self, cx: &mut Context<Self>) {
+        self.query_history(Domain::Clipboard, HistoryQuery::Clipboard {
+            filter: self.filter,
+            search: self.search_query.trim().to_string(),
+            ascending: self.clipboard_sort_asc,
+        }, cx);
     }
 }
 impl WorkspacePage for ClipboardView {
     fn on_activate(&mut self, cx: &mut Context<Self>) {
         self.filter = HistoryFilter::All;
+        self.update_query(cx);
         reset_scroll("clipboard-virtual-list");
         cx.notify();
+    }
+    fn on_deactivate(&mut self, cx: &mut Context<Self>) {
+        self.clear_confirmation(cx);
+        self.query_history(Domain::Clipboard, HistoryQuery::Hidden, cx);
     }
     fn handle_escape(&mut self, _: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.detail_id.is_some() {
@@ -154,7 +154,7 @@ impl WorkspacePage for ClipboardView {
         true
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.refresh_now(cx);
+        self.refresh_now(Domain::Clipboard, cx);
         self.show_toast("正在刷新状态", cx);
     }
 }
@@ -182,9 +182,9 @@ impl ClipboardView {
         window_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let items = Arc::new(self.filtered_history(cx));
-        let filtered_len = items.len();
-        let has_history = !self.snapshot(cx).history.is_empty();
+        let snapshot = self.snapshot(cx);
+        let filtered_len = snapshot.history.len();
+        let has_history = !snapshot.history.is_empty();
         let sort_asc = self.clipboard_sort_asc;
         let clear_confirming = self.confirm.as_deref() == Some("clear_clipboard");
         let compact = window_width < 880.0;
@@ -241,6 +241,7 @@ impl ClipboardView {
                                         selected: self.filter == filter,
                                         on_click: Box::new(cx.listener(move |this, _, _, cx| {
                                             this.filter = filter;
+                                            this.update_query(cx);
                                             reset_scroll("clipboard-virtual-list");
                                             cx.notify();
                                         })),
@@ -270,6 +271,7 @@ impl ClipboardView {
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.clipboard_sort_asc = !this.clipboard_sort_asc;
+                                        this.update_query(cx);
                                         reset_scroll("clipboard-virtual-list");
                                         this.show_toast(
                                             if this.clipboard_sort_asc {
@@ -340,11 +342,15 @@ impl ClipboardView {
                         ))
                         .into_any_element()
                 } else {
-                    let items_for_list = items.clone();
+                    let items_for_list = snapshot.history.clone();
+                    let more = snapshot.history_more;
                     virtual_scroll_list(
                         "clipboard-virtual-list",
                         filtered_len,
                         cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                            if more && range.end.saturating_add(5) >= filtered_len {
+                                this.load_more(Domain::Clipboard, cx);
+                            }
                             range
                                 .map(|idx| {
                                     let item = items_for_list[idx].clone();
@@ -472,7 +478,7 @@ impl ClipboardView {
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
                                                 if let Err(err) =
-                                                    DaemonClient::open_local_path(&dir_path)
+                                                    SystemApi::open_local_path(&dir_path)
                                                 {
                                                     this.show_toast(
                                                         format!("打开目录失败：{err}"),

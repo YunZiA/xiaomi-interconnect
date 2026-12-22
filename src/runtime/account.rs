@@ -82,6 +82,19 @@ impl Runtime {
         self.install_credential_locked(token, persist)
     }
 
+    /// 登录请求可能跨越一次退出或换号，必须在提交事务中再次验证发起时的代次。
+    pub(crate) fn install_login(
+        self: &Arc<Self>,
+        generation: u64,
+        token: ServiceToken,
+    ) -> anyhow::Result<()> {
+        let _update = lock_required(&self.account.credential_update, "账号更新事务")?;
+        if self.is_closed() || self.account_session_generation() != generation {
+            return Err(super::CommandError::new("cancelled", "登录请求已失效").into());
+        }
+        self.install_credential_locked(token, true)
+    }
+
     pub(crate) fn install_credential_locked(
         self: &Arc<Self>,
         token: ServiceToken,
@@ -150,7 +163,7 @@ impl Runtime {
         if let Err(error) = self.ensure_realtime_service() {
             tracing::warn!(%error, "身份引导期间 SDK 发现服务启动失败");
         }
-        self.notify_ui_changed();
+        self.account_changed();
         Ok(())
     }
 
@@ -276,7 +289,7 @@ impl Runtime {
                 *app.last_error.lock().unwrap() = Some(reason);
             }
         }
-        self.notify_ui_changed();
+        self.service_changed();
     }
 
     pub(crate) fn load_credential(self: &Arc<Self>) -> i32 {
@@ -325,14 +338,6 @@ impl Runtime {
     }
 
     /// 与退出登录串行化快照写入，避免已完成的旧请求重新创建已清理的缓存。
-    pub(crate) fn with_account_cache_write(&self, user_id: &str, write: impl FnOnce()) {
-        let _ = self.with_account_cache_write_for_generation(
-            user_id,
-            self.account_session_generation(),
-            write,
-        );
-    }
-
     pub(crate) fn with_account_cache_write_for_generation(
         &self,
         user_id: &str,
@@ -409,7 +414,7 @@ impl Runtime {
             .or_else(|| self.account_cache_owner());
         self.clear_account_session(owner.as_deref().unwrap_or(""));
         app.transport.client.mark_logged_out();
-        self.notify_ui_changed();
+        self.account_changed();
         match app.account.vault.clear(&app.account.db)
         {
             Ok(()) => {

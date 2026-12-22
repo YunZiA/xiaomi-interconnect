@@ -27,14 +27,17 @@ pub struct AppIconCache {
     directory: PathBuf,
     lookups: Mutex<Lookups>,
     network_enabled: AtomicBool,
+    on_ready: Box<dyn Fn() + Send + Sync>,
 }
 
 impl AppIconCache {
-    pub fn new(data_dir: &Path) -> Arc<Self> {
+    /// 图标成功落盘后通知使用方重新解析路径，回调不持有下载队列锁。
+    pub fn new(data_dir: &Path, on_ready: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self {
             directory: data_dir.join("Cache/app-icons"),
             lookups: Mutex::new(Lookups::default()),
             network_enabled: AtomicBool::new(true),
+            on_ready: Box::new(on_ready),
         })
     }
 
@@ -104,6 +107,8 @@ impl AppIconCache {
         lookups.active = lookups.active.saturating_sub(1);
         if success {
             lookups.pending.remove(package);
+            drop(lookups);
+            (self.on_ready)();
         } else {
             lookups
                 .pending

@@ -8,10 +8,7 @@ impl ClipboardView {
         let text_for_wayland = item.content.clone();
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { client.copy_item(&item) })
-                .await;
+            let res = client.clipboard().copy_item(item).await;
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(()) => {
@@ -31,8 +28,8 @@ impl ClipboardView {
     }
 
     pub(crate) fn toggle_favorite(&mut self, id: i64, cx: &mut Context<Self>) {
-        self.update_snapshot(cx, |snapshot| {
-            for item in &mut snapshot.history {
+        self.update_snapshot(Domain::Clipboard, cx, |snapshot| {
+            for item in snapshot.history.iter_mut() {
                 if item.id == id {
                     item.is_favorite = !item.is_favorite;
                 }
@@ -40,16 +37,11 @@ impl ClipboardView {
         });
         cx.notify();
         let client = self.client.clone();
-        let command = self.begin_snapshot_command(cx);
+        let command = self.begin_snapshot_command(Domain::Clipboard, cx);
         cx.spawn(async move |this, cx| {
-            let (result, snap) = cx
-                .background_executor()
-                .spawn(async move {
-                    (client.toggle_favorite(id), client.fetch_snapshot())
-                })
-                .await;
+            let result = client.clipboard().toggle_favorite(id).await;
+            drop(command);
             let _ = this.update(cx, |this, cx| {
-                this.replace_snapshot(&command, snap, cx);
                 if let Err(error) = result { this.show_toast(format!("更新收藏失败：{error}"), cx); }
                 cx.notify();
             });
@@ -58,7 +50,7 @@ impl ClipboardView {
     }
 
     pub(crate) fn delete_record(&mut self, id: i64, cx: &mut Context<Self>) {
-        self.update_snapshot(cx, |snapshot| {
+        self.update_snapshot(Domain::Clipboard, cx, |snapshot| {
             snapshot.history.retain(|item| item.id != id);
         });
         if self.detail_id == Some(id) {
@@ -67,16 +59,11 @@ impl ClipboardView {
         }
         cx.notify();
         let client = self.client.clone();
-        let command = self.begin_snapshot_command(cx);
+        let command = self.begin_snapshot_command(Domain::Clipboard, cx);
         cx.spawn(async move |this, cx| {
-            let (result, snap) = cx
-                .background_executor()
-                .spawn(async move {
-                    (client.delete_record(id), client.fetch_snapshot())
-                })
-                .await;
+            let result = client.clipboard().delete_record(id).await;
+            drop(command);
             let _ = this.update(cx, |this, cx| {
-                this.replace_snapshot(&command, snap, cx);
                 match result {
                     Ok(()) => this.show_toast("已删除记录", cx),
                     Err(error) => this.show_toast(format!("删除记录失败：{error}"), cx),
@@ -88,21 +75,16 @@ impl ClipboardView {
     }
 
     pub(crate) fn clear_history(&mut self, cx: &mut Context<Self>) {
-        self.update_snapshot(cx, |snapshot| {
+        self.update_snapshot(Domain::Clipboard, cx, |snapshot| {
             snapshot.history.retain(|item| item.is_favorite);
         });
         cx.notify();
         let client = self.client.clone();
-        let command = self.begin_snapshot_command(cx);
+        let command = self.begin_snapshot_command(Domain::Clipboard, cx);
         cx.spawn(async move |this, cx| {
-            let (result, snap) = cx
-                .background_executor()
-                .spawn(async move {
-                    (client.clear_history(), client.fetch_snapshot())
-                })
-                .await;
+            let result = client.clipboard().clear_history().await;
+            drop(command);
             let _ = this.update(cx, |this, cx| {
-                this.replace_snapshot(&command, snap, cx);
                 match result {
                     Ok(()) => this.show_toast("已清空非收藏剪贴板历史", cx),
                     Err(error) => this.show_toast(format!("清空剪贴板历史失败：{error}"), cx),

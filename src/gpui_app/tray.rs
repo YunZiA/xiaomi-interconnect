@@ -1,65 +1,41 @@
 //! 基于 `tray-icon` 的跨平台统一系统托盘实现。
 
 use anyhow::Result;
+use std::time::{Duration, Instant};
 use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     Icon, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
 
-pub struct TrayActions {
-    pub open_item_id: tray_icon::menu::MenuId,
-    pub quit_item_id: tray_icon::menu::MenuId,
-}
-
-/// 托盘闪烁状态机：触发后在 18 个 tick（约 1.44s）内每 3 帧切换一次高亮状态，结束后恢复常亮图标。
+/// 三次高亮与常态交替。只在下一次图标切换时安排唤醒，恢复常态后停止计时。
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct TrayFlashState {
-    remaining_ticks: u8,
-    flash_on: bool,
+struct TrayFlashState {
+    next: Option<Instant>,
+    remaining_changes: u8,
 }
 
 impl TrayFlashState {
-    const TOTAL_TICKS: u8 = 18;
-    const PHASE_TICKS: u8 = 3;
+    const PHASE: Duration = Duration::from_millis(240);
 
-    pub fn trigger(&mut self) {
-        self.remaining_ticks = Self::TOTAL_TICKS;
-        self.flash_on = true;
+    fn trigger(&mut self, now: Instant) {
+        self.remaining_changes = 5;
+        self.next = Some(now + Self::PHASE);
     }
 
-    /// 取消闪烁并返回状态是否发生改变（若此前处于闪烁态则需要立即切回常态图标）。
-    pub fn cancel(&mut self) -> bool {
-        let changed = self.flash_on;
-        self.remaining_ticks = 0;
-        self.flash_on = false;
+    fn cancel(&mut self) -> bool {
+        let changed = self.remaining_changes % 2 == 1;
+        *self = Self::default();
         changed
     }
 
-    /// 推进一步；若显示态发生变化则返回 `Some(flash_on)`。
-    pub fn tick(&mut self) -> Option<bool> {
-        if self.remaining_ticks == 0 {
-            if self.flash_on {
-                self.flash_on = false;
-                return Some(false);
-            }
+    /// 其他前台事件可能提早唤醒，不能消耗尚未到期的闪烁阶段。
+    fn tick(&mut self, now: Instant) -> Option<bool> {
+        if now < self.next? {
             return None;
         }
-        self.remaining_ticks -= 1;
-        let next = if self.remaining_ticks == 0 {
-            false
-        } else {
-            ((Self::TOTAL_TICKS - self.remaining_ticks) / Self::PHASE_TICKS).is_multiple_of(2)
-        };
-        if next != self.flash_on {
-            self.flash_on = next;
-            Some(next)
-        } else {
-            None
-        }
-    }
-
-    pub fn is_flashing(&self) -> bool {
-        self.remaining_ticks > 0
+        self.remaining_changes -= 1;
+        self.next = (self.remaining_changes > 0).then_some(now + Self::PHASE);
+        Some(self.remaining_changes % 2 == 1)
     }
 }
 
@@ -68,7 +44,6 @@ pub struct AppTrayManager {
     normal_icon: Icon,
     flash_icon: Icon,
     flash: TrayFlashState,
-    actions: TrayActions,
 }
 
 impl AppTrayManager {
@@ -87,12 +62,33 @@ impl AppTrayManager {
             &quit_item,
         ])?;
 
-        let actions = TrayActions {
-            open_item_id: open_item.id().clone(),
-            quit_item_id: quit_item.id().clone(),
-        };
-
         let (normal_icon, flash_icon) = load_tray_icons()?;
+
+        // 原生回调可能来自其他线程。创建托盘前安装一次，只通知前台，不操作窗口或图标。
+        let open_id = open_item.id().clone();
+        let quit_id = quit_item.id().clone();
+        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            if event.id == open_id {
+                super::desktop_events::OPEN.notify_one();
+            } else if event.id == quit_id {
+                super::desktop_events::QUIT.notify_one();
+            }
+        }));
+        TrayIconEvent::set_event_handler(Some(|event| {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Left,
+                    button_state: tray_icon::MouseButtonState::Up,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: tray_icon::MouseButton::Left,
+                    ..
+                }
+            ) {
+                super::desktop_events::OPEN.notify_one();
+            }
+        }));
 
         let tray = TrayIconBuilder::new()
             .with_id("xiaomi-interconnect-tray")
@@ -108,13 +104,12 @@ impl AppTrayManager {
             normal_icon,
             flash_icon,
             flash: TrayFlashState::default(),
-            actions,
         })
     }
 
     /// 触发一次托盘图标闪烁提示。
     pub fn trigger_flash(&mut self) {
-        self.flash.trigger();
+        self.flash.trigger(Instant::now());
         let _ = self.tray.set_icon(Some(self.flash_icon.clone()));
     }
 
@@ -125,48 +120,18 @@ impl AppTrayManager {
         }
     }
 
-    /// 按 80ms 主循环节拍推进托盘闪烁图标切换。
-    pub fn tick_flash(&mut self) {
-        if let Some(flash_on) = self.flash.tick() {
+    pub(super) fn next_change(&self) -> Option<Instant> {
+        self.flash.next
+    }
+
+    pub(super) fn tick_flash(&mut self, now: Instant) {
+        if let Some(flash_on) = self.flash.tick(now) {
             let icon = if flash_on {
                 self.flash_icon.clone()
             } else {
                 self.normal_icon.clone()
             };
             let _ = self.tray.set_icon(Some(icon));
-        }
-    }
-
-    pub fn poll_events<FOpen, FQuit>(&self, on_open: FOpen, on_quit: FQuit)
-    where
-        FOpen: Fn(),
-        FQuit: Fn(),
-    {
-        // 每次轮询必须排空整个事件队列：鼠标悬停会刷入大量 `Move` 事件，
-        // 若残留未取会导致真实点击延迟数秒才响应。
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == self.actions.open_item_id {
-                on_open();
-            } else if event.id == self.actions.quit_item_id {
-                on_quit();
-            }
-        }
-
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            let open_requested = matches!(
-                event,
-                TrayIconEvent::Click {
-                    button: tray_icon::MouseButton::Left,
-                    button_state: tray_icon::MouseButtonState::Up,
-                    ..
-                } | TrayIconEvent::DoubleClick {
-                    button: tray_icon::MouseButton::Left,
-                    ..
-                }
-            );
-            if open_requested {
-                on_open();
-            }
         }
     }
 }
@@ -254,24 +219,19 @@ mod tests {
     #[test]
     fn tray_flash_state_alternates_and_restores_normal_icon() {
         let mut state = TrayFlashState::default();
-        assert!(!state.is_flashing());
-        state.trigger();
-        assert!(state.is_flashing());
-
-        let mut transitions = Vec::new();
-        for _ in 0..20 {
-            if let Some(on) = state.tick() {
-                transitions.push(on);
-            }
+        let now = Instant::now();
+        assert_eq!(state.next, None);
+        state.trigger(now);
+        for (i, on) in [false, true, false, true, false].into_iter().enumerate() {
+            let due = now + TrayFlashState::PHASE * (i as u32 + 1);
+            assert_eq!(state.next, Some(due));
+            assert_eq!(state.tick(due - Duration::from_millis(1)), None);
+            assert_eq!(state.tick(due), Some(on));
         }
-        assert!(!state.is_flashing());
-        assert_eq!(transitions.last().copied(), Some(false));
-        assert!(transitions.contains(&false));
-        assert!(transitions.contains(&true));
-
-        state.trigger();
+        assert_eq!(state.next, None);
+        state.trigger(now);
         assert!(state.cancel());
-        assert!(!state.is_flashing());
+        assert_eq!(state.next, None);
         assert!(!state.cancel());
     }
 

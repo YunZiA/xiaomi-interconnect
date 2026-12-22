@@ -2,9 +2,8 @@
 
 use crate::gpui_app::components::tokens::{FONT_CAPTION, FONT_MD, RADIUS_MD, RADIUS_SM};
 use super::ui_detail_icon_button;
-use crate::gpui_app::{
-    assets::resolve_clipboard_item_icon, backend::ClipboardItemView, theme::ThemePalette,
-};
+use crate::application_api::ClipboardItemView;
+use crate::gpui_app::{assets::resolve_clipboard_item_icon, theme::ThemePalette};
 use gpui::{
     Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, div, img, prelude::*, px, svg,

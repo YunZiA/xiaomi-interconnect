@@ -53,9 +53,41 @@ check_absent \
     src/gpui_app/views/
 
 check_absent \
-    "GPUI views 不直接依赖业务服务实现，必须经 backend" \
-    'crate::services::|use[[:space:]]+services::' \
-    src/gpui_app/views/
+    "GPUI 只能通过 Application API 访问业务、运行时和通信能力" \
+    -U '\b(crate|super)\s*::\s*(runtime|services|bluetooth|platform|transport|continuity|service_api)\b|use\s+(crate|super)\s*::\s*\{[^;]*\b(runtime|services|bluetooth|platform|transport|continuity|service_api)\s*(::|[},])|\buse\s+(runtime|services|continuity|bluetooth|platform|transport|service_api)\b|\binterconnect_(core|driver_linux|driver_windows)\b|\bRuntime\s*::\s*open\b' \
+    src/gpui_app/ --glob '*.rs'
+
+check_absent \
+    "业务页面不得直接操作登录会话、云协议客户端和设备命令编号" \
+    '\b(PassportLoginSession|MiCloudAccountClient|XiaomiLoginCredential|FIND_CMD_[A-Z_]+|login_blocking|verify_code_blocking|send_code_blocking)\b' \
+    src/gpui_app/ --glob '*.rs'
+
+check_absent \
+    "运行时必须发布明确的业务变更" \
+    '\b(notify_ui_changed|subscribe_ui_changes|ui_change_sender)\b' src/runtime/ --glob '*.rs'
+
+check_absent \
+    "Runtime 不得反向依赖应用 API，事件契约由双方共享" \
+    '\bapplication_api\b' src/runtime/ --glob '*.rs'
+
+check_absent \
+    "共享事件契约不得依赖 Runtime、应用 API 或界面" \
+    '\b(runtime|application_api|gpui_app|gpui)\b' src/application_events.rs
+
+check_absent \
+    "应用 API 和业务服务不得依赖 GPUI 或窗口组件" \
+    -U '\b(gpui|gpui_app|gpui_platform)\s*::|\buse\s+(gpui|gpui_platform)\b|use\s+crate\s*::\s*\{[^;]*\bgpui_app\b|crate\s*::\s*gpui_app\b' \
+    src/application_api/ src/services/ --glob '*.rs'
+
+check_absent \
+    "SDK 及驱动不得引用桌面应用 API" \
+    '\bapplication_api\b|\bxiaomi_interconnect\s*::|\buse\s+xiaomi_interconnect\b' \
+    "$CORE_SRC" "$LINUX_DRIVER_SRC" "$WINDOWS_DRIVER_SRC" --glob '*.rs'
+
+check_absent \
+    "工作台的常规更新只能读取对应业务，不允许恢复全量轮询或旧版客户端" \
+    '\b(DaemonClient|notify_ui_changed|subscribe_ui_changes|ui_full_snapshot_typed)\b|\.fetch_snapshot\(' \
+    src/gpui_app/ src/application_api/ --glob '*.rs' --glob '!test_support.rs'
 
 check_absent \
     "业务服务不得直接调用 GPUI" \
@@ -127,7 +159,7 @@ check_absent \
 check_absent \
     "GPUI 模型转换不得探测默认目录、下载设备图片或猜测用户文件路径" \
     'default_data_directory|resolve_or_fetch_device_model|lookup_cached_device_model|resolve_download_dir|var_os\("HOME"\)' \
-    src/gpui_app/backend/models.rs src/gpui_app/backend/models/
+    src/application_api/models.rs src/application_api/models/
 
 # 所有者标记与端点缓存必须由同一个事务模块管理。
 check_absent \
@@ -143,7 +175,7 @@ check_absent \
     "业务缓存必须使用所属运行时的数据目录" \
     'default_data_directory\(' \
     src/services/ src/continuity/session/ \
-    src/gpui_app/backend/ src/continuity/transport/ src/gpui_app/theme.rs
+    src/application_api/ src/continuity/transport/ src/gpui_app/theme.rs
 
 check_absent \
     "身份和密钥持久化必须使用公共原子文件写入" \
@@ -328,7 +360,13 @@ check_absent \
 check_absent \
     "GPUI 强类型业务命令不得绕回 JSON 控制面" \
     '\bfn\s+call\s*\(|\b(self|client)\.call\s*\(|serde_json::(Value|json)' \
-    src/gpui_app/backend/client.rs
+    src/application_api/ --glob '*.rs' --glob '!models.rs' --glob '!**/models/**' \
+    --glob '!profile_cache.rs' --glob '!compat.rs' --glob '!test_support.rs'
+
+check_absent \
+    "前端与强类型客户端不得经过 JSON 分发器调用业务" \
+    '\bdispatch_(daemon_(value|request)|service_api)(_typed)?\b' \
+    src/gpui_app/ src/application_api/ --glob '!compat.rs' --glob '!test_support.rs'
 
 if [[ "$FAILED" -ne 0 ]]; then
     echo "架构防回退门禁检查未通过。" >&2

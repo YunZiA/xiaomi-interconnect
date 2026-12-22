@@ -17,7 +17,7 @@ use crate::service_api::success as service_api_success;
 use std::sync::Arc;
 
 fn command_response<T>(
-    result: Result<T, super::ui_commands::CommandError>,
+    result: Result<T, super::CommandError>,
     serialize: impl FnOnce(T) -> serde_json::Value,
 ) -> ServiceApiResponse {
     match result {
@@ -27,14 +27,6 @@ fn command_response<T>(
 }
 
 impl Runtime {
-    pub(crate) fn dispatch_service_api(self: &Arc<Self>, input: &str) -> ServiceApiResponse {
-        let request = match serde_json::from_str::<ServiceApiRequest>(input) {
-            Ok(request) => request,
-            Err(_) => return service_api_failure("invalid_request", "Invalid service API request"),
-        };
-        self.dispatch_service_api_typed(&request)
-    }
-
     /// 进程内结构化服务 API 分发入口，避免无意义的 JSON 字符串二次解析。
     pub(crate) fn dispatch_service_api_typed(
         self: &Arc<Self>,

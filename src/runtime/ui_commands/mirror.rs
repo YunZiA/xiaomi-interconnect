@@ -45,6 +45,7 @@ impl Runtime {
             let _ = self.plugin_host.mirror_cast.drain_outbound();
         }
         let kcp_routed = self.send_xiaomi_mirror_cast(target_device_id);
+        self.changes.notify(super::Domain::Mirror);
         // RTSP 必须由实际信令提供本次端点与鉴权决定，不以固定延迟触发无凭据探测。
         if kcp_routed { Ok((true, false)) } else {
             Err(CommandError::new("mirror_start_failed", "无法受理投屏连接任务"))
@@ -105,6 +106,7 @@ impl Runtime {
             self.plugin_host.cast.stop();
             self.plugin_host.mirror_cast.clear_sessions();
         }
+        self.changes.notify(super::Domain::Mirror);
         (
             self.plugin_host.cast.is_active(),
             self.plugin_host.cast.active_devices(),
@@ -162,6 +164,7 @@ impl Runtime {
         } else {
             self.plugin_host.flush_outbound_for(target_device)
         };
+        self.changes.notify(super::Domain::Mirror);
         (next, delivered)
     }
 

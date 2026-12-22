@@ -132,7 +132,7 @@ pub(crate) struct ServiceApiSnapshot {
     pub last_error: Option<String>,
 }
 
-/// 对外 `ui.full_snapshot` 与桌面 GPUI 共用的强类型完整快照。
+/// 对外 `ui.full_snapshot` 的 v1 兼容模型，包含额外的诊断数据。
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct UiFullSnapshot {
     #[serde(flatten)]
@@ -171,9 +171,15 @@ pub(crate) struct UiFullSnapshot {
 
 impl Runtime {
     pub(super) fn notification_history_with_icons(&self) -> Vec<UiNotificationHistoryItem> {
-        self.plugin_host
-            .notify_trans
-            .list_history()
+        self.notification_page(0, usize::MAX)
+    }
+
+    pub(crate) fn notification_page(&self, offset: usize, limit: usize) -> Vec<UiNotificationHistoryItem> {
+        self.notification_icons_for(self.plugin_host.notify_trans.history_page(offset, limit))
+    }
+
+    pub(crate) fn notification_icons_for(&self, items: Vec<NotificationHistoryItem>) -> Vec<UiNotificationHistoryItem> {
+        items
             .into_iter()
             .map(|item| {
                 let icon = self.notification_icons.resolve(&item.package_name);
@@ -334,7 +340,11 @@ impl Runtime {
         serde_json::to_value(self.service_api_snapshot_typed()).unwrap_or(serde_json::Value::Null)
     }
 
-    /// 组装桌面 GPUI 与 `ui.full_snapshot` 接口共用的完整强类型快照。
+    pub(crate) fn history_persistence_enabled(&self) -> bool {
+        self.history.history_persistence_enabled()
+    }
+
+    /// 组装 v1 兼容快照。应用订阅只读取所属业务的数据。
     pub(crate) fn ui_full_snapshot_typed(self: &Arc<Self>) -> UiFullSnapshot {
         let service = self.service_api_snapshot_typed();
         let history = history_with_device_names(self).unwrap_or_default();
@@ -364,6 +374,47 @@ impl Runtime {
         let status_event = ringfind.latest_status_event();
         let ringfind_status_event_id = status_event.as_ref().map_or(0, |(sequence, _)| *sequence);
         let ringfind_status_message = status_event.map(|(_, message)| message);
+        let (active_mirror_devices, mirror_stats, mirror_device_stats, recent_apps) = self.mirror_details();
+        UiFullSnapshot {
+            service,
+            clipboard_apply_outcomes: self.clipboard_apply_outcomes(),
+            clipboard_publications: self.clipboard.outbound.snapshots(),
+            local_device_name: self.device_name(),
+            local_device_id: self.config.device_id.clone(),
+            history,
+            transfers,
+            notifications,
+            notification_relay: self.plugin_host.notify_trans.client_statuses(),
+            device_profiles,
+            ringfind_active: ringfind.is_ringing() || ringfind.has_remote_activity(),
+            ringfind_operations: ringfind.remote_snapshots(),
+            ringfind_status_event_id,
+            ringfind_status_message,
+            mirror_active: !active_mirror_devices.is_empty(),
+            mirror_device: active_mirror_devices.first().cloned(),
+            mirror_devices: active_mirror_devices,
+            mirror_operation_states: self.plugin_host.cast.operation_states(),
+            mirror_stats,
+            mirror_device_stats,
+            hotspot_devices: self.plugin_host.hotspot.all_device_states(),
+            recent_apps,
+            history_persistence_enabled: self.history_persistence_enabled(),
+            history_ttl_seconds: i64::from(self.get_history_ttl_seconds()),
+            spoof_as_pad: self.spoof_as_pad(),
+            notifications_enabled: self.notifications_enabled(),
+            tray_flash_enabled: self.tray_flash_enabled(),
+            clipboard_sync_enabled: self.clipboard_sync_enabled(),
+            mishare_save_dir: self
+                .mishare_save_dir()
+                .unwrap_or_else(|| self.file_transfer.download_dir().to_string_lossy().into_owned()),
+            autostart_enabled: crate::host::autostart::is_enabled().unwrap_or(false),
+            account_user_name,
+        }
+    }
+
+    pub(crate) fn mirror_details(&self) -> (
+        Vec<String>, Option<MiPlayStreamStats>, HashMap<String, MiPlayStreamStats>, Vec<UiRecentAppSnapshot>,
+    ) {
         // 窗口列表描述实际渲染窗口，业务操作状态另从会话协调器读取。
         let mut active_mirror_devices = self.plugin_host.cast.miplay_sink()
             .map(|sink| sink.active_window_ips())
@@ -409,41 +460,7 @@ impl Runtime {
             })
             .collect();
 
-        UiFullSnapshot {
-            service,
-            clipboard_apply_outcomes: self.clipboard_apply_outcomes(),
-            clipboard_publications: self.clipboard.outbound.snapshots(),
-            local_device_name: self.device_name(),
-            local_device_id: self.config.device_id.clone(),
-            history,
-            transfers,
-            notifications,
-            notification_relay: self.plugin_host.notify_trans.client_statuses(),
-            device_profiles,
-            ringfind_active: ringfind.is_ringing() || ringfind.has_remote_activity(),
-            ringfind_operations: ringfind.remote_snapshots(),
-            ringfind_status_event_id,
-            ringfind_status_message,
-            mirror_active: !active_mirror_devices.is_empty(),
-            mirror_device: active_mirror_devices.first().cloned(),
-            mirror_devices: active_mirror_devices,
-            mirror_operation_states: self.plugin_host.cast.operation_states(),
-            mirror_stats,
-            mirror_device_stats,
-            hotspot_devices: self.plugin_host.hotspot.all_device_states(),
-            recent_apps,
-            history_persistence_enabled: self.history.history_persistence_enabled(),
-            history_ttl_seconds: i64::from(self.get_history_ttl_seconds()),
-            spoof_as_pad: self.spoof_as_pad(),
-            notifications_enabled: self.notifications_enabled(),
-            tray_flash_enabled: self.tray_flash_enabled(),
-            clipboard_sync_enabled: self.clipboard_sync_enabled(),
-            mishare_save_dir: self
-                .mishare_save_dir()
-                .unwrap_or_else(|| self.file_transfer.download_dir().to_string_lossy().into_owned()),
-            autostart_enabled: crate::host::autostart::is_enabled().unwrap_or(false),
-            account_user_name,
-        }
+        (active_mirror_devices, mirror_stats, mirror_device_stats, recent_apps)
     }
 
     pub(super) fn handle_ui_full_snapshot(self: &Arc<Self>) -> ServiceApiResponse {

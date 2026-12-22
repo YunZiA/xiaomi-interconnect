@@ -106,14 +106,9 @@ impl CloudNotesView {
         let client = self.cloud_session(cx);
         let session = client.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    client.run_micloud_blocking(|mc| async move { mc.get_note_detail(&id).await })
-                })
-                .await;
+            let result = client.get_note_detail(id).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.cloud_session_is_current() || this.note_load_generation != generation {
+                if !session.is_current() || this.note_load_generation != generation {
                     return;
                 }
                 if let Some((subject, body)) = draft {
@@ -184,7 +179,7 @@ impl CloudNotesView {
             return;
         }
         let client = self.cloud_session(cx);
-        if !client.cloud_session_is_current() {
+        if !client.is_current() {
             self.show_toast("账号已变化，无法保存笔记", cx);
             return;
         }
@@ -215,21 +210,9 @@ impl CloudNotesView {
         let submitted_subject = final_subject.clone();
         let submitted_content = content.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    client.run_micloud_blocking(|mc| async move {
-                        if let Some(ref existing) = existing_note {
-                            mc.update_note(existing, &final_subject, &content, &existing.folder_id)
-                                .await
-                        } else {
-                            mc.create_note(&final_subject, &content, &folder_id).await
-                        }
-                    })
-                })
-                .await;
+            let res = client.save_note(existing_note, final_subject, content, folder_id).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.cloud_session_is_current() {
+                if !session.is_current() {
                     return;
                 }
                 this.note_saving = false;
@@ -286,16 +269,9 @@ impl CloudNotesView {
         let session = client.clone();
         let sid_clone = sync_id.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    client.run_micloud_blocking(|mc| async move {
-                        mc.delete_note_or_folder(&sid_clone, &sync_tag).await
-                    })
-                })
-                .await;
+            let res = client.delete_note_or_folder(sid_clone, sync_tag).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.cloud_session_is_current() {
+                if !session.is_current() {
                     return;
                 }
                 match res {
@@ -346,16 +322,9 @@ impl CloudNotesView {
         let client = self.cloud_session(cx);
         let session = client.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    client.run_micloud_blocking(
-                        |mc| async move { mc.create_note_folder(&name).await },
-                    )
-                })
-                .await;
+            let res = client.create_note_folder(name).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.cloud_session_is_current() {
+                if !session.is_current() {
                     return;
                 }
                 match res {
@@ -388,16 +357,9 @@ impl CloudNotesView {
         let session = client.clone();
         let sid_clone = sync_id.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    client.run_micloud_blocking(|mc| async move {
-                        mc.delete_note_or_folder(&sid_clone, &sync_tag).await
-                    })
-                })
-                .await;
+            let res = client.delete_note_or_folder(sid_clone, sync_tag).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.cloud_session_is_current() {
+                if !session.is_current() {
                     return;
                 }
                 match res {
@@ -426,15 +388,9 @@ impl CloudNotesView {
         let session = client.clone();
         let sid_clone = sync_id.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    client
-                        .run_micloud_blocking(|mc| async move { mc.restore_note(&sid_clone).await })
-                })
-                .await;
+            let res = client.restore_note(sid_clone).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.cloud_session_is_current() {
+                if !session.is_current() {
                     return;
                 }
                 match res {
@@ -481,16 +437,9 @@ impl CloudNotesView {
         let session = client.clone();
         let sid_clone = sync_id.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    client.run_micloud_blocking(|mc| async move {
-                        mc.purge_note_or_folder(&sid_clone, &sync_tag).await
-                    })
-                })
-                .await;
+            let res = client.purge_note_or_folder(sid_clone, sync_tag).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.cloud_session_is_current() {
+                if !session.is_current() {
                     return;
                 }
                 match res {
@@ -523,7 +472,7 @@ impl CloudNotesView {
 fn editor_is_dirty(
     selected: Option<&str>,
     in_trash: bool,
-    base: Option<&crate::gpui_app::backend::CloudNoteView>,
+    base: Option<&crate::application_api::CloudNoteView>,
     title: &str,
     body: &str,
 ) -> bool {
@@ -540,10 +489,8 @@ fn editor_is_dirty(
 mod tests {
     use super::*;
     use crate::gpui_app::views::page::WorkspacePage;
-    use crate::gpui_app::{
-        backend::{AppSnapshot, CloudNoteView},
-        store::{ViewServices, test_support::TestBackend},
-    };
+    use crate::application_api::{AppSnapshot, CloudNoteView};
+    use crate::gpui_app::store::{ViewServices, test_support::TestBackend};
     use gpui::{AppContext, TestAppContext};
 
     #[gpui::test]

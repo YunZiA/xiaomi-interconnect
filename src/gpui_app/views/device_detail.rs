@@ -5,7 +5,7 @@ use gpui::{
 
 use super::InterconnectView;
 use crate::gpui_app::assets::device_model_image_sized;
-use crate::gpui_app::backend::ClipboardItemView;
+use crate::application_api::ClipboardItemView;
 use crate::gpui_app::components::render_clipboard_row;
 use crate::gpui_app::components::scroll_view;
 use crate::gpui_app::components::{ButtonSize, ButtonVariant, ui_button};
@@ -61,33 +61,8 @@ impl InterconnectView {
         let mirror_frames = self
             .snapshot(cx)
             .mirror_frames_for_device(&device.id, &device.ip_addresses);
-        let mirror_audio_on_pc = self
-            .snapshot(cx)
-            .mirror_audio_for_device(&device.id, &device.ip_addresses);
-        let device_history: Vec<ClipboardItemView> = self
-            .snapshot(cx)
-            .history
-            .iter()
-            .filter(|item| {
-                if !item.is_across_devices {
-                    return false;
-                }
-                if !device.id.is_empty()
-                    && item
-                        .source_device_id
-                        .as_deref()
-                        .is_some_and(|sid| sid.eq_ignore_ascii_case(&device.id))
-                {
-                    return true;
-                }
-                item.source_device_name.as_deref() == Some(device.name.as_str())
-            })
-            .cloned()
-            .collect();
-
-        let total_device_history = device_history.len();
-        let device_history_top: Vec<ClipboardItemView> =
-            device_history.into_iter().take(5).collect();
+        let snapshot = self.snapshot(cx);
+        let device_history_top: Vec<ClipboardItemView> = snapshot.history.iter().take(5).cloned().collect();
 
         let ip_display = if device.ip_addresses.is_empty() {
             "蓝牙连接".to_string()
@@ -306,8 +281,60 @@ impl InterconnectView {
                                 ),
                         ),
                 )
-                // 投屏处于活跃状态时展示实时投屏控制栏
-                .when(is_mirroring_this, |el| {
+                .children(self.snapshot(cx).mirror_sessions.iter()
+                    .filter(|session| session.device_id.eq_ignore_ascii_case(device_id))
+                    .enumerate().map(|(index, session)| {
+                        let id = session.id;
+                        let label = if session.screen_id == 0 {
+                            "主屏".to_owned()
+                        } else {
+                            format!("应用窗口 {}", session.screen_id)
+                        };
+                        let audio = session.audio_enabled;
+                        let audio_label = match (session.screen_id, audio) {
+                            (0, true) => "电脑发声",
+                            (0, false) => "手机发声",
+                            (_, true) => "本窗有声",
+                            (_, false) => "本窗静音",
+                        };
+                        use crate::application_api::{MirrorNavigation, MirrorState};
+                        div().id(gpui::SharedString::from(format!("mirror-window-{}", id.0)))
+                            .debug_selector(|| format!("mirror-window-{index}"))
+                            .w_full().flex().flex_wrap().items_center().gap_1p5().px_4().py_2()
+                            .rounded(px(RADIUS_CARD_SM)).bg(palette.surface)
+                            .child(div().flex_1().text_size(px(FONT_BODY_SM)).child(label))
+                            .children([
+                                ("mirror-back", "返回", MirrorNavigation::Back),
+                                ("mirror-home", "桌面", MirrorNavigation::Home),
+                                ("mirror-recents", "多任务", MirrorNavigation::Recents),
+                            ].into_iter().map(|(key, label, nav)| {
+                                ui_button((key, index), label, ButtonVariant::Subtle, ButtonSize::Sm, palette)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.send_mirror_nav_command(id, nav, label, cx);
+                                    }))
+                            }))
+                            .child(ui_button(("mirror-audio", index), audio_label,
+                                if audio { ButtonVariant::AccentTint } else { ButtonVariant::Subtle },
+                                ButtonSize::Sm, palette)
+                                .debug_selector(|| format!("mirror-audio-{index}"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_mirror_audio_routing(id, !audio, cx);
+                                })))
+                            .when(session.state == MirrorState::Streaming, |el| el.child(
+                                ui_button(("mirror-idr", index), "刷新画面",
+                                    ButtonVariant::AccentTint, ButtonSize::Sm, palette)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.request_mirror_keyframe(id, cx);
+                                }))))
+                            .child(ui_button(("close-mirror-session", index), "关闭此窗口",
+                                ButtonVariant::DangerTint, ButtonSize::Sm, palette)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.close_mirror_session(id, cx);
+                                })))
+                    }))
+                // 设备仍在协商时没有可控制的窗口。
+                .when(is_mirroring_this && !self.snapshot(cx).mirror_sessions.iter()
+                    .any(|s| s.device_id.eq_ignore_ascii_case(device_id)), |el| {
                     el.child(
                         div()
                             .w_full()
@@ -342,105 +369,6 @@ impl InterconnectView {
                                                 "正在连接投屏…".to_string()
                                             }),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child({
-                                        let dev_id_nav = device.id.clone();
-                                        ui_button(
-                                            "mirror-nav-back-btn",
-                                            "返回",
-                                            ButtonVariant::Subtle,
-                                            ButtonSize::Sm,
-                                            palette,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.send_mirror_nav_command(
-                                                dev_id_nav.clone(),
-                                                crate::gpui_app::backend::MirrorNavigation::Back,
-                                                "返回",
-                                                cx,
-                                            );
-                                        }))
-                                    })
-                                    .child({
-                                        let dev_id_nav = device.id.clone();
-                                        ui_button(
-                                            "mirror-nav-home-btn",
-                                            "桌面",
-                                            ButtonVariant::Subtle,
-                                            ButtonSize::Sm,
-                                            palette,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.send_mirror_nav_command(
-                                                dev_id_nav.clone(),
-                                                crate::gpui_app::backend::MirrorNavigation::Home,
-                                                "桌面",
-                                                cx,
-                                            );
-                                        }))
-                                    })
-                                    .child({
-                                        let dev_id_nav = device.id.clone();
-                                        ui_button(
-                                            "mirror-nav-menu-btn",
-                                            "多任务",
-                                            ButtonVariant::Subtle,
-                                            ButtonSize::Sm,
-                                            palette,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.send_mirror_nav_command(
-                                                dev_id_nav.clone(),
-                                                crate::gpui_app::backend::MirrorNavigation::Recents,
-                                                "多任务",
-                                                cx,
-                                            );
-                                        }))
-                                    })
-                                    .child({
-                                        let dev_id_aud = device.id.clone();
-                                        let dev_ip_aud = device.ip_addresses.first().cloned();
-                                        ui_button(
-                                            "mirror-audio-route-btn",
-                                            if mirror_audio_on_pc {
-                                                "电脑发声"
-                                            } else {
-                                                "手机发声"
-                                            },
-                                            if mirror_audio_on_pc {
-                                                ButtonVariant::AccentTint
-                                            } else {
-                                                ButtonVariant::Subtle
-                                            },
-                                            ButtonSize::Sm,
-                                            palette,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_mirror_audio_routing(
-                                                dev_id_aud.clone(),
-                                                dev_ip_aud.clone(),
-                                                cx,
-                                            );
-                                        }))
-                                    })
-                                    .child({
-                                        let dev_id_idr = device.id.clone();
-                                        ui_button(
-                                            "mirror-idr-btn",
-                                            "刷新画面",
-                                            ButtonVariant::AccentTint,
-                                            ButtonSize::Sm,
-                                            palette,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.request_mirror_keyframe(dev_id_idr.clone(), cx);
-                                        }))
-                                    }),
                             ),
                     )
                 })
@@ -658,7 +586,7 @@ impl InterconnectView {
                                     .text_color(palette.text_secondary)
                                     .child("最近剪贴板"),
                             )
-                            .when(total_device_history > 5, |row| {
+                            .when(snapshot.history_more, |row| {
                                 row.child(
                                     ui_button(
                                         "dev-detail-all-clip-btn",

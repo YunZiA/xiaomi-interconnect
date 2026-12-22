@@ -7,7 +7,7 @@ use gpui::{
 
 use super::InterconnectView;
 use crate::gpui_app::assets::device_model_image_sized;
-use crate::gpui_app::backend::SyncDeviceView;
+use crate::application_api::DeviceInfo;
 use crate::gpui_app::components::{
     ui_button, ButtonSize, ButtonVariant, FONT_CAPTION, FONT_CAPTION_COMPACT, FONT_DEVICE_NAME,
     RADIUS_CARD_LG,
@@ -33,7 +33,7 @@ fn screen_indicator(on: bool, palette: ThemePalette) -> Div {
         .child(if on { "亮屏" } else { "息屏" })
 }
 
-fn device_info(idx: usize, device: &SyncDeviceView, palette: ThemePalette) -> Div {
+fn device_info(idx: usize, device: &DeviceInfo, palette: ThemePalette) -> Div {
     div()
         .flex_1()
         .min_w_0()
@@ -79,7 +79,7 @@ impl InterconnectView {
     pub(super) fn render_device_row(
         &self,
         idx: usize,
-        device: &SyncDeviceView,
+        device: &DeviceInfo,
         compact: bool,
         scale_factor: f32,
         palette: ThemePalette,
@@ -111,7 +111,7 @@ impl InterconnectView {
     fn render_device_actions(
         &self,
         idx: usize,
-        device: &SyncDeviceView,
+        device: &DeviceInfo,
         compact: bool,
         palette: ThemePalette,
         cx: &mut Context<Self>,

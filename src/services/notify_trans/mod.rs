@@ -21,6 +21,8 @@
 
 mod client;
 mod delivery;
+mod history;
+pub use history::NotificationSource;
 pub use client::{ClientPhase, ClientRouteGuard, ClientStatus};
 pub mod mipush_cloud;
 pub(crate) mod rpc_handler;
@@ -406,7 +408,7 @@ pub struct NotifyTransService {
     pub(crate) cloud: Arc<mipush_cloud::MiPushCloud>,
     peers: Mutex<HashMap<String, PeerState>>,
     sink: Mutex<Option<Arc<dyn NotificationSink>>>,
-    history: Mutex<Vec<NotificationHistoryItem>>,
+    history: Mutex<history::History>,
     history_path: Option<PathBuf>,
     recent: Mutex<delivery::ReplayCache>,
     reported_statuses: Mutex<HashMap<String, ClientStatus>>,
@@ -438,7 +440,6 @@ impl NotifyTransService {
                 item.timestamp_ms = recovered;
             }
         }
-        items.truncate(100);
         items
     }
 
@@ -477,7 +478,7 @@ impl NotifyTransService {
             cloud: Default::default(),
             peers: Mutex::new(HashMap::new()),
             sink: Mutex::new(None),
-            history: Mutex::new(Vec::new()),
+            history: Mutex::default(),
             history_path: None,
             recent: Mutex::new(delivery::ReplayCache::default()),
             reported_statuses: Mutex::new(HashMap::new()),
@@ -495,7 +496,7 @@ impl NotifyTransService {
 
     pub fn with_history_path(path: PathBuf) -> Self {
         Self {
-            history: Mutex::new(Self::load_persisted_history(&path)),
+            history: Mutex::new(history::History::load(Self::load_persisted_history(&path))),
             history_path: Some(path),
             ..Self::new()
         }
@@ -523,33 +524,43 @@ impl NotifyTransService {
             timestamp_ms: now_ms,
         };
         let mut guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(0, item.clone());
-        if guard.len() > 100 {
-            guard.truncate(100);
-        }
-        self.save_persisted_history(&guard);
+        guard.push(item.clone());
+        self.save_persisted_history(guard.items());
         item
     }
 
     pub fn list_history(&self) -> Vec<NotificationHistoryItem> {
-        self.history.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.history_page(0, usize::MAX)
     }
 
-    pub fn delete_history_item(&self, id: i64) -> bool {
+    pub(crate) fn history_page(&self, offset: usize, limit: usize) -> Vec<NotificationHistoryItem> {
+        self.history.lock().unwrap_or_else(|e| e.into_inner()).items()
+            .iter().skip(offset).take(limit).cloned().collect()
+    }
+
+    /// 在同一历史版本内提取来源索引和当前页。回调只能读取内存，图标查询和文件操作须在锁外进行。
+    pub(crate) fn read_history<T>(
+        &self,
+        select: impl FnOnce(&[NotificationHistoryItem], Arc<Vec<NotificationSource>>) -> T,
+    ) -> T {
+        let history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        select(history.items(), history.sources())
+    }
+
+    /// 整组删除只持锁、落盘一次。返回实际删除数，调用方可识别过期的选择。
+    pub(crate) fn delete_history_items(&self, ids: &HashSet<i64>) -> usize {
         let mut guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
-        let before = guard.len();
-        guard.retain(|item| item.id != id);
-        let changed = guard.len() != before;
-        if changed {
-            self.save_persisted_history(&guard);
+        let deleted = guard.delete(ids);
+        if deleted > 0 {
+            self.save_persisted_history(guard.items());
         }
-        changed
+        deleted
     }
 
     pub fn clear_history(&self) {
         let mut guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
-        guard.clear();
-        self.save_persisted_history(&guard);
+        *guard = history::History::default();
+        self.save_persisted_history(guard.items());
     }
 
     /// 账号切换时释放所有通知会话密钥与状态，不能供新账号复用。

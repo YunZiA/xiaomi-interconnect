@@ -191,7 +191,7 @@ async fn load_profile(data_dir: &Path, user_id: &str) -> anyhow::Result<ProfileF
     }
     let client = crate::tls::client_builder().timeout(Duration::from_secs(8)).build()?;
     let url = format!("https://api.account.xiaomi.com/pass/usersCard?ids={user_id}");
-    let resp = client.get(&url).header(USER_AGENT, super::passport::PASSPORT_UA).send().await?.error_for_status()?;
+    let resp = client.get(&url).header(USER_AGENT, crate::services::micloud::passport::PASSPORT_UA).send().await?.error_for_status()?;
     let text = resp.text().await?;
     let trimmed = text.trim().strip_prefix("&&&START&&&").unwrap_or(text.trim());
     let val: Value = serde_json::from_str(trimmed)?;

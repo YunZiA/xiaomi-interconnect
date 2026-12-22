@@ -736,7 +736,7 @@ pub(super) fn spawn_ble_clipboard_pull(
                         .insert(device_key.clone());
                     let newly_clipboard_ready = runtime.transport.ble_clipboard_peers.lock().unwrap().insert(device_key);
                     if newly_authenticated || newly_clipboard_ready {
-                        runtime.notify_ui_changed();
+                        runtime.changes.notify(crate::application_events::Domain::Device);
                     }
                     let account_hash = *runtime.account.same_account_hash.lock().unwrap();
                     if let Some(discovery) = &*runtime.transport.discovery.lock().unwrap() {
@@ -810,7 +810,7 @@ pub(super) fn spawn_ble_clipboard_pull(
                         Ok(removed || clipboard_removed)
                     });
                     if removed.unwrap_or(false) {
-                        runtime.notify_ui_changed();
+                        runtime.changes.notify(crate::application_events::Domain::Device);
                     }
                     let still_advertised = runtime
                         .transport

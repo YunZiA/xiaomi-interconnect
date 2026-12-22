@@ -1,7 +1,7 @@
 //! 小米云快照、账号边界和全量同步；页面不拥有独立的云数据副本。
 
 use super::{FeedbackBus, RuntimeStore};
-use crate::gpui_app::backend::{CloudSnapshot, DaemonClient};
+use crate::application_api::{events::Domain, CloudSnapshot, CloudSession};
 use gpui::{App, Context, Entity};
 use std::sync::Arc;
 
@@ -20,21 +20,54 @@ impl CloudStore {
         feedback: Entity<FeedbackBus>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let snapshot = runtime.read(cx).snapshot();
         let generation = runtime.read(cx).account_generation();
-        let cached = cached_for_account(&runtime.read(cx).client(), &snapshot);
-        cx.observe(&runtime, |this, _, cx| {
-            this.align_account(cx);
+        cx.subscribe(&runtime, |this, _, domain, cx| {
+            if *domain == Domain::Account { this.align_account(cx); }
         })
         .detach();
-        Self {
-            snapshot: Arc::new(cached),
+        let mut store = Self {
+            snapshot: Default::default(),
             runtime,
             feedback,
             account_generation: generation,
             syncing: false,
             error: None,
+        };
+        store.load_cache(cx);
+        store
+    }
+
+    /// 读盘期间若发生换号、同步或本地写入，迟到的旧缓存不能覆盖新状态。
+    fn load_cache(&mut self, cx: &mut Context<Self>) {
+        let runtime = self.runtime.read(cx);
+        let account = runtime.snapshot();
+        let uid = account.account_user_id.clone();
+        self.snapshot = Arc::new(CloudSnapshot {
+            user_id: uid.clone(),
+            ..Default::default()
+        });
+        if !account.logged_in || uid.is_empty() {
+            return;
         }
+        let client = runtime.client();
+        let generation = client.account().generation();
+        let baseline = Arc::downgrade(&self.snapshot);
+        cx.spawn(async move |this, cx| {
+            let reader = client.clone();
+            let cached = cx.background_executor()
+                .spawn(async move { reader.cloud().load_snapshot(&uid) })
+                .await;
+            if let Some(cached) = cached {
+                let _ = this.update(cx, |store, cx| {
+                    if client.account().generation() == generation && !store.syncing
+                        && baseline.ptr_eq(&Arc::downgrade(&store.snapshot))
+                    {
+                        store.snapshot = Arc::new(cached);
+                        cx.notify();
+                    }
+                });
+            }
+        }).detach();
     }
 
     pub(crate) fn snapshot(&self) -> Arc<CloudSnapshot> {
@@ -54,7 +87,7 @@ impl CloudStore {
         cx.notify();
     }
 
-    pub(crate) fn session(&self, cx: &App) -> DaemonClient {
+    pub(crate) fn session(&self, cx: &App) -> CloudSession {
         let runtime = self.runtime.read(cx);
         let snapshot = runtime.snapshot();
         let uid = if snapshot.logged_in {
@@ -62,7 +95,7 @@ impl CloudStore {
         } else {
             ""
         };
-        runtime.client().cloud_session(uid)
+        runtime.client().cloud().session(uid)
     }
 
     /// 登录完成与发起首次同步可以发生在同一轮 GPUI 更新中，不能等待观察回调才切换账号。
@@ -73,7 +106,7 @@ impl CloudStore {
             return;
         }
         self.account_generation = generation;
-        self.snapshot = Arc::new(cached_for_account(&runtime.client(), &runtime.snapshot()));
+        self.load_cache(cx);
         self.syncing = false;
         self.error = None;
         cx.notify();
@@ -96,7 +129,7 @@ impl CloudStore {
     }
 
     fn persist_current(&self, cx: &Context<Self>) {
-        self.runtime.read(cx).client().save_cloud_snapshot(&self.snapshot);
+        self.session(cx).save_snapshot(self.snapshot.clone());
     }
 
     /// 仅持久化既有快照，不执行空写操作、克隆整份数据或重复发布更新。
@@ -111,7 +144,7 @@ impl CloudStore {
             return;
         }
         let client = self.session(cx);
-        if !client.cloud_session_is_current() {
+        if !client.is_current() {
             self.feedback
                 .update(cx, |bus, cx| bus.toast("请先登录小米账号".into(), cx));
             return;
@@ -124,16 +157,9 @@ impl CloudStore {
         self.error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    client.run_micloud_blocking(|mc| async move {
-                        mc.sync_all_snapshot(16, previous).await
-                    })
-                })
-                .await;
+            let result = client.sync(previous).await;
             let _ = this.update(cx, |this, cx| {
-                if this.account_generation != generation || !session.cloud_session_is_current() {
+                if this.account_generation != generation || !session.is_current() {
                     return;
                 }
                 this.syncing = false;
@@ -141,7 +167,7 @@ impl CloudStore {
                     Ok(mut snapshot) => {
                         preserve_local_changes(&baseline, &this.snapshot, &mut snapshot);
                         this.snapshot = Arc::new(snapshot);
-                        session.save_cloud_snapshot(&this.snapshot);
+                        session.save_snapshot(this.snapshot.clone());
                         if this.snapshot.sync_errors.is_empty() {
                             "已同步小米云服务数据".into()
                         } else {
@@ -164,21 +190,6 @@ impl CloudStore {
         })
         .detach();
     }
-}
-
-fn cached_for_account(
-    client: &DaemonClient,
-    snapshot: &crate::gpui_app::backend::AppSnapshot,
-) -> CloudSnapshot {
-    if !snapshot.logged_in {
-        return CloudSnapshot::default();
-    }
-    client
-        .load_cloud_snapshot(&snapshot.account_user_id)
-        .unwrap_or_else(|| CloudSnapshot {
-            user_id: snapshot.account_user_id.clone(),
-            ..Default::default()
-        })
 }
 
 /// 全量拉取开始后的成功写入优先于旧的拉取结果，按业务域合并而不是整份覆盖。
@@ -204,10 +215,8 @@ fn preserve_local_changes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpui_app::{
-        backend::AppSnapshot,
-        store::{test_support::TestBackend, ViewServices},
-    };
+    use crate::application_api::AppSnapshot;
+    use crate::gpui_app::store::{test_support::TestBackend, ViewServices};
     use gpui::{AppContext, TestAppContext};
     #[test]
     fn completed_mutation_is_not_lost_to_older_full_sync() {
@@ -215,7 +224,7 @@ mod tests {
         let mut current = baseline.clone();
         current
             .transfers
-            .push(crate::gpui_app::backend::CloudTransferTaskView {
+            .push(crate::application_api::CloudTransferTaskView {
                 task_id: "synthetic".into(),
                 file_name: "example.txt".into(),
                 size: 1,
@@ -239,7 +248,7 @@ mod tests {
         });
         owner.update(cx, |services, cx| {
             services.update_cloud(cx, false, |snapshot| snapshot.synced_at_ms = 42);
-            services.update_snapshot(cx, |snapshot| {
+            services.update_snapshot(Domain::Account, cx, |snapshot| {
                 snapshot.logged_in = true;
                 snapshot.account_user_id = "synthetic-account".into();
             });

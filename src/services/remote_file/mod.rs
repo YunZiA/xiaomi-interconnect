@@ -63,6 +63,7 @@ pub use wire::*;
 mod index;
 mod mutations;
 mod navigation;
+mod rename;
 mod resource_http;
 mod rpc;
 mod smb;

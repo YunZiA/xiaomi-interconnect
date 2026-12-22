@@ -44,7 +44,7 @@ impl Runtime {
         let result = self.clipboard.outbound.text(text, |revision| self.clipboard_publication_allowed(revision));
         if self.finish_clipboard_publication(result) {
             *self.last_error.lock().unwrap() = None;
-            self.notify_ui_changed();
+            self.changes.notify(crate::application_events::Domain::Device);
             return Ok(());
         }
         self.set_last_error("Xiaomi MessageCenter is not connected");
@@ -120,7 +120,7 @@ impl Runtime {
 
         if self.finish_clipboard_publication(result) {
             *self.last_error.lock().unwrap() = None;
-            self.notify_ui_changed();
+            self.changes.notify(crate::application_events::Domain::Device);
             return Ok(());
         }
 
@@ -206,7 +206,7 @@ impl Runtime {
 
         if self.finish_clipboard_publication(result) {
             *self.last_error.lock().unwrap() = None;
-            self.notify_ui_changed();
+            self.changes.notify(crate::application_events::Domain::Device);
             return Ok(());
         }
 

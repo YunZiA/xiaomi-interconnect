@@ -652,7 +652,7 @@ impl Runtime {
                                         drop(clipboard);
                                         drop(authenticated);
                                         if removed_any {
-                                            runtime.notify_ui_changed();
+                                            runtime.changes.notify(crate::application_events::Domain::Device);
                                         }
                                     }
                                     peers.clone()

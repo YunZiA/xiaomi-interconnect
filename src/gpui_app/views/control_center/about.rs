@@ -159,7 +159,7 @@ impl ControlCenterModal {
                                     if !this.request_confirm("ctrl_shutdown_daemon", cx) {
                                         return;
                                     }
-                                    let _ = this.client.shutdown_service();
+                                    this.client.system().shutdown();
                                     window.remove_window();
                                     cx.quit();
                                 },

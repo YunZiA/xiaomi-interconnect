@@ -340,7 +340,7 @@ pub struct P2pJoinRecord {
 
 `joins` / `failures` 是 `AtomicU64`，探针失败不计入。
 
-#### 3.8.3 视图模型（`src/gpui_app/backend/models.rs`）
+#### 3.8.3 视图模型（`src/application_api/models/diagnostics.rs`）
 
 照 `BleView` 的形状写 `P2pView`：
 
@@ -422,7 +422,7 @@ p2p.last_ssid="-" p2p.error="-"
 | `src/platform/wifi_p2p/windows.rs` | Windows `wlanapi` 探测、临时 profile 关联、DHCP 网段等待与 `P2pWlanGuard` 清理 |
 | `src/continuity/transport/p2p/` | P2P 介质升级协商、KCP 会话、业务通道交接 |
 | `src/runtime/control_plane/` | `service.snapshot` 输出 `p2p` 诊断段 |
-| `src/gpui_app/backend/models.rs` | `P2pView` / `P2pJoinView` 快照解析与诊断行格式化 |
+| `src/application_api/models/diagnostics.rs` | `P2pView` / `P2pJoinView` 快照解析与诊断行格式化 |
 | `src/gpui_app/views/control_center/diagnostics.rs` | 设置中心「诊断」页 P2P 状态卡片与一键复制诊断 |
 #### 3.8.7 验收
 

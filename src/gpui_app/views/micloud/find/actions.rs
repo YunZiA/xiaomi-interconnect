@@ -1,14 +1,14 @@
 //! 云定位和设备命令动作。
 
 use super::CloudFindView;
-use crate::gpui_app::backend::{CloudFindDeviceView, FIND_CMD_LOCATE};
+use crate::application_api::{CloudFindDeviceView, FindCommand};
 use gpui::Context;
 
 impl CloudFindView {
     pub(crate) fn trigger_cloud_find_command(
         &mut self,
         dev: CloudFindDeviceView,
-        cmd: i32,
+        cmd: FindCommand,
         label: &'static str,
         cx: &mut Context<Self>,
     ) {
@@ -16,22 +16,9 @@ impl CloudFindView {
         let session = client.clone();
         let name = dev.display_name.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    client.run_micloud_blocking(|mc| async move {
-                        mc.send_find_device_command(
-                            &dev.user_id,
-                            &dev.fid,
-                            dev.default_component_id,
-                            cmd,
-                        )
-                        .await
-                    })
-                })
-                .await;
+            let res = client.send_find_command(dev, cmd).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.cloud_session_is_current() {
+                if !session.is_current() {
                     return;
                 }
                 match res {
@@ -57,27 +44,9 @@ impl CloudFindView {
         let session = client.clone();
         let name = dev.display_name.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    client.run_micloud_blocking(|mc| async move {
-                        if dev.can_locate {
-                            let _ = mc
-                                .send_find_device_command(
-                                    &dev.user_id,
-                                    &dev.fid,
-                                    dev.default_component_id,
-                                    FIND_CMD_LOCATE,
-                                )
-                                .await;
-                        }
-                        mc.get_find_device_status(&dev.user_id, &dev.fid, true)
-                            .await
-                    })
-                })
-                .await;
+            let res = client.refresh_find_device(dev).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.cloud_session_is_current() {
+                if !session.is_current() {
                     return;
                 }
                 match res {

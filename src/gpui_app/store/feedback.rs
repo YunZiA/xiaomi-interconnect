@@ -4,6 +4,14 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, EntityId};
 
+#[derive(Clone, Copy)]
+pub(crate) enum Recovery {
+    Login,
+    InterconnectSettings,
+}
+
+impl gpui::EventEmitter<Recovery> for FeedbackBus {}
+
 #[derive(Default)]
 pub(crate) struct FeedbackBus {
     toast: Option<String>,

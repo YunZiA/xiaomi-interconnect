@@ -24,8 +24,8 @@ use self::projection::{
     DEFAULT_CENTER_LAT, DEFAULT_CENTER_LNG, DEFAULT_CITY_ZOOM, DEFAULT_DEVICE_ZOOM, MAX_ZOOM,
     MIN_ZOOM, TILE_SIZE,
 };
-pub use crate::gpui_app::backend::map_tiles::MapLayerMode;
-use crate::gpui_app::backend::map_tiles::{TileCache, TileKey};
+pub use crate::application_api::map_tiles::MapLayerMode;
+use crate::application_api::map_tiles::{TileCache, TileKey};
 use crate::gpui_app::theme::{current_theme_mode, ThemePalette};
 
 /// 地图上展示的单台设备标记点（使用 GCJ-02 坐标）。

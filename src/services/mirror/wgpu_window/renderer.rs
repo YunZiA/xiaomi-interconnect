@@ -20,7 +20,7 @@ struct MirrorUniforms {
     is_srgb_surface: u32,
     is_pinned: u32,
     chrome_anim: f32, // 0.0 = 完全收起，1.0 = 完全展开
-    is_audio_on: u32, // 1 = 电脑端播放投屏声音，0 = 手机扬声器播放
+    is_audio_on: u32, // 1 表示电脑端播放，0 表示主屏切回手机或应用窗口本地静音。
     _pad: [u32; 2],
 }
 

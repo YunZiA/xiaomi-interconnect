@@ -4,9 +4,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 use serde_json::Value;
 
-use gpui::SharedString;
-
-use crate::gpui_app::assets::resolve_file_name_icon;
 use crate::host::storage::ClipboardRecord;
 use crate::runtime::control_plane::snapshot::{
     ServiceApiSnapshot, UiNotificationHistoryItem, UiP2pLastJoin, UiP2pSnapshot,
@@ -43,6 +40,8 @@ mod interconnect;
 pub use interconnect::*;
 mod snapshot;
 pub use snapshot::*;
+mod operations;
+pub use operations::*;
 
 #[cfg(test)]
 mod mishare_transfer_tests {
@@ -261,10 +260,10 @@ mod connection_tests;
 
 #[cfg(test)]
 mod device_capability_tests {
-    use super::SyncDeviceView;
+    use super::DeviceInfo;
 
-    fn device(capabilities: serde_json::Value) -> SyncDeviceView {
-        SyncDeviceView::from_json(&serde_json::json!({
+    fn device(capabilities: serde_json::Value) -> DeviceInfo {
+        DeviceInfo::from_json(&serde_json::json!({
             "device_id": "A1B2C3D4",
             "device_name": "Xiaomi 15S Pro",
             "connection_state": "connected",
@@ -304,7 +303,7 @@ mod device_capability_tests {
 
 #[cfg(test)]
 mod hotspot_and_recent_apps_view_tests {
-    use super::{AppSnapshot, HotspotDeviceView, RecentAppView, SyncDeviceView};
+    use super::{AppSnapshot, HotspotDeviceView, RecentAppView, DeviceInfo};
     use serde_json::json;
 
     #[test]
@@ -323,7 +322,7 @@ mod hotspot_and_recent_apps_view_tests {
         assert_eq!(hs.band_label(), Some("5 GHz"));
 
         let mut snap = AppSnapshot::default();
-        snap.devices.push(SyncDeviceView::from_json(&json!({
+        snap.devices.push(DeviceInfo::from_json(&json!({
             "device_id": "A1B2C3D4",
             "device_name": "Xiaomi 15",
         })));

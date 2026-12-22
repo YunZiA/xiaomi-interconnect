@@ -440,22 +440,17 @@ impl MiPlayCastSink {
         }
     }
 
-    /// 按设备或端点请求关键帧。指定端点不存在时不能广播到其他屏幕。
+    /// 兼容设备级请求。只有显式空目标可以广播，未知设备或端点不影响其余屏幕。
     pub fn request_idr_for(&self, target: &str) {
         let trimmed = target.trim();
         if trimmed.is_empty() {
             self.request_idr();
             return;
         }
-        let mut matched = false;
         for stream in self.streams.read().unwrap().values() {
             if stream.matches_target(trimmed) && stream.streaming.load(Ordering::Acquire) {
                 stream.idr_requested.store(true, Ordering::Release);
-                matched = true;
             }
-        }
-        if !matched && !trimmed.contains(':') {
-            self.request_idr();
         }
     }
 
@@ -640,6 +635,10 @@ impl MiPlayCastSink {
             initial_audio_enabled,
         );
         ep_stream.operation = operation.cloned();
+        if let Some(screen) = operation.filter(|op| op.screen.get().is_some()) {
+            ep_stream.audio_enabled = screen.audio_enabled.clone();
+            ep_stream.idr_requested = screen.idr_requested.clone();
+        }
         let (ep_stream, retired) = {
             let mut streams = self.streams.write().unwrap();
             if !admitted() {
@@ -771,6 +770,20 @@ impl CastSink for MiPlayCastSink {
 mod auth_scope_tests {
     use super::*;
     use crate::services::mirror::protocol::MiPlayCallKey;
+
+    #[test]
+    fn unknown_idr_target_never_falls_back_to_broadcast() {
+        let sink = MiPlayCastSink::new();
+        let stream = Arc::new(MiPlayEndpointStream::new(
+            "fixture-endpoint".into(), "fixture-host".into(),
+            Some("fixture-device".into()), None, None, true,
+        ));
+        sink.streams.write().unwrap().insert((stream.endpoint.clone(), None), stream.clone());
+        sink.request_idr_for("fixture-missing");
+        assert!(!stream.idr_requested.load(Ordering::Acquire));
+        sink.request_idr_for("");
+        assert!(stream.idr_requested.load(Ordering::Acquire));
+    }
 
     #[test]
     fn pending_miplay_auth_is_peer_scoped_and_consumed_once() {

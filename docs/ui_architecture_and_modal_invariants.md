@@ -45,7 +45,8 @@
 ### 分层与所有权
 
 - `workspace.rs` 只持有路由、页面 Entity 句柄和全局焦点；`workspace/route.rs`、`shortcuts.rs`、`window.rs` 分别描述路由、键盘分发与窗口绘制。
-- `store/RuntimeStore` 唯一持有运行时快照并执行 800 ms 轮询；`CloudStore` 管理按账号隔离的云快照、会话校验与全量同步；`FeedbackBus` 负责全局提示及按 Entity 区分的忙碌状态。
+- `store/RuntimeStore` 组合各业务的展示状态。每个 `DomainStore` 独立订阅、合并更新并管理命令租约。页面通过 `observe_domains` 声明依赖，常规刷新仅查询对应业务，详见[应用接口与业务订阅](modules/12_application_api.md)。
+- `CloudStore` 管理按账号隔离的云快照、会话校验与全量同步。`FeedbackBus` 负责提示、按 Entity 区分的忙碌状态以及登录和服务设置的恢复请求。
 - 九个业务页面、登录与设置分别实现 `Render`；输入框、选择、编辑基准、加载状态和二次确认器均由所属页面私有持有。页面通过 `PageEvent` 请求跨页操作，不访问其他页面字段；数据读写通过 Store。
 - `WorkspacePage` 提供进入/离开、Esc、浮层关闭、搜索和刷新钩子。离开钩子不阻塞导航；本地页面变更只通知所属 Entity，工作台仅在路由、共享快照、反馈或侧栏遮罩状态变化时重绘。页面在自身绘制时获取窗口尺寸、缩放率和主题。
 

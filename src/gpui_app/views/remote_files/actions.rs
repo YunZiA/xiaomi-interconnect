@@ -6,7 +6,7 @@ impl RemoteFilesView {
     pub(crate) fn select_remote_file_device(&mut self, device_id: String, cx: &mut Context<Self>) {
         self.confirm.clear();
         self.remote_file_device_id = Some(device_id.clone());
-        self.remote_file_entries.clear();
+        self.remote_file_entries = Arc::default();
         self.remote_file_search_input
             .update(cx, |i, cx| i.set_text_silent("", cx));
         self.remote_file_current_path = "/sdcard".to_string();
@@ -42,13 +42,13 @@ impl RemoteFilesView {
             let (states_res, entries_res) = cx
                 .background_executor()
                 .spawn(async move {
-                    let states = client.remote_file_status();
+                    let states = client.remote_file().status().await;
                     let entries = if let Some(c) = cat {
                         client
-                            .remote_file_category(&target_dev, c)
+                            .remote_file().category(&target_dev, c)
                             .map(|list| (path, list))
                     } else {
-                        client.remote_file_list(&target_dev, &path)
+                        client.remote_file().list(&target_dev, &path).await
                     };
                     (states, entries)
                 })
@@ -64,7 +64,7 @@ impl RemoteFilesView {
                     if this.remote_file_category.is_none() {
                         this.remote_file_current_path = resolved_path;
                     }
-                    this.remote_file_entries = entries;
+                    this.remote_file_entries = Arc::new(entries);
                 }
                 cx.notify();
             });
@@ -73,6 +73,10 @@ impl RemoteFilesView {
     }
 
     pub(crate) fn connect_remote_file_device(&mut self, device_id: String, cx: &mut Context<Self>) {
+        if !device_id.is_empty() && self.remote_file_device_id.is_none() {
+            self.remote_file_device_id = Some(device_id.clone());
+        }
+        self.remote_file_search_input.update(cx, |i, cx| i.set_text_silent("", cx));
         let client = self.client.clone();
         let path = self.remote_file_current_path.clone();
         let cat = self.remote_file_category;
@@ -86,13 +90,13 @@ impl RemoteFilesView {
             let (states_res, entries_res) = cx
                 .background_executor()
                 .spawn(async move {
-                    let states = client_clone.remote_file_connect(&dev_clone);
+                    let states = client_clone.remote_file().connect(&dev_clone).await;
                     let entries = if let Some(c) = cat {
                         client_clone
-                            .remote_file_category(&dev_clone, c)
+                            .remote_file().category(&dev_clone, c)
                             .map(|list| (path_clone, list))
                     } else {
-                        client_clone.remote_file_list(&dev_clone, &path_clone)
+                        client_clone.remote_file().list(&dev_clone, &path_clone).await
                     };
                     (states, entries)
                 })
@@ -102,25 +106,30 @@ impl RemoteFilesView {
                 if !this.finish_request(generation, cx) {
                     return;
                 }
-                let mut toast_msg = "已发起手机文件服务连接，正在同步目录索引…".to_string();
-                if let Ok((msg, states)) = states_res {
-                    toast_msg = msg;
-                    need_follow_up = states
-                        .iter()
-                        .find(|s| s.device_id.eq_ignore_ascii_case(&device_id))
-                        .is_some_and(|s| {
-                            s.storage_info.is_empty()
-                                && s.indexed_file_count == 0
-                                && s.samba_info.is_none()
-                                && s.last_error.is_none()
-                        });
-                    this.remote_file_states = states;
-                }
+                let toast_msg = match states_res {
+                    Err(error) => {
+                        this.report_error("连接远程文件", error, cx);
+                        return;
+                    }
+                    Ok((msg, states)) => {
+                        need_follow_up = states
+                            .iter()
+                            .find(|s| s.device_id.eq_ignore_ascii_case(&device_id))
+                            .is_some_and(|s| {
+                                s.storage_info.is_empty()
+                                    && s.indexed_file_count == 0
+                                    && !s.mount_ready
+                                    && s.last_error.is_none()
+                            });
+                        this.remote_file_states = states;
+                        msg
+                    }
+                };
                 if let Ok((resolved_path, entries)) = entries_res {
                     if this.remote_file_category.is_none() {
                         this.remote_file_current_path = resolved_path;
                     }
-                    this.remote_file_entries = entries;
+                    this.remote_file_entries = Arc::new(entries);
                 }
                 this.show_toast(toast_msg, cx);
                 cx.notify();
@@ -137,13 +146,13 @@ impl RemoteFilesView {
                     let (poll_states, poll_entries) = cx
                         .background_executor()
                         .spawn(async move {
-                            let states = client_poll.remote_file_status();
+                            let states = client_poll.remote_file().status().await;
                             let entries = if let Some(c) = cat {
                                 client_poll
-                                    .remote_file_category(&dev_poll, c)
+                                    .remote_file().category(&dev_poll, c)
                                     .map(|list| (path_poll, list))
                             } else {
-                                client_poll.remote_file_list(&dev_poll, &path_poll)
+                                client_poll.remote_file().list(&dev_poll, &path_poll).await
                             };
                             (states, entries)
                         })
@@ -163,7 +172,7 @@ impl RemoteFilesView {
                                 .is_some_and(|s| {
                                     !s.storage_info.is_empty()
                                         || s.indexed_file_count > 0
-                                        || s.samba_info.is_some()
+                                        || s.mount_ready
                                         || s.last_error.is_some()
                                 });
                             this.remote_file_states = states;
@@ -175,7 +184,7 @@ impl RemoteFilesView {
                             if this.remote_file_category.is_none() {
                                 this.remote_file_current_path = resolved_path;
                             }
-                            this.remote_file_entries = entries;
+                            this.remote_file_entries = Arc::new(entries);
                         }
                         cx.notify();
                     });
@@ -190,10 +199,11 @@ impl RemoteFilesView {
 
     pub(crate) fn set_remote_file_category(
         &mut self,
-        category: Option<crate::gpui_app::backend::RemoteFileCategory>,
+        category: Option<crate::application_api::RemoteFileCategory>,
         cx: &mut Context<Self>,
     ) {
         self.confirm.clear();
+        self.remote_file_search_input.update(cx, |i, cx| i.set_text_silent("", cx));
         self.remote_file_category = category;
         reset_scroll("remote-files-virtual-list");
         let dev_id = self.remote_file_device_id.clone();
@@ -207,6 +217,7 @@ impl RemoteFilesView {
         cx: &mut Context<Self>,
     ) {
         self.confirm.clear();
+        self.remote_file_search_input.update(cx, |i, cx| i.set_text_silent("", cx));
         self.remote_file_category = None;
         self.remote_file_current_path = dir_path;
         reset_scroll("remote-files-virtual-list");
@@ -214,10 +225,11 @@ impl RemoteFilesView {
     }
 
     pub(crate) fn navigate_remote_parent_dir(&mut self, device_id: String, cx: &mut Context<Self>) {
-        let parent = crate::gpui_app::backend::parent_remote_path(
+        let parent = crate::application_api::parent_remote_path(
             &self.remote_file_current_path,
         );
         self.confirm.clear();
+        self.remote_file_search_input.update(cx, |i, cx| i.set_text_silent("", cx));
         self.remote_file_current_path = if parent == "/" {
             "/sdcard".to_string()
         } else {
@@ -234,6 +246,9 @@ impl RemoteFilesView {
             .clone()
             .or_else(|| self.snapshot(cx).devices.first().map(|d| d.id.clone()))
             .unwrap_or_default();
+        if !dev_id.is_empty() && self.remote_file_device_id.is_none() {
+            self.remote_file_device_id = Some(dev_id.clone());
+        }
         reset_scroll("remote-files-virtual-list");
         if trimmed.is_empty() {
             self.refresh_remote_files(Some(dev_id), cx);
@@ -244,52 +259,16 @@ impl RemoteFilesView {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { client.remote_file_search(&dev_id, &trimmed) })
+                .spawn(async move { client.remote_file().search(dev_id, trimmed).await })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if !this.finish_request(generation, cx) {
                     return;
                 }
                 if let Ok(entries) = res {
-                    this.remote_file_entries = entries;
+                    this.remote_file_entries = Arc::new(entries);
                 }
                 cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub(crate) fn submit_remote_mkdir(&mut self, device_id: String, cx: &mut Context<Self>) {
-        let folder_name = self
-            .remote_file_mkdir_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_string();
-        if folder_name.is_empty() {
-            self.show_toast("请输入新文件夹名称", cx);
-            return;
-        }
-        let new_path = format!("{}/{}", self.remote_file_current_path, folder_name);
-        self.remote_file_mkdir_open = false;
-        self.remote_file_mkdir_input.update(cx, |i, cx| i.clear(cx));
-        let client = self.client.clone();
-        let dev_clone = device_id.clone();
-        let account_generation = self.runtime.read(cx).account_generation();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { client.remote_file_mkdir(&dev_clone, &new_path) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.runtime.read(cx).account_generation() != account_generation {
-                    return;
-                }
-                match res {
-                    Ok(()) => this.show_toast("已创建文件夹", cx),
-                    Err(e) => this.show_toast(format!("创建文件夹失败：{e}"), cx),
-                }
-                this.refresh_if_current(device_id, cx);
             });
         })
         .detach();
@@ -308,7 +287,7 @@ impl RemoteFilesView {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { client.remote_file_delete(&dev_clone, &remote_path, is_dir) })
+                .spawn(async move { client.remote_file().delete(dev_clone, remote_path, is_dir).await })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.runtime.read(cx).account_generation() != account_generation {
@@ -336,7 +315,7 @@ impl RemoteFilesView {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { client.remote_file_download(&device_id, &remote_path, None) })
+                .spawn(async move { client.remote_file().download(device_id, remote_path, None).await })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.runtime.read(cx).account_generation() != account_generation {
@@ -382,7 +361,7 @@ impl RemoteFilesView {
                 .spawn(async move {
                     let mut ok_count = 0usize;
                     for p in &files {
-                        if client.remote_file_upload(&dev_clone, p, &dir_clone).is_ok() {
+                        if client.remote_file().upload(&dev_clone, p, &dir_clone).await.is_ok() {
                             ok_count += 1;
                         }
                     }
@@ -441,8 +420,8 @@ impl RemoteFilesView {
             let (res, states_res) = cx
                 .background_executor()
                 .spawn(async move {
-                    let res = client.remote_file_mount_open(&device_id);
-                    let states_res = client.remote_file_status();
+                    let res = client.remote_file().mount_open(device_id).await;
+                    let states_res = client.remote_file().status().await;
                     (res, states_res)
                 })
                 .await;
@@ -480,7 +459,7 @@ impl RemoteFilesView {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    client.remote_file_writeback(&remote_url, &local_path)
+                    client.remote_file().writeback(remote_url, local_path).await
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {

@@ -91,6 +91,7 @@ pub(super) struct ClipboardState {
     pub(super) recent_xiaomi_events: Mutex<ClipboardDeliveryBook>,
     pub(super) outbound: super::clipboard_publication::ClipboardPublisher,
     pub(super) tray_flash_requested: AtomicBool,
+    pub(super) tray_flash_changed: tokio::sync::Notify,
     pub(super) restore_state: Mutex<RemoteRestoreState>,
     pub(super) screen_locked: AtomicBool,
     pub(super) pending_screen_lock_events: Mutex<VecDeque<PendingScreenLockEvent>>,
@@ -255,9 +256,15 @@ impl Runtime {
         self.clipboard
             .tray_flash_requested
             .store(true, Ordering::Release);
+        self.clipboard.tray_flash_changed.notify_one();
     }
 
-    /// 原子取走并清除一次托盘图标闪烁请求（供 UI 主循环 80ms 轮询消费）。
+    /// 仅有一个托盘消费者。提示请求和开关变化都需要唤醒它。
+    pub(crate) async fn wait_for_tray_flash_change(&self) {
+        self.clipboard.tray_flash_changed.notified().await;
+    }
+
+    /// 原子取走并清除同一轮内合并的闪烁请求。
     pub(crate) fn take_tray_flash_requested(&self) -> bool {
         self.clipboard
             .tray_flash_requested

@@ -1,6 +1,6 @@
 //! 投屏显示配置与同次信令鉴权参数的到达时序协调。
 
-use super::{CastSession, MiPlayCastSink};
+use super::CastSession;
 use crate::services::mirror::protocol::{MirrorCastChannelService, MirrorScreenDisplayConfig};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -30,7 +30,6 @@ fn wait_display_config(
 pub(crate) fn register_screen_ready(
     service: &Arc<MirrorCastChannelService>,
     cast: Arc<CastSession>,
-    sink: Arc<MiPlayCastSink>,
 ) {
     let weak_service = Arc::downgrade(service);
     let pending = Arc::new(AtomicUsize::new(0));
@@ -58,7 +57,6 @@ pub(crate) fn register_screen_ready(
         let peer = peer.to_string();
         let initial = cfg.clone();
         let cast = cast.clone();
-        let sink = sink.clone();
         // 信令工作者须继续接收 mirrorCallKey，不能在回调中阻塞等待它。
         std::thread::Builder::new()
             .name("xiaomi-mirror-display-ready".into())
@@ -83,13 +81,13 @@ pub(crate) fn register_screen_ready(
                 if operation.is_stopped() || cfg.rtsp_port != initial.rtsp_port {
                     return;
                 }
-                let audio_on = service.is_audio_to_sink_for(&peer);
-                sink.set_audio_enabled_for(&peer, audio_on);
-                sink.set_audio_enabled_for(&ip, audio_on);
                 // 尺寸与密钥都随本次操作传递，同端点的其他屏幕不参与选择。
                 let endpoint = format!("{ip}:{}", cfg.rtsp_port);
                 if let Some(record) = cast.operations.lock().unwrap().by_token(&operation) {
                     *record.aspect_ratio.lock().unwrap() = Some(cfg.aspect_ratio());
+                    if screen.screen_id == 0 {
+                        record.audio_enabled.store(service.is_audio_to_sink_for(&peer), Ordering::Release);
+                    }
                 }
                 if let Err(error) = cast.start_cast_for_operation_with_auth(
                     Some(&peer),

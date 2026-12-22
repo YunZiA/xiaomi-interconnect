@@ -1,6 +1,6 @@
 //! 进程内桌面命令契约，不经过 JSON 控制面；保留 Runtime 对底层业务的所有权。
 
-use super::{MutexExt, Runtime};
+use super::{Domain, MutexExt, Runtime};
 use std::{sync::Arc, time::Duration};
 
 mod clipboard;
@@ -8,7 +8,7 @@ mod mirror;
 mod mishare;
 mod remote_file;
 
-/// 业务失败保留稳定的错误码供外部 API 适配器使用，桌面直接读取错误信息。
+/// v1 保留错误码和原消息，桌面入口按稳定错误码转换为可安全展示的应用错误。
 #[derive(Debug)]
 pub(crate) struct CommandError {
     pub(crate) code: &'static str,
@@ -66,20 +66,17 @@ impl Runtime {
             Ok(handle.start_ring(user, device))
         } else {
             self.send_xiaomi_ringfind(target, true);
-            self.notify_ui_changed();
             Ok(crate::services::ringfind::packet::ring_state::OK)
         }
     }
 
     pub(crate) fn stop_ringfind(self: &Arc<Self>, target: &str) -> i32 {
-        let status = if target.is_empty() {
+        if target.is_empty() {
             self.plugin_host.ringfind.impl_handle().stop_ring()
         } else {
             self.send_xiaomi_ringfind(target, false);
             crate::services::ringfind::packet::ring_state::OK
-        };
-        self.notify_ui_changed();
-        status
+        }
     }
 
     pub(crate) fn start_hotspot(
@@ -100,8 +97,10 @@ impl Runtime {
         self.plugin_host.flush_outbound_for(device_id)
     }
 
-    pub(crate) fn require_open(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.is_closed(), "运行时已关闭");
+    fn require_open(&self) -> CommandResult<()> {
+        if self.is_closed() {
+            return Err(CommandError::new("runtime_closed", "Runtime has been shut down"));
+        }
         Ok(())
     }
 
@@ -158,42 +157,44 @@ impl Runtime {
     pub(crate) fn set_autostart_enabled(&self, enabled: bool) -> anyhow::Result<()> {
         self.require_open()?;
         crate::host::autostart::set_enabled(enabled)?;
-        self.notify_ui_changed();
+        self.changes.notify(Domain::Settings);
         Ok(())
     }
 
-    pub(crate) fn clear_mishare_transfers(&self) -> anyhow::Result<()> {
+    pub(crate) fn clear_mishare_transfers(&self) -> CommandResult<()> {
         self.require_open()?;
         self.file_transfer.clear_transfers();
-        self.notify_ui_changed();
         Ok(())
     }
 
-    pub(crate) fn cancel_mishare_transfer(&self, id: &str) -> anyhow::Result<()> {
+    pub(crate) fn cancel_mishare_transfer(&self, id: &str) -> CommandResult<()> {
         self.require_open()?;
         self.file_transfer.request_cancel(id);
-        self.notify_ui_changed();
         Ok(())
     }
 
-    pub(crate) fn remove_mishare_transfer(&self, id: &str) -> anyhow::Result<()> {
+    pub(crate) fn remove_mishare_transfer(&self, id: &str) -> CommandResult<()> {
         self.require_open()?;
         self.file_transfer.remove_transfer(id);
-        self.notify_ui_changed();
         Ok(())
     }
 
-    pub(crate) fn delete_notification(&self, id: i64) -> anyhow::Result<bool> {
+    pub(crate) fn delete_notification(&self, id: i64) -> CommandResult<bool> {
+        self.delete_notifications(&[id]).map(|count| count > 0)
+    }
+
+    pub(crate) fn delete_notifications(&self, ids: &[i64]) -> CommandResult<usize> {
         self.require_open()?;
-        let deleted = self.plugin_host.notify_trans.delete_history_item(id);
-        if deleted { self.notify_ui_changed(); }
+        let ids = ids.iter().copied().collect();
+        let deleted = self.plugin_host.notify_trans.delete_history_items(&ids);
+        if deleted > 0 { self.changes.notify(Domain::Notification); }
         Ok(deleted)
     }
 
-    pub(crate) fn clear_notifications(&self) -> anyhow::Result<()> {
+    pub(crate) fn clear_notifications(&self) -> CommandResult<()> {
         self.require_open()?;
         self.plugin_host.notify_trans.clear_history();
-        self.notify_ui_changed();
+        self.changes.notify(Domain::Notification);
         Ok(())
     }
 
@@ -202,7 +203,6 @@ impl Runtime {
         if self.logout() != 0 {
             return Err(self.legacy_command_error("清除小米账号凭据失败"));
         }
-        self.notify_ui_changed();
         Ok(())
     }
 }
@@ -213,27 +213,47 @@ mod tests {
     use crate::runtime::{AppConfig, Database};
 
     #[test]
+    fn desktop_and_v1_observe_the_same_settings_and_history() {
+        let dir = std::env::temp_dir().join(format!("app-contract-{}", uuid::Uuid::new_v4()));
+        let runtime = Runtime::open(&dir).unwrap();
+        let call = |method, params| runtime.dispatch_daemon_value(method, params).result.unwrap();
+        runtime.set_notifications_enabled(false).unwrap();
+        let snapshot = call("ui.full_snapshot", serde_json::json!({}));
+        assert_eq!(snapshot["notifications_enabled"], false);
+        assert_eq!(snapshot["history"], call("clipboard.history", serde_json::json!({})));
+        assert_eq!(snapshot["transfers"], call("mishare.transfers", serde_json::json!({})));
+        assert_eq!(snapshot["notifications"], call("notify_trans.history", serde_json::json!({}))["notifications"]);
+        call("config.notifications.set", serde_json::json!({"enabled": true}));
+        assert!(runtime.notifications_enabled());
+        drop(runtime);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn typed_history_command_preserves_failure_detail_and_notifies_final_changes() {
         let dir = std::env::temp_dir().join(format!("ui-history-command-fixture-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let config = AppConfig::load_readonly(&dir);
         let db = Arc::new(Database::open(&config.db_path()).unwrap());
         let runtime = Runtime::from_parts(config, db, Some("FEEDBEEF".into())).unwrap();
-        let mut changes = runtime.subscribe_ui_changes();
+        let device = runtime.changes.subscribe(Domain::Device);
+        let clipboard = runtime.changes.subscribe(Domain::Clipboard);
+        let notification = runtime.changes.subscribe(Domain::Notification);
+        let transfer = runtime.changes.subscribe(Domain::Transfer);
 
         let error = runtime.set_clipboard_history_ttl(0).unwrap_err();
         assert_eq!(error.to_string(), "clipboard history retention period is invalid");
-        assert!(changes.has_changed().unwrap());
-        changes.borrow_and_update();
+        assert!(device.pending());
+        assert!(!clipboard.pending());
 
         runtime.clear_clipboard_history().unwrap();
-        assert!(changes.has_changed().unwrap());
-        changes.borrow_and_update();
+        assert!(clipboard.pending());
+        assert!(!notification.pending());
         runtime.clear_notifications().unwrap();
-        assert!(changes.has_changed().unwrap());
-        changes.borrow_and_update();
+        assert!(notification.pending());
+        assert!(!transfer.pending());
         runtime.clear_mishare_transfers().unwrap();
-        assert!(changes.has_changed().unwrap());
+        assert!(transfer.pending());
 
         drop(runtime);
         std::fs::remove_dir_all(dir).unwrap();

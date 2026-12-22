@@ -1,47 +1,19 @@
 //! 云相册、媒体和上传下载动作。
 
-use super::CloudGalleryTab;
 use super::CloudGalleryView;
-use crate::gpui_app::backend::{CloudMediaView, CloudTransferTaskView};
+use crate::application_api::CloudMediaView;
 use gpui::{Context, PathPromptOptions};
 use std::path::PathBuf;
 
 impl CloudGalleryView {
-    /// 返回当前相册子标签/相册筛选条件下正在展示的媒体序列，供灯箱翻页与键盘左右键保持严格一致。
-    pub(crate) fn active_gallery_media_list(&self, cx: &gpui::App) -> Vec<CloudMediaView> {
-        if self.gallery_subtab == CloudGalleryTab::Trash {
-            return self.cloud_snapshot(cx).deleted_medias.clone();
-        }
-        let sel_album = self.selected_album_id.as_deref();
-        let only_videos = self.gallery_subtab == CloudGalleryTab::Videos;
-        self.cloud_snapshot(cx)
-            .medias
-            .iter()
-            .filter(|m| {
-                if only_videos && m.media_type != "video" {
-                    return false;
-                }
-                match sel_album {
-                    None => true,
-                    Some("100") => m.media_type == "video",
-                    Some(aid) => m.group_id == aid,
-                }
-            })
-            .cloned()
-            .collect()
-    }
-
     pub(crate) fn step_lightbox_media(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let snapshot = self.cloud_snapshot(cx);
+        self.refresh_index(&snapshot);
         let Some(ref cur_id) = self.lightbox_media_id else {
             return;
         };
-        let list = self.active_gallery_media_list(cx);
-        let Some(cur_idx) = list.iter().position(|m| &m.file_id == cur_id) else {
-            return;
-        };
-        let next_idx = cur_idx as isize + delta;
-        if next_idx >= 0 && (next_idx as usize) < list.len() {
-            self.lightbox_media_id = Some(list[next_idx as usize].file_id.clone());
+        if let Some(next) = self.index.media(&snapshot, cur_id, delta) {
+            self.lightbox_media_id = Some(next.file_id.clone());
             cx.notify();
         }
     }
@@ -55,14 +27,9 @@ impl CloudGalleryView {
         let client = self.cloud_session(cx);
         let session = client.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    client.run_micloud_blocking(|mc| async move { mc.create_album(&name).await })
-                })
-                .await;
+            let res = client.create_album(name).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.cloud_session_is_current() {
+                if !session.is_current() {
                     return;
                 }
                 match res {
@@ -96,16 +63,9 @@ impl CloudGalleryView {
         let session = client.clone();
         let aid_clone = album_id.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    client.run_micloud_blocking(|mc| async move {
-                        mc.delete_album(&aid_clone, &tag).await
-                    })
-                })
-                .await;
+            let res = client.delete_album(aid_clone, tag).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.cloud_session_is_current() {
+                if !session.is_current() {
                     return;
                 }
                 match res {
@@ -134,29 +94,20 @@ impl CloudGalleryView {
             return;
         }
         let file_id = media.file_id.clone();
-        let file_name = media.file_name.clone();
-        let file_size = media.size;
         self.gallery_busy_id = Some(file_id.clone());
         let save_dir = PathBuf::from(&self.snapshot(cx).mishare_save_dir);
         let client = self.cloud_session(cx);
         let session = client.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    client.run_micloud_blocking(|mc| async move {
-                        mc.download_media(&media, &save_dir).await
-                    })
-                })
-                .await;
+            let res = client.download_media(media, save_dir).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.cloud_session_is_current() {
+                if !session.is_current() {
                     return;
                 }
                 this.gallery_busy_id = None;
                 match res {
-                    Ok(dest) => {
+                    Ok((dest, task)) => {
                         this.update_cloud(cx, false, |snapshot| {
                             if let Some(slot) =
                                 snapshot.medias.iter_mut().find(|m| m.file_id == file_id)
@@ -165,21 +116,7 @@ impl CloudGalleryView {
                             }
                         });
                         this.update_cloud(cx, false, |snapshot| {
-                            snapshot.transfers.insert(
-                                0,
-                                CloudTransferTaskView {
-                                    task_id: format!("dl-{file_id}"),
-                                    file_name,
-                                    size: file_size,
-                                    is_upload: false,
-                                    status: "completed".to_owned(),
-                                    finished_at: std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|d| d.as_millis() as i64)
-                                        .unwrap_or(0),
-                                    local_path: Some(dest.clone()),
-                                },
-                            );
+                            snapshot.transfers.insert(0, task);
                         });
                         this.persist_cloud(cx);
                         this.show_toast(format!("下载完成：{}", dest.display()), cx);
@@ -204,30 +141,19 @@ impl CloudGalleryView {
         let session = client.clone();
         let fid_clone = file_id.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    client.run_micloud_blocking(|mc| async move {
-                        mc.delete_media(&fid_clone, &tag).await
-                    })
-                })
-                .await;
+            let res = client.delete_media(fid_clone, tag).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.cloud_session_is_current() {
+                if !session.is_current() {
                     return;
                 }
                 match res {
                     Ok(()) => {
-                        let active_list = this.active_gallery_media_list(cx);
-                        let fallback_next = active_list
-                            .iter()
-                            .position(|m| m.file_id == file_id)
-                            .and_then(|idx| {
-                                active_list
-                                    .get(idx + 1)
-                                    .or_else(|| idx.checked_sub(1).and_then(|p| active_list.get(p)))
-                            })
+                        let snapshot = this.cloud_snapshot(cx);
+                        this.refresh_index(&snapshot);
+                        let fallback_next = this.index.media(&snapshot, &file_id, 1)
+                            .or_else(|| this.index.media(&snapshot, &file_id, -1))
                             .map(|m| m.file_id.clone());
+                        drop(snapshot);
                         this.update_cloud(cx, false, |snapshot| {
                             if let Some(pos) =
                                 snapshot.medias.iter().position(|m| m.file_id == file_id)
@@ -266,16 +192,9 @@ impl CloudGalleryView {
         let session = client.clone();
         let fid_clone = file_id.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    client.run_micloud_blocking(|mc| async move {
-                        mc.recover_media(&fid_clone, &tag).await
-                    })
-                })
-                .await;
+            let res = client.recover_media(fid_clone, tag).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.cloud_session_is_current() {
+                if !session.is_current() {
                     return;
                 }
                 match res {
@@ -314,16 +233,9 @@ impl CloudGalleryView {
         let session = client.clone();
         let fid_clone = file_id.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    client.run_micloud_blocking(|mc| async move {
-                        mc.purge_media(&fid_clone, &tag).await
-                    })
-                })
-                .await;
+            let res = client.purge_media(fid_clone, tag).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.cloud_session_is_current() {
+                if !session.is_current() {
                     return;
                 }
                 match res {
@@ -368,7 +280,7 @@ impl CloudGalleryView {
             if paths.is_empty() {
                 return;
             }
-            if !session.cloud_session_is_current() {
+            if !session.is_current() {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
@@ -381,40 +293,9 @@ impl CloudGalleryView {
                 );
                 cx.notify();
             });
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    client.run_micloud_blocking(|mc| async move {
-                        let mut uploaded_tasks = Vec::new();
-                        for p in &paths {
-                            let fname = p
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("upload.jpg")
-                                .to_owned();
-                            let fsize = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-                            let fid = mc.upload_media(p, &group_id).await?;
-                            uploaded_tasks.push(CloudTransferTaskView {
-                                task_id: format!("up-{fid}"),
-                                file_name: fname,
-                                size: fsize,
-                                is_upload: true,
-                                status: "completed".to_owned(),
-                                finished_at: std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_millis() as i64)
-                                    .unwrap_or(0),
-                                local_path: Some(p.clone()),
-                            });
-                        }
-                        let (albums, mut medias) = mc.list_gallery(3).await?;
-                        mc.prefetch_media_thumbnails(&mut medias, 12).await;
-                        Ok((uploaded_tasks, albums, medias))
-                    })
-                })
-                .await;
+            let res = client.upload_media(paths, group_id).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.cloud_session_is_current() {
+                if !session.is_current() {
                     return;
                 }
                 this.set_busy_message(None, cx);

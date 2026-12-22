@@ -2,13 +2,11 @@
 //! 界面状态机、模态路由与视觉极简规范见 `docs/ui_architecture_and_modal_invariants.md`。
 
 pub mod assets;
-pub mod backend;
 pub mod components;
+mod desktop_events;
 mod logging;
 mod single_instance;
 mod store;
-#[cfg(unix)]
-mod ui_socket;
 pub mod theme;
 pub mod tray;
 pub mod views;
@@ -20,21 +18,18 @@ pub use self::views::mishare_window;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use gpui::{
     App, Bounds, Focusable, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
     WindowDecorations, WindowOptions, prelude::*, px, size,
 };
 
-use self::backend::DaemonClient;
+use crate::application_api::AppClient;
 use self::logging::init_logging;
 use self::mishare_window::MiShareConfirmWindow;
 use self::single_instance::acquire_single_ui_instance;
 #[cfg(unix)]
 use self::single_instance::{UiSocketGuard, ui_single_instance_socket_path};
-#[cfg(target_os = "windows")]
-use self::single_instance::create_ui_activate_event;
 use self::workspace::InterconnectWorkspace;
 fn optimize_gui_process_memory_and_gpu() {
     #[cfg(target_os = "linux")]
@@ -51,20 +46,7 @@ pub(crate) fn trim_process_heap() {
     }
 }
 
-use crate::services::file_transfer::confirmation::{ConfirmationReply, ReceivePrompt};
-
-static GPUI_MAIN_LOOP_ACTIVE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-static PENDING_MISHARE_CONFIRM_WINDOWS: std::sync::Mutex<Vec<ReceivePrompt>> =
-    std::sync::Mutex::new(Vec::new());
-
-fn enqueue_receive_prompt(request: ReceivePrompt) {
-    if let Ok(mut queue) = PENDING_MISHARE_CONFIRM_WINDOWS.lock() {
-        if GPUI_MAIN_LOOP_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
-            queue.push(request);
-        }
-    }
-}
+use crate::application_api::{ConfirmationReply, ReceivePromptHandler};
 
 fn open_mishare_confirm_window_in_app(
     file_name: String,
@@ -74,7 +56,7 @@ fn open_mishare_confirm_window_in_app(
     reply: Option<ConfirmationReply>,
     in_process: bool,
     auto_accept: bool,
-    client: Option<DaemonClient>,
+    client: Option<AppClient>,
     cx: &mut App,
 ) {
     let out_close = out_path.clone();
@@ -229,7 +211,7 @@ impl LaunchMode {
     }
 }
 
-pub fn run_main() {
+pub(crate) fn run_main(start: fn(&std::path::Path, ReceivePromptHandler) -> anyhow::Result<AppClient>) {
     let args: Vec<String> = env::args().skip(1).collect();
     let mode = LaunchMode::from_args(&args);
     let data_dir = crate::paths::default_data_directory();
@@ -260,57 +242,30 @@ pub fn run_main() {
     let _ = fs::create_dir_all(&data_dir);
     theme::initialize_theme_preferences(&data_dir);
     init_logging(&data_dir);
-    let runtime = match crate::runtime::Runtime::open(&data_dir) {
-        Ok(runtime) => runtime,
+    let (prompt_handler, prompts) = desktop_events::prompt_channel();
+    let client = match start(&data_dir, prompt_handler) {
+        Ok(client) => client,
         Err(error) => {
             tracing::error!(?error, "Failed to open the interconnect runtime");
             eprintln!("无法启动小米互联运行时：{error:#}");
             return;
         }
     };
-    let _ = runtime.load_credential();
-    let notification_owner = std::sync::Arc::downgrade(&runtime);
-    crate::host::notify::install_notification_policy(Box::new(move || {
-        notification_owner.upgrade().is_some_and(|runtime| runtime.notifications_enabled())
-    }));
-    runtime.file_transfer.install_confirmation_handler(std::sync::Arc::new(enqueue_receive_prompt));
-    // 桌面宿主明确选择保留同账号互传免确认体验；只对当前已认证账号授权，
-    // 未登录、账号换代或业务关闭时不允许旧连接继续接收。
-    let receive_owner = std::sync::Arc::downgrade(&runtime);
-    runtime.file_transfer.install_same_account_receive_policy(std::sync::Arc::new(move |account_uid| {
-        use crate::services::file_transfer::confirmation::SameAccountReceivePolicy;
-        if receive_owner.upgrade().is_some_and(|runtime| {
-            runtime.cross_device_flow_enabled()
-                && runtime.identity_is_ready_for_realtime()
-                && runtime.current_credential().is_some_and(|credential| credential.user_id == account_uid)
-        }) {
-            SameAccountReceivePolicy::Accept
-        } else {
-            SameAccountReceivePolicy::Reject
-        }
-    }));
-    if runtime.cross_device_flow_enabled() {
-        if let Err(error) = runtime.start_unified_service() {
-            tracing::warn!(%error, "启动互联服务失败");
-            runtime.set_last_error(format!("启动互联服务失败：{error}"));
-        }
-    }
-    // 本 GUI 进程是本地剪贴板监听的唯一持有者，必须在此启动采集线程。
-    let _ = runtime.start_clipboard_monitor_worker();
-
-    let client = DaemonClient::new(runtime.clone());
     #[cfg(target_os = "linux")]
     let _ = crate::host::desktop_scope::register();
 
-    let initial_logged_in = runtime.is_logged_in() == 1;
+    let initial_logged_in = client.account().snapshot().logged_in;
 
     #[cfg(not(unix))]
     let _ = &ui_listener;
     #[cfg(unix)]
-    let ui_socket = ui_socket::UiSocketWorker::start(ui_listener, &runtime);
+    let ui_socket = crate::application_api::compat::UiSocketWorker::start(ui_listener, &client);
+    #[cfg(target_os = "windows")]
+    let _activation = single_instance::ActivationWait::register()
+        .inspect_err(|error| tracing::warn!(%error, "无法监听单实例激活事件"));
 
     optimize_gui_process_memory_and_gpu();
-    let tray_owner = std::sync::Arc::downgrade(&runtime);
+    let shutdown = client.clone();
     gpui_platform::application().with_assets(assets::EmbeddedImages).run(move |cx: &mut App| {
         // 登录态切换（登录页 -> 主工作区）时会替换窗口；若按“最后窗口关闭即退出”会在交接瞬间误退，
         // 因此显式控制退出时机：点标题栏关闭仅隐藏窗口，仅托盘“退出”或显式退出动作才调用 `cx.quit()`。
@@ -319,7 +274,6 @@ pub fn run_main() {
         components::focus::bind_keys(cx);
         workspace::bind_workspace_keys(cx);
         mishare_window::bind_mishare_window_keys(cx);
-        GPUI_MAIN_LOOP_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
         let (init_size, min_size) = workspace_window_sizes(initial_logged_in);
         let bounds = Bounds::centered(None, init_size, cx);
         let window_handle = cx
@@ -360,147 +314,22 @@ pub fn run_main() {
         if let Ok(mut slot) = ACTIVE_WORKSPACE_WINDOW.lock() {
             *slot = Some(window_handle);
         }
-        // 托盘事件轮询、唤醒监听与定期堆内存修剪共用同一前台调度循环。
         trim_process_heap();
-        let mut tray = tray::AppTrayManager::init().ok();
-        #[cfg(target_os = "windows")]
-        let activate_event = create_ui_activate_event();
-        let mut pending_hidden = start_minimized;
-        cx.spawn(async move |cx| {
-            let mut tick_count: u32 = 0;
-            let mut raise_ticks: u8 = 0;
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
-                tick_count = tick_count.wrapping_add(1);
-                if tick_count % 180 == 0 {
-                    trim_process_heap();
-                }
-                let pending_confirms: Vec<ReceivePrompt> =
-                    PENDING_MISHARE_CONFIRM_WINDOWS
-                        .lock()
-                        .map(|mut q| std::mem::take(&mut *q))
-                        .unwrap_or_default();
-                if !pending_confirms.is_empty() {
-                    let _ = cx.update(|cx| {
-                        for req in pending_confirms {
-                            let auto_accept = req.reply.is_none();
-                            open_mishare_confirm_window_in_app(
-                                req.file_name,
-                                req.file_size,
-                                req.sender_name,
-                                None,
-                                req.reply,
-                                true,
-                                auto_accept,
-                                Some(client.clone()),
-                                cx,
-                            );
-                        }
-                    });
-                }
-                // 需待窗口完成首帧映射后再隐藏；若在创建阶段直接隐藏，平台首帧显示时会将其静默撤销。
-                if pending_hidden {
-                    pending_hidden = false;
-                    let _ = cx.update(|cx| {
-                        let handle = ACTIVE_WORKSPACE_WINDOW
-                            .lock()
-                            .ok()
-                            .and_then(|slot| *slot);
-                        if let Some(handle) = handle {
-                            let _ = handle.update(cx, |_, window, _| {
-                                hide_active_workspace_window(window)
-                            });
-                        }
-                    });
-                }
-                let mut activated = false;
-                #[cfg(unix)]
-                { activated |= ui_socket.take_activation(); }
-                #[cfg(target_os = "windows")]
-                if let Some(event) = activate_event.as_ref() {
-                    use windows::Win32::Foundation::WAIT_OBJECT_0;
-                    use windows::Win32::System::Threading::WaitForSingleObject;
-                    if unsafe { WaitForSingleObject(*event, 0) } == WAIT_OBJECT_0 {
-                        activated = true;
-                    }
-                }
-                if let Some(tray) = tray.as_mut() {
-                    tray.poll_events(
-                        || TRAY_OPEN_REQUESTED.store(true, std::sync::atomic::Ordering::Release),
-                        || TRAY_QUIT_REQUESTED.store(true, std::sync::atomic::Ordering::Release),
-                    );
-                    if let Some(rt) = tray_owner.upgrade() {
-                        if rt.tray_flash_enabled() {
-                            if rt.take_tray_flash_requested() {
-                                tray.trigger_flash();
-                            } else {
-                                tray.tick_flash();
-                            }
-                        } else {
-                            let _ = rt.take_tray_flash_requested();
-                            tray.cancel_flash();
-                        }
-                    } else {
-                        tray.tick_flash();
-                    }
-                }
-                let mut quit = false;
-                if TRAY_OPEN_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                    activated = true;
-                }
-                if TRAY_QUIT_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                    quit = true;
-                }
-                if quit {
-                    let _ = cx.update(|cx| cx.quit());
-                    return;
-                }
-                if activated {
-                    raise_ticks = 6;
-                }
-                if raise_ticks > 0 {
-                    raise_ticks -= 1;
-                    show_hidden_workspace_window();
-                }
-                if activated {
-                    let _ = cx.update(|cx| {
-                        cx.activate(true);
-                        show_hidden_workspace_window();
-                        let handle = ACTIVE_WORKSPACE_WINDOW
-                            .lock()
-                            .ok()
-                            .and_then(|slot| *slot);
-                        let restored = handle
-                            .map(|handle| {
-                                handle
-                                    .update(cx, |_, window, _| window.activate_window())
-                                    .is_ok()
-                            })
-                            .unwrap_or(false);
-                        if !restored {
-                            reopen_active_workspace_window(cx);
-                        }
-                    });
-                }
-            }
-        })
-        .detach();
+        desktop_events::start(
+            client,
+            prompts,
+            start_minimized,
+            #[cfg(unix)]
+            ui_socket,
+            cx,
+        );
 
         cx.activate(true);
     });
 
-    GPUI_MAIN_LOOP_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
-    if let Ok(mut queue) = PENDING_MISHARE_CONFIRM_WINDOWS.lock() {
-        queue.clear();
-    }
     // 退出前由本进程停止运行时及全部网络服务，避免遗留端口占用。
-    runtime.shutdown_daemon_runtime();
+    shutdown.system().shutdown();
 }
-
-static TRAY_OPEN_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static TRAY_QUIT_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 static ACTIVE_WORKSPACE_WINDOW: std::sync::Mutex<Option<gpui::WindowHandle<InterconnectWorkspace>>> =
     std::sync::Mutex::new(None);

@@ -1,7 +1,7 @@
 //! 云待办增删改动作。
 
 use super::CloudTodosView;
-use crate::gpui_app::backend::CloudTodoView;
+use crate::application_api::CloudTodoView;
 use gpui::Context;
 
 impl CloudTodosView {
@@ -49,16 +49,9 @@ impl CloudTodosView {
         let client = self.cloud_session(cx);
         let session = client.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    client.run_micloud_blocking(|mc| async move {
-                        mc.update_todo(&existing, &new_title, is_finish).await
-                    })
-                })
-                .await;
+            let res = client.update_todo(existing, new_title, is_finish).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.cloud_session_is_current() {
+                if !session.is_current() {
                     return;
                 }
                 match res {
@@ -94,14 +87,9 @@ impl CloudTodosView {
         let client = self.cloud_session(cx);
         let session = client.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    client.run_micloud_blocking(|mc| async move { mc.create_todo(&title).await })
-                })
-                .await;
+            let res = client.create_todo(title).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.cloud_session_is_current() {
+                if !session.is_current() {
                     return;
                 }
                 match res {
@@ -131,16 +119,9 @@ impl CloudTodosView {
         let client = self.cloud_session(cx);
         let session = client.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    client.run_micloud_blocking(|mc| async move {
-                        mc.update_todo(&item, &title, next_finish).await
-                    })
-                })
-                .await;
+            let res = client.update_todo(item, title, next_finish).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.cloud_session_is_current() {
+                if !session.is_current() {
                     return;
                 }
                 match res {
@@ -176,16 +157,9 @@ impl CloudTodosView {
         let session = client.clone();
         let sid_clone = sync_id.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    client.run_micloud_blocking(|mc| async move {
-                        mc.delete_todo(&sid_clone, &e_tag).await
-                    })
-                })
-                .await;
+            let res = client.delete_todo(sid_clone, e_tag).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.cloud_session_is_current() {
+                if !session.is_current() {
                     return;
                 }
                 match res {

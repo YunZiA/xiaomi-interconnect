@@ -2,6 +2,18 @@
 
 use super::*;
 
+pub use crate::services::notify_trans::NotificationSource;
+
+impl NotificationSource {
+    pub(crate) fn display_name(&self) -> String {
+        if self.device_name.is_empty() {
+            "小米手机".into()
+        } else {
+            strip_owner_prefix(&self.device_name)
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotificationHistoryView {
     pub id: i64,

@@ -5,7 +5,7 @@ use super::CloudGalleryView;
 use super::super::{
     format_bytes, format_duration_sec, format_official_date_group, format_timestamp_ms, icon_svg,
 };
-use crate::gpui_app::backend::{CloudMediaView, DaemonClient};
+use crate::application_api::{CloudMediaView, SystemApi};
 use crate::gpui_app::components::{
     ButtonSize, ButtonVariant, HEADER_HEIGHT_PX, WIN_CONTROLS_SAFE_RIGHT_PX, WindowDragExt,
     ui_button, ui_kv_row, ui_popover_backdrop, ui_popover_surface,
@@ -26,15 +26,11 @@ impl CloudGalleryView {
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let active_list = self.active_gallery_media_list(cx);
-        let cur_idx = active_list.iter().position(|m| m.file_id == media.file_id);
-        let prev_id = cur_idx
-            .and_then(|i| i.checked_sub(1))
-            .and_then(|i| active_list.get(i))
+        let snapshot = self.cloud_snapshot(cx);
+        let neighbor = |delta| self.index.media(&snapshot, &media.file_id, delta)
             .map(|m| m.file_id.clone());
-        let next_id = cur_idx
-            .and_then(|i| active_list.get(i + 1))
-            .map(|m| m.file_id.clone());
+        let prev_id = neighbor(-1);
+        let next_id = neighbor(1);
 
         let date_top = format_official_date_group(media.date_taken);
         let time_bottom = Local
@@ -317,7 +313,7 @@ impl CloudGalleryView {
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Err(err) =
-                                            DaemonClient::open_local_path(&video_path)
+                                            SystemApi::open_local_path(&video_path)
                                         {
                                             this.show_toast(format!("打开视频失败：{err}"), cx);
                                         }

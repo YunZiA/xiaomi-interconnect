@@ -1,7 +1,8 @@
 //! 页面与工作台的协调契约；导航事件不会让页面直接修改工作台字段。
 
 use crate::gpui_app::store::Confirmable;
-use crate::gpui_app::{backend::ClipboardItemView, workspace::SidebarNavItem};
+use crate::application_api::ClipboardItemView;
+use crate::gpui_app::workspace::SidebarNavItem;
 use gpui::{App, Context, FocusHandle, Render, Window};
 
 #[derive(Clone)]

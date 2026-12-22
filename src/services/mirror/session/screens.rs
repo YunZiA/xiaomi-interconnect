@@ -1,10 +1,28 @@
 //! 屏幕操作独占媒体。主动请求的令牌归设备信令所有，关闭任一子屏都不能撤销父令牌。
 use super::{operation::ScreenOperation, CastOperation, CastSession, OperationBook};
-use crate::services::mirror::protocol::MirrorScreenKey;
+use crate::services::mirror::protocol::{MirrorCastChannelService, MirrorScreenKey, ScreenControl};
 use interconnect_core::{driver_api::StopToken, sdk::ChannelLeaseKey};
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 
 impl CastSession {
+    #[cfg(test)]
+    pub(crate) fn fixture_screen(
+        &self,
+        key: MirrorScreenKey,
+        port: u16,
+    ) -> super::MediaTicket {
+        let token = self.admit_screen(key, "fixture-host", port).unwrap();
+        let operation = self.operations.lock().unwrap().by_token(&token).unwrap();
+        let ticket = operation.attach_media("fixture").unwrap();
+        ticket.report_rtsp(super::RtspPhase::Playing);
+        ticket
+    }
+
+    /// 装配阶段注入。状态通知可能发生在操作簿锁内，回调只能发信号，不能同步查询会话。
+    pub(crate) fn observe_state(&self, callback: impl Fn() + Send + Sync + 'static) {
+        self.operations.lock().unwrap().observer = Some(Arc::new(callback));
+    }
+
     pub(super) fn admit_screen(
         &self,
         key: MirrorScreenKey,
@@ -33,8 +51,8 @@ impl CastSession {
         });
         let operation = pending
             .as_ref()
-            .map(|p| CastOperation::new(&p.token))
-            .unwrap_or_else(|| CastOperation::new(&StopToken::default()));
+            .map(|p| CastOperation::new(&p.token, book.observer.clone()))
+            .unwrap_or_else(|| CastOperation::new(&StopToken::default(), book.observer.clone()));
         operation
             .screen
             .set(key.clone())
@@ -43,17 +61,76 @@ impl CastSession {
         book.screens.insert(
             key,
             ScreenOperation {
+                id: uuid::Uuid::new_v4(),
                 operation,
                 ip: ip.into(),
                 port,
                 parent: pending,
             },
         );
+        let observer = book.observer.clone();
+        drop(book);
+        if let Some(observer) = observer {
+            observer();
+        }
         Some(token)
     }
 
     pub(crate) fn stop_screen(&self, key: &MirrorScreenKey) {
         self.stop_matching_screens(&mut self.operations.lock().unwrap(), |old, _| old == key);
+    }
+
+    /// 仅暴露实际分配的屏幕操作，父级连接和地址别名不产生额外窗口。
+    pub(crate) fn screen_sessions(&self) -> Vec<(uuid::Uuid, String, u32, super::CastSessionState, bool)> {
+        let book = self.operations.lock().unwrap();
+        book.screens.iter().filter_map(|(key, screen)| {
+            let phase = screen.operation.phase();
+            (phase != super::CastSessionState::Terminated).then(||
+                (screen.id, key.peer_id.clone(), key.screen_id, phase, screen.operation.audio_enabled.load(Ordering::Acquire)))
+        }).collect()
+    }
+
+    /// 窗口重连后即使复用对端会话号和端口，也不能把旧控制请求转交给新操作。
+    pub(crate) fn control_session(
+        &self,
+        id: uuid::Uuid,
+        service: &MirrorCastChannelService,
+        control: ScreenControl,
+    ) -> Option<String> {
+        let book = self.operations.lock().unwrap();
+        let (key, screen) = book.screens.iter().find(|(_, screen)| screen.id == id)?;
+        screen.control(key, service, control)?;
+        Some(key.peer_id.clone())
+    }
+
+    /// 原生窗口还须验证媒体代次，防止旧窗口控制同一操作重新接入的媒体。
+    pub(crate) fn control_window(
+        &self,
+        ticket: &super::MediaTicket,
+        service: &MirrorCastChannelService,
+        control: ScreenControl,
+    ) -> Option<()> {
+        let book = self.operations.lock().unwrap();
+        let key = ticket.screen()?;
+        let screen = book.screens.get(key)?;
+        if !ticket.belongs_to(&screen.operation) || !ticket.is_current() {
+            return None;
+        }
+        screen.control(key, service, control)
+    }
+
+    /// 在同一把锁下验证身份并撤销该屏幕。过期操作不能退化为按设备关闭。
+    pub(crate) fn close_session(
+        &self,
+        id: uuid::Uuid,
+        service: &crate::services::mirror::protocol::MirrorCastChannelService,
+    ) -> Option<String> {
+        let mut book = self.operations.lock().unwrap();
+        let (key, port) = book.screens.iter().find(|(_, screen)| screen.id == id)
+            .map(|(key, screen)| (key.clone(), screen.port))?;
+        self.stop_matching_screens(&mut book, |_, screen| screen.id == id);
+        service.retire_screen(&key, Some(port));
+        Some(key.peer_id)
     }
 
     /// 失败回调与换端口共用同一把操作锁，确保旧连接不能撤销新端口。
@@ -111,6 +188,34 @@ impl CastSession {
     }
 }
 
+impl ScreenOperation {
+    fn control(
+        &self,
+        key: &MirrorScreenKey,
+        service: &MirrorCastChannelService,
+        control: ScreenControl,
+    ) -> Option<()> {
+        if !self.operation.is_active() {
+            return None;
+        }
+        service.control_screen(key, self.port, control)?;
+        match control {
+            ScreenControl::RequestIdr => {
+                if self.operation.phase() != super::CastSessionState::Streaming {
+                    return None;
+                }
+                self.operation.idr_requested.store(true, Ordering::Release);
+            }
+            ScreenControl::Audio(enabled) => {
+                self.operation.audio_enabled.store(enabled, Ordering::Release);
+                self.operation.changed();
+            }
+            ScreenControl::Navigate(_) => {}
+        }
+        Some(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,6 +223,67 @@ mod tests {
         protocol::*,
         session::{CastSessionState, RtspPhase},
     };
+
+    #[test]
+    fn controls_target_one_window_and_reject_stale_ports_and_media() {
+        let cast = CastSession::new();
+        let peer = "FIXTURE_PHONE";
+        let service = MirrorCastChannelService::new("FIXTURE_PC", "示例电脑");
+        let configure = |screen_id, session_id, port| {
+            service.handle_message(peer, MirrorCastMessage::ScreenConfigurationChanged(Box::new(
+                ProtoScreenConfigurationChanged {
+                    screen_id, session_id, port, configuration: screen_config::ON_CREATE,
+                    ..Default::default()
+                }
+            ))).unwrap();
+            MirrorScreenKey::new(peer, &service.screen_config(peer, screen_id).unwrap())
+        };
+        let main = configure(0, 100, 8100);
+        let app = configure(2, 102, 8102);
+        let primary = cast.fixture_screen(main.clone(), 8100);
+        let child = cast.fixture_screen(app.clone(), 8102);
+        let sessions = cast.screen_sessions();
+        let main_id = sessions.iter().find(|s| s.2 == 0).unwrap().0;
+        let app_id = sessions.iter().find(|s| s.2 == 2).unwrap().0;
+        let nav = ScreenControl::Navigate(command_type::BACK);
+        let control = |id, command| cast.control_session(id, &service, command);
+        assert_eq!(control(app_id, nav).as_deref(), Some(peer));
+        let frames = service.drain_outbound_for(peer);
+        assert_eq!(frames.len(), 2);
+        for (frame, pressed) in frames.iter().zip([true, false]) {
+            assert!(matches!(MirrorCastMessage::decode(frame).unwrap(),
+                MirrorCastMessage::Command(c) if c.screen_id == 2 && c.down == pressed
+                    && c.command_type == command_type::BACK));
+        }
+        control(app_id, ScreenControl::RequestIdr).unwrap();
+        control(app_id, ScreenControl::Audio(false)).unwrap();
+        assert_eq!(child.screen_audio_enabled(), Some(false));
+        assert_eq!(primary.screen_audio_enabled(), Some(true));
+        assert!(service.drain_outbound_for(peer).is_empty());
+        {
+            let book = cast.operations.lock().unwrap();
+            assert!(book.screens[&app].operation.idr_requested.load(Ordering::Acquire));
+            assert!(!book.screens[&main].operation.idr_requested.load(Ordering::Acquire));
+        }
+        control(main_id, ScreenControl::Audio(false)).unwrap();
+        let frames = service.drain_outbound_for(peer);
+        assert_eq!(frames.len(), 1);
+        assert!(matches!(MirrorCastMessage::decode(&frames[0]).unwrap(),
+            MirrorCastMessage::SimpleEvent(e) if e.session_id == 100 && e.event == 32));
+        assert_eq!(primary.screen_audio_enabled(), Some(false));
+
+        // 新端口已到达，媒体操作尚未替换的间隙也不能使用旧控制句柄。
+        let replacement = configure(2, 102, 8202);
+        assert!(control(app_id, nav).is_none());
+        let next = cast.fixture_screen(replacement, 8202);
+        for action in [nav, ScreenControl::RequestIdr, ScreenControl::Audio(false)] {
+            assert!(control(app_id, action).is_none());
+            assert!(cast.control_window(&child, &service, action).is_none());
+        }
+        assert_eq!(next.screen_audio_enabled(), Some(true));
+        assert!(service.drain_outbound_for(peer).is_empty());
+    }
+
     #[test]
     fn app_timeout_port_change_and_delayed_close_never_revoke_other_screens() {
         let cast = CastSession::new();
@@ -167,14 +333,22 @@ mod tests {
             CastSessionState::Streaming
         );
         let (next, old, _) = display(1, 103, 8002);
+        let expired = cast.screen_sessions().into_iter().find(|s| s.2 == 1).unwrap().0;
         let (_, replacement, _) = display(1, 103, 8003);
+        assert!(cast.close_session(expired, &service).is_none());
+        let sessions = cast.screen_sessions();
+        assert_eq!(sessions.len(), 2);
+        let primary_id = sessions.iter().find(|s| s.2 == 0).unwrap().0;
+        assert_ne!(primary_id, expired);
         assert!(old.is_stopped());
         cast.fail_screen(&next, &old, &service);
         cast.stop_screen(&app);
         assert_eq!(service.screen_config(peer, 1).unwrap().rtsp_port, 8003);
         assert!(!replacement.is_stopped());
         assert!(ticket.is_current());
-        cast.stop_screen(&main);
+        assert_eq!(cast.close_session(primary_id, &service).as_deref(), Some(peer));
+        assert!(cast.close_session(primary_id, &service).is_none());
+        assert!(service.screen_config(peer, main.screen_id).is_none());
         assert!(!ticket.is_current());
         assert!(!replacement.is_stopped());
         assert!(!parent.is_stopped());

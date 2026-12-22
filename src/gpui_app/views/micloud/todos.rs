@@ -9,7 +9,7 @@ use gpui::{
 
 use super::render_cloud_error_banner;
 use super::{format_timestamp_ms, icon_svg};
-use crate::gpui_app::backend::CloudTodoView;
+use crate::application_api::CloudTodoView;
 use crate::gpui_app::components::reset_scroll;
 use crate::gpui_app::components::{
     ButtonSize, ButtonVariant, CheckboxShape, HEADER_HEIGHT_PX, SegmentedOption, SegmentedSize,

@@ -8,7 +8,7 @@ mod window;
 
 use gpui::{AnyElement, App, Context, Entity, FocusHandle, Focusable, prelude::*};
 
-use super::backend::{ClipboardItemView, DaemonClient};
+use crate::application_api::{events::Domain, AppClient, ClipboardItemView};
 use super::store::ViewServices;
 use super::views::{
     clipboard::ClipboardView,
@@ -82,7 +82,7 @@ impl Focusable for InterconnectWorkspace {
 }
 
 impl InterconnectWorkspace {
-    pub fn new(client: DaemonClient, cx: &mut Context<Self>) -> Self {
+    pub fn new(client: AppClient, cx: &mut Context<Self>) -> Self {
         let services = ViewServices::new(client, cx);
         let workspace = Self::with_services(services, cx);
         workspace
@@ -109,7 +109,8 @@ impl InterconnectWorkspace {
         let cloud_find = Self::new_page(cx, |cx| CloudFindView::new(services.clone(), cx));
         let login = Self::new_page(cx, |cx| LoginView::new(services.clone(), cx));
         let control = Self::new_page(cx, |cx| ControlCenterModal::new(services.clone(), cx));
-        cx.observe(&services.runtime, |this, runtime, cx| {
+        cx.subscribe(&services.runtime, |this, runtime, domain, cx| {
+            if !matches!(domain, Domain::Account | Domain::Device | Domain::Settings | Domain::Notification) { return; }
             let generation = runtime.read(cx).account_generation();
             if generation != this.account_generation {
                 this.account_generation = generation;
@@ -120,6 +121,13 @@ impl InterconnectWorkspace {
         .detach();
         cx.observe(&services.feedback, |_, _, cx| cx.notify())
             .detach();
+        cx.subscribe(&services.feedback, |this, _, recovery, cx| {
+            use crate::gpui_app::store::Recovery;
+            match recovery {
+                Recovery::Login => this.open_login_view(cx),
+                Recovery::InterconnectSettings => this.open_control_modal(ControlTab::Interconnect, cx),
+            }
+        }).detach();
         Self {
             focus_handle: cx.focus_handle(),
             ui_font,
@@ -254,7 +262,12 @@ impl InterconnectWorkspace {
     }
 
     fn open_item_detail(&mut self, item: ClipboardItemView, cx: &mut Context<Self>) {
-        self.close_inline_detail(cx);
+        // 从设备详情进入记录时保留原查询，详情仍从同一份历史读取收藏和删除状态。
+        if self.route.detail == Some(InlineSubpage::DeviceDetail) {
+            self.interconnect.update(cx, |page, cx| page.close_detail(cx));
+        } else {
+            self.close_inline_detail(cx);
+        }
         self.clipboard
             .update(cx, |page, cx| page.show_detail(item, cx));
         self.route.detail = Some(InlineSubpage::ItemDetail);
@@ -270,6 +283,9 @@ impl InterconnectWorkspace {
                 self.clipboard.update(cx, |page, cx| page.close_detail(cx))
             }
             None => return,
+        }
+        if self.route.nav == SidebarNavItem::FindDevice {
+            self.query_history(Domain::Clipboard, crate::application_api::HistoryQuery::Hidden, cx);
         }
         cx.notify();
     }
@@ -359,7 +375,7 @@ impl InterconnectWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpui_app::backend::{AppSnapshot, CloudMediaView};
+    use crate::application_api::{AppSnapshot, CloudMediaView};
     use crate::gpui_app::store::{Confirmable, test_support::TestBackend};
     use gpui::TestAppContext;
 
@@ -520,7 +536,7 @@ mod tests {
     #[gpui::test]
     fn clipboard_detail_follows_record_id_across_favorite_and_delete(cx: &mut TestAppContext) {
         let backend = TestBackend::new();
-        let sample_item = crate::gpui_app::backend::ClipboardItemView::from_json(
+        let sample_item = crate::application_api::ClipboardItemView::from_json(
             &serde_json::json!({
                 "id": 42,
                 "content": "hello single source",
@@ -533,7 +549,7 @@ mod tests {
                 backend.client.clone(),
                 AppSnapshot {
                     logged_in: true,
-                    history: vec![sample_item.clone()],
+                    history: vec![sample_item.clone()].into(),
                     ..Default::default()
                 },
                 cx,
@@ -551,7 +567,7 @@ mod tests {
         });
 
         runtime.update(cx, |rt, cx| {
-            rt.mutate(|snap| snap.history[0].is_favorite = true, cx);
+            rt.mutate(Domain::Clipboard, |snap| snap.history[0].is_favorite = true, cx);
         });
         cx.run_until_parked();
         clipboard.update(cx, |view, cx| {
@@ -562,7 +578,7 @@ mod tests {
         });
 
         runtime.update(cx, |rt, cx| {
-            rt.mutate(|snap| snap.history.clear(), cx);
+            rt.mutate(Domain::Clipboard, |snap| snap.history.clear(), cx);
         });
         cx.run_until_parked();
         clipboard.update(cx, |view, cx| {
@@ -574,13 +590,13 @@ mod tests {
     #[gpui::test]
     fn mishare_view_resets_selected_device_on_account_switch(cx: &mut TestAppContext) {
         let backend = TestBackend::new();
-        let dev_a = crate::gpui_app::backend::SyncDeviceView::from_json(&serde_json::json!({
+        let dev_a = crate::application_api::DeviceInfo::from_json(&serde_json::json!({
             "device_id": "AAAA1111",
             "device_name": "Phone A",
             "connection_state": "connected",
             "sync_capable": true,
         }));
-        let dev_b = crate::gpui_app::backend::SyncDeviceView::from_json(&serde_json::json!({
+        let dev_b = crate::application_api::DeviceInfo::from_json(&serde_json::json!({
             "device_id": "BBBB2222",
             "device_name": "Phone B",
             "connection_state": "connected",
@@ -592,7 +608,7 @@ mod tests {
                 AppSnapshot {
                     logged_in: true,
                     account_user_id: "account_first".to_owned(),
-                    devices: vec![dev_a],
+                    devices: vec![dev_a].into(),
                     ..Default::default()
                 },
                 cx,
@@ -612,7 +628,7 @@ mod tests {
                 AppSnapshot {
                     logged_in: true,
                     account_user_id: "account_second".to_owned(),
-                    devices: vec![dev_b],
+                    devices: vec![dev_b].into(),
                     ..Default::default()
                 },
                 cx,

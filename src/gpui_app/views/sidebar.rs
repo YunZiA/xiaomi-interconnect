@@ -259,9 +259,9 @@ impl InterconnectWorkspace {
             )
             .when(
                 item == SidebarNavItem::Notifications
-                    && !self.snapshot(cx).notifications.is_empty(),
+                    && !self.snapshot(cx).notification_sources.is_empty(),
                 |el| {
-                    let n_count = self.snapshot(cx).notifications.len();
+                    let n_count = self.snapshot(cx).notification_sources.len();
                     el.child(
                         div()
                             .pr_0p5()

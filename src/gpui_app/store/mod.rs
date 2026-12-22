@@ -1,14 +1,17 @@
 //! 工作台与页面只持有共享 Store 的 Entity 句柄，通过明确的读写接口访问模型。
 
 mod cloud_store;
+mod domain_store;
 mod feedback;
+mod history;
 mod runtime_store;
 
 pub(crate) use cloud_store::CloudStore;
-pub(crate) use feedback::{ConfirmGuard, Confirmable, FeedbackBus};
-pub(crate) use runtime_store::{RuntimeStore, SnapshotCommand};
+pub(crate) use domain_store::SnapshotCommand;
+pub(crate) use feedback::{ConfirmGuard, Confirmable, FeedbackBus, Recovery};
+pub(crate) use runtime_store::RuntimeStore;
 
-use crate::gpui_app::backend::{AppSnapshot, CloudSnapshot, DaemonClient};
+use crate::application_api::{events::Domain, AppClient, AppSnapshot, CloudSession, CloudSnapshot};
 use gpui::{App, AppContext, ClipboardItem, Context, Entity};
 use std::sync::Arc;
 
@@ -17,21 +20,27 @@ pub(crate) struct ViewServices {
     pub(crate) runtime: Entity<RuntimeStore>,
     pub(crate) cloud: Entity<CloudStore>,
     pub(crate) feedback: Entity<FeedbackBus>,
-    pub(crate) client: DaemonClient,
+    pub(crate) client: AppClient,
 }
 
 impl ViewServices {
-    pub(crate) fn new<T: 'static>(client: DaemonClient, cx: &mut Context<T>) -> Self {
-        let initial = client.fetch_snapshot();
+    pub(crate) fn new<T: 'static>(client: AppClient, cx: &mut Context<T>) -> Self {
+        // 登录状态决定首窗尺寸和是否访问密钥环。首帧只取内存中的身份，其余业务由订阅者首读。
+        let subscriptions = Domain::ALL.map(|domain| (domain, client.subscribe(domain)));
+        let mut initial = AppSnapshot::default();
+        crate::application_api::Update::from(client.account().snapshot()).apply(&mut initial);
         let services = Self::with_snapshot(client, initial, cx);
-        services
-            .runtime
-            .update(cx, |store, cx| store.start_observing(cx));
+        services.runtime.update(cx, |store, cx| {
+            for (domain, subscription) in subscriptions {
+                store.observe(domain, subscription, cx);
+                store.refresh(domain);
+            }
+        });
         services
     }
 
     pub(crate) fn with_snapshot<T: 'static>(
-        client: DaemonClient,
+        client: AppClient,
         initial: AppSnapshot,
         cx: &mut Context<T>,
     ) -> Self {
@@ -59,22 +68,28 @@ impl ViewServices {
     pub(crate) fn cloud_error(&self, cx: &App) -> Option<String> {
         self.cloud.read(cx).error()
     }
-    pub(crate) fn cloud_session(&self, cx: &App) -> DaemonClient {
+    pub(crate) fn cloud_session(&self, cx: &App) -> CloudSession {
         self.cloud.read(cx).session(cx)
     }
-    pub(crate) fn begin_snapshot_command<T: 'static>(&self, cx: &mut Context<T>) -> SnapshotCommand {
-        self.runtime.update(cx, |store, _| store.begin_command())
+    pub(crate) fn begin_snapshot_command<T: 'static>(
+        &self,
+        domain: Domain,
+        cx: &mut Context<T>,
+    ) -> SnapshotCommand {
+        self.runtime
+            .update(cx, |store, _| store.begin_command(domain))
     }
-    pub(crate) fn replace_snapshot<T: 'static>(&self, command: &SnapshotCommand, snap: AppSnapshot, cx: &mut Context<T>) {
-        self.runtime.update(cx, |store, cx| store.finish_command(command, snap, cx));
+    pub(crate) fn align_account<T: 'static>(&self, cx: &mut Context<T>) {
+        self.runtime.update(cx, |store, cx| store.align_account(cx));
     }
     pub(crate) fn update_snapshot<T: 'static, R>(
         &self,
+        domain: Domain,
         cx: &mut Context<T>,
         update: impl FnOnce(&mut AppSnapshot) -> R,
     ) -> R {
         self.runtime
-            .update(cx, |store, cx| store.mutate(update, cx))
+            .update(cx, |store, cx| store.mutate(domain, update, cx))
     }
     pub(crate) fn update_cloud<T: 'static, R>(
         &self,
@@ -91,12 +106,39 @@ impl ViewServices {
     pub(crate) fn sync_cloud_all<T: 'static>(&self, cx: &mut Context<T>) {
         self.cloud.update(cx, |store, cx| store.sync_all(cx));
     }
-    pub(crate) fn refresh_now<T: 'static>(&self, cx: &mut Context<T>) {
-        self.runtime.update(cx, |store, cx| store.refresh(cx));
+    pub(crate) fn refresh_now<T: 'static>(&self, domain: Domain, cx: &mut Context<T>) {
+        self.runtime.read(cx).refresh(domain);
     }
     pub(crate) fn show_toast<T: 'static>(&self, msg: impl Into<String>, cx: &mut Context<T>) {
         self.feedback
             .update(cx, |bus, cx| bus.toast(msg.into(), cx));
+    }
+    pub(crate) fn report_error<T: 'static>(
+        &self,
+        action: &str,
+        error: crate::application_api::AppError,
+        cx: &mut Context<T>,
+    ) {
+        use crate::application_api::AppError;
+        match error {
+            AppError::Cancelled => {}
+            AppError::NotLoggedIn => {
+                self.align_account(cx);
+                self.feedback.update(cx, |_, cx| cx.emit(Recovery::Login));
+                self.show_toast(error.to_string(), cx);
+            }
+            AppError::ServiceDisabled => {
+                self.refresh_now(Domain::Settings, cx);
+                self.feedback
+                    .update(cx, |_, cx| cx.emit(Recovery::InterconnectSettings));
+                self.show_toast(error.to_string(), cx);
+            }
+            AppError::DeviceOffline => {
+                self.refresh_now(Domain::Device, cx);
+                self.show_toast(error.to_string(), cx);
+            }
+            _ => self.show_toast(format!("{action}失败：{error}"), cx),
+        }
     }
     pub(crate) fn set_busy_message<T: 'static>(
         &self,
@@ -120,36 +162,21 @@ impl ViewServices {
         self.show_toast(message, cx);
     }
 
-    pub(crate) fn observe_runtime<T: 'static>(&self, cx: &mut Context<T>) {
-        cx.observe(&self.runtime, |_, _, cx| cx.notify()).detach();
+    pub(crate) fn observe_domains<T: 'static>(
+        &self,
+        domains: &'static [Domain],
+        cx: &mut Context<T>,
+    ) {
+        cx.subscribe(&self.runtime, move |_, _, domain, cx| {
+            if domains.contains(domain) {
+                cx.notify();
+            }
+        })
+        .detach();
     }
 }
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use super::*;
-
-    /// 使用独立临时数据目录，不发布进程 Runtime、不启动服务或访问登录凭据。
-    pub(crate) struct TestBackend {
-        pub(crate) client: DaemonClient,
-        directory: std::path::PathBuf,
-    }
-
-    impl TestBackend {
-        pub(crate) fn new() -> Self {
-            let directory =
-                std::env::temp_dir().join(format!("gpui-store-test-{}", uuid::Uuid::new_v4()));
-            let runtime = crate::runtime::Runtime::open(&directory).expect("打开测试 Runtime");
-            Self {
-                client: DaemonClient::new(runtime),
-                directory,
-            }
-        }
-    }
-
-    impl Drop for TestBackend {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.directory);
-        }
-    }
+    pub(crate) use crate::application_api::test_support::TestBackend;
 }

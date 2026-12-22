@@ -26,15 +26,14 @@ impl Runtime {
                         "Device name is required",
                     ));
                 };
-                if let Err(error) =
-                    crate::host::config::AppConfig::validate_device_name(device_name)
-                {
-                    return Some(service_api_failure("invalid_device_name", error.to_string()));
-                }
                 match self.set_device_name(device_name) {
                     Ok(()) => service_api_success(serde_json::json!({
                         "device_name": self.device_name(),
                     })),
+                    Err(error) if error.downcast_ref::<std::io::Error>()
+                        .is_some_and(|cause| cause.kind() == std::io::ErrorKind::InvalidInput) => {
+                        service_api_failure("invalid_device_name", error.to_string())
+                    }
                     Err(error) => {
                         self.set_last_error(format!("Save device name failed: {error}"));
                         self.daemon_failure(
@@ -260,7 +259,7 @@ impl Runtime {
                         "Autostart enabled state is required",
                     ));
                 };
-                match crate::host::autostart::set_enabled(enabled) {
+                match self.set_autostart_enabled(enabled) {
                     Ok(()) => service_api_success(serde_json::json!({ "enabled": enabled })),
                     Err(error) => {
                         self.set_last_error(format!("Save autostart setting failed: {error}"));
@@ -280,7 +279,7 @@ impl Runtime {
                 "logged_in": self.is_logged_in() == 1,
             })),
             "account.logout" => {
-                if self.logout() == 0 {
+                if self.logout_account().is_ok() {
                     service_api_success(serde_json::json!({"accepted": true}))
                 } else {
                     self.daemon_failure(

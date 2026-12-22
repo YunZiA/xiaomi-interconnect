@@ -4,8 +4,11 @@ WLAN 绑定失败曾让剪贴板公共发布入口提前返回，连带跳过可
 
 ```mermaid
 flowchart TD
-    GPUI[GPUI 工作台与托盘] --> Backend[类型化 Backend 和 Store]
-    Backend --> Runtime[Runtime 装配、生命周期与快照]
+    GPUI[GPUI 工作台] --> Store[按业务订阅的 Store]
+    Store --> API[Application API 与 AppClient]
+    Tray[托盘] --> API
+    Bootstrap[主实例启动入口] --> Runtime[Runtime 装配、生命周期与状态]
+    API --> Runtime
     Runtime --> Settings[Configuration 与 AccountState]
     Runtime --> Clipboard[ClipboardState]
     Runtime --> Services[PluginHost 与业务服务]
@@ -28,7 +31,7 @@ flowchart TD
 | 剪贴板收发 | 出站复用 `SessionBindings` 的历史和停止句柄，接收和监听由 `ClipboardState` 持有 | `ClipboardState` 持有出站发布者、入站交付账本、监视器和恢复规则；发布者按代次装配历史及回执 |
 | 本地历史 | 状态已分组，操作散落在 `Runtime` 和控制面 | `HistoryState` 管理 SQLite、内存历史、图片、保留策略及有界事件游标；`Runtime` 负责派发结果和通知 |
 | 连接和设备 | 应用兼容会话与原生 SDK 共存 | SDK 独占认证根线路和角色；`TransportState` 持有桌面启动意图、线程、专用路线及设备别名，`PluginHost` 持有业务注册及兼容邮箱 |
-| UI 与资源缓存 | UI 经进程级 Runtime 查找；应用注入资源缓存目录 | GUI 启动入口注入类型化客户端；托盘和剪贴板监视工作者使用弱引用，快照按实例读取图标、设备缓存和业务状态 |
+| UI 与资源缓存 | UI 经进程级 Runtime 查找 | 启动入口注入 `AppClient`，托盘和窗口共享运行时，订阅与资源缓存按实例隔离，见[模块 12](12_application_api.md) |
 
 发布提交区由 `StopToken` 序列化。文件读入和缩略图生成在进入提交区前完成，提交时复核代次和配置。配置先提交权威快照再更新 SDK 注册，关闭剪贴板时清空 A2 业务字节。旧代次结束时关闭事件端口，取消剪贴板 Stream 等待并清理尚未移交的接收文件。事件端口和命令队列各限 256 项，满载时拒绝新业务事件或命令。SDK 事件遗漏可通过认证快照恢复，历史游标则通过 `gap` 指示需要重新读取权威数据。
 

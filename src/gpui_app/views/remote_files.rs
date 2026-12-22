@@ -9,7 +9,7 @@ use gpui::{
 };
 
 use crate::gpui_app::assets::{file_type_icon, resolve_file_name_icon_opt};
-use crate::gpui_app::backend::format_bytes;
+use crate::application_api::format_bytes;
 use crate::gpui_app::components::reset_scroll;
 use crate::gpui_app::components::virtual_scroll_list;
 use crate::gpui_app::components::{
@@ -27,6 +27,8 @@ use gpui::{App, Entity, PathPromptOptions, Render, Window};
 use std::path::PathBuf;
 
 mod actions;
+mod name_editor;
+use name_editor::NameEdit;
 
 pub(crate) struct RemoteFilesView {
     services: ViewServices,
@@ -35,13 +37,13 @@ pub(crate) struct RemoteFilesView {
     request_generation: u64,
     remote_file_device_id: Option<String>,
     remote_file_current_path: String,
-    remote_file_category: Option<crate::gpui_app::backend::RemoteFileCategory>,
-    remote_file_states: Vec<crate::gpui_app::backend::RemoteDeviceFileState>,
-    remote_file_entries: Vec<crate::gpui_app::backend::RemoteFileEntry>,
+    remote_file_category: Option<crate::application_api::RemoteFileCategory>,
+    remote_file_states: Vec<crate::application_api::RemoteDeviceFileState>,
+    remote_file_entries: Arc<Vec<crate::application_api::RemoteFileEntry>>,
     remote_file_loading: bool,
-    remote_file_mkdir_open: bool,
+    name_edit: Option<NameEdit>,
     remote_file_device_menu_open: bool,
-    remote_file_mkdir_input: Entity<TextInput>,
+    name_input: Entity<TextInput>,
     remote_file_search_input: Entity<TextInput>,
 }
 
@@ -49,22 +51,15 @@ impl_page_services!(RemoteFilesView);
 
 impl RemoteFilesView {
     pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
-        let remote_file_mkdir_input =
-            cx.new(|cx| TextInput::new(cx, "文件夹名称…", false).with_tab_index(11));
+        let name_input =
+            cx.new(|cx| TextInput::new(cx, "输入名称…", false).with_tab_index(11));
         let remote_file_search_input =
             cx.new(|cx| TextInput::new(cx, "搜索文件…", false).with_tab_index(10));
         cx.subscribe(
-            &remote_file_mkdir_input,
+            &name_input,
             |this, _, event: &TextInputEvent, cx| {
                 if let TextInputEvent::Submitted(_) = event {
-                    let dev_id = this
-                        .remote_file_device_id
-                        .clone()
-                        .or_else(|| this.snapshot(cx).devices.first().map(|d| d.id.clone()))
-                        .unwrap_or_default();
-                    if !dev_id.is_empty() {
-                        this.submit_remote_mkdir(dev_id, cx);
-                    }
+                    this.submit_name(cx);
                 }
             },
         )
@@ -81,7 +76,9 @@ impl RemoteFilesView {
         let initial_rf_dev_id = services.snapshot(cx).devices.first().map(|d| d.id.clone());
 
         let account_generation = services.runtime.read(cx).account_generation();
-        cx.observe(&services.runtime, |this, runtime, cx| {
+        cx.subscribe(&services.runtime, |this, runtime, domain, cx| {
+            use crate::application_api::events::Domain;
+            if !matches!(domain, Domain::Account | Domain::Device | Domain::Settings) { return; }
             let generation = runtime.read(cx).account_generation();
             if generation != this.account_generation {
                 this.account_generation = generation;
@@ -91,14 +88,14 @@ impl RemoteFilesView {
                 this.remote_file_current_path = "/sdcard".into();
                 this.remote_file_category = None;
                 this.remote_file_states.clear();
-                this.remote_file_entries.clear();
+                this.remote_file_entries = Arc::default();
                 this.remote_file_loading = false;
-                this.remote_file_mkdir_open = false;
+                this.name_edit = None;
                 this.remote_file_device_menu_open = false;
                 this.confirm.clear();
                 this.remote_file_search_input
                     .update(cx, |i, cx| i.set_text_silent("", cx));
-                this.remote_file_mkdir_input
+                this.name_input
                     .update(cx, |i, cx| i.set_text_silent("", cx));
                 this.set_busy_message(None, cx);
             }
@@ -114,11 +111,11 @@ impl RemoteFilesView {
             remote_file_current_path: "/sdcard".to_string(),
             remote_file_category: None,
             remote_file_states: Vec::new(),
-            remote_file_entries: Vec::new(),
+            remote_file_entries: Arc::default(),
             remote_file_loading: false,
-            remote_file_mkdir_open: false,
+            name_edit: None,
             remote_file_device_menu_open: false,
-            remote_file_mkdir_input,
+            name_input,
             remote_file_search_input,
         }
     }
@@ -130,6 +127,7 @@ impl RemoteFilesView {
 
     /// 新的设备、目录、分类或搜索查询取代旧查询，迟到的结果不得覆盖当前列表。
     fn begin_request(&mut self, cx: &mut Context<Self>) -> u64 {
+        self.name_edit = None;
         self.request_generation = self.request_generation.wrapping_add(1);
         self.remote_file_loading = true;
         cx.notify();
@@ -148,7 +146,16 @@ impl RemoteFilesView {
 
     fn refresh_if_current(&mut self, device_id: String, cx: &mut Context<Self>) {
         if self.remote_file_device_id.as_deref() == Some(device_id.as_str()) {
-            self.refresh_remote_files(Some(device_id), cx);
+            self.reload_current_query(cx);
+        }
+    }
+
+    fn reload_current_query(&mut self, cx: &mut Context<Self>) {
+        let query = self.remote_file_search_input.read(cx).text();
+        if query.trim().is_empty() {
+            self.refresh_remote_files(self.remote_file_device_id.clone(), cx);
+        } else {
+            self.search_remote_files(query, cx);
         }
     }
 }
@@ -156,12 +163,14 @@ impl RemoteFilesView {
 impl WorkspacePage for RemoteFilesView {
     fn on_activate(&mut self, cx: &mut Context<Self>) {
         reset_scroll("remote-files-virtual-list");
-        self.refresh_remote_files(self.remote_file_device_id.clone(), cx);
+        self.reload_current_query(cx);
     }
     fn on_deactivate(&mut self, cx: &mut Context<Self>) {
         self.clear_confirmation(cx);
         self.close_popovers(cx);
-        self.remote_file_mkdir_open = false;
+        self.request_generation = self.request_generation.wrapping_add(1);
+        self.remote_file_loading = false;
+        self.name_edit = None;
     }
     fn has_open_popover(&self) -> bool {
         self.remote_file_device_menu_open
@@ -178,8 +187,7 @@ impl WorkspacePage for RemoteFilesView {
             self.close_popovers(cx);
             return true;
         }
-        if self.remote_file_mkdir_open {
-            self.remote_file_mkdir_open = false;
+        if self.name_edit.take().is_some() {
             cx.notify();
             return true;
         }
@@ -196,7 +204,7 @@ impl WorkspacePage for RemoteFilesView {
         true
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.refresh_remote_files(self.remote_file_device_id.clone(), cx);
+        self.reload_current_query(cx);
         self.show_toast("正在刷新远程文件目录…", cx);
     }
 }
@@ -214,8 +222,42 @@ impl Render for RemoteFilesView {
 #[cfg(test)]
 mod entity_tests {
     use super::*;
-    use crate::gpui_app::{backend::AppSnapshot, store::test_support::TestBackend};
+    use crate::application_api::AppSnapshot;
+    use crate::gpui_app::store::test_support::TestBackend;
     use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn directory_renderers_share_the_loaded_entries(cx: &mut TestAppContext) {
+        let backend = TestBackend::new();
+        let view = cx.new(|cx| {
+            let services =
+                ViewServices::with_snapshot(backend.client.clone(), AppSnapshot::default(), cx);
+            RemoteFilesView::new(services, cx)
+        });
+        view.update(cx, |view, cx| {
+            view.remote_file_entries = Arc::new((0..1000).map(|i| {
+                crate::application_api::RemoteFileEntry {
+                    name: format!("示例-{i}"),
+                    path: format!("/sdcard/示例-{i}"),
+                    parent_path: "/sdcard".into(),
+                    is_dir: true,
+                    size: 0,
+                    category: RemoteFileCategory::All,
+                    mirror_resource_url: None,
+                    local_cache_path: None,
+                }
+            }).collect());
+            let entries = Arc::downgrade(&view.remote_file_entries);
+            let palette = ThemePalette::resolve(Default::default(), gpui::WindowAppearance::Light);
+            let _first = view.render_remote_files_view(palette, 850., cx);
+            let _second = view.render_remote_files_view(palette, 1000., cx);
+            // 两帧尚未绘制时，虚拟行回调与页面共同持有同一份目录。
+            assert_eq!(entries.strong_count(), 3);
+            view.remote_file_entries = Arc::default();
+            assert_eq!(entries.upgrade().unwrap().len(), 1000);
+            assert!(view.remote_file_entries.is_empty());
+        });
+    }
 
     #[gpui::test]
     fn stale_directory_results_cannot_replace_new_search(cx: &mut TestAppContext) {
@@ -236,7 +278,7 @@ mod entity_tests {
     }
 }
 
-use crate::gpui_app::backend::RemoteFileCategory;
+use crate::application_api::RemoteFileCategory;
 
 /// 将手机路径（如 `/sdcard/DCIM/Camera`）拆分为可点击跳转的面包屑序列 `(显示名, 完整路径)`。
 fn build_remote_breadcrumbs(cur_path: &str) -> Vec<(String, String)> {
@@ -269,7 +311,7 @@ impl RemoteFilesView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mut pill_devices: Vec<(String, String)> = Vec::new();
-        for d in &self.snapshot(cx).devices {
+        for d in self.snapshot(cx).devices.iter() {
             if !d.id.is_empty() && !pill_devices.iter().any(|(id, _)| id == &d.id) {
                 pill_devices.push((d.id.clone(), d.name.clone()));
             }
@@ -291,7 +333,7 @@ impl RemoteFilesView {
             .or_else(|| {
                 self.remote_file_states
                     .iter()
-                    .find(|s| !s.peer_ip.is_empty())
+                    .find(|s| s.reachable)
                     .map(|s| s.device_id.clone())
             })
             .or_else(|| {
@@ -327,7 +369,7 @@ impl RemoteFilesView {
 
         let smb_ready = active_state
             .as_ref()
-            .is_some_and(|s| s.samba_info.is_some() || s.auth_status == "authorized");
+            .is_some_and(|s| s.mount_ready || s.auth_status == "authorized");
         let is_connecting = active_state
             .as_ref()
             .is_some_and(|s| s.auth_status == "connecting");
@@ -354,13 +396,14 @@ impl RemoteFilesView {
         let dev_id_for_connect = selected_dev_id.clone();
         let dev_id_for_mount = selected_dev_id.clone();
         let dev_id_for_upload = selected_dev_id.clone();
-        let dev_id_for_refresh = selected_dev_id.clone();
+        let show_parent = selected_cat.is_some() || !self.remote_file_search_input.read(cx).text().is_empty();
         let dev_id_for_up_bar = selected_dev_id.clone();
+        let creating = matches!(self.name_edit, Some(NameEdit::Create { .. }));
         let dev_id_for_mkdir = selected_dev_id.clone();
         let dev_id_for_drop = selected_dev_id.clone();
         let dev_id_for_crumbs = selected_dev_id.clone();
 
-        let entries_arc = Arc::new(self.remote_file_entries.clone());
+        let entries_arc = self.remote_file_entries.clone();
         let entry_count = entries_arc.len();
         let dev_id_for_rows = selected_dev_id.clone();
 
@@ -490,21 +533,24 @@ impl RemoteFilesView {
                                 ui_icon_button(
                                     "rf-circle-mkdir-btn",
                                     "icons/folder_plus.svg",
-                                    if self.remote_file_mkdir_open {
+                                    if creating {
                                         palette.accent
                                     } else {
                                         palette.text_secondary
                                     },
                                     palette,
                                 )
-                                .when(self.remote_file_mkdir_open, |b| b.bg(palette.accent_bg))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.remote_file_mkdir_open = !this.remote_file_mkdir_open;
-                                    if this.remote_file_mkdir_open {
-                                        let h = this.remote_file_mkdir_input.read(cx).focus_handle(cx);
-                                        window.focus(&h, cx);
+                                .when(creating, |b| b.bg(palette.accent_bg))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if creating {
+                                        this.name_edit = None;
+                                        cx.notify();
+                                    } else {
+                                        this.edit_name(NameEdit::Create {
+                                            device: dev_id_for_mkdir.clone(),
+                                            parent: this.remote_file_current_path.clone(),
+                                        }, window, cx);
                                     }
-                                    cx.notify();
                                 })),
                             )
                             .child(
@@ -519,10 +565,7 @@ impl RemoteFilesView {
                                     palette,
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.refresh_remote_files(
-                                        Some(dev_id_for_refresh.clone()),
-                                        cx,
-                                    );
+                                    this.reload_current_query(cx);
                                 })),
                             ),
                     ),
@@ -538,46 +581,8 @@ impl RemoteFilesView {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .when(self.remote_file_mkdir_open, |el| {
-                        el.child(
-                            ui_grouped_card(palette).py_2().child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .child(self.remote_file_mkdir_input.clone()),
-                                    )
-                                    .child(
-                                        ui_button(
-                                            "rf-mkdir-confirm-btn",
-                                            "创建",
-                                            ButtonVariant::Primary,
-                                            ButtonSize::Sm,
-                                            palette,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.submit_remote_mkdir(dev_id_for_mkdir.clone(), cx);
-                                        })),
-                                    )
-                                    .child(
-                                        ui_button(
-                                            "rf-mkdir-cancel-btn",
-                                            "取消",
-                                            ButtonVariant::Ghost,
-                                            ButtonSize::Sm,
-                                            palette,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.remote_file_mkdir_open = false;
-                                            cx.notify();
-                                        })),
-                                    ),
-                            ),
-                        )
+                    .when_some(self.name_edit.as_ref(), |el, edit| {
+                        el.child(self.name_editor(edit, palette, cx))
                     })
                     .child(
                         div()
@@ -742,7 +747,7 @@ impl RemoteFilesView {
                                             idx,
                                             entry,
                                             &dev_id_for_rows,
-                                            selected_cat.is_some(),
+                                            show_parent,
                                             outer_px,
                                             palette,
                                             cx,
@@ -795,7 +800,7 @@ impl RemoteFilesView {
     fn render_remote_file_row(
         &self,
         idx: usize,
-        entry: &crate::gpui_app::backend::RemoteFileEntry,
+        entry: &crate::application_api::RemoteFileEntry,
         selected_dev_id: &str,
         show_parent_path: bool,
         outer_px: gpui::Pixels,
@@ -806,6 +811,10 @@ impl RemoteFilesView {
         let entry_path_open = entry.path.clone();
         let entry_path_del = entry.path.clone();
         let entry_path_dl = entry.path.clone();
+        let rename = NameEdit::Rename {
+            device: selected_dev_id.to_string(),
+            source: entry.path.clone(),
+        };
         let entry_name = entry.name.clone();
         let dev_id_open = selected_dev_id.to_owned();
         let dev_id_dl = selected_dev_id.to_owned();
@@ -946,6 +955,21 @@ impl RemoteFilesView {
                                 )),
                             )
                         })
+                        .child(
+                            ui_button(
+                                ("rf-rename-entry-btn", idx),
+                                "重命名",
+                                ButtonVariant::Ghost,
+                                ButtonSize::Sm,
+                                palette,
+                            )
+                            .debug_selector(|| format!("rf-rename-{idx}"))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.edit_name(rename.clone(), window, cx);
+                            })),
+                        )
                         .child(if confirming {
                             ui_button(
                                 ("rf-del-entry-btn", idx),

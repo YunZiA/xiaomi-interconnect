@@ -7,7 +7,7 @@ use gpui::{
 };
 
 use crate::gpui_app::assets::device_model_image_sized;
-use crate::gpui_app::backend::{DaemonClient, MiShareTransferView};
+use crate::application_api::{events::Domain, SystemApi, MiShareTransferView};
 use crate::gpui_app::components::{
     ButtonSize, ButtonVariant, HEADER_HEIGHT_PX, WIN_CONTROLS_SAFE_RIGHT_PX, WindowDragExt,
     card_bg as comp_card_bg, ui_button, ui_button_label, ui_danger_pill, ui_empty_state_card,
@@ -34,7 +34,8 @@ impl MiShareView {
         let last_account_generation = services.runtime.read(cx).account_generation();
         let selected_mishare_device_id =
             services.snapshot(cx).devices.first().map(|d| d.id.clone());
-        cx.observe(&services.runtime, |this, runtime, cx| {
+        cx.subscribe(&services.runtime, |this, runtime, domain, cx| {
+            if !matches!(domain, Domain::Account | Domain::Transfer | Domain::Device | Domain::Settings) { return; }
             let gen = runtime.read(cx).account_generation();
             if gen != this.last_account_generation {
                 this.last_account_generation = gen;
@@ -119,28 +120,14 @@ impl MiShareView {
         );
         cx.notify();
         let client = self.client.clone();
-        let snapshot_client = client.clone();
         cx.spawn(async move |this, cx| {
-            let sent_res = cx
-                .background_executor()
-                .spawn(async move { client.send_mishare_files(&paths, target_effective.as_deref()) })
-                .await;
-            // 文件准备可能耗时很长，只在最终快照读取期间占有修订号租约。
-            let Ok(command) = this.update(cx, |this, cx| this.begin_snapshot_command(cx)) else { return; };
-            let snap = cx.background_executor()
-                .spawn(async move { snapshot_client.fetch_snapshot() })
-                .await;
+            let sent_res = client.transfer().send_files(target_effective, paths).await;
             let _ = this.update(cx, |this, cx| {
                 this.mishare_sending_target = None;
                 this.set_busy_message(None, cx);
-                this.replace_snapshot(&command, snap, cx);
                 match sent_res {
-                    Ok(count) if count > 0 => {
-                        this.show_toast(format!("已发起 {count} 个文件的隔空互传"), cx);
-                    }
-                    _ => {
-                        this.show_toast("互传启动失败，请确认目标设备已点亮屏幕并开启小米互传", cx);
-                    }
+                    Ok(batch) => this.show_toast(format!("已发起 {} 个文件的隔空互传", batch.ids.len()), cx),
+                    Err(error) => this.report_error("发起互传", error, cx),
                 }
                 cx.notify();
             });
@@ -154,7 +141,7 @@ impl WorkspacePage for MiShareView {
         cx.notify();
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.refresh_now(cx);
+        self.refresh_now(Domain::Transfer, cx);
         self.show_toast("正在刷新状态", cx);
     }
 }
@@ -185,7 +172,7 @@ impl MiShareView {
         let card_bg = comp_card_bg(palette);
         let drag_bg = palette.drag_over_bg;
         let snapshot = self.snapshot(cx);
-        let active_transfer = snapshot.transfers.iter().find(|t| !t.is_complete);
+        let active_transfer = snapshot.transfers.iter().find(|t| !t.is_complete && !t.failed);
         let header_dl_dir = PathBuf::from(&snapshot.mishare_save_dir);
         let compact = window_width < 880.0;
         let outer_px = if compact { px(20.0) } else { px(28.0) };
@@ -232,7 +219,7 @@ impl MiShareView {
                                     palette,
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Err(err) = DaemonClient::open_local_path(&header_dl_dir) {
+                                    if let Err(err) = SystemApi::open_local_path(&header_dl_dir) {
                                         this.show_toast(format!("打开接收目录失败：{err}"), cx);
                                     }
                                 })),
@@ -252,19 +239,15 @@ impl MiShareView {
                                                 return;
                                             }
                                             let client = this.client.clone();
-                                            this.update_snapshot(cx, |snapshot| { snapshot.transfers.retain(|t| !t.is_complete); });
+                                            this.update_snapshot(Domain::Transfer, cx, |snapshot| {
+                                                snapshot.transfers.retain(|t| !t.is_complete && !t.failed);
+                                            });
                                             cx.notify();
-                                            let command = this.begin_snapshot_command(cx);
+                                            let command = this.begin_snapshot_command(Domain::Transfer, cx);
                                             cx.spawn(async move |this, cx| {
-                                                let (result, snap) = cx
-                                                    .background_executor()
-                                                    .spawn(async move {
-                                                        let result = client.clear_mishare_transfers();
-                                                        (result, client.fetch_snapshot())
-                                                    })
-                                                    .await;
+                                                let result = client.transfer().clear().await;
+                                                drop(command);
                                                 let _ = this.update(cx, |this, cx| {
-                                                    this.replace_snapshot(&command, snap, cx);
                                                     match result {
                                                         Ok(()) => this.show_toast("已清空互传记录", cx),
                                                         Err(err) => this.show_toast(format!("清空互传记录失败：{err}"), cx),
@@ -579,7 +562,7 @@ impl MiShareView {
                                                                     .items_center()
                                                                     .gap_3()
                                                                     .child(ui_file_icon_box(
-                                                                        tr.icon_path.clone(),
+                                                                        crate::gpui_app::assets::resolve_file_name_icon(&tr.file_name),
                                                                         palette,
                                                                     ))
                                                                     .child(
@@ -646,7 +629,7 @@ impl MiShareView {
                                                                             )
                                                                             .on_click(cx.listener(
                                                                                 move |this, _, _, cx| {
-                                                                                    if let Err(err) = DaemonClient::open_local_path(&open_file_path) {
+                                                                                    if let Err(err) = SystemApi::open_local_path(&open_file_path) {
                                                                                         this.show_toast(
                                                                                             format!("打开文件失败：{err}"),
                                                                                             cx,
@@ -665,7 +648,7 @@ impl MiShareView {
                                                                             )
                                                                             .on_click(cx.listener(
                                                                                 move |this, _, _, cx| {
-                                                                                    if let Err(err) = DaemonClient::open_local_path(&open_dir_path) {
+                                                                                    if let Err(err) = SystemApi::open_local_path(&open_dir_path) {
                                                                                         this.show_toast(
                                                                                             format!("打开目录失败：{err}"),
                                                                                             cx,
@@ -700,24 +683,18 @@ impl MiShareView {
                                                                                     let client = client.clone();
                                                                                     let transfer_id =
                                                                                         transfer_id.clone();
-                                                                                    this.update_snapshot(cx, |snapshot| { snapshot.transfers.retain(
+                                                                                    this.update_snapshot(Domain::Transfer, cx, |snapshot| { snapshot.transfers.retain(
                                                                                         |t| {
                                                                                             t.transfer_id
                                                                                                 != transfer_id
                                                                                         },
                                                                                     ); });
                                                                                     cx.notify();
-                                                                                    let command = this.begin_snapshot_command(cx);
+                                                                                    let command = this.begin_snapshot_command(Domain::Transfer, cx);
                                                                                     cx.spawn(async move |this, cx| {
-                                                                                        let (result, snap) = cx
-                                                                                            .background_executor()
-                                                                                            .spawn(async move {
-                                                                                                let result = client.cancel_mishare_transfer(&transfer_id);
-                                                                                                (result, client.fetch_snapshot())
-                                                                                            })
-                                                                                            .await;
+                                                                                        let result = client.transfer().cancel(transfer_id).await;
+                                                                                        drop(command);
                                                                                         let _ = this.update(cx, |this, cx| {
-                                                                                            this.replace_snapshot(&command, snap, cx);
                                                                                             match result {
                                                                                                 Ok(()) => this.show_toast("已取消互传任务", cx),
                                                                                                 Err(err) => this.show_toast(format!("取消互传任务失败：{err}"), cx),
@@ -745,24 +722,18 @@ impl MiShareView {
                                                                                     let client = client.clone();
                                                                                     let transfer_id =
                                                                                         transfer_id.clone();
-                                                                                    this.update_snapshot(cx, |snapshot| { snapshot.transfers.retain(
+                                                                                    this.update_snapshot(Domain::Transfer, cx, |snapshot| { snapshot.transfers.retain(
                                                                                         |t| {
                                                                                             t.transfer_id
                                                                                                 != transfer_id
                                                                                         },
                                                                                     ); });
                                                                                     cx.notify();
-                                                                                    let command = this.begin_snapshot_command(cx);
+                                                                                    let command = this.begin_snapshot_command(Domain::Transfer, cx);
                                                                                     cx.spawn(async move |this, cx| {
-                                                                                        let (result, snap) = cx
-                                                                                            .background_executor()
-                                                                                            .spawn(async move {
-                                                                                                let result = client.remove_mishare_transfer(&transfer_id);
-                                                                                                (result, client.fetch_snapshot())
-                                                                                            })
-                                                                                            .await;
+                                                                                        let result = client.transfer().remove(transfer_id).await;
+                                                                                        drop(command);
                                                                                         let _ = this.update(cx, |this, cx| {
-                                                                                            this.replace_snapshot(&command, snap, cx);
                                                                                             match result {
                                                                                                 Ok(()) => this.show_toast("已删除互传记录", cx),
                                                                                                 Err(err) => this.show_toast(format!("删除互传记录失败：{err}"), cx),

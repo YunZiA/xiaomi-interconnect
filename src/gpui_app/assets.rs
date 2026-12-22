@@ -3,9 +3,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 
-use gpui::{AssetSource, SharedString, Styled, StyledImage, img, px};
+use gpui::{AssetSource, SharedString};
+mod sized_image;
+use sized_image::{SizedImage, Transform};
 
-use super::backend::{ClipboardItemView, ContentKind, SyncDeviceView};
+use crate::application_api::{ClipboardItemView, ContentKind, DeviceInfo};
 
 /// 所有运行时内置图片均在编译期嵌入，路径相对于 `assets/images`，与传给 `img(...)` 的 `AssetSource` 路径一致。
 #[derive(rust_embed::Embed)]
@@ -141,29 +143,16 @@ pub(crate) fn resolve_clipboard_item_icon(item: &ClipboardItemView) -> SharedStr
 }
 
 pub(crate) fn device_model_image_sized(
-    dev: &SyncDeviceView,
+    dev: &DeviceInfo,
     width_dp: f32,
     height_dp: f32,
     scale_factor: f32,
-) -> gpui::Img {
-    if let Some(path) = &dev.image_path {
-        if path.is_file() {
-            let scale = if scale_factor.is_finite() && scale_factor >= 1.0 {
-                scale_factor
-            } else {
-                1.3333334
-            };
-            let canvas_w = (width_dp * scale).round().max(width_dp) as u32;
-            let canvas_h = (height_dp * scale).round().max(height_dp) as u32;
-            let exact_path =
-                crate::host::device_image_cache::ensure_exact_canvas_png(path, canvas_w, canvas_h);
-            return img(exact_path)
-                .w(px(width_dp))
-                .h(px(height_dp))
-                .flex_shrink_0()
-                .object_fit(gpui::ObjectFit::Fill);
-        }
-    }
+) -> impl gpui::IntoElement {
+    let scale = if scale_factor.is_finite() && scale_factor >= 1.0 {
+        scale_factor
+    } else {
+        1.3333334
+    };
     let kind = dev.device_type.to_ascii_lowercase();
     let fallback = if dev.is_tablet() {
         "device_tablet.svg"
@@ -172,27 +161,32 @@ pub(crate) fn device_model_image_sized(
     } else {
         "device_phone.svg"
     };
-    img(sidebar_icon(fallback))
-        .w(px(width_dp))
-        .h(px(height_dp))
-        .flex_shrink_0()
-        .object_fit(gpui::ObjectFit::Contain)
+    SizedImage {
+        source: dev.image_path.clone(),
+        transform: Transform::Device(
+            (width_dp * scale).round().max(width_dp) as u32,
+            (height_dp * scale).round().max(height_dp) as u32,
+        ),
+        fallback: sidebar_icon(fallback),
+        width_dp,
+        height_dp,
+    }
 }
 
-pub(crate) fn avatar_image_sized(path: &Path, size_dp: f32, scale_factor: f32) -> gpui::Img {
+pub(crate) fn avatar_image_sized(path: &Path, size_dp: f32, scale_factor: f32) -> impl gpui::IntoElement {
     let scale = if scale_factor.is_finite() && scale_factor >= 1.0 {
         scale_factor
     } else {
         2.0
     };
     let diameter_px = (size_dp * scale).round().max(size_dp) as u32;
-    let exact_circle_path =
-        crate::host::device_image_cache::ensure_circular_avatar_png(path, diameter_px);
-    img(exact_circle_path)
-        .w(px(size_dp))
-        .h(px(size_dp))
-        .flex_shrink_0()
-        .object_fit(gpui::ObjectFit::Fill)
+    SizedImage {
+        source: Some(path.to_path_buf()),
+        transform: Transform::Avatar(diameter_px),
+        fallback: app_icon(),
+        width_dp: size_dp,
+        height_dp: size_dp,
+    }
 }
 
 #[cfg(test)]

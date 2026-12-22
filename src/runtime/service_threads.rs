@@ -357,7 +357,7 @@ impl Runtime {
         }
         stop.request_stop();
         self.close_service_events(&events, local_events);
-        self.notify_ui_changed();
+        self.service_changed();
     }
 
     fn close_service_events(&self, events: &service_bus::ServiceEventSink, inbox: std::sync::mpsc::Receiver<XiaomiServiceMessage>) {
@@ -470,7 +470,7 @@ impl Runtime {
             }
             _ => {}
         }
-        self.notify_ui_changed();
+        self.changes.notify(super::Domain::Device);
     }
 
     fn sync_sdk_readiness(&self, snapshot: &interconnect_core::sdk::EngineSnapshot) {

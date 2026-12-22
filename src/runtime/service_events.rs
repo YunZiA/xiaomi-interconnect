@@ -111,7 +111,7 @@ impl Runtime {
             outcome.system == ClipboardSinkState::Applied && outcome.history != ClipboardSinkState::Failed) {
             *self.last_error.lock().unwrap() = None;
         }
-        self.notify_ui_changed();
+        self.changes.notify(super::Domain::Clipboard);
     }
     pub(super) fn handle_xiaomi_clipboard_event(
         self: &Arc<Self>,
@@ -401,7 +401,10 @@ impl Runtime {
 
     pub(super) fn handle_xiaomi_service_message(self: &Arc<Self>, stop: &interconnect_core::driver_api::StopToken, message: XiaomiServiceMessage) {
         match message {
-            XiaomiServiceMessage::Clipboard(event) => { self.handle_xiaomi_clipboard_event(stop, event); }
+            XiaomiServiceMessage::Clipboard(event) => {
+                self.handle_xiaomi_clipboard_event(stop, event);
+                return;
+            }
             XiaomiServiceMessage::Route(event) => {
                 if !event.ip.is_empty() && event.kcp_port > 0 && event.kcp_port <= u32::from(u16::MAX) {
                     if let Ok(guard) = self.transport.discovery.lock() {
@@ -466,7 +469,7 @@ impl Runtime {
                 ));
             }
         }
-        self.notify_ui_changed();
+        self.changes.notify(super::Domain::Device);
     }
 
 }

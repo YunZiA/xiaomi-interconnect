@@ -181,7 +181,7 @@ impl TileCache {
     /// 尝试登记后台加载任务。
     ///
     /// 返回 `true` 表示当前调用方获得了该瓦片的加载权；若已在下载或处于失败冷却期则返回 `false`。
-    pub(crate) fn begin_fetch(&self, key: TileKey) -> bool {
+    fn begin_fetch(&self, key: TileKey) -> bool {
         let now = Instant::now();
         // 请求去重是活跃任务租约，不能重置后让迟到的旧下载撤销新的请求。
         let Ok(mut guard) = crate::host::lock_policy::lock_required(&self.requests, "地图瓦片调度") else {
@@ -236,7 +236,7 @@ impl TileCache {
     }
 
     /// 在后台 Tokio 运行时拉取并处理单张瓦片，完成后返回磁盘文件路径。
-    pub(crate) async fn fetch_and_store(self: Arc<Self>, key: TileKey) -> Result<PathBuf> {
+    async fn fetch_and_store(self: Arc<Self>, key: TileKey) -> Result<PathBuf> {
         let res = self.fetch_and_store_inner(key).await;
         match &res {
             Ok(path) => self.finish_fetch_success(key, path.clone()),

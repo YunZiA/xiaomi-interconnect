@@ -164,7 +164,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             col = mix(col, icon_c, a_icon);
         }
 
-        // 左侧按钮 22：切换电脑与手机发声。
+        // 左侧按钮 22 切换主屏发声端或应用窗口的本地静音状态。
         let is_audio_on = u.is_audio_on != 0u;
         let c_spk = vec2<f32>(sx0 + 92.0 * s, cy);
         let rel_spk = (vec2<f32>(px, top_py) - c_spk) / s;

@@ -176,7 +176,7 @@ impl Runtime {
             self.file_transfer.set_inbound_enabled(false);
             return Err(error);
         }
-        self.notify_ui_changed();
+        self.service_changed();
         Ok(())
     }
 
@@ -195,7 +195,7 @@ impl Runtime {
         self.stop_xiaomi_inbound_service();
         self.file_transfer.set_inbound_enabled(false);
         self.transport.mishare_tcp_listener.lock().unwrap_or_else(|e| e.into_inner()).stop();
-        self.notify_ui_changed();
+        self.service_changed();
     }
 
 }

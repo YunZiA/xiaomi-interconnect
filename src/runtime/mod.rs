@@ -10,6 +10,7 @@ use self::history::clear_ephemeral_clipboard_content;
 use self::history::HistoryState;
 use self::sync::TransportState;
 use self::sync_lock::MutexExt;
+use crate::application_events::{Changes, Domain};
 use crate::continuity::identity::bootstrap::BootstrapPaths;
 use crate::continuity::identity::profile::LinuxDeviceProfile;
 use crate::continuity::identity::profile::HardwareDescriptor;
@@ -54,6 +55,7 @@ mod native_remote;
 mod native_activity;
 mod native_clipboard;
 mod ui_commands;
+pub(crate) use ui_commands::CommandError;
 pub(crate) mod sync;
 pub(crate) mod sync_lock;
 
@@ -103,9 +105,8 @@ pub(crate) struct Runtime {
     pub(crate) plugin_host: Arc<crate::runtime::plugins::PluginHost>,
     notification_icons: Arc<crate::host::app_icon_cache::AppIconCache>,
     device_images: Arc<crate::host::device_image_cache::DeviceImageCache>,
-    /// 远端响铃 30 秒自动停止定时器的代际序号；新响铃或主动停止时递增以自动失效旧定时器。
     closed: AtomicBool,
-    ui_changes: tokio::sync::watch::Sender<u64>,
+    pub(crate) changes: Arc<Changes>,
 }
 
 fn safe_error_chain(error: &anyhow::Error) -> String {
@@ -253,6 +254,23 @@ impl Runtime {
         let p2p_policy = engine.p2p_policy();
         let ble_roles = engine.ble_roles();
         plugin_host.invalidate_sessions();
+        let changes = Arc::new(Changes::default());
+        let progress = changes.clone();
+        file_transfer.observe_progress(move |id| match id {
+            Some(id) => progress.transfer(id),
+            None => progress.notify(Domain::Transfer),
+        });
+        let hotspot = changes.clone();
+        plugin_host.hotspot.observe_state(move || hotspot.notify(Domain::Hotspot));
+        let ring = changes.clone();
+        plugin_host.ringfind.impl_handle().observe_state(move || ring.notify(Domain::Ring));
+        let mirror = changes.clone();
+        plugin_host.cast.observe_state(move || mirror.notify(Domain::Mirror));
+        let icons = changes.clone();
+        let notification_icons = crate::host::app_icon_cache::AppIconCache::new(&config.data_dir, move || {
+            icons.notify(Domain::Notification);
+            icons.notify(Domain::Mirror);
+        });
         let runtime = Arc::new(Self {
             service_bus,
             p2p_client: Mutex::new(None),
@@ -260,7 +278,7 @@ impl Runtime {
             p2p_policy,
             engine: engine.clone(),
             plugin_host,
-            notification_icons: crate::host::app_icon_cache::AppIconCache::new(&config.data_dir),
+            notification_icons,
             device_images: crate::host::device_image_cache::DeviceImageCache::new(&config.data_dir),
             config: RuntimeStaticConfig::from(&config),
             settings: settings.clone(),
@@ -271,7 +289,7 @@ impl Runtime {
             mishare_send_lock: Mutex::new(()),
             last_error: Mutex::new(None),
             closed: AtomicBool::new(false),
-            ui_changes: tokio::sync::watch::channel(0).0,
+            changes,
             account: AccountState::new(&config, db.clone(), credential),
             history: HistoryState::new(db, config.data_dir.clone(), config.max_history, settings.clone()),
             clipboard: ClipboardState {
@@ -282,6 +300,7 @@ impl Runtime {
                 recent_xiaomi_events: Mutex::new(clipboard_delivery::ClipboardDeliveryBook::default()),
                 outbound: clipboard_publication::ClipboardPublisher::new(engine, settings),
                 tray_flash_requested: AtomicBool::new(false),
+                tray_flash_changed: tokio::sync::Notify::new(),
                 restore_state: Mutex::new(Default::default()),
                 screen_locked: AtomicBool::new(false),
                 pending_screen_lock_events: Mutex::new(VecDeque::new()),
@@ -316,16 +335,19 @@ impl Runtime {
 
     pub(crate) fn set_last_error(self: &Arc<Self>, error: impl Into<String>) {
         *crate::host::lock_policy::reset_cache(&self.last_error, "运行时诊断") = Some(error.into());
-        self.notify_ui_changed();
+        self.changes.notify(Domain::Device);
     }
 
-    /// 快照变更通知只携带修订号；消费者被唤醒后读取权威强类型快照，慢消费者自动合并事件。
-    pub(crate) fn subscribe_ui_changes(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.ui_changes.subscribe()
+    fn service_changed(&self) {
+        for domain in [Domain::Device, Domain::Mirror, Domain::Relay, Domain::Ring, Domain::Hotspot] {
+            self.changes.notify(domain);
+        }
     }
 
-    pub(crate) fn notify_ui_changed(&self) {
-        self.ui_changes.send_modify(|revision| *revision = revision.wrapping_add(1));
+    fn account_changed(&self) {
+        for domain in Domain::ALL {
+            self.changes.notify(domain);
+        }
     }
 
     pub(crate) fn device_name(&self) -> String {
@@ -351,6 +373,7 @@ impl Runtime {
             }
         }
         self.plugin_host.notify_trans.report_client_status(status);
+        self.changes.notify(Domain::Relay);
     }
 
 
@@ -387,13 +410,14 @@ impl Runtime {
                 }
             }
             self.engine.notify_host_changed()?;
-            self.notify_ui_changed();
+            self.changes.notify(Domain::Settings);
             Ok(())
         })
     }
 
     pub(crate) fn set_device_name(self: &Arc<Self>, device_name: &str) -> anyhow::Result<()> {
-        let device_name = AppConfig::validate_device_name(device_name)?;
+        let device_name = AppConfig::validate_device_name(device_name)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
         if self.device_name() == device_name {
             return Ok(());
         }
@@ -434,6 +458,7 @@ impl Runtime {
 
     pub(crate) fn set_tray_flash_enabled(&self, enabled: bool) -> anyhow::Result<()> {
         self.update_config(|config| config.tray_flash_enabled = enabled)?;
+        self.clipboard.tray_flash_changed.notify_one();
         Ok(())
     }
 
@@ -506,6 +531,7 @@ impl Runtime {
     ) -> anyhow::Result<()> {
         self.update_config(|config| config.notification_relay_enabled = enabled)?;
         self.sync_flow_switches_to_services();
+        self.changes.notify(Domain::Relay);
         if self.cross_device_flow_enabled() {
             self.refresh_ble_device_advertisement();
             self.request_ble_refresh();
@@ -517,6 +543,7 @@ impl Runtime {
     pub(crate) fn set_mirror_relay_enabled(self: &Arc<Self>, enabled: bool) -> anyhow::Result<()> {
         self.update_config(|config| config.mirror_relay_enabled = enabled)?;
         self.sync_flow_switches_to_services();
+        self.changes.notify(Domain::Mirror);
         if !enabled {
             self.stop_all_mirror_sessions();
         }
@@ -551,7 +578,7 @@ impl Runtime {
         self.stop_unified_service();
         self.stop_clipboard_monitor();
         let _ = self.cleanup_ephemeral_history();
-        self.notify_ui_changed();
+        self.service_changed();
     }
 }
 

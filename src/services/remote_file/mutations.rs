@@ -1,4 +1,4 @@
-//! 远程文件新建、删除、重命名、下载上传与写回。
+//! 远程文件新建、删除、下载上传与写回。
 
 use super::*;
 
@@ -106,57 +106,6 @@ impl RemoteFileService {
             if is_dir {
                 let prefix = format!("{norm}/");
                 tree.retain(|k, _| !k.starts_with(&prefix));
-            }
-        }
-        self.persist_index_snapshot(device_id);
-        Ok(())
-    }
-
-    /// 重命名或移动远程文件，收到成功结果后才修改本地索引。
-    pub fn rename_or_move_entry(
-        &self,
-        raw_device_id: &str,
-        src_path: &str,
-        dst_path: &str,
-    ) -> Result<()> {
-        let dev_id_owned = canonical_peer_key(raw_device_id);
-        let device_id = dev_id_owned.as_str();
-        let norm_src = Self::checked_remote_file_path(src_path)?;
-        let norm_dst = Self::checked_remote_file_path(dst_path)?;
-
-        let state_opt = self.devices.read().unwrap().get(device_id).cloned();
-        let mut moved = false;
-        if let Some(state) = &state_opt {
-            if let Some(mount_root) = &state.local_mount_path {
-                let l_src = Self::resolve_mount_target(mount_root, &norm_src);
-                let l_dst = Self::resolve_mount_target(mount_root, &norm_dst);
-                std::fs::rename(l_src, l_dst)?;
-                moved = true;
-            } else if let (Some(samba), false) = (&state.samba_info, state.peer_ip.is_empty()) {
-                let r_src = Self::relative_to_sdcard(&norm_src).replace('/', "\\");
-                let r_dst = Self::relative_to_sdcard(&norm_dst).replace('/', "\\");
-                Self::run_smbclient_cmd(
-                    &state.peer_ip,
-                    samba,
-                    &format!("rename \"{r_src}\" \"{r_dst}\""),
-                )?;
-                moved = true;
-            }
-        }
-        if !moved {
-            bail!("移动远程文件失败：当前仅同步了文件索引，手机端 SMB 文件服务尚未就绪，请点击右上角「连接」重试");
-        }
-
-        if let Some(tree) = self.indexed_files.write().unwrap().get_mut(device_id) {
-            if let Some(mut entry) = tree.remove(&norm_src) {
-                entry.name = Path::new(&norm_dst)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&entry.name)
-                    .to_string();
-                entry.parent_path = Self::parent_remote_path(&norm_dst);
-                entry.path = norm_dst.clone();
-                tree.insert(norm_dst, entry);
             }
         }
         self.persist_index_snapshot(device_id);
