@@ -27,13 +27,20 @@ jobs:
               libx11-dev libxfixes-dev libxrandr-dev libxtst-dev \
               libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev \
               libsecret-1-dev libsqlite3-dev libdbus-1-dev cmake clang pkg-config \
-              libgtk-3-dev libavahi-client-dev dpkg-dev ninja-build libfuse2 file
+              libgtk-3-dev libavahi-client-dev dpkg-dev ninja-build libfuse2 file ripgrep
           else
             echo "::warning::no passwordless sudo; assuming system deps already installed on self-hosted runner"
           fi
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Configure local PATH
+        run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Ensure ripgrep (rg)
+        # 自托管 runner 无免密 sudo 且缺少 rg 时，安装到持久化的 $CARGO_HOME/bin 供后续复用。
+        run: command -v rg || cargo install --locked ripgrep
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
@@ -59,6 +66,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Configure local toolchain PATH
+        # 让门禁的 cargo xwin check 与后续打包步骤统一可见 ~/.local/bin 下的 llvm 工具，并在缺失时提前失败。
+        run: |
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          for tool in llvm-lib lld-link llvm-rc; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "::error::自托管 runner 缺少交叉编译工具 ${tool}（请检查 ~/.local/bin 或 PATH）"
+              exit 1
+            fi
+          done
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -77,7 +96,6 @@ jobs:
 
       - name: Build Windows release zip (cargo-xwin cross)
         run: |
-          export PATH="$HOME/.local/bin:$PATH"
           chmod +x scripts/package_release_win.sh
           ./scripts/package_release_win.sh
 

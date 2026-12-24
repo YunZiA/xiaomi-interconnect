@@ -48,6 +48,8 @@ jobs:
           bash scripts/check_arch.sh
           python3 interconnect-sdk/scripts/check_dependencies.py --target x86_64-unknown-linux-gnu --app-manifest Cargo.toml
           python3 interconnect-sdk/scripts/check_dependencies.py --target x86_64-pc-windows-msvc --app-manifest Cargo.toml
+          python3 interconnect-sdk/scripts/check_dependencies.py --target aarch64-apple-darwin --app-manifest Cargo.toml
+          python3 interconnect-sdk/scripts/check_dependencies.py --target x86_64-apple-darwin --app-manifest Cargo.toml
       - name: 独立构建测试
         shell: bash
         run: bash interconnect-sdk/scripts/verify.sh
