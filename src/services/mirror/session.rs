@@ -11,6 +11,9 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
+use super::protocol::{
+    MIRROR_CAST_FULL_SERVICE_NAME, MIRROR_CAST_PACKAGE, MIRROR_CAST_SERVICE_ID,
+};
 use super::rtp_receiver::{AudioCodec, DemuxedMediaFrame, MpegTsDemuxer, RtpReceiver, VideoCodec};
 use super::rtsp_sink::{
     NegotiatedWfdParams, RtpTransportMode, RtspPhase, RtspStreamDeframer, RtspStreamFrame,
@@ -94,8 +97,6 @@ pub trait CastSink: Send + Sync {
 mod miplay_sink;
 mod operation;
 mod screens;
-mod standby;
-pub(crate) use standby::advertises_cast;
 pub(crate) use operation::MediaTicket;
 pub(crate) mod display_ready;
 mod rtp_reorder;
@@ -106,6 +107,15 @@ use operation::{CastOperation, OperationBook};
 use rtp_reorder::RtpReorderBuffer;
 use rtsp_receiver::run_rtsp_sink_loop;
 use video_window::VideoWindowProcess;
+
+/// 判断对端元数据是否宣告了 `com.xiaomi.mirror:cast` 投屏业务服务。
+pub(crate) fn advertises_cast(metadata: &interconnect_core::sdk::PeerMetadata) -> bool {
+    metadata.business_services.iter().any(|service| {
+        service.service_name == MIRROR_CAST_FULL_SERVICE_NAME
+            || (service.service_name == MIRROR_CAST_SERVICE_ID
+                && (service.package_name.is_empty() || service.package_name == MIRROR_CAST_PACKAGE))
+    })
+}
 
 /// 投屏会话的实时状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,7 +133,6 @@ pub struct CastSession {
     sink: RwLock<Option<Arc<dyn CastSink>>>,
     miplay_sink: RwLock<Option<Arc<MiPlayCastSink>>>,
     operations: Mutex<OperationBook>,
-    pub(crate) standby: standby::RelayStandby,
 }
 
 impl Default for CastSession {
@@ -138,7 +147,6 @@ impl CastSession {
             sink: RwLock::new(None),
             miplay_sink: RwLock::new(None),
             operations: Mutex::new(OperationBook::default()),
-            standby: standby::RelayStandby::default(),
         }
     }
 
@@ -177,6 +185,30 @@ impl CastSession {
             }
         }
         operation.token.clone()
+    }
+
+    /// 复用目标设备上仍在运行的操作（避免打断已有主屏或应用小窗）；
+    /// 仅在无活跃操作或此前已停止时开启新操作并恢复准入，返回 `(token, created_new)`。
+    pub(crate) fn ensure_operation(
+        &self,
+        targets: &[&str],
+        parent: &interconnect_core::driver_api::StopToken,
+    ) -> (Arc<interconnect_core::driver_api::StopToken>, bool) {
+        {
+            let mut operations = self.operations.lock().unwrap();
+            let existing = targets
+                .iter()
+                .filter(|t| !t.trim().is_empty())
+                .find_map(|t| operations.get(t).filter(|op| op.is_active()));
+            if let Some(op) = existing {
+                operations.admission_closed = false;
+                for target in targets {
+                    operations.bind(&op, target);
+                }
+                return (op.token.clone(), false);
+            }
+        }
+        (self.begin_operation(targets, parent), true)
     }
 
     pub(crate) fn operation_for(
@@ -426,7 +458,6 @@ impl CastSession {
 
     /// 上一运行代次已关闭，允许新认证通道发起投屏；旧操作令牌仍保持撤销。
     pub(crate) fn reset_for_service_generation(&self) {
-        self.standby.clear();
         let mut operations = self.operations.lock().unwrap();
         self.stop_matching_screens(&mut operations, |_, _| true);
         for operation in operations.aliases.values() {

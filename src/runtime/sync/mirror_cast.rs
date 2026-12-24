@@ -88,10 +88,14 @@ impl Runtime {
         let matched_device = if target.is_empty() {
             devices
                 .iter()
-                .find(|d| d.supports_automatic_session() && !d.kcp_socket_addresses().is_empty())
-                .or_else(|| devices.iter().find(|d| d.supports_automatic_session()))
+                .find(|d| d.capabilities().screen_mirror && !d.kcp_socket_addresses().is_empty())
+                .or_else(|| devices.iter().find(|d| d.capabilities().screen_mirror))
         } else {
             match super::resolve_visible_device(&devices, &target) {
+                Ok(Some(device)) if !device.capabilities().screen_mirror => {
+                    self.set_last_error("该设备不支持镜像投屏");
+                    return false;
+                }
                 Ok(device) => device,
                 Err(error) => {
                     self.set_last_error(format!("投屏目标无效：{error}"));
@@ -199,8 +203,8 @@ impl Runtime {
             }
         }
 
-        let (Some(addr), Some(adapter)) = (
-            self.admitted_ble_route_address(&dev_id_upper),
+        let (Some(endpoint), Some(adapter)) = (
+            self.admitted_ble_route_endpoint(&dev_id_upper),
             self.ble_central(),
         ) else {
             if let Some(err) = lan_err {
@@ -220,14 +224,14 @@ impl Runtime {
                 self.account_session_generation() == account_generation
                     && !stop.is_stopped()
                     && self.effective_mirror_relay_enabled()
-                    && self.admitted_ble_route_address(&dev_id_upper) == Some(addr)
+                    && self.is_ble_endpoint_admitted(&dev_id_upper, &endpoint)
             };
             let (negotiated, ble_handoff) = crate::host::async_rt::block_on_borrowed(async {
                 tokio::select! {
                     biased;
                     _ = stop.cancelled() => Err(interconnect_core::driver_api::StopRequested.into()),
                     result = MirrorGattSession::negotiate_mirror_p2p_over_gatt(
-                        adapter.clone(), addr, self.local_ble_short_id(), &local_dev_name,
+                        adapter.clone(), endpoint.clone(), self.local_ble_short_id(), &local_dev_name,
                         d2d_keys.clone(), peer_key_index, local_cred.clone(), identity.clone(),
                         local_device_info.clone(), lan_policy, &can_connect, &self.p2p_policy,
                     ) => result,

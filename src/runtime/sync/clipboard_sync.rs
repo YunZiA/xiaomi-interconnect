@@ -12,7 +12,7 @@ use std::sync::Arc;
 mod tests;
 
 impl Runtime {
-    fn clipboard_publication_allowed(&self, identity_revision: u64) -> bool {
+    pub(super) fn clipboard_publication_allowed(&self, identity_revision: u64) -> bool {
         use interconnect_core::sdk::host_adapter::HostAdapter;
         !self.is_closed()
             && self.transport.service_requested.load(std::sync::atomic::Ordering::Acquire)
@@ -42,7 +42,9 @@ impl Runtime {
             return Err(-1);
         }
         let result = self.clipboard.outbound.text(text, |revision| self.clipboard_publication_allowed(revision));
-        if self.finish_clipboard_publication(result) {
+        let primary_ok = self.finish_clipboard_publication(result);
+        let ble_dispatched = self.dispatch_ble_only_clipboard_text(text);
+        if primary_ok || ble_dispatched {
             *self.last_error.lock().unwrap() = None;
             self.changes.notify(crate::application_events::Domain::Device);
             return Ok(());

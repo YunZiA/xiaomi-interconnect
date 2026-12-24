@@ -34,7 +34,7 @@ pub(super) enum AdvertisementIdentity {
 
 #[derive(Clone)]
 pub(super) struct AdvertisedPull {
-    pub(super) target_addr: interconnect_core::driver_api::BleAddress,
+    pub(super) target_endpoint: interconnect_core::driver_api::BleEndpoint,
     pub(super) device_id: String,
     pub(super) device_name: String,
     pub(super) source_name: String,
@@ -206,12 +206,82 @@ pub(super) enum PollWake {
     Advertisement,
 }
 
-/// 无序号数据无法识别同文再次复制，只能把连续相同结果视作同一观察。
-pub(super) fn remember_unsequenced_text(last: &mut HashMap<String, String>, device_id: &str, text: &str) -> bool {
+/// 记录设备最近一次轮询或投递的剪贴板内容及可选序列号。
+/// 同一 `(sequence_id, text)` 不重复投递；当用户再次复制相同文本并产生新 `sequence_id` 时允许投递。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PolledClipboardRecord {
+    pub(super) sequence_id: Option<i32>,
+    pub(super) text: String,
+}
+
+/// 登记设备最新拉取到的剪贴板文本及可选序列号，返回本次是否应向业务层投递。
+pub(super) fn remember_polled_clipboard(
+    last: &mut HashMap<String, PolledClipboardRecord>,
+    device_id: &str,
+    sequence_id: Option<i32>,
+    text: &str,
+) -> bool {
     let key = device_id.to_ascii_uppercase();
-    if last.get(&key).is_some_and(|previous| previous == text) {
-        return false;
+    if let Some(prev) = last.get_mut(&key) {
+        if prev.text == text {
+            // 进程启动时从历史加载的记录无序列号；首次轮询命中同文时原地绑定其序列号，不重放旧记录。
+            if prev.sequence_id.is_none() && sequence_id.is_some() {
+                prev.sequence_id = sequence_id;
+                return false;
+            }
+            if sequence_id.is_none() || prev.sequence_id == sequence_id {
+                return false;
+            }
+            prev.sequence_id = sequence_id;
+            return true;
+        }
+        prev.sequence_id = sequence_id;
+        prev.text = text.to_owned();
+        return true;
     }
-    last.insert(key, text.to_owned());
+    last.insert(
+        key,
+        PolledClipboardRecord {
+            sequence_id,
+            text: text.to_owned(),
+        },
+    );
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remember_polled_clipboard_dedups_same_seq_binds_startup_and_delivers_recopy() {
+        let mut last = HashMap::new();
+        // 1. 首次拉取应投递；同序列号同文再次轮询应去重。
+        assert!(remember_polled_clipboard(&mut last, "aabbccdd", Some(86), "hello"));
+        assert!(!remember_polled_clipboard(&mut last, "AABBCCDD", Some(86), "hello"));
+        // 2. 用户再次复制相同文本产生新序列号：应正常投递。
+        assert!(remember_polled_clipboard(&mut last, "aabbccdd", Some(87), "hello"));
+        assert!(!remember_polled_clipboard(&mut last, "aabbccdd", Some(87), "hello"));
+        // 3. 新文本应正常投递。
+        assert!(remember_polled_clipboard(&mut last, "aabbccdd", Some(88), "world"));
+
+        // 4. 启动历史（无序列号）在首次轮询命中同文时仅绑定序列号，不重放；后续新序列号同文则投递。
+        let mut startup = HashMap::new();
+        startup.insert(
+            "11223344".to_string(),
+            PolledClipboardRecord {
+                sequence_id: None,
+                text: "cached".to_string(),
+            },
+        );
+        assert!(!remember_polled_clipboard(&mut startup, "11223344", Some(40), "cached"));
+        assert_eq!(startup.get("11223344").unwrap().sequence_id, Some(40));
+        assert!(remember_polled_clipboard(&mut startup, "11223344", Some(41), "cached"));
+
+        // 5. 均无序列号时退化为内容去重。
+        let mut unsequenced = HashMap::new();
+        assert!(remember_polled_clipboard(&mut unsequenced, "55667788", None, "alpha"));
+        assert!(!remember_polled_clipboard(&mut unsequenced, "55667788", None, "alpha"));
+        assert!(remember_polled_clipboard(&mut unsequenced, "55667788", None, "beta"));
+    }
 }

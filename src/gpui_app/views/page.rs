@@ -9,6 +9,7 @@ use gpui::{App, Context, FocusHandle, Render, Window};
 pub(crate) enum PageEvent {
     Navigate(SidebarNavItem),
     OpenDeviceDetail(String),
+    OpenDeviceInfo,
     OpenItemDetail(ClipboardItemView),
     CopyClipboard(ClipboardItemView),
     ToggleClipboardFavorite(i64),

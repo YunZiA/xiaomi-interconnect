@@ -290,7 +290,7 @@ impl MirrorCastPeerSession {
                 .screens
                 .values()
                 .all(|s| s.uses_window_auth || self.auth_by_session.contains_key(&s.session_id));
-        let late = self.unkeyed_display_session().is_some() && !self.relays.waiting();
+        let late = self.unkeyed_display_session().is_some() && !self.relays.has_pending_prepare();
         if matches!(self.pending_channel_auth, PendingChannelAuth::Consumed) && (preparing || late)
         {
             self.pending_channel_auth = PendingChannelAuth::Empty;
@@ -311,7 +311,7 @@ impl MirrorCastPeerSession {
             }
             PendingChannelAuth::Ambiguous | PendingChannelAuth::Consumed => return Ok(false),
         }
-        if !preparing && !late && (!self.screens.is_empty() || self.relays.waiting()) {
+        if !preparing && !late && (!self.screens.is_empty() || self.relays.has_pending_prepare()) {
             return Ok(false);
         }
 
@@ -331,7 +331,7 @@ impl MirrorCastPeerSession {
             exchange: Some((offer, receipt)),
         };
         if self.relays.explicit_windows && self.used_offers.len() == 1
-            && self.screens.is_empty() && !self.relays.waiting()
+            && self.screens.is_empty() && !self.relays.has_pending_prepare()
         {
             self.relays.window_auth = Some(auth.clone());
         }
@@ -413,7 +413,7 @@ impl MirrorCastPeerSession {
         }
         if self.signaling_lease.is_none()
             || (!relay
-                && (self.relays.waiting()
+                && (self.relays.has_pending_prepare()
                     || self
                         .screens
                         .values()

@@ -100,7 +100,7 @@ impl Runtime {
                         serde_json::json!({ "ok": true, "duplicate": true }),
                     ));
                 };
-                self.present_phone_notification(peer_id, &msg);
+                self.present_phone_notification(&msg);
                 service_api_success(serde_json::json!({ "ok": true, "item": item }))
             }
             "notify_trans.status.report" => {
@@ -269,6 +269,13 @@ impl Runtime {
                     .get("device_id")
                     .and_then(serde_json::Value::as_str)
                     .filter(|s| !s.trim().is_empty());
+                if let Err(error) = self.require_target_capability(
+                    peer_id.unwrap_or(device_key),
+                    |caps| caps.screen_mirror,
+                    "该设备不支持镜像投屏",
+                ) {
+                    return Some(service_api_failure(error.code, error.message));
+                }
                 match self
                     .plugin_host
                     .cast
@@ -536,8 +543,21 @@ impl Runtime {
                     .get("device_id")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("default");
-                let delivered = self.stop_hotspot(device_id);
-                service_api_success(serde_json::json!({ "accepted": true, "delivered": delivered }))
+                super::command_response(
+                    self.stop_hotspot(device_id),
+                    |delivered| serde_json::json!({ "accepted": true, "delivered": delivered }),
+                )
+            }
+            "hotspot.connect_wifi" => {
+                let device_id = request
+                    .params
+                    .get("device_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("default");
+                super::command_response(
+                    self.connect_hotspot_wifi(device_id),
+                    |()| serde_json::json!({ "accepted": true }),
+                )
             }
             "hotspot.status" => {
                 let devices = self.plugin_host.hotspot.all_device_states();

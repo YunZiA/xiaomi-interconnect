@@ -31,11 +31,11 @@ impl SidebarNavItem {
     /// 本地互联使用可着色的矢量图标，云服务保留原应用图标。
     pub fn icon_path(self, selected: bool) -> &'static str {
         match self {
-            Self::FindDevice => "icons/nav_devices.svg",
+            Self::FindDevice => "icons/nav_devices_filled.svg",
             Self::Clipboard => "icons/nav_clipboard.svg",
             Self::MiShare => "icons/nav_transfer.svg",
-            Self::Notifications => "icons/nav_notifications.svg",
-            Self::RemoteFiles => "icons/nav_files.svg",
+            Self::Notifications => "icons/nav_notifications_filled.svg",
+            Self::RemoteFiles => "icons/nav_files_filled.svg",
             Self::CloudNotes => "sidebar/notes.png",
             Self::CloudTodos if selected => "sidebar/scheduled_active.png",
             Self::CloudTodos => "sidebar/scheduled.png",
@@ -76,6 +76,7 @@ pub(super) enum InlineSubpage {
 pub(super) enum EscapeLayer {
     Login,
     Control,
+    DeviceInfo,
     Page,
 }
 
@@ -83,6 +84,8 @@ pub(super) enum EscapeLayer {
 pub(super) struct WorkspaceRoute {
     pub(super) nav: SidebarNavItem,
     pub(super) detail: Option<InlineSubpage>,
+    /// 仅在设备详情存续期间有效，设置或登录覆盖时保留。
+    pub(super) device_info_open: bool,
     pub(super) control_open: bool,
     pub(super) login_open: bool,
 }
@@ -92,6 +95,7 @@ impl Default for WorkspaceRoute {
         Self {
             nav: SidebarNavItem::FindDevice,
             detail: None,
+            device_info_open: false,
             control_open: false,
             login_open: false,
         }
@@ -113,6 +117,8 @@ impl WorkspaceRoute {
             EscapeLayer::Login
         } else if self.control_open {
             EscapeLayer::Control
+        } else if self.device_info_open {
+            EscapeLayer::DeviceInfo
         } else {
             EscapeLayer::Page
         }

@@ -46,6 +46,12 @@ impl Runtime {
         }
         let visible = self.current_visible_discovered_devices();
         let matched_dev = match crate::runtime::sync::select_mishare_target(&visible, target) {
+            Ok(Some(device)) if !device.capabilities().file_transfer => {
+                return Err(CommandError::new(
+                    "device_not_supported",
+                    "该设备不支持文件互传",
+                ));
+            }
             Ok(Some(device)) => Some(device.clone()),
             Ok(None) if target.trim().is_empty() => {
                 return Err(CommandError::new(
@@ -91,8 +97,8 @@ impl Runtime {
             .spawn(move || {
                 let _serial = owner.mishare_send_lock.lock().unwrap();
                 for (path_buf, meta) in tasks {
-                    let tid = meta.transfer_id;
-                    let fname = meta.file_name;
+                    let tid = meta.transfer_id.clone();
+                    let fname = meta.file_name.clone();
                     if ft.is_cancelled(&tid) {
                         continue;
                     }
@@ -103,7 +109,7 @@ impl Runtime {
                     let size_str = crate::services::file_transfer::engine::format_bytes_human(meta.file_size);
                     let size_with_hint = if is_ble_only { format!("{size_str} · 连接同一 Wi-Fi 更快") } else { size_str };
                     crate::host::notify::mishare_sending(&fname, &size_with_hint, (!display.is_empty()).then_some(display.as_str()), Some(&path_buf));
-                    match owner.send_mishare_to_device(&path_buf, &tid, &tgt) {
+                    match owner.send_mishare_to_device(&path_buf, &meta, &tgt) {
                 Ok((target_name, transport)) => {
                     if ft.is_cancelled(&tid) || owner.account_session_generation() != account_generation { continue; }
                     if !ft.get_progress(&tid).is_some_and(|p| p.phase == crate::services::file_transfer::engine::TransferPhase::Completed) {

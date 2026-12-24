@@ -52,6 +52,7 @@ mod cache;
 pub use cache::*;
 mod find;
 mod gallery;
+mod note_images;
 mod notes;
 mod request;
 mod snapshot;

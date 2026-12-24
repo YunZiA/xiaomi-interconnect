@@ -3,6 +3,10 @@
 
 #[cfg(all(test, debug_assertions))]
 mod device_tests;
+#[cfg(all(test, debug_assertions))]
+mod layout_tests;
+#[cfg(all(test, debug_assertions))]
+mod mishare_tests;
 mod route;
 mod window;
 
@@ -55,6 +59,8 @@ pub(crate) struct InterconnectWorkspace {
     last_window_logged_in: Option<bool>,
     window_rebuild_pending: bool,
     account_generation: u64,
+    /// 已播报过连接提示并触发云同步的 `(account_generation, account_user_id)`，用于单源幂等控制。
+    announced_account: Option<(u64, String)>,
     interconnect: Entity<InterconnectView>,
     clipboard: Entity<ClipboardView>,
     mishare: Entity<MiShareView>,
@@ -98,6 +104,12 @@ impl InterconnectWorkspace {
             .into_iter()
             .find(|family| fonts.iter().any(|name| name == family));
         let account_generation = services.runtime.read(cx).account_generation();
+        let initial_snapshot = services.runtime.read(cx).snapshot();
+        let announced_account = if initial_snapshot.logged_in {
+            Some((account_generation, initial_snapshot.account_user_id.clone()))
+        } else {
+            None
+        };
         let interconnect = Self::new_page(cx, |cx| InterconnectView::new(services.clone(), cx));
         let clipboard = Self::new_page(cx, |cx| ClipboardView::new(services.clone(), cx));
         let mishare = Self::new_page(cx, |cx| MiShareView::new(services.clone(), cx));
@@ -115,6 +127,11 @@ impl InterconnectWorkspace {
             if generation != this.account_generation {
                 this.account_generation = generation;
                 this.reset_account_route(cx);
+            } else if *domain == Domain::Account {
+                this.sync_announced_account(cx);
+            }
+            if this.route.device_info_open && !this.has_detail_device(cx) {
+                this.route.device_info_open = false;
             }
             cx.notify();
         })
@@ -137,6 +154,7 @@ impl InterconnectWorkspace {
             last_window_logged_in: None,
             window_rebuild_pending: false,
             account_generation,
+            announced_account,
             interconnect,
             clipboard,
             mishare,
@@ -181,6 +199,12 @@ impl InterconnectWorkspace {
                 self.route.detail = Some(InlineSubpage::DeviceDetail);
                 cx.notify();
             }
+            PageEvent::OpenDeviceInfo => {
+                if self.has_detail_device(cx) {
+                    self.route.device_info_open = true;
+                    cx.notify();
+                }
+            }
             PageEvent::OpenItemDetail(item) => self.open_item_detail(item, cx),
             PageEvent::CopyClipboard(item) => self
                 .clipboard
@@ -210,6 +234,24 @@ impl InterconnectWorkspace {
         }
     }
 
+    /// 账号进入已登录态或换号时单源执行一次关闭登录页、连接提示与云同步；未登录时清空记录。
+    fn sync_announced_account(&mut self, cx: &mut Context<Self>) {
+        let generation = self.runtime.read(cx).account_generation();
+        let snapshot = self.snapshot(cx);
+        if !snapshot.logged_in {
+            self.announced_account = None;
+            return;
+        }
+        let key = (generation, snapshot.account_user_id.clone());
+        if self.announced_account.as_ref() == Some(&key) {
+            return;
+        }
+        self.announced_account = Some(key);
+        self.close_login_view(cx);
+        self.show_toast("小米账号已连接并开启同步", cx);
+        self.sync_cloud_all(cx);
+    }
+
     fn reset_account_route(&mut self, cx: &mut Context<Self>) {
         page_update!(self, self.route.nav, cx, on_deactivate);
         self.close_inline_detail(cx);
@@ -221,6 +263,7 @@ impl InterconnectWorkspace {
         } else {
             self.login.update(cx, |page, cx| page.on_activate(cx));
         }
+        self.sync_announced_account(cx);
     }
 
     pub(crate) fn sidebar_nav(&self) -> SidebarNavItem {
@@ -233,12 +276,12 @@ impl InterconnectWorkspace {
         self.route.control_open
     }
 
-    pub(crate) fn current_view_title(&self, cx: &App) -> String {
+    pub(crate) fn current_view_title(&self) -> String {
         if self.route.login_open {
             return "连接小米账号".into();
         }
         match self.route.detail {
-            Some(InlineSubpage::DeviceDetail) => self.interconnect.read(cx).detail_title(cx),
+            Some(InlineSubpage::DeviceDetail) => "设备详情".into(),
             Some(InlineSubpage::ItemDetail) => "记录详情".into(),
             None => self.route.nav.label().into(),
         }
@@ -261,10 +304,25 @@ impl InterconnectWorkspace {
         }
     }
 
+    fn has_detail_device(&self, cx: &App) -> bool {
+        self.route.detail == Some(InlineSubpage::DeviceDetail)
+            && self
+                .interconnect
+                .read(cx)
+                .detail_device(&self.snapshot(cx))
+                .is_some()
+    }
+
+    fn close_device_detail(&mut self, cx: &mut Context<Self>) {
+        self.route.device_info_open = false;
+        self.interconnect
+            .update(cx, |page, cx| page.close_detail(cx));
+    }
+
     fn open_item_detail(&mut self, item: ClipboardItemView, cx: &mut Context<Self>) {
         // 从设备详情进入记录时保留原查询，详情仍从同一份历史读取收藏和删除状态。
         if self.route.detail == Some(InlineSubpage::DeviceDetail) {
-            self.interconnect.update(cx, |page, cx| page.close_detail(cx));
+            self.close_device_detail(cx);
         } else {
             self.close_inline_detail(cx);
         }
@@ -276,9 +334,7 @@ impl InterconnectWorkspace {
 
     pub(crate) fn close_inline_detail(&mut self, cx: &mut Context<Self>) {
         match self.route.detail.take() {
-            Some(InlineSubpage::DeviceDetail) => self
-                .interconnect
-                .update(cx, |page, cx| page.close_detail(cx)),
+            Some(InlineSubpage::DeviceDetail) => self.close_device_detail(cx),
             Some(InlineSubpage::ItemDetail) => {
                 self.clipboard.update(cx, |page, cx| page.close_detail(cx))
             }
@@ -287,6 +343,11 @@ impl InterconnectWorkspace {
         if self.route.nav == SidebarNavItem::FindDevice {
             self.query_history(Domain::Clipboard, crate::application_api::HistoryQuery::Hidden, cx);
         }
+        cx.notify();
+    }
+
+    fn close_device_info(&mut self, cx: &mut Context<Self>) {
+        self.route.device_info_open = false;
         cx.notify();
     }
 
@@ -300,6 +361,16 @@ impl InterconnectWorkspace {
         self.route.login_open = false;
         self.login.update(cx, |page, cx| page.on_deactivate(cx));
         cx.notify();
+    }
+
+    /// 主窗口隐藏或关闭时通知登录页中止在途扫码轮询。
+    pub(crate) fn on_window_hidden(&mut self, cx: &mut Context<Self>) {
+        self.login.update(cx, |page, cx| page.on_window_hidden(cx));
+    }
+
+    /// 主窗口重新显示或重建后通知登录页按需恢复扫码轮询。
+    pub(crate) fn on_window_shown(&mut self, cx: &mut Context<Self>) {
+        self.login.update(cx, |page, cx| page.on_window_shown(cx));
     }
 
     pub(crate) fn open_control_modal(&mut self, tab: ControlTab, cx: &mut Context<Self>) {
@@ -369,6 +440,21 @@ impl InterconnectWorkspace {
         self.navigate(SidebarNavItem::RemoteFiles, cx);
         self.remote_files
             .update(cx, |page, cx| page.open_for_device(device_id, cx));
+    }
+
+    /// 接收外部传入的待发送文件路径：未登录时给出提示，已登录时切换至互传页并暂存待发文件。
+    pub(crate) fn open_mishare_send(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.snapshot(cx).logged_in {
+            self.show_toast("请先登录小米账号后再使用小米互传发送", cx);
+            return;
+        }
+        self.navigate(SidebarNavItem::MiShare, cx);
+        self.mishare
+            .update(cx, |page, cx| page.stage_external_send_files(paths, cx));
     }
 }
 
@@ -641,6 +727,154 @@ mod tests {
                 Some("BBBB2222"),
                 "账号切换后应清空旧目标设备并重新选择新账号设备"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn cold_start_logged_in_does_not_emit_spurious_account_toast(cx: &mut TestAppContext) {
+        let backend = TestBackend::new();
+        let (workspace, cx) = cx.add_window_view(|_, cx| {
+            let services = ViewServices::with_snapshot(
+                backend.client.clone(),
+                AppSnapshot {
+                    logged_in: true,
+                    account_user_id: "fixture-user-1".into(),
+                    ..Default::default()
+                },
+                cx,
+            );
+            InterconnectWorkspace::with_services(services, cx)
+        });
+        cx.run_until_parked();
+        let runtime = workspace.read_with(cx, |root, cx| {
+            assert_eq!(
+                root.announced_account,
+                Some((0, "fixture-user-1".to_owned()))
+            );
+            assert!(root.feedback.read(cx).message().is_none());
+            root.runtime.clone()
+        });
+
+        // 同代次的账号资料更新不应重复弹“已连接”提示。
+        runtime.update(cx, |rt, cx| {
+            rt.mutate(
+                Domain::Account,
+                |snap| snap.account_nickname = "示例昵称".into(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |root, cx| {
+            assert!(root.feedback.read(cx).message().is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn account_transition_announces_once_and_closes_login_even_on_duplicate_events(
+        cx: &mut TestAppContext,
+    ) {
+        let backend = TestBackend::new();
+        let (workspace, cx) = cx.add_window_view(|_, cx| {
+            let services = ViewServices::with_snapshot(
+                backend.client.clone(),
+                AppSnapshot {
+                    logged_in: false,
+                    ..Default::default()
+                },
+                cx,
+            );
+            let mut root = InterconnectWorkspace::with_services(services, cx);
+            root.route.login_open = true;
+            root
+        });
+        let (runtime, login) = workspace.read_with(cx, |root, _| {
+            assert!(root.announced_account.is_none());
+            assert!(root.route.login_open);
+            (root.runtime.clone(), root.login.clone())
+        });
+
+        // 首次登录成功事件到达：关闭登录页、记录已播报账号并触发一次提示/云同步。
+        runtime.update(cx, |rt, cx| {
+            rt.mutate(
+                Domain::Account,
+                |snap| {
+                    snap.logged_in = true;
+                    snap.account_user_id = "fixture-user-1".into();
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |root, cx| {
+            assert!(!root.route.login_open);
+            assert_eq!(
+                root.announced_account,
+                Some((1, "fixture-user-1".to_owned()))
+            );
+            assert!(root.feedback.read(cx).message().is_some());
+        });
+
+        // 等首次提示自动过期后，再收到同代次 Domain::Account 与 CloseLogin 不应重复触发提示。
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(2500));
+        cx.run_until_parked();
+        workspace.read_with(cx, |root, cx| {
+            assert!(root.feedback.read(cx).message().is_none());
+        });
+        runtime.update(cx, |rt, cx| {
+            rt.mutate(
+                Domain::Account,
+                |snap| snap.account_nickname = "资料已更新".into(),
+                cx,
+            );
+        });
+        login.update(cx, |_, cx| {
+            cx.emit(PageEvent::CloseLogin);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |root, cx| {
+            assert!(
+                root.feedback.read(cx).message().is_none(),
+                "同一账号代次的重复事件不应再次弹出连接提示"
+            );
+        });
+
+        // 退出登录后清空已播报状态，再次登录不同账号时应重新触发一次。
+        // 关闭后台执行器，避免退出后登录页激活扫码时触发真实网络请求。
+        backend.client.system().shutdown();
+        runtime.update(cx, |rt, cx| {
+            rt.mutate(
+                Domain::Account,
+                |snap| {
+                    snap.logged_in = false;
+                    snap.account_user_id.clear();
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |root, _| {
+            assert!(root.announced_account.is_none());
+        });
+
+        runtime.update(cx, |rt, cx| {
+            rt.mutate(
+                Domain::Account,
+                |snap| {
+                    snap.logged_in = true;
+                    snap.account_user_id = "fixture-user-2".into();
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |root, cx| {
+            assert!(!root.route.login_open);
+            assert_eq!(
+                root.announced_account,
+                Some((3, "fixture-user-2".to_owned()))
+            );
+            assert!(root.feedback.read(cx).message().is_some());
         });
     }
 }

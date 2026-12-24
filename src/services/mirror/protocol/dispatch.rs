@@ -250,22 +250,47 @@ impl MirrorCastChannelService {
                                 }
                             });
                             display_cfg.uses_window_auth = entry.uses_window_auth(
-                                cfg.screen_id, cfg.session_id, cfg.on_create_from,
+                                cfg.screen_id,
+                                cfg.session_id,
+                                cfg.on_create_from,
+                                &cfg.app_id,
                             );
                             if !entry.accept_display(cfg.screen_id, cfg.session_id, signaling_lease, display_cfg.uses_window_auth)
                             {
                                 return Ok(replies);
                             }
                             // 查找鉴权参数和提交显示配置必须在同一次写锁内完成，不能覆盖并发到达的密钥事件。
-                            let relay = !entry
+                            let is_new_display = !entry
                                 .screens
                                 .get(&cfg.screen_id)
-                                .is_some_and(|s| s.session_id == cfg.session_id)
-                                && entry.relays.created(
-                                    cfg.screen_id,
-                                    cfg.session_id,
-                                    cfg.on_create_from,
-                                );
+                                .is_some_and(|s| s.session_id == cfg.session_id);
+                            let relay = if display_cfg.uses_window_auth {
+                                if is_new_display {
+                                    let _ = entry
+                                        .relays
+                                        .consume_pending_app_window(cfg.on_create_from, &cfg.app_id);
+                                    let _ = entry.relays.created(
+                                        cfg.screen_id,
+                                        cfg.session_id,
+                                        cfg.on_create_from,
+                                    );
+                                }
+                                // 首次窗口命中通道级 window_auth 时，仅将 Pending 标记为 Consumed，
+                                // 不取消其排队公钥应答（该应答由 window_auth 持有）。
+                                if matches!(entry.pending_channel_auth, PendingChannelAuth::Pending(_)) {
+                                    entry.pending_channel_auth = PendingChannelAuth::Consumed;
+                                }
+                                false
+                            } else {
+                                is_new_display
+                                    && (entry.relays.created(
+                                        cfg.screen_id,
+                                        cfg.session_id,
+                                        cfg.on_create_from,
+                                    ) || entry
+                                        .relays
+                                        .consume_pending_app_window(cfg.on_create_from, &cfg.app_id))
+                            };
                             display_cfg.miplay_auth_params = if display_cfg.uses_window_auth {
                                 entry.auth_for_display(&display_cfg)
                             } else {
@@ -424,14 +449,16 @@ impl MirrorCastChannelService {
                     | screen_config::OPEN_ERROR_APP_UNINSTALL
                     | screen_config::SUPPORT_SCREEN_MAX_WARNING => {
                         if let Some(entry) = self.sessions.write().unwrap().get_mut(peer_id) {
-                            if entry.signaling_lease_key() == signaling_lease
-                                && entry.relays.cancel(cfg.session_id)
-                            {
-                                entry.discard_unassigned_auth();
+                            if entry.signaling_lease_key() == signaling_lease {
+                                if entry.relays.cancel(cfg.session_id) {
+                                    entry.discard_unassigned_auth();
+                                }
+                                let _ = entry.relays.cancel_app_window(&cfg.app_id);
                             }
                         }
                         info!(
                             session_id = cfg.session_id,
+                            app_id = %cfg.app_id,
                             configuration = cfg.configuration,
                             "手机未新建应用屏幕"
                         );
@@ -468,8 +495,16 @@ impl MirrorCastChannelService {
                             ..Default::default()
                         }
                     });
+                    let existing_app_id = entry
+                        .screens
+                        .get(&mp.screen_id)
+                        .map(|s| s.app_id.clone())
+                        .unwrap_or_default();
                     let uses_window_auth = entry.uses_window_auth(
-                        mp.screen_id, mp.session_id, create_screen_reason::NONE,
+                        mp.screen_id,
+                        mp.session_id,
+                        create_screen_reason::NONE,
+                        &existing_app_id,
                     );
                     if !entry.accept_display(mp.screen_id, mp.session_id, signaling_lease, uses_window_auth) {
                         return Ok(replies);
@@ -521,22 +556,7 @@ impl MirrorCastChannelService {
                 }
             }
             MirrorCastMessage::RecentApps(recent) => {
-                let parsed = recent.extract_recent_apps();
-                info!(
-                    peer = trace::anonymous(peer_id),
-                    count = parsed.len(),
-                    "com.xiaomi.mirror:cast ProtoRecentApps received"
-                );
-                let mut sessions = self.sessions.write().unwrap();
-                let entry =
-                    sessions
-                        .entry(peer_id.to_string())
-                        .or_insert_with(|| MirrorCastPeerSession {
-                            peer_id: peer_id.to_string(),
-                            peer_ip: self.peer_ip(peer_id),
-                            ..Default::default()
-                        });
-                entry.recent_apps = parsed;
+                let _ = self.apply_recent_apps_response(peer_id, &recent);
             }
             MirrorCastMessage::SimpleEvent(ev) => {
                 if ev.event == 16 {
@@ -733,6 +753,16 @@ impl MirrorCastChannelService {
                             .capabilities
                             .values()
                             .any(|v| v.split(';').any(|flag| flag == "app_drag_drop"));
+                        if entry.relays.explicit_windows
+                            && entry.relays.window_auth.is_none()
+                            && entry.used_offers.len() == 1
+                            && entry.screens.is_empty()
+                            && !entry.relays.has_pending_prepare()
+                        {
+                            if let PendingChannelAuth::Pending(auth) = &entry.pending_channel_auth {
+                                entry.relays.window_auth = Some(auth.clone());
+                            }
+                        }
                         info!(
                             ?signaling_lease,
                             explicit_windows = entry.relays.explicit_windows,

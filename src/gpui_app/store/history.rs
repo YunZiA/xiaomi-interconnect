@@ -67,11 +67,16 @@ impl RuntimeStore {
             _ => 0,
         };
         let after = state.append_after.filter(|_| unchanged);
-        let limit = match state.query {
+        let page_size = match state.query {
             HistoryQuery::Hidden => 0,
-            HistoryQuery::Device { .. } => 5,
-            _ if after.is_some() => HISTORY_PAGE_SIZE,
-            _ => loaded.max(HISTORY_PAGE_SIZE),
+            HistoryQuery::Device { .. } => 8,
+            _ => HISTORY_PAGE_SIZE,
+        };
+        // 收藏、同步等变化会使游标失效，重读时保留已滚动到的范围。
+        let limit = if after.is_none() && page_size > 0 {
+            loaded.max(page_size)
+        } else {
+            page_size
         };
         HistoryRead {
             query: state.query.clone(),
@@ -196,7 +201,7 @@ mod tests {
             cx.run_until_parked();
             owner.read_with(cx, |services, cx| {
                 let snapshot = services.snapshot(cx);
-                assert_eq!(snapshot.history.len(), 5);
+                assert_eq!(snapshot.history.len(), 8);
                 assert!(snapshot.history_more);
                 assert_eq!(snapshot.history[0].content, "sample-010");
             });

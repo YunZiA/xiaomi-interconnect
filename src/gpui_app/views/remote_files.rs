@@ -1,34 +1,34 @@
-//! 远程手机文件管理视图（紧凑顶栏、分段分类筛选、虚拟化目录列表与拖拽上传）。
+//! 远程手机文件管理视图（设备选择、分段分类筛选、虚拟化目录列表与拖拽上传）。
 
-use crate::gpui_app::components::tokens::{FONT_CAPTION, FONT_CAPTION_COMPACT, FONT_MD, RADIUS_CARD_LG};
 use std::sync::Arc;
 
 use gpui::{
-    Context, ExternalPaths, Focusable, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, deferred, div, img, prelude::*, px, svg,
+    div, prelude::*, px, svg, Context, ExternalPaths, Focusable, InteractiveElement, IntoElement,
+    ParentElement, StatefulInteractiveElement, Styled,
 };
 
-use crate::gpui_app::assets::{file_type_icon, resolve_file_name_icon_opt};
-use crate::application_api::format_bytes;
-use crate::gpui_app::components::reset_scroll;
-use crate::gpui_app::components::virtual_scroll_list;
+use crate::application_api::{DeviceInfo, RemoteFileCategory};
 use crate::gpui_app::components::{
-    ButtonSize, ButtonVariant, HEADER_HEIGHT_PX, SegmentedOption, SegmentedSize,
-    WIN_CONTROLS_SAFE_RIGHT_PX, WindowDragExt, render_popover_menu_row, ui_button,
-    ui_empty_state_card, ui_grouped_card, ui_icon_button, ui_popover_backdrop,
-    ui_popover_surface, ui_segmented_control, ui_search_box, SearchBoxSize, ui_scope_button,
+    reset_scroll, ui_button, ui_icon_button, ui_segmented_control, virtual_scroll_list_parts,
+    ButtonSize, ButtonVariant, SegmentedOption, SegmentedSize, FONT_CAPTION,
 };
-use crate::gpui_app::store::Confirmable;
 use crate::gpui_app::store::{ConfirmGuard, ViewServices};
 use crate::gpui_app::text_input::{TextInput, TextInputEvent};
 use crate::gpui_app::theme::ThemePalette;
-use crate::gpui_app::views::page::{WorkspacePage, impl_page_services};
+use crate::gpui_app::views::page::{impl_page_services, WorkspacePage};
+use crate::gpui_app::views::page_layout::PageLayout;
+use crate::gpui_app::workspace::SidebarNavItem;
 use gpui::{App, Entity, PathPromptOptions, Render, Window};
 use std::path::PathBuf;
 
 mod actions;
 mod name_editor;
+mod row;
+mod toolbar;
+#[cfg(all(test, debug_assertions))]
+mod toolbar_tests;
 use name_editor::NameEdit;
+use toolbar::ToolbarMenu;
 
 pub(crate) struct RemoteFilesView {
     services: ViewServices,
@@ -37,32 +37,36 @@ pub(crate) struct RemoteFilesView {
     request_generation: u64,
     remote_file_device_id: Option<String>,
     remote_file_current_path: String,
-    remote_file_category: Option<crate::application_api::RemoteFileCategory>,
+    remote_file_category: Option<RemoteFileCategory>,
     remote_file_states: Vec<crate::application_api::RemoteDeviceFileState>,
     remote_file_entries: Arc<Vec<crate::application_api::RemoteFileEntry>>,
     remote_file_loading: bool,
     name_edit: Option<NameEdit>,
-    remote_file_device_menu_open: bool,
+    toolbar_menu: Option<ToolbarMenu>,
     name_input: Entity<TextInput>,
     remote_file_search_input: Entity<TextInput>,
 }
 
 impl_page_services!(RemoteFilesView);
 
+fn default_remote_file_device_id(devices: &[DeviceInfo]) -> Option<String> {
+    devices
+        .iter()
+        .find(|d| d.supports_remote_files() && !d.ip_addresses.is_empty())
+        .or_else(|| devices.iter().find(|d| d.supports_remote_files()))
+        .map(|d| d.id.clone())
+}
+
 impl RemoteFilesView {
     pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
-        let name_input =
-            cx.new(|cx| TextInput::new(cx, "输入名称…", false).with_tab_index(11));
+        let name_input = cx.new(|cx| TextInput::new(cx, "输入名称…", false).with_tab_index(11));
         let remote_file_search_input =
             cx.new(|cx| TextInput::new(cx, "搜索文件…", false).with_tab_index(10));
-        cx.subscribe(
-            &name_input,
-            |this, _, event: &TextInputEvent, cx| {
-                if let TextInputEvent::Submitted(_) = event {
-                    this.submit_name(cx);
-                }
-            },
-        )
+        cx.subscribe(&name_input, |this, _, event: &TextInputEvent, cx| {
+            if let TextInputEvent::Submitted(_) = event {
+                this.submit_name(cx);
+            }
+        })
         .detach();
         cx.subscribe(
             &remote_file_search_input,
@@ -73,25 +77,27 @@ impl RemoteFilesView {
             },
         )
         .detach();
-        let initial_rf_dev_id = services.snapshot(cx).devices.first().map(|d| d.id.clone());
+        let initial_rf_dev_id = default_remote_file_device_id(&services.snapshot(cx).devices);
 
         let account_generation = services.runtime.read(cx).account_generation();
         cx.subscribe(&services.runtime, |this, runtime, domain, cx| {
             use crate::application_api::events::Domain;
-            if !matches!(domain, Domain::Account | Domain::Device | Domain::Settings) { return; }
+            if !matches!(domain, Domain::Account | Domain::Device | Domain::Settings) {
+                return;
+            }
             let generation = runtime.read(cx).account_generation();
             if generation != this.account_generation {
                 this.account_generation = generation;
                 this.request_generation = this.request_generation.wrapping_add(1);
                 this.remote_file_device_id =
-                    this.snapshot(cx).devices.first().map(|d| d.id.clone());
+                    default_remote_file_device_id(&this.snapshot(cx).devices);
                 this.remote_file_current_path = "/sdcard".into();
                 this.remote_file_category = None;
                 this.remote_file_states.clear();
                 this.remote_file_entries = Arc::default();
                 this.remote_file_loading = false;
                 this.name_edit = None;
-                this.remote_file_device_menu_open = false;
+                this.toolbar_menu = None;
                 this.confirm.clear();
                 this.remote_file_search_input
                     .update(cx, |i, cx| i.set_text_silent("", cx));
@@ -114,7 +120,7 @@ impl RemoteFilesView {
             remote_file_entries: Arc::default(),
             remote_file_loading: false,
             name_edit: None,
-            remote_file_device_menu_open: false,
+            toolbar_menu: None,
             name_input,
             remote_file_search_input,
         }
@@ -173,11 +179,10 @@ impl WorkspacePage for RemoteFilesView {
         self.name_edit = None;
     }
     fn has_open_popover(&self) -> bool {
-        self.remote_file_device_menu_open
+        self.toolbar_menu.is_some()
     }
     fn close_popovers(&mut self, cx: &mut Context<Self>) {
-        if self.remote_file_device_menu_open {
-            self.remote_file_device_menu_open = false;
+        if self.toolbar_menu.take().is_some() {
             self.confirm.clear();
             cx.notify();
         }
@@ -200,10 +205,12 @@ impl WorkspacePage for RemoteFilesView {
         false
     }
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.close_popovers(cx);
         window.focus(&self.remote_file_search_input.read(cx).focus_handle(cx), cx);
         true
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.close_popovers(cx);
         self.reload_current_query(cx);
         self.show_toast("正在刷新远程文件目录…", cx);
     }
@@ -235,18 +242,20 @@ mod entity_tests {
             RemoteFilesView::new(services, cx)
         });
         view.update(cx, |view, cx| {
-            view.remote_file_entries = Arc::new((0..1000).map(|i| {
-                crate::application_api::RemoteFileEntry {
-                    name: format!("示例-{i}"),
-                    path: format!("/sdcard/示例-{i}"),
-                    parent_path: "/sdcard".into(),
-                    is_dir: true,
-                    size: 0,
-                    category: RemoteFileCategory::All,
-                    mirror_resource_url: None,
-                    local_cache_path: None,
-                }
-            }).collect());
+            view.remote_file_entries = Arc::new(
+                (0..1000)
+                    .map(|i| crate::application_api::RemoteFileEntry {
+                        name: format!("示例-{i}"),
+                        path: format!("/sdcard/示例-{i}"),
+                        parent_path: "/sdcard".into(),
+                        is_dir: true,
+                        size: 0,
+                        category: RemoteFileCategory::All,
+                        mirror_resource_url: None,
+                        local_cache_path: None,
+                    })
+                    .collect(),
+            );
             let entries = Arc::downgrade(&view.remote_file_entries);
             let palette = ThemePalette::resolve(Default::default(), gpui::WindowAppearance::Light);
             let _first = view.render_remote_files_view(palette, 850., cx);
@@ -278,8 +287,6 @@ mod entity_tests {
     }
 }
 
-use crate::application_api::RemoteFileCategory;
-
 /// 将手机路径（如 `/sdcard/DCIM/Camera`）拆分为可点击跳转的面包屑序列 `(显示名, 完整路径)`。
 fn build_remote_breadcrumbs(cur_path: &str) -> Vec<(String, String)> {
     let trimmed = cur_path.trim().trim_end_matches('/');
@@ -310,41 +317,60 @@ impl RemoteFilesView {
         window_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mut pill_devices: Vec<(String, String)> = Vec::new();
-        for d in self.snapshot(cx).devices.iter() {
-            if !d.id.is_empty() && !pill_devices.iter().any(|(id, _)| id == &d.id) {
-                pill_devices.push((d.id.clone(), d.name.clone()));
+        let mut device_options: Vec<(String, String)> = Vec::new();
+        for d in self
+            .snapshot(cx)
+            .devices
+            .iter()
+            .filter(|d| d.supports_remote_files())
+        {
+            if !d.id.is_empty()
+                && !device_options
+                    .iter()
+                    .any(|(id, _)| id.eq_ignore_ascii_case(&d.id))
+            {
+                device_options.push((d.id.clone(), d.name.clone()));
             }
         }
         for s in &self.remote_file_states {
-            if !s.device_id.is_empty() && !pill_devices.iter().any(|(id, _)| id == &s.device_id) {
+            if !s.device_id.is_empty()
+                && !device_options
+                    .iter()
+                    .any(|(id, _)| id.eq_ignore_ascii_case(&s.device_id))
+            {
                 let name = if s.device_name.is_empty() {
                     s.device_id.clone()
                 } else {
                     s.device_name.clone()
                 };
-                pill_devices.push((s.device_id.clone(), name));
+                device_options.push((s.device_id.clone(), name));
             }
         }
 
+        let is_ineligible_known = |id: &str| {
+            self.snapshot(cx)
+                .devices
+                .iter()
+                .any(|d| d.id.eq_ignore_ascii_case(id) && !d.supports_remote_files())
+        };
         let selected_dev_id = self
             .remote_file_device_id
             .clone()
+            .filter(|id| !is_ineligible_known(id))
+            .filter(|id| {
+                device_options.is_empty()
+                    || device_options
+                        .iter()
+                        .any(|(did, _)| did.eq_ignore_ascii_case(id))
+            })
             .or_else(|| {
                 self.remote_file_states
                     .iter()
                     .find(|s| s.reachable)
                     .map(|s| s.device_id.clone())
             })
-            .or_else(|| {
-                self.snapshot(cx)
-                    .devices
-                    .iter()
-                    .find(|d| !d.ip_addresses.is_empty())
-                    .map(|d| d.id.clone())
-            })
+            .or_else(|| default_remote_file_device_id(&self.snapshot(cx).devices))
             .or_else(|| self.remote_file_states.first().map(|s| s.device_id.clone()))
-            .or_else(|| self.snapshot(cx).devices.first().map(|d| d.id.clone()))
             .unwrap_or_default();
         let active_state = if selected_dev_id.is_empty() {
             self.remote_file_states.first().cloned()
@@ -355,9 +381,9 @@ impl RemoteFilesView {
                 .cloned()
         };
 
-        let selected_dev_name = pill_devices
+        let selected_dev_name = device_options
             .iter()
-            .find(|(id, _)| id == &selected_dev_id)
+            .find(|(id, _)| id.eq_ignore_ascii_case(&selected_dev_id))
             .map(|(_, name)| name.clone())
             .or_else(|| {
                 active_state
@@ -377,29 +403,17 @@ impl RemoteFilesView {
             .as_ref()
             .is_some_and(|s| s.indexed_file_count > 0);
 
-        let storage_summary = active_state
-            .as_ref()
-            .and_then(|s| s.storage_info.first())
-            .filter(|info| info.total_size > 0)
-            .map(|info| {
-                let used = info.total_size.saturating_sub(info.available_size);
-                format!("{} / {}", format_bytes(used), format_bytes(info.total_size))
-            });
-
         let cur_path = self.remote_file_current_path.clone();
         let is_root = cur_path == "/sdcard" || cur_path == "/";
         let selected_cat = self.remote_file_category;
         let breadcrumbs = build_remote_breadcrumbs(&cur_path);
-        let compact = window_width < 880.0;
-        let outer_px = if compact { px(20.0) } else { px(28.0) };
+        let layout = PageLayout::for_records(window_width);
 
         let dev_id_for_connect = selected_dev_id.clone();
         let dev_id_for_mount = selected_dev_id.clone();
-        let dev_id_for_upload = selected_dev_id.clone();
-        let show_parent = selected_cat.is_some() || !self.remote_file_search_input.read(cx).text().is_empty();
+        let show_parent =
+            selected_cat.is_some() || !self.remote_file_search_input.read(cx).text().is_empty();
         let dev_id_for_up_bar = selected_dev_id.clone();
-        let creating = matches!(self.name_edit, Some(NameEdit::Create { .. }));
-        let dev_id_for_mkdir = selected_dev_id.clone();
         let dev_id_for_drop = selected_dev_id.clone();
         let dev_id_for_crumbs = selected_dev_id.clone();
 
@@ -407,309 +421,193 @@ impl RemoteFilesView {
         let entry_count = entries_arc.len();
         let dev_id_for_rows = selected_dev_id.clone();
 
-        div()
-            .relative()
-            .size_full()
-            .bg(palette.bg_canvas)
+        let has_eligible_devices = !device_options.is_empty();
+        let connection = div()
+            .debug_selector(|| "rf-connection".into())
+            .ml_auto()
+            .flex_shrink_0()
             .flex()
-            .flex_col()
-            // 1. 单层 44px 顶栏（机型切换触发器 + 存储概览 + 内联搜索与精炼工具组）
-            .child(
-                div()
-                    .w_full()
-                    .h(px(HEADER_HEIGHT_PX))
-                    .flex_shrink_0()
-                    .pl(outer_px)
-                    .pr(px(WIN_CONTROLS_SAFE_RIGHT_PX))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .window_drag_area()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .when(selected_cat.is_none() && !is_root, |row| {
-                                row.child(
-                                    ui_icon_button(
-                                        "rf-top-back-circle-btn",
-                                        "icons/arrow_left.svg",
-                                        palette.text_primary,
-                                        palette,
-                                    )
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.navigate_remote_parent_dir(
-                                            dev_id_for_up_bar.clone(),
-                                            cx,
-                                        );
-                                    })),
-                                )
-                            })
-                            .child(
-                                ui_scope_button("rf-device-scope-btn", selected_dev_name, 160.0, false, palette,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.remote_file_device_menu_open =
-                                            !this.remote_file_device_menu_open;
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .when_some(storage_summary, |row, summary| {
-                                row.child(
-                                    div()
-                                        .whitespace_nowrap()
-                                        .text_size(px(FONT_CAPTION_COMPACT))
-                                        .text_color(palette.text_muted)
-                                        .child(summary),
-                                )
-                            }),
+            .items_center()
+            .gap_1p5()
+            .when(!smb_ready, |row| {
+                row.child(
+                    ui_button(
+                        "rf-connect-auth-btn",
+                        if is_connecting { "连接中" } else { "连接" },
+                        ButtonVariant::AccentTint,
+                        ButtonSize::Md,
+                        palette,
                     )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                ui_search_box(self.remote_file_search_input.clone(), SearchBoxSize::Compact, palette)
-                                    .w(px(168.0))
-                            )
-                            .when(!smb_ready, |row| {
-                                row.child(
-                                    ui_button(
-                                        "rf-connect-auth-btn",
-                                        if is_connecting {
-                                            "连接中"
-                                        } else {
-                                            "连接"
-                                        },
-                                        ButtonVariant::AccentTint,
-                                        ButtonSize::Sm,
-                                        palette,
+                    .rounded_full()
+                    .when(is_connecting, |button| button.opacity(0.82))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.connect_remote_file_device(dev_id_for_connect.clone(), cx);
+                    })),
+                )
+            })
+            .child(
+                ui_button(
+                    "rf-mount-open-btn",
+                    "挂载",
+                    ButtonVariant::Subtle,
+                    ButtonSize::Md,
+                    palette,
+                )
+                .rounded_full()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.mount_and_open_remote_files(dev_id_for_mount.clone(), cx);
+                })),
+            );
+
+        let page = layout
+            .scoped_page(
+                SidebarNavItem::RemoteFiles,
+                palette,
+                self.toolbar(selected_dev_name, active_state.as_ref(), palette, cx),
+                self.toolbar_menu(device_options, &selected_dev_id, palette, cx),
+                cx,
+            )
+            .bg(palette.list_canvas)
+            .when_some(self.name_edit.as_ref(), |col, edit| {
+                col.child(
+                    div()
+                        .px(layout.inset)
+                        .pb_2()
+                        .child(self.name_editor(edit, palette, cx)),
+                )
+            });
+        let filters = layout
+            .filters()
+            .child(ui_segmented_control(
+                SegmentedSize::Page,
+                false,
+                palette,
+                [
+                    (None, "全部"),
+                    (Some(RemoteFileCategory::Image), "图片"),
+                    (Some(RemoteFileCategory::Video), "视频"),
+                    (Some(RemoteFileCategory::Document), "文档"),
+                    (Some(RemoteFileCategory::Audio), "音频"),
+                    (Some(RemoteFileCategory::Archive), "压缩包"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (cat_opt, label))| SegmentedOption {
+                    id: ("rf-tab-cat", idx).into(),
+                    label: label.into(),
+                    selected: selected_cat == cat_opt,
+                    on_click: Box::new(cx.listener(move |this, _, _, cx| {
+                        this.set_remote_file_category(cat_opt, cx);
+                    })),
+                })
+                .collect(),
+            ))
+            .when(selected_cat.is_none() && !is_root, |row| {
+                let crumb_len = breadcrumbs.len();
+                row.child(
+                    ui_icon_button(
+                        "rf-top-back-circle-btn",
+                        "icons/arrow_left.svg",
+                        palette.text_primary,
+                        palette,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.navigate_remote_parent_dir(dev_id_for_up_bar.clone(), cx);
+                    })),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_1()
+                        .children(breadcrumbs.into_iter().enumerate().map(
+                            |(c_idx, (label, target_path))| {
+                                let is_last = c_idx + 1 == crumb_len;
+                                let d_id = dev_id_for_crumbs.clone();
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id(("rf-crumb", c_idx))
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(5.0))
+                                            .when(!is_last, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(move |s| s.bg(palette.surface_hover))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.open_remote_directory(
+                                                            d_id.clone(),
+                                                            target_path.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
+                                            })
+                                            .text_size(px(FONT_CAPTION))
+                                            .font_weight(if is_last {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .text_color(if is_last {
+                                                palette.text_primary
+                                            } else {
+                                                palette.text_secondary
+                                            })
+                                            .child(label),
                                     )
-                                    .when(is_connecting, |button| button.opacity(0.82))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.connect_remote_file_device(
-                                            dev_id_for_connect.clone(),
-                                            cx,
-                                        );
-                                    })),
-                                )
-                            })
-                            .child(
-                                ui_button(
-                                    "rf-mount-open-btn",
-                                    "挂载",
-                                    ButtonVariant::Ghost,
-                                    ButtonSize::Sm,
-                                    palette,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.mount_and_open_remote_files(dev_id_for_mount.clone(), cx);
-                                })),
-                            )
-                            .child(
-                                ui_icon_button(
-                                    "rf-circle-upload-btn",
-                                    "icons/upload.svg",
-                                    palette.text_secondary,
-                                    palette,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.pick_and_upload_remote_file(
-                                        dev_id_for_upload.clone(),
-                                        cx,
-                                    );
-                                })),
-                            )
-                            .child(
-                                ui_icon_button(
-                                    "rf-circle-mkdir-btn",
-                                    "icons/folder_plus.svg",
-                                    if creating {
-                                        palette.accent
-                                    } else {
-                                        palette.text_secondary
-                                    },
-                                    palette,
-                                )
-                                .when(creating, |b| b.bg(palette.accent_bg))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if creating {
-                                        this.name_edit = None;
-                                        cx.notify();
-                                    } else {
-                                        this.edit_name(NameEdit::Create {
-                                            device: dev_id_for_mkdir.clone(),
-                                            parent: this.remote_file_current_path.clone(),
-                                        }, window, cx);
-                                    }
-                                })),
-                            )
-                            .child(
-                                ui_icon_button(
-                                    "rf-circle-refresh-btn",
-                                    "icons/refresh.svg",
-                                    if self.remote_file_loading {
-                                        palette.accent
-                                    } else {
-                                        palette.text_secondary
-                                    },
-                                    palette,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.reload_current_query(cx);
-                                })),
-                            ),
-                    ),
-            )
-            // 2. 分段分类筛选 + 内联子目录面包屑
+                                    .when(!is_last, |r| {
+                                        r.child(
+                                            svg()
+                                                .path("icons/chevron_right.svg")
+                                                .size(px(11.0))
+                                                .text_color(palette.text_muted),
+                                        )
+                                    })
+                            },
+                        )),
+                )
+            })
+            .child(connection);
+        page.child(filters)
+            // 整个文件列表都可接收外部文件拖入。
             .child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .px(outer_px)
-                    .pt_0p5()
-                    .pb_2()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .when_some(self.name_edit.as_ref(), |el, edit| {
-                        el.child(self.name_editor(edit, palette, cx))
-                    })
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2p5()
-                            .child(ui_segmented_control(
-                                SegmentedSize::Sm,
-                                false,
-                                palette,
-                                [
-                                    (None, "全部"),
-                                    (Some(RemoteFileCategory::Image), "图片"),
-                                    (Some(RemoteFileCategory::Video), "视频"),
-                                    (Some(RemoteFileCategory::Document), "文档"),
-                                    (Some(RemoteFileCategory::Audio), "音频"),
-                                    (Some(RemoteFileCategory::Archive), "压缩包"),
-                                ]
-                                .into_iter()
-                                .enumerate()
-                                .map(|(idx, (cat_opt, label))| SegmentedOption {
-                                    id: ("rf-tab-cat", idx).into(),
-                                    label: label.into(),
-                                    selected: selected_cat == cat_opt,
-                                    on_click: Box::new(cx.listener(move |this, _, _, cx| {
-                                        this.set_remote_file_category(cat_opt, cx);
-                                    })),
-                                })
-                                .collect(),
-                            ))
-                            .when(selected_cat.is_none() && !is_root, |row| {
-                                let crumb_len = breadcrumbs.len();
-                                row.child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .flex()
-                                        .items_center()
-                                        .justify_end()
-                                        .gap_1()
-                                        .children(breadcrumbs.into_iter().enumerate().map(
-                                            |(c_idx, (label, target_path))| {
-                                                let is_last = c_idx + 1 == crumb_len;
-                                                let d_id = dev_id_for_crumbs.clone();
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .child(
-                                                        div()
-                                                            .id(("rf-crumb", c_idx))
-                                                            .px_1p5()
-                                                            .py_0p5()
-                                                            .rounded(px(5.0))
-                                                            .when(!is_last, |el| {
-                                                                el.cursor_pointer()
-                                                                    .hover(move |s| {
-                                                                        s.bg(palette.surface_hover)
-                                                                    })
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, _, cx| {
-                                                                            this.open_remote_directory(
-                                                                                d_id.clone(),
-                                                                                target_path.clone(),
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    ))
-                                                            })
-                                                            .text_size(px(FONT_CAPTION))
-                                                            .font_weight(if is_last {
-                                                                gpui::FontWeight::SEMIBOLD
-                                                            } else {
-                                                                gpui::FontWeight::NORMAL
-                                                            })
-                                                            .text_color(if is_last {
-                                                                palette.text_primary
-                                                            } else {
-                                                                palette.text_secondary
-                                                            })
-                                                            .child(label),
-                                                    )
-                                                    .when(!is_last, |r| {
-                                                        r.child(
-                                                            svg()
-                                                                .path("icons/chevron_right.svg")
-                                                                .size(px(11.0))
-                                                                .text_color(palette.text_muted),
-                                                        )
-                                                    })
-                                            },
-                                        )),
-                                )
-                            }),
-                    ),
-            )
-            // 3. 主内容区（支持外部文件拖入上传 + 高密度虚拟化文件列表）
-            .child(
-                div()
+                PageLayout::body()
                     .id("rf-drop-zone")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
                     .drag_over::<ExternalPaths>(move |style, _, _, _| {
                         style.bg(palette.drag_over_bg)
                     })
-                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, _window, cx| {
-                        this.upload_remote_files_paths(
-                            dev_id_for_drop.clone(),
-                            paths.paths().to_vec(),
-                            cx,
-                        );
-                    }))
+                    .on_drop(
+                        cx.listener(move |this, paths: &ExternalPaths, _window, cx| {
+                            this.upload_remote_files_paths(
+                                dev_id_for_drop.clone(),
+                                paths.paths().to_vec(),
+                                cx,
+                            );
+                        }),
+                    )
                     .child(if entry_count == 0 {
                         div()
                             .w_full()
-                            .px(outer_px)
-                            .pt_1()
+                            .px(layout.inset)
                             .child(if self.remote_file_loading {
-                                ui_empty_state_card(
+                                PageLayout::empty_state(
+                                    SidebarNavItem::RemoteFiles,
                                     "正在读取手机目录…",
                                     "",
-                                    true,
+                                    palette,
+                                )
+                            } else if !has_eligible_devices {
+                                PageLayout::empty_state(
+                                    SidebarNavItem::RemoteFiles,
+                                    "暂无支持远程文件的设备",
+                                    "远程文件仅支持同账号的小米手机与小米平板",
                                     palette,
                                 )
                             } else {
@@ -725,294 +623,40 @@ impl RemoteFilesView {
                                 } else if smb_ready || has_indexed_files {
                                     "可将本机文件直接拖拽到此处上传".to_string()
                                 } else {
-                                    "请点击右上角「连接」读取手机文件".to_string()
+                                    "请点击「连接」读取手机文件".to_string()
                                 };
-                                ui_empty_state_card(
+                                PageLayout::empty_state(
+                                    SidebarNavItem::RemoteFiles,
                                     "暂无文件",
                                     subtitle,
-                                    true,
                                     palette,
                                 )
                             })
                             .into_any_element()
                     } else {
-                        virtual_scroll_list(
+                        PageLayout::record_list(virtual_scroll_list_parts(
                             "remote-files-virtual-list",
                             entry_count,
-                            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                                range
-                                    .map(|idx| {
-                                        let entry = &entries_arc[idx];
-                                        this.render_remote_file_row(
-                                            idx,
-                                            entry,
-                                            &dev_id_for_rows,
-                                            show_parent,
-                                            outer_px,
-                                            palette,
-                                            cx,
-                                        )
-                                        .into_any_element()
-                                    })
-                                    .collect()
-                            }),
-                        )
+                            cx.processor(
+                                move |this, range: std::ops::Range<usize>, _window, cx| {
+                                    range
+                                        .map(|idx| {
+                                            let row = this.file_row(
+                                                idx,
+                                                &entries_arc[idx],
+                                                &dev_id_for_rows,
+                                                show_parent,
+                                                palette,
+                                                cx,
+                                            );
+                                            layout.record_slot().child(row)
+                                        })
+                                        .collect()
+                                },
+                            ),
+                        ))
                         .into_any_element()
                     }),
             )
-            // 机型切换浮层菜单
-            .when(self.remote_file_device_menu_open, |root| {
-                let weak = cx.weak_entity();
-                root.child(deferred(
-                    ui_popover_backdrop("rf-device-scope-backdrop", move |_, cx| {
-                        let _ = weak.update(cx, |this, cx| this.close_popovers(cx));
-                    })
-                    .child(
-                        ui_popover_surface("rf-device-scope-popover", palette)
-                            .absolute()
-                            .top(px(46.0))
-                            .left(outer_px)
-                            .w(px(230.0))
-                            .p_2p5()
-                            .rounded(px(RADIUS_CARD_LG))
-                                .gap_1()
-                                .children(pill_devices.into_iter().enumerate().map(
-                                    |(idx, (did, dname))| {
-                                        let is_sel = did == selected_dev_id;
-                                        render_popover_menu_row(
-                                            ("rf-dev-pop-item", idx),
-                                            &dname,
-                                            is_sel,
-                                            palette,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.remote_file_device_menu_open = false;
-                                                this.select_remote_file_device(did.clone(), cx);
-                                            }),
-                                        )
-                                    },
-                                )),
-                        ),
-                ))
-            })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_remote_file_row(
-        &self,
-        idx: usize,
-        entry: &crate::application_api::RemoteFileEntry,
-        selected_dev_id: &str,
-        show_parent_path: bool,
-        outer_px: gpui::Pixels,
-        palette: ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let is_dir = entry.is_dir;
-        let entry_path_open = entry.path.clone();
-        let entry_path_del = entry.path.clone();
-        let entry_path_dl = entry.path.clone();
-        let rename = NameEdit::Rename {
-            device: selected_dev_id.to_string(),
-            source: entry.path.clone(),
-        };
-        let entry_name = entry.name.clone();
-        let dev_id_open = selected_dev_id.to_owned();
-        let dev_id_dl = selected_dev_id.to_owned();
-        let dev_id_del = selected_dev_id.to_owned();
-        let confirm_key = format!("rf_del:{entry_path_del}");
-        let confirming = self.confirm.as_deref() == Some(confirm_key.as_str());
-
-        let writeback_info = entry
-            .mirror_resource_url
-            .clone()
-            .zip(entry.local_cache_path.clone());
-        let icon_path: gpui::SharedString = if is_dir {
-            file_type_icon("folder.png")
-        } else {
-            resolve_file_name_icon_opt(&entry.name).unwrap_or_else(|| match entry.category {
-                RemoteFileCategory::Image => file_type_icon("image.png"),
-                RemoteFileCategory::Video => file_type_icon("video.png"),
-                RemoteFileCategory::Audio => file_type_icon("audio.png"),
-                RemoteFileCategory::Document => file_type_icon("word.png"),
-                RemoteFileCategory::Archive => file_type_icon("archive.png"),
-                RemoteFileCategory::All => file_type_icon("default.png"),
-            })
-        };
-        let meta_text = if is_dir {
-            "文件夹".to_string()
-        } else if show_parent_path {
-            format!("{} · {}", format_bytes(entry.size), entry.parent_path)
-        } else {
-            format_bytes(entry.size)
-        };
-
-        div().w_full().h(px(46.0)).px(outer_px).child(
-            div()
-                .id(("rf-entry-row", idx))
-                .w_full()
-                .h(px(44.0))
-                .px_3()
-                .rounded(px(9.0))
-                .hover(move |s| s.bg(palette.surface_hover))
-                .when(is_dir, |row| {
-                    row.cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_remote_directory(
-                                dev_id_open.clone(),
-                                entry_path_open.clone(),
-                                cx,
-                            );
-                        }))
-                })
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            img(icon_path)
-                                .w(px(26.0))
-                                .h(px(26.0))
-                                .flex_shrink_0()
-                                .object_fit(gpui::ObjectFit::Contain),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(FONT_MD))
-                                .font_weight(if is_dir {
-                                    gpui::FontWeight::SEMIBOLD
-                                } else {
-                                    gpui::FontWeight::NORMAL
-                                })
-                                .text_color(palette.text_primary)
-                                .truncate()
-                                .child(entry_name),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .max_w(px(180.0))
-                                .pr_1p5()
-                                .text_size(px(FONT_CAPTION))
-                                .text_color(palette.text_muted)
-                                .truncate()
-                                .child(meta_text),
-                        )
-                        .when_some(writeback_info, |row, (r_url, l_path)| {
-                            row.child(
-                                ui_button(
-                                    ("rf-wb-file-btn", idx),
-                                    "写回",
-                                    ButtonVariant::Subtle,
-                                    ButtonSize::Sm,
-                                    palette,
-                                )
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.writeback_remote_file(
-                                            r_url.clone(),
-                                            l_path.clone(),
-                                            cx,
-                                        );
-                                    },
-                                )),
-                            )
-                        })
-                        .when(!is_dir, |row| {
-                            row.child(
-                                ui_icon_button(
-                                    ("rf-dl-file-btn", idx),
-                                    "icons/download.svg",
-                                    palette.text_secondary,
-                                    palette,
-                                )
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.download_remote_file(
-                                            dev_id_dl.clone(),
-                                            entry_path_dl.clone(),
-                                            cx,
-                                        );
-                                    },
-                                )),
-                            )
-                        })
-                        .child(
-                            ui_button(
-                                ("rf-rename-entry-btn", idx),
-                                "重命名",
-                                ButtonVariant::Ghost,
-                                ButtonSize::Sm,
-                                palette,
-                            )
-                            .debug_selector(|| format!("rf-rename-{idx}"))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.edit_name(rename.clone(), window, cx);
-                            })),
-                        )
-                        .child(if confirming {
-                            ui_button(
-                                ("rf-del-entry-btn", idx),
-                                "确认删除",
-                                ButtonVariant::DangerTint,
-                                ButtonSize::Sm,
-                                palette,
-                            )
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                if this.request_confirm(confirm_key.clone(), cx) {
-                                    this.delete_remote_entry(
-                                        dev_id_del.clone(),
-                                        entry_path_del.clone(),
-                                        is_dir,
-                                        cx,
-                                    );
-                                }
-                            }))
-                            .into_any_element()
-                        } else {
-                            ui_icon_button(
-                                ("rf-del-entry-btn", idx),
-                                "icons/trash.svg",
-                                palette.text_muted,
-                                palette,
-                            )
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                if this.request_confirm(confirm_key.clone(), cx) {
-                                    this.delete_remote_entry(
-                                        dev_id_del.clone(),
-                                        entry_path_del.clone(),
-                                        is_dir,
-                                        cx,
-                                    );
-                                }
-                            }))
-                            .into_any_element()
-                        }),
-                ),
-        )
     }
 }

@@ -17,6 +17,60 @@ pub trait SecretStore {
     fn clear(&self) -> anyhow::Result<()>;
 }
 
+impl SecretStore for Box<dyn SecretStore + Send + Sync> {
+    fn lookup(&self) -> anyhow::Result<Option<String>> {
+        (**self).lookup()
+    }
+
+    fn store(&self, secret: &str) -> anyhow::Result<()> {
+        (**self).store(secret)
+    }
+
+    fn clear(&self) -> anyhow::Result<()> {
+        (**self).clear()
+    }
+}
+
+/// 进程内内存凭据存储，供单元测试与隔离运行时使用，避免触碰宿主系统密钥环。
+#[derive(Default)]
+pub struct MemorySecretStore {
+    secret: std::sync::Mutex<Option<String>>,
+}
+
+impl MemorySecretStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl SecretStore for MemorySecretStore {
+    fn lookup(&self) -> anyhow::Result<Option<String>> {
+        let guard = self
+            .secret
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(guard.clone())
+    }
+
+    fn store(&self, secret: &str) -> anyhow::Result<()> {
+        let mut guard = self
+            .secret
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(secret.to_owned());
+        Ok(())
+    }
+
+    fn clear(&self) -> anyhow::Result<()> {
+        let mut guard = self
+            .secret
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+        Ok(())
+    }
+}
+
 pub struct CredentialVault<S: SecretStore> {
     store: S,
 }
@@ -72,22 +126,30 @@ fn parse<T: StoredCredential>(secret: &str) -> anyhow::Result<T> {
     Ok(token)
 }
 
-pub fn system_vault(scope: &str, data_dir: &std::path::Path) -> CredentialVault<SystemSecretStore> {
-    CredentialVault::new(system_secret_store(scope, data_dir))
+pub fn system_vault(
+    scope: &str,
+    data_dir: &std::path::Path,
+) -> CredentialVault<Box<dyn SecretStore + Send + Sync>> {
+    CredentialVault::new(Box::new(system_secret_store(scope, data_dir)))
+}
+
+/// 构造基于进程内内存存储的凭据库，供测试与隔离运行时避免触碰宿主系统密钥环。
+pub fn memory_vault() -> CredentialVault<Box<dyn SecretStore + Send + Sync>> {
+    CredentialVault::new(Box::new(MemorySecretStore::new()))
 }
 
 /// 与账号令牌使用同一系统密钥环后端，但按独立 scope 存取其他敏感凭据。
 pub fn system_secret_store(scope: &str, _data_dir: &std::path::Path) -> SystemSecretStore {
     SystemSecretStore {
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         scope: scope.to_owned(),
         #[cfg(target_os = "windows")]
         data_dir: _data_dir.to_path_buf(),
     }
 }
 pub struct SystemSecretStore {
-    /// 按设备身份隔离凭据的安装域标识（在 Linux 上对应 libsecret 的 schema 属性）。
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    /// 按设备身份隔离凭据的安装域标识（Linux 对应 libsecret schema 属性，macOS 对应 Keychain `kSecAttrAccount`）。
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     scope: String,
     #[cfg(target_os = "windows")]
     data_dir: std::path::PathBuf,
@@ -541,7 +603,181 @@ impl SecretStore for SystemSecretStore {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+/// macOS Keychain 通用密码项使用的固定服务名。
+#[cfg(any(target_os = "macos", test))]
+const MACOS_KEYCHAIN_SERVICE: &str = "com.xiaomi.interconnect";
+
+/// macOS Security 框架 `errSecSuccess` 状态码。
+#[cfg(any(target_os = "macos", test))]
+const MACOS_ERR_SEC_SUCCESS: i32 = 0;
+
+/// macOS Security 框架 `errSecItemNotFound` 状态码。
+#[cfg(any(target_os = "macos", test))]
+const MACOS_ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+
+/// 校验 macOS Keychain 账户标识（scope）非空且不含 NUL 控制字符。
+#[cfg(any(target_os = "macos", test))]
+fn validate_macos_keychain_account(scope: &str) -> anyhow::Result<&str> {
+    let trimmed = scope.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        anyhow::bail!("macOS 钥匙串凭据作用域无效");
+    }
+    Ok(trimmed)
+}
+
+/// 将 `SecItemCopyMatching` 返回码映射为是否存在记录，错误消息不携带任何凭据明文。
+#[cfg(any(target_os = "macos", test))]
+fn classify_macos_lookup_status(status: i32) -> anyhow::Result<bool> {
+    match status {
+        MACOS_ERR_SEC_SUCCESS => Ok(true),
+        MACOS_ERR_SEC_ITEM_NOT_FOUND => Ok(false),
+        code => anyhow::bail!("无法从 macOS 钥匙串读取凭据 (status={code})"),
+    }
+}
+
+/// 将 `SecItemDelete` 返回码归一化为清理结果，未命中记录视为已清理。
+#[cfg(any(target_os = "macos", test))]
+fn classify_macos_clear_status(status: i32) -> anyhow::Result<()> {
+    match status {
+        MACOS_ERR_SEC_SUCCESS | MACOS_ERR_SEC_ITEM_NOT_FOUND => Ok(()),
+        code => anyhow::bail!("无法从 macOS 钥匙串删除凭据 (status={code})"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_keychain {
+    use super::*;
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::data::CFData;
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::string::CFString;
+    use core_foundation_sys::base::CFTypeRef;
+    use core_foundation_sys::data::CFDataRef;
+    use core_foundation_sys::string::CFStringRef;
+    use security_framework_sys::access_control::kSecAttrAccessibleAfterFirstUnlock;
+    use security_framework_sys::base::{errSecDuplicateItem, errSecItemNotFound, errSecSuccess};
+    use security_framework_sys::item::{
+        kSecAttrAccount, kSecAttrService, kSecClass, kSecClassGenericPassword, kSecMatchLimit,
+        kSecReturnData, kSecValueData,
+    };
+    use security_framework_sys::keychain_item::{
+        SecItemAdd, SecItemCopyMatching, SecItemDelete, SecItemUpdate,
+    };
+    use std::ptr;
+
+    #[link(name = "Security", kind = "framework")]
+    extern "C" {
+        static kSecAttrAccessible: CFStringRef;
+        static kSecMatchLimitOne: CFStringRef;
+    }
+
+    /// 借用框架导出的全局 `CFStringRef` 常量。
+    unsafe fn cf_const(raw: CFStringRef) -> CFString {
+        // SAFETY: `raw` 为系统 Security 框架静态常量指针，符合 Get Rule。
+        unsafe { CFString::wrap_under_get_rule(raw) }
+    }
+
+    fn base_query_pairs(account: &str) -> Vec<(CFString, CFType)> {
+        // SAFETY: Security 框架静态键/值常量在进程生命周期内恒有效。
+        unsafe {
+            vec![
+                (
+                    cf_const(kSecClass),
+                    cf_const(kSecClassGenericPassword).as_CFType(),
+                ),
+                (
+                    cf_const(kSecAttrService),
+                    CFString::new(MACOS_KEYCHAIN_SERVICE).as_CFType(),
+                ),
+                (cf_const(kSecAttrAccount), CFString::new(account).as_CFType()),
+            ]
+        }
+    }
+
+    impl SecretStore for SystemSecretStore {
+        fn lookup(&self) -> anyhow::Result<Option<String>> {
+            let account = validate_macos_keychain_account(&self.scope)?;
+            let mut pairs = base_query_pairs(account);
+            // SAFETY: Security 框架静态键/值常量在进程生命周期内恒有效。
+            unsafe {
+                pairs.push((cf_const(kSecReturnData), CFBoolean::true_value().as_CFType()));
+                pairs.push((
+                    cf_const(kSecMatchLimit),
+                    cf_const(kSecMatchLimitOne).as_CFType(),
+                ));
+            }
+            let query = CFDictionary::from_CFType_pairs(&pairs);
+            let mut result: CFTypeRef = ptr::null();
+            // SAFETY: `query` 为有效的 CFDictionaryRef，`result` 为可写输出指针。
+            let status = unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), &mut result) };
+            if !classify_macos_lookup_status(status)? || result.is_null() {
+                return Ok(None);
+            }
+            // SAFETY: `SecItemCopyMatching` 在 `kSecReturnData = true` 且成功时返回新持有的 `CFDataRef`（Create Rule）。
+            let data = unsafe { CFData::wrap_under_create_rule(result as CFDataRef) };
+            let secret = String::from_utf8(data.bytes().to_vec())
+                .map_err(|_| anyhow::anyhow!("macOS 钥匙串凭据编码无效"))?;
+            Ok(Some(secret))
+        }
+
+        fn store(&self, secret: &str) -> anyhow::Result<()> {
+            let account = validate_macos_keychain_account(&self.scope)?;
+            let query = CFDictionary::from_CFType_pairs(&base_query_pairs(account));
+            let secret_data = CFData::from_buffer(secret.as_bytes());
+            // SAFETY: Security 框架静态键/值常量在进程生命周期内恒有效。
+            let update_pairs = unsafe {
+                vec![
+                    (cf_const(kSecValueData), secret_data.as_CFType()),
+                    (
+                        cf_const(kSecAttrAccessible),
+                        cf_const(kSecAttrAccessibleAfterFirstUnlock).as_CFType(),
+                    ),
+                ]
+            };
+            let update_attrs = CFDictionary::from_CFType_pairs(&update_pairs);
+
+            // 先尝试原地更新，不存在时再新增；若并发新增命中重复项，回退一次更新。
+            // SAFETY: 两个字典均由 `CFDictionary` 在当前作用域内保有有效生命周期。
+            let mut status = unsafe {
+                SecItemUpdate(
+                    query.as_concrete_TypeRef(),
+                    update_attrs.as_concrete_TypeRef(),
+                )
+            };
+            if status == errSecItemNotFound {
+                let mut add_pairs = base_query_pairs(account);
+                add_pairs.extend(update_pairs);
+                let add_attrs = CFDictionary::from_CFType_pairs(&add_pairs);
+                // SAFETY: `add_attrs` 有效，`result` 传空表示不需要返回引用。
+                status = unsafe { SecItemAdd(add_attrs.as_concrete_TypeRef(), ptr::null_mut()) };
+                if status == errSecDuplicateItem {
+                    // SAFETY: 同上，并发写入竞争时以最新凭据覆盖。
+                    status = unsafe {
+                        SecItemUpdate(
+                            query.as_concrete_TypeRef(),
+                            update_attrs.as_concrete_TypeRef(),
+                        )
+                    };
+                }
+            }
+            if status != errSecSuccess {
+                anyhow::bail!("无法保存凭据到 macOS 钥匙串 (status={status})");
+            }
+            Ok(())
+        }
+
+        fn clear(&self) -> anyhow::Result<()> {
+            let account = validate_macos_keychain_account(&self.scope)?;
+            let query = CFDictionary::from_CFType_pairs(&base_query_pairs(account));
+            // SAFETY: `query` 为有效的 CFDictionaryRef。
+            let status = unsafe { SecItemDelete(query.as_concrete_TypeRef()) };
+            classify_macos_clear_status(status)
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 impl SecretStore for SystemSecretStore {
     fn lookup(&self) -> anyhow::Result<Option<String>> {
         anyhow::bail!("当前平台尚未配置安全凭据存储")
@@ -597,6 +833,59 @@ mod tests {
         assert!(unseal_vault_payload("plain non-json garbage", |_| Ok(Vec::new())).is_err());
         let sealed = seal_vault_payload("hello", |p| Ok(p.to_vec())).unwrap();
         assert!(unseal_vault_payload(&sealed, |_| anyhow::bail!("dpapi error")).is_err());
+    }
+
+    #[test]
+    fn macos_keychain_status_classification_and_account_validation() {
+        assert_eq!(MACOS_KEYCHAIN_SERVICE, "com.xiaomi.interconnect");
+        assert_eq!(classify_macos_lookup_status(MACOS_ERR_SEC_SUCCESS).unwrap(), true);
+        assert_eq!(
+            classify_macos_lookup_status(MACOS_ERR_SEC_ITEM_NOT_FOUND).unwrap(),
+            false
+        );
+        let err = classify_macos_lookup_status(-25293).unwrap_err().to_string();
+        assert!(err.contains("-25293"));
+        assert!(!err.contains("secret"));
+
+        assert!(classify_macos_clear_status(MACOS_ERR_SEC_SUCCESS).is_ok());
+        assert!(classify_macos_clear_status(MACOS_ERR_SEC_ITEM_NOT_FOUND).is_ok());
+        assert!(classify_macos_clear_status(-25293).is_err());
+
+        assert_eq!(
+            validate_macos_keychain_account("  mock-device-scope  ").unwrap(),
+            "mock-device-scope"
+        );
+        assert!(validate_macos_keychain_account("   ").is_err());
+        assert!(validate_macos_keychain_account("bad\0scope").is_err());
+    }
+
+    #[test]
+    fn memory_vault_roundtrips_without_touching_system_keychain() {
+        #[derive(Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+        struct DummyCred {
+            uid: String,
+        }
+        impl StoredCredential for DummyCred {
+            fn is_valid_credential(&self) -> bool {
+                !self.uid.is_empty()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("memory-vault-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir.join("vault.db")).unwrap();
+        let vault = memory_vault();
+
+        assert_eq!(vault.load::<DummyCred>(&db).unwrap(), None);
+        let cred = DummyCred {
+            uid: "fixture-uid".into(),
+        };
+        vault.save(&db, &cred).unwrap();
+        assert_eq!(vault.load::<DummyCred>(&db).unwrap(), Some(cred));
+        vault.clear(&db).unwrap();
+        assert_eq!(vault.load::<DummyCred>(&db).unwrap(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

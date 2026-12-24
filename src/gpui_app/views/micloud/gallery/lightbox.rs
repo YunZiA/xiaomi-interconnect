@@ -1,21 +1,22 @@
 //! 全屏媒体预览与信息面板。
 
-use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT, FONT_BODY_LG, FONT_BODY_SM, FONT_TITLE, RADIUS_DIALOG};
-use super::CloudGalleryView;
 use super::super::{
     format_bytes, format_duration_sec, format_official_date_group, format_timestamp_ms, icon_svg,
 };
+use super::{CloudGalleryView, PageLayout};
 use crate::application_api::{CloudMediaView, SystemApi};
+use crate::gpui_app::components::tokens::{
+    FONT_BODY_COMPACT, FONT_BODY_LG, FONT_BODY_SM, FONT_TITLE, RADIUS_DIALOG,
+};
 use crate::gpui_app::components::{
-    ButtonSize, ButtonVariant, HEADER_HEIGHT_PX, WIN_CONTROLS_SAFE_RIGHT_PX, WindowDragExt,
-    ui_button, ui_kv_row, ui_popover_backdrop, ui_popover_surface,
+    ui_button, ui_kv_row, ui_popover_backdrop, ui_popover_surface, ButtonSize, ButtonVariant,
 };
 use crate::gpui_app::store::Confirmable;
 use crate::gpui_app::theme::ThemePalette;
 use chrono::{Local, TimeZone, Timelike};
 use gpui::{
-    BoxShadow, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, StyledImage, div, img, point, prelude::*, px,
+    div, img, point, prelude::*, px, BoxShadow, Context, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, StatefulInteractiveElement, Styled, StyledImage,
 };
 
 impl CloudGalleryView {
@@ -24,6 +25,7 @@ impl CloudGalleryView {
         &self,
         media: CloudMediaView,
         palette: ThemePalette,
+        layout: PageLayout,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let snapshot = self.cloud_snapshot(cx);
@@ -74,15 +76,8 @@ impl CloudGalleryView {
             .flex_col()
             // 1. 顶部栏（保留窗口拖拽区域与右侧窗口三键安全边距）
             .child(
-                div()
-                    .w_full()
-                    .h(px(HEADER_HEIGHT_PX))
-                    .pl_4()
-                    .pr(px(WIN_CONTROLS_SAFE_RIGHT_PX))
-                    .flex()
-                    .items_center()
+                layout.bar()
                     .justify_between()
-                    .window_drag_area()
                     .child(
                         div()
                             .flex()

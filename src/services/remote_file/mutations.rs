@@ -44,12 +44,9 @@ impl RemoteFileService {
             .unwrap_or("新建文件夹")
             .to_string();
         let parent_path = Self::parent_remote_path(&norm);
-        let mut files_guard = self.indexed_files.write().unwrap();
-        let tree = files_guard.entry(device_id.to_string()).or_default();
-        Self::ensure_ancestor_dirs(tree, &parent_path, now);
-        tree.insert(
-            norm.clone(),
-            RemoteFileEntry {
+        let _ = self.upsert_entries(
+            device_id,
+            [RemoteFileEntry {
                 id: norm.clone(),
                 name,
                 path: norm,
@@ -64,7 +61,8 @@ impl RemoteFileService {
                     .unwrap_or(RemoteFileEngineKind::MilinkDistributedRpc),
                 mirror_resource_url: None,
                 local_cache_path: None,
-            },
+            }],
+            true,
         );
         Ok(())
     }
@@ -101,14 +99,7 @@ impl RemoteFileService {
             bail!("删除远程文件失败：当前仅同步了文件索引，手机端 SMB 文件服务尚未就绪，请点击右上角「连接」重试");
         }
 
-        if let Some(tree) = self.indexed_files.write().unwrap().get_mut(device_id) {
-            tree.remove(&norm);
-            if is_dir {
-                let prefix = format!("{norm}/");
-                tree.retain(|k, _| !k.starts_with(&prefix));
-            }
-        }
-        self.persist_index_snapshot(device_id);
+        let _ = self.delete_indexed_entry_or_subtree(device_id, &norm, is_dir);
         Ok(())
     }
 
@@ -129,12 +120,7 @@ impl RemoteFileService {
             .unwrap_or("downloaded_file");
         let dest_path = local_dest_dir.join(file_name);
 
-        let entry_opt = self
-            .indexed_files
-            .read()
-            .unwrap()
-            .get(device_id)
-            .and_then(|t| t.get(&norm).cloned());
+        let entry_opt = self.get_indexed_entry(device_id, &norm).ok().flatten();
 
         // 1. 若已有本地缓存副本
         if let Some(entry) = &entry_opt {
@@ -230,12 +216,9 @@ impl RemoteFileService {
         }
 
         let now = unix_ms_i64() / 1000;
-        let mut files_guard = self.indexed_files.write().unwrap();
-        let tree = files_guard.entry(device_id.to_string()).or_default();
-        Self::ensure_ancestor_dirs(tree, &norm_dir, now);
-        tree.insert(
-            remote_path.clone(),
-            RemoteFileEntry {
+        let _ = self.upsert_entries(
+            device_id,
+            [RemoteFileEntry {
                 id: remote_path.clone(),
                 name: file_name.to_string(),
                 path: remote_path.clone(),
@@ -248,7 +231,8 @@ impl RemoteFileService {
                 source_engine: RemoteFileEngineKind::MiDfsSmb,
                 mirror_resource_url: None,
                 local_cache_path: Some(local_file.to_string_lossy().to_string()),
-            },
+            }],
+            true,
         );
         Ok(remote_path)
     }

@@ -11,7 +11,7 @@ struct Uniforms {
     is_pinned: u32,
     chrome_anim: f32,
     is_audio_on: u32,
-    _pad1: u32,
+    native_titlebar_height: f32,
     _pad2: u32,
 };
 
@@ -55,6 +55,93 @@ fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     return length(pa - ba * h);
 }
 
+// 左侧工具图标都按约 12 个逻辑像素的外框绘制，返回到笔画中线的距离。
+fn pin_distance(p: vec2<f32>) -> f32 {
+    // 图钉倾斜 45 度，沿针杆折叠，只需绘制一侧。
+    let q = vec2<f32>(abs(p.x + p.y), p.y - p.x) * 0.70710678;
+    let head = sd_segment(q, vec2<f32>(0.0, -4.6), vec2<f32>(3.1, -4.6));
+    let side = sd_segment(q, vec2<f32>(2.1, -4.6), vec2<f32>(2.6, -0.3));
+    let shoulder = sd_segment(q, vec2<f32>(2.6, -0.3), vec2<f32>(4.5, 1.6));
+    let base = sd_segment(q, vec2<f32>(0.0, 1.6), vec2<f32>(4.5, 1.6));
+    let needle = sd_segment(q, vec2<f32>(0.0, 1.6), vec2<f32>(0.0, 7.7));
+    return min(min(head, side), min(shoulder, min(base, needle)));
+}
+
+// 请求刷新 IDR 的双框图标，前框内部遮住后框。
+fn refresh_distance(p: vec2<f32>) -> f32 {
+    let offset = vec2<f32>(1.6, -1.6);
+    let front = sd_rounded_box(p + offset, vec2<f32>(3.8), 1.5);
+    let back = sd_rounded_box(p - offset, vec2<f32>(3.8), 1.5);
+    return abs(min(front, abs(back)));
+}
+
+// p 已折叠到下半平面，超过 45 度时取到弧端的距离，让声波以圆头收尾。
+fn sd_sound_wave(p: vec2<f32>, radius: f32) -> f32 {
+    if (p.y > p.x) {
+        return length(p - radius * normalize(vec2<f32>(1.0, 1.0)));
+    }
+    return abs(length(p) - radius);
+}
+
+fn speaker_distance(rel: vec2<f32>, audio_on: bool) -> f32 {
+    let p = vec2<f32>(rel.x, abs(rel.y));
+    let neck = vec2<f32>(-3.0, 2.5);
+    let tip = vec2<f32>(-0.6, 5.3);
+    let edge = vec2<f32>(0.0, 5.0);
+    // 箱体只用圆角矩形的左半边，和锥盆共用开口。
+    let back = abs(sd_rounded_box(p - vec2<f32>(neck.x, 0.0), vec2<f32>(2.5, neck.y), 1.0));
+    let rim = sd_segment(p, vec2<f32>(edge.x, 0.0), edge);
+    let cone = min(sd_segment(p, neck, tip), sd_segment(p, tip, edge));
+    let body = min(select(rim, back, p.x < neck.x), cone);
+
+    var mark: f32;
+    if (audio_on) {
+        mark = sd_sound_wave(p, 5.4);
+    } else {
+        let mute = vec2<f32>(abs(p.x - 4.05), p.y);
+        mark = sd_segment(mute, vec2<f32>(0.0), vec2<f32>(1.6));
+    }
+    return min(body, mark);
+}
+
+// delta 是相对按钮中心的物理像素偏移，图标与底色共用缩放和状态样式。
+fn toolbar_button(bg: vec3<f32>, delta: vec2<f32>, s: f32, id: i32) -> vec3<f32> {
+    let d = length(delta) - 11.5 * s;
+    if (d >= 0.6) {
+        return bg;
+    }
+    let hovered = u.hover_id == id;
+    let pressed = u.pressed_id == id;
+    let selected = (id == 21 && u.is_pinned != 0u) || (id == 22 && u.is_audio_on != 0u);
+    var fill = vec3<f32>(select(0.882, 0.83, hovered));
+    var ink = vec3<f32>(0.18, 0.18, 0.20);
+    if (selected) {
+        fill = select(vec3<f32>(0.83, 0.88, 0.96), vec3<f32>(0.78, 0.84, 0.94), hovered || pressed);
+        ink = vec3<f32>(0.08, 0.38, 0.88);
+    } else if (id == 10 && (hovered || pressed)) {
+        fill = select(vec3<f32>(0.898, 0.224, 0.208), vec3<f32>(0.78, 0.20, 0.20), pressed);
+        ink = vec3<f32>(1.0);
+    } else if (pressed) {
+        fill = vec3<f32>(0.78);
+    }
+
+    let p = delta / s;
+    var stroke: f32;
+    switch id {
+        case 21: { stroke = pin_distance(p); }
+        case 20: { stroke = refresh_distance(p); }
+        // 主屏切换发声端，应用窗口仅切换本地静音。
+        case 22: { stroke = speaker_distance(p, selected); }
+        case 11: { stroke = sd_segment(p, vec2<f32>(-4.2, 1.0), vec2<f32>(4.2, 1.0)); }
+        case 12: { stroke = abs(sd_rounded_box(p, vec2<f32>(3.8), 0.8)); }
+        case 10: { stroke = sd_segment(abs(p), vec2<f32>(0.0), vec2<f32>(3.6)); }
+        default: { return bg; }
+    }
+    let button = mix(bg, fill, 1.0 - smoothstep(-0.6, 0.6, d));
+    let half_width = select(0.75, 0.8, id == 11 || id == 10);
+    return mix(button, ink, 1.0 - smoothstep(-0.45 / s, 0.55 / s, stroke - half_width));
+}
+
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
 }
@@ -79,7 +166,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let px = in.uv.x * u.win_width;
     let py = in.uv.y * u.win_height;
     let s = clamp(u.bar_height / 42.0, 1.0, 2.2);
-    let is_pinned = u.is_pinned != 0u;
     let pos = clamp(u.chrome_anim, 0.0, 1.0);
     let ease_alpha = smoothstep(0.02, 0.92, pos);
     let slide_px = (1.0 - pos) * (u.bar_height * 0.58);
@@ -111,166 +197,34 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let shell_bg = vec3<f32>(0.929, 0.929, 0.929);
     var col = shell_bg;
 
-    // 顶部控制栏位于视频上方（sy0 .. vy0）。
+    // AppKit 绘制左侧标准按钮和窗口外框。工具随原生按钮淡入淡出，不参与滑动。
+    if (u.native_titlebar_height > 0.0 && py < vy0) {
+        let scale = u.native_titlebar_height / 42.0;
+        let cy = u.native_titlebar_height * 0.5;
+        let top = vec2<f32>(px - u.win_width, py - cy);
+        col = toolbar_button(col, top + vec2<f32>(92.0 * scale, 0.0), scale, 21);
+        col = toolbar_button(col, top + vec2<f32>(58.0 * scale, 0.0), scale, 20);
+        col = toolbar_button(col, top + vec2<f32>(24.0 * scale, 0.0), scale, 22);
+        return format_shell_pixel_anim(col, -2.0, ease_alpha);
+    }
+
+    // 自绘顶部控制栏位于视频上方（sy0 .. vy0）。
     if (py < vy0) {
         let top_py = (py - sy0) - slide_px;
         if (py < sy0 || px < sx0 || px > sx1 || ease_alpha <= 0.002 || top_py < 0.0 || outer_d > 0.9) {
             return vec4<f32>(0.0, 0.0, 0.0, 0.0);
         }
         let cy = (vy0 - sy0) * 0.52;
-        // 左侧按钮 21：置顶开关，倾斜 45 度图钉。
-        let c_pin = vec2<f32>(sx0 + 24.0 * s, cy);
-        let rel_pin0 = (vec2<f32>(px, top_py) - c_pin) / s;
-        if (abs(rel_pin0.x) < 16.0 && abs(rel_pin0.y) < 14.0) {
-            if (u.hover_id == 21 || u.pressed_id == 21 || is_pinned) {
-                let pill = sd_rounded_box(rel_pin0, vec2<f32>(13.0, 11.0), 5.0);
-                if (pill < 0.0) {
-                    col = select(vec3<f32>(0.85, 0.85, 0.85), vec3<f32>(0.80, 0.85, 0.94), is_pinned);
-                }
-            }
-            let k = 0.70710678;
-            let rp = vec2<f32>(rel_pin0.x * k + rel_pin0.y * k, -rel_pin0.x * k + rel_pin0.y * k);
-            let d_head = sd_segment(rp, vec2<f32>(-3.6, -5.8), vec2<f32>(3.6, -5.8)) - 0.75;
-            let d_left = sd_segment(rp, vec2<f32>(-2.4, -5.8), vec2<f32>(-3.4, 1.0)) - 0.7;
-            let d_right = sd_segment(rp, vec2<f32>(2.4, -5.8), vec2<f32>(3.4, 1.0)) - 0.7;
-            let d_base = sd_segment(rp, vec2<f32>(-4.8, 1.0), vec2<f32>(4.8, 1.0)) - 0.75;
-            let d_needle = sd_segment(rp, vec2<f32>(0.0, 1.0), vec2<f32>(0.0, 7.2)) - 0.75;
-            let d_pin = min(min(min(d_head, d_left), min(d_right, d_base)), d_needle);
-            let a_pin = 1.0 - smoothstep(-0.45 / s, 0.55 / s, d_pin);
-            var pin_c = vec3<f32>(0.24, 0.24, 0.26);
-            if (is_pinned) {
-                pin_c = vec3<f32>(0.08, 0.38, 0.88);
-            }
-            col = mix(col, pin_c, a_pin);
-        }
-
-        // 左侧按钮 20：刷新 IDR，重叠圆角方块。
-        let c_sq = vec2<f32>(sx0 + 58.0 * s, cy);
-        let rel_sq = (vec2<f32>(px, top_py) - c_sq) / s;
-        if (abs(rel_sq.x) < 16.0 && abs(rel_sq.y) < 14.0) {
-            if (u.hover_id == 20 || u.pressed_id == 20) {
-                let pill = sd_rounded_box(rel_sq, vec2<f32>(13.0, 11.0), 5.0);
-                if (pill < 0.0) {
-                    col = vec3<f32>(0.85, 0.85, 0.85);
-                }
-            }
-            let front_box = sd_rounded_box(rel_sq - vec2<f32>(-1.8, 1.8), vec2<f32>(5.6, 5.6), 2.0);
-            let front_stroke = abs(front_box) - 0.75;
-            let back_box = sd_rounded_box(rel_sq - vec2<f32>(2.2, -2.2), vec2<f32>(5.4, 5.4), 2.0);
-            let back_stroke = max(abs(back_box) - 0.75, -front_box - 0.8);
-            let d_icon = min(front_stroke, back_stroke);
-            let a_icon = 1.0 - smoothstep(-0.45 / s, 0.55 / s, d_icon);
-            let icon_c = select(vec3<f32>(0.42, 0.42, 0.45), vec3<f32>(0.18, 0.18, 0.20), u.hover_id == 20);
-            col = mix(col, icon_c, a_icon);
-        }
-
-        // 左侧按钮 22 切换主屏发声端或应用窗口的本地静音状态。
-        let is_audio_on = u.is_audio_on != 0u;
-        let c_spk = vec2<f32>(sx0 + 92.0 * s, cy);
-        let rel_spk = (vec2<f32>(px, top_py) - c_spk) / s;
-        if (abs(rel_spk.x) < 16.0 && abs(rel_spk.y) < 14.0) {
-            if (u.hover_id == 22 || u.pressed_id == 22 || is_audio_on) {
-                let pill = sd_rounded_box(rel_spk, vec2<f32>(13.0, 11.0), 5.0);
-                if (pill < 0.0) {
-                    if (is_audio_on) {
-                        col = select(vec3<f32>(0.83, 0.88, 0.96), vec3<f32>(0.78, 0.84, 0.94), u.hover_id == 22);
-                    } else {
-                        col = vec3<f32>(0.85, 0.85, 0.85);
-                    }
-                }
-            }
-            // 扬声器箱体 + 锥盆轮廓
-            let d_box = abs(sd_rounded_box(rel_spk - vec2<f32>(-5.0, 0.0), vec2<f32>(1.8, 2.5), 0.6)) - 0.72;
-            let d_cone_t = sd_segment(rel_spk, vec2<f32>(-3.4, -2.3), vec2<f32>(0.4, -5.2)) - 0.72;
-            let d_cone_b = sd_segment(rel_spk, vec2<f32>(-3.4, 2.3), vec2<f32>(0.4, 5.2)) - 0.72;
-            let d_cone_r = sd_segment(rel_spk, vec2<f32>(0.4, -5.2), vec2<f32>(0.4, 5.2)) - 0.72;
-            var d_spk = min(min(d_box, d_cone_t), min(d_cone_b, d_cone_r));
-            if (is_audio_on) {
-                let arc_c = rel_spk - vec2<f32>(0.2, 0.0);
-                let r1 = length(arc_c);
-                var d_w1 = 99.0;
-                if (arc_c.x > 1.0 && abs(arc_c.y) < 3.1) {
-                    d_w1 = abs(r1 - 3.6) - 0.68;
-                }
-                var d_w2 = 99.0;
-                if (arc_c.x > 1.8 && abs(arc_c.y) < 5.2) {
-                    d_w2 = abs(r1 - 6.2) - 0.68;
-                }
-                d_spk = min(d_spk, min(d_w1, d_w2));
-            } else {
-                let d_x1 = sd_segment(rel_spk, vec2<f32>(2.8, -2.5), vec2<f32>(6.8, 2.5)) - 0.72;
-                let d_x2 = sd_segment(rel_spk, vec2<f32>(2.8, 2.5), vec2<f32>(6.8, -2.5)) - 0.72;
-                d_spk = min(d_spk, min(d_x1, d_x2));
-            }
-            let a_spk = 1.0 - smoothstep(-0.45 / s, 0.55 / s, d_spk);
-            var spk_c = vec3<f32>(0.44, 0.44, 0.47);
-            if (is_audio_on) {
-                spk_c = vec3<f32>(0.08, 0.38, 0.88);
-            } else if (u.hover_id == 22) {
-                spk_c = vec3<f32>(0.20, 0.20, 0.22);
-            }
-            col = mix(col, spk_c, a_spk);
-        }
-
-        // 右侧窗口控制：最小化（11）、缩放（12）、关闭（10）。
-        let r_btn = 11.5 * s;
-
-        // 按钮 11：最小化（─）。
-        let c_min = vec2<f32>(sx1 - 92.0 * s, cy);
-        let d_min = length(vec2<f32>(px, top_py) - c_min) - r_btn;
-        if (d_min < 1.0) {
-            var btn_bg = vec3<f32>(0.882, 0.882, 0.882);
-            if (u.pressed_id == 11) {
-                btn_bg = vec3<f32>(0.78, 0.78, 0.78);
-            } else if (u.hover_id == 11) {
-                btn_bg = vec3<f32>(0.83, 0.83, 0.83);
-            }
-            col = mix(col, btn_bg, 1.0 - smoothstep(-0.6, 0.6, d_min));
-            let rel = (vec2<f32>(px, top_py) - c_min) / s;
-            let m_d = sd_segment(rel, vec2<f32>(-4.2, 1.0), vec2<f32>(4.2, 1.0)) - 0.8;
-            let m_a = 1.0 - smoothstep(-0.45 / s, 0.55 / s, m_d);
-            col = mix(col, vec3<f32>(0.18, 0.18, 0.20), m_a);
-        }
-
-        // 按钮 12：缩放（□）。
-        let c_max = vec2<f32>(sx1 - 58.0 * s, cy);
-        let d_max = length(vec2<f32>(px, top_py) - c_max) - r_btn;
-        if (d_max < 1.0) {
-            var btn_bg = vec3<f32>(0.882, 0.882, 0.882);
-            if (u.pressed_id == 12) {
-                btn_bg = vec3<f32>(0.78, 0.78, 0.78);
-            } else if (u.hover_id == 12) {
-                btn_bg = vec3<f32>(0.83, 0.83, 0.83);
-            }
-            col = mix(col, btn_bg, 1.0 - smoothstep(-0.6, 0.6, d_max));
-            let rel = (vec2<f32>(px, top_py) - c_max) / s;
-            let b_d = abs(sd_rounded_box(rel, vec2<f32>(3.8, 3.8), 0.8)) - 0.75;
-            let b_a = 1.0 - smoothstep(-0.45 / s, 0.55 / s, b_d);
-            col = mix(col, vec3<f32>(0.18, 0.18, 0.20), b_a);
-        }
-
-        // 按钮 10：关闭（×）。
-        let c_cls = vec2<f32>(sx1 - 24.0 * s, cy);
-        let d_cls = length(vec2<f32>(px, top_py) - c_cls) - r_btn;
-        if (d_cls < 1.0) {
-            var btn_bg = vec3<f32>(0.882, 0.882, 0.882);
-            var fg_col = vec3<f32>(0.18, 0.18, 0.20);
-            if (u.pressed_id == 10) {
-                btn_bg = vec3<f32>(0.78, 0.20, 0.20);
-                fg_col = vec3<f32>(1.0, 1.0, 1.0);
-            } else if (u.hover_id == 10) {
-                btn_bg = vec3<f32>(0.898, 0.224, 0.208);
-                fg_col = vec3<f32>(1.0, 1.0, 1.0);
-            }
-            col = mix(col, btn_bg, 1.0 - smoothstep(-0.6, 0.6, d_cls));
-            let rel = (vec2<f32>(px, top_py) - c_cls) / s;
-            let x_d = min(
-                sd_segment(rel, vec2<f32>(-3.6, -3.6), vec2<f32>(3.6, 3.6)),
-                sd_segment(rel, vec2<f32>(-3.6, 3.6), vec2<f32>(3.6, -3.6))
-            ) - 0.8;
-            let x_a = 1.0 - smoothstep(-0.45 / s, 0.55 / s, x_d);
-            col = mix(col, fg_col, x_a);
-        }
+        // 中心与按钮编号对应 input.rs 的 hit_test_chrome_with_rect。
+        let top = vec2<f32>(px, top_py);
+        // 置顶、刷新 IDR、声音。
+        col = toolbar_button(col, top - vec2<f32>(sx0 + 24.0 * s, cy), s, 21);
+        col = toolbar_button(col, top - vec2<f32>(sx0 + 58.0 * s, cy), s, 20);
+        col = toolbar_button(col, top - vec2<f32>(sx0 + 92.0 * s, cy), s, 22);
+        // 最小化、缩放、关闭。
+        col = toolbar_button(col, top - vec2<f32>(sx1 - 92.0 * s, cy), s, 11);
+        col = toolbar_button(col, top - vec2<f32>(sx1 - 58.0 * s, cy), s, 12);
+        col = toolbar_button(col, top - vec2<f32>(sx1 - 24.0 * s, cy), s, 10);
 
         return format_shell_pixel_anim(col, outer_d, ease_alpha);
     }

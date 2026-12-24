@@ -1,6 +1,6 @@
 //! BLE GATT 小米互传文件数据面（`com.miui.mishare.connectivity:miShareBasic`）。
 
-use interconnect_core::driver_api::BleAddress as Address;
+use interconnect_core::driver_api::BleEndpoint;
 use interconnect_core::sdk::ble::{BleSessionManager, GattClient};
 use crate::continuity::auth::d2d_cipher::DirectionalD2dKeys;
 use crate::continuity::channel_rpc::{
@@ -47,7 +47,7 @@ impl MiShareGattSession {
     pub async fn send_mishare_file(
         adapter: Arc<BleSessionManager>,
         ft_engine: Arc<super::FileTransferEngine>,
-        addr: Address,
+        endpoint: BleEndpoint,
         fallback_short_id: [u8; 4],
         file_path: &std::path::Path,
         transfer_id: &str,
@@ -64,7 +64,7 @@ impl MiShareGattSession {
         stop: &interconnect_core::driver_api::StopToken,
     ) -> Result<String> {
         // 互传已经开始后不得隐式重复传输，尤其不能重试对端主动拒连。
-        run_interactive_gatt_once(&adapter, addr, can_connect, "MiShare", |client| async move {
+        run_interactive_gatt_once(&adapter, endpoint, can_connect, "MiShare", |client| async move {
             Self(client)
             .send_mishare_file_inner(
                 ft_engine,
@@ -109,11 +109,13 @@ impl MiShareGattSession {
             wrap_packet_file_metadata_with_tag,
         };
         use crate::services::file_transfer::protocol::{
-            MiShareFileInfo, MiShareFileSendComplete, MiShareFileSendProtocol,
-            MiShareFileSendRequest, MiShareFileSendRequestResponse, MiShareFileSendCompleteResponse, MishareControlSession,
-            MISHARE_TAG_FILE_SEND_CANCEL, MISHARE_TAG_FILE_SEND_COMPLETE,
-            MISHARE_TAG_FILE_SEND_COMPLETE_RESPONSE, MISHARE_TAG_FILE_SEND_ERROR,
-            MISHARE_TAG_FILE_SEND_REQUEST, MISHARE_TAG_FILE_SEND_RESPONSE,
+            evaluate_mishare_send_request_response, validate_mishare_complete_response,
+            MiShareFileInfo, MiShareFileSendComplete, MiShareFileSendCompleteResponse,
+            MiShareFileSendProtocol, MiShareFileSendRequest, MiShareFileSendRequestResponse,
+            MiShareSendRequestReply, MishareControlSession, MISHARE_TAG_FILE_SEND_CANCEL,
+            MISHARE_TAG_FILE_SEND_COMPLETE, MISHARE_TAG_FILE_SEND_COMPLETE_RESPONSE,
+            MISHARE_TAG_FILE_SEND_ERROR, MISHARE_TAG_FILE_SEND_REQUEST,
+            MISHARE_TAG_FILE_SEND_RESPONSE,
         };
 
         let meta = crate::services::file_transfer::FileTransferEngine::prepare_outbound_meta(
@@ -199,6 +201,7 @@ impl MiShareGattSession {
 
         let mut control = MishareControlSession::default();
         let mut file_meta_sent = false;
+        let mut peer_task_id: Option<String> = None;
         let mut file_stream_sent = false;
         let mut stream_finished_at: Option<std::time::Instant> = None;
         let mut stream_acked_by_phone = false;
@@ -220,7 +223,18 @@ impl MiShareGattSession {
                 let raw_payload = match link.reader.receive(&mut notify_stream, wait_dur, |data| debug!(%self.endpoint, bytes = data.len(), "MiShare GATT notify")).await {
                     BleBusinessFrame::Frame(payload) => payload,
                     BleBusinessFrame::Partial => continue,
-                    BleBusinessFrame::Closed => break,
+                    BleBusinessFrame::Closed => {
+                        if stream_acked_by_phone && complete_sent && !cancel() {
+                            info!(
+                                %self.endpoint,
+                                %transfer_id,
+                                "手机已确认 BLE 文件流接收完成，未额外返回 FileSendCompleteResponse（或已关闭通道），按完成收尾"
+                            );
+                            progress_cb(file_size, true);
+                            return Ok("蓝牙".to_string());
+                        }
+                        break;
+                    }
                     BleBusinessFrame::Timeout => {
                         if link.on_timeout() {
                             if let Some(packet) = link.opening() { self.write_payload(packet).await?; }
@@ -246,7 +260,16 @@ impl MiShareGattSession {
                             }
                             continue;
                         }
-                        if stream_acked_by_phone {
+                        if stream_acked_by_phone && complete_sent && !cancel() {
+                            info!(
+                                %self.endpoint,
+                                %transfer_id,
+                                "手机已确认 BLE 文件流接收完成，未额外返回 FileSendCompleteResponse（或已关闭通道），按完成收尾"
+                            );
+                            progress_cb(file_size, true);
+                            return Ok("蓝牙".to_string());
+                        }
+                        if complete_sent {
                             bail!("互传数据已发送，但手机未确认业务完成");
                         }
                         break;
@@ -438,13 +461,19 @@ impl MiShareGattSession {
                                     let resp = MiShareFileSendRequestResponse::decode(
                                         &mishare_proto.body[..],
                                     )?;
-                                    if resp.request_id != 1 || resp.task_id != transfer_id { continue; }
-                                    if resp.reject_reason != 0 {
-                                        ft_engine.mark_rejected(transfer_id, &resp.reject_reason);
-                                        bail!(
-                                            "手机拒绝了隔空互传请求 (reject_reason={})",
-                                            resp.reject_reason
-                                        );
+                                    match evaluate_mishare_send_request_response(transfer_id, &resp)
+                                    {
+                                        MiShareSendRequestReply::Rejected(reason) => {
+                                            ft_engine.mark_rejected(transfer_id, &reason);
+                                            bail!(
+                                                "手机拒绝了隔空互传请求 (reject_reason={reason})"
+                                            );
+                                        }
+                                        MiShareSendRequestReply::Accepted {
+                                            peer_task_id: accepted_task_id,
+                                        } => {
+                                            peer_task_id = accepted_task_id;
+                                        }
                                     }
                                     if !file_meta_sent {
                                         file_meta_sent = true;
@@ -464,7 +493,12 @@ impl MiShareGattSession {
                                 }
                                 MISHARE_TAG_FILE_SEND_COMPLETE_RESPONSE => {
                                     let response = MiShareFileSendCompleteResponse::decode(mishare_proto.body.as_slice())?;
-                                    if !complete_sent || response.request_id != 1 || response.task_id != transfer_id || cancel() { continue; }
+                                    if !complete_sent || cancel() { continue; }
+                                    validate_mishare_complete_response(
+                                        transfer_id,
+                                        peer_task_id.as_deref(),
+                                        &response,
+                                    )?;
                                     info!(%self.endpoint, "Phone sent FileSendCompleteResponse! MiShare BLE transfer complete");
                                     progress_cb(file_size, true);
                                     sleep(Duration::from_millis(250)).await;

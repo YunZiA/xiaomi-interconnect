@@ -18,6 +18,13 @@ struct NotificationRouteActivity {
 }
 
 impl RouteActivity for NotificationRouteActivity {
+    fn supports_capabilities(
+        &self,
+        capabilities: crate::continuity::device_type::DeviceCapabilities,
+    ) -> bool {
+        capabilities.notification_relay
+    }
+
     fn attach(&mut self, peer: &PeerIdentity) {
         let peer_id = peer.short_id.to_string();
         self.route = Some(self.service.attach_client_route(&peer_id));
@@ -148,5 +155,24 @@ mod tests {
         let now = Instant::now() + Duration::from_secs(1);
         assert_eq!(route.due_channel_opens(local, now).len(), 1);
         assert_eq!(decode_frames(route.poll_topic_frames(local, now).unwrap()), vec![(3, "exc_key".into())]);
+    }
+
+    #[test]
+    fn notification_activity_only_supports_devices_with_notification_relay() {
+        use crate::continuity::device_type::DeviceKind;
+
+        let service = Arc::new(NotifyTransService::new());
+        let activity = NotificationRouteActivity {
+            service,
+            route: None,
+            peer_id: None,
+            sequence: 0,
+            rpc_opened: false,
+        };
+        assert!(activity.supports_capabilities(DeviceKind::XiaomiPhone.capabilities()));
+        assert!(activity.supports_capabilities(DeviceKind::XiaomiPad.capabilities()));
+        assert!(!activity.supports_capabilities(DeviceKind::XiaomiPc.capabilities()));
+        assert!(!activity.supports_capabilities(DeviceKind::OtherPc.capabilities()));
+        assert!(!activity.supports_capabilities(DeviceKind::AppleMac.capabilities()));
     }
 }

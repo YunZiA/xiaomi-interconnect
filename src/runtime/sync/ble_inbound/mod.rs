@@ -8,7 +8,8 @@ mod pull;
 
 pub(in crate::runtime) use self::admission::BleAdmission;
 use self::adv_state::{
-    remember_unsequenced_text, AdvertisedPull, AdvertisementIdentity, AdvertisementStates, PollWake,
+    remember_polled_clipboard, AdvertisedPull, AdvertisementIdentity, AdvertisementStates,
+    PollWake, PolledClipboardRecord,
 };
 #[cfg(test)]
 use self::adv_state::{PullOutcome, PullSlot};
@@ -36,15 +37,19 @@ pub(in crate::runtime) struct NativeBleFetch {
 }
 
 impl Runtime {
-    /// BLE 外设线路只能调度已观测到的可信端点；中心线路独占同一设备连接，不能另开拉取线路。
+    /// BLE 认证外设线路收到超长文本宣告时，调度到专用 GATT 拉取器。
     pub(crate) fn queue_native_ble_fetch(
         self: &Arc<Self>,
         route: &TopicRouteContext,
         target: crate::continuity::channel_rpc::ClipboardFetchTarget,
     ) -> anyhow::Result<()> {
         use crate::continuity::channel_rpc::ClipboardFetchTarget;
-        anyhow::ensure!(route.medium == MediumKind::Ble && route.direction == ChannelDirection::Inbound
-            && route.trust == AuthenticatedTrust::SameAccount, "当前线路不支持专用 BLE 剪贴板拉取");
+        anyhow::ensure!(
+            route.medium == MediumKind::Ble
+                && route.direction == ChannelDirection::Inbound
+                && route.trust == AuthenticatedTrust::SameAccount,
+            "当前线路不支持专用 BLE 剪贴板拉取"
+        );
         anyhow::ensure!(self.cross_device_flow_enabled() && self.clipboard_sync_enabled(), "剪贴板同步已关闭");
         let ClipboardFetchTarget::Text { sequence_id, item_id, mime_code } = target else {
             anyhow::bail!("仅 BLE 线路尚不支持剪贴板文件拉取");
@@ -55,7 +60,8 @@ impl Runtime {
         let device_id = route.peer.short_id.to_string();
         anyhow::ensure!(gatt_auth::trusted_current_peer(self, &route.peer.cert_did)
             .is_some_and(|peer| peer.short_id == device_id), "剪贴板来源身份已失效");
-        let target_addr = self.admitted_ble_route_address(&device_id)
+        let target_endpoint = self
+            .admitted_ble_route_endpoint(&device_id)
             .ok_or_else(|| anyhow::anyhow!("未观测到可用的 BLE 拉取端点"))?;
         let device_name = self.engine.snapshot().peers.into_iter()
             .find(|peer| route.peer.matches(&peer.device_id))
@@ -66,48 +72,64 @@ impl Runtime {
         slot.as_ref().ok_or_else(|| anyhow::anyhow!("BLE 剪贴板调度器未运行"))?
             .try_send(NativeBleFetch {
                 sdk_generation, account_generation,
-                pull: AdvertisedPull { target_addr, device_id, device_name, source_name: route.peer.cert_did.clone(),
+                pull: AdvertisedPull { target_endpoint, device_id, device_name, source_name: route.peer.cert_did.clone(),
                     sequence_id, item_id, mime_code },
             }).map_err(|_| anyhow::anyhow!("BLE 剪贴板调度队列不可用"))
     }
 
     /// 显式业务读取候选端点时复核账号、类型和当前 BLE 运行代次。后续仍须完成业务认证。
-    pub(crate) fn admitted_ble_route_address(
+    pub(crate) fn admitted_ble_route_endpoint(
         &self,
         device_id: &str,
-    ) -> Option<interconnect_core::driver_api::BleAddress> {
+    ) -> Option<interconnect_core::driver_api::BleEndpoint> {
         let key = device_id.trim().to_ascii_uppercase();
         let admission = self.transport.ble_admission.lock_or_recover().clone()?;
-        let address = self
+        let endpoint = self
             .transport
-            .ble_device_addresses
+            .ble_device_endpoints
             .lock_or_recover()
             .get(&key)
-            .copied()?;
-        if admission.admitted_type(self, &key, address).is_some() {
-            return Some(address);
+            .cloned()?;
+        if admission.admitted_type(self, &key, &endpoint).is_some() {
+            return Some(endpoint);
         }
-        let mut addresses = self.transport.ble_device_addresses.lock_or_recover();
-        if addresses.get(&key) == Some(&address) {
-            addresses.remove(&key);
+        let mut endpoints = self.transport.ble_device_endpoints.lock_or_recover();
+        if endpoints
+            .get(&key)
+            .is_some_and(|existing| existing.peripheral_id == endpoint.peripheral_id)
+        {
+            endpoints.remove(&key);
         }
         None
     }
 
-    pub(crate) fn admitted_ble_addresses(
+    /// 校验指定端点在当前账号与 BLE 运行代次下是否仍满足准入条件（不受同设备其他广播集刷新路由表影响）。
+    pub(crate) fn is_ble_endpoint_admitted(
         &self,
-    ) -> Vec<(String, interconnect_core::driver_api::BleAddress)> {
+        device_id: &str,
+        endpoint: &interconnect_core::driver_api::BleEndpoint,
+    ) -> bool {
+        let key = device_id.trim().to_ascii_uppercase();
+        let Some(admission) = self.transport.ble_admission.lock_or_recover().clone() else {
+            return false;
+        };
+        admission.admitted_type(self, &key, endpoint).is_some()
+    }
+
+    pub(crate) fn admitted_ble_endpoints(
+        &self,
+    ) -> Vec<(String, interconnect_core::driver_api::BleEndpoint)> {
         let ids: Vec<_> = self
             .transport
-            .ble_device_addresses
+            .ble_device_endpoints
             .lock_or_recover()
             .keys()
             .cloned()
             .collect();
         ids.into_iter()
             .filter_map(|id| {
-                self.admitted_ble_route_address(&id)
-                    .map(|address| (id, address))
+                self.admitted_ble_route_endpoint(&id)
+                    .map(|endpoint| (id, endpoint))
             })
             .collect()
     }
@@ -199,14 +221,17 @@ impl Runtime {
                     };
                     let mut last_keys_reload = std::time::Instant::now();
                     let cached_keys = Arc::new(tokio::sync::Mutex::new(load_keys()));
-                    // 无可靠序号的轮询只在内容变化时投递，不能用它屏蔽有序号的广播事件。
-                    let mut initial_polled_text = HashMap::<String, String>::new();
+                    // 周期拉取按 (sequence_id, text) 去重；启动历史无序列号，首次命中同文时绑定序列号而不重放。
+                    let mut initial_polled_text = HashMap::<String, PolledClipboardRecord>::new();
                     if let Ok(records) = runtime.daemon_history_records() {
                         for record in records {
                             if let Some(device_id) = record.source_device_id.as_deref() {
                                 let key = device_id.trim().to_ascii_uppercase();
                                 if !key.is_empty() {
-                                    initial_polled_text.entry(key).or_insert(record.content);
+                                    initial_polled_text.entry(key).or_insert(PolledClipboardRecord {
+                                        sequence_id: None,
+                                        text: record.content,
+                                    });
                                 }
                             }
                         }
@@ -226,17 +251,17 @@ impl Runtime {
                     // 同一代次内由调度器消费；旧任务不能清除新刷新请求。
                     let mut forced_info_sync = HashSet::<String>::new();
                     let (poll_retry_tx, mut poll_retry_rx) = tokio::sync::mpsc::unbounded_channel::<PollWake>();
-                    let mut latest_fcc0_addr: HashMap<String, (interconnect_core::driver_api::BleAddress, std::time::Instant)> = HashMap::new();
-                    let successful_ble_peers: Arc<tokio::sync::Mutex<HashMap<String, (interconnect_core::driver_api::BleAddress, String)>>> =
+                    let mut latest_fcc0_endpoint: HashMap<String, (interconnect_core::driver_api::BleEndpoint, std::time::Instant)> = HashMap::new();
+                    let successful_ble_peers: Arc<tokio::sync::Mutex<HashMap<String, (interconnect_core::driver_api::BleEndpoint, String)>>> =
                         Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-                    let unconnectable_addrs: Arc<tokio::sync::Mutex<HashMap<interconnect_core::driver_api::BleAddress, std::time::Instant>>> =
+                    let unconnectable_endpoints: Arc<tokio::sync::Mutex<HashMap<interconnect_core::driver_api::BlePeripheralId, std::time::Instant>>> =
                         Arc::new(tokio::sync::Mutex::new(HashMap::new()));
                     let learned_d2d_keys: Arc<tokio::sync::Mutex<HashMap<String, ([u8; 32], u32)>>> =
                         Arc::new(tokio::sync::Mutex::new(HashMap::new()));
                     let consecutive_ble_failures: Arc<std::sync::Mutex<HashMap<String, u8>>> =
                         Arc::new(std::sync::Mutex::new(HashMap::new()));
                     let last_device_info_sync = Arc::new(identity_refresh::DeviceInfoRefresh::default());
-                    let mut pull_tick = tokio::time::interval(std::time::Duration::from_secs(2));
+                    let mut pull_tick = tokio::time::interval(std::time::Duration::from_secs(1));
                     pull_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     // UI「刷新状态」信号通道；循环退出时 Drop 会清空槽位。
                     let (ble_refresh_tx, mut ble_refresh_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -265,77 +290,108 @@ impl Runtime {
                                 let observed_account_generation = runtime.account_session_generation();
                                 let observed_at = observation.observed_at;
                                 let adv = observation.advertisement;
-                                if let Some(endpoint) = adv.endpoint.as_ref() {
-                                    // 旧业务的拉取 API 仍以六字节地址为键。SDK 已缓存原生观察端点；无地址端点不进入此旧调度器。
-                                    if endpoint.address != Some(adv.address) {
-                                        continue;
-                                    }
+                                let Some(endpoint) = adv.endpoint.clone() else {
+                                    continue;
+                                };
+                                if !adapter.remember_endpoint(endpoint.clone()) {
+                                    continue;
                                 }
                                 admission.observe(&runtime, &adv, observed_at);
-                                if let Some(device) = crate::continuity::discovery::mdns::DiscoveredXiaomiDevice::from_ble_advertisement(&adv) {
-                                    let admitted = admission.admitted_type(&runtime, &device.device_id, adv.address).is_some();
-                                    if admitted && adv.is_fcc0 {
-                                        latest_fcc0_addr.insert(
+                                if let Some(mut device) = crate::continuity::discovery::mdns::DiscoveredXiaomiDevice::from_ble_advertisement(&adv) {
+                                    device.device_id = admission.resolve_device_id(&runtime, &device.device_id);
+                                    let is_canonical_id = device.device_id.len() == 8;
+                                    let admitted = admission.admitted_type(&runtime, &device.device_id, &endpoint).is_some();
+                                    let should_keep_existing = |existing_endpoint: Option<interconnect_core::driver_api::BleEndpoint>| {
+                                        let runtime = Arc::clone(&runtime);
+                                        let adapter = Arc::clone(&adapter);
+                                        let admission = admission.clone();
+                                        let device_id = device.device_id.clone();
+                                        let endpoint_id = endpoint.peripheral_id.clone();
+                                        async move {
+                                            match existing_endpoint {
+                                                Some(prev) if prev.peripheral_id != endpoint_id => {
+                                                    let prior_authenticated = runtime
+                                                        .transport
+                                                        .ble_authenticated_devices
+                                                        .lock_or_recover()
+                                                        .contains(&device_id.to_ascii_uppercase());
+                                                    if prior_authenticated
+                                                        && admission
+                                                            .admitted_type(&runtime, &device_id, &prev)
+                                                            .is_some()
+                                                    {
+                                                        adapter.is_endpoint_connected(&prev).await
+                                                    } else {
+                                                        false
+                                                    }
+                                                }
+                                                _ => false,
+                                            }
+                                        }
+                                    };
+                                    if admitted && is_canonical_id && adv.is_fcc0 {
+                                        latest_fcc0_endpoint.insert(
                                             device.device_id.clone(),
-                                            (adv.address, std::time::Instant::now()),
+                                            (endpoint.clone(), std::time::Instant::now()),
                                         );
-                                        let existing_addr = runtime
+                                        let existing_endpoint = runtime
                                             .transport
-                                            .ble_device_addresses
+                                            .ble_device_endpoints
                                             .lock()
                                             .unwrap()
                                             .get(&device.device_id.to_ascii_uppercase())
-                                            .copied();
-                                        let keep_existing = match existing_addr {
-                                            Some(prev) if prev != adv.address => {
-                                                let prior_authenticated = runtime.transport.ble_authenticated_devices.lock_or_recover().contains(&device.device_id.to_ascii_uppercase());
-                                                let prev_conn = if prior_authenticated && admission.admitted_type(&runtime, &device.device_id, prev).is_some() { adapter.is_connected(prev).await } else { false };
-                                                prev_conn
-                                            }
-                                            _ => false,
-                                        };
-                                        if !keep_existing {
+                                            .cloned();
+                                        if !should_keep_existing(existing_endpoint).await {
                                             runtime
                                                 .transport
-                                                .ble_device_addresses
+                                                .ble_device_endpoints
                                                 .lock()
                                                 .unwrap()
-                                                .insert(device.device_id.to_ascii_uppercase(), adv.address);
+                                                .insert(device.device_id.to_ascii_uppercase(), endpoint.clone());
                                         }
-                                    } else if admitted && !successful_ble_peers.lock().await.contains_key(&device.device_id) {
-                                        let has_fresh_fcc0 = latest_fcc0_addr
+                                    } else if admitted && is_canonical_id {
+                                        let has_fresh_fcc0 = latest_fcc0_endpoint
                                             .get(&device.device_id)
                                             .is_some_and(|(_, seen)| seen.elapsed() < std::time::Duration::from_secs(60));
                                         if !has_fresh_fcc0 {
-                                            runtime
+                                            let existing_endpoint = runtime
                                                 .transport
-                                                .ble_device_addresses
+                                                .ble_device_endpoints
                                                 .lock()
                                                 .unwrap()
-                                                .insert(device.device_id.to_ascii_uppercase(), adv.address);
+                                                .get(&device.device_id.to_ascii_uppercase())
+                                                .cloned();
+                                            if !should_keep_existing(existing_endpoint).await {
+                                                runtime
+                                                    .transport
+                                                    .ble_device_endpoints
+                                                    .lock()
+                                                    .unwrap()
+                                                    .insert(device.device_id.to_ascii_uppercase(), endpoint.clone());
+                                            }
                                         }
                                     } else if !admitted {
                                         let key = device.device_id.to_ascii_uppercase();
-                                        let mut addresses = runtime.transport.ble_device_addresses.lock_or_recover();
-                                        if addresses.get(&key) == Some(&adv.address) { addresses.remove(&key); }
-                                        if latest_fcc0_addr.get(&device.device_id).is_some_and(|(address, _)| *address == adv.address) {
-                                            latest_fcc0_addr.remove(&device.device_id);
+                                        let mut endpoints = runtime.transport.ble_device_endpoints.lock_or_recover();
+                                        if endpoints.get(&key).is_some_and(|existing| existing.peripheral_id == endpoint.peripheral_id) {
+                                            endpoints.remove(&key);
+                                        }
+                                        if latest_fcc0_endpoint.get(&device.device_id).is_some_and(|(existing, _)| existing.peripheral_id == endpoint.peripheral_id) {
+                                            latest_fcc0_endpoint.remove(&device.device_id);
                                         }
                                     }
-                                    // 广播地址是设备当前所在的直接证据（RPA 会轮换）：已知条目
-                                    // 的地址过期时就地更新，否则周期兜底会反复拉取死地址
-                                    // （"Xiaomi GATT service not found"）无法自愈——实测两台
-                                    // 手机同时轮换后旧地址被打 4 分钟，直到重启才恢复。
+                                    // 广播端点是设备当前所在的直接证据（RPA/外设标识可能轮换）：已知条目
+                                    // 过期时就地更新，否则周期兜底会反复拉取旧端点无法自愈。
                                     if admitted {
                                         if let Some(entry) = successful_ble_peers.lock().await.get_mut(&device.device_id) {
-                                            entry.0 = adv.address;
+                                            entry.0 = endpoint.clone();
                                         }
                                     }
                                     tracing::debug!(
                                         device_id = %device.device_id,
-                                        address = %adv.address,
+                                        endpoint = %endpoint,
                                         is_fcc0 = adv.is_fcc0,
-                                        "BLE 广播观测到的设备地址"
+                                        "BLE 广播观测到的设备端点"
                                     );
 
                                     let mut keys = cached_keys.lock().await.clone();
@@ -393,7 +449,12 @@ impl Runtime {
                                             ) {
                                                 pending_urgent.remove(&device.device_id.to_ascii_uppercase());
                                                 if let Ok(mut last) = last_polled_text.lock() {
-                                                    remember_unsequenced_text(&mut last, &device.device_id, &text);
+                                                    remember_polled_clipboard(
+                                                        &mut last,
+                                                        &device.device_id,
+                                                        Some(i32::from(sequence_id)),
+                                                        &text,
+                                                    );
                                                 }
                                                 tracing::info!(text_len = text.len(), %source_name, is_fcc0 = adv.is_fcc0, "Decrypted and extracted inline clipboard text from BLE advertisement!");
                                                 runtime.handle_xiaomi_clipboard_event(&sdk_stop, XiaomiInboundClipboardEvent {
@@ -427,7 +488,7 @@ impl Runtime {
                                                     &device.device_id,
                                                     AdvertisementIdentity::Long(sequence_id, item_id, mime_code),
                                                     Some(AdvertisedPull {
-                                                        target_addr: adv.address,
+                                                        target_endpoint: endpoint.clone(),
                                                         device_id: device.device_id.clone(),
                                                         device_name: device.device_name.clone(),
                                                         source_name,
@@ -440,7 +501,7 @@ impl Runtime {
                                             } else {
                                                 false
                                             };
-                                            if changed && admission.can_connect(&runtime, &device.device_id, adv.address) {
+                                            if changed && admission.can_connect(&runtime, &device.device_id, &endpoint) {
                                                 pending_urgent.insert(device.device_id.to_ascii_uppercase(), priority.enter());
                                             }
                                             spawn_advertised_clipboard_pull(
@@ -482,25 +543,25 @@ impl Runtime {
                                                     states.observe_opaque(&device.device_id, &signature);
                                                 }
                                             }
-                                            let pull_addr = if let Some(working_addr) =
-                                                successful_ble_peers.lock().await.get(&device.device_id).map(|(addr, _)| *addr)
-                                                    .filter(|addr| admission.admitted_type(&runtime, &device.device_id, *addr).is_some())
+                                            let pull_endpoint = if let Some(working_endpoint) =
+                                                successful_ble_peers.lock().await.get(&device.device_id).map(|(ep, _)| ep.clone())
+                                                    .filter(|ep| admission.admitted_type(&runtime, &device.device_id, ep).is_some())
                                             {
-                                                working_addr
+                                                working_endpoint
                                             } else {
-                                                let candidate_addr = latest_fcc0_addr
+                                                let candidate_endpoint = latest_fcc0_endpoint
                                                     .get(&device.device_id)
-                                                    .and_then(|(fcc0_addr, seen_at)| {
+                                                    .and_then(|(fcc0_ep, seen_at)| {
                                                         (now.duration_since(*seen_at)
                                                             < std::time::Duration::from_secs(60))
-                                                        .then_some(*fcc0_addr)
+                                                        .then(|| fcc0_ep.clone())
                                                     })
-                                                    .filter(|addr| admission.admitted_type(&runtime, &device.device_id, *addr).is_some())
-                                                    .unwrap_or(adv.address);
-                                                let is_dead = unconnectable_addrs
+                                                    .filter(|ep| admission.admitted_type(&runtime, &device.device_id, ep).is_some())
+                                                    .unwrap_or_else(|| endpoint.clone());
+                                                let is_dead = unconnectable_endpoints
                                                     .lock()
                                                     .await
-                                                    .get(&candidate_addr)
+                                                    .get(&candidate_endpoint.peripheral_id)
                                                     .is_some_and(|at| {
                                                         now.duration_since(*at)
                                                             < std::time::Duration::from_secs(15)
@@ -508,15 +569,15 @@ impl Runtime {
                                                 if is_dead {
                                                     continue;
                                                 }
-                                                candidate_addr
+                                                candidate_endpoint
                                             };
                                             latest_pulls.observe(
                                                 &device.device_id,
-                                                pull_addr,
+                                                pull_endpoint,
                                                 &device.device_name,
                                                 signature,
                                                 now,
-                                                periodic_pull_interval(&runtime, &device.device_id),
+                                                periodic_pull_interval(&runtime, &device.device_id, &consecutive_ble_failures),
                                             );
                                         }
                                     }
@@ -530,9 +591,21 @@ impl Runtime {
                                 }
                                 let pull = fetch.pull;
                                 let device_id = pull.device_id.clone();
+                                let alias_matches = runtime
+                                    .transport
+                                    .sdk_peer_aliases
+                                    .lock_or_recover()
+                                    .get(&device_id.to_ascii_uppercase())
+                                    .copied();
                                 if !gatt_auth::trusted_current_peer(&runtime, &pull.source_name)
-                                    .is_some_and(|peer| peer.short_id.eq_ignore_ascii_case(&device_id))
-                                    || !admission.can_connect(&runtime, &device_id, pull.target_addr) {
+                                    .is_some_and(|peer| {
+                                        peer.short_id.eq_ignore_ascii_case(&device_id)
+                                            || alias_matches.is_some_and(|short| {
+                                                peer.short_id
+                                                    .eq_ignore_ascii_case(&short.to_string())
+                                            })
+                                    })
+                                    || !admission.can_connect(&runtime, &device_id, &pull.target_endpoint) {
                                     continue;
                                 }
                                 let changed = advertisement_states.lock().is_ok_and(|mut states| states.observe(
@@ -585,11 +658,11 @@ impl Runtime {
                                     tracing::info!(count = device_ids.len(), "Device refresh requested; forcing BLE device info sync");
                                 }
                                 for device_id in &device_ids {
-                                    let address = successful_ble_peers.lock().await.get(device_id).map(|(addr, _)| *addr)
+                                    let endpoint = successful_ble_peers.lock().await.get(device_id).map(|(ep, _)| ep.clone())
                                         .or_else(|| advertisement_states.lock().ok().and_then(|states| {
-                                            states.entries.get(&device_id.to_ascii_uppercase())?.pull.as_ref().map(|pull| pull.target_addr)
+                                            states.entries.get(&device_id.to_ascii_uppercase())?.pull.as_ref().map(|pull| pull.target_endpoint.clone())
                                         }));
-                                    if !address.is_some_and(|addr| admission.can_connect(&runtime, device_id, addr)) {
+                                    if !endpoint.as_ref().is_some_and(|ep| admission.can_connect(&runtime, device_id, ep)) {
                                         continue;
                                     }
                                     let key = device_id.to_ascii_uppercase();
@@ -599,15 +672,15 @@ impl Runtime {
                                     // 忘记上次拉取时间并重排待办，强制拉取立即到期，
                                     // 而不是等 30/45 秒周期兜底。
                                     latest_pulls.forget_started(device_id);
-                                    if let Some((address, name)) = successful_ble_peers
+                                    if let Some((endpoint, name)) = successful_ble_peers
                                         .lock()
                                         .await
                                         .get(device_id)
-                                        .map(|(addr, name)| (*addr, name.clone()))
+                                        .map(|(ep, name)| (ep.clone(), name.clone()))
                                     {
                                         latest_pulls.queue_periodic(
                                             device_id.clone(),
-                                            address,
+                                            endpoint,
                                             name,
                                             now,
                                             Duration::from_millis(120),
@@ -623,13 +696,13 @@ impl Runtime {
                                 // 广播可能停止，已知设备仍需周期拉取；在途的新广播也在此补拉。
                                 let now = std::time::Instant::now();
                                 admission.expire(&runtime, now);
-                                runtime.transport.ble_device_addresses.lock_or_recover().retain(|id, address| admission.admitted_type(&runtime, id, *address).is_some());
-                                latest_fcc0_addr.retain(|id, (address, _)| admission.admitted_type(&runtime, id, *address).is_some());
+                                runtime.transport.ble_device_endpoints.lock_or_recover().retain(|id, endpoint| admission.admitted_type(&runtime, id, endpoint).is_some());
+                                latest_fcc0_endpoint.retain(|id, (endpoint, _)| admission.admitted_type(&runtime, id, endpoint).is_some());
                                 let peers = {
                                     let mut peers = successful_ble_peers.lock().await;
                                     let mut revoked = Vec::new();
-                                    peers.retain(|id, (addr, _)| {
-                                        if admission.admitted_type(&runtime, id, *addr).is_some() {
+                                    peers.retain(|id, (ep, _)| {
+                                        if admission.admitted_type(&runtime, id, ep).is_some() {
                                             true
                                         } else {
                                             revoked.push(id.clone());
@@ -667,7 +740,7 @@ impl Runtime {
                                     .map(|states| {
                                         pending_urgent.retain(|device_id, _| {
                                             states.entries.get(device_id).is_some_and(|state| {
-                                                state.pull.as_ref().is_some_and(|pull| admission.can_connect(&runtime, device_id, pull.target_addr))
+                                                state.pull.as_ref().is_some_and(|pull| admission.can_connect(&runtime, device_id, &pull.target_endpoint))
                                                     && now.saturating_duration_since(state.last_seen) < std::time::Duration::from_secs(600)
                                             })
                                         });
@@ -691,23 +764,23 @@ impl Runtime {
                                         load_d2d_keys,
                                     );
                                 }
-                                for (device_id, (address, name)) in peers {
-                                    let periodic = periodic_pull_interval(&runtime, &device_id);
+                                for (device_id, (endpoint, name)) in peers {
+                                    let periodic = periodic_pull_interval(&runtime, &device_id, &consecutive_ble_failures);
                                     latest_pulls.queue_periodic(
                                         device_id,
-                                        address,
+                                        endpoint,
                                         name,
                                         now,
                                         periodic,
                                     );
                                 }
                                 for device_id in
-                                    latest_pulls.due(now, |id| periodic_pull_interval(&runtime, id))
+                                    latest_pulls.due(now, |id| periodic_pull_interval(&runtime, id, &consecutive_ble_failures))
                                 {
                                     let Some(pull) = latest_pulls.pending(&device_id) else {
                                         continue;
                                     };
-                                    if admission.admitted_type(&runtime, &device_id, pull.address).is_none() {
+                                    if admission.admitted_type(&runtime, &device_id, &pull.endpoint).is_none() {
                                         latest_pulls.forget_device(&device_id);
                                         continue;
                                     }
@@ -722,7 +795,7 @@ impl Runtime {
                                         Arc::clone(&cached_keys),
                                         Arc::clone(&last_polled_text),
                                         Arc::clone(&successful_ble_peers),
-                                        Arc::clone(&unconnectable_addrs),
+                                        Arc::clone(&unconnectable_endpoints),
                                         Arc::clone(&active_gatt_pulls),
                                         Arc::clone(&advertisement_states),
                                         Arc::clone(&learned_d2d_keys),
@@ -755,11 +828,17 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn observe_long(states: &mut AdvertisementStates, sequence_id: u8, now: Instant) {
+        use interconnect_core::driver_api::{BleAddressKind, BleEndpointScope};
+        let target_endpoint = BleEndpointScope::default().issue(
+            b"fixture-long-endpoint".to_vec(),
+            None,
+            BleAddressKind::Unknown,
+        );
         states.observe(
             "phone",
             AdvertisementIdentity::Long(sequence_id, 0, 0xbd),
             Some(AdvertisedPull {
-                target_addr: interconnect_core::driver_api::BleAddress::default(),
+                target_endpoint,
                 device_id: "phone".to_owned(),
                 device_name: "手机".to_owned(),
                 source_name: "手机".to_owned(),
@@ -1022,11 +1101,11 @@ mod tests {
     #[test]
     fn unsequenced_poll_does_not_replay_unchanged_text() {
         let mut last = HashMap::new();
-        assert!(remember_unsequenced_text(&mut last, "phone", "A"));
-        assert!(!remember_unsequenced_text(&mut last, "PHONE", "A"));
-        assert!(remember_unsequenced_text(&mut last, "other", "A"));
-        assert!(remember_unsequenced_text(&mut last, "phone", "B"));
-        assert!(remember_unsequenced_text(&mut last, "phone", "A"));
+        assert!(remember_polled_clipboard(&mut last, "phone", None, "A"));
+        assert!(!remember_polled_clipboard(&mut last, "PHONE", None, "A"));
+        assert!(remember_polled_clipboard(&mut last, "other", None, "A"));
+        assert!(remember_polled_clipboard(&mut last, "phone", None, "B"));
+        assert!(remember_polled_clipboard(&mut last, "phone", None, "A"));
     }
 
     #[test]

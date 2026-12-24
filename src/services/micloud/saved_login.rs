@@ -1,8 +1,12 @@
 //! 登录表单仅缓存账号和记忆选项；密码存入独立的系统密钥环条目。
 
-use crate::host::credential_vault::{system_secret_store, SecretStore, SystemSecretStore};
+use crate::host::credential_vault::SecretStore;
+#[cfg(not(test))]
+use crate::host::credential_vault::{system_secret_store, SystemSecretStore};
 use anyhow::Result;
 use serde_json::{json, Value};
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -10,6 +14,41 @@ use std::{
 };
 
 static LOGIN_STORE_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+static TEST_SAVED_LOGIN_SECRETS: Mutex<BTreeMap<PathBuf, Option<String>>> =
+    Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+struct TestSavedLoginStore {
+    data_dir: PathBuf,
+}
+
+#[cfg(test)]
+impl SecretStore for TestSavedLoginStore {
+    fn lookup(&self) -> Result<Option<String>> {
+        let guard = TEST_SAVED_LOGIN_SECRETS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(guard.get(&self.data_dir).cloned().flatten())
+    }
+
+    fn store(&self, secret: &str) -> Result<()> {
+        let mut guard = TEST_SAVED_LOGIN_SECRETS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(self.data_dir.clone(), Some(secret.to_owned()));
+        Ok(())
+    }
+
+    fn clear(&self) -> Result<()> {
+        let mut guard = TEST_SAVED_LOGIN_SECRETS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(self.data_dir.clone(), None);
+        Ok(())
+    }
+}
 
 fn metadata_path(data_dir: &Path) -> PathBuf {
     data_dir.join("xiaomi/saved_login.json")
@@ -35,9 +74,17 @@ fn metadata_fields(value: &Value) -> (String, bool) {
     (account, remember)
 }
 
+#[cfg(not(test))]
 fn store(data_dir: &Path) -> SystemSecretStore {
     let config = crate::host::config::AppConfig::load_readonly(data_dir);
     system_secret_store(&format!("saved-login:{}", config.device_id), data_dir)
+}
+
+#[cfg(test)]
+fn store(data_dir: &Path) -> TestSavedLoginStore {
+    TestSavedLoginStore {
+        data_dir: data_dir.to_path_buf(),
+    }
 }
 
 fn write_metadata(data_dir: &Path, account: &str, remember: bool) -> Result<()> {
@@ -131,6 +178,37 @@ mod tests {
             ("fixture-account".into(), false)
         );
         assert_eq!(load_saved_login_metadata(&b), (String::new(), true));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_login_credentials_are_isolated_per_data_dir_in_memory_during_tests() {
+        let root =
+            std::env::temp_dir().join(format!("saved-login-mem-{}", uuid::Uuid::new_v4()));
+        let a = root.join("a");
+        let b = root.join("b");
+        save_login_credentials(&a, "fixture-a", "secret-a", true).unwrap();
+        save_login_credentials(&b, "fixture-b", "secret-b", true).unwrap();
+
+        assert_eq!(
+            load_saved_login_credentials(&a),
+            ("fixture-a".into(), "secret-a".into(), true)
+        );
+        assert_eq!(
+            load_saved_login_credentials(&b),
+            ("fixture-b".into(), "secret-b".into(), true)
+        );
+
+        save_login_credentials(&a, "fixture-a", "", false).unwrap();
+        assert_eq!(
+            load_saved_login_credentials(&a),
+            ("fixture-a".into(), String::new(), false)
+        );
+        // 清理目录 a 不得影响目录 b 的内存隔离凭据。
+        assert_eq!(
+            load_saved_login_credentials(&b),
+            ("fixture-b".into(), "secret-b".into(), true)
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

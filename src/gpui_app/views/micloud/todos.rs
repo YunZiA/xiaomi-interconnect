@@ -1,10 +1,12 @@
 //! 小米云待办双栏视图（左栏独立搜索/状态筛选列表，右栏快速新建与选中项详情编辑）。
 
-use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT, FONT_BODY_SM, FONT_CAPTION, FONT_MD, FONT_TITLE, RADIUS_CARD, RADIUS_CARD_SM, RADIUS_XS};
-use crate::gpui_app::components::{InputFrameStyle, ui_input_frame};
+use crate::gpui_app::components::tokens::{
+    FONT_BODY_COMPACT, FONT_BODY_SM, FONT_CAPTION, FONT_MD, RADIUS_CARD, RADIUS_CARD_SM, RADIUS_XS,
+};
+use crate::gpui_app::components::{ui_input_frame, InputFrameStyle};
 use gpui::{
-    Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, div, prelude::*, px,
+    div, prelude::*, px, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled,
 };
 
 use super::render_cloud_error_banner;
@@ -12,14 +14,14 @@ use super::{format_timestamp_ms, icon_svg};
 use crate::application_api::CloudTodoView;
 use crate::gpui_app::components::reset_scroll;
 use crate::gpui_app::components::{
-    ButtonSize, ButtonVariant, CheckboxShape, HEADER_HEIGHT_PX, SegmentedOption, SegmentedSize,
-    WIN_CONTROLS_SAFE_RIGHT_PX, WindowDragExt, card_bg as comp_card_bg, ui_button, ui_checkbox,
-    ui_icon_button, ui_segmented_control, ui_search_box, SearchBoxSize,
+    card_bg as comp_card_bg, editor_search_box, ui_button, ui_checkbox, ui_icon_button,
+    ui_segmented_control, ButtonSize, ButtonVariant, CheckboxShape, SegmentedOption, SegmentedSize,
 };
 use crate::gpui_app::store::{ConfirmGuard, ViewServices};
 use crate::gpui_app::text_input::{TextInput, TextInputEvent};
 use crate::gpui_app::theme::ThemePalette;
-use crate::gpui_app::views::page::{PageEvent, WorkspacePage, impl_page_services};
+use crate::gpui_app::views::page::{impl_page_services, WorkspacePage};
+use crate::gpui_app::views::page_layout::PageLayout;
 use crate::gpui_app::{components::scroll_view, workspace::SidebarNavItem};
 use gpui::{Entity, Focusable, Render, Window};
 
@@ -122,7 +124,11 @@ impl Render for CloudTodosView {
             crate::gpui_app::theme::current_theme_mode(),
             window.appearance(),
         );
-        self.render_cloud_todos_view(palette, cx)
+        self.render_cloud_todos_view(
+            palette,
+            PageLayout::new(window.bounds().size.width.into()),
+            cx,
+        )
     }
 }
 
@@ -130,6 +136,7 @@ impl CloudTodosView {
     pub(crate) fn render_cloud_todos_view(
         &self,
         palette: ThemePalette,
+        layout: PageLayout,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let search_q = self.todo_search_input.read(cx).text().trim().to_lowercase();
@@ -168,372 +175,270 @@ impl CloudTodosView {
         let completed_expanded = self.todo_completed_expanded || filter_done == Some(true);
         let card_bg = comp_card_bg(palette);
 
-        div()
-            .relative()
-            .size_full()
-            .bg(palette.bg_canvas)
-            .flex()
-            .flex_row()
-            // 左栏 220px 待办列表面板
+        let title = super::editor::heading(
+            layout,
+            layout.title(SidebarNavItem::CloudTodos.label(), palette),
+            SidebarNavItem::CloudNotes,
+            self.cloud_syncing(cx),
+            palette,
+            cx,
+        );
+        let list = div()
             .child(
                 div()
-                    .relative()
-                    .w(px(220.0))
-                    .flex_shrink_0()
-                    .h_full()
-                    .bg(palette.bg_canvas)
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(HEADER_HEIGHT_PX))
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .window_drag_area()
-                            .child(
-                                div()
-                                    .pl_1()
-                                    .text_size(px(FONT_TITLE))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(palette.text_primary)
-                                    .child("待办"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        ui_button(
-                                            "todo-switch-note-btn",
-                                            "笔记",
-                                            ButtonVariant::Subtle,
-                                            ButtonSize::Sm,
-                                            palette,
-                                        )
-                                        .px_2p5()
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .on_click(
-                                            cx.listener(|_, _, _, cx| {
-                                                cx.emit(PageEvent::Navigate(
-                                                    SidebarNavItem::CloudNotes,
-                                                ));
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        ui_icon_button(
-                                            "todo-sync-btn",
-                                            "icons/refresh.svg",
-                                            if self.cloud_syncing(cx) {
-                                                palette.accent
-                                            } else {
-                                                palette.text_secondary
-                                            },
-                                            palette,
-                                        )
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.sync_cloud_all(cx);
-                                            }),
-                                        ),
-                                    ),
-                            ),
-                    )
-                    // 独立搜索框（不再与右栏新建框共用同一 Entity）
-                    .child(
-                        div().w_full().px_3().pt_1().pb_2().child(
-                            ui_search_box(self.todo_search_input.clone(), SearchBoxSize::Compact, palette).w_full(),
-                        ),
-                    )
-                    // 状态筛选胶囊（全部 / 未完成 / 已完成）
-                    .child(
-                        div().w_full().px_3().pb_2().child(ui_segmented_control(
-                            SegmentedSize::Sm,
-                            true,
-                            palette,
-                            [
-                                ("todo-flt-all", "全部", None),
-                                ("todo-flt-open", "未完成", Some(false)),
-                                ("todo-flt-done", "已完成", Some(true)),
-                            ]
-                            .into_iter()
-                            .map(|(id, label, val)| SegmentedOption {
-                                id: id.into(),
-                                label: label.into(),
-                                selected: filter_done == val,
-                                on_click: Box::new(cx.listener(move |this, _, _, cx| {
-                                    this.todo_filter_done = val;
-                                    cx.notify();
-                                })),
-                            })
-                            .collect(),
-                        )),
-                    )
-                    .when_some(
-                        render_cloud_error_banner(&self.services, "todo-err", palette, cx),
-                        |col, banner| col.child(div().px_3().pb_2().child(banner)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .overflow_hidden()
-                            .child(scroll_view(
-                                "official-todo-left-scroll",
-                                div()
-                                    .w_full()
-                                    .px_3()
-                                    .pb_4()
-                                    .gap_1()
-                                    .when(unfinished.is_empty() && finished.is_empty(), |col| {
-                                        col.child(
-                                            div()
-                                                .w_full()
-                                                .py_16()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_size(px(FONT_BODY_COMPACT))
-                                                .text_color(palette.text_muted)
-                                                .child(if !search_q.is_empty() {
-                                                    "无匹配待办"
-                                                } else if self.cloud_syncing(cx) {
-                                                    "正在同步云待办…"
-                                                } else {
-                                                    "暂无待办"
-                                                }),
-                                        )
-                                    })
-                                    .children(unfinished.into_iter().enumerate().map(
-                                        |(idx, item)| {
-                                            self.render_compact_todo_row(idx, item, palette, cx)
-                                        },
-                                    ))
-                                    .when(!finished.is_empty(), |col| {
-                                        col.when(filter_done.is_none(), |c| {
-                                            c.child(
-                                                div()
-                                                    .id("todo-completed-section-hdr")
-                                                    .mt_3()
-                                                    .px_2()
-                                                    .py_1p5()
-                                                    .cursor_pointer()
-                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                        cx.stop_propagation()
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.todo_completed_expanded =
-                                                            !this.todo_completed_expanded;
-                                                        cx.notify();
-                                                    }))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(FONT_BODY_SM))
-                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .text_color(palette.text_muted)
-                                                            .child(format!(
-                                                                "已完成 {}",
-                                                                finished.len()
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(FONT_CAPTION))
-                                                            .text_color(palette.text_muted)
-                                                            .child(if completed_expanded {
-                                                                "收起"
-                                                            } else {
-                                                                "展开"
-                                                            }),
-                                                    ),
-                                            )
-                                        })
-                                        .when(
-                                            completed_expanded,
-                                            |col2| {
-                                                col2.children(finished.into_iter().enumerate().map(
-                                                    |(idx, item)| {
-                                                        self.render_compact_todo_row(
-                                                            10_000 + idx,
-                                                            item,
-                                                            palette,
-                                                            cx,
-                                                        )
-                                                    },
-                                                ))
-                                            },
-                                        )
-                                    }),
-                            )),
-                    ),
+                    .w_full()
+                    .pb_2()
+                    .child(editor_search_box(&self.todo_search_input, palette, cx).w_full()),
             )
-            // 右栏：顶部窗口拖拽条 + 新建待办 + 选中待办详情编辑卡
+            // 状态筛选胶囊（全部 / 未完成 / 已完成）
+            .child(
+                div().w_full().pb_2().child(ui_segmented_control(
+                    SegmentedSize::Sm,
+                    true,
+                    palette,
+                    [
+                        ("todo-flt-all", "全部", None),
+                        ("todo-flt-open", "未完成", Some(false)),
+                        ("todo-flt-done", "已完成", Some(true)),
+                    ]
+                    .into_iter()
+                    .map(|(id, label, val)| SegmentedOption {
+                        id: id.into(),
+                        label: label.into(),
+                        selected: filter_done == val,
+                        on_click: Box::new(cx.listener(move |this, _, _, cx| {
+                            this.todo_filter_done = val;
+                            cx.notify();
+                        })),
+                    })
+                    .collect(),
+                )),
+            )
+            .when_some(
+                render_cloud_error_banner(&self.services, "todo-err", palette, cx),
+                |col, banner| col.child(div().pb_2().child(banner)),
+            )
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .child(
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(scroll_view(
+                        "official-todo-left-scroll",
                         div()
                             .w_full()
-                            .h(px(HEADER_HEIGHT_PX))
-                            .pr(px(WIN_CONTROLS_SAFE_RIGHT_PX))
-                            .flex_shrink_0()
-                            .window_drag_area(),
-                    )
-                    .child({
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .px_8()
-                            .pt_2()
-                            .pb_8()
-                            .flex()
-                            .flex_col()
-                            .gap_4()
-                            // 快速新建栏（扁平无框卡片）
-                            .child(
-                                div()
-                                    .w_full()
-                                    .max_w(px(560.0))
-                                    .px_3p5()
-                                    .py_2()
-                                    .rounded(px(RADIUS_CARD_SM))
-                                    .bg(card_bg)
-                                    .flex()
-                                    .items_center()
-                                    .gap_2p5()
-                                    .child(icon_svg("icons/plus.svg", 15.0, palette.accent))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(px(FONT_MD))
-                                            .text_color(palette.text_primary)
-                                            .child(self.todo_new_input.clone()),
-                                    )
-                                    .child(
-                                        ui_button(
-                                            "todo-right-add-btn",
-                                            "添加",
-                                            ButtonVariant::AccentTint,
-                                            ButtonSize::Sm,
-                                            palette,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.submit_new_cloud_todo(cx);
-                                            }),
-                                        ),
-                                    ),
-                            )
-                            // 选中待办详情编辑区
-                            .when_some(selected_todo, |col, todo| {
-                                let del_id = todo.sync_id.clone();
-                                let del_etag = todo.e_tag.clone();
+                            .pb_4()
+                            .gap_1()
+                            .when(unfinished.is_empty() && finished.is_empty(), |col| {
                                 col.child(
                                     div()
                                         .w_full()
-                                        .max_w(px(560.0))
-                                        .p_4()
-                                        .rounded(px(RADIUS_CARD))
-                                        .bg(card_bg)
+                                        .py_16()
                                         .flex()
-                                        .flex_col()
-                                        .gap_3()
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(FONT_CAPTION))
-                                                        .text_color(palette.text_muted)
-                                                        .child(format_timestamp_ms(
-                                                            if todo.updated_at > 0 {
-                                                                todo.updated_at
-                                                            } else {
-                                                                todo.created_at
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    ui_icon_button(
-                                                        "todo-detail-close-btn",
-                                                        "icons/close.svg",
-                                                        palette.text_muted,
-                                                        palette,
-                                                    )
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.select_cloud_todo(None, cx);
-                                                    })),
-                                                ),
-                                        )
-                                        .child(
-                                            ui_input_frame(
-                                                InputFrameStyle::Editor,
-                                                palette,
-                                            )
-                                            .child(self.todo_edit_input.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap_2()
-                                                .child(
-                                                    ui_button(
-                                                        "todo-detail-save-btn",
-                                                        "保存",
-                                                        ButtonVariant::Primary,
-                                                        ButtonSize::Sm,
-                                                        palette,
-                                                    )
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.save_selected_cloud_todo(cx);
-                                                    })),
-                                                )
-                                                .child(
-                                                    ui_icon_button(
-                                                        "todo-detail-del-btn",
-                                                        "icons/trash.svg",
-                                                        palette.text_secondary,
-                                                        palette,
-                                                    )
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.delete_cloud_todo(
-                                                            del_id.clone(),
-                                                            del_etag.clone(),
-                                                            cx,
-                                                        );
-                                                    })),
-                                                ),
-                                        ),
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(FONT_BODY_COMPACT))
+                                        .text_color(palette.text_muted)
+                                        .child(if !search_q.is_empty() {
+                                            "无匹配待办"
+                                        } else if self.cloud_syncing(cx) {
+                                            "正在同步云待办…"
+                                        } else {
+                                            "暂无待办"
+                                        }),
                                 )
                             })
-                    }),
+                            .children(unfinished.into_iter().enumerate().map(|(idx, item)| {
+                                self.render_compact_todo_row(idx, item, palette, cx)
+                            }))
+                            .when(!finished.is_empty(), |col| {
+                                col.when(filter_done.is_none(), |c| {
+                                    c.child(
+                                        div()
+                                            .id("todo-completed-section-hdr")
+                                            .mt_3()
+                                            .px_2()
+                                            .py_1p5()
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.todo_completed_expanded =
+                                                    !this.todo_completed_expanded;
+                                                cx.notify();
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_BODY_SM))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(palette.text_muted)
+                                                    .child(format!("已完成 {}", finished.len())),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(FONT_CAPTION))
+                                                    .text_color(palette.text_muted)
+                                                    .child(if completed_expanded {
+                                                        "收起"
+                                                    } else {
+                                                        "展开"
+                                                    }),
+                                            ),
+                                    )
+                                })
+                                .when(
+                                    completed_expanded,
+                                    |col2| {
+                                        col2.children(finished.into_iter().enumerate().map(
+                                            |(idx, item)| {
+                                                self.render_compact_todo_row(
+                                                    10_000 + idx,
+                                                    item,
+                                                    palette,
+                                                    cx,
+                                                )
+                                            },
+                                        ))
+                                    },
+                                )
+                            }),
+                    )),
+            );
+        let editor = div()
+            .gap_4()
+            // 快速新建栏（扁平无框卡片）
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(560.0))
+                    .px_3p5()
+                    .py_2()
+                    .rounded(px(RADIUS_CARD_SM))
+                    .bg(card_bg)
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .child(icon_svg("icons/plus.svg", 15.0, palette.accent))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(FONT_MD))
+                            .text_color(palette.text_primary)
+                            .child(self.todo_new_input.clone()),
+                    )
+                    .child(
+                        ui_button(
+                            "todo-right-add-btn",
+                            "添加",
+                            ButtonVariant::AccentTint,
+                            ButtonSize::Sm,
+                            palette,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.submit_new_cloud_todo(cx);
+                        })),
+                    ),
             )
+            // 选中待办详情编辑区
+            .when_some(selected_todo, |col, todo| {
+                let del_id = todo.sync_id.clone();
+                let del_etag = todo.e_tag.clone();
+                col.child(
+                    div()
+                        .w_full()
+                        .max_w(px(560.0))
+                        .p_4()
+                        .rounded(px(RADIUS_CARD))
+                        .bg(card_bg)
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_CAPTION))
+                                        .text_color(palette.text_muted)
+                                        .child(format_timestamp_ms(if todo.updated_at > 0 {
+                                            todo.updated_at
+                                        } else {
+                                            todo.created_at
+                                        })),
+                                )
+                                .child(
+                                    ui_icon_button(
+                                        "todo-detail-close-btn",
+                                        "icons/close.svg",
+                                        palette.text_muted,
+                                        palette,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.select_cloud_todo(None, cx);
+                                        },
+                                    )),
+                                ),
+                        )
+                        .child(
+                            ui_input_frame(InputFrameStyle::Editor, palette)
+                                .child(self.todo_edit_input.clone()),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    ui_button(
+                                        "todo-detail-save-btn",
+                                        "保存",
+                                        ButtonVariant::Primary,
+                                        ButtonSize::Sm,
+                                        palette,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.save_selected_cloud_todo(cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    ui_icon_button(
+                                        "todo-detail-del-btn",
+                                        "icons/trash.svg",
+                                        palette.text_secondary,
+                                        palette,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.delete_cloud_todo(
+                                                del_id.clone(),
+                                                del_etag.clone(),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                ),
+                        ),
+                )
+            });
+        layout
+            .page_with_title(title, palette, div())
+            .child(super::editor::body(layout, list, editor))
+            .child(super::editor::divider(layout, palette))
     }
 
     fn render_compact_todo_row(

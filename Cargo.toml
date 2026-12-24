@@ -2,7 +2,7 @@
 name = "xiaomi_interconnect"
 version = "0.1.10"
 edition = "2021"
-description = "Xiaomi Interconnect (Continuity & MiShare) native runtime and GPUI desktop client for Linux and Windows"
+description = "Xiaomi Interconnect (Continuity & MiShare) native runtime and GPUI desktop client for Linux, Windows, and macOS"
 
 [features]
 default = ["linux-bluer"]
@@ -14,7 +14,7 @@ linux-acquire-notify = []
 interconnect-core = { path = "interconnect-sdk/crates/interconnect-core", version = "=0.1.0", features = ["account-enrol"] }
 
 # 异步运行时与任务调度
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }  # Tokio 异步运行时
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util", "signal"] }  # Tokio 异步运行时
 
 # 图片解码/编码：剪贴板图片、应用图标、机型渲染图
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff"] }
@@ -49,6 +49,7 @@ tracing = "0.1"  # 结构化日志
 
 # HTTP 客户端 (小米云 API)
 reqwest = { version = "0.13", features = ["json", "query", "form", "http2", "rustls-no-provider"], default-features = false }  # 小米云 API / MiPush HTTPS
+roxmltree = "0.21.2" # 云笔记富文本片段
 # ring 加密提供器由 interconnect-core 的 account-enrol 特性统一安装与选择。
 
 # Protobuf 序列化
@@ -62,7 +63,6 @@ socket2 = "0.6"  # UDP SO_REUSEADDR / 组播 socket 控制
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }  # 日志输出与 RUST_LOG 过滤
 # 跨平台系统托盘与系统通知
 notify-rust = "4.11"  # 桌面通知
-auto-launch = "0.6"  # 开机自启
 unicode-segmentation = "1.11"  # 字素分割（密码掩码与光标）
 
 # 编译期把 assets/images 嵌入二进制；debug-embed 保证 debug 构建也不依赖外部图片
@@ -97,6 +97,23 @@ libc = "0.2"
 tray-icon = "0.26"
 wgpu = "30.0.1"
 arboard = "3"
+[target.'cfg(target_os = "macos")'.dependencies]
+interconnect-driver-macos = { path = "interconnect-sdk/crates/interconnect-driver-macos", version = "=0.1.0" }
+security-framework = "3"
+security-framework-sys = "2"
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
+objc2 = "0.6"
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSData", "NSDate", "NSDictionary", "NSError", "NSGeometry", "NSNotification", "NSObject", "NSRunLoop", "NSSet", "NSString", "NSTimer", "NSURL"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSButton", "NSColor", "NSControl", "NSEvent", "NSPasteboard", "NSResponder", "NSScreen", "NSTrackingArea", "NSView", "NSWindow", "NSGraphics", "objc2-quartz-core"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationAction", "UNNotificationAttachment", "UNNotificationCategory", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAMetalLayer"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+auto-launch = "0.6"  # 开机自启（macOS 使用原生 LaunchAgents plist）
+
 [target.'cfg(target_os = "windows")'.build-dependencies]
 winresource = "0.1"
 
@@ -107,6 +124,7 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Networking_WinSock",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",

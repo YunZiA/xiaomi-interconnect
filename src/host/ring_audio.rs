@@ -127,7 +127,76 @@ fn play_loop_until(started: Instant, is_ringing: &dyn Fn() -> bool) {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "macos")]
+fn play_loop_until(started: Instant, is_ringing: &dyn Fn() -> bool) {
+    use std::process::{Command, Stdio};
+
+    /// `kSystemSoundID_UserPreferredAlert`：系统默认告警提示音（无系统音频文件时兜底）。
+    const USER_PREFERRED_ALERT: u32 = 0x0000_1000;
+    const SOUND_CANDIDATES: &[&str] = &[
+        "/System/Library/Sounds/Ping.aiff",
+        "/System/Library/Sounds/Glass.aiff",
+        "/System/Library/Sounds/Sosumi.aiff",
+    ];
+
+    #[link(name = "AudioToolbox", kind = "framework")]
+    extern "C" {
+        fn AudioServicesPlayAlertSound(in_system_sound_id: u32);
+    }
+
+    let available: Vec<&str> = SOUND_CANDIDATES
+        .iter()
+        .copied()
+        .filter(|path| std::path::Path::new(path).is_file())
+        .collect();
+
+    let mut index = 0usize;
+    while started.elapsed() < RINGFIND_MAX_DURATION {
+        if !is_ringing() {
+            break;
+        }
+        let child_opt = if available.is_empty() {
+            None
+        } else {
+            let sound = available[index % available.len()];
+            index = index.wrapping_add(1);
+            Command::new("afplay")
+                .arg(sound)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+        };
+
+        if let Some(mut child) = child_opt {
+            loop {
+                if !is_ringing() || started.elapsed() >= RINGFIND_MAX_DURATION {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                if let Ok(Some(_)) = child.try_wait() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        } else {
+            // 无系统音频文件或 afplay 不可用时，回退至 AudioToolbox 系统提示音。
+            // SAFETY: `AudioServicesPlayAlertSound` 仅接收预定义系统提示音 ID，无指针参数。
+            unsafe {
+                AudioServicesPlayAlertSound(USER_PREFERRED_ALERT);
+            }
+            for _ in 0..10 {
+                if !is_ringing() || started.elapsed() >= RINGFIND_MAX_DURATION {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 fn play_loop_until(started: Instant, is_ringing: &dyn Fn() -> bool) {
     while started.elapsed() < RINGFIND_MAX_DURATION && is_ringing() {
         std::thread::sleep(Duration::from_millis(200));

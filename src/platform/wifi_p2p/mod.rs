@@ -4,8 +4,10 @@
 pub use interconnect_driver_linux::wifi_p2p::LinuxWifiP2pDriver as PlatformWifiP2pDriver;
 #[cfg(target_os = "windows")]
 pub use interconnect_driver_windows::wifi_p2p::WindowsWifiP2pDriver as PlatformWifiP2pDriver;
+#[cfg(target_os = "macos")]
+pub use interconnect_driver_macos::wifi_p2p::MacosWifiP2pDriver as PlatformWifiP2pDriver;
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 mod unsupported {
     use interconnect_core::driver_api::{wifi_p2p::*, StopToken};
 
@@ -54,5 +56,5 @@ mod unsupported {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub use unsupported::PlatformWifiP2pDriver;

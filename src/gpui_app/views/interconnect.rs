@@ -1,43 +1,60 @@
-//! `设备互联`主视图：单层顶栏、极简多设备卡片列表，保留高频直达动作并将低频控制下沉至详情页。
+//! 设备互联首页以本机为中心展示连接，快捷操作跟随可拖动的设备。
 
-use crate::gpui_app::components::tokens::{
-    DEVICE_HEADER_HEIGHT_PX, FONT_CAPTION, FONT_PAGE_TITLE, RADIUS_CARD_SM,
-};
+use crate::gpui_app::assets::embedded_image_source;
+use crate::gpui_app::components::tokens::{FONT_CAPTION, RADIUS_CARD_SM};
 use crate::gpui_app::components::{
-    reset_scroll, scroll_view, ui_button, ui_empty_state_card, ui_icon_button, ButtonSize,
-    ButtonVariant, WindowDragExt, WIN_CONTROLS_SAFE_RIGHT_PX,
+    reset_scroll, ui_button, ui_empty_state_card, ui_icon_button, ButtonSize, ButtonVariant,
 };
 use crate::gpui_app::store::{ConfirmGuard, ViewServices};
 use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page::{impl_page_services, PageEvent, WorkspacePage};
-use crate::gpui_app::workspace::ControlTab;
+use crate::gpui_app::views::page_layout::PageLayout;
+use crate::gpui_app::workspace::{ControlTab, SidebarNavItem};
 use gpui::{
-    div, prelude::*, px, App, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Render, StatefulInteractiveElement, Styled, Window,
+    div, img, prelude::*, px, relative, App, Context, IntoElement, ObjectFit, ParentElement,
+    Render, Role, StatefulInteractiveElement, Styled, StyledImage, Window,
 };
 
 mod actions;
 #[path = "device_detail.rs"]
 mod device_detail;
-mod device_row;
+mod device_hub;
+mod device_toolbar;
+mod recent_apps;
 
 pub(crate) struct InterconnectView {
     services: ViewServices,
     confirm: ConfirmGuard,
     detail: Option<String>,
-    recent_apps_loading: bool,
+    recent_apps_expanded: bool,
+    /// 收起快捷操作时仍用账号代次和设备 ID 定位当前页，无设备时清空。
+    selected_device: Option<(u64, String)>,
+    hub_layout: device_hub::HubLayout,
+    actions_collapsed: bool,
+    recent_apps_sync: recent_apps::RecentAppsSync,
     device_refresh_in_flight: bool,
 }
 impl_page_services!(InterconnectView);
 impl InterconnectView {
     pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
         use crate::application_api::events::Domain::*;
-        services.observe_domains(&[Account, Device, Settings, Clipboard, Ring, Mirror, Hotspot], cx);
+        services.observe_domains(&[Clipboard, Ring, Mirror, Hotspot], cx);
+        cx.subscribe(&services.runtime, |this, _, domain, cx| {
+            if matches!(domain, Account | Device | Settings) {
+                this.sync_recent_apps_if_ready(cx);
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             services,
             confirm: Default::default(),
             detail: None,
-            recent_apps_loading: false,
+            recent_apps_expanded: false,
+            selected_device: None,
+            hub_layout: Default::default(),
+            actions_collapsed: false,
+            recent_apps_sync: Default::default(),
             device_refresh_in_flight: false,
         }
     }
@@ -45,32 +62,28 @@ impl InterconnectView {
         if let Some(device) = self.snapshot(cx).devices.iter().find(|dev| dev.id == id) {
             self.query_history(
                 crate::application_api::events::Domain::Clipboard,
-                crate::application_api::HistoryQuery::Device { id: id.clone(), name: device.name.clone() },
+                crate::application_api::HistoryQuery::Device {
+                    id: id.clone(),
+                    name: device.name.clone(),
+                },
                 cx,
             );
         }
         self.detail = Some(id);
+        self.recent_apps_expanded = false;
+        self.sync_recent_apps_if_ready(cx);
         reset_scroll("device-detail-scroll");
+        reset_scroll(device_detail::CLIPBOARD_SCROLL);
         cx.notify();
     }
     pub(crate) fn close_detail(&mut self, cx: &mut Context<Self>) {
         self.detail = None;
+        self.recent_apps_sync.leave();
+        self.recent_apps_expanded = false;
         cx.notify();
-    }
-    pub(crate) fn detail_title(&self, cx: &App) -> String {
-        let snapshot = self.snapshot(cx);
-        self.detail
-            .as_ref()
-            .and_then(|id| snapshot.devices.iter().find(|dev| &dev.id == id))
-            .map(|dev| dev.name.clone())
-            .unwrap_or_else(|| "设备信息".into())
     }
 }
 impl WorkspacePage for InterconnectView {
-    fn on_activate(&mut self, cx: &mut Context<Self>) {
-        reset_scroll("find-device-scroll");
-        cx.notify();
-    }
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.request_device_refresh(cx);
     }
@@ -83,8 +96,8 @@ impl Render for InterconnectView {
         );
         let width = f32::from(window.bounds().size.width);
         let scale = window.scale_factor();
-        if let Some(id) = self.detail.as_deref() {
-            self.render_device_detail_subpage(id, palette, width, scale, cx)
+        if self.detail.is_some() {
+            self.render_device_detail_subpage(palette, window, cx)
                 .into_any_element()
         } else {
             self.render_find_device_view(palette, width, scale, cx)
@@ -94,102 +107,142 @@ impl Render for InterconnectView {
 }
 
 impl InterconnectView {
-    pub(crate) fn render_find_device_view(
-        &self,
+    fn render_find_device_view(
+        &mut self,
         palette: ThemePalette,
         window_width: f32,
         scale_factor: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let compact = window_width < 880.0;
-        let outer_px = if compact { px(18.0) } else { px(24.0) };
+        let layout = PageLayout::new(window_width);
         let snapshot = self.snapshot(cx);
         let empty = snapshot.devices.is_empty();
+        let selected = self.resolve_selection(&snapshot.devices, cx);
+        self.hub_layout
+            .sync_account(self.runtime.read(cx).account_generation());
+        let connected = snapshot
+            .devices
+            .iter()
+            .filter(|dev| dev.connected())
+            .count();
 
-        div()
-            .size_full()
-            .bg(palette.bg_canvas)
-            .flex()
-            .flex_col()
-            .child(
+        let refresh = PageLayout::trailing_icon(
+            ui_icon_button(
+                "find-dev-refresh-btn",
+                "icons/refresh.svg",
+                if self.device_refresh_in_flight {
+                    palette.accent
+                } else {
+                    palette.text_secondary
+                },
+                palette,
+            )
+            .role(Role::Button)
+            .aria_label(if self.device_refresh_in_flight {
+                "正在刷新设备状态"
+            } else {
+                "刷新设备状态"
+            })
+            .when(self.device_refresh_in_flight, |button| button.opacity(0.68))
+            .on_click(cx.listener(|this, _, _, cx| this.request_device_refresh(cx))),
+        );
+
+        let page = layout
+            .page(
+                SidebarNavItem::FindDevice,
+                palette,
                 div()
-                    .w_full()
-                    .h(px(DEVICE_HEADER_HEIGHT_PX))
-                    .pt(px(10.0))
-                    .flex_shrink_0()
-                    .pl(outer_px + px(2.0))
-                    .pr(px(WIN_CONTROLS_SAFE_RIGHT_PX))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .window_drag_area()
-                    .child(
-                        div()
-                            .text_size(px(FONT_PAGE_TITLE))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.text_primary)
-                            .child("设备互联"),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(
-                                ui_icon_button(
-                                    "find-dev-refresh-btn",
-                                    "icons/refresh.svg",
-                                    if self.device_refresh_in_flight {
-                                        palette.accent
+                    .when(!empty, |tools| {
+                        tools.child(
+                            div()
+                                .text_size(px(FONT_CAPTION))
+                                .text_color(palette.text_secondary)
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(
+                                    if connected > 0 {
+                                        palette.connected
                                     } else {
                                         palette.text_muted
                                     },
-                                    palette,
+                                ))
+                                .child(format!("已连接 {connected} 台设备")),
+                        )
+                    })
+                    .child(
+                        PageLayout::actions()
+                            .ml_auto()
+                            .when(!empty && self.hub_layout.is_custom(), |bar| {
+                                bar.child(
+                                    ui_button(
+                                        "reset-device-layout",
+                                        "恢复布局",
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::Sm,
+                                        palette,
+                                    )
+                                    .debug_selector(|| "reset-device-layout".into())
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.hub_layout.reset();
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.request_device_refresh(cx);
-                                    },
-                                )),
-                            ),
+                            })
+                            .when_some(selected, |bar, idx| {
+                                bar.children(self.device_pager(&snapshot.devices, idx, palette, cx))
+                            })
+                            .child(refresh),
                     ),
             )
+            .when(!empty, |page| page.bg(gpui::transparent_black()))
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .child(scroll_view(
-                        "find-device-scroll",
-                        div()
-                            .w_full()
-                            .px(outer_px)
-                            .pt(px(1.0))
-                            .pb_6()
-                            .gap(px(11.0))
-                            .when(!snapshot.cross_device_flow_enabled, |el| {
-                                el.child(Self::flow_disabled_notice(empty, palette, cx))
-                            })
-                            .when(empty && snapshot.cross_device_flow_enabled, |el| {
-                                el.child(ui_empty_state_card(
-                                    "未发现设备",
-                                    "请确认登录同一小米账号并开启蓝牙与 Wi-Fi",
-                                    false,
-                                    palette,
-                                ))
-                            })
-                            .children(snapshot.devices.iter().enumerate().map(|(idx, device)| {
-                                self.render_device_row(
-                                    idx,
-                                    device,
-                                    compact,
-                                    scale_factor,
-                                    palette,
-                                    cx,
-                                )
-                            })),
-                    )),
-            )
+                PageLayout::body()
+                    .px(layout.inset)
+                    .pb(layout.inset)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .when(!snapshot.cross_device_flow_enabled, |el| {
+                        el.child(Self::flow_disabled_notice(empty, palette, cx))
+                    })
+                    .when(!empty || snapshot.cross_device_flow_enabled, |el| {
+                        el.child(self.device_hub(&snapshot, selected, scale_factor, palette, cx))
+                    })
+                    .when(empty && snapshot.cross_device_flow_enabled, |el| {
+                        el.child(
+                            ui_empty_state_card(
+                                "未发现设备",
+                                "请确认登录同一小米账号并开启蓝牙与 Wi-Fi",
+                                true,
+                                palette,
+                            )
+                            .py_4()
+                            .bg(palette.bg_canvas),
+                        )
+                    }),
+            );
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(palette.bg_canvas)
+            .when(!empty, |root| {
+                root.child(
+                    // GPUI 纹理图集图块无边缘留白，背景图放大绘制时向外扩 1% 并由父容器裁剪，防止双线性采样渗入邻近图块像素。
+                    img(embedded_image_source("sidebar/interconnect_sky.svg", cx))
+                        .absolute()
+                        .left(relative(-0.01))
+                        .top(relative(-0.01))
+                        .w(relative(1.02))
+                        .h(relative(1.02))
+                        .object_fit(ObjectFit::Fill)
+                        .when(palette.is_dark, |sky| sky.opacity(0.45)),
+                )
+            })
+            .child(page)
     }
 
     fn flow_disabled_notice(

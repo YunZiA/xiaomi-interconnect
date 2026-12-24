@@ -1791,6 +1791,7 @@ checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
+ "libc",
  "objc2 0.6.5",
 ]
 
@@ -3789,6 +3790,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "interconnect-driver-macos"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "block2 0.6.2",
+ "dispatch2",
+ "interconnect-core",
+ "libc",
+ "objc2 0.6.5",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "interconnect-driver-windows"
 version = "0.1.0"
 dependencies = [
@@ -4722,6 +4738,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
  "objc2-uniform-type-identifiers",
 ]
 
@@ -9025,9 +9042,13 @@ dependencies = [
  "arboard",
  "auto-launch",
  "base64 0.23.1",
+ "block2 0.6.2",
  "bytemuck",
  "chrono",
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
  "directories",
+ "dispatch2",
  "flate2",
  "gpui-pre",
  "gpui-pre-platform",
@@ -9036,19 +9057,28 @@ dependencies = [
  "image",
  "interconnect-core",
  "interconnect-driver-linux",
+ "interconnect-driver-macos",
  "interconnect-driver-windows",
  "libc",
  "libloading 0.8.9",
  "md-5",
  "notify-rust",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "objc2-user-notifications",
  "p256",
  "pollster 0.4.0",
  "prost",
  "rand 0.10.3",
  "raw-window-handle",
  "reqwest",
+ "roxmltree 0.21.2",
  "rusqlite",
  "rust-embed",
+ "security-framework",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "sha1",

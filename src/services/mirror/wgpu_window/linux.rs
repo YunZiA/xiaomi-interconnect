@@ -3,8 +3,8 @@
 use super::geometry::{compute_initial_window_geometry, compute_window_size_for_aspect};
 use super::input::{ChromeAction, MirrorInputHandler};
 use super::renderer::WgpuMirrorRenderer;
-use super::session_control::{query_protocol_video_aspect, MirrorSessionContext};
-use super::{notify_mirror_window_closed, LatestFrameMailbox};
+use super::session_control::{query_protocol_video_aspect, MirrorWindowBackend};
+use super::{notify_mirror_window_closed_backend, LatestFrameMailbox};
 use crate::services::mirror::protocol::command_type;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -20,7 +20,7 @@ pub(super) fn run_platform_wgpu_window(
     alive: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     ready_tx: std::sync::mpsc::SyncSender<bool>,
-    context: Arc<MirrorSessionContext>,
+    context: MirrorWindowBackend,
 ) {
     use raw_window_handle::{
         RawDisplayHandle, RawWindowHandle, XlibDisplayHandle, XlibWindowHandle,
@@ -603,7 +603,7 @@ pub(super) fn run_platform_wgpu_window(
             }
 
             let _got_video_frame = if let Some(frame) = mailbox.take_if_newer(&mut last_seq) {
-                renderer.upload_frame(&frame);
+                renderer.stage_frame(frame);
                 needs_redraw = true;
                 true
             } else {
@@ -672,7 +672,7 @@ pub(super) fn run_platform_wgpu_window(
 
         alive.store(false, Ordering::Release);
         stop_flag.store(true, Ordering::Release);
-        notify_mirror_window_closed(&context, &source_ip, &stop_flag);
+        notify_mirror_window_closed_backend(&context, &source_ip, &stop_flag);
         drop(renderer);
         x_destroy_window(dpy, win);
         x_close_display(dpy);

@@ -135,6 +135,33 @@ impl ClipboardPublisher {
             .collect()
     }
 
+    /// 为纯 BLE 按需短连推送构造与 WLAN 字节级一致的静态 `topic_id = 2` 文本主题帧。
+    pub(super) fn prepare_text_envelope(
+        &self,
+        text: &str,
+        allowed: impl Fn(u64) -> bool,
+    ) -> Result<TopicEnvelope> {
+        ensure!(
+            text.len() <= INLINE_TEXT_LIMIT_BYTES,
+            "纯 BLE 按需推送仅支持内联文本上限以内的内容"
+        );
+        let generation = self.generation()?;
+        generation.stop.with_running(|| {
+            ensure!(
+                allowed(generation.identity_revision),
+                "剪贴板发布权限已变更"
+            );
+            let settings = self.settings.read()?;
+            ensure!(
+                settings.cross_device_flow_enabled
+                    && settings.clipboard_sync_enabled
+                    && allowed(generation.identity_revision),
+                "剪贴板发布权限已变更"
+            );
+            publication::prepare_text(generation.history.as_ref(), text)
+        })
+    }
+
     pub(super) fn text(&self, text: &str, allowed: impl Fn(u64) -> bool) -> Result<bool> {
         let generation = self.generation()?;
         let audience = if text.len() <= INLINE_TEXT_LIMIT_BYTES {

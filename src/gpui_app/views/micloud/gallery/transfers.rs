@@ -1,20 +1,24 @@
 //! 相册传输任务列表。
 
-use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT, FONT_BODY_LG, FONT_BODY_SM, FONT_MD, FONT_TITLE};
-use super::CloudGalleryView;
 use super::super::{format_bytes, format_timestamp_ms};
+use super::{CloudGalleryView, PageLayout};
 use crate::application_api::SystemApi;
-use crate::gpui_app::components::{ButtonSize, ButtonVariant, scroll_view, ui_button};
+use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT, FONT_BODY_LG, FONT_BODY_SM};
+use crate::gpui_app::components::{
+    scroll_view, ui_button, ui_empty_state_card, ui_segmented_control, ButtonSize, ButtonVariant,
+    SegmentedOption, SegmentedSize,
+};
 use crate::gpui_app::theme::ThemePalette;
 use gpui::{
-    Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, div, prelude::*, px,
+    div, prelude::*, px, Context, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled,
 };
 
 impl CloudGalleryView {
     pub(super) fn render_gallery_transfers_panel(
         &self,
         palette: ThemePalette,
+        layout: PageLayout,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active_tab = self.transfer_subtab;
@@ -41,15 +45,12 @@ impl CloudGalleryView {
             .flex()
             .flex_col()
             .child(
-                div()
-                    .w_full()
-                    .px_7()
-                    .pb_2()
-                    .flex()
-                    .items_center()
+                layout.filters()
                     .justify_between()
-                    .child(
-                        div().flex().items_center().gap_7().children(
+                    .child(ui_segmented_control(
+                            SegmentedSize::Sm,
+                            false,
+                            palette,
                             [
                                 (0u8, "正在下载".to_string()),
                                 (1u8, "正在上传".to_string()),
@@ -63,42 +64,17 @@ impl CloudGalleryView {
                                 ),
                             ]
                             .into_iter()
-                            .map(|(idx, label)| {
-                                let sel = active_tab == idx;
-                                div()
-                                    .id(("transfer-tab", idx as usize))
-                                    .cursor_pointer()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.transfer_subtab = idx;
-                                        cx.notify();
-                                    }))
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_TITLE))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(if sel {
-                                                palette.text_primary
-                                            } else {
-                                                palette.text_muted
-                                            })
-                                            .child(label),
-                                    )
-                                    .child(div().mt_1().w(px(36.0)).h(px(2.0)).rounded_full().bg(
-                                        if sel {
-                                            palette.accent_solid
-                                        } else {
-                                            gpui::transparent_black()
-                                        },
-                                    ))
-                            }),
-                        ),
-                    )
+                            .map(|(idx, label)| SegmentedOption {
+                                id: ("transfer-tab", idx as usize).into(),
+                                label: label.into(),
+                                selected: active_tab == idx,
+                                on_click: Box::new(cx.listener(move |this, _, _, cx| {
+                                    this.transfer_subtab = idx;
+                                    cx.notify();
+                                })),
+                            })
+                            .collect(),
+                    ))
                     .when(!self.cloud_snapshot(cx).transfers.is_empty(), |row| {
                         row.child(
                             ui_button(
@@ -129,25 +105,16 @@ impl CloudGalleryView {
                         "gal-transfers-scroll",
                         div()
                             .w_full()
-                            .px_7()
-                            .py_3()
+                            .px(layout.inset)
+                            .pb_3()
                             .gap_1()
                             .when(transfers.is_empty(), |col| {
-                                col.child(
-                                    div()
-                                        .w_full()
-                                        .py_24()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(FONT_MD))
-                                        .text_color(palette.text_muted)
-                                        .child(match active_tab {
-                                            0 => "暂无下载记录",
-                                            1 => "暂无上传记录",
-                                            _ => "暂无传输记录",
-                                        }),
-                                )
+                                let title = match active_tab {
+                                    0 => "暂无下载记录",
+                                    1 => "暂无上传记录",
+                                    _ => "暂无传输记录",
+                                };
+                                col.child(ui_empty_state_card(title, "", true, palette))
                             })
                             .children(transfers.into_iter().enumerate().map(|(idx, task)| {
                                 let local_file = task.local_path.clone().filter(|p| p.exists());

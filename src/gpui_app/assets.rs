@@ -1,13 +1,13 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use gpui::{AssetSource, SharedString};
+use gpui::{AssetSource, ImageSource, RenderImage, SharedString};
 mod sized_image;
 use sized_image::{SizedImage, Transform};
 
-use crate::application_api::{ClipboardItemView, ContentKind, DeviceInfo};
+use crate::application_api::{ClipboardItemView, ContentKind, DeviceInfo, DeviceKind};
 
 /// 所有运行时内置图片均在编译期嵌入，路径相对于 `assets/images`，与传给 `img(...)` 的 `AssetSource` 路径一致。
 #[derive(rust_embed::Embed)]
@@ -39,6 +39,53 @@ impl AssetSource for EmbeddedImages {
 
 pub(crate) fn embedded_bytes(path: &str) -> Option<Cow<'static, [u8]>> {
     EmbeddedImages::get(path).map(|file| file.data)
+}
+
+/// 将内存中的位图字节解码为 GPUI 所需的 BGRA `RenderImage`。
+pub(super) fn decode_raster_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let mut pixels = image::load_from_memory(bytes).ok()?.into_rgba8();
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
+}
+
+/// 同步解码并缓存编译期已嵌入内存且像素尺寸受控的静态插图，避免首帧因异步加载出现空白。
+/// 同一路径始终复用同一个 `ImageId`，防止重复占用纹理图集槽位。
+pub(crate) fn embedded_render_image(path: &str, cx: &gpui::App) -> Option<Arc<RenderImage>> {
+    static EMBEDDED_RENDER_IMAGE_CACHE: Mutex<BTreeMap<String, Arc<RenderImage>>> =
+        Mutex::new(BTreeMap::new());
+
+    {
+        let guard = crate::host::lock_policy::reset_cache(
+            &EMBEDDED_RENDER_IMAGE_CACHE,
+            "内嵌静态渲染图",
+        );
+        if let Some(cached) = guard.get(path) {
+            return Some(Arc::clone(cached));
+        }
+    }
+
+    let bytes = embedded_bytes(path)?;
+    let decoded = if path.ends_with(".svg") {
+        cx.svg_renderer().render_single_frame(&bytes, 1.0).ok()?
+    } else {
+        decode_raster_render_image(&bytes)?
+    };
+
+    let mut guard =
+        crate::host::lock_policy::reset_cache(&EMBEDDED_RENDER_IMAGE_CACHE, "内嵌静态渲染图");
+    let entry = guard
+        .entry(path.to_owned())
+        .or_insert_with(|| Arc::clone(&decoded));
+    Some(Arc::clone(entry))
+}
+
+/// 优先返回进程内同步缓存的 `ImageSource::Render`，未命中或解码失败时回退到嵌入路径加载。
+pub(crate) fn embedded_image_source(path: &str, cx: &gpui::App) -> ImageSource {
+    embedded_render_image(path, cx)
+        .map(ImageSource::Render)
+        .unwrap_or_else(|| ImageSource::from(path.to_owned()))
 }
 
 pub(crate) fn app_icon() -> SharedString {
@@ -142,6 +189,17 @@ pub(crate) fn resolve_clipboard_item_icon(item: &ClipboardItemView) -> SharedStr
     file_type_icon("default.png")
 }
 
+/// 云端设备和本地缺少机型图的设备共用相同的分类插图。
+pub(crate) fn device_fallback_icon(kind: DeviceKind) -> SharedString {
+    sidebar_icon(match kind {
+        DeviceKind::XiaomiPc | DeviceKind::OtherPc | DeviceKind::AppleMac => {
+            "interconnect_computer.svg"
+        }
+        DeviceKind::XiaomiPad | DeviceKind::AppleIpad | DeviceKind::Tv => "device_tablet.svg",
+        _ => "device_phone.svg",
+    })
+}
+
 pub(crate) fn device_model_image_sized(
     dev: &DeviceInfo,
     width_dp: f32,
@@ -153,21 +211,13 @@ pub(crate) fn device_model_image_sized(
     } else {
         1.3333334
     };
-    let kind = dev.device_type.to_ascii_lowercase();
-    let fallback = if dev.is_tablet() {
-        "device_tablet.svg"
-    } else if kind.contains("pc") || kind.contains("mac") {
-        "device_pc.png"
-    } else {
-        "device_phone.svg"
-    };
     SizedImage {
         source: dev.image_path.clone(),
         transform: Transform::Device(
             (width_dp * scale).round().max(width_dp) as u32,
             (height_dp * scale).round().max(height_dp) as u32,
         ),
-        fallback: sidebar_icon(fallback),
+        fallback: device_fallback_icon(dev.kind()),
         width_dp,
         height_dp,
     }
@@ -200,5 +250,68 @@ mod tests {
         assert_eq!(resolve_file_name_icon("notes.docx").as_ref(), "file_types/word.png");
         assert_eq!(resolve_file_name_icon("config.toml").as_ref(), "file_types/cfg.png");
         assert_eq!(resolve_file_name_icon("unknown_blob").as_ref(), "file_types/default.png");
+    }
+
+    #[gpui::test]
+    fn embedded_hub_artwork_decodes_synchronously_and_fits_default_atlas(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let sky = embedded_render_image("sidebar/interconnect_sky.svg", cx)
+                .expect("背景 SVG 应可同步解码");
+            let sky_size = sky.size(0);
+            assert_eq!((sky_size.width.0, sky_size.height.0), (270, 210));
+            assert!(sky.as_bytes(0).unwrap().chunks_exact(4).any(|p| p[3] > 0));
+            let sky_again = embedded_render_image("sidebar/interconnect_sky.svg", cx)
+                .expect("背景 SVG 应命中缓存");
+            assert_eq!(sky.id, sky_again.id);
+            assert!(matches!(
+                embedded_image_source("sidebar/interconnect_sky.svg", cx),
+                ImageSource::Render(_)
+            ));
+
+            let computer = embedded_render_image("sidebar/interconnect_computer.svg", cx)
+                .expect("电脑 SVG 应可同步解码");
+            let computer_size = computer.size(0);
+            assert_eq!((computer_size.width.0, computer_size.height.0), (480, 300));
+            assert!(computer
+                .as_bytes(0)
+                .unwrap()
+                .chunks_exact(4)
+                .any(|p| p[3] > 0));
+            let computer_again = embedded_render_image("sidebar/interconnect_computer.svg", cx)
+                .expect("电脑 SVG 应命中缓存");
+            assert_eq!(computer.id, computer_again.id);
+            assert!(matches!(
+                embedded_image_source("sidebar/interconnect_computer.svg", cx),
+                ImageSource::Render(_)
+            ));
+
+            for path in [
+                "sidebar/device_phone.svg",
+                "sidebar/device_tablet.svg",
+                "sidebar/notes.png",
+                "sidebar/photos.png",
+                "sidebar/find_device.png",
+            ] {
+                let image = embedded_render_image(path, cx)
+                    .unwrap_or_else(|| panic!("静态插图 {path} 应可同步解码"));
+                let img_size = image.size(0);
+                assert!(
+                    img_size.width.0 <= 1024 && img_size.height.0 <= 1024,
+                    "静态插图 {path} 尺寸 {}x{} 超出默认 1024x1024 Atlas",
+                    img_size.width.0,
+                    img_size.height.0
+                );
+                assert!(
+                    image.as_bytes(0).unwrap().chunks_exact(4).any(|p| p[3] > 0),
+                    "静态插图 {path} 完全透明"
+                );
+                assert!(
+                    matches!(embedded_image_source(path, cx), ImageSource::Render(_)),
+                    "静态插图 {path} 应返回 ImageSource::Render"
+                );
+            }
+        });
     }
 }

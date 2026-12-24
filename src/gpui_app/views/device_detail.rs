@@ -1,613 +1,133 @@
-use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT, FONT_BODY_SM, FONT_CAPTION, FONT_CAPTION_COMPACT, RADIUS_CARD, RADIUS_CARD_SM, RADIUS_MD};
-use gpui::{
-    Context, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div, prelude::*, px,
-};
+//! 设备概览依次展示设备与状态、快捷操作和最近应用。活动会话和剪贴板各自占用整行。
+
+use gpui::{div, prelude::*, px, Context, Window};
 
 use super::InterconnectView;
-use crate::gpui_app::assets::device_model_image_sized;
-use crate::application_api::ClipboardItemView;
-use crate::gpui_app::components::render_clipboard_row;
-use crate::gpui_app::components::scroll_view;
-use crate::gpui_app::components::{ButtonSize, ButtonVariant, ui_button};
+use crate::application_api::{AppSnapshot, DeviceInfo, HotspotDeviceView};
+use crate::gpui_app::components::{
+    scroll_view, ClipboardRowScope, FONT_BODY_COMPACT, FONT_CAPTION, RADIUS_CONTROL,
+};
 use crate::gpui_app::theme::ThemePalette;
-use crate::gpui_app::views::page::PageEvent;
-use crate::gpui_app::workspace::SidebarNavItem;
+use crate::gpui_app::views::page_layout::PageLayout;
+
+#[path = "device_detail/info.rs"]
+mod info;
+#[path = "device_detail/overview.rs"]
+mod overview;
+#[path = "device_detail/recents.rs"]
+mod recents;
+#[path = "device_detail/sessions.rs"]
+mod sessions;
+
+pub(super) const CLIPBOARD_SCROLL: &str = "device-detail-clipboard-list";
+
+struct DetailHint(String, ThemePalette);
+
+impl Render for DetailHint {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(300.0))
+            .px_2()
+            .py_1()
+            .rounded(px(RADIUS_CONTROL))
+            .bg(self.1.toast_bg)
+            .text_color(gpui::white())
+            .text_size(px(FONT_CAPTION))
+            .child(self.0.clone())
+    }
+}
+
+struct DeviceDetail<'a> {
+    device: &'a DeviceInfo,
+    palette: ThemePalette,
+    mirroring: bool,
+    ringing: bool,
+    hotspot: Option<&'a HotspotDeviceView>,
+}
 
 impl InterconnectView {
-    pub(crate) fn render_device_detail_subpage(
+    /// 详情和信息弹窗始终按同一设备 ID 读取快照，设备移除后不回退到其他设备。
+    pub(crate) fn detail_device<'a>(&self, snapshot: &'a AppSnapshot) -> Option<&'a DeviceInfo> {
+        let id = self.detail.as_deref()?;
+        snapshot.devices.iter().find(|device| device.id == id)
+    }
+
+    pub(super) fn render_device_detail_subpage(
         &self,
-        device_id: &str,
         palette: ThemePalette,
-        window_width: f32,
-        scale_factor: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let Some(device) = self
-            .snapshot(cx)
-            .devices
-            .iter()
-            .find(|d| d.id == device_id)
-            .cloned()
-        else {
+        let size = window.bounds().size;
+        let layout = PageLayout::new(f32::from(size.width));
+        let snapshot = self.snapshot(cx);
+        let Some(device) = self.detail_device(&snapshot) else {
             return div()
-                .p_8()
+                .size_full()
+                .px(layout.inset)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(FONT_BODY_COMPACT))
                 .text_color(palette.text_secondary)
-                .child("该设备当前已离线或不在发现列表中")
+                .child("暂时找不到这台设备，请返回设备互联重新发现")
                 .into_any_element();
         };
-
-        let connected = device.connected();
-        let dev_id_send = device.id.clone();
-        let dev_id_files = device.id.clone();
-        let dev_id_ring = device.id.clone();
-        let dev_name_ring = device.name.clone();
-        let dev_id_mirror = device.id.clone();
-        let dev_name_mirror = device.name.clone();
-        let dev_ip_mirror = device.ip_addresses.first().cloned();
-        let dev_id_hotspot = device.id.clone();
-        let dev_name_hotspot = device.name.clone();
-        let dev_id_recent = device.id.clone();
-        let dev_name_recent = device.name.clone();
-        let is_ringing_this = self.snapshot(cx).ringfind_operations.iter()
-            .any(|operation| operation.target.eq_ignore_ascii_case(&device.id) && operation.wants_ringing());
-        let is_mirroring_this = self.is_device_mirroring(&device.id, &device.ip_addresses, cx);
-        let hotspot_state = self.snapshot(cx).hotspot_for_device(&device.id).cloned();
-        let is_hotspot_active = hotspot_state
-            .as_ref()
-            .is_some_and(|h| h.is_active_or_opening())
-            || self.runtime.read(cx).hotspot_target_device_id() == Some(device.id.as_str());
-        let recent_apps = self.snapshot(cx).recent_apps_for_device(&device.id);
-        let recent_apps_loading = self.recent_apps_loading;
-        let mirror_frames = self
-            .snapshot(cx)
-            .mirror_frames_for_device(&device.id, &device.ip_addresses);
-        let snapshot = self.snapshot(cx);
-        let device_history_top: Vec<ClipboardItemView> = snapshot.history.iter().take(5).cloned().collect();
-
-        let ip_display = if device.ip_addresses.is_empty() {
-            "蓝牙连接".to_string()
-        } else {
-            device.ip_addresses.join(", ")
+        let device_id = device.id.as_str();
+        let detail = DeviceDetail {
+            device,
+            palette,
+            mirroring: snapshot.is_device_mirroring(device_id, &device.ip_addresses),
+            ringing: snapshot
+                .ringfind_operations
+                .iter()
+                .any(|op| op.target.eq_ignore_ascii_case(device_id) && op.wants_ringing()),
+            hotspot: snapshot.hotspot_for_device(device_id),
         };
-
-        let compact = window_width < 880.0;
-        let model_lbl = device
-            .model_display_label()
-            .unwrap_or_else(|| device.category_label().to_string());
-        let hero_meta = match device.screen_state_label() {
-            Some((scr_lbl, _)) => {
-                format!("{model_lbl}  ·  {}  ·  {scr_lbl}", device.channel_label())
-            }
-            None => format!("{model_lbl}  ·  {}", device.channel_label()),
-        };
-        let network_line = if device.ssid.is_empty() {
-            ip_display
-        } else {
-            format!("{}  ·  {}", device.ssid, ip_display)
-        };
-
+        let windows = detail.mirror_controls(&snapshot, cx);
+        let hotspot = detail.hotspot.filter(|hs| hs.should_show_card());
+        let minimum = crate::gpui_app::workspace_window_sizes(true).1;
+        let extra = f32::from(size.height - minimum.height).max(0.0);
+        // 最小窗口能容纳五行。新增高度由概览和列表共享，按整行分配后将余量均分到概览上下。
+        let row_height = f32::from(ClipboardRowScope::SingleDevice.row_height());
+        let extra_rows = ((extra - (extra * 0.5).min(96.0)) / row_height).round();
+        let extra_gap = (extra - extra_rows * row_height) / 2.0;
+        let has_sessions = !windows.is_empty() || hotspot.is_some();
+        let recent_apps = snapshot.recent_apps_for_device(device_id);
+        let apps_expanded =
+            self.recent_apps_expanded && recent_apps.len() > recents::APP_PREVIEW_LIMIT;
+        let apps = detail.recent_apps(recent_apps, apps_expanded, &self.recent_apps_sync, cx);
+        let show_clips =
+            device.device_capabilities().clipboard_sync || !snapshot.history.is_empty();
+        let body = div()
+            .w_full()
+            .max_w(px(880.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(detail.overview(
+                window.scale_factor(),
+                if has_sessions { 0.0 } else { extra_gap },
+                apps,
+                cx,
+            ))
+            .children(windows)
+            .when_some(hotspot, |body, hs| {
+                body.child(detail.hotspot_status(hs, cx))
+            })
+            .when(show_clips, |body| {
+                let visible_rows = if has_sessions || apps_expanded {
+                    4
+                } else {
+                    5 + extra_rows as usize
+                };
+                body.child(detail.clipboard(&snapshot, visible_rows, cx))
+            });
         scroll_view(
             "device-detail-scroll",
-            div()
-                .w_full()
-                .px(if compact { px(20.0) } else { px(28.0) })
-                .pt_2()
-                .pb_6()
-                .gap_3()
-                // 顶部主概览卡片（设备造型图、内联状态副标题与全套操作入口）
-                .child(
-                    div()
-                        .w_full()
-                        .px_4()
-                        .py_3p5()
-                        .rounded(px(RADIUS_CARD))
-                        .bg(palette.surface)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_4()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .flex()
-                                .items_center()
-                                .gap_3p5()
-                                .child(device_model_image_sized(
-                                    &device,
-                                    40.0,
-                                    60.0,
-                                    scale_factor,
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(15.5))
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .text_color(palette.text_primary)
-                                                .child(device.name.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .child(
-                                                    div()
-                                                        .w(px(6.5))
-                                                        .h(px(6.5))
-                                                        .flex_shrink_0()
-                                                        .rounded_full()
-                                                        .bg(if connected {
-                                                            palette.connected
-                                                        } else {
-                                                            palette.text_muted
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .text_size(px(FONT_CAPTION))
-                                                        .text_color(palette.text_secondary)
-                                                        .child(hero_meta),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .truncate()
-                                                .text_size(px(FONT_CAPTION_COMPACT))
-                                                .text_color(palette.text_muted)
-                                                .child(network_line),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_end()
-                                .gap_1p5()
-                                .child(
-                                    ui_button(
-                                        "dev-detail-mirror-btn",
-                                        if is_mirroring_this {
-                                            "停止"
-                                        } else {
-                                            "投屏"
-                                        },
-                                        if is_mirroring_this {
-                                            ButtonVariant::DangerTint
-                                        } else {
-                                            ButtonVariant::AccentTint
-                                        },
-                                        ButtonSize::Sm,
-                                        palette,
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_device_mirror(
-                                            dev_id_mirror.clone(),
-                                            dev_name_mirror.clone(),
-                                            dev_ip_mirror.clone(),
-                                            cx,
-                                        );
-                                    })),
-                                )
-                                .child(
-                                    ui_button(
-                                        "dev-detail-hotspot-btn",
-                                        if is_hotspot_active {
-                                            "关闭热点"
-                                        } else {
-                                            "热点"
-                                        },
-                                        if is_hotspot_active {
-                                            ButtonVariant::DangerTint
-                                        } else {
-                                            ButtonVariant::Subtle
-                                        },
-                                        ButtonSize::Sm,
-                                        palette,
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_device_hotspot(
-                                            dev_id_hotspot.clone(),
-                                            dev_name_hotspot.clone(),
-                                            cx,
-                                        );
-                                    })),
-                                )
-                                .child(
-                                    ui_button(
-                                        "dev-detail-send-file-btn",
-                                        "传文件",
-                                        ButtonVariant::Subtle,
-                                        ButtonSize::Sm,
-                                        palette,
-                                    )
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(PageEvent::SendFiles(Some(dev_id_send.clone())));
-})),
-                                )
-                                .child(
-                                    ui_button(
-                                        "dev-detail-remote-files-btn",
-                                        "文件",
-                                        ButtonVariant::Subtle,
-                                        ButtonSize::Sm,
-                                        palette,
-                                    )
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(PageEvent::OpenRemoteFiles(dev_id_files.clone()));
-})),
-                                )
-                                .child(
-                                    ui_button(
-                                        "dev-detail-ring-btn",
-                                        if is_ringing_this {
-                                            "停止"
-                                        } else {
-                                            "响铃"
-                                        },
-                                        if is_ringing_this {
-                                            ButtonVariant::DangerTint
-                                        } else {
-                                            ButtonVariant::Subtle
-                                        },
-                                        ButtonSize::Sm,
-                                        palette,
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_device_ring(
-                                            dev_id_ring.clone(),
-                                            dev_name_ring.clone(),
-                                            cx,
-                                        );
-                                    })),
-                                ),
-                        ),
-                )
-                .children(self.snapshot(cx).mirror_sessions.iter()
-                    .filter(|session| session.device_id.eq_ignore_ascii_case(device_id))
-                    .enumerate().map(|(index, session)| {
-                        let id = session.id;
-                        let label = if session.screen_id == 0 {
-                            "主屏".to_owned()
-                        } else {
-                            format!("应用窗口 {}", session.screen_id)
-                        };
-                        let audio = session.audio_enabled;
-                        let audio_label = match (session.screen_id, audio) {
-                            (0, true) => "电脑发声",
-                            (0, false) => "手机发声",
-                            (_, true) => "本窗有声",
-                            (_, false) => "本窗静音",
-                        };
-                        use crate::application_api::{MirrorNavigation, MirrorState};
-                        div().id(gpui::SharedString::from(format!("mirror-window-{}", id.0)))
-                            .debug_selector(|| format!("mirror-window-{index}"))
-                            .w_full().flex().flex_wrap().items_center().gap_1p5().px_4().py_2()
-                            .rounded(px(RADIUS_CARD_SM)).bg(palette.surface)
-                            .child(div().flex_1().text_size(px(FONT_BODY_SM)).child(label))
-                            .children([
-                                ("mirror-back", "返回", MirrorNavigation::Back),
-                                ("mirror-home", "桌面", MirrorNavigation::Home),
-                                ("mirror-recents", "多任务", MirrorNavigation::Recents),
-                            ].into_iter().map(|(key, label, nav)| {
-                                ui_button((key, index), label, ButtonVariant::Subtle, ButtonSize::Sm, palette)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.send_mirror_nav_command(id, nav, label, cx);
-                                    }))
-                            }))
-                            .child(ui_button(("mirror-audio", index), audio_label,
-                                if audio { ButtonVariant::AccentTint } else { ButtonVariant::Subtle },
-                                ButtonSize::Sm, palette)
-                                .debug_selector(|| format!("mirror-audio-{index}"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_mirror_audio_routing(id, !audio, cx);
-                                })))
-                            .when(session.state == MirrorState::Streaming, |el| el.child(
-                                ui_button(("mirror-idr", index), "刷新画面",
-                                    ButtonVariant::AccentTint, ButtonSize::Sm, palette)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.request_mirror_keyframe(id, cx);
-                                }))))
-                            .child(ui_button(("close-mirror-session", index), "关闭此窗口",
-                                ButtonVariant::DangerTint, ButtonSize::Sm, palette)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.close_mirror_session(id, cx);
-                                })))
-                    }))
-                // 设备仍在协商时没有可控制的窗口。
-                .when(is_mirroring_this && !self.snapshot(cx).mirror_sessions.iter()
-                    .any(|s| s.device_id.eq_ignore_ascii_case(device_id)), |el| {
-                    el.child(
-                        div()
-                            .w_full()
-                            .px_4()
-                            .py_2p5()
-                            .rounded(px(RADIUS_CARD_SM))
-                            .bg(palette.surface)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .w(px(7.0))
-                                            .h(px(7.0))
-                                            .rounded_full()
-                                            .bg(palette.connected),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(FONT_BODY_COMPACT))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(palette.text_primary)
-                                            .child(if mirror_frames > 0 {
-                                                "正在投屏".to_string()
-                                            } else {
-                                                "正在连接投屏…".to_string()
-                                            }),
-                                    ),
-                            ),
-                    )
-                })
-                // 手机个人热点状态卡片（紧凑两行展示）
-                .when(
-                    is_hotspot_active
-                        || hotspot_state
-                            .as_ref()
-                            .is_some_and(|h| !h.ssid.is_empty() || h.is_failed()),
-                    |el| {
-                        let hs = hotspot_state.clone().unwrap_or_default();
-                        let status_text = if hs.is_active() {
-                            "手机个人热点已开启"
-                        } else if hs.is_failed() {
-                            "手机个人热点开启失败"
-                        } else {
-                            "正在请求手机开启个人热点…"
-                        };
-                        let dot_color = if hs.is_active() {
-                            palette.connected
-                        } else if hs.is_failed() {
-                            palette.danger
-                        } else {
-                            palette.warning
-                        };
-                        let mut parts = Vec::new();
-                        if !hs.ssid.is_empty() {
-                            parts.push(format!("SSID: {}", hs.ssid));
-                        }
-                        if !hs.password.is_empty() {
-                            parts.push(format!("密码: {}", hs.password));
-                        }
-                        if let Some(band) = hs.band_label() {
-                            parts.push(band.to_string());
-                        }
-                        if let Some(bat) = hs.battery {
-                            parts.push(format!("电量 {bat}%"));
-                        }
-                        if let Some(count) = hs.linked_device_numbers {
-                            parts.push(format!("已连 {count} 台"));
-                        }
-                        let detail_line = parts.join("  ·  ");
-                        let pwd_copy = hs.password.clone();
-                        el.child(
-                            div()
-                                .w_full()
-                                .px_4()
-                                .py_3()
-                                .rounded(px(RADIUS_CARD_SM))
-                                .bg(palette.surface)
-                                .flex()
-                                .flex_col()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .w(px(7.0))
-                                                        .h(px(7.0))
-                                                        .rounded_full()
-                                                        .bg(dot_color),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(FONT_BODY_COMPACT))
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(palette.text_primary)
-                                                        .child(status_text),
-                                                ),
-                                        )
-                                        .when(!hs.password.is_empty(), |hdr| {
-                                            hdr.child(
-                                                ui_button(
-                                                    "hotspot-copy-pwd-btn",
-                                                    "复制密码",
-                                                    ButtonVariant::Subtle,
-                                                    ButtonSize::Sm,
-                                                    palette,
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.copy_text_with_toast(
-                                                        pwd_copy.clone(),
-                                                        "已复制手机热点密码",
-                                                        cx,
-                                                    );
-                                                })),
-                                            )
-                                        }),
-                                )
-                                .when(!detail_line.is_empty(), |card| {
-                                    card.child(
-                                        div()
-                                            .w_full()
-                                            .truncate()
-                                            .text_size(px(FONT_CAPTION))
-                                            .text_color(palette.text_secondary)
-                                            .child(detail_line),
-                                    )
-                                }),
-                        )
-                    },
-                )
-                // 手机最近应用（单行可点击胶囊直达启动）
-                .child(
-                    div()
-                        .w_full()
-                        .p_4()
-                        .rounded(px(RADIUS_CARD_SM))
-                        .bg(palette.surface)
-                        .flex()
-                        .flex_col()
-                        .gap_2p5()
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(FONT_BODY_COMPACT))
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(palette.text_secondary)
-                                        .child("最近应用"),
-                                )
-                                .child(
-                                    ui_button(
-                                        "dev-detail-query-recent-apps-btn",
-                                        if recent_apps_loading {
-                                            "同步中…"
-                                        } else {
-                                            "刷新"
-                                        },
-                                        ButtonVariant::Subtle,
-                                        ButtonSize::Sm,
-                                        palette,
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.refresh_recent_apps(
-                                            dev_id_recent.clone(),
-                                            dev_name_recent.clone(),
-                                            cx,
-                                        );
-                                    })),
-                                ),
-                        )
-                        .when(recent_apps.is_empty(), |card| {
-                            card.child(
-                                div()
-                                    .text_size(px(FONT_CAPTION))
-                                    .text_color(palette.text_muted)
-                                    .child("点击「刷新」获取手机最近任务"),
-                            )
-                        })
-                        .when(!recent_apps.is_empty(), |card| {
-                            let dev_id_open_base = device.id.clone();
-                            card.child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .children(recent_apps.iter().enumerate().map(|(idx, app)| {
-                                        let pkg = app.package_name.clone();
-                                        let label = app.display_name().to_owned();
-                                        let label_toast = label.clone();
-                                        let dev_id_open = dev_id_open_base.clone();
-                                        div()
-                                            .id(("dev-detail-open-recent-app-btn", idx))
-                                            .px_3()
-                                            .py_1p5()
-                                            .rounded(px(RADIUS_MD))
-                                            .bg(palette.surface_subtle)
-                                            .cursor_pointer()
-                                            .hover(move |s| {
-                                                s.bg(palette.accent_bg).text_color(palette.accent)
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.launch_recent_app(
-                                                    dev_id_open.clone(),
-                                                    pkg.clone(),
-                                                    label_toast.clone(),
-                                                    cx,
-                                                );
-                                            }))
-                                            .text_size(px(FONT_BODY_SM))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(palette.text_primary)
-                                            .child(label)
-                                    })),
-                            )
-                        }),
-                )
-                .when(!device_history_top.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .w_full()
-                            .pt_1()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(FONT_BODY_COMPACT))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(palette.text_secondary)
-                                    .child("最近剪贴板"),
-                            )
-                            .when(snapshot.history_more, |row| {
-                                row.child(
-                                    ui_button(
-                                        "dev-detail-all-clip-btn",
-                                        "全部",
-                                        ButtonVariant::Ghost,
-                                        ButtonSize::Sm,
-                                        palette,
-                                    )
-                                    .on_click(cx.listener(|_, _, _, cx| {
-                                        cx.emit(PageEvent::Navigate(SidebarNavItem::Clipboard));
-})),
-                                )
-                            }),
-                    )
-                })
-                .children(
-                    device_history_top
-                        .into_iter()
-                        .map(|item| render_clipboard_row(item, palette, cx, |_, item, cx| cx.emit(PageEvent::CopyClipboard(item)), |_, id, cx| cx.emit(PageEvent::ToggleClipboardFavorite(id)), |_, item, cx| cx.emit(PageEvent::OpenItemDetail(item)))),
-                ),
+            div().px(layout.inset).pb_3().items_center().child(body),
         )
+        .bg(palette.bg_canvas)
         .into_any_element()
     }
 }

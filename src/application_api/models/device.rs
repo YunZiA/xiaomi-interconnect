@@ -1,8 +1,9 @@
 //! 设备快照与显示元数据。
 
 use super::*;
+pub use crate::continuity::device_type::{DeviceCapabilities, DeviceKind};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeviceInfo {
     pub id: String,
     pub name: String,
@@ -284,24 +285,50 @@ impl DeviceInfo {
         }
     }
 
-    pub(crate) fn is_tablet(&self) -> bool {
-        let kind = self.device_type.to_ascii_lowercase();
-        kind.contains("pad") || kind == "tablet"
+    /// 返回该设备的规范类型分类（全仓单一事实源）。
+    pub fn kind(&self) -> DeviceKind {
+        DeviceKind::from_label(&self.device_type)
+    }
+
+    /// 返回桌面端面向该设备类型开放的业务能力集合。
+    pub fn device_capabilities(&self) -> DeviceCapabilities {
+        self.kind().capabilities()
+    }
+
+    pub fn is_tablet(&self) -> bool {
+        self.kind().is_tablet()
+    }
+
+    pub fn is_pc(&self) -> bool {
+        self.kind().is_pc()
     }
 
     pub fn category_label(&self) -> &'static str {
-        let lower = self.device_type.to_ascii_lowercase();
-        if self.is_tablet() {
-            "小米平板"
-        } else if lower.contains("phone") {
-            "小米手机"
-        } else if lower.contains("mac") || lower.contains("book") {
-            "Mac 电脑"
-        } else if lower.contains("pc") {
-            "个人电脑"
-        } else {
-            "小米互联设备"
-        }
+        self.kind().category_label()
+    }
+
+    pub fn supports_mirror(&self) -> bool {
+        self.device_capabilities().screen_mirror
+    }
+
+    pub fn supports_hotspot(&self) -> bool {
+        self.device_capabilities().hotspot
+    }
+
+    pub fn supports_remote_files(&self) -> bool {
+        self.device_capabilities().remote_files
+    }
+
+    pub fn supports_ringfind(&self) -> bool {
+        self.device_capabilities().ringfind
+    }
+
+    pub fn supports_notification_relay(&self) -> bool {
+        self.device_capabilities().notification_relay
+    }
+
+    pub fn supports_file_transfer(&self) -> bool {
+        self.device_capabilities().file_transfer
     }
 
     pub fn model_display_label(&self) -> Option<String> {
@@ -332,18 +359,36 @@ impl DeviceInfo {
     }
 
     pub fn effective_capabilities(&self) -> Vec<String> {
-        // 顺序固定为白名单顺序（复用 `HUMAN_CAPABILITY_ORDER` 并追加桌面端镜像能力），
-        // 防止手机侧因机型不同返回乱序列表导致徽章排列抖动。
-        let supported = || {
+        let kind = self.kind();
+        let caps = kind.capabilities();
+        let is_allowed = |label: &str| match label {
+            "跨端剪贴板" => caps.clipboard_sync,
+            "小米互传" => caps.file_transfer,
+            "通知流转" => caps.notification_relay,
+            "响铃查找" => caps.ringfind,
+            "镜像投屏" => caps.screen_mirror,
+            _ => false,
+        };
+        let all_known = || {
             crate::runtime::service_bus::HUMAN_CAPABILITY_ORDER
                 .iter()
                 .copied()
                 .chain(std::iter::once("镜像投屏"))
         };
-        let filtered: Vec<String> = supported()
-            .filter(|label| self.capabilities.iter().any(|reported| reported == label))
-            .map(str::to_owned)
-            .collect();
+        let supported = || all_known().filter(|label| is_allowed(label));
+        // 顺序固定为白名单顺序（复用 `HUMAN_CAPABILITY_ORDER` 并追加桌面端镜像能力），
+        // 防止手机侧因机型不同返回乱序列表导致徽章排列抖动。
+        let filtered: Vec<String> = if kind == DeviceKind::Unknown && !self.capabilities.is_empty() {
+            all_known()
+                .filter(|label| self.capabilities.iter().any(|reported| reported == label))
+                .map(str::to_owned)
+                .collect()
+        } else {
+            supported()
+                .filter(|label| self.capabilities.iter().any(|reported| reported == label))
+                .map(str::to_owned)
+                .collect()
+        };
         if !filtered.is_empty() {
             filtered
         } else if self.connected() {

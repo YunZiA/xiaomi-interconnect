@@ -3,17 +3,16 @@
 mod trusted_networking;
 
 use super::ble_priority::BackgroundTicket;
-use interconnect_core::driver_api::{BleAddress as Address, GattNotifications};
+use interconnect_core::driver_api::{BleEndpoint, GattNotifications};
 use interconnect_core::sdk::ble::{BleSessionManager, GattClient};
 use crate::continuity::auth::d2d_cipher::DirectionalD2dKeys;
 use crate::continuity::channel_rpc::{
-    decode_channel_protocol, decode_clipboard_response_full_text, decode_clipboard_response_status,
-    decode_clipboard_response_text, decode_clipboard_thumbnail_text_request,
-    decode_proxy_channel_business_packet,
-    encode_request_text_content,
-    encode_request_thumbnail_info, ChannelRpcClient, ClipboardTextRequest,
-    CHANNEL_PROTOCOL_EXTERNAL_DATA, CHANNEL_PROTOCOL_RESPONSE_CREATE_PROXY_CHANNEL,
-    CHANNEL_PROTOCOL_RESPONSE_PEER_PORT,
+    decode_channel_protocol, decode_clipboard_response_full_text_with_seq,
+    decode_clipboard_response_status, decode_clipboard_response_text,
+    decode_clipboard_thumbnail_text_request, decode_proxy_channel_business_packet,
+    encode_request_text_content, encode_request_thumbnail_info, is_clipboard_thumbnail_response,
+    ChannelRpcClient, ClipboardTextRequest, CHANNEL_PROTOCOL_EXTERNAL_DATA,
+    CHANNEL_PROTOCOL_RESPONSE_CREATE_PROXY_CHANNEL, CHANNEL_PROTOCOL_RESPONSE_PEER_PORT,
 };
 #[cfg(test)]
 use crate::continuity::channel_rpc::{ResponseOfCreateProxyChannel, ResponseOfPeerPort};
@@ -145,6 +144,51 @@ pub(crate) struct ClipboardPullRequest<'a> {
     pub(crate) sync_device_info: bool,
 }
 
+/// BLE GATT 剪贴板拉取成功结果，包含正文、可选业务序列号、学习到的 D2D 密钥、对端设备信息、认证身份与实际连接端点。
+pub(crate) struct ClipboardPullResult {
+    pub(crate) text: String,
+    pub(crate) sequence_id: Option<i32>,
+    pub(crate) learned_d2d: Option<([u8; 32], u32)>,
+    pub(crate) peer_device_info: Option<TrustedDeviceInfoFrame>,
+    /// 本次会话通过 X.509 同账号证书或可信 D2D 存储验证的规范 8 位短 ID 与证书 DID。
+    pub(crate) verified_peer: Option<(String, String)>,
+    pub(crate) actual_endpoint: BleEndpoint,
+}
+
+/// 根据当前代理通道、在途缩略图/正文请求与 `00150323` 同步状态，计算单步通知等待超时。
+///
+/// 在途 `RequestThumbnailInfo` 必须拥有完整 RPC 窗口（2.5 s），不得因 `need_device_info_sync=false`
+/// 或提前收到手机 `TrustedDeviceInfoFrame` 而退化为 450 ms 尾窗口。
+#[allow(clippy::too_many_arguments)]
+fn clipboard_wait_timeout(
+    got_empty_text: bool,
+    got_any_text: bool,
+    proxy_opened: bool,
+    awaiting_thumbnail_response: bool,
+    pending_text_request: bool,
+    mc_route_requested: bool,
+    learned_peer_device_info: bool,
+    waiting_notif_key: bool,
+) -> Duration {
+    if got_empty_text && mc_route_requested && !learned_peer_device_info {
+        Duration::from_secs(3)
+    } else if got_any_text && waiting_notif_key {
+        Duration::from_millis(2200)
+    } else if got_any_text {
+        Duration::from_millis(450)
+    } else if proxy_opened && pending_text_request {
+        Duration::from_secs(3)
+    } else if proxy_opened && awaiting_thumbnail_response {
+        Duration::from_millis(2500)
+    } else if proxy_opened && (!mc_route_requested || learned_peer_device_info) {
+        Duration::from_millis(450)
+    } else if proxy_opened {
+        Duration::from_millis(1200)
+    } else {
+        Duration::from_secs(3)
+    }
+}
+
 /// 所属运行代次的准入、抢占及学习结果出口；每次尝试重新借用而不转移所有权。
 pub(crate) struct ClipboardPullHooks<'a> {
     pub(crate) claim_identity_eviction: &'a (dyn Fn() -> bool + Send + Sync),
@@ -259,8 +303,10 @@ impl ClipboardGattSession {
         hooks: ClipboardPullHooks<'_>,
     ) -> Result<(
         String,
+        Option<i32>,
         Option<([u8; 32], u32)>,
         Option<TrustedDeviceInfoFrame>,
+        Option<(String, String)>,
     )> {
         let ClipboardPullHooks {
             claim_identity_eviction,
@@ -345,8 +391,10 @@ impl ClipboardGattSession {
         let mut learned_peer_device_info: Option<TrustedDeviceInfoFrame> = None;
         let read_deadline = Duration::from_secs(14);
         let mut pending_text_request: Option<ClipboardTextRequest> = None;
+        let mut awaiting_thumbnail_response = false;
 
         let mut got_clipboard_text: Option<String> = None;
+        let mut got_clipboard_seq: Option<i32> = None;
         // 探测：BLE 通道是否支持 adv_key 交换（手机侧能力未知，只记录不回写）。
         let mut adv_key_refresh_sent = false;
         let mut adv_key_refresh_result: Option<String> = None;
@@ -355,6 +403,13 @@ impl ClipboardGattSession {
         let mut ble_notif_seq = 0u8;
         let text_opt = timeout(read_deadline, async {
             loop {
+                let waiting_notif_key = ble_notif_route.is_some()
+                    && !topics.notify.has_encryption_key(
+                        learned_peer_device_info
+                            .as_ref()
+                            .map(|d| d.device_id_short.as_str())
+                            .unwrap_or(""),
+                    );
                 if let Some(deadline) = adv_key_refresh_deadline {
                     if adv_key_refresh_result.is_none() && std::time::Instant::now() > deadline {
                         info!(
@@ -363,34 +418,26 @@ impl ClipboardGattSession {
                         );
                         adv_key_refresh_result = Some("timeout".to_string());
                         adv_key_refresh_deadline = None;
+                        if (!mc_route_requested || learned_peer_device_info.is_some())
+                            && !waiting_notif_key
+                        {
+                            if let Some(done_text) = got_clipboard_text.take() {
+                                return Ok(Some((got_clipboard_seq, done_text)));
+                            }
+                        }
                     }
                 }
-                let step_timeout = link.wait_duration(|| if got_clipboard_text.as_deref() == Some("")
-                    && mc_route_requested
-                    && learned_peer_device_info.is_none()
-                {
-                    Duration::from_secs(3)
-                } else if got_clipboard_text.is_some()
-                    && ble_notif_route.is_some()
-                    && !topics.notify.has_encryption_key(
-                            learned_peer_device_info
-                                .as_ref()
-                                .map(|d| d.device_id_short.as_str())
-                                .unwrap_or(""),
-                        )
-                {
-                    Duration::from_millis(2200)
-                } else if got_clipboard_text.is_some() {
-                    Duration::from_millis(450)
-                } else if proxy.channel_id() != 0
-                    && pending_text_request.is_none()
-                    && (!mc_route_requested || learned_peer_device_info.is_some())
-                {
-                    Duration::from_millis(450)
-                } else if proxy.channel_id() != 0 && pending_text_request.is_none() {
-                    Duration::from_millis(1200)
-                } else {
-                    Duration::from_secs(3)
+                let step_timeout = link.wait_duration(|| {
+                    clipboard_wait_timeout(
+                        got_clipboard_text.as_deref() == Some(""),
+                        got_clipboard_text.is_some(),
+                        proxy.channel_id() != 0,
+                        awaiting_thumbnail_response,
+                        pending_text_request.is_some(),
+                        mc_route_requested,
+                        learned_peer_device_info.is_some(),
+                        waiting_notif_key,
+                    )
                 });
                 let ticket = if pending_text_request.is_none()
                     && got_clipboard_text.as_deref().map_or(true, str::is_empty)
@@ -406,7 +453,7 @@ impl ClipboardGattSession {
                     Ok(Ok(Some(d))) => Some(d),
                     Ok(Ok(None)) => {
                         if let Some(text) = got_clipboard_text.take() {
-                            return Ok(Some(text));
+                            return Ok(Some((got_clipboard_seq, text)));
                         }
                         return Err(self.clipboard_transport_error(
                             anyhow::anyhow!("clipboard notification stream closed"),
@@ -560,7 +607,7 @@ impl ClipboardGattSession {
                                         got_clipboard_text = Some(done_text);
                                         continue;
                                     }
-                                    return Ok(Some(done_text));
+                                    return Ok(Some((got_clipboard_seq, done_text)));
                                 }
                             }
                             DeviceInfoExchange::Reply { result: 0, device: Some(device) } => {
@@ -628,6 +675,8 @@ impl ClipboardGattSession {
                                     && got_clipboard_text.as_deref().is_none_or(str::is_empty)
                                 {
                                     got_clipboard_text = None;
+                                    got_clipboard_seq = None;
+                                    awaiting_thumbnail_response = true;
                                     info!(%self.endpoint, server_channel_id = proxy.channel_id(),
                                         "Re-requesting RequestThumbnailInfo after 00150323 auth");
                                     self.send_clipboard_business_request(
@@ -691,7 +740,7 @@ impl ClipboardGattSession {
                                         got_clipboard_text = Some(done_text);
                                         continue;
                                     }
-                                    return Ok(Some(done_text));
+                                    return Ok(Some((got_clipboard_seq, done_text)));
                                 }
                             }
                             _ => {}
@@ -743,6 +792,14 @@ impl ClipboardGattSession {
                                 );
                                 adv_key_refresh_result = Some("request".to_string());
                                 adv_key_refresh_deadline = None;
+                            }
+                        }
+                        if adv_key_refresh_result.is_some()
+                            && (!mc_route_requested || learned_peer_device_info.is_some())
+                            && !waiting_notif_key
+                        {
+                            if let Some(done_text) = got_clipboard_text.take() {
+                                return Ok(Some((got_clipboard_seq, done_text)));
                             }
                         }
                     }
@@ -800,6 +857,7 @@ impl ClipboardGattSession {
                                 "Proxy opened; requesting advertised clipboard item directly"
                             );
                         } else {
+                            awaiting_thumbnail_response = true;
                             info!(%self.endpoint, server_channel_id, "Proxy opened; requesting thumbnail metadata");
                         }
                         let business_request = direct_text_request.map_or_else(
@@ -858,7 +916,12 @@ impl ClipboardGattSession {
                         {
                             debug!(%self.endpoint, %summary, "ResponseThumbnailInfo");
                         }
+                        let is_thumb_resp = is_clipboard_thumbnail_response(business_data);
+                        if is_thumb_resp {
+                            awaiting_thumbnail_response = false;
+                        }
                         if let Some(request) = decode_clipboard_thumbnail_text_request(business_data) {
+                            awaiting_thumbnail_response = false;
                             info!(
                                 %self.endpoint,
                                 sequence_id = request.sequence_id,
@@ -879,42 +942,53 @@ impl ClipboardGattSession {
                             ).await?;
                             continue;
                         }
-                        if let Ok(Some(text)) = decode_clipboard_response_full_text(business_data) {
+                        if let Ok(Some((seq, text))) = decode_clipboard_response_full_text_with_seq(business_data) {
                             if !text.is_empty() {
+                                awaiting_thumbnail_response = false;
+                                pending_text_request = None;
+                                got_clipboard_seq = seq;
                                 info!(%self.endpoint, len = text.len(), "Successfully received full clipboard text from phone over GATT Channel!");
-                                if !mc_route_requested || learned_peer_device_info.is_some() {
-                                    return Ok(Some(text));
+                                if (!mc_route_requested || learned_peer_device_info.is_some())
+                                    && !waiting_notif_key
+                                    && !(adv_key_refresh_sent && adv_key_refresh_result.is_none())
+                                {
+                                    return Ok(Some((seq, text)));
                                 }
                                 got_clipboard_text = Some(text);
                             }
                         }
                         if let Some(status) = decode_clipboard_response_status(business_data) {
                             if status != 0 {
+                                awaiting_thumbnail_response = false;
                                 info!(%self.endpoint, status, "Phone reports no clipboard record");
                                 pending_text_request = None;
-                                let waiting_notif_key = ble_notif_route.is_some()
-                                    && !topics.notify.has_encryption_key(
-                                            learned_peer_device_info
-                                                .as_ref()
-                                                .map(|d| d.device_id_short.as_str())
-                                                .unwrap_or(""),
-                                        );
                                 if (!mc_route_requested || learned_peer_device_info.is_some())
                                     && !waiting_notif_key
                                 {
-                                    return Ok(Some(got_clipboard_text.take().unwrap_or_default()));
+                                    return Ok(Some((got_clipboard_seq, got_clipboard_text.take().unwrap_or_default())));
                                 }
                                 if got_clipboard_text.is_none() {
                                     got_clipboard_text = Some(String::new());
                                 }
+                            } else if is_thumb_resp
+                                && got_clipboard_text.is_none()
+                                && pending_text_request.is_none()
+                            {
+                                // 收到 status=0 的缩略图回复但最新条目非文本（例如图片/文件），直接结束本轮拉取。
+                                if (!mc_route_requested || learned_peer_device_info.is_some())
+                                    && !waiting_notif_key
+                                {
+                                    return Ok(Some((None, String::new())));
+                                }
+                                got_clipboard_text = Some(String::new());
                             }
                         }
                     }
                 }
                 // 识别直接携带的剪贴板正文。
-                if let Ok(Some(text)) = decode_clipboard_response_full_text(channel_bytes) {
+                if let Ok(Some((seq, text))) = decode_clipboard_response_full_text_with_seq(channel_bytes) {
                     if !text.is_empty() {
-                        return Ok(Some(text));
+                        return Ok(Some((seq, text)));
                     }
                 }
 
@@ -922,7 +996,7 @@ impl ClipboardGattSession {
                 let control = match link.control(payload) {
                     Ok(control) => control,
                     Err(error) if error.is::<GattPeerDisconnected>() && got_clipboard_text.is_some() => {
-                        return Ok(got_clipboard_text.take());
+                        return Ok(got_clipboard_text.take().map(|text| (got_clipboard_seq, text)));
                     }
                     Err(error) => return Err(error),
                 };
@@ -1036,7 +1110,7 @@ impl ClipboardGattSession {
                     for logi in control.frames {
                             if let Ok(Some(text)) = decode_clipboard_response_text(&logi.data) {
                                 if !text.is_empty() {
-                                    return Ok(Some(text));
+                                    return Ok(Some((None, text)));
                                 }
                             }
                     }
@@ -1047,20 +1121,45 @@ impl ClipboardGattSession {
             if adv_key_refresh_sent && adv_key_refresh_result.is_none() {
                 info!(%self.endpoint, "BLE adv-key: 会话结束前未收到回复");
             }
-            Ok::<_, anyhow::Error>(got_clipboard_text.take())
+            Ok::<_, anyhow::Error>(got_clipboard_text.take().map(|text| (got_clipboard_seq, text)))
         })
         .await;
 
         // 本次 GATT 拉取结束，释放通知路由；后续连接可以重新协商密钥。
         drop(ble_notif_route.take());
+        let extract_verified_peer = |auth: &BleAuthentication| -> Option<(String, String)> {
+            auth.verified_route_peer(d2d_keys, topics.cached_peer.as_ref())
+                .or_else(|| {
+                    auth.completed_peer().and_then(|peer| {
+                        crate::continuity::netbus::peer::PeerIdentity::from_authenticated(
+                            None,
+                            &peer.subject.did,
+                            None,
+                        )
+                    })
+                })
+                .map(|peer| (peer.short_id.to_string(), peer.cert_did))
+        };
         let text_opt = match text_opt {
             Ok(result) => result?,
             Err(_) => {
                 if let Some(text) = got_clipboard_text.take() {
-                    return Ok((text, learned_session_key, learned_peer_device_info));
+                    return Ok((
+                        text,
+                        got_clipboard_seq,
+                        learned_session_key,
+                        learned_peer_device_info,
+                        extract_verified_peer(&auth_state),
+                    ));
                 }
                 if learned_session_key.is_some() || learned_peer_device_info.is_some() {
-                    return Ok((String::new(), learned_session_key, learned_peer_device_info));
+                    return Ok((
+                        String::new(),
+                        None,
+                        learned_session_key,
+                        learned_peer_device_info,
+                        extract_verified_peer(&auth_state),
+                    ));
                 }
                 return Err(self.clipboard_transport_error(anyhow::anyhow!(
                     "Timeout waiting for clipboard response from {}",
@@ -1069,17 +1168,32 @@ impl ClipboardGattSession {
             }
         };
 
-        if let Some(text) = text_opt {
+        if let Some((seq, text)) = text_opt {
             if !text.is_empty() {
                 info!(%self.endpoint, text_len = text.len(), "Successfully retrieved long text via GATT");
             }
-            return Ok((text, learned_session_key, learned_peer_device_info));
+            return Ok((
+                text,
+                seq,
+                learned_session_key,
+                learned_peer_device_info,
+                extract_verified_peer(&auth_state),
+            ));
         }
 
+        // 无广播上下文且未收到截断续拉目标时，不回退发送注定返回 status=1 的 RequestTextContent(seq=0)。
         if pending_text_request.is_none()
-            && (learned_peer_device_info.is_some() || learned_session_key.is_some())
+            && (learned_peer_device_info.is_some()
+                || learned_session_key.is_some()
+                || (direct_text_request.is_none() && sequence_id == 0))
         {
-            return Ok((String::new(), learned_session_key, learned_peer_device_info));
+            return Ok((
+                String::new(),
+                None,
+                learned_session_key,
+                learned_peer_device_info,
+                extract_verified_peer(&auth_state),
+            ));
         }
 
         // 仅在代理通道建立后，才可按缩略记录或序列号请求完整文本。
@@ -1253,19 +1367,19 @@ impl ClipboardGattSession {
                         if let Some(status) = decode_clipboard_response_status(business_data) {
                             info!(%self.endpoint, status, "Full text content response status");
                             if status != 0 {
-                                return Ok(String::new());
+                                return Ok((None, String::new()));
                             }
                         }
-                        if let Ok(Some(text)) = decode_clipboard_response_full_text(business_data)
+                        if let Ok(Some((seq, text))) = decode_clipboard_response_full_text_with_seq(business_data)
                         {
                             info!(%self.endpoint, len = text.len(), "Received full text content over GATT Channel!");
-                            return Ok(text);
+                            return Ok((seq, text));
                         }
                     }
                 }
                 if let Ok(Some(text)) = decode_clipboard_response_text(unwrapped) {
                     if !text.is_empty() {
-                        return Ok(text);
+                        return Ok((None, text));
                     }
                 }
                 for (key, _) in adv_keys {
@@ -1273,14 +1387,14 @@ impl ClipboardGattSession {
                     if let Some(pt) = decryptor.decrypt_fcc0_payload(unwrapped) {
                         if let Ok(Some(text)) = decode_clipboard_response_text(&pt) {
                             if !text.is_empty() {
-                                return Ok(text);
+                                return Ok((None, text));
                             }
                         }
                     }
                     if let Some(pt) = decryptor.decrypt(unwrapped) {
                         if let Ok(Some(text)) = decode_clipboard_response_text(&pt) {
                             if !text.is_empty() {
-                                return Ok(text);
+                                return Ok((None, text));
                             }
                         }
                     }
@@ -1292,21 +1406,28 @@ impl ClipboardGattSession {
         })
         .await
         .with_context(|| format!("Timeout waiting for full clipboard text from {}", self.endpoint))??;
-        Ok((text_fallback, learned_session_key, learned_peer_device_info))
+        let (fallback_seq, text_fallback) = text_fallback;
+        Ok((
+            text_fallback,
+            fallback_seq,
+            learned_session_key,
+            learned_peer_device_info,
+            extract_verified_peer(&auth_state),
+        ))
     }
 
     /// 单次连接并按广告条目拉取正文；周期重拉允许在等待通知时让出链路。
     pub(crate) async fn fetch_long_text(
         adapter: Arc<BleSessionManager>,
-        addr: Address,
+        endpoint: BleEndpoint,
         request: ClipboardPullRequest<'_>,
         background: Option<&mut BackgroundTicket>,
         can_connect: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<String> {
         let mut ignored_adv_key = None;
-        let (text, _, _, _) = Self::fetch_long_text_with_key_and_device_info(
+        let result = Self::fetch_long_text_with_key_and_device_info(
             adapter,
-            addr,
+            endpoint,
             request,
             ClipboardPullHooks {
                 claim_identity_eviction: &|| false,
@@ -1316,7 +1437,7 @@ impl ClipboardGattSession {
             },
         )
         .await?;
-        Ok(text)
+        Ok(result.text)
     }
 
     /// 构造 00150323 SyncInfo 路由的完整 GATT 包（TrustedDeviceInfoFrame 交换）。
@@ -1391,18 +1512,13 @@ impl ClipboardGattSession {
             .await.map_err(|error| self.clipboard_transport_error(error))
     }
 
-    /// 单次连接并拉取正文，同时返回新学到的 D2D 密钥、对端设备信息及实际 LE 地址。
+    /// 单次连接并拉取正文，同时返回新学到的 D2D 密钥、对端设备信息、认证身份及实际连接端点。
     pub(crate) async fn fetch_long_text_with_key_and_device_info(
         adapter: Arc<BleSessionManager>,
-        addr: Address,
+        endpoint: BleEndpoint,
         request: ClipboardPullRequest<'_>,
         hooks: ClipboardPullHooks<'_>,
-    ) -> Result<(
-        String,
-        Option<([u8; 32], u32)>,
-        Option<TrustedDeviceInfoFrame>,
-        Address,
-    )> {
+    ) -> Result<ClipboardPullResult> {
         let ClipboardPullHooks {
             claim_identity_eviction,
             learned_adv_key,
@@ -1413,7 +1529,7 @@ impl ClipboardGattSession {
             return Err(ClipboardPollPreempted.into());
         }
         let _session_guard = {
-            let acquire_fut = adapter.acquire(addr);
+            let acquire_fut = adapter.acquire_endpoint(&endpoint);
             let interactive_fut = adapter.wait_interactive();
             tokio::pin!(interactive_fut);
             if let Some(ticket) = background.as_deref_mut() {
@@ -1444,7 +1560,7 @@ impl ClipboardGattSession {
                 return Err(ClipboardPollPreempted.into());
             }
             let connect_res = {
-                let connect_fut = adapter.connect(addr, can_connect);
+                let connect_fut = adapter.connect_endpoint(endpoint.clone(), can_connect);
                 let interactive_fut = adapter.wait_interactive();
                 tokio::pin!(interactive_fut);
                 if let Some(ticket) = background.as_deref_mut() {
@@ -1485,7 +1601,7 @@ impl ClipboardGattSession {
             if !can_connect() {
                 bail!("BLE clipboard peer admission changed during connection");
             }
-            let actual_addr = client.endpoint.address.unwrap_or(addr);
+            let actual_endpoint = client.endpoint.clone();
             let res = client
                 .pull_long_text_with_key_and_device_info(
                     &adapter,
@@ -1500,7 +1616,16 @@ impl ClipboardGattSession {
                 .await;
             drop(client);
             match res {
-                Ok((text, d2d, peer_info)) => return Ok((text, d2d, peer_info, actual_addr)),
+                Ok((text, sequence_id, learned_d2d, peer_device_info, verified_peer)) => {
+                    return Ok(ClipboardPullResult {
+                        text,
+                        sequence_id,
+                        learned_d2d,
+                        peer_device_info,
+                        verified_peer,
+                        actual_endpoint,
+                    });
+                }
                 Err(err) => {
                     let err = prioritize_clipboard_error(
                         err,
@@ -1513,7 +1638,7 @@ impl ClipboardGattSession {
                     }
                     let retry = attempt == 0 && is_clipboard_transport_failure(&err);
                     if retry {
-                        warn!(%addr, error = %format!("{err:#}"),
+                        warn!(%endpoint, error = %format!("{err:#}"),
                             "Retrying clipboard pull after GATT transport failure");
                         last_err = Some(err);
                         sleep(Duration::from_millis(300)).await;
@@ -1628,6 +1753,34 @@ mod tests {
             &rejected.encode_to_vec(),
         )
         .is_err());
+    }
+
+    #[test]
+    fn thumbnail_wait_timeout_does_not_truncate_inflight_request_to_450ms() {
+        // need_device_info_sync=false 等待缩略图回复：必须给足 2.5 s，不能退化为 450 ms。
+        assert_eq!(
+            clipboard_wait_timeout(false, false, true, true, false, false, false, false),
+            Duration::from_millis(2500)
+        );
+        // 手机提前推来 TrustedDeviceInfoFrame 或 00150323 认证后重发缩略图：同样给足 2.5 s。
+        assert_eq!(
+            clipboard_wait_timeout(false, false, true, true, false, false, true, false),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(
+            clipboard_wait_timeout(false, false, true, true, false, true, true, false),
+            Duration::from_millis(2500)
+        );
+        // 正在拉取截断长文本正文时保持 3 s 窗口。
+        assert_eq!(
+            clipboard_wait_timeout(false, false, true, false, true, false, true, false),
+            Duration::from_secs(3)
+        );
+        // 缩略图响应已到达且无在途请求后，才进入 450 ms 尾窗口。
+        assert_eq!(
+            clipboard_wait_timeout(false, false, true, false, false, false, true, false),
+            Duration::from_millis(450)
+        );
     }
 }
 

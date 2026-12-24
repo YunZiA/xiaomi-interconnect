@@ -44,11 +44,15 @@ pub(super) async fn open_ble_driver() -> anyhow::Result<Arc<dyn BleDriver>> {
         };
         Ok(Arc::new(LinuxBleDriver::with_notification_mode(mode).await?))
     }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Arc::new(interconnect_driver_macos::ble::MacosBleDriver::new().await?))
+    }
     #[cfg(target_os = "windows")]
     {
         Ok(Arc::new(interconnect_driver_windows::ble::WindowsBleDriver::new().await?))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         anyhow::bail!("该平台未实现 BLE 驱动")
     }
@@ -59,11 +63,15 @@ pub(super) async fn probe_ble_adapter() -> anyhow::Result<BleAdapterInfo> {
     {
         interconnect_driver_linux::ble::probe_adapter_info().await
     }
+    #[cfg(target_os = "macos")]
+    {
+        interconnect_driver_macos::ble::probe_adapter_info().await
+    }
     #[cfg(target_os = "windows")]
     {
         interconnect_driver_windows::ble::probe_adapter_info().await
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         anyhow::bail!("该平台未实现 BLE 驱动")
     }

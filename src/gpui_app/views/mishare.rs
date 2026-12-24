@@ -1,54 +1,103 @@
-//! `小米互传`视图：单层顶栏、在线设备拖拽投送面板与实时传输记录列表。
+//! 小米互传页。设备固定在底层，传输队列与历史在上层滚动，收发筛选只作用于历史。
 
-use crate::gpui_app::components::tokens::{FONT_BODY_LG, FONT_CAPTION, FONT_CAPTION_COMPACT, FONT_MD, FONT_TITLE, RADIUS_CARD_SM};
-use gpui::{
-    Context, ExternalPaths, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, div, prelude::*, px,
-};
-
-use crate::gpui_app::assets::device_model_image_sized;
-use crate::application_api::{events::Domain, SystemApi, MiShareTransferView};
+use crate::application_api::{events::Domain, DeviceInfo};
+use crate::gpui_app::assets::resolve_file_name_icon;
 use crate::gpui_app::components::{
-    ButtonSize, ButtonVariant, HEADER_HEIGHT_PX, WIN_CONTROLS_SAFE_RIGHT_PX, WindowDragExt,
-    card_bg as comp_card_bg, ui_button, ui_button_label, ui_danger_pill, ui_empty_state_card,
-    ui_file_icon_box, ui_icon_button, ui_progress_bar, ui_section_title,
+    ui_button, ui_file_icon_box, ButtonSize, ButtonVariant, MeasuredList, FONT_BODY_COMPACT,
+    FONT_CAPTION, RADIUS_CARD,
 };
-use crate::gpui_app::components::{reset_scroll, scroll_view};
-use crate::gpui_app::store::Confirmable;
 use crate::gpui_app::store::{ConfirmGuard, ViewServices};
 use crate::gpui_app::theme::ThemePalette;
-use crate::gpui_app::views::page::{WorkspacePage, impl_page_services};
-use gpui::{PathPromptOptions, Render, Window};
+use crate::gpui_app::views::page::{impl_page_services, WorkspacePage};
+use crate::gpui_app::views::page_layout::PageLayout;
+use crate::gpui_app::workspace::SidebarNavItem;
+use gpui::{div, prelude::*, px, svg, Context, Render, Window};
 use std::path::PathBuf;
+
+const PENDING_SEND_BANNER_HEIGHT_PX: f32 = 62.0;
+
+mod actions;
+mod device_card;
+mod drag;
+mod history;
+mod motion;
+mod reveal;
+mod row;
+mod sheet;
+mod strip;
+mod targets;
+
+use history::HistoryFilter;
 
 pub(crate) struct MiShareView {
     services: ViewServices,
     confirm: ConfirmGuard,
     last_account_generation: u64,
+    reveal: reveal::DeviceReveal,
+    file_drag: Option<drag::FileDrag>,
     selected_mishare_device_id: Option<String>,
+    /// 只在提交请求期间标记目标。服务接单后的进度由各任务独立展示。
     mishare_sending_target: Option<String>,
+    /// 来自访达右键等外部入口的待发送文件；用户点击目标设备卡片时立即发出并清空。
+    pending_send_files: Vec<PathBuf>,
+    filter: HistoryFilter,
+    list: MeasuredList,
 }
 impl_page_services!(MiShareView);
+
+fn default_mishare_device_id(devices: &[DeviceInfo]) -> Option<String> {
+    devices
+        .iter()
+        .find(|d| d.supports_file_transfer() && d.connected())
+        .or_else(|| devices.iter().find(|d| d.supports_file_transfer()))
+        .map(|d| d.id.clone())
+}
+
 impl MiShareView {
     pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
         let last_account_generation = services.runtime.read(cx).account_generation();
-        let selected_mishare_device_id =
-            services.snapshot(cx).devices.first().map(|d| d.id.clone());
+        let selected_mishare_device_id = default_mishare_device_id(&services.snapshot(cx).devices);
         cx.subscribe(&services.runtime, |this, runtime, domain, cx| {
-            if !matches!(domain, Domain::Account | Domain::Transfer | Domain::Device | Domain::Settings) { return; }
-            let gen = runtime.read(cx).account_generation();
-            if gen != this.last_account_generation {
-                this.last_account_generation = gen;
+            if !matches!(
+                domain,
+                Domain::Account | Domain::Transfer | Domain::Device | Domain::Settings
+            ) {
+                return;
+            }
+            let generation = runtime.read(cx).account_generation();
+            if generation != this.last_account_generation {
+                this.last_account_generation = generation;
+                this.reveal = Default::default();
+                this.file_drag = None;
                 this.selected_mishare_device_id = None;
+                this.mishare_sending_target = None;
+                this.pending_send_files.clear();
+                this.set_busy_message(None, cx);
+                this.filter = HistoryFilter::All;
+                this.list.top();
                 this.confirm.clear();
             }
-            if this.selected_mishare_device_id.is_none() {
-                this.selected_mishare_device_id = runtime
-                    .read(cx)
-                    .snapshot()
-                    .devices
-                    .first()
-                    .map(|d| d.id.clone());
+            let snapshot = runtime.read(cx).snapshot();
+            if *domain == Domain::Transfer
+                && !snapshot
+                    .transfers
+                    .iter()
+                    .any(|row| row.is_complete || row.failed)
+            {
+                this.filter = HistoryFilter::All;
+                this.confirm.clear();
+            }
+            let devices = &snapshot.devices;
+            let current_valid = this
+                .selected_mishare_device_id
+                .as_deref()
+                .is_some_and(|id| {
+                    devices
+                        .iter()
+                        .any(|d| d.id == id && d.supports_file_transfer())
+                });
+            if !current_valid {
+                this.selected_mishare_device_id = default_mishare_device_id(devices);
             }
             cx.notify();
         })
@@ -57,8 +106,13 @@ impl MiShareView {
             services,
             confirm: Default::default(),
             last_account_generation,
+            reveal: Default::default(),
+            file_drag: None,
             selected_mishare_device_id,
             mishare_sending_target: None,
+            pending_send_files: Vec::new(),
+            filter: HistoryFilter::All,
+            list: MeasuredList::default(),
         }
     }
 
@@ -66,696 +120,186 @@ impl MiShareView {
     pub(crate) fn selected_device_for_test(&self) -> Option<&str> {
         self.selected_mishare_device_id.as_deref()
     }
-    pub(crate) fn pick_and_send_files(
-        &mut self,
-        target_override: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.busy_message(cx).is_some() {
-            self.show_toast("当前已有隔空互传任务正在进行，请稍候", cx);
-            return;
-        }
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: None,
-        });
-        if target_override.is_some() {
-            self.selected_mishare_device_id = target_override.clone();
-        }
-        let target = target_override.or_else(|| self.selected_mishare_device_id.clone());
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                if !paths.is_empty() {
-                    let _ = this.update(cx, |this, cx| {
-                        this.send_files_to_target(paths, target, cx);
-                    });
-                }
-            }
-        })
-        .detach();
+
+    #[cfg(test)]
+    pub(crate) fn pending_send_count_for_test(&self) -> usize {
+        self.pending_send_files.len()
     }
 
-    pub(crate) fn send_files_to_target(
-        &mut self,
-        paths: Vec<PathBuf>,
-        target: Option<String>,
+    fn render_pending_send_banner(
+        &self,
+        layout: PageLayout,
+        palette: ThemePalette,
         cx: &mut Context<Self>,
-    ) {
-        if paths.is_empty() {
-            return;
-        }
-        if self.busy_message(cx).is_some() {
-            self.show_toast("当前已有隔空互传任务正在进行，请稍候", cx);
-            return;
-        }
-        let target_effective = target
-            .or_else(|| self.selected_mishare_device_id.clone())
-            .or_else(|| self.snapshot(cx).devices.first().map(|d| d.id.clone()));
-        self.mishare_sending_target = target_effective.clone();
-        self.set_busy_message(
-            Some(format!("正在发起 {} 个文件的隔空互传…", paths.len())),
-            cx,
-        );
-        cx.notify();
-        let client = self.client.clone();
-        cx.spawn(async move |this, cx| {
-            let sent_res = client.transfer().send_files(target_effective, paths).await;
-            let _ = this.update(cx, |this, cx| {
-                this.mishare_sending_target = None;
-                this.set_busy_message(None, cx);
-                match sent_res {
-                    Ok(batch) => this.show_toast(format!("已发起 {} 个文件的隔空互传", batch.ids.len()), cx),
-                    Err(error) => this.report_error("发起互传", error, cx),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+    ) -> Option<impl IntoElement> {
+        let first = self.pending_send_files.first()?;
+        let count = self.pending_send_files.len();
+        let first_name = first
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| first.to_string_lossy().into_owned());
+        let title = if count == 1 {
+            format!("待发送：{first_name}")
+        } else {
+            format!("待发送 {count} 个文件：{first_name} 等")
+        };
+
+        Some(
+            div()
+                .w_full()
+                .px(layout.inset)
+                .pb_2p5()
+                .child(
+                    div()
+                        .debug_selector(|| "mishare-pending-send-banner".into())
+                        .w_full()
+                        .h(px(52.0))
+                        .px_3()
+                        .rounded(px(RADIUS_CARD))
+                        .bg(palette.accent_bg)
+                        .border_1()
+                        .border_color(palette.accent.opacity(0.28))
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .child(ui_file_icon_box(resolve_file_name_icon(&first_name)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(px(FONT_BODY_COMPACT))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(palette.text_primary)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(px(FONT_CAPTION))
+                                        .text_color(palette.accent)
+                                        .child("点击下方设备卡片立即发送"),
+                                ),
+                        )
+                        .child(
+                            ui_button(
+                                "mishare-pending-send-cancel",
+                                "取消",
+                                ButtonVariant::Subtle,
+                                ButtonSize::Sm,
+                                palette,
+                            )
+                            .debug_selector(|| "mishare-pending-send-cancel".into())
+                            .rounded_full()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_pending_send_files(cx);
+                            })),
+                        ),
+                ),
+        )
     }
 }
+
 impl WorkspacePage for MiShareView {
     fn on_activate(&mut self, cx: &mut Context<Self>) {
-        reset_scroll("mishare-view-scroll");
+        self.list.top();
         cx.notify();
     }
+
+    fn on_deactivate(&mut self, cx: &mut Context<Self>) {
+        self.file_drag = None;
+        self.reveal = Default::default();
+        self.pending_send_files.clear();
+        self.close_popovers(cx);
+        self.clear_confirmation(cx);
+    }
+
+    fn handle_escape(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.pending_send_files.is_empty() {
+            self.pending_send_files.clear();
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_now(Domain::Transfer, cx);
         self.show_toast("正在刷新状态", cx);
     }
 }
+
 impl Render for MiShareView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ThemePalette::resolve(
             crate::gpui_app::theme::current_theme_mode(),
             window.appearance(),
         );
-        self.render_mishare_view(
-            palette,
-            f32::from(window.bounds().size.width),
-            window.scale_factor(),
-            cx,
-        )
-    }
-}
-
-impl MiShareView {
-    pub(crate) fn render_mishare_view(
-        &self,
-        palette: ThemePalette,
-        window_width: f32,
-        scale_factor: f32,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let devices = &self.snapshot(cx).devices;
-        let card_bg = comp_card_bg(palette);
-        let drag_bg = palette.drag_over_bg;
+        let layout = PageLayout::for_records(f32::from(window.bounds().size.width));
         let snapshot = self.snapshot(cx);
-        let active_transfer = snapshot.transfers.iter().find(|t| !t.is_complete && !t.failed);
-        let header_dl_dir = PathBuf::from(&snapshot.mishare_save_dir);
-        let compact = window_width < 880.0;
-        let outer_px = if compact { px(20.0) } else { px(28.0) };
-        let clear_confirming = self.confirm.as_deref() == Some("clear_mishare");
-        let has_transfers = !self.snapshot(cx).transfers.is_empty();
-
-        div()
-            .size_full()
-            .bg(palette.bg_canvas)
+        if !cx.has_active_drag() {
+            self.file_drag = None;
+        }
+        let extra_header_px = if self.pending_send_files.is_empty() {
+            0.0
+        } else {
+            PENDING_SEND_BANNER_HEIGHT_PX
+        };
+        let grid = self.reveal.resolve(
+            &snapshot.devices,
+            layout.content_width,
+            self.file_drag.is_some(),
+            extra_header_px,
+            window,
+            cx,
+        );
+        let sheet_covering = self.file_drag.is_none() && self.is_sheet_covering(grid.height);
+        let directory = PathBuf::from(&snapshot.mishare_save_dir);
+        let tools = div()
+            .flex_1()
+            .min_w_0()
             .flex()
-            .flex_col()
+            .items_center()
+            .children(grid.controls(sheet_covering, palette, cx))
             .child(
-                div()
-                    .w_full()
-                    .h(px(HEADER_HEIGHT_PX))
-                    .flex_shrink_0()
-                    .pl(outer_px)
-                    .pr(px(WIN_CONTROLS_SAFE_RIGHT_PX))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .window_drag_area()
-                    .child(
-                        div()
-                            .text_size(px(FONT_TITLE))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(palette.text_primary)
-                            .child("小米互传"),
+                PageLayout::actions().ml_auto().child(
+                    ui_button(
+                        "mishare-open-dl-dir-btn",
+                        "接收目录",
+                        ButtonVariant::Subtle,
+                        ButtonSize::Md,
+                        palette,
                     )
+                    .rounded_full()
+                    .flex_row_reverse()
+                    .gap_1p5()
                     .child(
-                        div()
-                            .flex_shrink_0()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                ui_button(
-                                    "mishare-open-dl-dir-btn",
-                                    "接收目录",
-                                    ButtonVariant::Subtle,
-                                    ButtonSize::Sm,
-                                    palette,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Err(err) = SystemApi::open_local_path(&header_dl_dir) {
-                                        this.show_toast(format!("打开接收目录失败：{err}"), cx);
-                                    }
-                                })),
-                            )
-                            .when(has_transfers, |row| {
-                                if clear_confirming {
-                                    row.child(
-                                        ui_button(
-                                            "mishare-clear-transfers-btn",
-                                            "确认清空",
-                                            ButtonVariant::DangerTint,
-                                            ButtonSize::Sm,
-                                            palette,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if !this.request_confirm("clear_mishare", cx) {
-                                                return;
-                                            }
-                                            let client = this.client.clone();
-                                            this.update_snapshot(Domain::Transfer, cx, |snapshot| {
-                                                snapshot.transfers.retain(|t| !t.is_complete && !t.failed);
-                                            });
-                                            cx.notify();
-                                            let command = this.begin_snapshot_command(Domain::Transfer, cx);
-                                            cx.spawn(async move |this, cx| {
-                                                let result = client.transfer().clear().await;
-                                                drop(command);
-                                                let _ = this.update(cx, |this, cx| {
-                                                    match result {
-                                                        Ok(()) => this.show_toast("已清空互传记录", cx),
-                                                        Err(err) => this.show_toast(format!("清空互传记录失败：{err}"), cx),
-                                                    }
-                                                    cx.notify();
-                                                });
-                                            })
-                                            .detach();
-                                        })),
-                                    )
-                                } else {
-                                    row.child(
-                                        ui_icon_button(
-                                            "mishare-clear-transfers-btn",
-                                            "icons/trash.svg",
-                                            palette.text_secondary,
-                                            palette,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let _ = this.request_confirm("clear_mishare", cx);
-                                        })),
-                                    )
-                                }
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .child(scroll_view(
-                        "mishare-view-scroll",
-                        div()
-                            .w_full()
-                            .px(outer_px)
-                            .pt_1()
-                            .pb_6()
-                            .gap_4()
-                            // 1. 投送目标设备区（支持整卡点击选文件或外部拖入投送）
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2p5()
-                                    .when(devices.is_empty(), |el| {
-                                        if !self.snapshot(cx).cross_device_flow_enabled {
-                                            el.child(ui_empty_state_card(
-                                                "跨设备流转已关闭",
-                                                "在「设置 → 设备互联」中开启后即可向附近设备发送文件",
-                                                true,
-                                                palette,
-                                            ))
-                                        } else {
-                                            el.child(ui_empty_state_card(
-                                                "未发现可投送设备",
-                                                "",
-                                                true,
-                                                palette,
-                                            ))
-                                        }
-                                    })
-                                    .children(devices.iter().enumerate().map(|(idx, dev)| {
-                                        let dev_id_click = dev.id.clone();
-                                        let dev_id_drop = dev.id.clone();
-                                        let is_sending_here =
-                                            self.mishare_sending_target.as_deref()
-                                                == Some(dev.id.as_str());
-                                        let active_pct = active_transfer.map(|t| t.pct());
-                                        let (btn_label, btn_variant) = if is_sending_here {
-                                            let lbl = match active_pct {
-                                                Some(pct) if pct > 0 => format!("正在发送 {pct}%"),
-                                                _ => "等待确认…".to_string(),
-                                            };
-                                            (lbl, ButtonVariant::Primary)
-                                        } else {
-                                            ("发送文件".to_string(), ButtonVariant::AccentTint)
-                                        };
-                                        let subtitle = if is_sending_here {
-                                            if let Some(tr) = active_transfer {
-                                                format!(
-                                                    "{} ({} / {})",
-                                                    tr.file_name,
-                                                    MiShareTransferView::format_bytes(
-                                                        tr.transferred_bytes
-                                                    ),
-                                                    MiShareTransferView::format_bytes(
-                                                        tr.total_bytes
-                                                    ),
-                                                )
-                                            } else if let Some(ref busy) = self.busy_message(cx) {
-                                                busy.clone()
-                                            } else {
-                                                "正在发起请求…".to_string()
-                                            }
-                                        } else {
-                                            dev.channel_label().to_string()
-                                        };
+                        svg()
+                            .path("icons/nav_files.svg")
+                            .size(px(16.0))
+                            .text_color(palette.text_secondary),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_path(&directory, "接收目录", cx);
+                    })),
+                ),
+            );
 
-                                        div()
-                                            .id(("mishare-target", idx))
-                                            .w_full()
-                                            .px(if compact { px(14.0) } else { px(16.0) })
-                                            .py_2p5()
-                                            .rounded(px(RADIUS_CARD_SM))
-                                            .overflow_hidden()
-                                            .bg(if is_sending_here {
-                                                palette.accent_bg
-                                            } else {
-                                                card_bg
-                                            })
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(palette.surface_hover))
-                                            .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                                                style.bg(drag_bg)
-                                            })
-                                            .on_drop(cx.listener(
-                                                move |this, paths: &ExternalPaths, _window, cx| {
-                                                    this.selected_mishare_device_id =
-                                                        Some(dev_id_drop.clone());
-                                                    this.send_files_to_target(
-                                                        paths.paths().to_vec(),
-                                                        Some(dev_id_drop.clone()),
-                                                        cx,
-                                                    );
-                                                },
-                                            ))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.selected_mishare_device_id =
-                                                    Some(dev_id_click.clone());
-                                                this.pick_and_send_files(
-                                                    Some(dev_id_click.clone()),
-                                                    cx,
-                                                );
-                                            }))
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_4()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .overflow_hidden()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_3()
-                                                    .child(device_model_image_sized(
-                                                        dev,
-                                                        34.0,
-                                                        51.0,
-                                                        scale_factor,
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .overflow_hidden()
-                                                            .flex()
-                                                            .flex_col()
-                                                            .gap_1()
-                                                            .child(
-                                                                div()
-                                                                    .truncate()
-                                                                    .text_size(px(FONT_BODY_LG))
-                                                                    .font_weight(
-                                                                        gpui::FontWeight::SEMIBOLD,
-                                                                    )
-                                                                    .text_color(
-                                                                        palette.text_primary,
-                                                                    )
-                                                                    .child(dev.name.clone()),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .w_full()
-                                                                    .truncate()
-                                                                    .text_size(px(FONT_CAPTION))
-                                                                    .text_color(
-                                                                        if is_sending_here {
-                                                                            palette.accent
-                                                                        } else {
-                                                                            palette.text_secondary
-                                                                        },
-                                                                    )
-                                                                    .child(subtitle),
-                                                            ),
-                                                    ),
-                                            )
-                                            .child(ui_button_label(
-                                                btn_label,
-                                                btn_variant,
-                                                ButtonSize::Sm,
-                                                !is_sending_here,
-                                                palette,
-                                            ))
-                                    })),
-                            )
-                            // 2. 传输进度与历史记录区（无记录时不占空位）
-                            .when(has_transfers, |col| {
-                                col.child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_2()
-                                        .child(ui_section_title("传输记录", palette))
-                                        .children(self.snapshot(cx).transfers.iter().enumerate().map(
-                                            |(t_idx, tr)| {
-                                                let pct = tr.pct();
-                                                let is_active = !tr.is_complete && !tr.failed;
-                                                let dir_label = if tr.is_inbound {
-                                                    if tr.peer_device_name.is_empty() {
-                                                        "接收".to_string()
-                                                    } else {
-                                                        tr.peer_device_name.clone()
-                                                    }
-                                                } else if tr.peer_device_name.is_empty() {
-                                                    "发送".to_string()
-                                                } else {
-                                                    tr.peer_device_name.clone()
-                                                };
-                                                let time_part = if tr.time_label.is_empty() {
-                                                    String::new()
-                                                } else {
-                                                    format!(" · {}", tr.time_label)
-                                                };
-                                                let size_subtitle = if tr.failed {
-                                                    format!(
-                                                        "{dir_label} · {}",
-                                                        MiShareTransferView::format_bytes(
-                                                            tr.total_bytes
-                                                        )
-                                                    )
-                                                } else if tr.is_complete {
-                                                    format!(
-                                                        "{dir_label} · {}{time_part}",
-                                                        MiShareTransferView::format_bytes(
-                                                            tr.total_bytes
-                                                        )
-                                                    )
-                                                } else if tr.transferred_bytes == 0 {
-                                                    format!(
-                                                        "{dir_label} · {}",
-                                                        MiShareTransferView::format_bytes(
-                                                            tr.total_bytes
-                                                        )
-                                                    )
-                                                } else {
-                                                    let speed = MiShareTransferView::format_speed(
-                                                        tr.speed_bps,
-                                                    );
-                                                    let speed_part = if speed.is_empty() {
-                                                        String::new()
-                                                    } else {
-                                                        format!(" · {speed}")
-                                                    };
-                                                    format!(
-                                                        "{dir_label} · {} / {}{speed_part}",
-                                                        MiShareTransferView::format_bytes(
-                                                            tr.transferred_bytes
-                                                        ),
-                                                        MiShareTransferView::format_bytes(
-                                                            tr.total_bytes
-                                                        ),
-                                                    )
-                                                };
-                                                let size_subtitle = if tr.is_complete {
-                                                    size_subtitle
-                                                } else {
-                                                    format!("{size_subtitle} · {}", tr.phase_label())
-                                                };
-                                                let dl_dir =
-                                                    PathBuf::from(&snapshot.mishare_save_dir);
-                                                let open_file_path = tr
-                                                    .file_path
-                                                    .clone()
-                                                    .unwrap_or_else(|| dl_dir.join(&tr.file_name));
-                                                let can_open_local =
-                                                    tr.is_complete && open_file_path.is_file();
-                                                let open_dir_path = open_file_path
-                                                    .parent()
-                                                    .map(|p| p.to_path_buf())
-                                                    .unwrap_or(dl_dir);
-
-                                                div()
-                                                    .id(("mishare-transfer-row", t_idx))
-                                                    .w_full()
-                                                    .px_3p5()
-                                                    .py_2p5()
-                                                    .rounded(px(RADIUS_CARD_SM))
-                                                    .bg(card_bg)
-                                                    .overflow_hidden()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_2()
-                                                    .child(
-                                                        div()
-                                                            .w_full()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_between()
-                                                            .gap_3()
-                                                            .child(
-                                                                div()
-                                                                    .flex_1()
-                                                                    .min_w_0()
-                                                                    .overflow_hidden()
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .gap_3()
-                                                                    .child(ui_file_icon_box(
-                                                                        crate::gpui_app::assets::resolve_file_name_icon(&tr.file_name),
-                                                                        palette,
-                                                                    ))
-                                                                    .child(
-                                                                        div()
-                                                                            .flex_1()
-                                                                            .min_w_0()
-                                                                            .overflow_hidden()
-                                                                            .flex()
-                                                                            .flex_col()
-                                                                            .gap_0p5()
-                                                                            .child(
-                                                                                div()
-                                                                                    .w_full()
-                                                                                    .truncate()
-                                                                                    .text_size(px(FONT_MD))
-                                                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                                    .text_color(palette.text_primary)
-                                                                                    .child(tr.file_name.clone()),
-                                                                            )
-                                                                            .child(
-                                                                                div()
-                                                                                    .truncate()
-                                                                                    .text_size(px(FONT_CAPTION))
-                                                                                    .text_color(palette.text_secondary)
-                                                                                    .child(size_subtitle),
-                                                                            ),
-                                                                    ),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .flex_shrink_0()
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .gap_1p5()
-                                                                    .when(tr.failed, |row| {
-                                                                        row.child(ui_danger_pill(
-                                                                            tr.phase_label(),
-                                                                            palette,
-                                                                        ))
-                                                                    })
-                                                                    .when(
-                                                                        is_active
-                                                                            && tr.transferred_bytes
-                                                                                == 0,
-                                                                        |row| {
-                                                                            row.child(
-                                                                                div()
-                                                                                    .flex_shrink_0()
-                                                                                    .whitespace_nowrap()
-                                                                                    .text_size(px(FONT_CAPTION_COMPACT))
-                                                                                    .text_color(palette.text_muted)
-                                                                                    .child(tr.phase_label()),
-                                                                            )
-                                                                        },
-                                                                    )
-                                                                    .when(can_open_local, |row| {
-                                                                        row.child(
-                                                                            ui_button(
-                                                                                ("mishare-row-open-file", t_idx),
-                                                                                "打开",
-                                                                                ButtonVariant::AccentTint,
-                                                                                ButtonSize::Sm,
-                                                                                palette,
-                                                                            )
-                                                                            .on_click(cx.listener(
-                                                                                move |this, _, _, cx| {
-                                                                                    if let Err(err) = SystemApi::open_local_path(&open_file_path) {
-                                                                                        this.show_toast(
-                                                                                            format!("打开文件失败：{err}"),
-                                                                                            cx,
-                                                                                        );
-                                                                                    }
-                                                                                },
-                                                                            )),
-                                                                        )
-                                                                        .child(
-                                                                            ui_button(
-                                                                                ("mishare-row-open-dir", t_idx),
-                                                                                "目录",
-                                                                                ButtonVariant::Subtle,
-                                                                                ButtonSize::Sm,
-                                                                                palette,
-                                                                            )
-                                                                            .on_click(cx.listener(
-                                                                                move |this, _, _, cx| {
-                                                                                    if let Err(err) = SystemApi::open_local_path(&open_dir_path) {
-                                                                                        this.show_toast(
-                                                                                            format!("打开目录失败：{err}"),
-                                                                                            cx,
-                                                                                        );
-                                                                                    }
-                                                                                },
-                                                                            )),
-                                                                        )
-                                                                    })
-                                                                    .when(tr.is_complete && !can_open_local, |row| {
-                                                                        row.child(
-                                                                            div()
-                                                                                .flex_shrink_0()
-                                                                                .whitespace_nowrap()
-                                                                                .text_size(px(FONT_CAPTION_COMPACT))
-                                                                                .text_color(palette.text_muted)
-                                                                                .child("已移除"),
-                                                                        )
-                                                                    })
-                                                                    .when(is_active, |row| {
-                                                                        let client = self.client.clone();
-                                                                        let transfer_id = tr.transfer_id.clone();
-                                                                        row.child(
-                                                                            ui_icon_button(
-                                                                                ("mishare-row-cancel", t_idx),
-                                                                                "icons/close.svg",
-                                                                                palette.text_secondary,
-                                                                                palette,
-                                                                            )
-                                                                            .on_click(cx.listener(
-                                                                                move |this, _, _, cx| {
-                                                                                    let client = client.clone();
-                                                                                    let transfer_id =
-                                                                                        transfer_id.clone();
-                                                                                    this.update_snapshot(Domain::Transfer, cx, |snapshot| { snapshot.transfers.retain(
-                                                                                        |t| {
-                                                                                            t.transfer_id
-                                                                                                != transfer_id
-                                                                                        },
-                                                                                    ); });
-                                                                                    cx.notify();
-                                                                                    let command = this.begin_snapshot_command(Domain::Transfer, cx);
-                                                                                    cx.spawn(async move |this, cx| {
-                                                                                        let result = client.transfer().cancel(transfer_id).await;
-                                                                                        drop(command);
-                                                                                        let _ = this.update(cx, |this, cx| {
-                                                                                            match result {
-                                                                                                Ok(()) => this.show_toast("已取消互传任务", cx),
-                                                                                                Err(err) => this.show_toast(format!("取消互传任务失败：{err}"), cx),
-                                                                                            }
-                                                                                            cx.notify();
-                                                                                        });
-                                                                                    })
-                                                                                    .detach();
-                                                                                },
-                                                                            )),
-                                                                        )
-                                                                    })
-                                                                    .when(tr.is_complete || tr.failed, |row| {
-                                                                        let client = self.client.clone();
-                                                                        let transfer_id = tr.transfer_id.clone();
-                                                                        row.child(
-                                                                            ui_icon_button(
-                                                                                ("mishare-row-delete", t_idx),
-                                                                                "icons/trash.svg",
-                                                                                palette.text_secondary,
-                                                                                palette,
-                                                                            )
-                                                                            .on_click(cx.listener(
-                                                                                move |this, _, _, cx| {
-                                                                                    let client = client.clone();
-                                                                                    let transfer_id =
-                                                                                        transfer_id.clone();
-                                                                                    this.update_snapshot(Domain::Transfer, cx, |snapshot| { snapshot.transfers.retain(
-                                                                                        |t| {
-                                                                                            t.transfer_id
-                                                                                                != transfer_id
-                                                                                        },
-                                                                                    ); });
-                                                                                    cx.notify();
-                                                                                    let command = this.begin_snapshot_command(Domain::Transfer, cx);
-                                                                                    cx.spawn(async move |this, cx| {
-                                                                                        let result = client.transfer().remove(transfer_id).await;
-                                                                                        drop(command);
-                                                                                        let _ = this.update(cx, |this, cx| {
-                                                                                            match result {
-                                                                                                Ok(()) => this.show_toast("已删除互传记录", cx),
-                                                                                                Err(err) => this.show_toast(format!("删除互传记录失败：{err}"), cx),
-                                                                                            }
-                                                                                            cx.notify();
-                                                                                        });
-                                                                                    })
-                                                                                    .detach();
-                                                                                },
-                                                                            )),
-                                                                        )
-                                                                    }),
-                                                            ),
-                                                    )
-                                                    .when(is_active, |row| {
-                                                        row.child(ui_progress_bar(pct, palette))
-                                                    })
-                                            },
-                                        )),
-                                )
-                            }),
-                    ))
-            )
+        let body = self.transfer_layers(snapshot, grid, layout, palette, window, cx);
+        let pending_banner = self.render_pending_send_banner(layout, palette, cx);
+        layout
+            .page(SidebarNavItem::MiShare, palette, tools)
+            .bg(palette.list_canvas)
+            .children(pending_banner)
+            .child(self.drop_area(body, cx))
     }
 }

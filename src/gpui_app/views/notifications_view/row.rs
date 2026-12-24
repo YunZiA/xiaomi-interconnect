@@ -1,0 +1,290 @@
+//! 日期分组与单条通知的绘制。组标题不进入复制热区，行内操作独立处理点击。
+
+use super::{presentation::NotificationRow, NotificationsView};
+use crate::application_api::events::Domain;
+use crate::gpui_app::components::{
+    record_delete_button, record_meta, record_row, record_text, record_title, ui_button,
+    ButtonSize, ButtonVariant, FONT_BODY_COMPACT, FONT_CAPTION, FONT_CAPTION_COMPACT, FONT_TITLE,
+    RADIUS_CARD_SM, RADIUS_CONTROL, RECORD_GAP_PX, RECORD_ICON_PX, RECORD_SIDE_PADDING_PX,
+};
+use crate::gpui_app::theme::ThemePalette;
+use gpui::{
+    div, img, prelude::*, px, Context, Div, FontWeight, MouseButton, Role, Stateful, StyledImage,
+    Window,
+};
+
+fn app_icon(row: &NotificationRow, palette: ThemePalette) -> Div {
+    let icon = div()
+        .size(px(RECORD_ICON_PX))
+        .flex_shrink_0()
+        .rounded(px(RADIUS_CARD_SM));
+    if let Some(path) = &row.item.app_icon_path {
+        // GPUI 的父容器只按矩形裁剪，图标自身也需要圆角。描边让白底图标与列表分开。
+        return icon
+            .relative()
+            .child(
+                img(path.clone())
+                    .size_full()
+                    .rounded(px(RADIUS_CARD_SM))
+                    .object_fit(gpui::ObjectFit::Contain),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(RADIUS_CARD_SM))
+                    .border_1()
+                    .border_color(palette.surface_hover),
+            );
+    }
+    let has_code = !row.item.verify_code.is_empty();
+    icon.flex()
+        .items_center()
+        .justify_center()
+        .bg(if has_code {
+            palette.accent_bg
+        } else {
+            palette.surface_hover
+        })
+        .text_size(px(FONT_TITLE))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(if has_code {
+            palette.accent
+        } else {
+            palette.text_secondary
+        })
+        .child(row.badge_char.to_string())
+}
+
+fn title(idx: usize, row: &NotificationRow, palette: ThemePalette) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .child(
+            record_title(palette)
+                .debug_selector(|| format!("notif-title-{idx}"))
+                .child(row.title.to_string()),
+        )
+        .when_some(row.message_count.as_ref(), |el, count| {
+            el.child(
+                div()
+                    .debug_selector(|| format!("notif-count-{idx}"))
+                    .flex_shrink_0()
+                    .min_w(px(18.0))
+                    .px_1p5()
+                    .rounded_full()
+                    .bg(palette.subtle_btn_hover)
+                    .text_color(palette.text_secondary)
+                    .text_size(px(FONT_CAPTION_COMPACT))
+                    .line_height(px(18.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_center()
+                    .child(count.clone()),
+            )
+        })
+        .when_some(row.app_tag, |el, app| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(px(96.0))
+                    .truncate()
+                    .text_color(palette.text_muted)
+                    .text_size(px(FONT_CAPTION))
+                    .line_height(px(18.0))
+                    .child(app.to_string()),
+            )
+        })
+}
+
+/// 长列表滚过日期标题之后，仍可悬停查看该条通知的本地日期。
+struct DateHint(chrono::NaiveDate, ThemePalette);
+
+impl Render for DateHint {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(RADIUS_CONTROL))
+            .bg(self.1.toast_bg)
+            .text_color(gpui::white())
+            .text_size(px(FONT_CAPTION))
+            .child(self.0.format("%Y年%-m月%-d日").to_string())
+    }
+}
+
+fn timestamp(idx: usize, row: &NotificationRow, palette: ThemePalette) -> Div {
+    record_meta(palette)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .when_some(row.device_label, |el, device| {
+            el.child(div().max_w(px(112.0)).truncate().child(device.to_string()))
+                .child("·")
+        })
+        .child(
+            div()
+                .id(("notif-time", idx))
+                .debug_selector(|| format!("notif-time-{idx}"))
+                .when_some(row.day, |time, day| {
+                    time.tooltip(move |_, cx| cx.new(|_| DateHint(day, palette)).into())
+                })
+                .whitespace_nowrap()
+                .child(row.time_label.clone()),
+        )
+}
+
+impl NotificationsView {
+    pub(super) fn render_notification_row(
+        &self,
+        idx: usize,
+        row: NotificationRow,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        #[cfg(test)]
+        self.cards_built.set(self.cards_built.get() + 1);
+        let item = row.item;
+        let single_line = item.content.is_empty() && item.verify_code.is_empty();
+        let text = row.copy_text().to_string();
+        let summary = record_text()
+            .child(
+                div()
+                    .w_full()
+                    .h(px(20.0))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(title(idx, &row, palette))
+                    .child(self.delete_button(idx, item.id, palette, cx))
+                    .child(timestamp(idx, &row, palette)),
+            )
+            .when(!item.content.is_empty(), |col| {
+                col.child(
+                    div()
+                        .debug_selector(|| format!("notif-preview-{idx}"))
+                        .w_full()
+                        .text_ellipsis()
+                        .line_clamp(2)
+                        .text_size(px(FONT_BODY_COMPACT))
+                        .line_height(px(20.0))
+                        .text_color(palette.text_secondary)
+                        .child(item.content.clone()),
+                )
+            })
+            .when(!item.verify_code.is_empty(), |col| {
+                let code = item.verify_code.clone();
+                col.child(
+                    div().pt_1().flex().child(
+                        ui_button(
+                            ("notif-copy-code", idx),
+                            format!("复制验证码  {code}"),
+                            ButtonVariant::AccentTint,
+                            ButtonSize::Sm,
+                            palette,
+                        )
+                        .debug_selector(|| format!("notif-copy-code-{idx}"))
+                        .role(Role::Button)
+                        .rounded_full()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.copy_notification(&code, format!("已复制验证码 {code}"), cx);
+                        })),
+                    ),
+                )
+            });
+
+        let card = record_row(("notif-history-row", idx), palette)
+            .debug_selector(|| format!("notif-card-{idx}"))
+            .py_2p5()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.copy_notification(&text, "已复制通知内容", cx);
+            }))
+            .when(!single_line, |el| el.items_start())
+            .child(
+                app_icon(&row, palette)
+                    .debug_selector(|| format!("notif-icon-{idx}"))
+                    .when(!single_line, |icon| icon.mt(px(3.0))),
+            )
+            .child(summary);
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .when_some(row.day_heading, |group, heading| {
+                group.child(
+                    div()
+                        .debug_selector(|| format!("notif-day-{idx}"))
+                        .ml(px(RECORD_SIDE_PADDING_PX))
+                        .pb_2()
+                        .text_size(px(FONT_BODY_COMPACT))
+                        .line_height(px(18.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_secondary)
+                        .child(heading),
+                )
+            })
+            .child(card)
+            .pb(px(if row.last_in_day {
+                2.0 * RECORD_GAP_PX
+            } else {
+                RECORD_GAP_PX
+            }))
+    }
+
+    fn delete_button(
+        &self,
+        idx: usize,
+        id: i64,
+        palette: ThemePalette,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        record_delete_button(("notif-del-row", idx), "删除这条通知", palette)
+            .debug_selector(|| format!("notif-delete-{idx}"))
+            .size(px(24.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.delete_notification(id, cx);
+            }))
+    }
+
+    fn copy_notification(&self, text: &str, toast: impl Into<String>, cx: &mut Context<Self>) {
+        self.services.copy_text_with_toast(text, toast, cx);
+        let client = self.client.clone();
+        let text = text.to_string();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = client.clipboard().write_text(text).await;
+            })
+            .detach();
+    }
+
+    fn delete_notification(&mut self, id: i64, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        self.update_snapshot(Domain::Notification, cx, |snapshot| {
+            snapshot.notifications.retain(|n| n.id != id);
+            snapshot.notification_sources.retain(|n| n.id != id);
+        });
+        cx.notify();
+        let command = self.begin_snapshot_command(Domain::Notification, cx);
+        cx.spawn(async move |this, cx| {
+            let result = client.notification().delete(vec![id]).await;
+            drop(command);
+            let _ = this.update(cx, |this, cx| {
+                if let Err(err) = result {
+                    this.show_toast(format!("删除通知失败：{err}"), cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}

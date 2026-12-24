@@ -41,8 +41,11 @@ pub(crate) fn serve_mishare_socket(
         mut session,
         server_channel_id,
         transport_key,
+        max_fragment_plaintext_len,
     } = socket.connection;
-    let stream = EncryptedChannelStream::new(&mut session, transport_key).with_transport_liveness(stop, socket.route_alive);
+    let stream = EncryptedChannelStream::new(&mut session, transport_key)
+        .with_max_fragment_plaintext_len(max_fragment_plaintext_len)
+        .with_transport_liveness(stop, socket.route_alive);
     // 没有完整证书证明的历史独立互传入口只能人工确认。
     serve_mishare_stream(stream, server_channel_id, transfer, None)
 }

@@ -1,6 +1,6 @@
 //! BLE GATT 响铃查找业务（`com.milink.service:shared_channel`）。
 
-use interconnect_core::driver_api::BleAddress as Address;
+use interconnect_core::driver_api::BleEndpoint;
 use interconnect_core::sdk::ble::{BleSessionManager, GattClient};
 use crate::continuity::auth::d2d_cipher::DirectionalD2dKeys;
 use crate::continuity::channel_rpc::{
@@ -116,7 +116,7 @@ impl RingfindGattSession {
     #[allow(clippy::too_many_arguments)]
     pub async fn send_ringfind_command(
         adapter: Arc<BleSessionManager>,
-        addr: Address,
+        endpoint: BleEndpoint,
         fallback_short_id: [u8; 4],
         local_device_name: &str,
         ring_payload: Vec<u8>,
@@ -136,7 +136,7 @@ impl RingfindGattSession {
         let ring_payload = &ring_payload;
         run_interactive_gatt_retry(
             &adapter,
-            addr,
+            endpoint,
             can_connect,
             BleInteractiveRetryPolicy {
                 operation: "RingFind",

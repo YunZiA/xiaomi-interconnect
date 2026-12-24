@@ -229,12 +229,12 @@ impl Runtime {
             ids.len()
         } else { 0 };
         let (ble_status, adapter_info) = self.transport.ble_roles.snapshot();
-        let admitted_addresses = self.admitted_ble_addresses();
-        let ble_observed_devices = admitted_addresses.len();
+        let admitted_endpoints = self.admitted_ble_endpoints();
+        let ble_observed_devices = admitted_endpoints.len();
         let ble_observed = {
-            let mut rows: Vec<(String, String)> = admitted_addresses
+            let mut rows: Vec<(String, String)> = admitted_endpoints
                 .into_iter()
-                .map(|(device_id, address)| (device_id.to_ascii_uppercase(), address.to_string()))
+                .map(|(device_id, endpoint)| (device_id.to_ascii_uppercase(), endpoint.to_string()))
                 .collect();
             rows.sort();
             rows.into_iter()

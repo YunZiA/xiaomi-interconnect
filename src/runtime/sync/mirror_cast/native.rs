@@ -4,7 +4,7 @@ use super::{
     MIRROR_CAST_FULL_SERVICE_NAME, MIRROR_CAST_TRUST_LEVEL, MIRROR_DATA_STARTUP_TIMEOUT, Runtime,
 };
 use crate::continuity::discovery::mdns::DiscoveredXiaomiDevice;
-use crate::services::mirror::protocol::{MirrorCastMessage, ProtoScreenAction, ProtoTrust};
+use crate::services::mirror::protocol::{MirrorCastMessage, ProtoScreenAction};
 use crate::services::mirror::session::CastSessionState;
 use interconnect_core::{
     driver_api::StopToken,
@@ -121,12 +121,6 @@ impl Runtime {
             payload,
             Some(MIRROR_CAST_TRUST_LEVEL),
         )?;
-        // 待机工作者不主动查询信任状态。用户开主屏时按开屏、信任查询的顺序入同一邮箱。
-        if self.plugin_host.cast.standby.owns(peer.short_id, sender.lease_id().key()) {
-            let _ = sender.send_lease_bound(
-                MirrorCastMessage::Trust(ProtoTrust::query_phone_auth_status()).encode(),
-            );
-        }
         let deadline = Instant::now() + Duration::from_secs(40);
         let result = (|| -> anyhow::Result<()> {
             while Instant::now() < deadline {

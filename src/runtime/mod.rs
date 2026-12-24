@@ -55,7 +55,7 @@ mod native_remote;
 mod native_activity;
 mod native_clipboard;
 mod ui_commands;
-pub(crate) use ui_commands::CommandError;
+pub(crate) use ui_commands::{CommandError, CommandResult};
 pub(crate) mod sync;
 pub(crate) mod sync_lock;
 
@@ -146,6 +146,16 @@ impl Runtime {
     }
     /// 打开隔离的本地存储与状态，不启动后台线程也不访问系统剪贴板；由宿主显式决定何时启动运行时。
     pub(crate) fn open(data_dir: &Path) -> anyhow::Result<Arc<Self>> {
+        Self::open_internal(data_dir, false)
+    }
+
+    /// 打开供单元测试使用的隔离运行时：使用内存凭据库并跳过真实外部身份引导任务。
+    #[cfg(test)]
+    pub(crate) fn open_for_test(data_dir: &Path) -> anyhow::Result<Arc<Self>> {
+        Self::open_internal(data_dir, true)
+    }
+
+    fn open_internal(data_dir: &Path, test_isolation: bool) -> anyhow::Result<Arc<Self>> {
         let config = AppConfig::load_or_default(data_dir.to_path_buf());
         let db = Arc::new(Database::open(&config.db_path())?);
         if !config.persist_clipboard_history {
@@ -159,19 +169,30 @@ impl Runtime {
         )
         .ok()
         .map(|profile| profile.device_id_short_hex());
-        let runtime = Self::from_parts(
+        let runtime = Self::from_parts_inner(
             config,
             db,
             local_lyra_device_id,
+            test_isolation,
         )?;
         runtime.spawn_adapter_info_refresher();
         Ok(runtime)
     }
 
+    #[cfg(test)]
     fn from_parts(
         config: AppConfig,
         db: Arc<Database>,
         local_lyra_device_id: Option<String>,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::from_parts_inner(config, db, local_lyra_device_id, true)
+    }
+
+    fn from_parts_inner(
+        config: AppConfig,
+        db: Arc<Database>,
+        local_lyra_device_id: Option<String>,
+        test_isolation: bool,
     ) -> anyhow::Result<Arc<Self>> {
         let mut engine_config = interconnect_core::sdk::EngineConfig::new(config.data_dir.clone());
         // 桌面默认由 SDK 原生 Engine 独占 WLAN、发现及 BLE 角色，不启动旧 WLAN 服务。
@@ -179,15 +200,41 @@ impl Runtime {
         engine_config.network.p2p_preference = interconnect_core::sdk::P2pPreference::parse(
             &std::env::var("MISHARE_P2P").unwrap_or_default(),
         );
-        Self::from_parts_with_engine(config, db, local_lyra_device_id, engine_config, None)
+        Self::from_parts_with_engine_inner(
+            config,
+            db,
+            local_lyra_device_id,
+            engine_config,
+            None,
+            test_isolation,
+        )
     }
 
+    #[cfg(test)]
     fn from_parts_with_engine(
         config: AppConfig,
         db: Arc<Database>,
         local_lyra_device_id: Option<String>,
         engine_config: interconnect_core::sdk::EngineConfig,
         ble_factory: Option<Arc<dyn interconnect_core::sdk::ble::BleDriverFactory>>,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::from_parts_with_engine_inner(
+            config,
+            db,
+            local_lyra_device_id,
+            engine_config,
+            ble_factory,
+            true,
+        )
+    }
+
+    fn from_parts_with_engine_inner(
+        config: AppConfig,
+        db: Arc<Database>,
+        local_lyra_device_id: Option<String>,
+        engine_config: interconnect_core::sdk::EngineConfig,
+        ble_factory: Option<Arc<dyn interconnect_core::sdk::ble::BleDriverFactory>>,
+        test_isolation: bool,
     ) -> anyhow::Result<Arc<Self>> {
         let client = MilinkClient::new();
         let monitor = ClipboardMonitor::new();
@@ -204,7 +251,15 @@ impl Runtime {
             &config.data_dir,
             service_bus.clone(),
         );
-        crate::services::file_transfer::channel_adapter::register(&plugin_host.registry, file_transfer.clone())?;
+        let pcmanager_lan_probe = !test_isolation
+            && !config.spoof_as_pad
+            && engine_config.network.p2p_preference == interconnect_core::sdk::P2pPreference::Auto
+            && std::env::var("MISHARE_PCMANAGER_LAN_PROBE").as_deref() == Ok("1");
+        crate::services::file_transfer::channel_adapter::register(
+            &plugin_host.registry,
+            file_transfer.clone(),
+            pcmanager_lan_probe,
+        )?;
         if let Some(ref lyra_id) = local_lyra_device_id {
             if !lyra_id.trim().is_empty() {
                 plugin_host.remote_file.set_local_device_id(lyra_id.trim());
@@ -271,6 +326,16 @@ impl Runtime {
             icons.notify(Domain::Notification);
             icons.notify(Domain::Mirror);
         });
+        let recent_icons = notification_icons.clone();
+        let recent_changes = changes.clone();
+        plugin_host.mirror_cast.observe_recent_apps(move |_peer, entries| {
+            for entry in entries {
+                if !entry.icon_bytes.is_empty() {
+                    let _ = recent_icons.store_bytes(&entry.package_name, &entry.icon_bytes);
+                }
+            }
+            recent_changes.notify(Domain::Mirror);
+        });
         let runtime = Arc::new(Self {
             service_bus,
             p2p_client: Mutex::new(None),
@@ -290,7 +355,7 @@ impl Runtime {
             last_error: Mutex::new(None),
             closed: AtomicBool::new(false),
             changes,
-            account: AccountState::new(&config, db.clone(), credential),
+            account: AccountState::new(&config, db.clone(), credential, test_isolation),
             history: HistoryState::new(db, config.data_dir.clone(), config.max_history, settings.clone()),
             clipboard: ClipboardState {
                 monitor: Mutex::new(monitor),
@@ -315,10 +380,13 @@ impl Runtime {
                 connected_xiaomi_devices: Mutex::new(HashSet::new()),
                 sdk_peer_aliases: Mutex::new(std::collections::HashMap::new()),
                 ble_authenticated_devices: Mutex::new(HashSet::new()),
-                ble_device_addresses: Mutex::new(std::collections::HashMap::new()),
+                ble_device_endpoints: Mutex::new(std::collections::HashMap::new()),
                 ble_admission: Mutex::new(None),
+                ble_outbound_clipboard: Default::default(),
                 ble_learned_d2d: Mutex::new(std::collections::HashMap::new()),
                 ble_ringfind_sessions: Mutex::new(std::collections::HashMap::new()),
+                ble_hotspot_sessions: Mutex::new(std::collections::HashMap::new()),
+                hotspot_wifi_tasks: Mutex::new(std::collections::HashMap::new()),
                 xiaomi_inbound: Mutex::new(None),
                 service_start_count: AtomicU64::new(0),
                 service_requested: AtomicBool::new(false),
@@ -806,5 +874,226 @@ mod native_mode_tests {
 
         runtime.shutdown_daemon_runtime();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn finish_identity_bootstrap_from_tokio_worker_restarts_service_without_timeout() {
+        use interconnect_core::driver_api::{
+            BleAdapterInfo, BleAddress, BleAdvConfig, BleAdvertiseSession, BleCapabilities,
+            BleDriver, BleEndpoint, BlePeerPolicy, BleScanConfig, BleScanSession, BoxFuture,
+            ConnectionAdmission, GattConnection, GattConnectionId, GattConnector, GattNotification,
+            GattPeripheralLifetime, GattPeripheralNotifier, GattPeripheralSession, GattResult,
+            GattServiceConfig,
+        };
+
+        struct AsyncWorkerPeripheral {
+            lifetime: GattPeripheralLifetime,
+            worker: Option<tokio::task::JoinHandle<()>>,
+        }
+
+        impl GattPeripheralNotifier for AsyncWorkerPeripheral {
+            fn supports_connection_target(&self) -> bool { true }
+            fn connection_active(&self, id: &GattConnectionId) -> bool {
+                self.lifetime.connection_endpoint(id).is_some()
+            }
+            fn queue_notifications(&self, _: Vec<GattNotification>) -> GattResult<()> { Ok(()) }
+        }
+
+        impl GattPeripheralSession for AsyncWorkerPeripheral {
+            fn deactivate(&self) {
+                self.lifetime.invalidate();
+            }
+            fn stop(&mut self) -> BoxFuture<'_, ()> {
+                Box::pin(async move {
+                    self.lifetime.invalidate();
+                    if let Some(worker) = self.worker.take() {
+                        let _ = worker.await;
+                    }
+                })
+            }
+        }
+
+        struct AsyncPeripheralDriver {
+            ready_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+        }
+
+        impl GattConnector for AsyncPeripheralDriver {
+            fn endpoint_for_address(&self, _: BleAddress) -> Option<BleEndpoint> { None }
+            fn owns_endpoint(&self, _: &BleEndpoint) -> bool { false }
+            fn is_connected<'a>(&'a self, _: &'a BleEndpoint) -> BoxFuture<'a, bool> {
+                Box::pin(async { false })
+            }
+            fn open<'a>(
+                &'a self,
+                _: BleEndpoint,
+                _: ConnectionAdmission<'a>,
+                _: &'a dyn BlePeerPolicy,
+            ) -> BoxFuture<'a, anyhow::Result<GattConnection>> {
+                Box::pin(async { anyhow::bail!("测试仅使用外设角色") })
+            }
+        }
+
+        impl BleDriver for AsyncPeripheralDriver {
+            fn capabilities(&self) -> BleCapabilities {
+                BleCapabilities { serve: true, ..Default::default() }
+            }
+            fn local_adapter_info(&self) -> Option<BleAdapterInfo> { None }
+            fn start_scanner(&self, _: BleScanConfig) -> BoxFuture<'_, anyhow::Result<Box<dyn BleScanSession>>> {
+                Box::pin(async { anyhow::bail!("测试仅使用外设角色") })
+            }
+            fn start_advertiser(&self, _: BleAdvConfig) -> BoxFuture<'_, anyhow::Result<Box<dyn BleAdvertiseSession>>> {
+                Box::pin(async { anyhow::bail!("测试仅使用外设角色") })
+            }
+            fn start_peripheral(
+                &self,
+                config: GattServiceConfig,
+            ) -> BoxFuture<'_, anyhow::Result<Box<dyn GattPeripheralSession>>> {
+                Box::pin(async move {
+                    config.validate()?;
+                    let lifetime = GattPeripheralLifetime::default();
+                    let worker_lifetime = lifetime.clone();
+                    let ready = self.ready_tx.lock().unwrap().take();
+                    let worker = tokio::spawn(async move {
+                        if let Some(tx) = ready {
+                            let _ = tx.send(());
+                        }
+                        worker_lifetime.stopped().await;
+                    });
+                    Ok(Box::new(AsyncWorkerPeripheral {
+                        lifetime,
+                        worker: Some(worker),
+                    }) as Box<dyn GattPeripheralSession>)
+                })
+            }
+        }
+
+        struct AsyncPeripheralBleFactory {
+            ready_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+        }
+
+        impl interconnect_core::sdk::ble::BleDriverFactory for AsyncPeripheralBleFactory {
+            fn open(&self) -> BoxFuture<'_, anyhow::Result<Arc<dyn BleDriver>>> {
+                let ready_tx = Arc::clone(&self.ready_tx);
+                Box::pin(async move {
+                    Ok(Arc::new(AsyncPeripheralDriver { ready_tx }) as Arc<dyn BleDriver>)
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "runtime-bootstrap-lifo-fixture-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = AppConfig::load_readonly(&dir);
+        let db = Arc::new(Database::open(&config.db_path()).unwrap());
+        let mut engine_config = interconnect_core::sdk::EngineConfig::new(dir.clone());
+        engine_config.network.manage_wlan = true;
+        engine_config.network.discovery_enabled = false;
+        engine_config.network.bind_port = 0;
+        engine_config.shutdown_timeout = Duration::from_secs(2);
+        let ready_tx = Arc::new(Mutex::new(None));
+        let factory = Arc::new(AsyncPeripheralBleFactory {
+            ready_tx: Arc::clone(&ready_tx),
+        });
+        let runtime = Runtime::from_parts_with_engine(
+            config,
+            db,
+            Some("CAFEBABE".into()),
+            engine_config,
+            Some(factory),
+        )
+        .unwrap();
+
+        runtime.sdk_host.replace_account(Some("fixture-account")).unwrap();
+        runtime.engine.notify_host_changed().unwrap();
+
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        *ready_tx.lock().unwrap() = Some(tx1);
+        runtime.start_unified_service().unwrap();
+        rx1.recv_timeout(Duration::from_secs(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        // 覆盖 1：与 schedule_identity_bootstrap 一致，经 spawn_blocking 收尾。
+        let before_rev = runtime.engine.snapshot().identity_revision;
+        let ticket = runtime.account.bootstrap_epoch.begin();
+        let gen = ticket.generation();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        *ready_tx.lock().unwrap() = Some(tx2);
+        let rt_for_spawn_blocking = Arc::clone(&runtime);
+        crate::host::async_rt::block_on(async move {
+            crate::host::async_rt::spawn(async move {
+                tokio::task::spawn_blocking(move || {
+                    rt_for_spawn_blocking.finish_identity_bootstrap(
+                        gen,
+                        Ok(crate::continuity::identity::bootstrap::BootstrapResult {
+                            certificate_enrolled: true,
+                            account_hash: [0x12, 0x34],
+                            refreshed_credential: None,
+                        }),
+                    );
+                })
+                .await
+                .unwrap();
+            })
+            .await
+            .unwrap();
+        });
+        rx2.recv_timeout(Duration::from_secs(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        let snap1 = runtime.engine.snapshot();
+        assert_eq!(snap1.state, interconnect_core::sdk::EngineState::Running);
+        assert!(snap1.identity_revision > before_rev);
+        assert_eq!(*runtime.account.same_account_hash.lock().unwrap(), Some([0x12, 0x34]));
+        assert!(
+            !runtime
+                .last_error
+                .lock()
+                .unwrap()
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Start Xiaomi realtime service after identity bootstrap failed")
+        );
+
+        // 覆盖 2：直接从共享 Tokio worker 调用 finish_identity_bootstrap，验证底层 engine.stop() 防线同样生效。
+        let before_rev2 = snap1.identity_revision;
+        let ticket2 = runtime.account.bootstrap_epoch.begin();
+        let gen2 = ticket2.generation();
+        let (tx3, rx3) = std::sync::mpsc::channel();
+        *ready_tx.lock().unwrap() = Some(tx3);
+        let rt_for_direct_worker = Arc::clone(&runtime);
+        crate::host::async_rt::block_on(async move {
+            crate::host::async_rt::spawn(async move {
+                rt_for_direct_worker.finish_identity_bootstrap(
+                    gen2,
+                    Ok(crate::continuity::identity::bootstrap::BootstrapResult {
+                        certificate_enrolled: true,
+                        account_hash: [0x56, 0x78],
+                        refreshed_credential: None,
+                    }),
+                );
+            })
+            .await
+            .unwrap();
+        });
+        rx3.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let snap2 = runtime.engine.snapshot();
+        assert_eq!(snap2.state, interconnect_core::sdk::EngineState::Running);
+        assert!(snap2.identity_revision > before_rev2);
+        assert_eq!(*runtime.account.same_account_hash.lock().unwrap(), Some([0x56, 0x78]));
+        assert!(
+            !runtime
+                .last_error
+                .lock()
+                .unwrap()
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Start Xiaomi realtime service after identity bootstrap failed")
+        );
+
+        runtime.shutdown_daemon_runtime();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

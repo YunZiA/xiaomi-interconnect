@@ -16,6 +16,24 @@ impl<T> SharedList<T> {
     }
 }
 
+impl<T: serde::Serialize> serde::Serialize for SharedList<T> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for SharedList<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Vec::<T>::deserialize(deserializer).map(Self::from)
+    }
+}
+
 impl<T> From<Arc<Vec<T>>> for SharedList<T> {
     fn from(items: Arc<Vec<T>>) -> Self {
         Self(items)
@@ -44,12 +62,13 @@ impl<T: Clone> std::ops::DerefMut for SharedList<T> {
 // 每个字段只属于一个业务。沿用工作台的平铺读取方式，局部更新只比较、移动该业务的字段。
 macro_rules! states {
     ($($domain:ident($state:ident) { $($(#[$attr:meta])* $field:ident: $ty:ty,)+ })+) => {
-        $(#[derive(Debug, PartialEq, Eq)]
+        $(#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
         pub(crate) struct $state { $($(#[$attr])* pub $field: $ty,)+ })+
 
         #[derive(Clone, Debug, PartialEq, Eq)]
         pub struct AppSnapshot { $($($(#[$attr])* pub $field: $ty,)+)+ }
 
+        #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
         pub(crate) enum Update {
             $($domain(Box<$state>),)+
             Tasks(Vec<(String, Option<MiShareTransferView>)>),

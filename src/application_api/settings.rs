@@ -1,4 +1,5 @@
-use super::{client::SettingsApi, AppResult, SettingsState};
+use super::{client::SettingsApi, AppClient, AppResult, SettingsState};
+use crate::ipc::protocol::{BoolSettingKey, RpcRequest, RpcResponse};
 use std::path::PathBuf;
 
 pub(crate) const RETENTION_OPTIONS: &[(i32, &str)] = &[
@@ -9,9 +10,21 @@ pub(crate) const RETENTION_OPTIONS: &[(i32, &str)] = &[
     (2592000, "30 天"),
 ];
 
-macro_rules! setters {
-    ($($name:ident($ty:ty) => $command:ident),+ $(,)?) => {
-        $(pub(crate) async fn $name(&self, value: $ty) -> AppResult<()> {
+macro_rules! bool_setters {
+    ($($name:ident => ($key:ident, $command:ident)),+ $(,)?) => {
+        $(pub(crate) async fn $name(&self, value: bool) -> AppResult<()> {
+            if let Some(ipc) = self.0.ipc_client() {
+                return match ipc
+                    .request_async(RpcRequest::SettingsSetBool {
+                        key: BoolSettingKey::$key,
+                        value,
+                    })
+                    .await?
+                {
+                    RpcResponse::Unit => Ok(()),
+                    _ => Err(AppClient::unexpected_ipc_response()),
+                };
+            }
             self.0.run(move |rt| Ok(rt.$command(value)?)).await
         })+
     };
@@ -19,7 +32,29 @@ macro_rules! setters {
 
 impl SettingsApi<'_> {
     pub(crate) fn snapshot(&self) -> SettingsState {
-        let rt = &self.0.runtime;
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc.request_blocking(RpcRequest::SettingsSnapshot) {
+                Ok(RpcResponse::SettingsState(state)) => state,
+                _ => SettingsState {
+                    device_name: crate::paths::platform_name().into(),
+                    notifications_enabled: true,
+                    tray_flash_enabled: true,
+                    cross_device_flow_enabled: true,
+                    notification_relay_enabled: true,
+                    mirror_relay_enabled: true,
+                    spoof_as_pad: false,
+                    history_persistence_enabled: true,
+                    history_ttl_seconds: ipc.history_ttl_seconds(),
+                    autostart_enabled: false,
+                    clipboard_sync_enabled: true,
+                    mishare_save_dir: ipc.mishare_save_dir().to_string_lossy().into_owned(),
+                },
+            };
+        }
+        let rt = self
+            .0
+            .runtime()
+            .expect("SettingsApi::snapshot 进程内路径缺少 Runtime");
         let name = rt.device_name();
         SettingsState {
             device_name: if name.is_empty() {
@@ -46,24 +81,56 @@ impl SettingsApi<'_> {
         }
     }
 
-    setters! {
-        set_notifications(bool) => set_notifications_enabled,
-        set_tray_flash(bool) => set_tray_flash_enabled,
-        set_cross_device_flow_enabled(bool) => set_cross_device_flow_enabled,
-        set_notification_relay_enabled(bool) => set_notification_relay_enabled,
-        set_mirror_relay_enabled(bool) => set_mirror_relay_enabled,
-        set_spoof_as_pad(bool) => set_spoof_as_pad,
-        set_history_persistence(bool) => set_clipboard_history_persistence,
-        set_history_ttl(i32) => set_clipboard_history_ttl,
-        set_autostart(bool) => set_autostart_enabled,
-        set_clipboard_sync_enabled(bool) => set_clipboard_sync_enabled,
+    bool_setters! {
+        set_notifications => (Notifications, set_notifications_enabled),
+        set_tray_flash => (TrayFlash, set_tray_flash_enabled),
+        set_cross_device_flow_enabled => (CrossDeviceFlow, set_cross_device_flow_enabled),
+        set_notification_relay_enabled => (NotificationRelay, set_notification_relay_enabled),
+        set_mirror_relay_enabled => (MirrorRelay, set_mirror_relay_enabled),
+        set_spoof_as_pad => (SpoofAsPad, set_spoof_as_pad),
+        set_history_persistence => (HistoryPersistence, set_clipboard_history_persistence),
+        set_autostart => (Autostart, set_autostart_enabled),
+        set_clipboard_sync_enabled => (ClipboardSync, set_clipboard_sync_enabled),
+    }
+
+    pub(crate) async fn set_history_ttl(&self, value: i32) -> AppResult<()> {
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc
+                .request_async(RpcRequest::SettingsSetHistoryTtl { seconds: value })
+                .await?
+            {
+                RpcResponse::Unit => Ok(()),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
+        self.0
+            .run(move |rt| Ok(rt.set_clipboard_history_ttl(value)?))
+            .await
     }
 
     pub(crate) async fn set_device_name(&self, name: String) -> AppResult<()> {
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc
+                .request_async(RpcRequest::SettingsSetDeviceName { name })
+                .await?
+            {
+                RpcResponse::Unit => Ok(()),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
         self.0.run(move |rt| Ok(rt.set_device_name(&name)?)).await
     }
 
     pub(crate) async fn set_mishare_save_dir(&self, path: PathBuf) -> AppResult<()> {
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc
+                .request_async(RpcRequest::SettingsSetMishareSaveDir { path })
+                .await?
+            {
+                RpcResponse::Unit => Ok(()),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
         self.0
             .run(move |rt| Ok(rt.set_mishare_save_dir(&path)?))
             .await

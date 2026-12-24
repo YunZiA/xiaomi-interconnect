@@ -28,11 +28,15 @@ impl FileTransferEngine {
         session_key: Option<&[u8; 16]>,
     ) -> Result<TransferProgress> {
         use super::protocol::{
-            read_express_socket_frame, write_express_socket_frame, MiShareFileInfo,
-            MiShareFileSendComplete, MiShareFileSendProtocol, MiShareFileSendRequest,
-            MiShareFileSendRequestResponse, MiShareFileSendCompleteResponse, TlvBytes, TlvExpressFrame, TlvHandshake, TlvStreamSnd,
-            TlvStreamlet, EXPRESS_STREAMLET_CHUNK_SIZE, MISHARE_TAG_FILE_SEND_COMPLETE,
-            MISHARE_TAG_FILE_SEND_REQUEST, MISHARE_TAG_FILE_SEND_RESPONSE, MISHARE_TAG_FILE_SEND_COMPLETE_RESPONSE,
+            evaluate_mishare_send_request_response, is_peer_closed_after_stream_ack,
+            read_express_socket_frame, validate_mishare_complete_response,
+            write_express_socket_frame, MiShareFileInfo, MiShareFileSendComplete,
+            MiShareFileSendCompleteResponse, MiShareFileSendProtocol, MiShareFileSendRequest,
+            MiShareFileSendRequestResponse, MiShareSendRequestReply, TlvBytes, TlvExpressFrame,
+            TlvHandshake, TlvStreamSnd, TlvStreamlet, EXPRESS_STREAMLET_CHUNK_SIZE,
+            MISHARE_TAG_FILE_SEND_CANCEL, MISHARE_TAG_FILE_SEND_COMPLETE,
+            MISHARE_TAG_FILE_SEND_COMPLETE_RESPONSE, MISHARE_TAG_FILE_SEND_ERROR,
+            MISHARE_TAG_FILE_SEND_REQUEST, MISHARE_TAG_FILE_SEND_RESPONSE,
         };
         use prost::Message;
 
@@ -142,24 +146,32 @@ impl FileTransferEngine {
         )
         .await
         .context("Timeout waiting for FileSendResponse")??;
-        if let TlvExpressFrame::Bytes(resp_bytes) = resp_frame {
+        let peer_task_id = if let TlvExpressFrame::Bytes(resp_bytes) = resp_frame {
             let resp_proto = MiShareFileSendProtocol::decode(&resp_bytes.data[..])
                 .context("Invalid MiShareFileSendProtocol in FileSendResponse")?;
             if resp_proto.tag == MISHARE_TAG_FILE_SEND_RESPONSE {
                 let send_resp = MiShareFileSendRequestResponse::decode(&resp_proto.body[..])
                     .context("Invalid MiShareFileSendRequestResponse")?;
-                anyhow::ensure!(send_resp.request_id == 1 && send_resp.task_id == transfer_id, "互传接收确认身份不匹配");
-                if send_resp.reject_reason != 0 {
-                    self.mark_rejected(&transfer_id, &send_resp.reject_reason);
-                    bail!(
-                        "Peer rejected MiShare FileSendRequest with reject_reason={}",
-                        send_resp.reject_reason
-                    );
+                match evaluate_mishare_send_request_response(&transfer_id, &send_resp) {
+                    MiShareSendRequestReply::Rejected(reason) => {
+                        self.mark_rejected(&transfer_id, &reason);
+                        bail!(
+                            "Peer rejected MiShare FileSendRequest with reject_reason={reason}"
+                        );
+                    }
+                    MiShareSendRequestReply::Accepted { peer_task_id } => peer_task_id,
                 }
-            } else { bail!("未收到互传接收确认"); }
+            } else if matches!(
+                resp_proto.tag,
+                MISHARE_TAG_FILE_SEND_CANCEL | MISHARE_TAG_FILE_SEND_ERROR
+            ) {
+                bail!("手机取消或中止了隔空互传 (tag={})", resp_proto.tag);
+            } else {
+                bail!("未收到互传接收确认");
+            }
         } else {
             bail!("Unexpected ExpressChannel frame awaiting FileSendResponse: {resp_frame:?}");
-        }
+        };
         anyhow::ensure!(!self.is_cancelled(&transfer_id), "互传发送已取消");
         self.set_transfer_phase(&transfer_id, TransferPhase::Transferring);
         // 3. 发送 TlvStreamSnd 并等待 TlvStreamRcvBegin
@@ -197,10 +209,13 @@ impl FileTransferEngine {
             other => bail!("Peer rejected ExpressChannel stream start: {other:?}"),
         }
 
-        // 4. 顺序缓冲读取本地文件并发送 128 KiB TlvStreamlet 分块（避免逐块重复打开/seek 文件）
+        // 4. 顺序缓冲读取本地文件并边读边校验 SHA-256，防止文件在排队或发送期间被等长替换。
         let outbound_file = std::fs::File::open(file_path)
             .with_context(|| format!("Failed to open outbound file {}", file_path.display()))?;
-        let mut file_reader = std::io::BufReader::with_capacity(1024 * 1024, outbound_file);
+        let mut file_reader = super::HashingReader::new(std::io::BufReader::with_capacity(
+            1024 * 1024,
+            outbound_file,
+        ));
         let mut chunk_buf = vec![0u8; EXPRESS_STREAMLET_CHUNK_SIZE];
         let mut offset = 0i64;
         let mut last_progress_at = std::time::Instant::now();
@@ -224,6 +239,23 @@ impl FileTransferEngine {
             let data = chunk_buf[..n].to_vec();
             let chunk_len = n as i64;
             let is_last = offset + chunk_len >= file_size || chunk_idx + 1 == total_chunks;
+            if is_last {
+                let actual_size = offset + chunk_len;
+                let actual_hash = file_reader.finalize_hex();
+                if actual_size != file_size || actual_hash != meta.sha256_hash {
+                    let _ = write_express_socket_frame(
+                        &mut stream,
+                        &TlvExpressFrame::Bytes(TlvBytes {
+                            version: 0,
+                            data: super::protocol::encode_mishare_cancel_frame(&transfer_id),
+                            msg_type: 0,
+                        }),
+                        session_key,
+                    )
+                    .await;
+                    bail!("发送过程中文件内容已发生变化，已中止提交（SHA-256 或长度与声明不一致）");
+                }
+            }
             write_express_socket_frame(
                 &mut stream,
                 &TlvExpressFrame::Streamlet(TlvStreamlet {
@@ -276,16 +308,46 @@ impl FileTransferEngine {
             session_key,
         )
         .await?;
-        let reply = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
             read_express_socket_frame(&mut stream, session_key),
         )
-        .await.context("等待互传业务完成确认超时")??;
-        let TlvExpressFrame::Bytes(reply) = reply else { bail!("互传完成确认格式错误"); };
-        let response = MiShareFileSendProtocol::decode(reply.data.as_slice())?;
-        anyhow::ensure!(response.tag == MISHARE_TAG_FILE_SEND_COMPLETE_RESPONSE, "未收到互传业务完成确认");
-        let confirmation = MiShareFileSendCompleteResponse::decode(response.body.as_slice())?;
-        anyhow::ensure!(confirmation.request_id == 1 && confirmation.task_id == transfer_id, "互传完成确认身份不匹配");
+        .await
+        {
+            Ok(Ok(TlvExpressFrame::Bytes(reply))) => {
+                let response = MiShareFileSendProtocol::decode(reply.data.as_slice())?;
+                if response.tag == MISHARE_TAG_FILE_SEND_COMPLETE_RESPONSE {
+                    let confirmation =
+                        MiShareFileSendCompleteResponse::decode(response.body.as_slice())?;
+                    validate_mishare_complete_response(
+                        &transfer_id,
+                        peer_task_id.as_deref(),
+                        &confirmation,
+                    )?;
+                } else if matches!(
+                    response.tag,
+                    MISHARE_TAG_FILE_SEND_CANCEL | MISHARE_TAG_FILE_SEND_ERROR
+                ) {
+                    bail!("手机取消或中止了隔空互传 (tag={})", response.tag);
+                }
+            }
+            Ok(Ok(other)) => {
+                bail!("互传完成确认格式错误: {other:?}");
+            }
+            Ok(Err(error))
+                if !self.is_cancelled(&transfer_id) && is_peer_closed_after_stream_ack(&error) =>
+            {
+                info!(
+                    %transfer_id,
+                    %error,
+                    "Express 通道已完成流结束确认且对端直接关闭连接，按完成收尾"
+                );
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_elapsed) => {
+                bail!("等待 Express 对端返回完成确认 (FileSendCompleteResponse) 超时");
+            }
+        }
         anyhow::ensure!(!self.is_cancelled(&transfer_id), "互传发送已取消");
         self.update_outbound_progress(&transfer_id, file_size, true);
         self.get_progress(&transfer_id)

@@ -3,14 +3,14 @@
 use super::*;
 
 /// 一个被 BLE 扫描观测到的设备（诊断页「绑定」用）。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BleObservedDevice {
     pub device_id: String,
     pub address: String,
 }
 
 /// 诊断页使用的 BLE 状态视图：由 `service.snapshot` 的 `ble` 对象与三个计数派生。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BleView {
     pub state: String,
     pub reason: String,
@@ -255,7 +255,7 @@ impl BleView {
 }
 
 /// 最近一次 P2P 加入尝试（诊断页「上次加入」行）。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct P2pJoinView {
     pub ssid: String,
     /// 结果码：`ok` / `scan_miss` / `auth_failed` / `connect_timeout` / `no_dhcp_lease` / `aborted`
@@ -312,7 +312,7 @@ impl P2pJoinView {
 }
 
 /// Wi-Fi Direct 能力与运行时状态（诊断页与复制诊断使用）。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct P2pView {
     pub state: String,
     pub reason: String,

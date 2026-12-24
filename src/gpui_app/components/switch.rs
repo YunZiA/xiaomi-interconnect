@@ -1,18 +1,17 @@
-use crate::gpui_app::components::tokens::{FONT_CAPTION_COMPACT};
+use crate::gpui_app::components::tokens::{FONT_BODY_LG, FONT_CAPTION};
 use gpui::{
-    App, BoxShadow, ClickEvent, Div, InteractiveElement, ParentElement, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, point, prelude::*, px,
+    div, point, prelude::*, px, App, BoxShadow, ClickEvent, Div, InteractiveElement, ParentElement,
+    Stateful, StatefulInteractiveElement, Styled, Window,
 };
 
-use super::tokens::FONT_MD;
 use crate::gpui_app::theme::ThemePalette;
 
 fn switch_track(checked: bool, palette: ThemePalette) -> Div {
     div()
-        .w(px(40.0))
+        .w(px(38.0))
         .h(px(22.0))
         .flex_shrink_0()
-        .p(px(2.0))
+        .p(px(2.5))
         .rounded_full()
         .bg(if checked {
             palette.accent_solid
@@ -25,13 +24,12 @@ fn switch_track(checked: bool, palette: ThemePalette) -> Div {
         .when(!checked, |s| s.justify_start())
         .child(
             div()
-                .w(px(18.0))
-                .h(px(18.0))
+                .size(px(17.0))
                 .rounded_full()
                 .bg(gpui::white())
                 .shadow(vec![BoxShadow {
-                    color: palette.shadow_md,
-                    blur_radius: px(3.0),
+                    color: palette.shadow_sm,
+                    blur_radius: px(2.0),
                     spread_radius: px(0.0),
                     offset: point(px(0.0), px(1.0)),
                     inset: false,
@@ -45,11 +43,11 @@ pub fn ui_switch_row(
     title: &'static str,
     subtitle: Option<&'static str>,
     checked: bool,
-    _last: bool,
+    last: bool,
     palette: ThemePalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    ui_switch_row_enabled(id, title, subtitle, checked, true, _last, palette, on_click)
+    ui_switch_row_enabled(id, title, subtitle, checked, true, last, palette, on_click)
 }
 
 /// 支持禁用态的设置项整行开关：`enabled == false` 时置灰并屏蔽点击交互，保留既有开关态展示。
@@ -60,17 +58,25 @@ pub fn ui_switch_row_enabled(
     subtitle: Option<&'static str>,
     checked: bool,
     enabled: bool,
-    _last: bool,
+    last: bool,
     palette: ThemePalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .debug_selector(|| id.into())
         .w_full()
-        .py_2p5()
-        .min_h(px(44.0))
+        .py_2()
+        .min_h(px(46.0))
+        .when(!last, |row| {
+            row.border_b_1().border_color(palette.surface_hover)
+        })
         .when(!enabled, |s| s.opacity(0.45))
-        .when(enabled, |s| s.cursor_pointer().on_click(on_click))
+        .when(enabled, |s| {
+            s.group("settings-switch")
+                .cursor_pointer()
+                .on_click(on_click)
+        })
         .flex()
         .items_center()
         .justify_between()
@@ -84,18 +90,26 @@ pub fn ui_switch_row_enabled(
                 .gap_0p5()
                 .child(
                     div()
-                        .text_size(px(FONT_MD))
+                        .text_size(px(FONT_BODY_LG))
                         .text_color(palette.text_primary)
                         .child(title),
                 )
                 .when_some(subtitle, |el, sub| {
                     el.child(
                         div()
-                            .text_size(px(FONT_CAPTION_COMPACT))
-                            .text_color(palette.text_muted)
+                            .text_size(px(FONT_CAPTION))
+                            .text_color(palette.text_secondary)
                             .child(sub),
                     )
                 }),
         )
-        .child(switch_track(checked, palette))
+        .child(switch_track(checked, palette).when(enabled, |track| {
+            track.group_hover("settings-switch", move |s| {
+                s.bg(if checked {
+                    palette.accent_hover
+                } else {
+                    palette.switch_off_bg.blend(palette.selection_overlay)
+                })
+            })
+        }))
 }

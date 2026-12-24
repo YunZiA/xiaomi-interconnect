@@ -1,0 +1,154 @@
+//! 常驻后台守护进程宿主模块（零 GPUI / 零 GPU 依赖）。
+//!
+//! 负责进程单实例仲裁、后台 Runtime 生命周期、本地 IPC 服务端、三端原生系统托盘，
+//! 以及按需拉起/唤醒/回收独立 `--ui` 界面进程。
+
+mod confirm_spawn;
+mod event_loop;
+mod single_instance;
+mod supervisor;
+mod tray;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::Notify;
+
+use crate::ipc::IpcServer;
+
+use self::single_instance::ProbeOutcome;
+use self::supervisor::ChildSupervisor;
+
+/// 默认入口：已有同版本后台或旧版实例运行则直接退出，否则启动为常驻后台并拉起主界面。
+pub(crate) fn launch_or_activate(data_dir: PathBuf, custom_data_dir: Option<PathBuf>) {
+    if matches!(
+        single_instance::try_connect_or_upgrade(&data_dir, true),
+        ProbeOutcome::HandledByExisting | ProbeOutcome::LegacyInstanceRunning
+    ) {
+        return;
+    }
+    run_daemon(data_dir, custom_data_dir, true);
+}
+
+/// 仅后台入口（开机自启 / `--daemon`）：已有同版本后台或旧版实例运行则直接退出，否则静默常驻不自动弹窗。
+pub(crate) fn run_daemon_only(data_dir: PathBuf, custom_data_dir: Option<PathBuf>) {
+    if matches!(
+        single_instance::try_connect_or_upgrade(&data_dir, false),
+        ProbeOutcome::HandledByExisting | ProbeOutcome::LegacyInstanceRunning
+    ) {
+        return;
+    }
+    run_daemon(data_dir, custom_data_dir, false);
+}
+
+fn run_daemon(data_dir: PathBuf, custom_data_dir: Option<PathBuf>, spawn_ui_on_start: bool) {
+    let lock_guard = match single_instance::try_acquire_daemon_lock(&data_dir) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            // 并发启动竞争锁失败：等待胜出者绑定 IPC 后重试转发，然后退出。
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(50));
+                if matches!(
+                    single_instance::try_connect_or_upgrade(&data_dir, spawn_ui_on_start),
+                    ProbeOutcome::HandledByExisting | ProbeOutcome::LegacyInstanceRunning
+                ) {
+                    return;
+                }
+            }
+            return;
+        }
+        Err(err) => {
+            eprintln!("获取后台守护进程单实例锁失败: {err}");
+            return;
+        }
+    };
+
+    crate::host::logging::init_logging(&data_dir, "app.log");
+
+    #[cfg(target_os = "linux")]
+    if let Err(err) = crate::host::desktop_scope::register() {
+        tracing::debug!(%err, "注册 Linux 桌面 systemd scope 未生效，继续运行");
+    }
+
+    let prompt_slot = confirm_spawn::PromptSpawnSlot::new();
+    let receive_prompt_handler = prompt_slot.into_handler();
+
+    let runtime = match crate::bootstrap::start_runtime(&data_dir, receive_prompt_handler) {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            tracing::error!(%err, data_dir = %data_dir.display(), "启动后台运行时失败");
+            return;
+        }
+    };
+
+    let open_notify = Arc::new(Notify::new());
+    let quit_notify = Arc::new(Notify::new());
+
+    let activate_cb: Arc<dyn Fn() + Send + Sync> = {
+        let open = Arc::clone(&open_notify);
+        Arc::new(move || open.notify_one())
+    };
+    let shutdown_cb: Arc<dyn Fn() + Send + Sync> = {
+        let quit = Arc::clone(&quit_notify);
+        Arc::new(move || quit.notify_one())
+    };
+
+    let ipc_server = match IpcServer::start(
+        Arc::clone(&runtime),
+        Arc::clone(&activate_cb),
+        Arc::clone(&shutdown_cb),
+    ) {
+        Ok(server) => server,
+        Err(err) => {
+            tracing::error!(%err, data_dir = %data_dir.display(), "启动本地 IPC 服务失败");
+            runtime.shutdown_daemon_runtime();
+            return;
+        }
+    };
+
+    #[cfg(unix)]
+    let compat_state = single_instance::bind_compat_ui_socket(&data_dir).map(|(listener, guard)| {
+        let worker = crate::application_api::compat::UiSocketWorker::start_for_daemon(
+            listener,
+            Arc::clone(&runtime),
+            Arc::clone(&activate_cb),
+        );
+        (worker, guard)
+    });
+
+    let supervisor = ChildSupervisor::new(
+        Arc::clone(&ipc_server),
+        data_dir.clone(),
+        custom_data_dir.clone(),
+    );
+    prompt_slot.bind(&ipc_server, &supervisor, custom_data_dir);
+
+    crate::host::notify::install_activate_ui_handler(Arc::clone(&activate_cb));
+
+    if spawn_ui_on_start {
+        supervisor.activate_or_spawn_ui();
+    }
+
+    let open_mishare_cb: Arc<dyn Fn(Vec<PathBuf>) + Send + Sync> = {
+        let server = Arc::clone(&ipc_server);
+        Arc::new(move |paths| server.dispatch_open_mishare_send(paths))
+    };
+
+    event_loop::run(
+        Arc::clone(&runtime),
+        Arc::clone(&supervisor),
+        open_notify,
+        quit_notify,
+        open_mishare_cb,
+    );
+
+    tracing::info!("后台守护进程开始收尾退出");
+    supervisor.shutdown_all_children();
+    ipc_server.stop();
+    runtime.shutdown_daemon_runtime();
+
+    #[cfg(unix)]
+    drop(compat_state);
+    drop(lock_guard);
+}

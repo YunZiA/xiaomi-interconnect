@@ -14,6 +14,9 @@ mod freedesktop;
 #[cfg(target_os = "linux")]
 use freedesktop::show as show_notification;
 
+#[cfg(target_os = "macos")]
+mod macos;
+
 #[cfg(not(target_os = "linux"))]
 fn show_notification(
     notification: &notify_rust::Notification,
@@ -50,10 +53,27 @@ pub fn mishare_receiving(file_name: &str, size_str: &str, source_device: Option<
 }
 
 static NOTIFICATION_POLICY: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = std::sync::OnceLock::new();
+static ACTIVATE_UI_HANDLER: std::sync::OnceLock<std::sync::Arc<dyn Fn() + Send + Sync>> =
+    std::sync::OnceLock::new();
 
 /// 应用启动时注入桌面通知策略，宿主模块不读取应用运行时。
 pub(crate) fn install_notification_policy(policy: Box<dyn Fn() -> bool + Send + Sync>) {
     let _ = NOTIFICATION_POLICY.set(policy);
+}
+
+/// 后台宿主启动时注入界面激活回调，点击通知时直接唤醒或拉起 `--ui` 进程。
+pub(crate) fn install_activate_ui_handler(handler: std::sync::Arc<dyn Fn() + Send + Sync>) {
+    let _ = ACTIVATE_UI_HANDLER.set(handler);
+}
+
+/// 优先调用宿主注入的界面激活回调；已安装回调时返回 `true`。
+pub(super) fn trigger_activate_ui() -> bool {
+    if let Some(handler) = ACTIVATE_UI_HANDLER.get() {
+        handler();
+        true
+    } else {
+        false
+    }
 }
 
 /// 所有桌面通知共用宿主注入的开关策略。
@@ -153,6 +173,10 @@ fn notify_mishare_send_popup(
         Some(device) if !device.is_empty() => format!("{device} · {content}"),
         _ => content.to_string(),
     };
+    #[cfg(target_os = "macos")]
+    if macos::show_mishare_open_window(summary, &body, file_path.is_some()) {
+        return;
+    }
     let mut n = notify_rust::Notification::new();
     n.appname("小米互联")
         .summary(summary)
@@ -179,13 +203,15 @@ fn notify_mishare_send_popup(
                 if let Ok(handle) = show_notification(&n) {
                     handle.wait_for_action(move |action| {
                         if action == "default" {
-                            // 当前仅有一个主应用窗口，激活它以查看「小米互传」记录。
-                            if let Some(ui_exe) = resolve_ui_executable() {
-                                let _ = Command::new(ui_exe)
-                                    .stdin(std::process::Stdio::null())
-                                    .stdout(std::process::Stdio::null())
-                                    .stderr(std::process::Stdio::null())
-                                    .spawn();
+                            // 优先通过后台宿主注入的激活回调唤醒/拉起 `--ui` 窗口，无回调时回退外部拉起。
+                            if !trigger_activate_ui() {
+                                if let Some(ui_exe) = resolve_ui_executable() {
+                                    let _ = Command::new(ui_exe)
+                                        .stdin(std::process::Stdio::null())
+                                        .stdout(std::process::Stdio::null())
+                                        .stderr(std::process::Stdio::null())
+                                        .spawn();
+                                }
                             }
                         }
                     });
@@ -209,6 +235,10 @@ fn notify_mishare_desktop_with_open(
         Some(device) if !device.is_empty() => format!("{device} · {content}"),
         _ => content.to_string(),
     };
+    #[cfg(target_os = "macos")]
+    if macos::show_mishare_open_file(summary, &body, open_path.as_deref()) {
+        return;
+    }
     let mut n = notify_rust::Notification::new();
     n.appname("小米互联")
         .summary(summary)
@@ -290,6 +320,11 @@ fn desktop_notification(
 }
 
 fn show_desktop_notification(notification: &notify_rust::Notification) {
+    #[cfg(target_os = "macos")]
+    if macos::show_from_notification(notification) {
+        tracing::info!("Desktop notification accepted by macOS UNUserNotificationCenter");
+        return;
+    }
     match show_notification(notification) {
         Ok(_) => tracing::info!("Desktop notification accepted by notification service"),
         Err(error) => tracing::warn!(%error, "Desktop notification delivery failed"),

@@ -14,7 +14,7 @@ impl NotificationSource {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NotificationHistoryView {
     pub id: i64,
     pub package_name: String,

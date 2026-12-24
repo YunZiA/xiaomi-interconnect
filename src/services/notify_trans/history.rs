@@ -6,7 +6,7 @@ use std::{collections::HashSet, sync::Arc};
 const HISTORY_LIMIT: usize = 100;
 
 /// 无 peer_id 的旧记录仍可按设备名归组。不包含标题、正文或验证码。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NotificationSource {
     pub id: i64,
     pub device_name: String,

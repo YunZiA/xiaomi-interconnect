@@ -51,6 +51,8 @@ impl CloudFindView {
                 }
                 match res {
                     Ok(updated) => {
+                        let still_selected =
+                            this.selected_cloud_find_fid.as_ref() == Some(&updated.fid);
                         this.update_cloud(cx, false, |snapshot| {
                             if let Some(slot) = snapshot
                                 .find_devices
@@ -61,7 +63,9 @@ impl CloudFindView {
                             }
                         });
                         this.persist_cloud(cx);
-                        this.sync_find_map_markers(true, cx);
+                        if still_selected {
+                            this.sync_find_map_markers(true, cx);
+                        }
                         this.show_toast(format!("已刷新「{name}」定位与电量状态"), cx);
                     }
                     Err(err) => {

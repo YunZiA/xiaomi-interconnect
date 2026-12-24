@@ -42,7 +42,9 @@ impl ClipboardView {
             let result = client.clipboard().toggle_favorite(id).await;
             drop(command);
             let _ = this.update(cx, |this, cx| {
-                if let Err(error) = result { this.show_toast(format!("更新收藏失败：{error}"), cx); }
+                if let Err(error) = result {
+                    this.show_toast(format!("更新收藏失败：{error}"), cx);
+                }
                 cx.notify();
             });
         })

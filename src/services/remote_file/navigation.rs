@@ -12,7 +12,6 @@ impl RemoteFileService {
     ) -> Result<Vec<RemoteFileEntry>> {
         let dev_id_owned = canonical_peer_key(raw_device_id);
         let device_id = dev_id_owned.as_str();
-        self.ensure_disk_index_loaded(device_id);
         let norm_dir = Self::normalize_remote_path(remote_dir);
         if norm_dir != "/sdcard" {
             Self::checked_remote_file_path(&norm_dir)?;
@@ -40,14 +39,13 @@ impl RemoteFileService {
             }
             let _ = state;
         }
-        // 2. 从引擎一A (MediaStore SQLite / queryTypeDb) 内存索引树合成
+        // 2. 从引擎一A (MediaStore SQLite / queryTypeDb) 磁盘按需索引查询
         let mut map = BTreeMap::<String, RemoteFileEntry>::new();
-        if let Some(tree) = self.indexed_files.read().unwrap().get(device_id) {
-            for entry in tree.values() {
-                if entry.parent_path == norm_dir {
-                    map.insert(entry.path.clone(), entry.clone());
-                }
-            }
+        for entry in self
+            .query_directory_entries(device_id, &norm_dir)
+            .unwrap_or_default()
+        {
+            map.insert(entry.path.clone(), entry);
         }
         if !map.is_empty() {
             if norm_dir == "/sdcard" {
@@ -128,19 +126,12 @@ impl RemoteFileService {
         Ok(out)
     }
 
-    /// 按分类（图片/视频/文档/音频/压缩包）列出文件。
+    /// 将已通过挂载点或 SMB 读取到的目录项增量写入按需 SQLite 索引。
     pub(super) fn index_discovered_entries(&self, device_id: &str, entries: &[RemoteFileEntry]) {
         if entries.is_empty() {
             return;
         }
-        {
-            let mut guard = self.indexed_files.write().unwrap();
-            let tree = guard.entry(device_id.to_string()).or_default();
-            for e in entries {
-                tree.insert(e.path.clone(), e.clone());
-            }
-        }
-        self.persist_index_snapshot(device_id);
+        let _ = self.upsert_entries(device_id, entries.iter().cloned(), false);
     }
 
     /// 按分类（图片/视频/文档/音频/压缩包）列出文件。
@@ -151,20 +142,10 @@ impl RemoteFileService {
     ) -> Vec<RemoteFileEntry> {
         let dev_id_owned = canonical_peer_key(raw_device_id);
         let device_id = dev_id_owned.as_str();
-        self.ensure_disk_index_loaded(device_id);
 
-        let mut out = Vec::new();
-        let mut has_any_indexed = false;
-        if let Some(tree) = self.indexed_files.read().unwrap().get(device_id) {
-            has_any_indexed = !tree.is_empty();
-            for entry in tree.values() {
-                if !entry.is_dir
-                    && (category == RemoteFileCategory::All || entry.category == category)
-                {
-                    out.push(entry.clone());
-                }
-            }
-        }
+        let (mut out, has_any_indexed) = self
+            .query_category_entries(device_id, category, 500)
+            .unwrap_or_default();
         if out.is_empty() && !has_any_indexed {
             // 若当前设备尚未同步过任何索引，尝试从本地挂载目录、SMB 或无线 DistributedFile 同步
             if let Some(state) = self.devices.read().unwrap().get(device_id).cloned() {
@@ -207,26 +188,20 @@ impl RemoteFileService {
                     self.enqueue_rpc(device_id, pkt);
                 }
             }
-            if let Some(tree) = self.indexed_files.read().unwrap().get(device_id) {
-                for entry in tree.values() {
-                    if !entry.is_dir
-                        && (category == RemoteFileCategory::All || entry.category == category)
-                    {
-                        out.push(entry.clone());
-                    }
-                }
-            }
+            out = self
+                .query_category_entries(device_id, category, 500)
+                .unwrap_or_default()
+                .0;
         }
         out.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
         out.truncate(500);
         out
     }
 
-    /// 跨引擎全文/文件名搜索（同时检索本地索引树 + 发送 `distributedfile.search` RPC）。
+    /// 跨引擎全文/文件名搜索（同时检索按需 SQLite 索引 + 发送 `distributedfile.search` RPC）。
     pub fn search_files(&self, raw_device_id: &str, query: &str) -> Vec<RemoteFileEntry> {
         let dev_id_owned = canonical_peer_key(raw_device_id);
         let device_id = dev_id_owned.as_str();
-        self.ensure_disk_index_loaded(device_id);
         let q = query.trim().to_lowercase();
         if q.is_empty() {
             return Vec::new();
@@ -251,12 +226,11 @@ impl RemoteFileService {
                 }
             }
         }
-        if let Some(tree) = self.indexed_files.read().unwrap().get(device_id) {
-            for item in tree.values() {
-                if item.name.to_lowercase().contains(&q) || item.path.to_lowercase().contains(&q) {
-                    merged.insert(item.path.clone(), item.clone());
-                }
-            }
+        for item in self
+            .query_search_entries(device_id, &q, 500)
+            .unwrap_or_default()
+        {
+            merged.insert(item.path.clone(), item);
         }
         let mut out: Vec<RemoteFileEntry> = merged.into_values().collect();
         out.sort_by(|a, b| {

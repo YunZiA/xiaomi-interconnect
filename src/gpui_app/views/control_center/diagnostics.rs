@@ -1,14 +1,13 @@
 //! `诊断`分页：按无线电分组只读展示蓝牙与 Wi-Fi Direct 的能力及运行时状态。
 
-use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT, FONT_BODY_SM, FONT_CAPTION, FONT_CAPTION_COMPACT};
+use crate::gpui_app::components::tokens::{FONT_BODY_LG, FONT_BODY_SM, FONT_CAPTION};
 use gpui::{
-    Context, Div, Hsla, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div, px,
+    div, px, Context, Div, Hsla, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled,
 };
 
-use super::ControlCenterModal;
-use crate::gpui_app::components::{
-    ButtonSize, ButtonVariant, ui_button, ui_grouped_card, ui_kv_row_with_color,
-};
+use super::{layout::card, ControlCenterModal};
+use crate::gpui_app::components::{ui_button, ui_kv_row_with_color, ButtonSize, ButtonVariant};
 use crate::gpui_app::theme::ThemePalette;
 
 /// 只读展示本机两块无线电（蓝牙 / Wi-Fi）的能力与运行时状态。
@@ -19,6 +18,27 @@ use crate::gpui_app::theme::ThemePalette;
 ///
 /// 设备与无线电状态共用同一轮采样，复制文本和当前展示的状态保持一致。
 impl ControlCenterModal {
+    pub(super) fn copy_all_button(
+        &self,
+        palette: ThemePalette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let summary = self.client.diagnostics().summary(&self.snapshot(cx));
+        ui_button(
+            "diag-copy-all-btn",
+            "复制全部",
+            ButtonVariant::Ghost,
+            ButtonSize::Md,
+            palette,
+        )
+        .debug_selector(|| "settings-copy-all".into())
+        .text_color(palette.accent)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.services
+                .copy_text_with_toast(summary.clone(), "已复制全部诊断信息", cx);
+        }))
+    }
+
     pub(super) fn render_control_tab_diagnostics(
         &self,
         palette: ThemePalette,
@@ -31,8 +51,6 @@ impl ControlCenterModal {
         let ble = &snapshot.ble;
         let p2p = &snapshot.p2p;
 
-        // 三段复制文本：整页 / 蓝牙 / 局域网（Wi-Fi）。
-        let all_line = self.client.diagnostics().summary(&snapshot);
         let ble_line = {
             let mut text = ble.diagnostic_line();
             for device in &ble.observed {
@@ -94,43 +112,9 @@ impl ControlCenterModal {
             .flex()
             .flex_col()
             .gap_3()
-            // 页面顶栏：只读说明与整页复制
             .child(
                 div()
                     .w_full()
-                    .px_4()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .child(
-                        div()
-                            .text_size(px(FONT_CAPTION))
-                            .text_color(muted)
-                            .child("只读无线电与通道状态快照，用于排查连接问题"),
-                    )
-                    .child(
-                        ui_button(
-                            "diag-copy-all-btn",
-                            "复制全部",
-                            ButtonVariant::AccentTint,
-                            ButtonSize::Sm,
-                            palette,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.services.copy_text_with_toast(
-                                all_line.clone(),
-                                "已复制全部诊断信息",
-                                cx,
-                            );
-                        })),
-                    ),
-            )
-            // ================= 蓝牙 (BLE) =================
-            .child(
-                div()
-                    .w_full()
-                    .pt_1()
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -139,10 +123,11 @@ impl ControlCenterModal {
                             ui_button(
                                 "diag-copy-ble-btn",
                                 "复制",
-                                ButtonVariant::Subtle,
+                                ButtonVariant::Ghost,
                                 ButtonSize::Sm,
                                 palette,
                             )
+                            .debug_selector(|| "settings-copy-ble".into())
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.services.copy_text_with_toast(
@@ -155,7 +140,7 @@ impl ControlCenterModal {
                         ),
                     )
                     .child(
-                        ui_grouped_card(palette)
+                        card(palette)
                             .child(card_header("运行状态", ble.state_label(), palette))
                             .child(row(
                                 palette,
@@ -200,13 +185,7 @@ impl ControlCenterModal {
                                 },
                                 false,
                             ))
-                            .child(row(
-                                palette,
-                                "蓝牙无线电",
-                                radio,
-                                radio_color,
-                                false,
-                            ))
+                            .child(row(palette, "蓝牙无线电", radio, radio_color, false))
                             .child(row(
                                 palette,
                                 "观测到的设备",
@@ -226,7 +205,7 @@ impl ControlCenterModal {
                                 "剪贴板通道就绪",
                                 if ble.clipboard_ready {
                                     "是".to_owned()
-                                } else if self.snapshot(cx).devices.iter().any(|d| d.has_wlan()) {
+                                } else if snapshot.devices.iter().any(|d| d.has_wlan()) {
                                     // 同网时剪贴板投递优先走 WLAN（clipboard_sync.rs）；BLE 周期拉取兜底继续。
                                     // 此处仅表示 BLE 通道尚未完成首次成功拉取。
                                     "否（Wi-Fi 通道优先）".to_owned()
@@ -253,12 +232,8 @@ impl ControlCenterModal {
                             )),
                     )
                     .child(
-                        ui_grouped_card(palette)
-                            .child(card_header(
-                                "协议能力",
-                                "由平台蓝牙栈上报",
-                                palette,
-                            ))
+                        card(palette)
+                            .child(card_header("协议能力", "由平台蓝牙栈上报", palette))
                             .child(row(
                                 palette,
                                 "广播扫描 (observe)",
@@ -287,26 +262,14 @@ impl ControlCenterModal {
                                 adv_mfg_col,
                                 false,
                             ))
-                            .child(row(
-                                palette,
-                                "可连接广播",
-                                adv_conn,
-                                adv_conn_col,
-                                false,
-                            ))
-                            .child(row(
-                                palette,
-                                "扩展广播",
-                                ext_adv,
-                                ext_adv_col,
-                                false,
-                            ))
+                            .child(row(palette, "可连接广播", adv_conn, adv_conn_col, false))
+                            .child(row(palette, "扩展广播", ext_adv, ext_adv_col, false))
                             .child(row(palette, "MTU", mtu, muted, true)),
                     )
                     .child({
-                        let mut card = ui_grouped_card(palette).child(card_header(
+                        let mut card = card(palette).child(card_header(
                             "已发现的设备",
-                            "来自广播扫描；地址随手机 RPA 轮换",
+                            "扫描到的蓝牙地址可能变化",
                             palette,
                         ));
                         if ble.observed.is_empty() {
@@ -347,7 +310,6 @@ impl ControlCenterModal {
                         card
                     }),
             )
-            // ================= 局域网 / Wi-Fi Direct =================
             .child(
                 div()
                     .w_full()
@@ -360,10 +322,11 @@ impl ControlCenterModal {
                             ui_button(
                                 "diag-copy-p2p-btn",
                                 "复制",
-                                ButtonVariant::Subtle,
+                                ButtonVariant::Ghost,
                                 ButtonSize::Sm,
                                 palette,
                             )
+                            .debug_selector(|| "settings-copy-wifi".into())
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.services.copy_text_with_toast(
@@ -376,19 +339,13 @@ impl ControlCenterModal {
                         ),
                     )
                     .child(
-                        ui_grouped_card(palette)
+                        card(palette)
                             .child(card_header(
                                 "Wi-Fi Direct (P2P)",
-                                "后端已探测；手机 GO 入组需真机验证",
+                                "由手机建组，本机加入",
                                 palette,
                             ))
-                            .child(row(
-                                palette,
-                                "状态",
-                                p2p_state,
-                                p2p_state_color,
-                                false,
-                            ))
+                            .child(row(palette, "状态", p2p_state, p2p_state_color, false))
                             .child(row(
                                 palette,
                                 "原因",
@@ -400,13 +357,7 @@ impl ControlCenterModal {
                                 muted,
                                 false,
                             ))
-                            .child(row(
-                                palette,
-                                "后端",
-                                p2p.backend_label(),
-                                val_col,
-                                false,
-                            ))
+                            .child(row(palette, "后端", p2p.backend_label(), val_col, false))
                             .child(row(
                                 palette,
                                 "网卡",
@@ -437,13 +388,7 @@ impl ControlCenterModal {
                                 },
                                 false,
                             ))
-                            .child(row(
-                                palette,
-                                "当前信道",
-                                p2p.channel_label(),
-                                muted,
-                                false,
-                            ))
+                            .child(row(palette, "当前信道", p2p.channel_label(), muted, false))
                             .child(row(
                                 palette,
                                 "对端在局域网内",
@@ -469,13 +414,7 @@ impl ControlCenterModal {
                                 muted,
                                 false,
                             ))
-                            .child(row(
-                                palette,
-                                "上次加入",
-                                join_text,
-                                join_color,
-                                false,
-                            ))
+                            .child(row(palette, "上次加入", join_text, join_color, false))
                             .child(row(
                                 palette,
                                 "加入统计",
@@ -491,7 +430,7 @@ impl ControlCenterModal {
                     .w_full()
                     .px_4()
                     .pt_0p5()
-                    .text_size(px(FONT_CAPTION_COMPACT))
+                    .text_size(px(FONT_CAPTION))
                     .text_color(muted)
                     .child("能力为「不支持」时相关业务会自动改走局域网通道。"),
             )
@@ -502,46 +441,47 @@ impl ControlCenterModal {
 fn section_header(title: &'static str, palette: ThemePalette) -> Div {
     div()
         .w_full()
-        .px_4()
+        .pl_4()
+        .pr_1()
         .flex()
         .items_center()
-        .justify_between()
+        .gap_2()
         .child(
             div()
-                .text_size(px(FONT_CAPTION))
+                .flex_1()
+                .text_size(px(FONT_BODY_LG))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(palette.text_secondary)
+                .text_color(palette.text_primary)
                 .child(title),
         )
 }
 
-/// 诊断卡片表头：加粗卡片名 + 单行说明副标题。
+/// 卡片右侧保留当前状态或能力来源，过长时优先保留标题。
 fn card_header(title: &'static str, subtitle: &str, palette: ThemePalette) -> Div {
     div()
         .w_full()
-        .py_2p5()
-        .min_h(px(42.0))
+        .h(px(46.0))
+        .border_b_1()
+        .border_color(palette.surface_hover)
         .flex()
         .items_center()
         .justify_between()
+        .gap_3()
         .child(
             div()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .child(
-                    div()
-                        .text_size(px(FONT_BODY_COMPACT))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(palette.text_primary)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(FONT_CAPTION_COMPACT))
-                        .text_color(palette.text_muted)
-                        .child(subtitle.to_owned()),
-                ),
+                .flex_shrink_0()
+                .text_size(px(FONT_BODY_LG))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(palette.text_primary)
+                .child(title),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(FONT_CAPTION))
+                .text_color(palette.text_secondary)
+                .child(subtitle.to_owned()),
         )
 }
 
@@ -554,6 +494,8 @@ fn row(
     last: bool,
 ) -> Div {
     ui_kv_row_with_color(label, &value, value_color, palette, last)
+        .py_1p5()
+        .min_h(px(38.0))
 }
 
 /// 按字符数截断过长文本，保证单行不撑破卡片。

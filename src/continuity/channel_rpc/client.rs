@@ -325,12 +325,32 @@ pub fn encode_request_text_content(sequence_id: i32, item_id: i32, mime_type: i3
 
 /// 从字节流解码通道消息（兼容原始 `ChannelMessage` 与业务包信封），并从 `ResponseThumbnailInfo` 或 `ResponseTextContent` 提取文本。
 pub fn decode_clipboard_response_text(bytes: &[u8]) -> anyhow::Result<Option<String>> {
-    decode_clipboard_response_text_internal(bytes, false)
+    Ok(decode_clipboard_response_text_with_seq_internal(bytes, false)?.map(|(_, text)| text))
 }
 
 /// 解码通道消息并仅提取完整文本内容（忽略被截断的缩略预览）。
 pub fn decode_clipboard_response_full_text(bytes: &[u8]) -> anyhow::Result<Option<String>> {
-    decode_clipboard_response_text_internal(bytes, true)
+    Ok(decode_clipboard_response_full_text_with_seq(bytes)?.map(|(_, text)| text))
+}
+
+/// 解码通道消息并提取完整文本内容及其业务序列号（仅检查最新一条缩略图记录，避免回退复活旧历史）。
+pub fn decode_clipboard_response_full_text_with_seq(
+    bytes: &[u8],
+) -> anyhow::Result<Option<(Option<i32>, String)>> {
+    decode_clipboard_response_text_with_seq_internal(bytes, true)
+}
+
+/// 判断字节流是否为 `ResponseThumbnailInfo` 通道响应（用于结束等待态，即使最新条目非文本或为空）。
+pub fn is_clipboard_thumbnail_response(bytes: &[u8]) -> bool {
+    let payload = unwrap_packet_bytes(bytes).unwrap_or(bytes);
+    let Ok(message) = ChannelMessage::decode(payload) else {
+        return false;
+    };
+    message.message_type == MessageType::ResponseThumbnailInfo as i32
+        && matches!(
+            message.body,
+            Some(channel_message::Body::ResponseThumbnailInfo(_))
+        )
 }
 
 /// 提取手机端响应状态码，便于调用方区分剪贴板为空（`INFO_NOT_EXIST`）与协议/传输失败。
@@ -368,35 +388,35 @@ pub fn decode_clipboard_thumbnail_text_request(bytes: &[u8]) -> Option<Clipboard
     if response.response_status != 0 {
         return None;
     }
+    // 仅检查最新条目（detail_data[0]），避免最新条目为完整短文本时误拉 10 分钟历史中的旧截断长文本。
+    let detail = response.detail_data.first()?;
     let text_and_html_code = TEXT_AND_HTML_MIME_CODE;
-    for detail in &response.detail_data {
-        for (item_id, thumb) in detail.thumbnail_data.iter().enumerate() {
-            if (thumb.mime_type == TEXT_MIME_CODE
-                || thumb.mime_type == HTML_MIME_CODE
-                || thumb.mime_type == text_and_html_code
-                || thumb.mime_type == 0)
-                && !thumb.is_complete_data
-            {
-                let mime_type = if thumb.mime_type == text_and_html_code || thumb.mime_type == 0 {
-                    TEXT_MIME_CODE
-                } else {
-                    thumb.mime_type
-                };
-                return Some(ClipboardTextRequest {
-                    sequence_id: detail.sequence_id,
-                    item_id: item_id as i32,
-                    mime_type,
-                });
-            }
+    for (item_id, thumb) in detail.thumbnail_data.iter().enumerate() {
+        if (thumb.mime_type == TEXT_MIME_CODE
+            || thumb.mime_type == HTML_MIME_CODE
+            || thumb.mime_type == text_and_html_code
+            || thumb.mime_type == 0)
+            && !thumb.is_complete_data
+        {
+            let mime_type = if thumb.mime_type == text_and_html_code || thumb.mime_type == 0 {
+                TEXT_MIME_CODE
+            } else {
+                thumb.mime_type
+            };
+            return Some(ClipboardTextRequest {
+                sequence_id: detail.sequence_id,
+                item_id: item_id as i32,
+                mime_type,
+            });
         }
     }
     None
 }
 
-pub(crate) fn decode_clipboard_response_text_internal(
+pub(crate) fn decode_clipboard_response_text_with_seq_internal(
     bytes: &[u8],
     require_complete: bool,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<(Option<i32>, String)>> {
     let payload = if let Ok(unwrapped) = unwrap_packet_bytes(bytes) {
         unwrapped
     } else {
@@ -414,23 +434,28 @@ pub(crate) fn decode_clipboard_response_text_internal(
                 return Ok(None);
             }
             let text_and_html_code = TEXT_AND_HTML_MIME_CODE;
-            for (detail_idx, detail) in response.detail_data.into_iter().enumerate() {
+            let details: Vec<ThumbnailDetailData> = if require_complete {
+                // 仅检查最新条目：当最新条目为截断预览或图片/文件时，绝不回退复活 10 分钟历史里的旧文本。
+                response.detail_data.into_iter().take(1).collect()
+            } else {
+                response.detail_data
+            };
+            for detail in details {
+                let seq = detail.sequence_id;
                 for thumb in detail.thumbnail_data {
                     if thumb.mime_type == TEXT_MIME_CODE
                         || thumb.mime_type == HTML_MIME_CODE
                         || thumb.mime_type == text_and_html_code
                         || thumb.mime_type == 0
                     {
-                        if require_complete && !thumb.is_complete_data && detail_idx == 0 {
-                            // 最新剪贴板条目处于截断预览状态：返回 `None` 以促使调用方发送
-                            // `RequestTextContent` 拉取全文，避免误回退到 10 分钟历史中的较旧完整条目。
+                        if require_complete && !thumb.is_complete_data {
                             return Ok(None);
                         }
                         if (!require_complete || thumb.is_complete_data)
                             && !thumb.transfer_data.is_empty()
                         {
                             if let Ok(text) = String::from_utf8(thumb.transfer_data.clone()) {
-                                return Ok(Some(text));
+                                return Ok(Some((Some(seq), text)));
                             }
                         }
                     }
@@ -442,12 +467,13 @@ pub(crate) fn decode_clipboard_response_text_internal(
             if value == MessageType::ResponseTextContent as i32 =>
         {
             if response.response_status == 0 && !response.text_content.is_empty() {
+                let seq = response.sequence_id;
                 let text = if response.mime_type == HTML_MIME_CODE {
                     strip_windows_cf_html_header(&response.text_content)
                 } else {
                     response.text_content
                 };
-                Ok(Some(text))
+                Ok(Some((Some(seq), text)))
             } else {
                 Ok(None)
             }
@@ -585,5 +611,152 @@ mod tests {
         let bare = client.connection_private_data_for_app("com.milink.service");
         let bare_info = ChannelUserInfo::decode(bare.as_slice()).expect("ChannelUserInfo");
         assert_eq!(bare_info.platform_type, 1);
+    }
+
+    #[test]
+    fn thumbnail_decode_uses_only_latest_entry_and_preserves_sequence_id() {
+        let make_thumb_msg = |details: Vec<ThumbnailDetailData>| {
+            ChannelMessage {
+                message_type: MessageType::ResponseThumbnailInfo as i32,
+                body: Some(channel_message::Body::ResponseThumbnailInfo(
+                    ResponseThumbnailInfo {
+                        latest_sequence_id: 0,
+                        detail_data: details,
+                        response_status: 0,
+                    },
+                )),
+            }
+            .encode_to_vec()
+        };
+
+        // 1. 最新条目为完整短文本、旧条目为截断长文本：不得误拉旧条目，应直接返回最新短文本及序列号。
+        let latest_short_then_old_truncated = make_thumb_msg(vec![
+            ThumbnailDetailData {
+                sequence_id: 87,
+                timestamp: 200,
+                thumbnail_data: vec![ThumbnailData {
+                    mime_type: TEXT_MIME_CODE,
+                    file_name: String::new(),
+                    data_size: 0,
+                    transfer_data: b"short latest".to_vec(),
+                    is_complete_data: true,
+                }],
+            },
+            ThumbnailDetailData {
+                sequence_id: 86,
+                timestamp: 100,
+                thumbnail_data: vec![ThumbnailData {
+                    mime_type: TEXT_MIME_CODE,
+                    file_name: String::new(),
+                    data_size: 500,
+                    transfer_data: b"old truncated...".to_vec(),
+                    is_complete_data: false,
+                }],
+            },
+        ]);
+        assert!(is_clipboard_thumbnail_response(&latest_short_then_old_truncated));
+        assert_eq!(
+            decode_clipboard_thumbnail_text_request(&latest_short_then_old_truncated),
+            None
+        );
+        assert_eq!(
+            decode_clipboard_response_full_text_with_seq(&latest_short_then_old_truncated)
+                .unwrap(),
+            Some((Some(87), "short latest".to_string()))
+        );
+
+        // 2. 最新条目为截断长文本、旧条目为完整短文本：应返回最新条目的续拉参数，且不返回旧短文本。
+        let latest_truncated_then_old_short = make_thumb_msg(vec![
+            ThumbnailDetailData {
+                sequence_id: 88,
+                timestamp: 300,
+                thumbnail_data: vec![ThumbnailData {
+                    mime_type: TEXT_MIME_CODE,
+                    file_name: String::new(),
+                    data_size: 500,
+                    transfer_data: b"new truncated...".to_vec(),
+                    is_complete_data: false,
+                }],
+            },
+            ThumbnailDetailData {
+                sequence_id: 87,
+                timestamp: 200,
+                thumbnail_data: vec![ThumbnailData {
+                    mime_type: TEXT_MIME_CODE,
+                    file_name: String::new(),
+                    data_size: 0,
+                    transfer_data: b"old short".to_vec(),
+                    is_complete_data: true,
+                }],
+            },
+        ]);
+        assert_eq!(
+            decode_clipboard_thumbnail_text_request(&latest_truncated_then_old_short),
+            Some(ClipboardTextRequest {
+                sequence_id: 88,
+                item_id: 0,
+                mime_type: TEXT_MIME_CODE,
+            })
+        );
+        assert_eq!(
+            decode_clipboard_response_full_text_with_seq(&latest_truncated_then_old_short)
+                .unwrap(),
+            None
+        );
+
+        // 3. 最新条目为图片（0x9D）、旧条目为旧文本：不复活旧文本，且识别为有效缩略图响应。
+        let latest_image_then_old_text = make_thumb_msg(vec![
+            ThumbnailDetailData {
+                sequence_id: 89,
+                timestamp: 400,
+                thumbnail_data: vec![ThumbnailData {
+                    mime_type: 0x9D,
+                    file_name: "sample.png".to_string(),
+                    data_size: 1024,
+                    transfer_data: vec![0x89, 0x50, 0x4E, 0x47],
+                    is_complete_data: false,
+                }],
+            },
+            ThumbnailDetailData {
+                sequence_id: 88,
+                timestamp: 300,
+                thumbnail_data: vec![ThumbnailData {
+                    mime_type: TEXT_MIME_CODE,
+                    file_name: String::new(),
+                    data_size: 0,
+                    transfer_data: b"old text".to_vec(),
+                    is_complete_data: true,
+                }],
+            },
+        ]);
+        assert!(is_clipboard_thumbnail_response(&latest_image_then_old_text));
+        assert_eq!(
+            decode_clipboard_thumbnail_text_request(&latest_image_then_old_text),
+            None
+        );
+        assert_eq!(
+            decode_clipboard_response_full_text_with_seq(&latest_image_then_old_text).unwrap(),
+            None
+        );
+
+        // 4. ResponseTextContent 保留真实序列号与正文。
+        let text_reply = ChannelMessage {
+            message_type: MessageType::ResponseTextContent as i32,
+            body: Some(channel_message::Body::ResponseTextContent(
+                ResponseTextContent {
+                    sequence_id: 91,
+                    item_id: 0,
+                    mime_type: TEXT_MIME_CODE,
+                    response_status: 0,
+                    text_content: "full text payload".to_string(),
+                },
+            )),
+        }
+        .encode_to_vec();
+        assert!(!is_clipboard_thumbnail_response(&text_reply));
+        assert_eq!(
+            decode_clipboard_response_full_text_with_seq(&text_reply).unwrap(),
+            Some((Some(91), "full text payload".to_string()))
+        );
     }
 }

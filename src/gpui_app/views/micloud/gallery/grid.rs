@@ -1,32 +1,35 @@
 //! 照片、视频、相册和回收站网格。
 
-use crate::gpui_app::components::tokens::{FONT_BODY_LG, FONT_BODY_SM, FONT_CAPTION, FONT_CAPTION_COMPACT, FONT_MD, FONT_XS, RADIUS_CARD, RADIUS_CARD_SM, RADIUS_MD, RADIUS_SM, RADIUS_XS};
-use crate::gpui_app::components::{InputFrameStyle, ui_input_frame};
-use super::{CloudGalleryTab, CloudGalleryView};
 use super::super::{
     format_duration_sec, format_official_date_group, icon_svg, remain_days_from_delete_time,
 };
-use crate::gpui_app::assets::sidebar_icon;
+use super::{CloudGalleryTab, CloudGalleryView, PageLayout};
 use crate::application_api::CloudMediaView;
-use crate::gpui_app::components::{
-    ButtonSize, ButtonVariant, SIDEBAR_WIDTH_PX, card_bg as comp_card_bg,
-    virtual_scroll_list, ui_button, ui_empty_state_card,
+use crate::gpui_app::assets::sidebar_icon;
+use crate::gpui_app::components::tokens::{
+    FONT_BODY_LG, FONT_BODY_SM, FONT_CAPTION, FONT_CAPTION_COMPACT, FONT_MD, FONT_XS, RADIUS_CARD,
+    RADIUS_CARD_SM, RADIUS_MD, RADIUS_SM, RADIUS_XS,
 };
+use crate::gpui_app::components::{
+    card_bg as comp_card_bg, ui_button, ui_empty_state_card, virtual_scroll_list, ButtonSize,
+    ButtonVariant,
+};
+use crate::gpui_app::components::{ui_input_frame, InputFrameStyle};
 use crate::gpui_app::store::Confirmable;
 use crate::gpui_app::theme::ThemePalette;
 use gpui::{
-    Context, Focusable, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, StyledImage, div, img, prelude::*, px,
+    div, img, prelude::*, px, Context, Focusable, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, StatefulInteractiveElement, Styled, StyledImage,
 };
 
 impl CloudGalleryView {
     pub(super) fn render_gallery_timeline_grid(
         &mut self,
         palette: ThemePalette,
-        window_width: f32,
+        layout: PageLayout,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let avail_w = (window_width - SIDEBAR_WIDTH_PX - 52.0).max(160.0);
+        let avail_w = layout.content_width.max(160.0);
         let cols: usize = if avail_w >= 920.0 {
             6
         } else if avail_w >= 640.0 {
@@ -48,21 +51,24 @@ impl CloudGalleryView {
             }
         }
         if self.index.rows.is_empty() {
-            return div().w_full().py_24().flex().justify_center()
-                .text_size(px(FONT_BODY_LG)).text_color(palette.text_muted)
-                .child(if self.cloud_syncing(cx) {
-                    "正在同步云相册…"
-                } else if self.gallery_subtab == CloudGalleryTab::Videos {
-                    "暂无视频"
-                } else {
-                    "暂无照片"
-                }).into_any_element();
+            let title = if self.cloud_syncing(cx) {
+                "正在同步云相册…"
+            } else if self.gallery_subtab == CloudGalleryTab::Videos {
+                "暂无视频"
+            } else {
+                "暂无照片"
+            };
+            return div()
+                .w_full()
+                .px(layout.inset)
+                .child(ui_empty_state_card(title, "", true, palette))
+                .into_any_element();
         }
         let snapshot = self.cloud_snapshot(cx);
         self.timeline.render("gal-timeline-grid-scroll", cx.processor(move |this, idx: usize, _, cx| {
             let row = &this.index.rows[idx];
             let media = |pos: usize| &snapshot.medias[this.index.order[pos]];
-            div().w_full().px_6().pb(px(gap_px)).flex().flex_col()
+            div().w_full().px(layout.inset).pb(px(gap_px)).flex().flex_col()
                 .when_some(row.group_count, |col, count| {
                     let day = format_official_date_group(media(row.items.start).date_taken);
                     col.child(
@@ -160,13 +166,13 @@ impl CloudGalleryView {
     pub(super) fn render_gallery_albums_wall(
         &self,
         palette: ThemePalette,
-        window_width: f32,
+        layout: PageLayout,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let card_bg = comp_card_bg(palette);
         let snapshot = self.cloud_snapshot(cx);
 
-        let avail_w = (window_width - SIDEBAR_WIDTH_PX - 52.0).max(160.0);
+        let avail_w = layout.content_width.max(160.0);
         let cols = if avail_w >= 860.0 {
             5
         } else {
@@ -184,7 +190,7 @@ impl CloudGalleryView {
                     div()
                         .w_full()
                         .flex_shrink_0()
-                        .px_6()
+                        .px(layout.inset)
                         .pt_1()
                         .pb_2p5()
                         .flex()
@@ -228,7 +234,18 @@ impl CloudGalleryView {
                         ),
                 )
             })
-            .child(
+            .when(snapshot.albums.is_empty(), |col| {
+                let title = if self.cloud_syncing(cx) {
+                    "正在同步云相册…"
+                } else {
+                    "暂无相册"
+                };
+                col.child(div().w_full().px(layout.inset).child(ui_empty_state_card(
+                    title, "", true, palette,
+                )))
+            })
+            .when(!snapshot.albums.is_empty(), |col| {
+                col.child(
                 div()
                     .flex_1()
                     .min_h_0()
@@ -362,7 +379,7 @@ impl CloudGalleryView {
                                 });
                                 div()
                                     .w_full()
-                                    .px_6()
+                                    .px(layout.inset)
                                     .h(px(cover_w + 98.0))
                                     .flex()
                                     .items_start()
@@ -372,20 +389,21 @@ impl CloudGalleryView {
                             }).collect()
                         }),
                     )),
-            )
+                )
+            })
     }
 
     pub(super) fn render_gallery_trash_grid(
         &self,
         palette: ThemePalette,
-        window_width: f32,
+        layout: PageLayout,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let snapshot = self.cloud_snapshot(cx);
         let count = snapshot.deleted_medias.len();
         let card_bg = comp_card_bg(palette);
 
-        let avail_w = (window_width - SIDEBAR_WIDTH_PX - 52.0).max(160.0);
+        let avail_w = layout.content_width.max(160.0);
         let cols = if avail_w >= 860.0 {
             5
         } else {
@@ -394,9 +412,9 @@ impl CloudGalleryView {
         let card_w = ((avail_w - 12.0 * (cols as f32 - 1.0)) / cols as f32).floor() - 1.0;
         let thumb_w = (card_w - 16.0).max(108.0);
 
-        let panel = div().size_full().flex().flex_col().py_3().gap_4();
+        let panel = div().size_full().flex().flex_col().pb_3().gap_4();
         if count == 0 {
-            return panel.px_6().child(ui_empty_state_card(
+            return panel.px(layout.inset).child(ui_empty_state_card(
                 "暂无删除的内容",
                 "最近删除的照片和视频将在此保留 30 天",
                 false,
@@ -530,7 +548,7 @@ impl CloudGalleryView {
                         });
                         div()
                             .w_full()
-                            .px_6()
+                            .px(layout.inset)
                             .h(px(thumb_w + 68.0))
                             .flex()
                             .items_start()
@@ -544,7 +562,7 @@ impl CloudGalleryView {
         panel
             .child(
                 div()
-                    .px_6()
+                    .px(layout.inset)
                     .flex_shrink_0()
                     .text_size(px(FONT_BODY_SM))
                     .text_color(palette.text_muted)

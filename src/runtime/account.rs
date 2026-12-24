@@ -18,12 +18,19 @@ use std::sync::Mutex;
 /// 状态归属于单个 `Runtime` 实例，不依赖进程级全局查找。
 pub(super) struct AccountState {
     db: Arc<crate::host::storage::Database>,
-    vault: crate::host::credential_vault::CredentialVault<crate::host::credential_vault::SystemSecretStore>,
+    vault: crate::host::credential_vault::CredentialVault<
+        Box<dyn crate::host::credential_vault::SecretStore + Send + Sync>,
+    >,
+    skip_identity_bootstrap: bool,
     pub(super) same_account_hash: Mutex<Option<[u8; 2]>>,
     pub(super) credential: Arc<Mutex<Option<ServiceToken>>>,
     pub(super) credential_update: Mutex<()>,
     pub(super) bootstrap_epoch: Arc<BootstrapEpoch>,
     pub(super) session_generation: AtomicU64,
+    /// 单调递增的云快照写入会话代次，按连接/客户端分配，防止 UI 重启后序号回绕被旧记录拒写。
+    pub(super) next_cloud_writer_epoch: AtomicU64,
+    /// 记录最近一次已落盘云快照的 `(user_id, account_generation, (writer_epoch, write_seq))`。
+    pub(super) committed_cloud_write: Mutex<Option<(String, u64, (u64, u64))>>,
 }
 
 impl AccountState {
@@ -31,11 +38,24 @@ impl AccountState {
         config: &crate::host::config::AppConfig,
         db: Arc<crate::host::storage::Database>,
         credential: Arc<Mutex<Option<ServiceToken>>>,
+        test_isolation: bool,
     ) -> Self {
+        let vault = if test_isolation {
+            crate::host::credential_vault::memory_vault()
+        } else {
+            crate::host::credential_vault::system_vault(&config.device_id, &config.data_dir)
+        };
         Self {
-            db, vault: crate::host::credential_vault::system_vault(&config.device_id, &config.data_dir),
-            same_account_hash: Default::default(), credential, credential_update: Default::default(),
-            bootstrap_epoch: Default::default(), session_generation: Default::default(),
+            db,
+            vault,
+            skip_identity_bootstrap: test_isolation,
+            same_account_hash: Default::default(),
+            credential,
+            credential_update: Default::default(),
+            bootstrap_epoch: Default::default(),
+            session_generation: Default::default(),
+            next_cloud_writer_epoch: AtomicU64::new(1),
+            committed_cloud_write: Mutex::new(None),
         }
     }
 
@@ -126,10 +146,14 @@ impl Runtime {
             .as_ref()
             .map(|c| c.user_id.clone());
         let cache_owner = app.account_cache_owner();
-        if let Some(uid) = previous_user.as_ref().filter(|uid| *uid != &token.user_id) {
+        if previous_user.as_deref() != Some(token.user_id.as_str()) {
+            // 无论是首次登录（None -> Some）还是切换账号（Some(old) -> Some(new)），
+            // 均递增会话代次，确保并发在途登录请求在提交事务中被原子拒绝。
             app.account
                 .session_generation
                 .fetch_add(1, Ordering::AcqRel);
+        }
+        if let Some(uid) = previous_user.as_ref().filter(|uid| *uid != &token.user_id) {
             crate::services::notify_trans::mipush_cloud::deactivate_account_session(&app.plugin_host.notify_trans.cloud);
             self.stop_unified_service();
             self.clear_account_session(uid);
@@ -152,22 +176,45 @@ impl Runtime {
         if let Err(error) = app.write_account_cache_owner(&token.user_id) {
             tracing::warn!(%error, "未能记录账号缓存所有者，下次登录将重新建立缓存");
         }
+        let credential_ref = Arc::downgrade(&app.account.credential);
+        let credential_provider: crate::services::notify_trans::mipush_cloud::CloudCredentialProvider =
+            Arc::new(move || {
+                let cell = credential_ref.upgrade()?;
+                let guard = cell.lock().ok()?;
+                let token = guard.as_ref()?;
+                let pass_token = token
+                    .pass_token
+                    .as_deref()
+                    .filter(|s| !s.is_empty())?
+                    .to_owned();
+                Some(
+                    crate::services::notify_trans::mipush_cloud::CloudAccountCredential {
+                        user_id: token.user_id.clone(),
+                        c_user_id: token.c_user_id.clone(),
+                        pass_token,
+                    },
+                )
+            });
         crate::services::notify_trans::mipush_cloud::activate_account_session(
             &app.plugin_host.notify_trans.cloud,
             &app.config.data_dir,
             &token.user_id,
             &app.plugin_host.notify_trans,
+            credential_provider,
         );
         app.transport.client.mark_account_ready();
         self.schedule_identity_bootstrap()?;
         if let Err(error) = self.ensure_realtime_service() {
-            tracing::warn!(%error, "身份引导期间 SDK 发现服务启动失败");
+            tracing::warn!(error = %format!("{error:#}"), "身份引导期间 SDK 发现服务启动失败");
         }
         self.account_changed();
         Ok(())
     }
 
     pub(crate) fn schedule_identity_bootstrap(self: &Arc<Self>) -> anyhow::Result<()> {
+        if self.account.skip_identity_bootstrap {
+            return Ok(());
+        }
         let snapshot = self.sdk_host.snapshot();
         let account = snapshot.account.as_ref().context("当前没有账号授权上下文")?;
         let token = self.identity_provider.enrollment_credential(account)?;
@@ -187,7 +234,15 @@ impl Runtime {
                 runtime_owner.update_identity_bootstrap_stage(generation, stage)
             })
             .await;
-            runtime_owner.finish_identity_bootstrap(generation, result);
+            // 收尾阶段包含同步互斥锁、磁盘读取、线程 join 与引擎启停等待，
+            // 必须移至阻塞线程池执行，避免占住共享 Tokio worker 引发 `lifo_slot` 自死锁。
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                runtime_owner.finish_identity_bootstrap(generation, result);
+            })
+            .await
+            {
+                tracing::error!(%error, "身份引导收尾阻塞任务异常退出");
+            }
         });
         Ok(())
     }
@@ -265,8 +320,12 @@ impl Runtime {
                 // 运行时启动时异步小米身份引导尚未完成；一旦身份可用即在此直接拉起实时服务，
                 // 无需等待 UI 快照轮询或用户再次切换同步开关。
                 if let Err(error) = self.ensure_realtime_service() {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "身份引导完成后启动小米实时服务失败"
+                    );
                     self.set_last_error(format!(
-                        "Start Xiaomi realtime service after identity bootstrap failed: {error}"
+                        "Start Xiaomi realtime service after identity bootstrap failed: {error:#}"
                     ));
                 }
             }
@@ -281,6 +340,7 @@ impl Runtime {
                 // 传输层生成的错误刻意剔除了响应体、请求头、Cookie 与请求表单；
                 // 因此在此保留有界错误链，可在不泄露凭据的前提下定位失败阶段（DNS/TLS/HTTP/解密/API 错误码）。
                 let details = safe_error_chain(&error);
+                tracing::warn!(%details, "小米身份引导失败");
                 eprintln!("[clipboard-sync] {details}");
                 let reason = format!("Xiaomi identity bootstrap failed: {details}");
                 app.transport
@@ -357,6 +417,46 @@ impl Runtime {
         }
     }
 
+    /// 为新的客户端会话或 IPC 连接分配单调递增的云快照写入代次。
+    pub(crate) fn allocate_cloud_writer_epoch(&self) -> u64 {
+        self.account
+            .next_cloud_writer_epoch
+            .fetch_add(1, Ordering::AcqRel)
+    }
+
+    /// 在账号更新事务锁内按 `(writer_epoch, write_seq)` 严格单调提交云快照缓存。
+    ///
+    /// - 同一次会话内若乱序到达旧序号会被拒绝；
+    /// - UI 重启建立新连接后会获得更大的 `writer_epoch`，序号从 `1` 重新开始仍可正常落盘，
+    ///   且旧连接滞后的写任务无法覆盖新连接。
+    pub(crate) fn commit_cloud_snapshot(
+        &self,
+        user_id: &str,
+        generation: u64,
+        writer_epoch: u64,
+        write_seq: u64,
+        snapshot: &crate::services::micloud::CloudSnapshot,
+    ) -> bool {
+        let mut wrote = false;
+        self.with_account_cache_write_for_generation(user_id, generation, || {
+            let mut committed = self
+                .account
+                .committed_cloud_write
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let candidate = (writer_epoch, write_seq);
+            if let Some((last_uid, last_gen, last_order)) = committed.as_ref() {
+                if last_uid == user_id && *last_gen == generation && candidate <= *last_order {
+                    return;
+                }
+            }
+            *committed = Some((user_id.to_owned(), generation, candidate));
+            crate::services::micloud::save_cached_cloud_snapshot(&self.config.data_dir, snapshot);
+            wrote = true;
+        });
+        wrote
+    }
+
     fn account_cache_owner(&self) -> Option<String> {
         crate::continuity::discovery::endpoint_cache::account_cache_owner(&self.config.data_dir)
     }
@@ -393,6 +493,10 @@ impl Runtime {
         app.account
             .session_generation
             .fetch_add(1, Ordering::AcqRel);
+        match app.account.committed_cloud_write.lock() {
+            Ok(mut committed) => *committed = None,
+            Err(mut poisoned) => **poisoned.get_mut() = None,
+        }
         crate::services::notify_trans::mipush_cloud::deactivate_account_session(&app.plugin_host.notify_trans.cloud);
         self.stop_unified_service();
         match app.account.same_account_hash.lock() {
@@ -426,5 +530,91 @@ impl Runtime {
                 -1
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_token(user_id: &str, suffix: &str) -> ServiceToken {
+        ServiceToken {
+            sid: XIAOMI_ACCOUNT_SID.into(),
+            user_id: user_id.into(),
+            service_token: format!("tok-{suffix}"),
+            c_user_id: format!("c-{suffix}"),
+            ssecurity: format!("sec-{suffix}"),
+            pass_token: Some(format!("pass-{suffix}")),
+            user_name: Some(user_id.into()),
+        }
+    }
+
+    #[test]
+    fn install_login_bumps_generation_on_first_login_and_rejects_concurrent_stale_login() {
+        let dir = std::env::temp_dir().join(format!(
+            "runtime-account-gen-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = Runtime::open_for_test(&dir).unwrap();
+
+        let initial_gen = runtime.account_session_generation();
+        // 首次登录（None -> Some）必须推进代次，确保并发在途的另一笔登录提交被原子拒绝。
+        runtime
+            .install_login(initial_gen, fixture_token("fixture-user-a", "a"))
+            .expect("首次登录应成功");
+        let after_first = runtime.account_session_generation();
+        assert_eq!(after_first, initial_gen + 1);
+        assert_eq!(
+            runtime.current_credential().unwrap().user_id,
+            "fixture-user-a"
+        );
+
+        let err = runtime
+            .install_login(initial_gen, fixture_token("fixture-user-b", "b"))
+            .expect_err("使用旧代次的并发登录必须被拒绝");
+        assert!(err.to_string().contains("登录请求已失效"));
+        assert_eq!(
+            runtime.current_credential().unwrap().user_id,
+            "fixture-user-a"
+        );
+
+        // 切换账号（Some(a) -> Some(b)）同样推进代次。
+        runtime
+            .install_login(after_first, fixture_token("fixture-user-b", "b"))
+            .expect("携带最新代次切换账号应成功");
+        assert_eq!(runtime.account_session_generation(), after_first + 1);
+        assert_eq!(
+            runtime.current_credential().unwrap().user_id,
+            "fixture-user-b"
+        );
+
+        runtime.shutdown_daemon_runtime();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_for_test_uses_memory_vault_and_skips_identity_bootstrap() {
+        let dir = std::env::temp_dir().join(format!(
+            "runtime-test-isolation-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = Runtime::open_for_test(&dir).unwrap();
+        assert!(runtime.account.skip_identity_bootstrap);
+
+        let gen = runtime.account_session_generation();
+        runtime
+            .install_login(gen, fixture_token("fixture-isolated-user", "iso"))
+            .expect("内存凭据库保存应成功且不触碰系统密钥环");
+        assert_eq!(runtime.is_logged_in(), 1);
+        // install_credential_locked 仅执行一次 invalidate（0 -> 1）；
+        // 跳过外部身份引导时 schedule_identity_bootstrap 不调用 begin()，因此停留在代次 1。
+        assert!(runtime.account.bootstrap_epoch.is_current(1));
+        assert_eq!(runtime.logout(), 0);
+        assert_eq!(runtime.is_logged_in(), 0);
+
+        runtime.shutdown_daemon_runtime();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

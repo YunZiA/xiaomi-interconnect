@@ -7,6 +7,8 @@
 //!   目标缓冲约 `25ms`）及 `libavcodec.so`（`AV_CODEC_ID_AAC` 内存解码）；缺失时依次回退至 `pw-cat` / `aplay` 与 `ffmpeg`。
 //! - **Windows**：优先通过 Media Foundation `IMFTransform`（`CLSID_CMSAACDecMFT`）完成内存级 AAC 解码，
 //!   并通过系统内置 `winmm.dll`（`waveOutWrite` 环形缓冲）低延迟输出 S16LE 立体声。
+//! - **macOS**：优先通过系统内置 `AudioToolbox`（`AudioConverter` 内存解码 AAC-LC + `AudioQueue` 环形缓冲）
+//!   实现零外部依赖的低延迟解码与声卡输出；失败时依次回退至 `libavcodec` / `ffmpeg` 与子进程输出。
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +20,10 @@ use tracing::{info, warn};
 mod avcodec;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use avcodec::LinuxAvCodecAudioDecoder;
+#[cfg(target_os = "macos")]
+mod coreaudio;
+#[cfg(target_os = "macos")]
+use coreaudio::{CoreAudioAacDecoder, CoreAudioOutputSink};
 #[cfg(target_os = "windows")]
 mod media_foundation;
 #[cfg(target_os = "windows")]
@@ -253,6 +259,8 @@ fn f32_to_i16_le(sample: f32) -> [u8; 2] {
 // ============================================================================
 
 enum MirrorAacDecoder {
+    #[cfg(target_os = "macos")]
+    CoreAudioAac(CoreAudioAacDecoder),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     LinuxAvCodec(LinuxAvCodecAudioDecoder),
     #[cfg(target_os = "windows")]
@@ -262,6 +270,13 @@ enum MirrorAacDecoder {
 
 impl MirrorAacDecoder {
     fn new() -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(dec) = CoreAudioAacDecoder::new() {
+                info!("Using native macOS AudioToolbox CoreAudio AAC audio decoder");
+                return Some(Self::CoreAudioAac(dec));
+            }
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             if let Some(dec) = LinuxAvCodecAudioDecoder::new() {
@@ -286,6 +301,8 @@ impl MirrorAacDecoder {
 
     fn decode_adts_packet(&mut self, es_data: &[u8], out_s16le: &mut Vec<u8>) -> Option<u32> {
         match self {
+            #[cfg(target_os = "macos")]
+            Self::CoreAudioAac(d) => d.decode_adts_packet(es_data, out_s16le),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::LinuxAvCodec(d) => d.decode_adts_packet(es_data, out_s16le),
             #[cfg(target_os = "windows")]
@@ -302,6 +319,8 @@ impl MirrorAacDecoder {
 enum PlatformAudioOutput {
     #[cfg(target_os = "linux")]
     PulseSimple(PulseSimpleSink),
+    #[cfg(target_os = "macos")]
+    CoreAudioQueue(CoreAudioOutputSink),
     #[cfg(target_os = "windows")]
     WinMm(WinMmWaveOutSink),
     #[cfg(not(target_os = "windows"))]
@@ -323,6 +342,19 @@ impl PlatformAudioOutput {
                 return Some(Self::Subprocess(sub));
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(aq) = CoreAudioOutputSink::open(sample_rate) {
+                info!(
+                    sample_rate,
+                    "Opened native macOS CoreAudio AudioQueue low-latency mirror audio sink"
+                );
+                return Some(Self::CoreAudioQueue(aq));
+            }
+            if let Some(sub) = SubprocessPcmSink::spawn_ffplay_nodisp(sample_rate) {
+                return Some(Self::Subprocess(sub));
+            }
+        }
         #[cfg(target_os = "windows")]
         {
             if let Some(wo) = WinMmWaveOutSink::open(sample_rate) {
@@ -333,7 +365,7 @@ impl PlatformAudioOutput {
                 return Some(Self::WinMm(wo));
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         {
             if let Some(sub) = SubprocessPcmSink::spawn_ffplay_nodisp(sample_rate) {
                 return Some(Self::Subprocess(sub));
@@ -350,6 +382,8 @@ impl PlatformAudioOutput {
         match self {
             #[cfg(target_os = "linux")]
             Self::PulseSimple(s) => s.sample_rate,
+            #[cfg(target_os = "macos")]
+            Self::CoreAudioQueue(s) => s.sample_rate,
             #[cfg(target_os = "windows")]
             Self::WinMm(s) => s.sample_rate,
             #[cfg(not(target_os = "windows"))]
@@ -365,6 +399,8 @@ impl PlatformAudioOutput {
         match self {
             #[cfg(target_os = "linux")]
             Self::PulseSimple(s) => s.write(aligned),
+            #[cfg(target_os = "macos")]
+            Self::CoreAudioQueue(s) => s.write(aligned),
             #[cfg(target_os = "windows")]
             Self::WinMm(s) => s.write(aligned),
             #[cfg(not(target_os = "windows"))]
@@ -376,6 +412,8 @@ impl PlatformAudioOutput {
         match self {
             #[cfg(target_os = "linux")]
             Self::PulseSimple(s) => s.flush(),
+            #[cfg(target_os = "macos")]
+            Self::CoreAudioQueue(s) => s.flush_immediate(),
             #[cfg(target_os = "windows")]
             Self::WinMm(s) => s.reset(),
             #[cfg(not(target_os = "windows"))]

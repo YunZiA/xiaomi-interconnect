@@ -1143,11 +1143,21 @@ pub(crate) fn is_virtual_remote_desktop_fuse_path(path: &std::path::Path) -> boo
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "macos")]
+#[path = "local_clipboard_macos.rs"]
+mod macos;
+
+#[cfg(target_os = "macos")]
+fn spawn_platform_clipboard_watcher(signal: Arc<ClipboardWatchSignal>) {
+    macos::spawn_platform_clipboard_watcher(signal);
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 fn spawn_platform_clipboard_watcher(_signal: Arc<ClipboardWatchSignal>) {}
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
     use super::*;
 
     #[cfg(target_os = "linux")]

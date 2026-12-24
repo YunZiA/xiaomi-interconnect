@@ -1,0 +1,613 @@
+//! 显式绑定到 [`Runtime`] 的一键手机个人热点（`LyraAccountApService`）双路编排（WLAN KCP + BLE GATT）
+//! 与本机自动连接热点 Wi-Fi 调度。
+
+use super::ble_credentials::BleBusinessCredentials;
+use crate::application_events::Domain;
+use crate::continuity::identity::bootstrap::BootstrapPaths;
+use crate::runtime::{CommandError, CommandResult, Runtime};
+use crate::services::hotspot::remote_state::{
+    format_route_failure_message, BleHotspotAttempt, HotspotAction, HotspotToken,
+};
+use crate::services::hotspot::HotspotPhase;
+use interconnect_core::driver_api::network::{WifiJoinRequest, WifiSecurity};
+use interconnect_core::sdk::protocol::session::identity::IdentityStores;
+use interconnect_core::sdk::MediumKind;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+struct BleHotspotSessionGuard {
+    runtime: Arc<Runtime>,
+    device_id_upper: String,
+    attempt: Arc<BleHotspotAttempt>,
+}
+
+impl Drop for BleHotspotSessionGuard {
+    fn drop(&mut self) {
+        let mut sessions = self.runtime.transport.ble_hotspot_sessions.lock().unwrap();
+        if sessions
+            .get(&self.device_id_upper)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &self.attempt))
+        {
+            sessions.remove(&self.device_id_upper);
+        }
+    }
+}
+
+struct HotspotWifiTaskGuard {
+    runtime: Arc<Runtime>,
+    device_id_upper: String,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for HotspotWifiTaskGuard {
+    fn drop(&mut self) {
+        let mut tasks = self.runtime.transport.hotspot_wifi_tasks.lock().unwrap();
+        if tasks
+            .get(&self.device_id_upper)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &self.cancel))
+        {
+            tasks.remove(&self.device_id_upper);
+        }
+    }
+}
+
+impl Runtime {
+    /// 取消指定设备在途的系统 Wi-Fi 自动连接任务。
+    pub(in crate::runtime) fn cancel_hotspot_wifi_task(&self, device_id: &str) {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(device_id);
+        if let Some(flag) = self
+            .transport
+            .hotspot_wifi_tasks
+            .lock()
+            .unwrap()
+            .remove(&key)
+        {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    /// 取消全部在途的系统 Wi-Fi 自动连接任务（用于服务停止或账号切换清理）。
+    pub(in crate::runtime) fn cancel_all_hotspot_wifi_tasks(&self) {
+        let flags: Vec<_> = self
+            .transport
+            .hotspot_wifi_tasks
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, flag)| flag)
+            .collect();
+        for flag in flags {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    fn try_queue_hotspot_wlan(
+        self: &Arc<Self>,
+        target_device_id: &str,
+        payload: Vec<u8>,
+        trust: u32,
+        token: &HotspotToken,
+    ) -> bool {
+        let _account = self.account.credential_update.lock().unwrap();
+        let mut slot = self.transport.xiaomi_inbound.lock().unwrap();
+        if !self.plugin_host.hotspot.is_operation_current(token)
+            || !self.inbound_service_is_running(&mut slot)
+        {
+            return false;
+        }
+        let Some(peer) = self.resolve_sdk_peer(target_device_id) else {
+            return false;
+        };
+        let Some(routes) = self.engine.routing_handle() else {
+            return false;
+        };
+        let peer_key = peer.to_string();
+        let service_name = self
+            .plugin_host
+            .hotspot
+            .resolve_peer_service(&peer_key, target_device_id);
+        match routes.send_or_open_with_receipt(peer, &service_name, payload, Some(trust)) {
+            Ok((sender, receipt)) => {
+                self.plugin_host
+                    .hotspot
+                    .bind_wlan_delivery(token, sender.lease_id(), receipt, trust)
+            }
+            Err(_) => {
+                tracing::warn!(
+                    target = %target_device_id,
+                    %service_name,
+                    trust,
+                    "SDK 热点 WLAN 通道未接受出站指令"
+                );
+                false
+            }
+        }
+    }
+
+    /// 发起开启手机个人热点：优先走已认证 WLAN KCP 路由（附带交付凭据追踪），不可用或失败时自动回退 BLE GATT。
+    pub(in crate::runtime) fn send_xiaomi_hotspot_open(
+        self: &Arc<Self>,
+        target_device_id: &str,
+        auto_type: u8,
+        frequency_band: u8,
+    ) -> CommandResult<usize> {
+        let dev_id_upper = crate::continuity::netbus::peer::canonical_peer_key(target_device_id);
+        if dev_id_upper.is_empty() {
+            return Err(CommandError::new("invalid_device_id", "设备 ID 不能为空"));
+        }
+        self.cancel_hotspot_wifi_task(&dev_id_upper);
+
+        let peer = self.resolve_sdk_peer(&dev_id_upper);
+        let peer_key = peer
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| dev_id_upper.clone());
+        let kcp_route_available = peer.is_some_and(|id| {
+            self.engine
+                .snapshot()
+                .message_center_peers
+                .iter()
+                .any(|entry| entry.peer.short_id == id && entry.medium == MediumKind::Wlan)
+        });
+        let ble_route_available = self.admitted_ble_route_endpoint(&dev_id_upper).is_some()
+            && self.ble_central().is_some()
+            && self.engine.stop_token().is_some();
+
+        let (token, payload) = self.plugin_host.hotspot.begin_open(
+            &dev_id_upper,
+            &peer_key,
+            auto_type,
+            frequency_band,
+        );
+
+        if !kcp_route_available && !ble_route_available {
+            let msg = "设备当前离线，未找到可用的 WLAN 或蓝牙连接";
+            self.plugin_host.hotspot.mark_open_failed(&token, None, msg);
+            return Err(CommandError::new("hotspot_route_unavailable", msg));
+        }
+
+        if kcp_route_available
+            && self.try_queue_hotspot_wlan(&dev_id_upper, payload.clone(), 0x30, &token)
+        {
+            tracing::info!(%dev_id_upper, "已通过实时 WLAN KCP 路由入队开启手机个人热点请求");
+            return Ok(1);
+        }
+
+        if ble_route_available {
+            return self
+                .spawn_hotspot_ble(&dev_id_upper, true, payload, token)
+                .map(|_| 1)
+                .map_err(|err| CommandError::new("hotspot_ble_failed", err));
+        }
+
+        let msg = "WLAN 热点通道未能入队，且未找到可用的蓝牙连接";
+        self.plugin_host.hotspot.mark_open_failed(&token, None, msg);
+        Err(CommandError::new("hotspot_route_unavailable", msg))
+    }
+
+    /// 发起关闭手机个人热点：取消自动连网，优先唤醒在途 BLE 会话或通过 WLAN/BLE 发送关闭帧，并确保状态干净归位。
+    pub(in crate::runtime) fn send_xiaomi_hotspot_close(
+        self: &Arc<Self>,
+        target_device_id: &str,
+    ) -> CommandResult<usize> {
+        let dev_id_upper = crate::continuity::netbus::peer::canonical_peer_key(target_device_id);
+        if dev_id_upper.is_empty() {
+            return Err(CommandError::new("invalid_device_id", "设备 ID 不能为空"));
+        }
+        self.cancel_hotspot_wifi_task(&dev_id_upper);
+
+        let peer = self.resolve_sdk_peer(&dev_id_upper);
+        let peer_key = peer
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| dev_id_upper.clone());
+        let (token, payload, need_remote_close) =
+            self.plugin_host.hotspot.begin_close(&dev_id_upper, &peer_key);
+
+        let active_ble = self
+            .transport
+            .ble_hotspot_sessions
+            .lock()
+            .unwrap()
+            .get(&dev_id_upper)
+            .cloned();
+        if active_ble.is_some_and(|attempt| attempt.request_close(token.clone())) {
+            tracing::info!(%dev_id_upper, "已唤醒在途 BLE 热点会话发送关闭请求");
+            return Ok(1);
+        }
+
+        if !need_remote_close {
+            self.plugin_host.hotspot.mark_close_finished(&token);
+            return Ok(0);
+        }
+
+        let kcp_route_available = peer.is_some_and(|id| {
+            self.engine
+                .snapshot()
+                .message_center_peers
+                .iter()
+                .any(|entry| entry.peer.short_id == id && entry.medium == MediumKind::Wlan)
+        });
+        if kcp_route_available
+            && self.try_queue_hotspot_wlan(&dev_id_upper, payload.clone(), 0x30, &token)
+        {
+            tracing::info!(%dev_id_upper, "已通过实时 WLAN KCP 路由发送关闭手机个人热点请求");
+            return Ok(1);
+        }
+
+        let ble_route_available = self.admitted_ble_route_endpoint(&dev_id_upper).is_some()
+            && self.ble_central().is_some()
+            && self.engine.stop_token().is_some();
+        if ble_route_available && self.spawn_hotspot_ble(&dev_id_upper, false, payload, token.clone()).is_ok() {
+            return Ok(1);
+        }
+
+        // 无可用远端链路时直接收口本地状态，避免界面永久停留在 Closing。
+        self.plugin_host.hotspot.mark_close_finished(&token);
+        Ok(0)
+    }
+
+    /// 定期对账热点交付凭据、信任等级降级、BLE 回退以及收到 `OpenSuccess` 后的自动连网动作。
+    pub(in crate::runtime) fn reconcile_hotspot(self: &Arc<Self>) {
+        let (actions, changed) = self.plugin_host.hotspot.reconcile();
+        for action in actions {
+            match action {
+                HotspotAction::RetryWlan {
+                    token,
+                    target,
+                    peer: _,
+                    payload,
+                    trust,
+                } => {
+                    tracing::info!(%target, trust, "WLAN 热点路由信任等级降级重试");
+                    if !self.try_queue_hotspot_wlan(&target, payload.clone(), trust, &token) {
+                        if let Err(err) = self.spawn_hotspot_ble(&target, true, payload, token.clone()) {
+                            let (status, detail) =
+                                self.plugin_host.hotspot.last_route_failure(&token);
+                            let message = if status.is_some() {
+                                format_route_failure_message(status, detail.as_deref())
+                            } else {
+                                err
+                            };
+                            self.plugin_host
+                                .hotspot
+                                .mark_open_failed(&token, status, message);
+                        }
+                    }
+                }
+                HotspotAction::FallbackBle {
+                    token,
+                    target,
+                    open,
+                    payload,
+                } => {
+                    tracing::info!(%target, open, "WLAN 热点未投递或被拒绝，自动回退 BLE GATT");
+                    if let Err(err) = self.spawn_hotspot_ble(&target, open, payload, token.clone()) {
+                        if open {
+                            let (status, detail) =
+                                self.plugin_host.hotspot.last_route_failure(&token);
+                            let message = if status.is_some() {
+                                format_route_failure_message(status, detail.as_deref())
+                            } else {
+                                err
+                            };
+                            self.plugin_host
+                                .hotspot
+                                .mark_open_failed(&token, status, message);
+                        } else {
+                            self.plugin_host.hotspot.mark_close_finished(&token);
+                        }
+                    }
+                }
+                HotspotAction::AutoConnectWifi {
+                    target,
+                    token_id,
+                    ssid,
+                    password,
+                    encrypt_type,
+                } => {
+                    self.spawn_hotspot_wifi_connect(
+                        target,
+                        token_id,
+                        ssid,
+                        password,
+                        encrypt_type,
+                    );
+                }
+            }
+        }
+        if changed {
+            self.changes.notify(Domain::Hotspot);
+        }
+    }
+
+    fn spawn_hotspot_ble(
+        self: &Arc<Self>,
+        target_device_id: &str,
+        is_open: bool,
+        payload: Vec<u8>,
+        token: HotspotToken,
+    ) -> Result<(), String> {
+        let dev_id_upper = crate::continuity::netbus::peer::canonical_peer_key(target_device_id);
+        if !self.plugin_host.hotspot.is_operation_current(&token) {
+            return Ok(());
+        }
+        let ble_endpoint = self.admitted_ble_route_endpoint(&dev_id_upper);
+        let adapter = self.ble_central();
+        let stop = self.engine.stop_token();
+        let (Some(endpoint), Some(adapter), Some(stop)) = (ble_endpoint, adapter, stop) else {
+            return Err("未找到可用的蓝牙连接，无法通过蓝牙发送热点指令".to_owned());
+        };
+        self.plugin_host.hotspot.mark_ble_attempt(&token);
+
+        let runtime = Arc::clone(self);
+        let account_generation = self.account_session_generation();
+        let attempt = Arc::new(BleHotspotAttempt::new(
+            self.plugin_host.hotspot.clone(),
+            token.clone(),
+            is_open,
+        ));
+        if is_open {
+            self.transport
+                .ble_hotspot_sessions
+                .lock()
+                .unwrap()
+                .insert(dev_id_upper.clone(), attempt.clone());
+        }
+        let worker_attempt = attempt.clone();
+        let thread_dev_id = dev_id_upper.clone();
+        let initial_service = self
+            .plugin_host
+            .hotspot
+            .resolve_peer_service(&token.peer, &dev_id_upper);
+        let spawned = std::thread::Builder::new()
+            .name("xiaomi-ble-hotspot".into())
+            .spawn(move || {
+                let dev_id_upper = thread_dev_id;
+                let _session_guard = is_open.then(|| BleHotspotSessionGuard {
+                    runtime: Arc::clone(&runtime),
+                    device_id_upper: dev_id_upper.clone(),
+                    attempt: worker_attempt.clone(),
+                });
+                tracing::info!(
+                    %endpoint,
+                    %dev_id_upper,
+                    is_open,
+                    service = %initial_service,
+                    "启动 BLE GATT 手机热点控制任务"
+                );
+                let data_dir = runtime.config.data_dir.clone();
+                let peer_did = runtime.current_credential().and_then(|account| {
+                    super::devices::peer_did_for_short_id_in_account(
+                        &data_dir,
+                        &dev_id_upper,
+                        &account.user_id,
+                    )
+                });
+                let BleBusinessCredentials {
+                    d2d_keys,
+                    peer_key_index,
+                    identity,
+                    local_cred,
+                    local_device_info,
+                } = runtime.prepare_ble_credentials(Some(&dev_id_upper), peer_did.as_deref());
+                let persist_identity = identity.clone();
+                let dev_name = runtime.device_name();
+                let route_runtime = Arc::clone(&runtime);
+                let route_id = dev_id_upper.clone();
+                let transport_attempt = worker_attempt.clone();
+                let route_stop = stop.clone();
+                let endpoint_for_cmd = endpoint.clone();
+                let res = crate::host::async_rt::block_on(async move {
+                    let can_connect = || {
+                        !route_stop.is_stopped()
+                            && transport_attempt.may_connect()
+                            && route_runtime.account_session_generation() == account_generation
+                            && route_runtime.is_ble_endpoint_admitted(&route_id, &endpoint_for_cmd)
+                    };
+                    crate::services::hotspot::ble_gatt::HotspotGattSession::send_hotspot_command(
+                        adapter,
+                        endpoint_for_cmd.clone(),
+                        route_runtime.local_ble_short_id(),
+                        &dev_name,
+                        initial_service,
+                        payload,
+                        is_open,
+                        transport_attempt.clone(),
+                        d2d_keys,
+                        peer_key_index,
+                        local_cred,
+                        identity,
+                        local_device_info,
+                        &can_connect,
+                        &route_runtime.p2p_policy,
+                    )
+                    .await
+                });
+                if stop.is_stopped() || runtime.account_session_generation() != account_generation {
+                    return;
+                }
+                worker_attempt.finish(res.as_ref().err().map(|e| e.to_string()));
+                match res {
+                    Ok(learned_auth) => {
+                        tracing::info!(%endpoint, %dev_id_upper, is_open, "BLE GATT 手机热点任务完成");
+                        if let (Some(learned), Some(id)) =
+                            (learned_auth.as_ref(), persist_identity.as_ref())
+                        {
+                            if let Err(error) = IdentityStores::load_for_generation(
+                                BootstrapPaths::for_data_dir(&data_dir),
+                                id,
+                                stop.clone(),
+                            )
+                            .and_then(|mut stores| {
+                                stores.record_device_auth(
+                                    id,
+                                    &learned.verified_peer,
+                                    learned.local_key_index,
+                                    learned.peer_key_index,
+                                    learned.session_key,
+                                )
+                            }) {
+                                tracing::warn!(%error, %dev_id_upper, "持久化 BLE 热点冷设备信任与 D2D 密钥失败");
+                            }
+                        }
+                        let _ = stop.with_running(|| {
+                            anyhow::ensure!(
+                                runtime.account_session_generation() == account_generation,
+                                "热点任务所属账号代次已撤销"
+                            );
+                            runtime
+                                .transport
+                                .ble_authenticated_devices
+                                .lock()
+                                .unwrap()
+                                .insert(dev_id_upper.clone());
+                            if let Some(learned) = learned_auth {
+                                runtime
+                                    .transport
+                                    .ble_learned_d2d
+                                    .lock()
+                                    .unwrap()
+                                    .insert(dev_id_upper, (learned.session_key, learned.peer_key_index));
+                            }
+                            Ok(())
+                        });
+                        // 若本次收到 OpenSuccess，立即触发一次对账以便无需等待 100ms 轮询就开始自动连网。
+                        runtime.reconcile_hotspot();
+                    }
+                    Err(err) => {
+                        tracing::warn!(%endpoint, %dev_id_upper, ?err, "BLE GATT 手机热点任务失败");
+                    }
+                }
+            });
+        if let Err(err) = spawned {
+            let mut sessions = self.transport.ble_hotspot_sessions.lock().unwrap();
+            if sessions
+                .get(&dev_id_upper)
+                .is_some_and(|current| Arc::ptr_eq(current, &attempt))
+            {
+                sessions.remove(&dev_id_upper);
+            }
+            return Err(format!("无法启动蓝牙热点后台任务：{err}"));
+        }
+        Ok(())
+    }
+
+    /// 手动触发连接指定设备当前已开启的手机个人热点 Wi-Fi。
+    pub(crate) fn connect_hotspot_wifi(self: &Arc<Self>, device_id: &str) -> CommandResult<()> {
+        let Some((target, token_id, ssid, password, encrypt_type)) = self
+            .plugin_host
+            .hotspot
+            .current_active_wifi_target(device_id)
+        else {
+            let phase = self
+                .plugin_host
+                .hotspot
+                .device_state(device_id)
+                .map(|s| s.phase);
+            if phase != Some(HotspotPhase::Active) {
+                return Err(CommandError::new(
+                    "hotspot_not_active",
+                    "手机个人热点尚未开启，无法连接 Wi-Fi",
+                ));
+            }
+            return Err(CommandError::new(
+                "hotspot_missing_ssid",
+                "手机热点尚未返回可用 SSID",
+            ));
+        };
+        self.spawn_hotspot_wifi_connect(target, token_id, ssid, password, encrypt_type);
+        Ok(())
+    }
+
+    fn spawn_hotspot_wifi_connect(
+        self: &Arc<Self>,
+        target_device_id: String,
+        token_id: u64,
+        ssid: String,
+        password: String,
+        encrypt_type: Option<u8>,
+    ) {
+        let dev_id_upper = crate::continuity::netbus::peer::canonical_peer_key(&target_device_id);
+        if !self
+            .plugin_host
+            .hotspot
+            .mark_wifi_connecting(&dev_id_upper, token_id)
+        {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Some(previous) = self
+            .transport
+            .hotspot_wifi_tasks
+            .lock()
+            .unwrap()
+            .insert(dev_id_upper.clone(), cancel.clone())
+        {
+            previous.store(true, Ordering::Release);
+        }
+        let runtime = Arc::clone(self);
+        let account_generation = self.account_session_generation();
+        let stop = self.engine.stop_token();
+        let security = WifiSecurity::from_hotspot_encrypt_type(encrypt_type, &password);
+        let request = WifiJoinRequest::new(ssid.clone(), password, security);
+        let worker_cancel = cancel.clone();
+        let worker_dev_id = dev_id_upper.clone();
+        let spawned = std::thread::Builder::new()
+            .name("xiaomi-hotspot-wifi".into())
+            .spawn(move || {
+                let _guard = HotspotWifiTaskGuard {
+                    runtime: Arc::clone(&runtime),
+                    device_id_upper: worker_dev_id.clone(),
+                    cancel: worker_cancel.clone(),
+                };
+                let is_cancelled = || {
+                    worker_cancel.load(Ordering::Acquire)
+                        || runtime.is_closed()
+                        || stop.as_ref().is_some_and(|s| s.is_stopped())
+                        || runtime.account_session_generation() != account_generation
+                        || !runtime
+                            .plugin_host
+                            .hotspot
+                            .is_wifi_connect_still_valid(&worker_dev_id, token_id)
+                };
+                tracing::info!(dev_id_upper = %worker_dev_id, ssid = %request.ssid, "开始自动连接手机个人热点 Wi-Fi");
+                let result = crate::platform::net_interfaces::connect_wifi_network(
+                    &request,
+                    &is_cancelled,
+                );
+                if is_cancelled() {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        tracing::info!(dev_id_upper = %worker_dev_id, ssid = %request.ssid, "自动连接手机个人热点 Wi-Fi 成功");
+                        runtime
+                            .plugin_host
+                            .hotspot
+                            .mark_wifi_connected(&worker_dev_id, token_id, &request.ssid);
+                    }
+                    Err(err) => {
+                        tracing::warn!(dev_id_upper = %worker_dev_id, ssid = %request.ssid, %err, "自动连接手机个人热点 Wi-Fi 失败");
+                        runtime
+                            .plugin_host
+                            .hotspot
+                            .mark_wifi_failed(&worker_dev_id, token_id, err.to_string());
+                    }
+                }
+            });
+        if let Err(err) = spawned {
+            let mut tasks = self.transport.hotspot_wifi_tasks.lock().unwrap();
+            if tasks
+                .get(&dev_id_upper)
+                .is_some_and(|current| Arc::ptr_eq(current, &cancel))
+            {
+                tasks.remove(&dev_id_upper);
+            }
+            drop(tasks);
+            self.plugin_host.hotspot.mark_wifi_failed(
+                &dev_id_upper,
+                token_id,
+                format!("无法启动自动连网线程：{err}"),
+            );
+        }
+    }
+}

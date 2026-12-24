@@ -102,7 +102,7 @@ pub(crate) fn select_mishare_target<'a>(devices: &'a [crate::continuity::discove
 }
 
 pub(crate) fn default_automatic_device(devices: &[crate::continuity::discovery::mdns::DiscoveredXiaomiDevice]) -> Option<&crate::continuity::discovery::mdns::DiscoveredXiaomiDevice> {
-    let eligible = || devices.iter().filter(|device| device.supports_automatic_session());
+    let eligible = || devices.iter().filter(|device| device.device_kind().is_xiaomi_mobile());
     eligible().find(|device| !device.ip_addresses.is_empty() && device.kcp_port.is_some())
         .or_else(|| eligible().find(|device| device.sync_capable || device.has_ble() || device.has_wlan()))
 }

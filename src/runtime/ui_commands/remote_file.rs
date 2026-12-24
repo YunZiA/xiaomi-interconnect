@@ -10,7 +10,11 @@ use std::{
 
 impl Runtime {
     pub(crate) fn remote_file_status(self: &Arc<Self>) -> Vec<RemoteDeviceFileState> {
-        let mut eligible = self.automatic_discovered_devices();
+        let mut eligible: Vec<_> = self
+            .current_visible_discovered_devices()
+            .into_iter()
+            .filter(|device| device.capabilities().remote_files)
+            .collect();
         // 远程文件控制与数据通道均使用 SDK 认证身份分桶，而不是发现别名。
         for device in &mut eligible {
             if let Some(id) = self.resolve_sdk_peer(&device.device_id) {
@@ -59,7 +63,7 @@ impl Runtime {
         devices
     }
 
-    /// 仅注册当前可见账号设备；返回 SDK 身份与自动建立会话的资格。
+    /// 仅注册支持远程文件管理的当前可见账号设备；返回 SDK 身份与自动建立会话的资格。
     fn register_visible_remote_file_target(
         self: &Arc<Self>,
         device_id: &str,
@@ -67,10 +71,21 @@ impl Runtime {
     ) -> CommandResult<(String, bool)> {
         let visible = self.current_visible_discovered_devices();
         let target = if device_id.trim().is_empty() || device_id == "default" {
-            crate::runtime::sync::default_automatic_device(&visible)
+            let eligible: Vec<_> = visible
+                .iter()
+                .filter(|device| device.capabilities().remote_files)
+                .cloned()
+                .collect();
+            crate::runtime::sync::default_automatic_device(&eligible).cloned()
         } else {
             match crate::runtime::sync::resolve_visible_device(&visible, device_id) {
-                Ok(device) => device,
+                Ok(Some(device)) if !device.capabilities().remote_files => {
+                    return Err(CommandError::new(
+                        "device_not_supported",
+                        "该设备不支持远程文件管理",
+                    ));
+                }
+                Ok(device) => device.cloned(),
                 Err(error) => return Err(CommandError::new("ambiguous_device", error.to_string())),
             }
         };

@@ -141,14 +141,19 @@ fn render_scrollbar_track(id: &'static str, handle: ScrollTarget) -> Stateful<Di
         )
 }
 
-/// 自适应高度列布局的垂直滚动视口，右侧附带自绘滚动条滑块。
-pub fn scroll_view(id: &'static str, inner: Div) -> Stateful<Div> {
-    let handle = SCROLL_HANDLES.with(|map| {
+/// 让内部编辑器在光标越出可视区域时定位到同一滚动视口。
+pub(crate) fn scroll_view_handle(id: &'static str) -> ScrollHandle {
+    SCROLL_HANDLES.with(|map| {
         map.borrow_mut()
             .entry(id)
             .or_insert_with(ScrollHandle::new)
             .clone()
-    });
+    })
+}
+
+/// 自适应高度列布局的垂直滚动视口，右侧附带自绘滚动条滑块。
+pub fn scroll_view(id: &'static str, inner: Div) -> Stateful<Div> {
+    let handle = scroll_view_handle(id);
 
     div()
         .id((id, 1usize))
@@ -174,6 +179,16 @@ pub fn virtual_scroll_list<R>(
 where
     R: IntoElement,
 {
+    let (list, track) = virtual_scroll_list_parts(id, item_count, render_range);
+    list.child(track)
+}
+
+/// 需要单独定位或按悬停状态显示滚动条时，将返回的滑轨挂回同一个列表容器。
+pub(crate) fn virtual_scroll_list_parts<R: IntoElement>(
+    id: &'static str,
+    item_count: usize,
+    render_range: impl 'static + Fn(Range<usize>, &mut Window, &mut App) -> Vec<R>,
+) -> (Stateful<Div>, Stateful<Div>) {
     let uhandle = UNIFORM_SCROLL_HANDLES.with(|map| {
         map.borrow_mut()
             .entry(id)
@@ -182,7 +197,7 @@ where
     });
     let base_handle = uhandle.0.borrow().base_handle.clone();
 
-    div()
+    let list = div()
         .id((id, 1usize))
         .relative()
         .size_full()
@@ -190,8 +205,8 @@ where
             uniform_list(id, item_count, render_range)
                 .size_full()
                 .track_scroll(&uhandle),
-        )
-        .child(render_scrollbar_track(id, ScrollTarget::View(base_handle)))
+        );
+    (list, render_scrollbar_track(id, ScrollTarget::View(base_handle)))
 }
 
 /// 页面持有测量结果。仅在数据或尺寸变化时重建高度估计，保留续页前的行内偏移。
@@ -229,6 +244,16 @@ impl MeasuredList {
         id: &'static str,
         render: impl FnMut(usize, &mut Window, &mut App) -> gpui::AnyElement + 'static,
     ) -> Stateful<Div> {
+        let (list, track) = self.render_parts(id, render);
+        list.child(track)
+    }
+
+    /// 内嵌视口自带滚动条时，调用方可按当前可见行决定是否挂载外层滑轨。
+    pub(crate) fn render_parts(
+        &self,
+        id: &'static str,
+        render: impl FnMut(usize, &mut Window, &mut App) -> gpui::AnyElement + 'static,
+    ) -> (Stateful<Div>, Stateful<Div>) {
         let state = self.state.clone();
         let previous_width = state.viewport_bounds().size.width;
         let estimate = self.estimate;
@@ -242,12 +267,13 @@ impl MeasuredList {
             },
             |_, _, _, _| {},
         );
-        div()
+        let list = div()
             .id(id)
             .relative()
             .size_full()
             .child(gpui::list(self.state.clone(), render).size_full())
-            .child(restore_estimates.absolute().size(px(0.0)))
-            .child(render_scrollbar_track(id, ScrollTarget::List(self.state.clone())))
+            .child(restore_estimates.absolute().size(px(0.0)));
+        let track = render_scrollbar_track(id, ScrollTarget::List(self.state.clone()));
+        (list, track)
     }
 }

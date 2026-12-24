@@ -52,6 +52,179 @@ pub enum LoginStepOutcome {
     },
 }
 
+/// 小米 Passport 登录流程的稳定错误分类。
+///
+/// 不携带账号、密码、Cookie、URL 或原始响应正文，避免敏感信息透传至界面层。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassportLoginError {
+    /// 账号不存在或账号密码不匹配（如 Passport `70016` / `20003` / `70002`）。
+    InvalidCredentials,
+    /// 服务端要求图形验证码（如 `87001` 或返回 `captchaUrl`）。
+    CaptchaRequired,
+    /// 尝试次数过多或触发频率限制（如 `70022` / `20024`）。
+    RateLimited,
+    /// 账号未配置可用的短信或邮箱二次验证通道。
+    NoVerifyChannel,
+    /// 二次验证码发送失败。
+    SendCodeFailed,
+    /// 二次验证码错误或已过期。
+    InvalidVerificationCode,
+    /// 无法建立到小米账号服务的网络连接。
+    NetworkUnavailable,
+    /// 请求小米账号服务超时。
+    Timeout,
+    /// 小米账号服务响应异常、非 2xx 或跳转异常。
+    ServiceUnavailable,
+    /// STS 授权令牌签发未完成。
+    StsFailed,
+    /// 获取扫码登录二维码失败。
+    QrCreateFailed,
+    /// 扫码登录二维码已过期失效。
+    QrExpired,
+    /// 用户在手机端取消了扫码登录。
+    QrCancelled,
+    /// 扫码登录后服务端要求安全验证，需改用密码登录。
+    QrVerificationRequired,
+}
+
+impl std::fmt::Display for PassportLoginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidCredentials => "账号或密码不正确，请检查后重试",
+            Self::CaptchaRequired => "登录触发图形验证码，请稍后重试或先在网页端确认",
+            Self::RateLimited => "尝试过于频繁，请稍后再试",
+            Self::NoVerifyChannel => "该账号未开启可用的短信或邮箱二次验证",
+            Self::SendCodeFailed => "验证码发送失败，请稍后重试",
+            Self::InvalidVerificationCode => "验证码错误或已过期，请核对后重试",
+            Self::NetworkUnavailable => "无法连接小米账号服务，请检查网络后重试",
+            Self::Timeout => "操作超时，请重试",
+            Self::ServiceUnavailable => "小米账号服务暂不可用，请稍后重试",
+            Self::StsFailed => "未能完成小米账号授权，请稍后重试",
+            Self::QrCreateFailed => "二维码获取失败，请检查网络后重试",
+            Self::QrExpired => "二维码已失效，请刷新后重试",
+            Self::QrCancelled => "已在手机端取消扫码登录，请重新扫码",
+            Self::QrVerificationRequired => "当前账号需完成安全验证，请使用密码登录",
+        })
+    }
+}
+
+impl std::error::Error for PassportLoginError {}
+
+/// 解析小米 Passport 接口响应：校验 2xx 状态码、剥离 `&&&START&&&` 前缀并反序列化 JSON。
+pub(super) fn parse_passport_json(status: u16, body: &str) -> Result<Value, PassportLoginError> {
+    if !(200..300).contains(&status) {
+        tracing::warn!(status, "小米账号服务返回非 2xx 状态");
+        return Err(PassportLoginError::ServiceUnavailable);
+    }
+    let trimmed = body.trim().strip_prefix("&&&START&&&").unwrap_or(body.trim());
+    serde_json::from_str(trimmed).map_err(|_| {
+        tracing::warn!("解析小米账号响应数据失败");
+        PassportLoginError::ServiceUnavailable
+    })
+}
+
+/// 从 Passport JSON 中提取规范化的 `code` 字符串，兼容整型与字符串格式。
+pub(super) fn json_code_string(json: &Value) -> Option<String> {
+    json.get("code")
+        .and_then(|v| {
+            v.as_i64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_str().map(|s| s.trim().to_owned()))
+        })
+        .filter(|s| !s.is_empty())
+}
+
+/// 判断 Passport JSON 中指定键是否为非空且非 `"null"` 的 URL 字符串。
+pub(super) fn has_non_empty_url(json: &Value, key: &str) -> bool {
+    json.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
+}
+
+/// 从响应头的 `Set-Cookie` 中吸收 Cookie；值为空或 `EXPIRED` 时移除对应键。
+pub(super) fn absorb_set_cookies(headers: &HeaderMap, jar: &mut BTreeMap<String, String>) {
+    for value in headers.get_all(SET_COOKIE) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        let pair = raw.split(';').next().unwrap_or("").trim();
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        let k = k.trim();
+        let v = v.trim();
+        if k.is_empty() {
+            continue;
+        }
+        if v.is_empty() || v == "EXPIRED" {
+            jar.remove(k);
+        } else {
+            jar.insert(k.to_owned(), v.to_owned());
+        }
+    }
+}
+
+/// 将 Cookie 映射格式化为 HTTP `Cookie` 请求头值。
+pub(super) fn format_cookie_header(jar: &BTreeMap<String, String>) -> String {
+    jar.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn classify_service_login_failure(json: &Value) -> PassportLoginError {
+    let code = json_code_string(json);
+    let has_captcha = has_non_empty_url(json, "captchaUrl");
+    match code.as_deref() {
+        Some("87001") => PassportLoginError::CaptchaRequired,
+        Some("70016" | "20003" | "70002") => PassportLoginError::InvalidCredentials,
+        Some("70022" | "20024") => PassportLoginError::RateLimited,
+        _ if has_captcha => PassportLoginError::CaptchaRequired,
+        Some(other) if other != "0" => {
+            tracing::warn!(code = other, "小米 Passport 登录返回未单独分类的错误码");
+            PassportLoginError::InvalidCredentials
+        }
+        _ => PassportLoginError::InvalidCredentials,
+    }
+}
+
+fn classify_send_code_response(json: &Value) -> Result<LoginStepOutcome, PassportLoginError> {
+    let code = json_code_string(json).unwrap_or_default();
+    let wt = json
+        .get("data")
+        .and_then(|d| d.get("wt"))
+        .and_then(Value::as_u64)
+        .map(|n| n as u32);
+    if code == "0" {
+        Ok(LoginStepOutcome::CodeSent {
+            cooldown_secs: wt.unwrap_or(60).clamp(30, 240),
+            rate_limited: false,
+        })
+    } else if code == "20024" || code == "70022" {
+        Ok(LoginStepOutcome::CodeSent {
+            cooldown_secs: wt.unwrap_or(60).clamp(5, 240),
+            rate_limited: true,
+        })
+    } else {
+        tracing::warn!(code = %code, "小米账号发送二次验证码失败");
+        Err(PassportLoginError::SendCodeFailed)
+    }
+}
+
+fn check_verify_code_response(json: &Value) -> Result<(), PassportLoginError> {
+    let code = json_code_string(json).unwrap_or_default();
+    if code == "0" {
+        Ok(())
+    } else if code == "20024" || code == "70022" {
+        tracing::warn!(code = %code, "小米账号二次验证码校验触发频率限制");
+        Err(PassportLoginError::RateLimited)
+    } else {
+        tracing::warn!(code = %code, "小米账号二次验证码校验失败");
+        Err(PassportLoginError::InvalidVerificationCode)
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct PassportLoginSession {
     cookies: BTreeMap<String, String>,
@@ -70,33 +243,11 @@ impl PassportLoginSession {
     }
 
     fn retain_cookies(&mut self, headers: &HeaderMap) {
-        for value in headers.get_all(SET_COOKIE) {
-            let Ok(raw) = value.to_str() else {
-                continue;
-            };
-            let pair = raw.split(';').next().unwrap_or("").trim();
-            let Some((k, v)) = pair.split_once('=') else {
-                continue;
-            };
-            let k = k.trim();
-            let v = v.trim();
-            if k.is_empty() {
-                continue;
-            }
-            if v.is_empty() || v == "EXPIRED" {
-                self.cookies.remove(k);
-            } else {
-                self.cookies.insert(k.to_owned(), v.to_owned());
-            }
-        }
+        absorb_set_cookies(headers, &mut self.cookies);
     }
 
     fn cookie_header(&self) -> String {
-        self.cookies
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("; ")
+        format_cookie_header(&self.cookies)
     }
 
     async fn send_request(
@@ -105,13 +256,14 @@ impl PassportLoginSession {
         mut is_post: bool,
         mut url: reqwest::Url,
         mut form: Option<Vec<(String, String)>>,
-    ) -> anyhow::Result<(u16, String)> {
+    ) -> Result<(u16, String), PassportLoginError> {
         for _ in 0..=5 {
             let host = url.host_str().unwrap_or("");
             if url.scheme() != "https"
                 || (host != "account.xiaomi.com" && host != "sts-idm.api.io.mi.com")
             {
-                bail!("账号服务返回了不受信任的验证地址");
+                tracing::warn!("账号服务返回了不受信任的验证地址");
+                return Err(PassportLoginError::ServiceUnavailable);
             }
             let mut req = if is_post {
                 client.post(url.clone())
@@ -127,7 +279,18 @@ impl PassportLoginSession {
                     req = req.form(f);
                 }
             }
-            let resp = req.send().await.context("连接小米账号服务失败")?;
+            let resp = req.send().await.map_err(|error| {
+                if error.is_timeout() {
+                    PassportLoginError::Timeout
+                } else {
+                    tracing::warn!(
+                        is_connect = error.is_connect(),
+                        status = ?error.status().map(|s| s.as_u16()),
+                        "连接小米账号服务失败"
+                    );
+                    PassportLoginError::NetworkUnavailable
+                }
+            })?;
             let status = resp.status();
             self.retain_cookies(resp.headers());
             let loc = resp
@@ -138,7 +301,10 @@ impl PassportLoginSession {
             let body = resp.text().await.unwrap_or_default();
             if status.is_redirection() {
                 if let Some(loc_str) = loc.filter(|s| !s.is_empty()) {
-                    url = url.join(&loc_str).context("解析跳转地址失败")?;
+                    url = url.join(&loc_str).map_err(|_| {
+                        tracing::warn!("解析小米账号验证跳转地址失败");
+                        PassportLoginError::ServiceUnavailable
+                    })?;
                     if status.as_u16() == 303
                         || ((status.as_u16() == 301 || status.as_u16() == 302) && is_post)
                     {
@@ -150,44 +316,51 @@ impl PassportLoginSession {
             }
             return Ok((status.as_u16(), body));
         }
-        bail!("账号验证跳转次数过多，请重试")
+        tracing::warn!("账号验证跳转次数过多");
+        Err(PassportLoginError::ServiceUnavailable)
     }
 
-    fn parse_passport_json(status: u16, body: &str) -> anyhow::Result<Value> {
-        if !(200..300).contains(&status) {
-            bail!("账号服务暂不可用 (HTTP {status})");
-        }
-        let trimmed = body.trim().strip_prefix("&&&START&&&").unwrap_or(body.trim());
-        serde_json::from_str(trimmed).context("解析小米账号响应数据失败")
+    fn parse_passport_json(status: u16, body: &str) -> Result<Value, PassportLoginError> {
+        parse_passport_json(status, body)
     }
 
     pub fn login_blocking(
         &mut self,
         account: &str,
         password: &str,
-    ) -> anyhow::Result<LoginStepOutcome> {
+    ) -> Result<LoginStepOutcome, PassportLoginError> {
         crate::host::async_rt::block_on_borrowed(self.login_async(account, password))
     }
 
-    pub fn send_code_blocking(&mut self) -> anyhow::Result<LoginStepOutcome> {
+    pub fn send_code_blocking(&mut self) -> Result<LoginStepOutcome, PassportLoginError> {
         crate::host::async_rt::block_on_borrowed(self.send_code_async())
     }
 
-    pub fn verify_code_blocking(&mut self, code: &str) -> anyhow::Result<LoginStepOutcome> {
+    pub fn verify_code_blocking(
+        &mut self,
+        code: &str,
+    ) -> Result<LoginStepOutcome, PassportLoginError> {
         crate::host::async_rt::block_on_borrowed(self.verify_code_async(code))
     }
 
-    async fn build_client() -> anyhow::Result<reqwest::Client> {
+    async fn build_client() -> Result<reqwest::Client, PassportLoginError> {
         crate::tls::client_builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .build()
-            .context("创建 HTTP 客户端失败")
+            .map_err(|_| {
+                tracing::warn!("创建小米账号 HTTP 客户端失败");
+                PassportLoginError::NetworkUnavailable
+            })
     }
 
-    async fn password_login_exchange(&mut self, client: &reqwest::Client) -> anyhow::Result<Value> {
-        let url = reqwest::Url::parse("https://account.xiaomi.com/pass/serviceLoginAuth2")?;
+    async fn password_login_exchange(
+        &mut self,
+        client: &reqwest::Client,
+    ) -> Result<Value, PassportLoginError> {
+        let url = reqwest::Url::parse("https://account.xiaomi.com/pass/serviceLoginAuth2")
+            .map_err(|_| PassportLoginError::ServiceUnavailable)?;
         let form = vec![
             ("sid".to_owned(), "miconnect".to_owned()),
             ("hash".to_owned(), self.password_hash.clone()),
@@ -203,7 +376,7 @@ impl PassportLoginSession {
         &mut self,
         account: &str,
         password: &str,
-    ) -> anyhow::Result<LoginStepOutcome> {
+    ) -> Result<LoginStepOutcome, PassportLoginError> {
         self.cookies.clear();
         self.context.clear();
         self.account = account.trim().to_owned();
@@ -212,12 +385,16 @@ impl PassportLoginSession {
         let client = Self::build_client().await?;
         let json = self.password_login_exchange(&client).await?;
 
-        if let Some(notify) = json
-            .get("notificationUrl")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty() && *s != "null")
-        {
-            let notify_url = reqwest::Url::parse(notify).context("解析安全验证地址失败")?;
+        if has_non_empty_url(&json, "notificationUrl") {
+            let notify = json
+                .get("notificationUrl")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            let notify_url = reqwest::Url::parse(notify).map_err(|_| {
+                tracing::warn!("解析安全验证地址失败");
+                PassportLoginError::ServiceUnavailable
+            })?;
             for (k, v) in notify_url.query_pairs() {
                 if k == "context" {
                     self.context = v.into_owned();
@@ -225,9 +402,11 @@ impl PassportLoginSession {
             }
             let (status, _) = self.send_request(&client, false, notify_url, None).await?;
             if !(200..300).contains(&status) {
-                bail!("无法启动安全验证，请重试");
+                tracing::warn!(status, "启动小米账号安全验证返回非 2xx 状态");
+                return Err(PassportLoginError::ServiceUnavailable);
             }
-            let mut list_url = reqwest::Url::parse("https://account.xiaomi.com/identity/list")?;
+            let mut list_url = reqwest::Url::parse("https://account.xiaomi.com/identity/list")
+                .map_err(|_| PassportLoginError::ServiceUnavailable)?;
             {
                 let mut qp = list_url.query_pairs_mut();
                 qp.append_pair("sid", "miconnect");
@@ -262,7 +441,7 @@ impl PassportLoginSession {
             } else if has_email {
                 VerifyChannel::Email
             } else {
-                bail!("该账号未开启可用的短信或邮箱二次验证");
+                return Err(PassportLoginError::NoVerifyChannel);
             };
             self.channel = Some(ch);
             return self.send_code_with_client(&client).await;
@@ -271,7 +450,7 @@ impl PassportLoginSession {
         self.complete_sts(&client, &json).await
     }
 
-    async fn send_code_async(&mut self) -> anyhow::Result<LoginStepOutcome> {
+    async fn send_code_async(&mut self) -> Result<LoginStepOutcome, PassportLoginError> {
         let client = Self::build_client().await?;
         self.send_code_with_client(&client).await
     }
@@ -279,7 +458,7 @@ impl PassportLoginSession {
     async fn send_code_with_client(
         &mut self,
         client: &reqwest::Client,
-    ) -> anyhow::Result<LoginStepOutcome> {
+    ) -> Result<LoginStepOutcome, PassportLoginError> {
         let ch = self.channel.unwrap_or(VerifyChannel::Sms);
         let init_endpoint = match ch {
             VerifyChannel::Sms => "verifyPhone",
@@ -304,7 +483,8 @@ impl PassportLoginSession {
             VerifyChannel::Email => "sendEmailTicket",
         };
         let mut url =
-            reqwest::Url::parse(&format!("https://account.xiaomi.com/identity/auth/{endpoint}"))?;
+            reqwest::Url::parse(&format!("https://account.xiaomi.com/identity/auth/{endpoint}"))
+                .map_err(|_| PassportLoginError::ServiceUnavailable)?;
         let dc = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis().to_string())
@@ -329,37 +509,13 @@ impl PassportLoginSession {
         }
         let (status, body) = self.send_request(client, true, url, Some(form)).await?;
         let json = Self::parse_passport_json(status, &body)?;
-        let code = json
-            .get("code")
-            .and_then(|v| v.as_i64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_owned)))
-            .unwrap_or_default();
-        let wt = json
-            .get("data")
-            .and_then(|d| d.get("wt"))
-            .and_then(Value::as_u64)
-            .map(|n| n as u32);
-        if code == "0" {
-            Ok(LoginStepOutcome::CodeSent {
-                cooldown_secs: wt.unwrap_or(60).clamp(30, 240),
-                rate_limited: false,
-            })
-        } else if code == "20024" || code == "70022" {
-            Ok(LoginStepOutcome::CodeSent {
-                cooldown_secs: wt.unwrap_or(60).clamp(5, 240),
-                rate_limited: true,
-            })
-        } else {
-            let desc = json
-                .get("description")
-                .or_else(|| json.get("desc"))
-                .or_else(|| json.get("reason"))
-                .and_then(Value::as_str)
-                .unwrap_or("请稍后重试");
-            bail!("验证码发送失败 ({desc}, code {code})")
-        }
+        classify_send_code_response(&json)
     }
 
-    async fn verify_code_async(&mut self, ticket: &str) -> anyhow::Result<LoginStepOutcome> {
+    async fn verify_code_async(
+        &mut self,
+        ticket: &str,
+    ) -> Result<LoginStepOutcome, PassportLoginError> {
         let ch = self.channel.unwrap_or(VerifyChannel::Sms);
         let endpoint = match ch {
             VerifyChannel::Sms => "verifyPhone",
@@ -367,7 +523,8 @@ impl PassportLoginSession {
         };
         let client = Self::build_client().await?;
         let mut url =
-            reqwest::Url::parse(&format!("https://account.xiaomi.com/identity/auth/{endpoint}"))?;
+            reqwest::Url::parse(&format!("https://account.xiaomi.com/identity/auth/{endpoint}"))
+                .map_err(|_| PassportLoginError::ServiceUnavailable)?;
         let dc = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis().to_string())
@@ -394,19 +551,7 @@ impl PassportLoginSession {
         }
         let (status, body) = self.send_request(&client, true, url, Some(form)).await?;
         let json = Self::parse_passport_json(status, &body)?;
-        let code = json
-            .get("code")
-            .and_then(|v| v.as_i64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_owned)))
-            .unwrap_or_default();
-        if code != "0" {
-            let desc = json
-                .get("description")
-                .or_else(|| json.get("desc"))
-                .or_else(|| json.get("reason"))
-                .and_then(Value::as_str)
-                .unwrap_or("验证码错误或已过期");
-            bail!("{desc} (code {code})，请核对后重试");
-        }
+        check_verify_code_response(&json)?;
         if let Some(loc) = json
             .get("location")
             .and_then(Value::as_str)
@@ -436,7 +581,8 @@ impl PassportLoginSession {
         {
             let sl_url = reqwest::Url::parse(
                 "https://account.xiaomi.com/pass/serviceLogin?sid=miconnect&_json=true",
-            )?;
+            )
+            .map_err(|_| PassportLoginError::ServiceUnavailable)?;
             let (s, b) = self.send_request(&client, false, sl_url, None).await?;
             login = Self::parse_passport_json(s, &b)?;
         }
@@ -447,7 +593,7 @@ impl PassportLoginSession {
         &mut self,
         client: &reqwest::Client,
         json: &Value,
-    ) -> anyhow::Result<LoginStepOutcome> {
+    ) -> Result<LoginStepOutcome, PassportLoginError> {
         let ssecurity = json
             .get("ssecurity")
             .and_then(Value::as_str)
@@ -468,11 +614,19 @@ impl PassportLoginSession {
             .or_else(|| self.cookies.get("userId").cloned())
             .unwrap_or_default();
 
-        if ssecurity.is_empty() || nonce.is_empty() || location.is_empty() || user_id.is_empty() {
-            bail!("账号或密码不正确，请检查后重试");
+        if json_code_string(json).as_deref().is_some_and(|c| c != "0")
+            || ssecurity.is_empty()
+            || nonce.is_empty()
+            || location.is_empty()
+            || user_id.is_empty()
+        {
+            return Err(classify_service_login_failure(json));
         }
 
-        let mut sts_url = reqwest::Url::parse(&location).context("解析 STS 授权地址失败")?;
+        let mut sts_url = reqwest::Url::parse(&location).map_err(|_| {
+            tracing::warn!("解析小米账号 STS 授权地址失败");
+            PassportLoginError::StsFailed
+        })?;
         let sign = client_sign(&nonce, &ssecurity);
         {
             let mut qp = sts_url.query_pairs_mut();
@@ -496,7 +650,13 @@ impl PassportLoginSession {
             .unwrap_or_default();
 
         if !(200..300).contains(&status) || service_token.is_empty() || c_user_id.is_empty() {
-            bail!("未能完成小米账号 STS 令牌签发");
+            tracing::warn!(
+                status,
+                has_service_token = !service_token.is_empty(),
+                has_c_user_id = !c_user_id.is_empty(),
+                "未能完成小米账号 STS 令牌签发"
+            );
+            return Err(PassportLoginError::StsFailed);
         }
 
         self.cookies.clear();
@@ -532,7 +692,8 @@ fn cloud_tokens_cache_path(data_dir: &Path, user_id: &str) -> PathBuf {
 
 use crate::host::clock::unix_ms as now_ms;
 
-fn is_trusted_xiaomi_sts_host(host: &str) -> bool {
+/// 判断域名是否属于受信任的小米 STS 授权域名（精确匹配或子域名）。
+pub(super) fn is_trusted_xiaomi_sts_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
     ["xiaomi.com", "xiaomi.net", "mi.com", "miui.com"]
         .iter()
@@ -658,19 +819,7 @@ pub async fn exchange_pass_token_for_sid_async(
     if !initial_c_user_id.trim().is_empty() {
         cookies.insert("cUserId".to_owned(), initial_c_user_id.trim().to_owned());
     }
-    let absorb_headers = |headers: &HeaderMap, jar: &mut BTreeMap<String, String>| {
-        for val in headers.get_all(SET_COOKIE) {
-            let Ok(raw) = val.to_str() else { continue };
-            let pair = raw.split(';').next().unwrap_or("").trim();
-            let Some((k, v)) = pair.split_once('=') else { continue };
-            let k = k.trim();
-            let v = v.trim();
-            if !k.is_empty() && !v.is_empty() && v != "EXPIRED" {
-                jar.insert(k.to_owned(), v.to_owned());
-            }
-        }
-    };
-    absorb_headers(resp.headers(), &mut cookies);
+    absorb_set_cookies(resp.headers(), &mut cookies);
     let pragma = resp
         .headers()
         .get("extension-pragma")
@@ -734,17 +883,13 @@ pub async fn exchange_pass_token_for_sid_async(
         if sts_url.scheme() != "https" || !is_trusted_xiaomi_sts_host(host) {
             bail!("拒绝访问不受信任的 STS 域名: {host}");
         }
-        let cookie_hdr = cookies
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("; ");
+        let cookie_hdr = format_cookie_header(&cookies);
         let mut req = client.get(sts_url.clone()).header(USER_AGENT, PASSPORT_UA);
         if !cookie_hdr.is_empty() {
             req = req.header(COOKIE, cookie_hdr);
         }
         let sts_resp = req.send().await.context("请求小米云 STS 令牌失败")?;
-        absorb_headers(sts_resp.headers(), &mut cookies);
+        absorb_set_cookies(sts_resp.headers(), &mut cookies);
         let sts_status = sts_resp.status();
         if sts_status.is_redirection() {
             if hop == 5 {
@@ -795,4 +940,124 @@ pub async fn exchange_pass_token_for_sid_async(
     };
     guarded_cache_write(cache_gate, write)?;
     Ok(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn service_login_failure_distinguishes_invalid_credentials_captcha_and_rate_limit() {
+        assert_eq!(
+            classify_service_login_failure(&json!({
+                "code": 70016,
+                "result": "error",
+                "desc": "登录验证失败",
+                "captchaUrl": null
+            })),
+            PassportLoginError::InvalidCredentials
+        );
+        assert_eq!(
+            classify_service_login_failure(&json!({
+                "code": 70016,
+                "captchaUrl": "/pass/getCode?icodeType=login"
+            })),
+            PassportLoginError::InvalidCredentials
+        );
+        assert_eq!(
+            classify_service_login_failure(&json!({ "code": 20003, "result": "error" })),
+            PassportLoginError::InvalidCredentials
+        );
+        assert_eq!(
+            classify_service_login_failure(&json!({ "code": 70002 })),
+            PassportLoginError::InvalidCredentials
+        );
+        assert_eq!(
+            classify_service_login_failure(&json!({
+                "code": 87001,
+                "captchaUrl": "/pass/getCode?icodeType=login"
+            })),
+            PassportLoginError::CaptchaRequired
+        );
+        assert_eq!(
+            classify_service_login_failure(&json!({
+                "code": 0,
+                "captchaUrl": "/pass/getCode?icodeType=login"
+            })),
+            PassportLoginError::CaptchaRequired
+        );
+        assert_eq!(
+            classify_service_login_failure(&json!({ "code": 70022 })),
+            PassportLoginError::RateLimited
+        );
+        assert_eq!(
+            classify_service_login_failure(&json!({ "code": "20024" })),
+            PassportLoginError::RateLimited
+        );
+        assert_eq!(
+            classify_service_login_failure(&json!({})),
+            PassportLoginError::InvalidCredentials
+        );
+    }
+
+    #[test]
+    fn send_and_verify_code_responses_map_to_typed_outcomes() {
+        let sent = classify_send_code_response(&json!({ "code": 0, "data": { "wt": 45 } }))
+            .expect("send code ok");
+        assert!(matches!(
+            sent,
+            LoginStepOutcome::CodeSent {
+                cooldown_secs: 45,
+                rate_limited: false
+            }
+        ));
+
+        let limited = classify_send_code_response(&json!({ "code": 70022, "data": { "wt": 12 } }))
+            .expect("rate limited send code");
+        assert!(matches!(
+            limited,
+            LoginStepOutcome::CodeSent {
+                cooldown_secs: 12,
+                rate_limited: true
+            }
+        ));
+
+        assert_eq!(
+            classify_send_code_response(&json!({ "code": 70001, "desc": "internal" })).unwrap_err(),
+            PassportLoginError::SendCodeFailed
+        );
+
+        assert_eq!(check_verify_code_response(&json!({ "code": 0 })), Ok(()));
+        assert_eq!(
+            check_verify_code_response(&json!({ "code": 70022 })),
+            Err(PassportLoginError::RateLimited)
+        );
+        assert_eq!(
+            check_verify_code_response(&json!({ "code": 70016 })),
+            Err(PassportLoginError::InvalidVerificationCode)
+        );
+        assert_eq!(
+            check_verify_code_response(&json!({ "code": 87001 })),
+            Err(PassportLoginError::InvalidVerificationCode)
+        );
+    }
+
+    #[test]
+    fn parse_passport_json_strips_prefix_and_maps_http_and_syntax_errors() {
+        let parsed = PassportLoginSession::parse_passport_json(
+            200,
+            r#"&&&START&&&{"code":70016,"desc":"登录验证失败"}"#,
+        )
+        .expect("parse passport json");
+        assert_eq!(json_code_string(&parsed).as_deref(), Some("70016"));
+        assert_eq!(
+            PassportLoginSession::parse_passport_json(503, "Service Unavailable").unwrap_err(),
+            PassportLoginError::ServiceUnavailable
+        );
+        assert_eq!(
+            PassportLoginSession::parse_passport_json(200, "not-json").unwrap_err(),
+            PassportLoginError::ServiceUnavailable
+        );
+    }
 }

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use tokio::sync::watch;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Domain {
     Account,
     Device,

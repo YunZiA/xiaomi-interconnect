@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage};
-use tokio::sync::Semaphore;
+use tokio::sync::{oneshot, Semaphore};
 
 /// 地图底图图层模式。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -82,10 +82,10 @@ impl TileKey {
 const MAX_MEMORY_ENTRIES: usize = 2048;
 
 /// 并发下载上限，避免拖垮后台网络或触发服务端限流。
-const MAX_CONCURRENT_DOWNLOADS: usize = 6;
+pub(crate) const MAX_CONCURRENT_DOWNLOADS: usize = 6;
 
 /// 单张瓦片下载失败后的退避冷却时间，防止渲染刷新循环重复刷请求。
-const FAILED_TILE_COOLDOWN: Duration = Duration::from_secs(8);
+pub(crate) const FAILED_TILE_COOLDOWN: Duration = Duration::from_secs(8);
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static TILE_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -116,7 +116,14 @@ struct TileRequests {
     failed_until: HashMap<TileKey, Instant>,
 }
 
-/// 进程内共享瓦片缓存管理器（内存索引 + 磁盘持久化 + 下载去重）。
+/// 视口放弃瓦片时丢弃取消句柄。后台释放租约后关闭完成通道，取消不计入失败冷却。
+pub(crate) struct TileRequest {
+    pub(crate) cancel: oneshot::Sender<()>,
+    /// `true` 表示已落盘，`false` 表示加载失败。
+    pub(crate) result: oneshot::Receiver<bool>,
+}
+
+/// 每个地图实例持有一份路径索引和请求租约，磁盘缓存和下载并发限制跨实例共享。
 pub(crate) struct TileCache {
     root_dir: PathBuf,
     ready: Mutex<HashMap<TileKey, PathBuf>>,
@@ -124,20 +131,21 @@ pub(crate) struct TileCache {
 }
 
 impl TileCache {
-    /// 后台获取一张去重后的瓦片；UI 仅等待完成信号。
-    pub(crate) fn request(
-        self: &Arc<Self>,
-        key: TileKey,
-    ) -> Option<tokio::sync::oneshot::Receiver<bool>> {
+    /// 后台查盘并按需下载。若上次解码失败，跳过损坏的缓存，成功后再原子替换。
+    /// 已在加载或冷却中时返回 `None`。
+    pub(crate) fn request(self: &Arc<Self>, key: TileKey, reload: bool) -> Option<TileRequest> {
         if !self.begin_fetch(key) {
             return None;
         }
         let cache = Arc::clone(self);
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (tx, result) = oneshot::channel();
+        let (cancel, stop) = oneshot::channel();
         crate::host::async_rt::spawn(async move {
-            let _ = tx.send(cache.fetch_and_store(key).await.is_ok());
+            if let Some(ok) = cache.fetch_until_cancelled(key, reload, stop).await {
+                let _ = tx.send(ok);
+            }
         });
-        Some(rx)
+        Some(TileRequest { cancel, result })
     }
 
     /// 创建指向指定缓存根目录的瓦片缓存管理器。
@@ -156,26 +164,20 @@ impl TileCache {
             .join(format!("{}_{}.png", key.x, key.y))
     }
 
-    /// 同步查询瓦片是否已就绪（先查内存映射，再查磁盘有效文件）。
-    ///
-    /// 若命中本地缓存则返回可直接传给 GPUI `img(...)` 的文件路径。
+    /// 绘制路径只查内存。文件在索引建立后仍可能被清理，解码失败时由调用者请求重载。
     pub(crate) fn get_ready_path(&self, key: TileKey) -> Option<PathBuf> {
-        {
-            let guard = crate::host::lock_policy::reset_cache(&self.ready, "地图瓦片索引");
-            if let Some(path) = guard.get(&key) {
-                if path.is_file() {
-                    return Some(path.clone());
-                }
-            }
-        }
+        crate::host::lock_policy::reset_cache(&self.ready, "地图瓦片索引")
+            .get(&key)
+            .cloned()
+    }
 
-        let disk_path = self.tile_disk_path(key);
-        if is_non_empty_file(&disk_path) {
-            let mut guard = crate::host::lock_policy::reset_cache(&self.ready, "地图瓦片索引");
-            Self::insert_ready_locked(&mut guard, key, disk_path.clone());
-            return Some(disk_path);
+    /// 用户主动重试时仅解除可见失败瓦片的冷却，不影响正在运行的请求。
+    pub(crate) fn allow_retry(&self, keys: &HashSet<TileKey>) {
+        if let Ok(mut requests) =
+            crate::host::lock_policy::lock_required(&self.requests, "地图瓦片调度")
+        {
+            requests.failed_until.retain(|key, _| !keys.contains(key));
         }
-        None
     }
 
     /// 尝试登记后台加载任务。
@@ -215,14 +217,14 @@ impl TileCache {
             return;
         };
         guard.in_flight.remove(&key);
-        guard
-            .failed_until
-            .insert(key, Instant::now() + FAILED_TILE_COOLDOWN);
+        let now = Instant::now();
+        guard.failed_until.retain(|_, until| *until > now);
+        guard.failed_until.insert(key, now + FAILED_TILE_COOLDOWN);
     }
 
     fn insert_ready_locked(ready: &mut HashMap<TileKey, PathBuf>, key: TileKey, path: PathBuf) {
         if ready.len() >= MAX_MEMORY_ENTRIES && !ready.contains_key(&key) {
-            // 超出内存索引上限时按批量剔除一半旧键；磁盘文件保留，后续访问可立即回填。
+            // 批量剔除一半索引，磁盘文件保留，后续访问时由后台回填。
             let drop_keys: Vec<TileKey> = ready
                 .keys()
                 .take(MAX_MEMORY_ENTRIES / 2)
@@ -235,19 +237,41 @@ impl TileCache {
         ready.insert(key, path);
     }
 
-    /// 在后台 Tokio 运行时拉取并处理单张瓦片，完成后返回磁盘文件路径。
-    async fn fetch_and_store(self: Arc<Self>, key: TileKey) -> Result<PathBuf> {
-        let res = self.fetch_and_store_inner(key).await;
-        match &res {
-            Ok(path) => self.finish_fetch_success(key, path.clone()),
-            Err(_) => self.finish_fetch_failure(key),
+    /// 等待信号量和网络时均可取消，返回 `None` 表示已撤销本次加载。
+    async fn fetch_until_cancelled(
+        &self,
+        key: TileKey,
+        reload: bool,
+        stop: oneshot::Receiver<()>,
+    ) -> Option<bool> {
+        tokio::select! {
+            biased;
+            _ = stop => {
+                if let Ok(mut requests) =
+                    crate::host::lock_policy::lock_required(&self.requests, "地图瓦片调度")
+                {
+                    requests.in_flight.remove(&key);
+                }
+                None
+            }
+            result = self.fetch_and_store_inner(key, reload) => {
+                match result {
+                    Ok(path) => {
+                        self.finish_fetch_success(key, path);
+                        Some(true)
+                    }
+                    Err(_) => {
+                        self.finish_fetch_failure(key);
+                        Some(false)
+                    }
+                }
+            }
         }
-        res
     }
 
-    async fn fetch_and_store_inner(&self, key: TileKey) -> Result<PathBuf> {
+    async fn fetch_and_store_inner(&self, key: TileKey, reload: bool) -> Result<PathBuf> {
         let target_path = self.tile_disk_path(key);
-        if is_non_empty_file(&target_path) {
+        if !reload && is_non_empty_file(&target_path) {
             return Ok(target_path);
         }
 
@@ -256,7 +280,7 @@ impl TileCache {
             .await
             .context("瓦片下载信号量已关闭")?;
 
-        if is_non_empty_file(&target_path) {
+        if !reload && is_non_empty_file(&target_path) {
             return Ok(target_path);
         }
 
@@ -271,20 +295,29 @@ impl TileCache {
             TileVariant::RoadDark => {
                 let light_key = key.with_variant(TileVariant::RoadLight);
                 let light_path = self.tile_disk_path(light_key);
-                let light_bytes = if is_non_empty_file(&light_path) {
-                    fs::read(&light_path).context("读取已缓存浅色瓦片失败")?
-                } else {
-                    let bytes =
-                        download_tile_bytes(client, road_tile_url(key.z, key.x, key.y)).await?;
-                    validate_decodable_image(&bytes)?;
-                    let _ = write_file_atomic(&light_path, &bytes);
-                    self.insert_aux_ready(light_key, light_path);
-                    bytes
-                };
-                let dark_png =
-                    tokio::task::spawn_blocking(move || transform_road_to_dark(&light_bytes))
+                // 本地浅色图可能已损坏。直接尝试转换，失败后再下载，避免正常路径重复解码。
+                let source = light_path.clone();
+                let cached = tokio::task::spawn_blocking(move || {
+                    transform_road_to_dark(&fs::read(source)?)
+                })
+                .await
+                .context("深色瓦片转换任务中止")?;
+                let dark_png = match cached {
+                    Ok(png) => png,
+                    Err(_) => {
+                        let bytes =
+                            download_tile_bytes(client, road_tile_url(key.z, key.x, key.y)).await?;
+                        let (png, bytes) = tokio::task::spawn_blocking(move || {
+                            transform_road_to_dark(&bytes).map(|png| (png, bytes))
+                        })
                         .await
                         .context("深色瓦片转换任务中止")??;
+                        if write_file_atomic(&light_path, &bytes).is_ok() {
+                            self.insert_aux_ready(light_key, light_path);
+                        }
+                        png
+                    }
+                };
                 write_file_atomic(&target_path, &dark_png)?;
                 Ok(target_path)
             }
@@ -562,6 +595,26 @@ fn hue_to_channel(p: f32, q: f32, mut t: f32) -> f32 {
 mod tests {
     use super::*;
     use image::{ImageBuffer, Rgba};
+
+    #[tokio::test]
+    async fn cancelled_tile_releases_lease_without_entering_failure_cooldown() {
+        let cache = TileCache::new("fixture-no-download".into());
+        let key = TileKey {
+            variant: TileVariant::RoadLight,
+            z: 3,
+            x: 0,
+            y: 0,
+        };
+        assert!(cache.begin_fetch(key));
+        let (cancel, stop) = oneshot::channel();
+        drop(cancel);
+        assert_eq!(cache.fetch_until_cancelled(key, false, stop).await, None);
+        assert!(cache.begin_fetch(key));
+        cache.finish_fetch_failure(key);
+        assert!(!cache.begin_fetch(key));
+        cache.allow_retry(&HashSet::from([key]));
+        assert!(cache.begin_fetch(key));
+    }
 
     #[test]
     fn test_tile_url_shard_and_dark_transform() {

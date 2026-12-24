@@ -14,8 +14,18 @@ actions!(mishare_send_window, [CloseMiShareWindow, AcceptOrOpenMiShare]);
 pub fn bind_mishare_window_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", CloseMiShareWindow, Some("MiShareConfirm")),
-        KeyBinding::new("ctrl-q", CloseMiShareWindow, Some("MiShareConfirm")),
-        KeyBinding::new("ctrl-w", CloseMiShareWindow, Some("MiShareConfirm")),
+        crate::gpui_app::platform_key_binding(
+            "secondary-q",
+            CloseMiShareWindow,
+            Some("MiShareConfirm"),
+            cx,
+        ),
+        crate::gpui_app::platform_key_binding(
+            "secondary-w",
+            CloseMiShareWindow,
+            Some("MiShareConfirm"),
+            cx,
+        ),
         KeyBinding::new("enter", AcceptOrOpenMiShare, Some("MiShareConfirm")),
     ]);
 }

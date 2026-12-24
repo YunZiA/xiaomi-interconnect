@@ -1,8 +1,7 @@
 //! wgpu 设备、YUV 纹理、窗口合成及渲染参数。
 
 use super::geometry::chrome_bar_height_for_window;
-use super::session_control::{compute_screen_corner_radii, query_mirror_audio_enabled, MirrorSessionContext};
-use std::sync::Arc;
+use super::session_control::{compute_screen_corner_radii, query_mirror_audio_enabled, MirrorWindowBackend};
 use super::DecodedYuvFrame;
 use bytemuck::{Pod, Zeroable};
 
@@ -21,10 +20,23 @@ struct MirrorUniforms {
     is_pinned: u32,
     chrome_anim: f32, // 0.0 = 完全收起，1.0 = 完全展开
     is_audio_on: u32, // 1 表示电脑端播放，0 表示主屏切回手机或应用窗口本地静音。
-    _pad: [u32; 2],
+    native_titlebar_height: f32, // 物理像素，0 表示由着色器绘制窗口控制键。
+    _pad: u32,
 }
 
 const MIRROR_WGSL_SHADER: &str = include_str!("mirror.wgsl");
+
+/// 单帧渲染提交结果，用于通知平台窗口层是否需要重新同步色彩空间等表面属性。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RenderOutcome {
+    /// 已成功上传待渲染帧、提交命令缓冲并呈现至交换链。
+    Presented,
+    /// 当前表面不可绘制（如被遮挡 `Occluded` 或超时），跳过本次 GPU 写入与提交，
+    /// 避免在未调用 `queue.submit` 时堆积 `pending_writes` 暂存缓冲。
+    Skipped,
+    /// 表面已过期/次优并完成 `surface.configure` 重建，调用方需重新锁定平台层色彩空间。
+    Reconfigured,
+}
 
 pub(super) struct WgpuMirrorRenderer {
     surface: wgpu::Surface<'static>,
@@ -41,10 +53,12 @@ pub(super) struct WgpuMirrorRenderer {
     tex_u: wgpu::Texture,
     tex_v: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+    /// 暂存的最新待上传 YUV 帧；仅在成功获取可呈现表面纹理后才执行 `queue.write_texture`。
+    pending_frame: Option<DecodedYuvFrame>,
     pub(super) has_video: bool,
     is_srgb_surface: bool,
     pub(super) source_ip: String,
-    pub(super) context: Arc<MirrorSessionContext>,
+    pub(super) context: MirrorWindowBackend,
     pub(super) video_aspect: f32,
     last_corner_radii: [f32; 4],
     pub(super) hover_id: i32,
@@ -52,6 +66,8 @@ pub(super) struct WgpuMirrorRenderer {
     pub(super) is_pinned: bool,
     last_audio_on: bool,
     pub(super) chrome_anim: f32,
+    /// AppKit 标题栏占用的物理像素高度，其他平台为 0。
+    pub(super) native_titlebar_height: f32,
 }
 
 impl WgpuMirrorRenderer {
@@ -62,7 +78,10 @@ impl WgpuMirrorRenderer {
         win_height: u32,
     ) -> anyhow::Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL,
+            backends: wgpu::Backends::VULKAN
+                | wgpu::Backends::DX12
+                | wgpu::Backends::METAL
+                | wgpu::Backends::GL,
             flags: wgpu::InstanceFlags::default(),
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
@@ -130,10 +149,20 @@ impl WgpuMirrorRenderer {
         .find(|m| caps.alpha_modes.contains(m))
         .unwrap_or(caps.alpha_modes[0]);
 
+        // 优先显式声明 sRGB 色彩空间（`mirror.wgsl` 视频与控制栏均按 sRGB 编码），
+        // 避免在 macOS Display P3 广色域屏幕上按未管理色域直出导致画面偏艳丽。
+        let color_space = if caps.format_capabilities.iter().any(|fc| {
+            fc.format == format && fc.color_spaces.contains(wgpu::SurfaceColorSpaces::SRGB)
+        }) {
+            wgpu::SurfaceColorSpace::Srgb
+        } else {
+            wgpu::SurfaceColorSpace::Auto
+        };
+
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
-            color_space: wgpu::SurfaceColorSpace::Auto,
+            color_space,
             width: win_width.max(1),
             height: win_height.max(1),
             present_mode,
@@ -273,10 +302,11 @@ impl WgpuMirrorRenderer {
             tex_u,
             tex_v,
             bind_group,
+            pending_frame: None,
             has_video: false,
             is_srgb_surface,
             source_ip: String::new(),
-            context: Arc::new(MirrorSessionContext::default()),
+            context: MirrorWindowBackend::default(),
             video_aspect: 9.0 / 20.0,
             last_corner_radii: [0.0; 4],
             hover_id: -1,
@@ -284,6 +314,7 @@ impl WgpuMirrorRenderer {
             is_pinned: false,
             last_audio_on: true,
             chrome_anim: 1.0,
+            native_titlebar_height: 0.0,
         })
     }
 
@@ -362,7 +393,18 @@ impl WgpuMirrorRenderer {
         self.surface.configure(&self.device, &self.surface_config);
     }
 
-    pub(super) fn upload_frame(&mut self, frame: &DecodedYuvFrame) {
+    /// 暂存最新解码帧并更新视频宽高比；不在获取可呈现纹理前写入 GPU 队列，
+    /// 避免窗口被遮挡跳过提交时累积 `wgpu` 暂存缓冲导致内存泄漏。
+    pub(super) fn stage_frame(&mut self, frame: DecodedYuvFrame) {
+        if frame.width < 2 || frame.height < 2 {
+            return;
+        }
+        self.video_aspect = (frame.width as f32) / (frame.height as f32);
+        self.has_video = true;
+        self.pending_frame = Some(frame);
+    }
+
+    fn upload_staged_frame_to_gpu(&mut self, frame: &DecodedYuvFrame) {
         if frame.width < 2 || frame.height < 2 {
             return;
         }
@@ -450,10 +492,15 @@ impl WgpuMirrorRenderer {
     pub(super) fn compute_video_rect(&self) -> [f32; 4] {
         let win_w = (self.surface_config.width as f32).max(1.0);
         let bar_h = chrome_bar_height_for_window(self.surface_config.height as f32);
-        let win_h = (self.surface_config.height as f32).max(bar_h * 2.0 + 1.0);
+        let top_h = if self.native_titlebar_height > 0.0 {
+            self.native_titlebar_height
+        } else {
+            bar_h
+        };
+        let win_h = (self.surface_config.height as f32).max(top_h + bar_h + 1.0);
         let pad_x = 2.0;
         let avail_w = (win_w - pad_x * 2.0).max(1.0);
-        let avail_h = (win_h - bar_h * 2.0).max(1.0);
+        let avail_h = (win_h - top_h - bar_h).max(1.0);
         let canvas_aspect = avail_w / avail_h;
 
         let (vw, vh) = if canvas_aspect > self.video_aspect {
@@ -466,7 +513,7 @@ impl WgpuMirrorRenderer {
             (vw, vh)
         };
         let vx0 = (win_w - vw) * 0.5;
-        let vy0 = bar_h + (avail_h - vh) * 0.5;
+        let vy0 = top_h + (avail_h - vh) * 0.5;
         [vx0, vy0, vw.max(1.0), vh.max(1.0)]
     }
 
@@ -485,7 +532,26 @@ impl WgpuMirrorRenderer {
                 .any(|(a, b)| (a - b).abs() > 0.25)
     }
 
-    pub(super) fn render_frame(&mut self) {
+    pub(super) fn render_frame(&mut self) -> RenderOutcome {
+        // 先获取可呈现的表面纹理；若被遮挡或表面失效则立即返回，绝不在未提交前执行任何 queue 写入。
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) => f,
+            wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
+                drop(f);
+                self.surface.configure(&self.device, &self.surface_config);
+                return RenderOutcome::Reconfigured;
+            }
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface.configure(&self.device, &self.surface_config);
+                return RenderOutcome::Reconfigured;
+            }
+            _ => return RenderOutcome::Skipped,
+        };
+
+        if let Some(yuv) = self.pending_frame.take() {
+            self.upload_staged_frame_to_gpu(&yuv);
+        }
+
         let video_rect = self.compute_video_rect();
         let corner_radii = self.current_corner_radii(video_rect);
         let audio_on = query_mirror_audio_enabled(&self.context, &self.source_ip);
@@ -504,24 +570,11 @@ impl WgpuMirrorRenderer {
             is_pinned: u32::from(self.is_pinned),
             chrome_anim: self.chrome_anim,
             is_audio_on: u32::from(audio_on),
-            _pad: [0; 2],
+            native_titlebar_height: self.native_titlebar_height,
+            _pad: 0,
         };
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f) => f,
-            wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
-                drop(f);
-                self.surface.configure(&self.device, &self.surface_config);
-                return;
-            }
-            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                self.surface.configure(&self.device, &self.surface_config);
-                return;
-            }
-            _ => return,
-        };
 
         let view = frame
             .texture
@@ -556,5 +609,6 @@ impl WgpuMirrorRenderer {
 
         self.queue.submit(std::iter::once(encoder.finish()));
         self.queue.present(frame);
+        RenderOutcome::Presented
     }
 }

@@ -2,12 +2,13 @@
 
 use super::admission::{clipboard_source_device_type, BleAdmission};
 use super::adv_state::{
-    remember_unsequenced_text, AdvertisementStates, PollWake, PullOutcome, PullSlot,
+    remember_polled_clipboard, AdvertisementStates, PollWake, PolledClipboardRecord, PullOutcome,
+    PullSlot,
 };
 use super::identity_refresh::DeviceInfoRefresh;
 use crate::continuity::sdk::host_adapter::HostAdapter;
 use crate::services::clipboard::ble_priority::{ClipboardPriority, UrgentClipboardGuard};
-use crate::services::clipboard::ble_gatt::{ClipboardGattSession, ClipboardPullCredentials, ClipboardPullHooks, ClipboardPullRequest};
+use crate::services::clipboard::ble_gatt::{ClipboardGattSession, ClipboardPullCredentials, ClipboardPullHooks, ClipboardPullRequest, ClipboardPullResult};
 use crate::runtime::sync::ble_poll_scheduler::{InterruptedLatestPull, LatestPull};
 use crate::runtime::sync::devices::peer_did_for_short_id_in_account;
 use crate::runtime::sync::{is_same_lan_subnet, load_peer_d2d_key};
@@ -21,6 +22,26 @@ use std::time::{Duration, Instant};
 
 /// 允许连续偶发 GATT 传输失败的次数上限；达到阈值才撤销设备级 BLE 已认证状态。
 const BLE_TRANSIENT_FAILURE_THRESHOLD: u8 = 3;
+
+/// 将 BLE 观测设备 ID 与密码学认证身份收敛为规范 8 位大写短 ID；
+/// 未认证的 6 位旧广播 ID 返回 `None`，禁止进入已认证集合或路由表。
+fn resolve_authenticated_ble_device_id(
+    observed_device_id: &str,
+    verified_peer_short_id: Option<&str>,
+) -> Option<String> {
+    let is_canonical = |raw: &str| raw.len() == 8 && raw.bytes().all(|b| b.is_ascii_hexdigit());
+    if let Some(verified) = verified_peer_short_id
+        .map(str::trim)
+        .filter(|id| is_canonical(id))
+    {
+        return Some(verified.to_ascii_uppercase());
+    }
+    let observed = observed_device_id.trim();
+    if is_canonical(observed) {
+        return Some(observed.to_ascii_uppercase());
+    }
+    None
+}
 
 /// 判定本次 BLE 剪贴板拉取失败后是否应移除设备的 BLE 已认证状态。
 /// 仅当对端明确断开或连续真实失败达到阈值时移除；被交互任务抢占绝不计数也不降级。
@@ -58,7 +79,7 @@ pub(super) fn spawn_advertised_clipboard_pull(
     admission: &BleAdmission,
     device_id: &str,
     cached_keys: Arc<tokio::sync::Mutex<Vec<([u8; 32], String)>>>,
-    last_polled_text: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    last_polled_text: Arc<std::sync::Mutex<HashMap<String, PolledClipboardRecord>>>,
     states: Arc<std::sync::Mutex<AdvertisementStates>>,
     active: Arc<std::sync::Mutex<HashSet<String>>>,
     pending_urgent: &mut HashMap<String, UrgentClipboardGuard>,
@@ -79,17 +100,17 @@ pub(super) fn spawn_advertised_clipboard_pull(
         return;
     }
     let device_key = device_id.to_ascii_uppercase();
-    let Some(address) = states.lock().ok().and_then(|states| {
+    let Some(endpoint) = states.lock().ok().and_then(|states| {
         states
             .entries
             .get(&device_key)?
             .pull
             .as_ref()
-            .map(|pull| pull.target_addr)
+            .map(|pull| pull.target_endpoint.clone())
     }) else {
         return;
     };
-    if !admission.can_connect(&runtime, device_id, address) {
+    if !admission.can_connect(&runtime, device_id, &endpoint) {
         pending_urgent.remove(&device_key);
         return;
     }
@@ -123,7 +144,7 @@ pub(super) fn spawn_advertised_clipboard_pull(
             runtime.account_session_generation() == account_generation
                 && !stop.is_stopped()
                 && runtime.sdk_host.snapshot().identity_revision == identity_revision
-                && admission.can_connect(&runtime, &pull.device_id, pull.target_addr)
+                && admission.can_connect(&runtime, &pull.device_id, &pull.target_endpoint)
                 && !runtime
                     .plugin_host
                     .cast
@@ -133,7 +154,7 @@ pub(super) fn spawn_advertised_clipboard_pull(
             return;
         }
         tracing::info!(
-            target_addr = %pull.target_addr,
+            target_endpoint = %pull.target_endpoint,
             source_name = %pull.source_name,
             sequence_id = pull.sequence_id,
             "Triggering GATT long text channel pull for Xiaomi clipboard (>40 bytes)"
@@ -162,7 +183,7 @@ pub(super) fn spawn_advertised_clipboard_pull(
         let topics = ble_topic_services(&runtime, stop.clone(), identity, peer_did.as_deref(), d2d_keys.as_ref());
         let result = ClipboardGattSession::fetch_long_text(
             adapter,
-            pull.target_addr,
+            pull.target_endpoint.clone(),
             ClipboardPullRequest {
                 data_dir: &runtime.config.data_dir,
                 fallback_short_id: runtime.local_ble_short_id(),
@@ -193,7 +214,7 @@ pub(super) fn spawn_advertised_clipboard_pull(
             admission.peer_disconnected(account_generation, &pull.device_id);
         }
         let Some(device_type) =
-            admission.admitted_type(&runtime, &pull.device_id, pull.target_addr)
+            admission.admitted_type(&runtime, &pull.device_id, &pull.target_endpoint)
         else {
             return;
         };
@@ -204,7 +225,7 @@ pub(super) fn spawn_advertised_clipboard_pull(
             if let Ok(mut states) = states.lock() {
                 states.interrupt_pull(&pull.device_id, generation);
             }
-            tracing::debug!(target_addr = %pull.target_addr, "BLE advertised clipboard retry yielded to a newer event");
+            tracing::debug!(target_endpoint = %pull.target_endpoint, "BLE advertised clipboard retry yielded to a newer event");
             drop(slot);
             let _ = poll_retry_tx.send(PollWake::Advertisement);
             return;
@@ -235,9 +256,14 @@ pub(super) fn spawn_advertised_clipboard_pull(
         match result {
             Ok(text) if !text.is_empty() && enabled && changed => {
                 if let Ok(mut last) = last_polled_text.lock() {
-                    remember_unsequenced_text(&mut last, &pull.device_id, &text);
+                    remember_polled_clipboard(
+                        &mut last,
+                        &pull.device_id,
+                        Some(i32::from(pull.sequence_id)),
+                        &text,
+                    );
                 }
-                tracing::info!(target_addr = %pull.target_addr, text_len = text.len(), "Successfully fetched and decrypted long text via GATT!");
+                tracing::info!(target_endpoint = %pull.target_endpoint, text_len = text.len(), "Successfully fetched and decrypted long text via GATT!");
                 runtime.handle_xiaomi_clipboard_event(&stop, XiaomiInboundClipboardEvent {
                     kind: "text".to_string(),
                     text,
@@ -265,11 +291,11 @@ pub(super) fn spawn_advertised_clipboard_pull(
                         .transport
                         .ble_long_text_refusals
                         .fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(target_addr = %pull.target_addr, sequence_id = pull.sequence_id, "BLE GATT returned no text after two attempts for advertised clipboard sequence");
+                    tracing::warn!(target_endpoint = %pull.target_endpoint, sequence_id = pull.sequence_id, "BLE GATT returned no text after two attempts for advertised clipboard sequence");
                 }
             }
             Err(error) => {
-                tracing::debug!(target_addr = %pull.target_addr, ?error, "Failed or timed out pulling long text via GATT")
+                tracing::debug!(target_endpoint = %pull.target_endpoint, ?error, "Failed or timed out pulling long text via GATT")
             }
             _ => {}
         }
@@ -385,13 +411,33 @@ pub(super) fn has_wlan_session(runtime: &Runtime, device_id: &str) -> bool {
         .contains(&device_id.trim().to_ascii_uppercase())
 }
 
-/// 周期兜底拉取间隔：无 WLAN 会话的设备用更短周期，尽快发现手机入网。
-pub(super) fn periodic_pull_interval(runtime: &Runtime, device_id: &str) -> Duration {
-    if has_wlan_session(runtime, device_id) {
-        crate::runtime::sync::ble_poll_scheduler::PERIODIC_PULL_INTERVAL_HEALTHY
-    } else {
-        crate::runtime::sync::ble_poll_scheduler::PERIODIC_PULL_INTERVAL_DEGRADED
-    }
+/// 周期兜底拉取间隔：无 WLAN 会话且本机不支持 BLE 5.0 扩展广播（如 macOS）时缩短周期，
+/// 并在连续失败时自动退避。
+pub(super) fn periodic_pull_interval(
+    runtime: &Runtime,
+    device_id: &str,
+    consecutive_failures: &std::sync::Mutex<HashMap<String, u8>>,
+) -> Duration {
+    let has_wlan = has_wlan_session(runtime, device_id);
+    let (status, _) = runtime.transport.ble_roles.snapshot();
+    let extended_advertising = match status {
+        interconnect_core::driver_api::BleStatus::Running { capabilities, .. }
+        | interconnect_core::driver_api::BleStatus::NotStarted { capabilities } => {
+            capabilities.extended_advertising
+        }
+        _ => false,
+    };
+    let failures = consecutive_failures
+        .lock()
+        .unwrap()
+        .get(&device_id.trim().to_ascii_uppercase())
+        .copied()
+        .unwrap_or(0);
+    crate::runtime::sync::ble_poll_scheduler::resolve_periodic_pull_interval(
+        has_wlan,
+        extended_advertising,
+        failures,
+    )
 }
 
 /// 广播解密失败或周期回退时拉取最新剪贴板。
@@ -407,12 +453,14 @@ pub(super) fn spawn_ble_clipboard_pull(
     pull: &LatestPull,
     started_at: std::time::Instant,
     cached_keys: Arc<tokio::sync::Mutex<Vec<([u8; 32], String)>>>,
-    last_text: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    last_text: Arc<std::sync::Mutex<HashMap<String, PolledClipboardRecord>>>,
     successful: Arc<
-        tokio::sync::Mutex<HashMap<String, (interconnect_core::driver_api::BleAddress, String)>>,
+        tokio::sync::Mutex<HashMap<String, (interconnect_core::driver_api::BleEndpoint, String)>>,
     >,
     unconnectable: Arc<
-        tokio::sync::Mutex<HashMap<interconnect_core::driver_api::BleAddress, std::time::Instant>>,
+        tokio::sync::Mutex<
+            HashMap<interconnect_core::driver_api::BlePeripheralId, std::time::Instant>,
+        >,
     >,
     active: Arc<std::sync::Mutex<HashSet<String>>>,
     states: Arc<std::sync::Mutex<AdvertisementStates>>,
@@ -422,7 +470,7 @@ pub(super) fn spawn_ble_clipboard_pull(
     force_info_sync: bool,
     poll_retry_tx: tokio::sync::mpsc::UnboundedSender<PollWake>,
 ) -> bool {
-    if !admission.can_connect(&runtime, device_id, pull.address)
+    if !admission.can_connect(&runtime, device_id, &pull.endpoint)
         || !runtime.clipboard_sync_enabled()
         || adapter.is_interactive_pending()
         || runtime.plugin_host.ringfind.impl_handle().is_ringing()
@@ -466,7 +514,7 @@ pub(super) fn spawn_ble_clipboard_pull(
             started_at,
         } = interrupted;
         let LatestPull {
-            address: target_addr,
+            endpoint: target_endpoint,
             device_name,
             signature,
         } = pull;
@@ -474,7 +522,7 @@ pub(super) fn spawn_ble_clipboard_pull(
             runtime.account_session_generation() == account_generation
                 && !stop.is_stopped()
                 && runtime.sdk_host.snapshot().identity_revision == identity_revision
-                && admission.can_connect(&runtime, &device_id, target_addr)
+                && admission.can_connect(&runtime, &device_id, &target_endpoint)
                 && !runtime
                     .plugin_host
                     .cast
@@ -505,24 +553,15 @@ pub(super) fn spawn_ble_clipboard_pull(
         let claim_eviction = || {
             can_connect() && last_device_info_sync.claim_eviction(&device_id, identity_revision)
         };
-        let local_device_info = local.as_ref().map(|(_, info)| {
-            let mut info = info.clone();
-            if !has_wlan_session(&runtime, &device_id)
-                && runtime.p2p_policy.p2p_advertise_medium_for(Some(false))
-            {
-                info.medium_types |= 32;
-                info.online_codes.insert(32, info.state_version);
-            }
-            info
-        });
+        let local_device_info = local.as_ref().map(|(_, info)| info.clone());
         let keys = cached_keys.lock().await.clone();
-        tracing::info!(%target_addr, need_device_info_sync, "Pulling current Xiaomi clipboard over BLE GATT");
+        tracing::info!(%target_endpoint, need_device_info_sync, "Pulling current Xiaomi clipboard over BLE GATT");
         let mut learned_adv_key: Option<[u8; 32]> = None;
         let d2d_keys = d2d.map(|(key, _)| crate::continuity::auth::d2d_cipher::DirectionalD2dKeys::from_shared_session_key(key));
         let topics = ble_topic_services(&runtime, stop.clone(), identity, peer_did.as_deref(), d2d_keys.as_ref());
         let raw_result = ClipboardGattSession::fetch_long_text_with_key_and_device_info(
             Arc::clone(&adapter),
-            target_addr,
+            target_endpoint.clone(),
             ClipboardPullRequest {
                 data_dir: &runtime.config.data_dir,
                 fallback_short_id: runtime.local_ble_short_id(),
@@ -556,16 +595,90 @@ pub(super) fn spawn_ble_clipboard_pull(
         {
             admission.peer_disconnected(account_generation, &device_id);
         }
-        let Some(device_type) = admission.admitted_type(&runtime, &device_id, target_addr) else {
+        let Some(device_type) = admission.admitted_type(&runtime, &device_id, &target_endpoint) else {
             return;
         };
         // 兼容 GATT 解包结果可能来自未认证线路；只有会话认证后提交的指纹绑定记录能进入解密缓存。
         *cached_keys.lock().await = super::gatt_auth::authenticated_adv_keys(&runtime).into_iter()
             .map(|(key, peer)| (key, peer.credential.did)).collect();
+        let mut resolved_source_device_id = device_id.clone();
         let result = match raw_result {
-            Ok((text, maybe_new_d2d, maybe_peer_info, actual_addr)) => {
+            Ok(ClipboardPullResult {
+                text,
+                sequence_id: polled_seq,
+                learned_d2d: maybe_new_d2d,
+                peer_device_info: maybe_peer_info,
+                verified_peer,
+                actual_endpoint,
+            }) => {
+                let Some(canonical_id) = resolve_authenticated_ble_device_id(
+                    &device_id,
+                    verified_peer.as_ref().map(|(id, _)| id.as_str()),
+                ) else {
+                    tracing::debug!(
+                        %device_id,
+                        %target_endpoint,
+                        "旧版 3 字节 BLE 广播会话未完成密码学身份认证，跳过写入已认证状态与路由表"
+                    );
+                    return;
+                };
+                resolved_source_device_id = canonical_id.clone();
+                let promoted_from_legacy =
+                    verified_peer.is_some() && !canonical_id.eq_ignore_ascii_case(&device_id);
+                if promoted_from_legacy {
+                    admission.bind_verified_alias(
+                        &device_id,
+                        &canonical_id,
+                        &target_endpoint,
+                        &actual_endpoint,
+                        account_generation,
+                        device_type,
+                    );
+                    let legacy_upper = device_id.to_ascii_uppercase();
+                    {
+                        let mut d2d_guard = learned_d2d.lock().await;
+                        d2d_guard.remove(&device_id);
+                        d2d_guard.remove(&legacy_upper);
+                    }
+                    {
+                        let mut succ_guard = successful.lock().await;
+                        succ_guard.remove(&device_id);
+                        succ_guard.remove(&legacy_upper);
+                    }
+                    consecutive_failures.lock().unwrap().remove(&legacy_upper);
+                    runtime
+                        .transport
+                        .ble_device_endpoints
+                        .lock()
+                        .unwrap()
+                        .remove(&legacy_upper);
+                    runtime
+                        .transport
+                        .ble_authenticated_devices
+                        .lock()
+                        .unwrap()
+                        .remove(&legacy_upper);
+                    runtime
+                        .transport
+                        .ble_clipboard_peers
+                        .lock()
+                        .unwrap()
+                        .remove(&legacy_upper);
+                    runtime
+                        .transport
+                        .ble_learned_d2d
+                        .lock()
+                        .unwrap()
+                        .remove(&legacy_upper);
+                }
+                let effective_peer_did = peer_did
+                    .as_deref()
+                    .or(verified_peer.as_ref().map(|(_, did)| did.as_str()));
                 if let Some(new_d2d) = maybe_new_d2d {
-                    learned_d2d.lock().await.insert(device_id.clone(), new_d2d);
+                    learned_d2d
+                        .lock()
+                        .await
+                        .insert(canonical_id.clone(), new_d2d);
                 }
                 let commit = stop.with_running(|| {
                     anyhow::ensure!(can_connect(), "剪贴板拉取所属身份代次已撤销");
@@ -575,8 +688,8 @@ pub(super) fn spawn_ble_clipboard_pull(
                             .ble_learned_d2d
                             .lock()
                             .unwrap()
-                            .insert(device_id.to_ascii_uppercase(), new_d2d);
-                        if let Some(did) = peer_did.as_deref() {
+                            .insert(canonical_id.clone(), new_d2d);
+                        if let Some(did) = effective_peer_did {
                             crate::runtime::sync::save_peer_d2d_key(
                                 &data_dir, did, new_d2d.0, new_d2d.1, None,
                             );
@@ -587,10 +700,20 @@ pub(super) fn spawn_ble_clipboard_pull(
                             .ble_learned_d2d
                             .lock()
                             .unwrap()
-                            .insert(device_id.to_ascii_uppercase(), existing_d2d);
+                            .insert(canonical_id.clone(), existing_d2d);
                     }
+                    let peer_display_name = maybe_peer_info
+                        .as_ref()
+                        .map(|info| info.device_name.trim())
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or(device_name.as_str())
+                        .to_string();
                     if let Some(peer_info) = maybe_peer_info {
-                        last_device_info_sync.record_sync(&device_id, identity_revision, Instant::now());
+                        last_device_info_sync.record_sync(
+                            &canonical_id,
+                            identity_revision,
+                            Instant::now(),
+                        );
                         let caps = crate::runtime::service_bus::extract_human_capabilities(
                             &peer_info.business_services,
                         );
@@ -605,16 +728,16 @@ pub(super) fn spawn_ble_clipboard_pull(
                                 .collect::<String>()
                                 .to_ascii_uppercase()
                         } else {
-                            device_id.to_ascii_uppercase()
+                            canonical_id.clone()
                         };
                         if (!peer_info.device_id_short.trim().is_empty()
                             || !peer_info.device_id.trim().is_empty())
-                            && actual_id.eq_ignore_ascii_case(&device_id)
+                            && actual_id.eq_ignore_ascii_case(&canonical_id)
                             && peer_info.device_type == i32::from(device_type)
                         {
                             admission.confirm_activity(
-                                &device_id,
-                                actual_addr,
+                                &canonical_id,
+                                &actual_endpoint,
                                 account_generation,
                                 device_type,
                             );
@@ -726,57 +849,108 @@ pub(super) fn spawn_ble_clipboard_pull(
                             },
                         );
                     }
-                    let device_key = device_id.to_ascii_uppercase();
-                    consecutive_failures.lock().unwrap().remove(&device_key);
+                    consecutive_failures.lock().unwrap().remove(&canonical_id);
                     let newly_authenticated = runtime
                         .transport
                         .ble_authenticated_devices
                         .lock()
                         .unwrap()
-                        .insert(device_key.clone());
-                    let newly_clipboard_ready = runtime.transport.ble_clipboard_peers.lock().unwrap().insert(device_key);
+                        .insert(canonical_id.clone());
+                    let newly_clipboard_ready = runtime
+                        .transport
+                        .ble_clipboard_peers
+                        .lock()
+                        .unwrap()
+                        .insert(canonical_id.clone());
                     if newly_authenticated || newly_clipboard_ready {
                         runtime.changes.notify(crate::application_events::Domain::Device);
                     }
                     let account_hash = *runtime.account.same_account_hash.lock().unwrap();
                     if let Some(discovery) = &*runtime.transport.discovery.lock().unwrap() {
-                        discovery.touch_ble_device(&device_id, account_hash);
+                        let already_known = discovery
+                            .get_discovered()
+                            .iter()
+                            .any(|d| d.device_id.eq_ignore_ascii_case(&canonical_id));
+                        if !already_known {
+                            use crate::continuity::discovery::mdns::{
+                                lyra_device_type_label, ConnectionState, DiscoveredXiaomiDevice,
+                                DiscoveryProtocol, TrustState,
+                            };
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis() as i64;
+                            let display_name = if peer_display_name.is_empty() {
+                                format!("Xiaomi Device ({canonical_id})")
+                            } else {
+                                peer_display_name
+                            };
+                            discovery.record_ble_device(DiscoveredXiaomiDevice {
+                                device_id: canonical_id.clone(),
+                                account_hash,
+                                device_name: display_name,
+                                name_source: "ble_gatt_auth".to_string(),
+                                device_type: lyra_device_type_label(device_type),
+                                model_name: String::new(),
+                                market_name: String::new(),
+                                ip_addresses: Vec::new(),
+                                hostname: format!("{canonical_id}.ble.local."),
+                                discovery_port: 0,
+                                kcp_port: None,
+                                kcp_endpoint_source: None,
+                                service_type: "_xiaomi-ble._ble.local.".to_string(),
+                                service_fullname: format!("{canonical_id}._xiaomi-ble._ble.local."),
+                                protocol: DiscoveryProtocol::XiaomiBle,
+                                transport: "ble".to_string(),
+                                medium_type: Some(2),
+                                wifi_channel: None,
+                                advertised_at_ms: None,
+                                observed_at_ms: now_ms,
+                                app_data_len: None,
+                                app_data_sha256: None,
+                                trust_state: TrustState::Unknown,
+                                connection_state: ConnectionState::NotConnected,
+                                sync_capable: false,
+                            });
+                        }
+                        discovery.touch_ble_device(&canonical_id, account_hash);
                     }
-                    // 兄弟地址可能尚未进入扫描器。周期任务只能复用具有准入记录的地址。
-                    let next_addr = if admission.admitted_type(&runtime, &device_id, actual_addr)
-                        == Some(device_type)
-                    {
-                        actual_addr
-                    } else {
-                        target_addr
-                    };
+                    // 兄弟端点可能尚未进入扫描器。周期任务只能复用具有准入记录的端点。
+                    let next_endpoint =
+                        if admission.admitted_type(&runtime, &canonical_id, &actual_endpoint)
+                            == Some(device_type)
+                        {
+                            actual_endpoint
+                        } else {
+                            target_endpoint.clone()
+                        };
                     if admission
-                        .admitted_type(&runtime, &device_id, next_addr)
+                        .admitted_type(&runtime, &canonical_id, &next_endpoint)
                         .is_some()
                     {
                         runtime
                             .transport
-                            .ble_device_addresses
+                            .ble_device_endpoints
                             .lock()
                             .unwrap()
-                            .insert(device_id.to_ascii_uppercase(), next_addr);
+                            .insert(canonical_id.clone(), next_endpoint.clone());
                     }
-                    Ok(next_addr)
+                    Ok(next_endpoint)
                 });
-                let Ok(next_addr) = commit else { return; };
+                let Ok(next_endpoint) = commit else { return; };
                 successful
                     .lock()
                     .await
-                    .insert(device_id.clone(), (next_addr, device_name.clone()));
-                Ok(text)
+                    .insert(canonical_id, (next_endpoint, device_name.clone()));
+                Ok((text, polled_seq))
             }
             Err(err) if crate::services::clipboard::ble_gatt::is_clipboard_poll_preempted(&err) => {
-                tracing::info!(%target_addr, "BLE clipboard background poll yielded to an advertised pull");
+                tracing::info!(%target_endpoint, "BLE clipboard background poll yielded to an advertised pull");
                 drop(slot);
                 let _ = poll_retry_tx.send(PollWake::Latest(InterruptedLatestPull {
                     device_id,
                     pull: LatestPull {
-                        address: target_addr,
+                        endpoint: target_endpoint,
                         device_name,
                         signature,
                     },
@@ -785,7 +959,7 @@ pub(super) fn spawn_ble_clipboard_pull(
                 return;
             }
             Err(err) => {
-                let still_connected = adapter.is_connected(target_addr).await;
+                let still_connected = adapter.is_endpoint_connected(&target_endpoint).await;
                 if !can_connect() { return; }
                 let peer_disconnected =
                     crate::services::clipboard::ble_gatt::is_clipboard_peer_disconnected(&err);
@@ -829,13 +1003,13 @@ pub(super) fn spawn_ble_clipboard_pull(
                     unconnectable
                         .lock()
                         .await
-                        .insert(target_addr, std::time::Instant::now());
+                        .insert(target_endpoint.peripheral_id.clone(), std::time::Instant::now());
                 }
                 Err(err)
             }
         };
         match result {
-            Ok(text) if !text.is_empty() => {
+            Ok((text, polled_seq)) if !text.is_empty() => {
                 if !runtime.clipboard_sync_enabled() {
                     return;
                 }
@@ -848,22 +1022,23 @@ pub(super) fn spawn_ble_clipboard_pull(
                 let Ok(mut last) = last_text.lock() else {
                     return;
                 };
-                if remember_unsequenced_text(&mut last, &device_id, &text) {
+                if remember_polled_clipboard(&mut last, &resolved_source_device_id, polled_seq, &text) {
                     if let Some(state) = states.entries.get_mut(&device_id.to_ascii_uppercase()) {
                         if state.pull.is_some() {
                             state.last_text = Some(text.clone());
                         }
                     }
                     drop(last);
+                    let wire_seq = polled_seq.and_then(|seq| u8::try_from(seq).ok());
                     runtime.handle_xiaomi_clipboard_event(&stop, XiaomiInboundClipboardEvent {
                         kind: "text".to_string(),
                         text,
                         path: String::new(),
                         file_name: String::new(),
                         mime_type: "text/plain".to_string(),
-                        sequence_id: 0,
-                        sequence_known: false,
-                        source_device_id: device_id,
+                        sequence_id: wire_seq.unwrap_or(0),
+                        sequence_known: wire_seq.is_some(),
+                        source_device_id: resolved_source_device_id,
                         source_device_name: device_name,
                         source_device_type: clipboard_source_device_type(Some(device_type))
                             .to_string(),
@@ -874,8 +1049,8 @@ pub(super) fn spawn_ble_clipboard_pull(
                     });
                 }
             }
-            Ok(_) => tracing::info!(%target_addr, "BLE GATT clipboard pull returned no text"),
-            Err(error) => tracing::info!(%target_addr, ?error, "BLE GATT clipboard pull failed"),
+            Ok(_) => tracing::info!(%target_endpoint, "BLE GATT clipboard pull returned no text"),
+            Err(error) => tracing::info!(%target_endpoint, ?error, "BLE GATT clipboard pull failed"),
         }
     });
     true
@@ -930,5 +1105,26 @@ mod tests {
         failures.insert(id.to_string(), 1);
         assert!(should_drop_ble_authenticated(&mut failures, id, false, true, false));
         assert!(!failures.contains_key(id));
+    }
+
+    #[test]
+    fn resolve_authenticated_ble_device_id_prefers_verified_and_rejects_unverified_legacy() {
+        // 6 位旧广播 + 8 位密码学认证短 ID -> 提升为规范 8 位大写。
+        assert_eq!(
+            resolve_authenticated_ble_device_id("a1b2c3", Some("deadbeef")),
+            Some("DEADBEEF".to_string())
+        );
+        // 8 位规范广播 + 无新认证短 ID -> 保留规范 8 位大写。
+        assert_eq!(
+            resolve_authenticated_ble_device_id("1122aabb", None),
+            Some("1122AABB".to_string())
+        );
+        // 6 位旧广播 + 无密码学认证短 ID -> 拒绝，禁止写入已认证集合或路由表。
+        assert_eq!(resolve_authenticated_ble_device_id("a1b2c3", None), None);
+        // 6 位旧广播 + 非法认证短 ID（非 8 位 hex）-> 拒绝。
+        assert_eq!(
+            resolve_authenticated_ble_device_id("a1b2c3", Some("not_hex!")),
+            None
+        );
     }
 }

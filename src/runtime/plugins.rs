@@ -267,7 +267,7 @@ impl PluginHost {
 
         let route_policy = Arc::new(RoutePolicy::new(
             &[("car-cast", "cast"), ("NotificationTrans", "notifi_trans"), ("UniversalClipboard", "universalClipboard")],
-            &["miMessenger", "miHandoff", "DistDatabaseService", "LyraAccountApService"],
+            &["miMessenger", "miHandoff", "DistDatabaseService", "LyraAccountApService", "RecentApps"],
         ));
         let messenger = Arc::new(MessengerService::new(local_device_id.clone()));
         let shared_channel = Arc::new(shared_channel);
@@ -295,6 +295,16 @@ impl PluginHost {
             .expect("KV 服务注册应唯一");
         rpc_adapters::register(&registry, "com.xiaomi.hyperConnect:LyraAccountApService", hotspot.clone())
             .expect("热点服务注册应唯一");
+        registry.set_wlan_profile("com.xiaomi.hyperConnect:LyraAccountApService", interconnect_core::sdk::WlanChannelProfile {
+            allowed_wire_trust_levels: vec![0x10, 0x28, 0x30],
+            default_wire_trust: 0x30,
+            // 为开启热点时的信任等级降级与 BLE GATT 回退预留时间预算。
+            outbound_open_timeout: std::time::Duration::from_secs(10),
+            compatible_socket_response: true,
+            allow_unwrapped_rpc: true,
+            accept_p2p_upgrade_fallback: true,
+            ..Default::default()
+        }).expect("热点通道线路配置有效");
         rpc_adapters::register(&registry, "com.milink.service:aiAction", aiot.clone())
             .expect("AIoT 服务注册应唯一");
         rpc_adapters::register(&registry, "com.milink.service:miplayService", miplay_signaling.clone())
@@ -316,6 +326,17 @@ impl PluginHost {
             accept_p2p_upgrade_fallback: true,
             ..Default::default()
         }).expect("投屏通道线路配置有效");
+        crate::services::mirror::recent_apps::register_native(&registry, mirror_cast.clone())
+            .expect("最近应用服务注册应唯一");
+        registry.set_wlan_profile("com.xiaomi.mirror:RecentApps", interconnect_core::sdk::WlanChannelProfile {
+            allowed_wire_trust_levels: vec![0x10, 0x28, 0x30],
+            default_wire_trust: 0x10,
+            outbound_open_timeout: std::time::Duration::from_secs(10),
+            compatible_socket_response: true,
+            allow_unwrapped_rpc: true,
+            accept_p2p_upgrade_fallback: true,
+            ..Default::default()
+        }).expect("最近应用通道线路配置有效");
         crate::services::remote_file::channel_adapter::register_native(&registry, remote_file.clone())
             .expect("远程文件控制服务注册应唯一");
         let notification_local_id = remote_file.clone();
@@ -355,7 +376,8 @@ impl PluginHost {
                 Arc::downgrade(&host.miplay_signaling),
                 data_dir.to_path_buf(),
                 Arc::new(move || { if let Some(host) = weak_host.upgrade() { host.flush_outbound(); } }),
-            ),
+            )
+            .with_subprocess_window(true),
         ));
         host
     }
@@ -411,9 +433,6 @@ impl PluginHost {
             if !enabled {
                 self.session_handle().close_service(service);
             }
-        }
-        if !enabled {
-            self.cast.standby.clear();
         }
     }
 
@@ -832,6 +851,7 @@ pub fn local_capabilities() -> LocalCapabilities {
         support_ble_apple: false,
         support_remote: true,
         support_dual_core_wear: false,
+        hotspot_switch: true,
         lyra_version: 4,
         screen_state: 1,
         device_name: local_name.clone(),
@@ -865,7 +885,7 @@ impl crate::services::notify_trans::NotificationSink for DesktopNotificationSink
             "forwarded notification received"
         );
         if let Some(runtime) = self.0.upgrade() {
-            runtime.present_phone_notification(peer_id, message);
+            runtime.present_phone_notification(message);
         } else {
             tracing::warn!(
                 "Phone notification presentation skipped: process runtime is unavailable"
@@ -1178,5 +1198,34 @@ mod tests {
         let (delivered, _) = host.flush_outbound();
         assert_eq!(delivered, 1);
         assert_eq!(open_reqs[0].sender.take_pending().len(), 1);
+    }
+
+    #[test]
+    fn hotspot_service_advertises_capability_and_wlan_profile() {
+        let caps = local_capabilities();
+        assert!(caps.hotspot_switch);
+        let host = PluginHost::new("AABBCCDD");
+        let profile = host
+            .registry
+            .wlan_profile("com.xiaomi.hyperConnect:LyraAccountApService")
+            .expect("hotspot wlan profile");
+        assert_eq!(profile.default_wire_trust, 0x30);
+        assert!(profile.allowed_wire_trust_levels.contains(&0x10));
+        assert!(profile.allowed_wire_trust_levels.contains(&0x28));
+        assert!(profile.allowed_wire_trust_levels.contains(&0x30));
+        assert!(profile.compatible_socket_response);
+        assert!(profile.allow_unwrapped_rpc);
+        assert!(profile.accept_p2p_upgrade_fallback);
+
+        let recent_profile = host
+            .registry
+            .wlan_profile("com.xiaomi.mirror:RecentApps")
+            .expect("recent apps wlan profile");
+        assert_eq!(recent_profile.default_wire_trust, 0x10);
+        assert!(recent_profile.allowed_wire_trust_levels.contains(&0x10));
+        assert!(recent_profile.allowed_wire_trust_levels.contains(&0x28));
+        assert!(recent_profile.allowed_wire_trust_levels.contains(&0x30));
+        assert!(recent_profile.compatible_socket_response);
+        assert!(recent_profile.allow_unwrapped_rpc);
     }
 }

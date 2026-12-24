@@ -39,13 +39,7 @@ impl RpcChannelHandler for NativeMirrorChannel {
             self.service.set_peer_ip(&peer, ip.to_owned());
         }
         let outbound = ctx.direction == ChannelDirection::Outbound;
-        let standby = outbound
-            && ctx.medium == interconnect_core::sdk::MediumKind::Wlan
-            && self.cast.standby.owns(ctx.peer.short_id, ctx.sender.lease_id().key());
-        if standby {
-            tracing::info!(lease=?ctx.sender.lease_id().key(), "应用流转 WLAN 待机通道已就绪");
-        }
-        if (!outbound || standby)
+        if !outbound
             && ctx.sender.snapshot().state == interconnect_core::sdk::ChannelState::Open
             && ctx.sender.is_open()
             && self
@@ -53,6 +47,9 @@ impl RpcChannelHandler for NativeMirrorChannel {
                 .prepare_for_inbound_lease(&peer, peer_ip.as_deref())
         {
             self.service.clear_session_for(&peer);
+        }
+        if ctx.sender.is_open() {
+            self.service.bind_signaling_lease(&peer, &ctx.sender);
         }
         // 数据工作者只取得当前操作的身份，不能复位用户已撤销的操作。
         let cast = self.cast.clone();
@@ -94,7 +91,7 @@ impl RpcChannelHandler for NativeMirrorChannel {
             }
             let Some(start) = started else {
                 started = Some(now);
-                if outbound && !standby {
+                if outbound {
                     // `open_native_mirror_cast` 已在邮箱首条写入 OpenMirrorScreen；
                     // 将信任查询追加到同一邮箱尾部，保持与旧通道一致的发送顺序。
                     let _ = sender.send(
@@ -127,7 +124,6 @@ impl RpcChannelHandler for NativeMirrorChannel {
                 || !in_use
                     && (now.duration_since(start) >= Duration::from_secs(3600)
                         || (outbound
-                            && (!standby || owner.operation.is_some())
                             && !saw_streaming
                             && now.duration_since(start) >= Duration::from_secs(25))
                         || (saw_streaming
@@ -190,8 +186,12 @@ impl RpcChannelHandler for NativeMirrorChannel {
     }
 
     fn on_send_result(&self, ctx: &ChannelContext, payload: &[u8], submitted: bool) {
+        let peer = ctx.peer.short_id.to_string();
+        if submitted && ctx.sender.is_open() {
+            self.service.bind_signaling_lease(&peer, &ctx.sender);
+        }
         self.service.signal_result(
-            &ctx.peer.short_id.to_string(),
+            &peer,
             ctx.sender.lease_id().key(),
             payload,
             submitted,
@@ -625,7 +625,7 @@ mod tests {
     }
 
     #[test]
-    fn wlan_standby_waits_for_phone_prepare_without_opening_the_main_display() {
+    fn inbound_cast_channel_handles_phone_prepare_without_opening_main_display() {
         use crate::services::mirror::protocol::*;
         let cast = Arc::new(CastSession::new());
         let handler = NativeMirrorChannel {
@@ -635,11 +635,10 @@ mod tests {
         let routes = PluginRoutes::default();
         let peer = PeerIdentity::from_authenticated(Some("F1F2F3F4"), "fixture-phone", None).unwrap();
         let (route, mut ctx) = fixture_context(&routes, &peer);
-        ctx.direction = ChannelDirection::Outbound;
+        ctx.direction = ChannelDirection::Inbound;
         let id = peer.short_id.to_string();
         let old = cast.begin_operation(&[&id], &interconnect_core::driver_api::StopToken::default());
         cast.stop_device(&id);
-        cast.standby.track_fixture(peer.short_id, ctx.sender.clone());
         assert!(route.mark_established());
         let mut poll = handler.worker_poll(&ctx).unwrap();
         assert!(poll().unwrap().is_empty());
@@ -656,8 +655,69 @@ mod tests {
         assert!(matches!(MirrorCastMessage::decode(replies.last().unwrap()).unwrap(),
             MirrorCastMessage::ScreenAction(a) if a.action == screen_action::OPEN_MIRROR_SCREEN
                 && a.open_mirror_screen_from == create_screen_reason::SEND_APP));
-        cast.standby.clear();
-        assert!(!ctx.sender.is_open());
+        assert!(ctx.sender.is_open());
+    }
+
+    #[test]
+    fn outbound_app_window_keeps_channel_open_until_last_screen_closes() {
+        use crate::services::mirror::protocol::*;
+
+        let cast = Arc::new(CastSession::new());
+        let service = Arc::new(MirrorCastChannelService::new("FIXTURE_PC", "测试电脑"));
+        let handler = NativeMirrorChannel {
+            cast: cast.clone(),
+            service: service.clone(),
+        };
+        let routes = PluginRoutes::default();
+        let peer = PeerIdentity::from_authenticated(
+            Some("F1F2F3F4"),
+            "fixture-phone",
+            Some("192.0.2.30:52117".parse().unwrap()),
+        )
+        .unwrap();
+        let id = peer.short_id.to_string();
+        let (route, mut ctx) = fixture_context(&routes, &peer);
+        ctx.direction = ChannelDirection::Outbound;
+        assert!(route.mark_established());
+
+        let stop = interconnect_core::driver_api::StopToken::default();
+        let (_parent_op, _) = cast.ensure_operation(&[&id, "192.0.2.30"], &stop);
+        let mut poll = handler.worker_poll(&ctx).unwrap();
+        assert!(poll().unwrap().is_empty());
+
+        // 手机返回应用子屏 ON_CREATE 并进入播放态。
+        handler
+            .on_message(
+                &ctx,
+                &MirrorCastMessage::ScreenConfigurationChanged(Box::new(
+                    ProtoScreenConfigurationChanged {
+                        screen_id: 1,
+                        session_id: 201,
+                        port: 7237,
+                        width: 1220,
+                        height: 2656,
+                        configuration: screen_config::ON_CREATE,
+                        ..Default::default()
+                    },
+                ))
+                .encode(),
+            )
+            .unwrap();
+        let key = MirrorScreenKey::new(&id, &service.screen_config(&id, 1).unwrap());
+        let _ticket = cast.fixture_screen(key, 7237);
+        assert!(poll().unwrap().is_empty());
+        assert!(ctx.sender.is_open(), "应用子屏活跃期间不得关闭 cast 通道");
+
+        // 关闭最后一个应用窗口后，worker 应先排空关闭指令再在下一轮撤销租约。
+        let screen_session_id = cast.screen_sessions()[0].0;
+        assert_eq!(
+            cast.close_session(screen_session_id, &service).as_deref(),
+            Some(id.as_str())
+        );
+        let _ = poll().unwrap();
+        assert!(ctx.sender.is_open());
+        let _ = poll().unwrap();
+        assert!(!ctx.sender.is_open(), "最后一个应用窗口关闭后应主动释放 cast 通道");
     }
 
     #[test]
@@ -776,5 +836,93 @@ mod tests {
         let _ = poll().unwrap();
         assert!(!sender.is_open());
         assert!(operation.is_stopped());
+    }
+
+    #[test]
+    fn clear_stale_session_preserves_live_lease_auth_and_clears_closed_lease() {
+        use crate::services::mirror::protocol::*;
+        use p256::{elliptic_curve::Generate, pkcs8::EncodePublicKey, SecretKey};
+        use prost::Message as _;
+        use std::collections::HashMap;
+
+        let service = Arc::new(MirrorCastChannelService::new("FIXTURE_PC", "测试电脑"));
+        let handler = NativeMirrorChannel {
+            cast: Arc::new(CastSession::new()),
+            service: service.clone(),
+        };
+        let routes = PluginRoutes::default();
+        let peer =
+            PeerIdentity::from_authenticated(Some("F2F3F4F5"), "fixture-live", None).unwrap();
+        let id = peer.short_id.to_string();
+        let ip = "192.0.2.55";
+        service.set_peer_ip(&id, ip.to_string());
+        let (route, ctx) = fixture_context(&routes, &peer);
+
+        // 1. 存活租约上先后收到 CAPABILITIES 与 event=23 (session_id=0) P-256 公钥并提交应答。
+        let capabilities = MirrorCastMessage::Raw {
+            msg_type: msg_type::CAPABILITIES,
+            payload: ProtoHandshake {
+                capabilities: HashMap::from([("example.fixture".into(), "app_drag_drop;".into())]),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        }
+        .encode();
+        handler.on_message(&ctx, &capabilities).unwrap();
+
+        let peer_pub = SecretKey::generate_from_rng(&mut rand::rng())
+            .public_key()
+            .to_public_key_der()
+            .unwrap();
+        let auth_offer = MirrorCastMessage::SimpleEvent(ProtoSimpleEvent {
+            session_id: 0,
+            event: 23,
+            value: Some(proto_simple_event::Value::VStr(
+                serde_json::json!({"keyBytes": peer_pub.as_bytes()}).to_string(),
+            )),
+        })
+        .encode();
+        handler.on_message(&ctx, &auth_offer).unwrap();
+        let mut deliveries = route.claim_pending();
+        assert_eq!(deliveries.len(), 1);
+        deliveries
+            .pop()
+            .unwrap()
+            .submit_with(|_| anyhow::Ok(()))
+            .unwrap();
+
+        // 2. 用户点击投屏触发 clear_stale_session_for（按设备 ID 与 IP 别名均不得清空存活租约）。
+        service.clear_stale_session_for(&id);
+        service.clear_stale_session_for(ip);
+        assert!(service.has_session_for(&id));
+
+        // 3. 同一存活租约随后收到 ON_CREATE (screen_id=0, session_id=12345, rtsp_port=7236)。
+        handler
+            .on_message(&ctx, &fixture_display(12345, screen_config::ON_CREATE))
+            .unwrap();
+        let cfg = service
+            .screen_config(&id, 0)
+            .expect("存活待机租约上的屏幕配置应立即可见");
+        assert_eq!(cfg.session_id, 12345);
+        assert_eq!(cfg.rtsp_port, 7236);
+        let auth_from_cfg = cfg
+            .miplay_auth_params
+            .as_ref()
+            .expect("ON_CREATE 应立即命中已保留的待机 P-256 鉴权材料");
+        assert!(!auth_from_cfg.auth_key.is_empty());
+        assert!(!auth_from_cfg.aes_key.is_empty());
+
+        let waited = service
+            .wait_authenticated_display(&id, &cfg, Duration::ZERO, || false)
+            .expect("wait_authenticated_display 应在 Duration::ZERO 立即返回有效 MiPlayCallKey");
+        let auth_waited = waited.miplay_auth_params.expect("应携带有效 MiPlayCallKey");
+        assert_eq!(auth_waited.auth_key, auth_from_cfg.auth_key);
+        assert_eq!(auth_waited.aes_key, auth_from_cfg.aes_key);
+
+        // 4. 关闭租约后，clear_stale_session_for 应正确清理过期会话条目。
+        ctx.sender.close();
+        service.clear_stale_session_for(&id);
+        assert!(!service.has_session_for(&id));
+        assert!(service.screen_config(&id, 0).is_none());
     }
 }

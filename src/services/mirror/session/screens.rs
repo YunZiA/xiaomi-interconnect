@@ -356,4 +356,44 @@ mod tests {
         assert!(replacement.is_stopped());
         assert!(parent.is_stopped());
     }
+
+    #[test]
+    fn ensure_operation_reuses_active_parent_and_revives_stopped_device() {
+        let cast = CastSession::new();
+        let peer = "FIXTURE_PHONE";
+        let ip = "192.0.2.55";
+        let root = StopToken::default();
+
+        let (op1, created1) = cast.ensure_operation(&[peer, ip], &root);
+        assert!(created1);
+        let main_key = MirrorScreenKey {
+            peer_id: peer.into(),
+            signaling_lease: None,
+            screen_id: 0,
+            session_id: 1,
+        };
+        let main_token = cast.admit_screen(main_key.clone(), ip, 7236).unwrap();
+
+        // 已有活跃主屏时调用 ensure_operation 必须复用父操作，不得打断主屏。
+        let (op2, created2) = cast.ensure_operation(&[peer, ip], &root);
+        assert!(!created2);
+        assert!(Arc::ptr_eq(&op1, &op2));
+        assert!(!main_token.is_stopped());
+
+        // 停止设备后再调用 ensure_operation 应创建新操作并恢复准入，使新屏幕可被 admit_screen 接纳。
+        cast.stop_device(peer);
+        assert!(main_token.is_stopped());
+        let app_key = MirrorScreenKey {
+            peer_id: peer.into(),
+            signaling_lease: None,
+            screen_id: 1,
+            session_id: 0,
+        };
+        assert!(cast.admit_screen(app_key.clone(), ip, 7237).is_none());
+
+        let (op3, created3) = cast.ensure_operation(&[peer, ip], &root);
+        assert!(created3);
+        assert!(!Arc::ptr_eq(&op1, &op3));
+        assert!(cast.admit_screen(app_key, ip, 7237).is_some());
+    }
 }

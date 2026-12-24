@@ -33,7 +33,7 @@ pub fn ui_checkbox(
     };
     let unchecked_bg = match shape {
         CheckboxShape::Square => palette.login_input_bg,
-        CheckboxShape::Circle => gpui::transparent_black(),
+        CheckboxShape::Circle => palette.surface_hover,
     };
 
     sized
@@ -42,7 +42,6 @@ pub fn ui_checkbox(
         } else {
             unchecked_bg
         })
-        .when(!checked, |box_style| box_style.bg(palette.surface_hover))
         .flex()
         .items_center()
         .justify_center()

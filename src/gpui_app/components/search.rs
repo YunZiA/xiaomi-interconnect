@@ -1,67 +1,78 @@
-//! 搜索输入栏原语：页面持有输入 Entity 和筛选逻辑，组件仅提供布局与鼠标事件边界。
+//! 各页面共用搜索栏与清空操作，查询和滚动位置由页面订阅输入事件后更新。
 
-use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT, FONT_BODY_SM, RADIUS_CONTROL, RADIUS_MD};
+use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT, FONT_MD, PAGE_CONTROL_HEIGHT_PX};
 use gpui::{
-    App, ClickEvent, Div, ElementId, Entity, InteractiveElement, MouseButton, ParentElement,
-    Stateful, StatefulInteractiveElement, Styled, Window, div, px, svg,
+    div, prelude::*, px, svg, App, Div, Entity, InteractiveElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled,
 };
 
-use crate::gpui_app::theme::ThemePalette;
 use super::text_input::TextInput;
+use crate::gpui_app::theme::ThemePalette;
 
-#[derive(Clone, Copy)]
-pub(crate) enum SearchBoxSize {
-    Compact,
-    Standard,
+/// 清空与手动删去全部文字一样派发一次 `TextInputEvent::Changed`，页面无需再次查询。
+pub(crate) fn ui_search_box(input: &Entity<TextInput>, palette: ThemePalette, cx: &App) -> Div {
+    search_box(input, palette, cx, 16.0, FONT_BODY_COMPACT).bg(palette.list_control)
 }
 
-/// 返回可继续设置宽度或附加清空按钮的搜索容器，输入状态始终归调用方所有。
-pub(crate) fn ui_search_box(
-    input: Entity<TextInput>,
-    size: SearchBoxSize,
+/// 双栏编辑器中的搜索框与相邻圆形操作等高，保留共用的清空事件和命中区域。
+pub(crate) fn editor_search_box(input: &Entity<TextInput>, palette: ThemePalette, cx: &App) -> Div {
+    search_box(input, palette, cx, 19.0, FONT_MD)
+}
+
+fn search_box(
+    input: &Entity<TextInput>,
     palette: ThemePalette,
+    cx: &App,
+    icon_size: f32,
+    font_size: f32,
 ) -> Div {
-    let (height, radius, icon, font) = match size {
-        SearchBoxSize::Compact => (28.0, RADIUS_CONTROL, 13.0, FONT_BODY_SM),
-        SearchBoxSize::Standard => (30.0, RADIUS_MD, 13.5, FONT_BODY_COMPACT),
-    };
-    let shell = div()
-        .h(px(height))
-        .px_2p5()
-        .rounded(px(radius))
+    div()
+        .debug_selector(|| "page-search".into())
+        .h(px(PAGE_CONTROL_HEIGHT_PX))
+        .px_3()
+        .rounded_full()
         .bg(palette.input_bg)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .flex()
-        .items_center();
-    let shell = match size {
-        SearchBoxSize::Compact => shell.gap_1p5(),
-        SearchBoxSize::Standard => shell.gap_2(),
-    };
-    shell
-        .child(svg().path("icons/search.svg").size(px(icon)).flex_shrink_0().text_color(palette.text_muted))
-        .child(div().flex_1().min_w_0().overflow_hidden().text_size(px(font)).text_color(palette.text_primary).child(input))
-}
-
-pub(crate) fn ui_search_clear_button(
-    id: impl Into<ElementId>,
-    palette: ThemePalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .w(px(18.0))
-        .h(px(18.0))
-        .rounded(px(RADIUS_CONTROL))
-        .cursor_pointer()
-        .hover(move |s| s.bg(palette.surface_subtle))
-        .on_click(on_click)
-        .flex()
         .items_center()
-        .justify_center()
+        .gap_1p5()
         .child(
             svg()
-                .path("icons/close.svg")
-                .size(px(12.0))
+                .path("icons/search.svg")
+                .size(px(icon_size))
+                .flex_shrink_0()
                 .text_color(palette.text_muted),
         )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_size(px(font_size))
+                .text_color(palette.text_primary)
+                .child(input.clone()),
+        )
+        .when(!input.read(cx).text().is_empty(), |row| {
+            let input = input.clone();
+            row.child(
+                div()
+                    .id(("search-clear", input.entity_id()))
+                    .debug_selector(|| "page-search-clear".into())
+                    .size(px(18.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(palette.surface_subtle))
+                    .on_click(move |_, _, cx| input.update(cx, |input, cx| input.clear(cx)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        svg()
+                            .path("icons/close.svg")
+                            .size(px(12.0))
+                            .text_color(palette.text_muted),
+                    ),
+            )
+        })
 }

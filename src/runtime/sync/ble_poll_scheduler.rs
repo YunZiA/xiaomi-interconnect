@@ -1,20 +1,41 @@
 //! 维护 BLE 最新剪贴板回退拉取的待办、节流和中断重排。
 
-use interconnect_core::driver_api::BleAddress as Address;
+use interconnect_core::driver_api::BleEndpoint;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// 链路健康（已有 WLAN 会话）时的周期兜底拉取间隔。
 pub(super) const PERIODIC_PULL_INTERVAL_HEALTHY: Duration = Duration::from_secs(45);
-/// 尚无 WLAN 会话（手机刚入网/端点待确认）时的周期兜底拉取间隔。
-/// 取 30 s：单次 GATT 会话实测中位约 13 s、p90 约 22 s。会话按设备粒度并发
-/// （`BleSessionManager::acquire`），30 s 使单设备占空比约 40–70%，
-/// 为射频时分与手机侧功耗留余量。
+/// 支持 BLE 5.0 扩展广播但尚无 WLAN 会话（手机刚入网/端点待确认）时的周期兜底拉取间隔。
+/// 取 30 s：扩展广播已负责秒级送达，30 s 仅作兜底与入网探测，为射频时分与手机侧功耗留余量。
 pub(super) const PERIODIC_PULL_INTERVAL_DEGRADED: Duration = Duration::from_secs(30);
+/// 本机不支持 BLE 5.0 扩展广播（如 macOS CoreBluetooth）且目标设备无 WLAN 会话时的纯蓝牙拉取间隔。
+/// 此时 GATT `RequestThumbnailInfo` 是唯一的手机→电脑剪贴板通道；单次轻量拉取实测约 1.5 s，
+/// 6 s 间隔兼顾约 3–4 s 的同步延迟与约 25% 的连接占空比，并在连续失败时自动退避。
+pub(super) const PERIODIC_PULL_INTERVAL_BLE_ONLY: Duration = Duration::from_secs(6);
+
+/// 按链路状态、本机 BLE 扩展广播能力及连续失败次数计算周期拉取间隔。
+pub(super) fn resolve_periodic_pull_interval(
+    has_wlan_session: bool,
+    extended_advertising: bool,
+    consecutive_failures: u8,
+) -> Duration {
+    if has_wlan_session {
+        return PERIODIC_PULL_INTERVAL_HEALTHY;
+    }
+    if extended_advertising {
+        return PERIODIC_PULL_INTERVAL_DEGRADED;
+    }
+    match consecutive_failures {
+        0 => PERIODIC_PULL_INTERVAL_BLE_ONLY,
+        1 => Duration::from_secs(15),
+        _ => PERIODIC_PULL_INTERVAL_DEGRADED,
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct LatestPull {
-    pub address: Address,
+    pub endpoint: BleEndpoint,
     pub device_name: String,
     pub signature: Vec<u8>,
 }
@@ -60,7 +81,7 @@ impl LatestPullScheduler {
     pub(super) fn observe(
         &mut self,
         device_id: &str,
-        address: Address,
+        endpoint: BleEndpoint,
         device_name: &str,
         signature: Vec<u8>,
         now: Instant,
@@ -69,7 +90,7 @@ impl LatestPullScheduler {
         let previous = self.started.get(device_id);
         if !should_queue_latest(previous, &signature, now, periodic) {
             if let Some(pull) = self.pending.get_mut(device_id) {
-                pull.address = address;
+                pull.endpoint = endpoint;
                 pull.device_name = device_name.to_string();
             }
             return;
@@ -86,7 +107,7 @@ impl LatestPullScheduler {
         self.pending.insert(
             device_id.to_owned(),
             LatestPull {
-                address,
+                endpoint,
                 device_name: device_name.to_owned(),
                 signature,
             },
@@ -96,7 +117,7 @@ impl LatestPullScheduler {
     pub(super) fn queue_periodic(
         &mut self,
         device_id: String,
-        address: Address,
+        endpoint: BleEndpoint,
         device_name: String,
         now: Instant,
         periodic: Duration,
@@ -108,7 +129,7 @@ impl LatestPullScheduler {
             return;
         }
         self.pending.entry(device_id).or_insert_with(|| LatestPull {
-            address,
+            endpoint,
             device_name,
             signature: previous.map(|(last, _)| last.clone()).unwrap_or_default(),
         });
@@ -172,19 +193,35 @@ impl LatestPullScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use interconnect_core::driver_api::{BleAddressKind, BleEndpointScope};
 
     /// 测试统一使用固定周期；调用方按链路状态选择健康/降级常量。
     const TEST_PERIODIC: Duration = Duration::from_secs(45);
+
+    fn test_opaque_endpoint() -> BleEndpoint {
+        BleEndpointScope::default().issue(b"fixture-ble-endpoint".to_vec(), None, BleAddressKind::Unknown)
+    }
 
     #[test]
     fn revoked_peer_drops_pending_and_rejects_late_interruption() {
         let now = Instant::now();
         let mut scheduler = LatestPullScheduler::default();
-        scheduler.observe("phone", Address::default(), "示例设备", vec![1], now, TEST_PERIODIC);
+        scheduler.observe(
+            "phone",
+            test_opaque_endpoint(),
+            "示例设备",
+            vec![1],
+            now,
+            TEST_PERIODIC,
+        );
         let pull = scheduler.pending("phone").unwrap().clone();
         scheduler.started("phone", now);
         scheduler.forget_device("phone");
-        assert!(!scheduler.interrupted(InterruptedLatestPull { device_id: "phone".into(), pull, started_at: now }));
+        assert!(!scheduler.interrupted(InterruptedLatestPull {
+            device_id: "phone".into(),
+            pull,
+            started_at: now
+        }));
         assert!(scheduler.pending("phone").is_none());
     }
 
@@ -192,13 +229,20 @@ mod tests {
     fn interruption_preserves_newer_advertisement_and_retries_without_poll_delay() {
         let now = Instant::now();
         let mut scheduler = LatestPullScheduler::default();
-        let address = Address::default();
-        scheduler.observe("phone", address, "手机", vec![1], now, TEST_PERIODIC);
+        let endpoint = test_opaque_endpoint();
+        scheduler.observe(
+            "phone",
+            endpoint.clone(),
+            "手机",
+            vec![1],
+            now,
+            TEST_PERIODIC,
+        );
         let pull = scheduler.pending("phone").unwrap().clone();
         scheduler.started("phone", now);
         scheduler.observe(
             "phone",
-            address,
+            endpoint,
             "更新名称",
             vec![2],
             now + Duration::from_millis(1),
@@ -222,10 +266,10 @@ mod tests {
     fn stale_interruption_cannot_requeue_over_a_newer_pull() {
         let now = Instant::now();
         let mut scheduler = LatestPullScheduler::default();
-        let address = Address::default();
+        let endpoint = test_opaque_endpoint();
         scheduler.queue_periodic(
             "phone".to_owned(),
-            address,
+            endpoint.clone(),
             "手机".to_owned(),
             now,
             TEST_PERIODIC,
@@ -234,7 +278,7 @@ mod tests {
         scheduler.started("phone", now);
         scheduler.observe(
             "phone",
-            address,
+            endpoint,
             "手机",
             vec![3],
             now + Duration::from_millis(120),
@@ -257,7 +301,7 @@ mod tests {
         let mut scheduler = LatestPullScheduler::default();
         scheduler.queue_periodic(
             "phone".to_owned(),
-            Address::default(),
+            test_opaque_endpoint(),
             "手机".to_owned(),
             now,
             TEST_PERIODIC,
@@ -276,12 +320,37 @@ mod tests {
     }
 
     #[test]
+    fn periodic_pull_interval_adapts_to_extended_advertising_and_failure_backoff() {
+        assert_eq!(
+            resolve_periodic_pull_interval(true, false, 0),
+            PERIODIC_PULL_INTERVAL_HEALTHY
+        );
+        assert_eq!(
+            resolve_periodic_pull_interval(false, true, 0),
+            PERIODIC_PULL_INTERVAL_DEGRADED
+        );
+        assert_eq!(
+            resolve_periodic_pull_interval(false, false, 0),
+            PERIODIC_PULL_INTERVAL_BLE_ONLY
+        );
+        assert_eq!(
+            resolve_periodic_pull_interval(false, false, 1),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            resolve_periodic_pull_interval(false, false, 2),
+            PERIODIC_PULL_INTERVAL_DEGRADED
+        );
+    }
+
+    #[test]
     fn forget_started_makes_forced_pull_immediately_due() {
         let start = Instant::now();
         let mut scheduler = LatestPullScheduler::default();
+        let endpoint = test_opaque_endpoint();
         scheduler.queue_periodic(
             "phone".to_owned(),
-            Address::default(),
+            endpoint.clone(),
             "手机".to_owned(),
             start,
             PERIODIC_PULL_INTERVAL_DEGRADED,
@@ -291,7 +360,7 @@ mod tests {
         let tick = |scheduler: &mut LatestPullScheduler, now: Instant| {
             scheduler.queue_periodic(
                 "phone".to_owned(),
-                Address::default(),
+                endpoint.clone(),
                 "手机".to_owned(),
                 now,
                 PERIODIC_PULL_INTERVAL_DEGRADED,
@@ -308,9 +377,10 @@ mod tests {
     fn degraded_interval_fires_periodic_pull_earlier_than_healthy() {
         let start = Instant::now();
         let mut scheduler = LatestPullScheduler::default();
+        let endpoint = test_opaque_endpoint();
         scheduler.queue_periodic(
             "phone".to_owned(),
-            Address::default(),
+            endpoint.clone(),
             "手机".to_owned(),
             start,
             PERIODIC_PULL_INTERVAL_DEGRADED,
@@ -320,7 +390,7 @@ mod tests {
         let tick = |scheduler: &mut LatestPullScheduler, now: Instant, periodic: Duration| {
             scheduler.queue_periodic(
                 "phone".to_owned(),
-                Address::default(),
+                endpoint.clone(),
                 "手机".to_owned(),
                 now,
                 periodic,

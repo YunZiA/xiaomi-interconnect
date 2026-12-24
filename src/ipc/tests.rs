@@ -1,0 +1,1054 @@
+//! 阶段 1 完整本地 IPC 集成测试：真实 `Runtime` + `IpcServer` + `IpcClient` + `AppClient::from_ipc`。
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::application_api::{
+    AppClient, AppError, AppResult, CloudSnapshot, HistoryFilter, HistoryQuery, HistoryRead,
+    MirrorNavigation, QrCodeChallenge, QrImageFormat, QrLoginTestDriver, QrTestCredential,
+    QrTestWaitDecision, QrWaitOutcome, SessionId, Update,
+};
+use crate::application_events::Domain;
+use crate::host::storage::ClipboardRecord;
+use crate::ipc::client::IpcClient;
+use crate::ipc::framing::{read_frame, write_frame};
+use crate::ipc::protocol::{ClientRole, RpcRequest, RpcResponse, WireMessage};
+use crate::ipc::server::IpcServer;
+use crate::ipc::transport::IpcStream;
+use crate::runtime::{runtime_build_id, Runtime};
+
+struct IpcTestHarness {
+    dir: PathBuf,
+    runtime: Arc<Runtime>,
+    server: Arc<IpcServer>,
+    ipc: Arc<IpcClient>,
+    client: AppClient,
+    activated: Arc<AtomicBool>,
+    shutdown_called: Arc<AtomicBool>,
+}
+
+impl IpcTestHarness {
+    async fn start() -> Self {
+        let hex = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let dir = PathBuf::from(format!("/tmp/xi-ipc-{hex}"));
+        std::fs::create_dir_all(&dir).expect("创建 IPC 测试临时目录");
+
+        let runtime = Runtime::open_for_test(&dir).expect("打开测试运行时");
+        let activated = Arc::new(AtomicBool::new(false));
+        let shutdown_called = Arc::new(AtomicBool::new(false));
+        let act_flag = Arc::clone(&activated);
+        let shut_flag = Arc::clone(&shutdown_called);
+
+        let server = IpcServer::start(
+            Arc::clone(&runtime),
+            Arc::new(move || {
+                act_flag.store(true, Ordering::SeqCst);
+            }),
+            Arc::new(move || {
+                shut_flag.store(true, Ordering::SeqCst);
+            }),
+        )
+        .expect("启动 IpcServer");
+
+        let ipc = IpcClient::connect(&dir, ClientRole::Ui)
+            .await
+            .expect("连接 IpcServer");
+        let client = AppClient::from_ipc(Arc::clone(&ipc));
+
+        Self {
+            dir,
+            runtime,
+            server,
+            ipc,
+            client,
+            activated,
+            shutdown_called,
+        }
+    }
+}
+
+impl Drop for IpcTestHarness {
+    fn drop(&mut self) {
+        self.server.stop();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[tokio::test]
+async fn full_13_domains_roundtrip_over_real_local_ipc() {
+    let harness = IpcTestHarness::start().await;
+    let client = &harness.client;
+
+    // 1. HelloAck 握手元信息校验
+    assert_eq!(harness.ipc.server_build_id(), runtime_build_id());
+    assert_eq!(harness.ipc.server_pid(), std::process::id());
+    assert_eq!(harness.ipc.data_dir(), harness.dir.as_path());
+    assert!(harness.server.has_ui_client());
+
+    // 2. Settings：读写与非法输入校验
+    client
+        .settings()
+        .set_device_name("ipc-fixture-desktop".into())
+        .await
+        .unwrap();
+    client.settings().set_notifications(false).await.unwrap();
+    client.settings().set_history_ttl(86400).await.unwrap();
+    let settings = client.settings().snapshot();
+    assert_eq!(settings.device_name, "ipc-fixture-desktop");
+    assert!(!settings.notifications_enabled);
+    assert_eq!(settings.history_ttl_seconds, 86400);
+    assert_eq!(harness.ipc.history_ttl_seconds(), 86400);
+    assert_eq!(
+        client.settings().set_device_name("   ".into()).await,
+        Err(AppError::InvalidInput)
+    );
+
+    // 3. Device：快照与刷新
+    let dev_state = client.device().snapshot();
+    assert_eq!(dev_state.build_id, runtime_build_id());
+    client.device().refresh().await.unwrap();
+
+    // 4. Clipboard：分页、搜索、收藏、删除、清空
+    for idx in 1..=3 {
+        harness
+            .runtime
+            .enqueue_record(ClipboardRecord {
+                id: 0,
+                content: format!("ipc-clip-{idx}"),
+                mime_type: "text/plain".into(),
+                is_across_devices: false,
+                source_device_id: None,
+                source_device_name: None,
+                source_device_type: None,
+                created_at_ms: chrono::Utc::now().timestamp_millis(),
+                is_favorite: false,
+            })
+            .unwrap();
+    }
+    let page = client
+        .clipboard()
+        .history_page(HistoryRead {
+            query: HistoryQuery::Clipboard {
+                filter: HistoryFilter::All,
+                search: "ipc-clip-2".into(),
+                ascending: false,
+            },
+            after: None,
+            offset: 0,
+            limit: 16,
+        })
+        .unwrap();
+    assert_eq!(page.history.len(), 1);
+    let target_id = page.history[0].id;
+    assert_eq!(page.history[0].content, "ipc-clip-2");
+    assert!(client.clipboard().next_expiry(&page.history).is_some());
+
+    client.clipboard().toggle_favorite(target_id).await.unwrap();
+    let fav_page = client
+        .clipboard()
+        .history_page(HistoryRead {
+            query: HistoryQuery::Clipboard {
+                filter: HistoryFilter::Favorites,
+                search: String::new(),
+                ascending: false,
+            },
+            after: None,
+            offset: 0,
+            limit: 16,
+        })
+        .unwrap();
+    assert_eq!(fav_page.history.len(), 1);
+    assert!(fav_page.history[0].is_favorite);
+
+    client.clipboard().delete_record(target_id).await.unwrap();
+    client.clipboard().clear_history().await.unwrap();
+    let empty_page = client
+        .clipboard()
+        .history_page(HistoryRead {
+            query: HistoryQuery::Clipboard {
+                filter: HistoryFilter::All,
+                search: String::new(),
+                ascending: false,
+            },
+            after: None,
+            offset: 0,
+            limit: 16,
+        })
+        .unwrap();
+    assert!(empty_page.history.is_empty());
+
+    // 5. Transfer：列表、任务、取消、删除、清空与 reply_receive_prompt
+    harness
+        .runtime
+        .file_transfer
+        .report_external_progress("ipc-task-1", "demo.bin", 512, 1024, false);
+    let list = client.transfer().list();
+    assert!(list.iter().any(|t| t.transfer_id == "ipc-task-1"));
+    let task = client.transfer().task("ipc-task-1").unwrap();
+    assert_eq!(task.transferred_bytes, 512);
+    assert!(!client.transfer().save_dir().as_os_str().is_empty());
+    client
+        .transfer()
+        .cancel("ipc-task-1".into())
+        .await
+        .unwrap();
+    client
+        .transfer()
+        .remove("ipc-task-1".into())
+        .await
+        .unwrap();
+    client.transfer().clear().await.unwrap();
+    assert!(client.transfer().list().is_empty());
+
+    let server_for_prompt = Arc::clone(&harness.server);
+    let prompt_registered = Arc::new(tokio::sync::Notify::new());
+    let prompt_registered_tx = Arc::clone(&prompt_registered);
+    harness
+        .runtime
+        .file_transfer
+        .install_confirmation_handler(Arc::new(move |prompt| {
+            if let Some(reply) = prompt.reply {
+                server_for_prompt.register_prompt("prompt-ipc-1".into(), reply);
+                prompt_registered_tx.notify_one();
+            }
+        }));
+    let rt_for_confirm = Arc::clone(&harness.runtime);
+    let confirm_task = tokio::task::spawn_blocking(move || {
+        rt_for_confirm
+            .file_transfer
+            .prompt_mishare_inbound_confirmation("demo.bin", 1024, "示例手机")
+    });
+    tokio::time::timeout(Duration::from_secs(3), prompt_registered.notified())
+        .await
+        .expect("应及时触发互传确认处理器");
+    assert!(client
+        .transfer()
+        .reply_receive_prompt("prompt-ipc-1".into(), true)
+        .await
+        .unwrap());
+    assert!(confirm_task.await.unwrap());
+    assert!(!client
+        .transfer()
+        .reply_receive_prompt("prompt-ipc-1".into(), false)
+        .await
+        .unwrap());
+
+    // 6. Mirror：快照与无效会话错误码
+    let mirror = client.mirror().snapshot();
+    assert!(!mirror.mirror_active);
+    assert_eq!(
+        client
+            .mirror()
+            .navigate(SessionId(uuid::Uuid::nil()), MirrorNavigation::Back)
+            .await,
+        Err(AppError::Cancelled)
+    );
+    assert_eq!(
+        client.mirror().stop_device(" ".into(), None).await,
+        Err(AppError::InvalidInput)
+    );
+
+    // 7. RemoteFile：状态查询与缺失挂载错误码
+    let rf_devices = client.remote_file().status().await.unwrap();
+    assert!(rf_devices.is_empty());
+    assert_eq!(
+        client
+            .remote_file()
+            .rename(
+                "fixture-peer".into(),
+                "/sdcard/a.txt".into(),
+                "/sdcard/b.txt".into()
+            )
+            .await,
+        Err(AppError::Internal("remote_file_rename_failed".into()))
+    );
+
+    // 8. Notification：分页与 relay
+    let notif = client
+        .notification()
+        .history_page(HistoryRead {
+            query: HistoryQuery::Notifications {
+                ids: None,
+                search: String::new(),
+            },
+            after: None,
+            offset: 0,
+            limit: 16,
+        })
+        .unwrap();
+    assert!(notif.notifications.is_empty());
+    let relay = client.notification().relay();
+    assert!(relay.notification_relay.is_empty());
+
+    // 9. Ring：快照与禁用服务错误码
+    let ring = client.ring().snapshot();
+    assert!(!ring.ringfind_active);
+    client
+        .settings()
+        .set_cross_device_flow_enabled(false)
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .ring()
+            .start("fixture-peer".into(), "示例手机".into())
+            .await,
+        Err(AppError::ServiceDisabled)
+    );
+
+    // 10. Hotspot：快照与未开启时手动连网错误透传
+    let hotspot = client.hotspot().snapshot();
+    assert!(hotspot.hotspot_devices.is_empty());
+    assert_eq!(
+        client.hotspot().connect_wifi("fixture-peer".into()).await,
+        Err(AppError::Internal("hotspot_not_active".into()))
+    );
+
+    // 11. Account：快照、代次与凭据元数据
+    let account = client.account().snapshot();
+    assert!(!account.logged_in);
+    assert_eq!(
+        client.account().generation(),
+        harness.runtime.account_session_generation()
+    );
+    let _meta = client.account().load_saved_login_metadata();
+
+    // 12. Cloud：缓存快照读取与未登录错误码
+    let uid = "fixture-cloud-uid";
+    let mut cached = CloudSnapshot::default();
+    cached.user_id = uid.into();
+    crate::services::micloud::save_cached_cloud_snapshot(&harness.dir, &cached);
+    let loaded = client.cloud().load_snapshot(uid).expect("应读到缓存云快照");
+    assert_eq!(loaded.user_id, uid);
+    let session = client.cloud().session(uid);
+    assert!(!session.is_current());
+    assert_eq!(session.sync(loaded).await, Err(AppError::NotLoggedIn));
+
+    // 13. Diagnostics::summary + read_domain + System::shutdown
+    let snap = client.fetch_snapshot();
+    let summary = client.diagnostics().summary(&snap);
+    assert!(summary.contains(runtime_build_id()));
+    let update = client
+        .read_domain(
+            Domain::Settings,
+            None,
+            HistoryRead {
+                query: HistoryQuery::Hidden,
+                after: None,
+                offset: 0,
+                limit: 0,
+            },
+        )
+        .unwrap();
+    assert!(matches!(update, Update::Settings(_)));
+
+    assert!(!harness.activated.load(Ordering::SeqCst));
+    client.system().shutdown();
+    assert!(harness.shutdown_called.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn domain_changed_push_and_transfer_burst_coalescing() {
+    let harness = IpcTestHarness::start().await;
+    let client = &harness.client;
+
+    let mut sub_settings = client.subscribe(Domain::Settings);
+    let mut sub_transfer = client.subscribe(Domain::Transfer);
+
+    // 触发 Settings 变更并验证实时推送到 IPC 客户端
+    client.settings().set_tray_flash(false).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), sub_settings.changed())
+        .await
+        .expect("应及时收到 Settings 领域变更推送")
+        .unwrap();
+
+    // 突发 1000 次同一组互传任务进度通知，验证跨进程增量合并
+    for i in 0..1000 {
+        let id = if i % 2 == 0 {
+            "burst-task-a"
+        } else {
+            "burst-task-b"
+        };
+        harness.runtime.changes.transfer(id);
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while seen.len() < 2 && tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(())) = tokio::time::timeout(Duration::from_millis(300), sub_transfer.changed()).await
+        {
+            if let Some(ids) = sub_transfer.take_tasks() {
+                for id in ids {
+                    seen.insert(id);
+                }
+            }
+        }
+    }
+    assert!(seen.contains("burst-task-a"), "应收到 burst-task-a 增量推送");
+    assert!(seen.contains("burst-task-b"), "应收到 burst-task-b 增量推送");
+}
+
+#[tokio::test]
+async fn server_stop_wakes_wait_disconnected_and_cancels_requests() {
+    let harness = IpcTestHarness::start().await;
+    assert!(!harness.ipc.is_disconnected());
+
+    harness.server.stop();
+    tokio::time::timeout(Duration::from_secs(3), harness.ipc.wait_disconnected())
+        .await
+        .expect("服务端停止后应立即唤醒 wait_disconnected");
+    assert!(harness.ipc.is_disconnected());
+
+    // 断连后异步与同步请求均应立即返回 AppError::Cancelled
+    assert_eq!(
+        harness.client.device().refresh().await,
+        Err(AppError::Cancelled)
+    );
+    assert_eq!(
+        harness.client.read_domain(
+            Domain::Device,
+            None,
+            HistoryRead {
+                query: HistoryQuery::Hidden,
+                after: None,
+                offset: 0,
+                limit: 0,
+            }
+        ),
+        Err(AppError::Cancelled)
+    );
+}
+
+/// 跨进程扫码登录测试驱动，用于精确同步服务端轮询进入、放行与取消事件。
+struct IpcGateQrDriver {
+    release: Arc<tokio::sync::Notify>,
+    entered_wait: Arc<tokio::sync::Notify>,
+    cancelled: Arc<tokio::sync::Notify>,
+    cancelled_flag: Arc<AtomicBool>,
+    decision: Mutex<Option<AppResult<QrTestWaitDecision>>>,
+}
+
+impl IpcGateQrDriver {
+    fn new(decision: AppResult<QrTestWaitDecision>) -> Arc<Self> {
+        Arc::new(Self {
+            release: Arc::new(tokio::sync::Notify::new()),
+            entered_wait: Arc::new(tokio::sync::Notify::new()),
+            cancelled: Arc::new(tokio::sync::Notify::new()),
+            cancelled_flag: Arc::new(AtomicBool::new(false)),
+            decision: Mutex::new(Some(decision)),
+        })
+    }
+}
+
+impl QrLoginTestDriver for IpcGateQrDriver {
+    fn start(
+        &self,
+        _device_id: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = AppResult<QrCodeChallenge>> + Send + 'static>,
+    > {
+        Box::pin(async {
+            Ok(QrCodeChallenge {
+                image_bytes: Arc::from([0x89, b'P', b'N', b'G'].as_slice()),
+                image_format: QrImageFormat::Png,
+                expires_in: Duration::from_secs(120),
+            })
+        })
+    }
+
+    fn wait(
+        &self,
+        mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = AppResult<QrTestWaitDecision>> + Send + 'static>,
+    > {
+        let release = Arc::clone(&self.release);
+        let entered_wait = Arc::clone(&self.entered_wait);
+        let cancelled = Arc::clone(&self.cancelled);
+        let cancelled_flag = Arc::clone(&self.cancelled_flag);
+        let decision = self
+            .decision
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or(Ok(QrTestWaitDecision::Expired));
+        Box::pin(async move {
+            entered_wait.notify_one();
+            if *cancel_rx.borrow() {
+                cancelled_flag.store(true, Ordering::SeqCst);
+                cancelled.notify_one();
+                return Ok(QrTestWaitDecision::Cancelled);
+            }
+            tokio::select! {
+                _ = release.notified() => decision,
+                _ = cancel_rx.changed() => {
+                    cancelled_flag.store(true, Ordering::SeqCst);
+                    cancelled.notify_one();
+                    Ok(QrTestWaitDecision::Cancelled)
+                }
+            }
+        })
+    }
+}
+
+fn fixture_qr_credential() -> QrTestCredential {
+    QrTestCredential {
+        user_id: "fixture-user".into(),
+        service_token: "fixture-service-token".into(),
+        c_user_id: "fixture-c-user".into(),
+        ssecurity: "fixture-ssecurity".into(),
+        pass_token: "fixture-pass-token".into(),
+    }
+}
+
+#[tokio::test]
+async fn qr_login_roundtrip_over_real_local_ipc() {
+    let harness = IpcTestHarness::start().await;
+    let driver = IpcGateQrDriver::new(Ok(QrTestWaitDecision::Authenticated(
+        fixture_qr_credential(),
+    )));
+    harness
+        .server
+        .client()
+        .account()
+        .set_qr_test_driver(driver.clone());
+
+    let mut sub_account = harness.client.subscribe(Domain::Account);
+
+    let session = harness.client.account().qr_login_session();
+    let challenge = session.start().await.expect("跨进程启动扫码会话应成功");
+    assert_eq!(challenge.image_format, QrImageFormat::Png);
+    assert_eq!(challenge.image_bytes.as_ref(), &[0x89, b'P', b'N', b'G']);
+    assert_eq!(challenge.expires_in, Duration::from_secs(120));
+
+    let wait_task = tokio::spawn(session.wait_for_authentication());
+    tokio::time::timeout(Duration::from_secs(3), driver.entered_wait.notified())
+        .await
+        .expect("守护进程应及时进入扫码轮询");
+    driver.release.notify_one();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(3), wait_task)
+        .await
+        .expect("等待跨进程扫码授权结果超时")
+        .expect("扫码等待任务异常退出")
+        .expect("跨进程扫码授权应返回成功");
+    assert_eq!(outcome, QrWaitOutcome::Authenticated);
+
+    assert_eq!(harness.runtime.is_logged_in(), 1);
+    let installed = harness
+        .runtime
+        .current_credential()
+        .expect("守护进程应已安装扫码登录凭据");
+    assert_eq!(installed.user_id, "fixture-user");
+    assert_eq!(installed.pass_token.as_deref(), Some("fixture-pass-token"));
+
+    tokio::time::timeout(Duration::from_secs(3), sub_account.changed())
+        .await
+        .expect("扫码登录成功后应推送 Account 领域变更")
+        .unwrap();
+    let snapshot = harness.client.account().snapshot();
+    assert!(snapshot.logged_in);
+    assert_eq!(snapshot.account_user_id, "fixture-user");
+}
+
+#[tokio::test]
+async fn qr_login_cancel_and_drop_over_ipc_abort_server_session() {
+    let harness = IpcTestHarness::start().await;
+
+    // 显式调用 cancel() 应立即结束客户端等待并通知守护进程中止轮询。
+    let driver_cancel = IpcGateQrDriver::new(Ok(QrTestWaitDecision::Expired));
+    harness
+        .server
+        .client()
+        .account()
+        .set_qr_test_driver(driver_cancel.clone());
+
+    let session = harness.client.account().qr_login_session();
+    session.start().await.expect("启动首次扫码会话应成功");
+    let wait_task = tokio::spawn(session.wait_for_authentication());
+    tokio::time::timeout(Duration::from_secs(3), driver_cancel.entered_wait.notified())
+        .await
+        .expect("守护进程应进入首次扫码轮询");
+
+    session.cancel();
+    let wait_result = tokio::time::timeout(Duration::from_secs(3), wait_task)
+        .await
+        .expect("cancel() 后客户端等待应立即返回")
+        .expect("等待任务异常退出");
+    assert_eq!(wait_result, Err(AppError::Cancelled));
+    tokio::time::timeout(Duration::from_secs(3), driver_cancel.cancelled.notified())
+        .await
+        .expect("cancel() 应及时中止守护进程侧扫码轮询");
+    assert!(driver_cancel.cancelled_flag.load(Ordering::SeqCst));
+
+    // 释放 QrLoginSession 句柄时 Drop 应同样立即中止守护进程侧轮询。
+    let driver_drop = IpcGateQrDriver::new(Ok(QrTestWaitDecision::Expired));
+    harness
+        .server
+        .client()
+        .account()
+        .set_qr_test_driver(driver_drop.clone());
+
+    let session = harness.client.account().qr_login_session();
+    session.start().await.expect("启动第二次扫码会话应成功");
+    let wait_task = tokio::spawn(session.wait_for_authentication());
+    tokio::time::timeout(Duration::from_secs(3), driver_drop.entered_wait.notified())
+        .await
+        .expect("守护进程应进入第二次扫码轮询");
+
+    drop(session);
+    let wait_result = tokio::time::timeout(Duration::from_secs(3), wait_task)
+        .await
+        .expect("Drop 后客户端等待应立即返回")
+        .expect("等待任务异常退出");
+    assert_eq!(wait_result, Err(AppError::Cancelled));
+    tokio::time::timeout(Duration::from_secs(3), driver_drop.cancelled.notified())
+        .await
+        .expect("Drop 应及时中止守护进程侧扫码轮询");
+    assert!(driver_drop.cancelled_flag.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn qr_login_disconnect_from_ui_window_close_aborts_daemon_poll() {
+    let harness = IpcTestHarness::start().await;
+    let driver = IpcGateQrDriver::new(Ok(QrTestWaitDecision::Expired));
+    harness
+        .server
+        .client()
+        .account()
+        .set_qr_test_driver(driver.clone());
+
+    // 使用独立原始连接模拟 `--ui` 进程直接退出/关闭窗口（未发送 Cancel 帧）时的断连清理。
+    let stream = IpcStream::connect(&harness.dir)
+        .await
+        .expect("建立原始 IPC 连接应成功");
+    let (mut reader, mut writer) = stream.into_split();
+
+    write_frame(
+        &mut writer,
+        &WireMessage::Hello {
+            build_id: runtime_build_id().to_string(),
+            role: ClientRole::Ui,
+        },
+    )
+    .await
+    .expect("发送 Hello 应成功");
+    let ack = read_frame::<_, WireMessage>(&mut reader)
+        .await
+        .expect("读取 HelloAck 应成功");
+    let generation = match ack {
+        Some(WireMessage::HelloAck {
+            account_generation, ..
+        }) => account_generation,
+        other => panic!("预期 HelloAck，实际收到：{other:?}"),
+    };
+
+    write_frame(
+        &mut writer,
+        &WireMessage::Request {
+            id: 1,
+            op: RpcRequest::AccountQrLoginStart {
+                session_id: 99,
+                generation,
+            },
+        },
+    )
+    .await
+    .expect("发送 AccountQrLoginStart 应成功");
+    let start_resp = read_frame::<_, WireMessage>(&mut reader)
+        .await
+        .expect("读取 AccountQrLoginStart 应答应成功");
+    assert!(matches!(
+        start_resp,
+        Some(WireMessage::Response {
+            id: 1,
+            result: Ok(RpcResponse::QrCodeChallenge { .. }),
+        })
+    ));
+
+    write_frame(
+        &mut writer,
+        &WireMessage::Request {
+            id: 2,
+            op: RpcRequest::AccountQrLoginWait {
+                session_id: 99,
+                generation,
+            },
+        },
+    )
+    .await
+    .expect("发送 AccountQrLoginWait 应成功");
+    tokio::time::timeout(Duration::from_secs(3), driver.entered_wait.notified())
+        .await
+        .expect("守护进程应进入扫码轮询");
+
+    // 直接关闭连接（模拟界面进程退出），守护进程必须立即中止在途扫码轮询。
+    drop(writer);
+    drop(reader);
+
+    tokio::time::timeout(Duration::from_secs(3), driver.cancelled.notified())
+        .await
+        .expect("界面断连后守护进程应立即中止扫码轮询");
+    assert!(driver.cancelled_flag.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn qr_login_over_ipc_rejects_stale_credential_after_generation_mismatch() {
+    let harness = IpcTestHarness::start().await;
+    let driver = IpcGateQrDriver::new(Ok(QrTestWaitDecision::Authenticated(
+        fixture_qr_credential(),
+    )));
+    harness
+        .server
+        .client()
+        .account()
+        .set_qr_test_driver(driver.clone());
+
+    let session = harness.client.account().qr_login_session();
+    let challenge = session.start().await.expect("启动扫码会话应成功");
+    assert_eq!(challenge.image_format, QrImageFormat::Png);
+
+    let wait_task = tokio::spawn(session.wait_for_authentication());
+    tokio::time::timeout(Duration::from_secs(3), driver.entered_wait.notified())
+        .await
+        .expect("守护进程应进入扫码轮询");
+
+    // 在授权返回前执行退出登录推进账号代次，旧会话放行后必须被拒绝且不落盘凭据。
+    harness.client.account().logout().await.unwrap();
+    driver.release.notify_one();
+
+    let result = tokio::time::timeout(Duration::from_secs(3), wait_task)
+        .await
+        .expect("等待代次失配结果超时")
+        .expect("等待任务异常退出");
+    assert_eq!(result, Err(AppError::Cancelled));
+    assert_eq!(harness.runtime.is_logged_in(), 0);
+    assert!(harness.runtime.current_credential().is_none());
+}
+
+#[tokio::test]
+async fn authoritative_account_generation_updates_immediately_on_qr_login_and_logout() {
+    let harness = IpcTestHarness::start().await;
+    let initial_gen = harness.ipc.account_generation();
+    assert_eq!(harness.ipc.current_uid(), None);
+
+    let driver = IpcGateQrDriver::new(Ok(QrTestWaitDecision::Authenticated(
+        fixture_qr_credential(),
+    )));
+    driver.release.notify_one();
+    harness
+        .server
+        .client()
+        .account()
+        .set_qr_test_driver(driver);
+
+    let session = harness.client.account().qr_login_session();
+    session.start().await.expect("启动扫码会话应成功");
+    let outcome = session
+        .wait_for_authentication()
+        .await
+        .expect("跨进程扫码授权应成功");
+    assert_eq!(outcome, QrWaitOutcome::Authenticated);
+
+    // 应答返回瞬间即携带服务端权威代次与 UID，不依赖额外 StateSync 或客户端猜测。
+    let after_login_gen = harness.runtime.account_session_generation();
+    assert_eq!(after_login_gen, initial_gen + 1);
+    assert_eq!(harness.ipc.account_generation(), after_login_gen);
+    assert_eq!(harness.ipc.current_uid().as_deref(), Some("fixture-user"));
+
+    harness.client.account().logout().await.unwrap();
+    let after_logout_gen = harness.runtime.account_session_generation();
+    assert_eq!(after_logout_gen, after_login_gen + 1);
+    assert_eq!(harness.ipc.account_generation(), after_logout_gen);
+    assert_eq!(harness.ipc.current_uid(), None);
+}
+
+#[tokio::test]
+async fn late_wait_shutdown_and_wait_disconnected_return_immediately() {
+    let harness = IpcTestHarness::start().await;
+
+    // 广播退出时没有任何活跃订阅者，随后晚调用的 wait_shutdown() 必须立即返回。
+    harness.server.broadcast_shutdown();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(2), harness.ipc.wait_shutdown())
+        .await
+        .expect("晚订阅的 wait_shutdown() 必须立即返回");
+
+    // 服务端停止断连后没有任何活跃订阅者，随后晚调用的 wait_disconnected() 必须立即返回。
+    harness.server.stop();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !harness.ipc.is_disconnected() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(harness.ipc.is_disconnected());
+    tokio::time::timeout(Duration::from_secs(2), harness.ipc.wait_disconnected())
+        .await
+        .expect("晚订阅的 wait_disconnected() 必须立即返回");
+}
+
+#[tokio::test]
+async fn out_of_order_cloud_snapshot_commits_ignore_stale_write_seq() {
+    let harness = IpcTestHarness::start().await;
+    let driver = IpcGateQrDriver::new(Ok(QrTestWaitDecision::Authenticated(
+        fixture_qr_credential(),
+    )));
+    driver.release.notify_one();
+    harness
+        .server
+        .client()
+        .account()
+        .set_qr_test_driver(driver);
+
+    let qr = harness.client.account().qr_login_session();
+    qr.start().await.unwrap();
+    assert_eq!(
+        qr.wait_for_authentication().await.unwrap(),
+        QrWaitOutcome::Authenticated
+    );
+
+    let generation = harness.ipc.account_generation();
+    let mut newer = CloudSnapshot::default();
+    newer.user_id = "fixture-user".into();
+    newer.synced_at_ms = 2000;
+
+    let mut older = CloudSnapshot::default();
+    older.user_id = "fixture-user".into();
+    older.synced_at_ms = 1000;
+
+    // 模拟乱序到达：write_seq=2 先提交，随后 write_seq=1 到达，服务端必须拒绝旧序号覆盖。
+    harness
+        .ipc
+        .request_async(RpcRequest::CloudSaveSnapshot {
+            uid: "fixture-user".into(),
+            generation,
+            write_seq: 2,
+            snapshot: newer,
+        })
+        .await
+        .unwrap();
+    harness
+        .ipc
+        .request_async(RpcRequest::CloudSaveSnapshot {
+            uid: "fixture-user".into(),
+            generation,
+            write_seq: 1,
+            snapshot: older,
+        })
+        .await
+        .unwrap();
+
+    let loaded = harness
+        .client
+        .cloud()
+        .load_snapshot("fixture-user")
+        .expect("应读到已落盘云快照");
+    assert_eq!(loaded.synced_at_ms, 2000);
+}
+
+#[tokio::test]
+async fn reconnected_ui_client_can_save_cloud_snapshot_after_previous_writes() {
+    let harness = IpcTestHarness::start().await;
+    let driver = IpcGateQrDriver::new(Ok(QrTestWaitDecision::Authenticated(
+        fixture_qr_credential(),
+    )));
+    driver.release.notify_one();
+    harness
+        .server
+        .client()
+        .account()
+        .set_qr_test_driver(driver);
+
+    let qr = harness.client.account().qr_login_session();
+    qr.start().await.unwrap();
+    assert_eq!(
+        qr.wait_for_authentication().await.unwrap(),
+        QrWaitOutcome::Authenticated
+    );
+
+    let generation = harness.ipc.account_generation();
+    let mut first_ui_snapshot = CloudSnapshot::default();
+    first_ui_snapshot.user_id = "fixture-user".into();
+    first_ui_snapshot.synced_at_ms = 2000;
+
+    // 模拟首个 UI 实例已写入到较高序号（如 20）。
+    harness
+        .ipc
+        .request_async(RpcRequest::CloudSaveSnapshot {
+            uid: "fixture-user".into(),
+            generation,
+            write_seq: 20,
+            snapshot: first_ui_snapshot,
+        })
+        .await
+        .unwrap();
+
+    // 模拟 UI 重启建立全新 IPC 连接，新客户端写入序号从 1 重新开始，必须正常落盘。
+    let second_ipc = IpcClient::connect(&harness.dir, ClientRole::Ui)
+        .await
+        .expect("重启后的 UI 应能连接守护进程");
+    let second_client = AppClient::from_ipc(Arc::clone(&second_ipc));
+
+    let mut restarted_ui_snapshot = CloudSnapshot::default();
+    restarted_ui_snapshot.user_id = "fixture-user".into();
+    restarted_ui_snapshot.synced_at_ms = 3000;
+    second_ipc
+        .request_async(RpcRequest::CloudSaveSnapshot {
+            uid: "fixture-user".into(),
+            generation,
+            write_seq: 1,
+            snapshot: restarted_ui_snapshot,
+        })
+        .await
+        .unwrap();
+
+    let loaded = second_client
+        .cloud()
+        .load_snapshot("fixture-user")
+        .expect("重启后的 UI 写入应已落盘");
+    assert_eq!(loaded.synced_at_ms, 3000);
+
+    // 旧 UI 连接滞后到达的高序号写入不得覆盖新 UI 连接已落盘的快照。
+    let mut stale_old_ui_snapshot = CloudSnapshot::default();
+    stale_old_ui_snapshot.user_id = "fixture-user".into();
+    stale_old_ui_snapshot.synced_at_ms = 2500;
+    harness
+        .ipc
+        .request_async(RpcRequest::CloudSaveSnapshot {
+            uid: "fixture-user".into(),
+            generation,
+            write_seq: 99,
+            snapshot: stale_old_ui_snapshot,
+        })
+        .await
+        .unwrap();
+
+    let after_stale = second_client
+        .cloud()
+        .load_snapshot("fixture-user")
+        .expect("应保留新 UI 连接落盘的云快照");
+    assert_eq!(after_stale.synced_at_ms, 3000);
+}
+
+struct OversizedQrDriver;
+
+impl QrLoginTestDriver for OversizedQrDriver {
+    fn start(
+        &self,
+        _device_id: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = AppResult<QrCodeChallenge>> + Send + 'static>,
+    > {
+        Box::pin(async {
+            // Vec<u8> 按 JSON 数组编码每字节占 2 字节，35 MiB 原始字节编码后超过 64 MiB 帧上限。
+            Ok(QrCodeChallenge {
+                image_bytes: Arc::from(vec![0u8; 35 * 1024 * 1024]),
+                image_format: QrImageFormat::Png,
+                expires_in: Duration::from_secs(120),
+            })
+        })
+    }
+
+    fn wait(
+        &self,
+        _cancel_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = AppResult<QrTestWaitDecision>> + Send + 'static>,
+    > {
+        Box::pin(async { Ok(QrTestWaitDecision::Cancelled) })
+    }
+}
+
+#[tokio::test]
+async fn oversized_ipc_response_returns_fallback_error_and_keeps_connection_alive() {
+    let harness = IpcTestHarness::start().await;
+    harness
+        .server
+        .client()
+        .account()
+        .set_qr_test_driver(Arc::new(OversizedQrDriver));
+
+    let session = harness.client.account().qr_login_session();
+    let err = session
+        .start()
+        .await
+        .expect_err("超限响应必须返回兜底错误");
+    assert_eq!(err, AppError::Internal("response_too_large".into()));
+
+    // 连接必须保持存活，后续普通 RPC 正常返回。
+    assert!(!harness.ipc.is_disconnected());
+    let settings = harness.client.settings().snapshot();
+    assert!(!settings.device_name.is_empty());
+}
+
+#[tokio::test]
+async fn open_mishare_send_queues_for_cold_ui_and_delivers_once() {
+    let hex = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let dir = PathBuf::from(format!("/tmp/xi-ipc-msend-cold-{hex}"));
+    std::fs::create_dir_all(&dir).expect("创建冷启动互传测试目录");
+    let runtime = Runtime::open_for_test(&dir).expect("打开测试运行时");
+    let activated = Arc::new(AtomicBool::new(false));
+    let act_flag = Arc::clone(&activated);
+    let server = IpcServer::start(
+        runtime,
+        Arc::new(move || {
+            act_flag.store(true, Ordering::SeqCst);
+        }),
+        Arc::new(|| {}),
+    )
+    .expect("启动测试 IpcServer");
+
+    let expected = vec![PathBuf::from("/tmp/demo-a.png"), PathBuf::from("/tmp/demo-b.pdf")];
+    server.dispatch_open_mishare_send(expected.clone());
+    assert!(
+        activated.load(Ordering::SeqCst),
+        "投递访达互传请求应立即触发唤醒主界面回调"
+    );
+
+    let first_ui = IpcClient::connect(&dir, ClientRole::Ui)
+        .await
+        .expect("连接首个 UI 客户端");
+    let received = tokio::time::timeout(Duration::from_secs(2), first_ui.wait_open_mishare_send())
+        .await
+        .expect("首个连入的 UI 客户端应立即收到暂存文件列表");
+    assert_eq!(received, expected);
+
+    // 第二个后连入的 UI 客户端不得重复收到已消费的暂存列表。
+    let second_ui = IpcClient::connect(&dir, ClientRole::Ui)
+        .await
+        .expect("连接第二个 UI 客户端");
+    let second_res =
+        tokio::time::timeout(Duration::from_millis(120), second_ui.wait_open_mishare_send()).await;
+    assert!(second_res.is_err(), "第二个 UI 客户端不得重复消费暂存互传请求");
+
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn open_mishare_send_rpc_broadcasts_to_connected_ui_and_activates() {
+    let harness = IpcTestHarness::start().await;
+    let launcher = IpcClient::connect(&harness.dir, ClientRole::Launcher)
+        .await
+        .expect("连接 Launcher 客户端");
+
+    let expected = vec![PathBuf::from("/tmp/live-send.zip")];
+    harness.activated.store(false, Ordering::SeqCst);
+    launcher
+        .request_async(RpcRequest::OpenMiShareSend {
+            paths: expected.clone(),
+        })
+        .await
+        .expect("发送 OpenMiShareSend RPC 应成功");
+
+    let received =
+        tokio::time::timeout(Duration::from_secs(2), harness.ipc.wait_open_mishare_send())
+            .await
+            .expect("已连接的 UI 客户端应即时收到 OpenMiShareSend 事件");
+    assert_eq!(received, expected);
+    assert!(
+        harness.activated.load(Ordering::SeqCst),
+        "OpenMiShareSend RPC 应触发唤醒主界面回调"
+    );
+}

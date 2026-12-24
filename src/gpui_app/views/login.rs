@@ -1,21 +1,50 @@
-use crate::gpui_app::components::tokens::{FONT_BODY_LG, FONT_BODY_SM, FONT_CAPTION, FONT_MD, RADIUS_CONTROL, RADIUS_SM};
-use gpui::{
-    div, img, prelude::*, px, Context, Focusable, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, Window,
-};
+//! 小米账号登录页：默认展示扫码登录，并支持切换至账号密码与二次验证码登录。
 
-use crate::gpui_app::assets::{app_icon, sidebar_icon};
-use crate::application_api::{LoginAction, LoginOutcome, LoginSession, VerifyChannel};
-use crate::gpui_app::components::{
-    ui_button, ui_checkbox, ui_icon_button, ButtonSize, ButtonVariant, CheckboxShape,
-    FocusScopeExt, InputFrameStyle, WindowDragExt, ui_input_frame,
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::{prelude::*, Context, Entity};
+
+use crate::application_api::{
+    AppError, LoginAction, LoginOutcome, LoginSession, QrCodeChallenge, QrImageFormat,
+    QrLoginSession, QrWaitOutcome, VerifyChannel,
 };
 use crate::gpui_app::store::{ConfirmGuard, ViewServices};
 use crate::gpui_app::text_input::{TextInput, TextInputEvent};
-use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page::{impl_page_services, PageEvent, WorkspacePage};
-use gpui::{Entity, Render};
-use std::time::Duration;
+
+mod form;
+mod layout;
+#[cfg(test)]
+mod layout_tests;
+mod qr;
+
+/// 登录方式切换枚举，默认优先使用手机扫码登录。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LoginMode {
+    #[default]
+    Qr,
+    Password,
+}
+
+/// 扫码登录界面的五态展示模型。
+#[derive(Clone)]
+enum QrUiState {
+    Loading,
+    Ready {
+        image: Arc<gpui::Image>,
+    },
+    Expired {
+        image: Option<Arc<gpui::Image>>,
+    },
+    Cancelled {
+        image: Option<Arc<gpui::Image>>,
+    },
+    Failed {
+        image: Option<Arc<gpui::Image>>,
+        message: String,
+    },
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LoginStage {
@@ -23,10 +52,31 @@ enum LoginStage {
     EnterCode(VerifyChannel),
 }
 
+/// 已保存登录凭据的四态懒加载状态机，避免切换模式重复查密钥环或在非活跃期滞留明文密码。
+enum SavedCredentialsState {
+    Unloaded,
+    Loading,
+    LoadedPendingFill {
+        account: String,
+        password: String,
+        remember: bool,
+    },
+    Consumed,
+}
+
 pub(crate) struct LoginView {
     services: ViewServices,
     confirm: ConfirmGuard,
     active: bool,
+    login_mode: LoginMode,
+    qr_state: QrUiState,
+    /// 单调递增的扫码代次，用于丢弃已被取消或切换后迟到的异步回调。
+    qr_epoch: u64,
+    qr_session: Option<QrLoginSession>,
+    /// 单调递增的密码/验证码登录尝试代次，用于丢弃迟到或已失效的登录异步回写。
+    login_attempt_epoch: u64,
+    /// 当前登录页激活周期内的密钥环凭据懒加载状态。
+    saved_credentials: SavedCredentialsState,
     remember_password: bool,
     resend_cooldown_secs: u32,
     login_stage: LoginStage,
@@ -40,12 +90,16 @@ impl_page_services!(LoginView);
 
 impl LoginView {
     pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
-        let account_input =
-            cx.new(|cx| TextInput::new(cx, "手机号 / 邮箱 / 小米 ID", false).with_tab_index(1));
-        let password_input =
-            cx.new(|cx| TextInput::new(cx, "请输入小米账号密码", true).with_tab_index(2));
-        let code_input =
-            cx.new(|cx| TextInput::new(cx, "请输入 6 位验证码", false).with_tab_index(3));
+        let account_input = cx.new(|cx| TextInput::new(cx, "小米账号", false).with_tab_index(1));
+        let password_input = cx.new(|cx| TextInput::new(cx, "密码", true).with_tab_index(2));
+        let code_input = cx.new(|cx| TextInput::new(cx, "6 位验证码", false).with_tab_index(3));
+        // 监听账号框内容变化，确保右侧一键清空按钮即时显隐。
+        cx.subscribe(&account_input, |_, _, event: &TextInputEvent, cx| {
+            if matches!(event, TextInputEvent::Changed(_)) {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.subscribe(&password_input, |this, _, event: &TextInputEvent, cx| {
             if let TextInputEvent::Submitted(_) = event {
                 this.submit_login_step(cx);
@@ -66,6 +120,12 @@ impl LoginView {
             services,
             confirm: ConfirmGuard::default(),
             active: false,
+            login_mode: LoginMode::Qr,
+            qr_state: QrUiState::Loading,
+            qr_epoch: 0,
+            qr_session: None,
+            login_attempt_epoch: 0,
+            saved_credentials: SavedCredentialsState::Unloaded,
             remember_password: true,
             resend_cooldown_secs: 0,
             login_stage: LoginStage::Credentials,
@@ -76,7 +136,8 @@ impl LoginView {
             code_input,
         }
     }
-    /// 启动时迁移旧登录缓存；只有需要登录时才读取系统密钥环。
+
+    /// 启动时迁移旧登录缓存；未登录时激活登录页（默认进入扫码模式，不主动触发密钥环读取）。
     pub(crate) fn initialize_saved_login(&mut self, cx: &mut Context<Self>) {
         let client = self.client.clone();
         cx.background_executor()
@@ -90,39 +151,238 @@ impl LoginView {
             self.on_activate(cx);
         }
     }
-    fn open_login_view(&mut self, cx: &mut Context<Self>) {
-        self.login_stage = LoginStage::Credentials;
-        self.login_error = None;
+
+    /// 取消当前在途扫码会话并推进代次，确保旧异步任务回写被忽略。
+    fn cancel_qr_session(&mut self) {
+        self.qr_epoch = self.qr_epoch.wrapping_add(1);
+        if let Some(session) = self.qr_session.take() {
+            session.cancel();
+        }
+    }
+
+    fn map_qr_image(challenge: QrCodeChallenge) -> Arc<gpui::Image> {
+        let format = match challenge.image_format {
+            QrImageFormat::Png => gpui::ImageFormat::Png,
+            QrImageFormat::Jpeg => gpui::ImageFormat::Jpeg,
+            QrImageFormat::Webp => gpui::ImageFormat::Webp,
+            QrImageFormat::Gif => gpui::ImageFormat::Gif,
+        };
+        Arc::new(gpui::Image::from_bytes(
+            format,
+            challenge.image_bytes.to_vec(),
+        ))
+    }
+
+    /// 发起新一轮扫码登录：拉取二维码并在有效代次内等待手机确认授权。
+    pub(crate) fn start_qr_login(&mut self, cx: &mut Context<Self>) {
+        self.cancel_qr_session();
+        let epoch = self.qr_epoch;
+        self.qr_state = QrUiState::Loading;
+        let session = self.client.account().qr_login_session();
+        let start_fut = session.start();
+        self.qr_session = Some(session);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let start_result = start_fut.await;
+            let wait_pair = match this.update(cx, |this, cx| {
+                if !this.active || this.login_mode != LoginMode::Qr || this.qr_epoch != epoch {
+                    return None;
+                }
+                match start_result {
+                    Ok(challenge) => {
+                        let image = Self::map_qr_image(challenge);
+                        this.qr_state = QrUiState::Ready {
+                            image: image.clone(),
+                        };
+                        cx.notify();
+                        this.qr_session
+                            .as_ref()
+                            .map(|session| (session.wait_for_authentication(), image))
+                    }
+                    Err(AppError::Cancelled) => {
+                        this.qr_session = None;
+                        this.qr_state = QrUiState::Cancelled { image: None };
+                        cx.notify();
+                        None
+                    }
+                    Err(err) => {
+                        this.qr_session = None;
+                        this.qr_state = QrUiState::Failed {
+                            image: None,
+                            message: err.to_string(),
+                        };
+                        cx.notify();
+                        None
+                    }
+                }
+            }) {
+                Ok(Some(pair)) => pair,
+                _ => return,
+            };
+
+            let (wait_fut, image) = wait_pair;
+            let wait_result = wait_fut.await;
+
+            let _ = this.update(cx, |this, cx| {
+                if !this.active || this.login_mode != LoginMode::Qr || this.qr_epoch != epoch {
+                    return;
+                }
+                match wait_result {
+                    Ok(QrWaitOutcome::Authenticated) => {
+                        this.cancel_qr_session();
+                        this.clear_sensitive_inputs(cx);
+                        this.active = false;
+                        this.align_account(cx);
+                        cx.emit(PageEvent::CloseLogin);
+                    }
+                    Ok(QrWaitOutcome::Expired) => {
+                        this.qr_session = None;
+                        this.qr_state = QrUiState::Expired { image: Some(image) };
+                    }
+                    Ok(QrWaitOutcome::Cancelled) | Err(AppError::Cancelled) => {
+                        this.qr_session = None;
+                        this.qr_state = QrUiState::Cancelled { image: Some(image) };
+                    }
+                    Err(err) => {
+                        this.qr_session = None;
+                        this.qr_state = QrUiState::Failed {
+                            image: Some(image),
+                            message: err.to_string(),
+                        };
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 切入密码登录模式时按需加载已保存的账号元数据与密钥环密码，并在四态机内一次性消费。
+    fn ensure_saved_login_loaded(&mut self, cx: &mut Context<Self>) {
+        match std::mem::replace(&mut self.saved_credentials, SavedCredentialsState::Consumed) {
+            SavedCredentialsState::Loading => {
+                self.saved_credentials = SavedCredentialsState::Loading;
+                return;
+            }
+            SavedCredentialsState::Consumed => {
+                return;
+            }
+            SavedCredentialsState::LoadedPendingFill {
+                account,
+                password,
+                remember,
+            } => {
+                if self.account_input.read(cx).text() == account
+                    && self.password_input.read(cx).text().is_empty()
+                    && self.remember_password
+                    && remember
+                {
+                    self.password_input
+                        .update(cx, |input, cx| input.set_text(password, cx));
+                }
+                return;
+            }
+            SavedCredentialsState::Unloaded => {
+                self.saved_credentials = SavedCredentialsState::Loading;
+            }
+        }
         let (saved_acc, saved_rem) = self.client.account().load_saved_login_metadata();
         self.remember_password = saved_rem;
         if !saved_acc.is_empty() {
             self.account_input
                 .update(cx, |i, cx| i.set_text(saved_acc, cx));
         }
-        self.password_input.update(cx, |input, cx| input.clear(cx));
-        self.code_input.update(cx, |input, cx| input.clear(cx));
-        self.login_session = self.client.account().login_session();
-        self.active = true;
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
-            let Ok((account, password, remember)) = client.account().load_saved_login_credentials().await else {
-                return;
-            };
+            let result = client.account().load_saved_login_credentials().await;
             let _ = this.update(cx, |this, cx| {
-                if this.active
+                if !matches!(this.saved_credentials, SavedCredentialsState::Loading) {
+                    return;
+                }
+                let Ok((account, password, remember)) = result else {
+                    this.saved_credentials = SavedCredentialsState::Unloaded;
+                    return;
+                };
+                if !this.active {
+                    this.saved_credentials = SavedCredentialsState::Unloaded;
+                    return;
+                }
+                if this.login_mode == LoginMode::Password
                     && matches!(this.login_stage, LoginStage::Credentials)
-                    && this.account_input.read(cx).text() == account
-                    && this.password_input.read(cx).text().is_empty()
-                    && this.remember_password
-                    && remember
                 {
-                    this.password_input
-                        .update(cx, |input, cx| input.set_text(password, cx));
+                    if this.account_input.read(cx).text() == account
+                        && this.password_input.read(cx).text().is_empty()
+                        && this.remember_password
+                        && remember
+                    {
+                        this.password_input
+                            .update(cx, |input, cx| input.set_text(password, cx));
+                    }
+                    this.saved_credentials = SavedCredentialsState::Consumed;
+                } else {
+                    this.saved_credentials = SavedCredentialsState::LoadedPendingFill {
+                        account,
+                        password,
+                        remember,
+                    };
                 }
             });
         })
         .detach();
+    }
+
+    fn switch_login_mode(&mut self, mode: LoginMode, cx: &mut Context<Self>) {
+        if self.busy_message(cx).is_some() || self.login_mode == mode {
+            return;
+        }
+        self.login_mode = mode;
+        self.login_error = None;
+        match mode {
+            LoginMode::Password => {
+                self.cancel_qr_session();
+                self.ensure_saved_login_loaded(cx);
+                cx.notify();
+            }
+            LoginMode::Qr => {
+                self.start_qr_login(cx);
+            }
+        }
+    }
+
+    /// 清空密码与验证码输入（含撤销栈）、恢复密码遮罩并释放待回填凭据缓存。
+    fn clear_sensitive_inputs(&mut self, cx: &mut Context<Self>) {
+        self.password_input.update(cx, |input, cx| {
+            input.clear(cx);
+            input.set_obscured(true, cx);
+        });
+        self.code_input.update(cx, |input, cx| input.clear(cx));
+        self.saved_credentials = SavedCredentialsState::Unloaded;
+    }
+
+    fn open_login_view(&mut self, cx: &mut Context<Self>) {
+        self.login_attempt_epoch = self.login_attempt_epoch.wrapping_add(1);
+        self.set_busy_message(None, cx);
+        self.login_mode = LoginMode::Qr;
+        self.login_stage = LoginStage::Credentials;
+        self.login_error = None;
+        self.clear_sensitive_inputs(cx);
+        self.login_session = self.client.account().login_session();
+        self.active = true;
+        self.start_qr_login(cx);
+    }
+
+    /// 窗口隐藏、关闭或退出时立即中止扫码轮询，避免后台空转。
+    pub(crate) fn on_window_hidden(&mut self, cx: &mut Context<Self>) {
+        self.cancel_qr_session();
         cx.notify();
+    }
+
+    /// 窗口重新显示时若仍处于激活的扫码登录态，则重新发起扫码会话。
+    pub(crate) fn on_window_shown(&mut self, cx: &mut Context<Self>) {
+        if self.active && self.login_mode == LoginMode::Qr && self.qr_session.is_none() {
+            self.start_qr_login(cx);
+        }
     }
 
     pub(crate) fn submit_login_step(&mut self, cx: &mut Context<Self>) {
@@ -153,11 +413,23 @@ impl LoginView {
         self.request_login(action, account, password, cx);
     }
 
-    fn request_login(&mut self, action: LoginAction, account: String, secret: String, cx: &mut Context<Self>) {
+    fn request_login(
+        &mut self,
+        action: LoginAction,
+        account: String,
+        secret: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.login_attempt_epoch = self.login_attempt_epoch.wrapping_add(1);
+        let attempt_epoch = self.login_attempt_epoch;
         let remember = self.remember_password;
         let resend = matches!(action, LoginAction::Resend);
         self.login_error = None;
-        let message = if resend { "正在重新发送验证码…" } else { "正在连接小米账号服务…" };
+        let message = if resend {
+            "正在重新发送验证码…"
+        } else {
+            "正在连接小米账号服务…"
+        };
         self.set_busy_message(Some(message.into()), cx);
         cx.notify();
         let session = self.login_session.clone();
@@ -165,24 +437,27 @@ impl LoginView {
             let outcome = session.submit(action, account, secret, remember).await;
 
             let _ = this.update(cx, |this, cx| {
+                if this.login_attempt_epoch != attempt_epoch {
+                    return;
+                }
                 this.set_busy_message(None, cx);
-                this.align_account(cx);
                 match outcome {
                     Ok(LoginOutcome::Authenticated) => {
-                        this.password_input.update(cx, |i, cx| i.clear(cx));
-                        this.code_input.update(cx, |i, cx| i.clear(cx));
+                        this.cancel_qr_session();
+                        this.clear_sensitive_inputs(cx);
                         this.active = false;
+                        this.align_account(cx);
                         cx.emit(PageEvent::CloseLogin);
-                        this.show_toast("小米账号已连接并开启同步", cx);
-                        this.sync_cloud_all(cx);
                     }
-                    Ok(LoginOutcome::CodeSent { channel, cooldown_secs, rate_limited }) => {
+                    Ok(LoginOutcome::CodeSent {
+                        channel,
+                        cooldown_secs,
+                        rate_limited,
+                    }) => {
                         this.login_stage = LoginStage::EnterCode(channel);
                         this.start_resend_countdown(cooldown_secs, cx);
                         if rate_limited {
-                            this.login_error = Some(format!(
-                                "请直接输入已收到的验证码，或等待 {cooldown_secs} 秒后点击「重新发送」"
-                            ));
+                            this.login_error = Some("请使用已收到的验证码".into());
                         } else if resend {
                             this.code_input.update(cx, |i, cx| i.clear(cx));
                             this.show_toast("验证码已重新发送，请查收", cx);
@@ -236,6 +511,7 @@ impl LoginView {
         self.request_login(LoginAction::Resend, account, password, cx);
     }
 }
+
 impl WorkspacePage for LoginView {
     fn on_activate(&mut self, cx: &mut Context<Self>) {
         if self.active {
@@ -248,357 +524,663 @@ impl WorkspacePage for LoginView {
             self.open_login_view(cx);
         }
     }
+
     fn on_deactivate(&mut self, cx: &mut Context<Self>) {
         self.active = false;
+        self.login_attempt_epoch = self.login_attempt_epoch.wrapping_add(1);
+        self.set_busy_message(None, cx);
+        self.cancel_qr_session();
+        self.clear_sensitive_inputs(cx);
         self.confirm.clear();
         cx.notify();
     }
 }
-impl Render for LoginView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = ThemePalette::resolve(
-            crate::gpui_app::theme::current_theme_mode(),
-            window.appearance(),
-        );
-        self.render_login_subpage(palette, window, cx)
-    }
-}
 
-impl LoginView {
-    pub(crate) fn render_login_subpage(
-        &self,
-        palette: ThemePalette,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let stage = self.login_stage.clone();
-        let account_focused = self
-            .account_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window);
-        let password_focused = self
-            .password_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window);
-        let code_focused = self.code_input.read(cx).focus_handle(cx).is_focused(window);
-        let btn_label = match stage {
-            LoginStage::Credentials => "登录并连接",
-            LoginStage::EnterCode(_) => "验证并登录",
-        };
-        div()
-            .id("compact-login-root")
-            .focus_scope(10, cx)
-            .size_full()
-            .bg(palette.login_bg)
-            .flex()
-            .flex_col()
-            .justify_between()
-            // 顶栏：标题、关闭按钮和拖动区域。
-            .child(
-                div()
-                    .id("compact-login-header")
-                    .w_full()
-                    .h(px(46.0))
-                    .pl_4()
-                    .pr_3()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .window_drag_area()
-                            .child(
-                                div()
-                                    .text_size(px(FONT_BODY_LG))
-                                    .text_color(palette.login_subtle)
-                                    .child("小米互联"),
-                            ),
-                    )
-                    .child(
-                        ui_icon_button(
-                            "compact-login-close-btn",
-                            "icons/close.svg",
-                            palette.text_secondary,
-                            palette,
-                        )
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(|_, window, _cx| {
-                            crate::gpui_app::hide_active_workspace_window(window);
-                        }),
-                    ),
-            )
-            // 应用图标、标题与登录表单。
-            .child(
-                div()
-                    .w_full()
-                    .px_9()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap_2p5()
-                            .child(
-                                img(app_icon())
-                                    .w(px(64.0))
-                                    .h(px(64.0))
-                                    .object_fit(gpui::ObjectFit::Contain),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(18.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(palette.login_title)
-                                    .child("登录小米账号"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(FONT_CAPTION))
-                                    .text_color(palette.login_subtle)
-                                    .child("使用与手机相同的小米账号开启跨端协同"),
-                            ),
-                    )
-                    // 账号密码或验证码输入框。
-                    .when(matches!(stage, LoginStage::Credentials), |el| {
-                        let pwd_obscured = self.password_input.read(cx).is_obscured();
-                        let eye_icon = sidebar_icon(match (pwd_obscured, palette.is_dark) {
-                            (true, false) => "eye_closed.png",
-                            (true, true) => "eye_closed_dark.png",
-                            (false, false) => "eye_open.png",
-                            (false, true) => "eye_open_dark.png",
-                        });
-                        let remember = self.remember_password;
-                        el.child(
-                            div()
-                                .w_full()
-                                .pt_1()
-                                .flex()
-                                .flex_col()
-                                .gap_2p5()
-                                .child(
-                                    ui_input_frame(InputFrameStyle::Login { focused: account_focused }, palette)
-                                        .px_3p5()
-                                        .text_size(px(FONT_MD))
-                                        .text_color(palette.text_primary)
-                                        .child(self.account_input.clone()),
-                                )
-                                .child(
-                                    ui_input_frame(InputFrameStyle::Login { focused: password_focused }, palette)
-                                        .pl_3p5()
-                                        .pr_2()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .text_size(px(FONT_MD))
-                                                .text_color(palette.text_primary)
-                                                .child(self.password_input.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("toggle-pwd-eye-btn")
-                                                .w(px(26.0))
-                                                .h(px(26.0))
-                                                .flex_shrink_0()
-                                                .rounded(px(RADIUS_SM))
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(palette.surface_hover))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    |_, _, cx| cx.stop_propagation(),
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.password_input.update(cx, |i, cx| {
-                                                        i.toggle_obscure(cx);
-                                                    });
-                                                    cx.notify();
-                                                }))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(
-                                                    img(eye_icon)
-                                                        .w(px(16.0))
-                                                        .h(px(16.0))
-                                                        .object_fit(gpui::ObjectFit::Contain),
-                                                ),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id("remember-password-row")
-                                        .pt_0p5()
-                                        .pl_0p5()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.remember_password = !this.remember_password;
-                                            if !this.remember_password {
-                                                let acc = this.account_input.read(cx).text();
-                                                let client = this.client.clone();
-                                                cx.background_executor().spawn(async move {
-                                                    if let Err(error) = client.account().forget_saved_password(acc).await {
-                                                        tracing::warn!(%error, "无法清理系统密钥环中的已记忆密码");
-                                                    }
-                                                }).detach();
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(ui_checkbox(
-                                            "login-remember-chk",
-                                            remember,
-                                            CheckboxShape::Square,
-                                            palette,
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_size(px(FONT_BODY_SM))
-                                                .text_color(palette.text_secondary)
-                                                .child("记住密码"),
-                                        ),
-                                ),
-                        )
-                    })
-                    .when(matches!(stage, LoginStage::EnterCode(_)), |el| {
-                        let cd = self.resend_cooldown_secs;
-                        let resend_label = if cd > 0 {
-                            format!("重新发送 ({cd}s)")
-                        } else {
-                            "重新发送".to_owned()
-                        };
-                        el.child(
-                            ui_input_frame(InputFrameStyle::Login { focused: code_focused }, palette)
-                                .pl_3p5()
-                                .pr_2p5()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .text_size(px(FONT_MD))
-                                        .text_color(palette.text_primary)
-                                        .child(self.code_input.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .id("resend-code-btn")
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(px(RADIUS_SM))
-                                        .when(cd == 0, |d| {
-                                            d.cursor_pointer()
-                                                .hover(|s| s.bg(palette.surface_hover))
-                                        })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            |_, _, cx| cx.stop_propagation(),
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.resend_verification_code(cx);
-                                        }))
-                                        .text_size(px(FONT_CAPTION))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(if cd > 0 {
-                                            palette.login_subtle
-                                        } else {
-                                            palette.accent_solid
-                                        })
-                                        .child(resend_label),
-                                ),
-                        )
-                    })
-                    .when_some(self.login_error.clone(), |el, err| {
-                        el.child(
-                            div()
-                                .w_full()
-                                .px_3()
-                                .py_1p5()
-                                .rounded(px(RADIUS_CONTROL))
-                                .bg(palette.danger_bg)
-                                .text_size(px(FONT_CAPTION))
-                                .text_color(palette.danger)
-                                .child(err),
-                        )
-                    })
-                    // 登录主操作按钮。
-                    .child(
-                        ui_button(
-                            "login-submit-btn",
-                            if self.busy_message(cx).is_some() {
-                                "正在连接…"
-                            } else {
-                                btn_label
-                            },
-                            ButtonVariant::Primary,
-                            ButtonSize::Xl,
-                            palette,
-                        )
-                        .w_full()
-                        .mt_1()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.submit_login_step(cx);
-                        })),
-                    ),
-            )
-            // 底部辅助操作。
-            .child(
-                div()
-                    .w_full()
-                    .pb_6()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .when(!matches!(stage, LoginStage::Credentials), |el| {
-                        el.child(
-                            div()
-                                .id("compact-login-back-credentials")
-                                .cursor_pointer()
-                                .text_size(px(FONT_BODY_SM))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(palette.login_link)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.login_stage = LoginStage::Credentials;
-                                    this.login_error = None;
-                                    cx.notify();
-                                }))
-                                .child("返回账号登录"),
-                        )
-                        .child(div().w(px(1.0)).h(px(12.0)).bg(palette.border))
-                    })
-                    .child(
-                        div()
-                            .id("compact-login-quit-daemon")
-                            .cursor_pointer()
-                            .text_size(px(FONT_BODY_SM))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(palette.login_link)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.client.system().shutdown();
-                                window.remove_window();
-                                cx.quit();
-                            }))
-                            .child("退出服务"),
-                    ),
-            )
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use crate::application_api::{
+        AppResult, AppSnapshot, LoginError, QrLoginTestDriver, QrTestWaitDecision,
+    };
+    use crate::gpui_app::store::test_support::TestBackend;
+    use gpui::{px, size, TestAppContext};
+
+    fn fixture_png_bytes() -> Arc<[u8]> {
+        let img = image::DynamicImage::ImageRgba8(image::RgbaImage::new(4, 4));
+        let mut buf = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .expect("encode fixture png");
+        Arc::from(buf)
+    }
+
+    fn fixture_challenge() -> QrCodeChallenge {
+        QrCodeChallenge {
+            image_bytes: fixture_png_bytes(),
+            image_format: QrImageFormat::Png,
+            expires_in: Duration::from_secs(120),
+        }
+    }
+
+    enum WaitBehavior {
+        /// 一直等待直至外部取消信号到达。
+        PendingUntilCancel,
+        /// 立即返回指定结果。
+        Immediate(AppResult<QrTestWaitDecision>),
+    }
+
+    struct ScriptedAttempt {
+        start: AppResult<QrCodeChallenge>,
+        wait: WaitBehavior,
+    }
+
+    struct ScriptedQrDriver {
+        start_count: AtomicUsize,
+        attempts: Mutex<VecDeque<ScriptedAttempt>>,
+        wait_behaviors: Mutex<VecDeque<WaitBehavior>>,
+    }
+
+    impl ScriptedQrDriver {
+        fn with_attempts(attempts: Vec<ScriptedAttempt>) -> Arc<Self> {
+            Arc::new(Self {
+                start_count: AtomicUsize::new(0),
+                attempts: Mutex::new(attempts.into()),
+                wait_behaviors: Mutex::new(VecDeque::new()),
+            })
+        }
+
+        fn pending() -> Arc<Self> {
+            Self::with_attempts(Vec::new())
+        }
+
+        fn start_count(&self) -> usize {
+            self.start_count.load(Ordering::SeqCst)
+        }
+    }
+
+    impl QrLoginTestDriver for ScriptedQrDriver {
+        fn start(
+            &self,
+            _device_id: &str,
+        ) -> Pin<Box<dyn Future<Output = AppResult<QrCodeChallenge>> + Send + 'static>> {
+            self.start_count.fetch_add(1, Ordering::SeqCst);
+            let attempt = self
+                .attempts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(ScriptedAttempt {
+                    start: Ok(fixture_challenge()),
+                    wait: WaitBehavior::PendingUntilCancel,
+                });
+            if attempt.start.is_ok() {
+                self.wait_behaviors.lock().unwrap().push_back(attempt.wait);
+            }
+            let result = attempt.start;
+            Box::pin(async move { result })
+        }
+
+        fn wait(
+            &self,
+            mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = AppResult<QrTestWaitDecision>> + Send + 'static>> {
+            let behavior = self
+                .wait_behaviors
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(WaitBehavior::PendingUntilCancel);
+            match behavior {
+                WaitBehavior::Immediate(result) => Box::pin(async move { result }),
+                WaitBehavior::PendingUntilCancel => Box::pin(async move {
+                    if *cancel_rx.borrow() {
+                        return Ok(QrTestWaitDecision::Cancelled);
+                    }
+                    let _ = cancel_rx.changed().await;
+                    Ok(QrTestWaitDecision::Cancelled)
+                }),
+            }
+        }
+    }
+
+    /// 带取消计数器的测试驱动，用于精确断言在途扫码轮询被及时中止。
+    struct TrackingQrDriver {
+        start_count: Arc<AtomicUsize>,
+        cancel_count: Arc<AtomicUsize>,
+    }
+
+    impl TrackingQrDriver {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                start_count: Arc::new(AtomicUsize::new(0)),
+                cancel_count: Arc::new(AtomicUsize::new(0)),
+            })
+        }
+
+        fn start_count(&self) -> usize {
+            self.start_count.load(Ordering::SeqCst)
+        }
+
+        fn cancel_count(&self) -> usize {
+            self.cancel_count.load(Ordering::SeqCst)
+        }
+    }
+
+    impl QrLoginTestDriver for TrackingQrDriver {
+        fn start(
+            &self,
+            _device_id: &str,
+        ) -> Pin<Box<dyn Future<Output = AppResult<QrCodeChallenge>> + Send + 'static>> {
+            self.start_count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(fixture_challenge()) })
+        }
+
+        fn wait(
+            &self,
+            mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = AppResult<QrTestWaitDecision>> + Send + 'static>> {
+            let cancel_count = self.cancel_count.clone();
+            Box::pin(async move {
+                if *cancel_rx.borrow() || cancel_rx.changed().await.is_ok() {
+                    if *cancel_rx.borrow() {
+                        cancel_count.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                Ok(QrTestWaitDecision::Cancelled)
+            })
+        }
+    }
+
+    #[gpui::test]
+    fn default_opens_in_qr_mode_without_loading_saved_credentials(cx: &mut TestAppContext) {
+        let backend = TestBackend::new();
+        let driver = TrackingQrDriver::new();
+        backend.client.account().set_qr_test_driver(driver.clone());
+
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let services = ViewServices::with_snapshot(
+                backend.client.clone(),
+                AppSnapshot {
+                    logged_in: false,
+                    ..Default::default()
+                },
+                cx,
+            );
+            let mut login = LoginView::new(services, cx);
+            login.on_activate(cx);
+            login
+        });
+        cx.run_until_parked();
+
+        view.read_with(cx, |login, _| {
+            assert_eq!(login.login_mode, LoginMode::Qr);
+            assert!(matches!(login.qr_state, QrUiState::Ready { .. }));
+        });
+        assert_eq!(driver.start_count(), 1);
+        assert_eq!(backend.client.account().saved_credentials_load_count(), 0);
+    }
+
+    #[gpui::test]
+    fn switching_mode_cancels_qr_loads_saved_credentials_once_and_restarts_qr(
+        cx: &mut TestAppContext,
+    ) {
+        let backend = TestBackend::new();
+        let driver = TrackingQrDriver::new();
+        backend.client.account().set_qr_test_driver(driver.clone());
+
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let services = ViewServices::with_snapshot(
+                backend.client.clone(),
+                AppSnapshot {
+                    logged_in: false,
+                    ..Default::default()
+                },
+                cx,
+            );
+            let mut login = LoginView::new(services, cx);
+            login.on_activate(cx);
+            login
+        });
+        cx.run_until_parked();
+        assert_eq!(driver.start_count(), 1);
+        assert_eq!(driver.cancel_count(), 0);
+        assert_eq!(backend.client.account().saved_credentials_load_count(), 0);
+
+        // 切至密码登录：立即取消扫码轮询，并懒加载一次密钥环凭据。
+        view.update(cx, |login, cx| {
+            login.switch_login_mode(LoginMode::Password, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(driver.cancel_count(), 1);
+        assert_eq!(backend.client.account().saved_credentials_load_count(), 1);
+
+        // 切回扫码登录：开启新一轮扫码会话。
+        let switch = cx.debug_bounds("login-mode-qr").expect("扫码登录入口");
+        cx.simulate_click(switch.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(driver.start_count(), 2);
+        view.read_with(cx, |login, _| {
+            assert_eq!(login.login_mode, LoginMode::Qr);
+            assert!(matches!(login.qr_state, QrUiState::Ready { .. }));
+        });
+
+        // 再次切回密码登录：取消第二轮扫码，但不重复触发密钥环读取。
+        view.update(cx, |login, cx| {
+            login.switch_login_mode(LoginMode::Password, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(driver.cancel_count(), 2);
+        assert_eq!(backend.client.account().saved_credentials_load_count(), 1);
+    }
+
+    #[gpui::test]
+    fn deactivate_and_window_hidden_cancel_active_qr_polling(cx: &mut TestAppContext) {
+        let backend = TestBackend::new();
+        let driver = TrackingQrDriver::new();
+        backend.client.account().set_qr_test_driver(driver.clone());
+
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let services = ViewServices::with_snapshot(
+                backend.client.clone(),
+                AppSnapshot {
+                    logged_in: false,
+                    ..Default::default()
+                },
+                cx,
+            );
+            let mut login = LoginView::new(services, cx);
+            login.on_activate(cx);
+            login
+        });
+        cx.run_until_parked();
+        assert_eq!(driver.start_count(), 1);
+
+        // 窗口隐藏时立即取消在途扫码轮询。
+        view.update(cx, |login, cx| {
+            login.on_window_hidden(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(driver.cancel_count(), 1);
+        view.read_with(cx, |login, _| assert!(login.qr_session.is_none()));
+
+        // 窗口重新显示后恢复扫码轮询。
+        view.update(cx, |login, cx| {
+            login.on_window_shown(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(driver.start_count(), 2);
+
+        // 离开登录页（如 Esc / CloseLogin）立即取消在途扫码轮询。
+        view.update(cx, |login, cx| {
+            login.on_deactivate(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(driver.cancel_count(), 2);
+        view.read_with(cx, |login, _| {
+            assert!(!login.active);
+            assert!(login.qr_session.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn expired_and_failed_qr_states_recover_on_refresh_click(cx: &mut TestAppContext) {
+        let backend = TestBackend::new();
+        let driver = ScriptedQrDriver::with_attempts(vec![
+            ScriptedAttempt {
+                start: Ok(fixture_challenge()),
+                wait: WaitBehavior::Immediate(Ok(QrTestWaitDecision::Expired)),
+            },
+            ScriptedAttempt {
+                start: Err(AppError::Login(LoginError::NetworkUnavailable)),
+                wait: WaitBehavior::PendingUntilCancel,
+            },
+            ScriptedAttempt {
+                start: Ok(fixture_challenge()),
+                wait: WaitBehavior::PendingUntilCancel,
+            },
+        ]);
+        backend.client.account().set_qr_test_driver(driver.clone());
+
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let services = ViewServices::with_snapshot(
+                backend.client.clone(),
+                AppSnapshot {
+                    logged_in: false,
+                    ..Default::default()
+                },
+                cx,
+            );
+            let mut login = LoginView::new(services, cx);
+            login.on_activate(cx);
+            login
+        });
+        cx.simulate_resize(crate::gpui_app::workspace_window_sizes(false).0);
+        cx.run_until_parked();
+
+        // 第一次过期后应展示遮罩刷新按钮。
+        let card = cx.debug_bounds("login-qr-card").unwrap();
+        view.read_with(cx, |login, _| {
+            assert!(matches!(login.qr_state, QrUiState::Expired { .. }));
+        });
+        let refresh_btn = cx
+            .debug_bounds("qr-overlay-refresh-btn")
+            .expect("过期态应渲染刷新按钮");
+        cx.simulate_click(refresh_btn.center(), Default::default());
+        cx.run_until_parked();
+
+        // 第二次网络失败后仍可通过遮罩刷新按钮重试。
+        assert_eq!(cx.debug_bounds("login-qr-card").unwrap(), card);
+        view.read_with(cx, |login, _| {
+            assert!(matches!(login.qr_state, QrUiState::Failed { .. }));
+        });
+        let refresh_btn = cx
+            .debug_bounds("qr-overlay-refresh-btn")
+            .expect("失败态应渲染刷新按钮");
+        cx.simulate_click(refresh_btn.center(), Default::default());
+        cx.run_until_parked();
+
+        // 第三次成功恢复至 Ready 状态。
+        assert_eq!(driver.start_count(), 3);
+        assert_eq!(cx.debug_bounds("login-qr-card").unwrap(), card);
+        view.read_with(cx, |login, _| {
+            assert!(matches!(login.qr_state, QrUiState::Ready { .. }));
+        });
+    }
+
+    #[gpui::test]
+    fn qr_login_layout_fits_within_default_and_minimum_window_bounds(cx: &mut TestAppContext) {
+        let backend = TestBackend::new();
+        let driver = ScriptedQrDriver::pending();
+        backend.client.account().set_qr_test_driver(driver);
+
+        let (_view, cx) = cx.add_window_view(|_, cx| {
+            let services = ViewServices::with_snapshot(
+                backend.client.clone(),
+                AppSnapshot {
+                    logged_in: false,
+                    ..Default::default()
+                },
+                cx,
+            );
+            let mut login = LoginView::new(services, cx);
+            login.on_activate(cx);
+            login
+        });
+        let (initial, minimum) = crate::gpui_app::workspace_window_sizes(false);
+        assert!(initial.width < initial.height && minimum.width < minimum.height);
+
+        for outer in [initial, minimum] {
+            let win_size = outer - size(px(2.0), px(2.0));
+            cx.simulate_resize(win_size);
+            cx.run_until_parked();
+            let qr_card = cx.debug_bounds("login-qr-card").expect("扫码卡片应已布局");
+            let refresh = cx.debug_bounds("qr-refresh-btn").expect("可刷新二维码");
+            let switch = cx
+                .debug_bounds("login-mode-password")
+                .expect("密码登录入口应已布局");
+            assert!(
+                qr_card.left() >= px(0.0) && qr_card.right() <= win_size.width,
+                "二维码卡片水平越界：{qr_card:?} vs {win_size:?}"
+            );
+            assert!(
+                qr_card.bottom() < refresh.top()
+                    && refresh.bottom() < switch.top()
+                    && switch.bottom() <= win_size.height,
+                "二维码、刷新操作和底部登录方式入口不应重叠：{qr_card:?} {refresh:?} {switch:?}"
+            );
+            assert!(
+                switch.left() >= px(0.0)
+                    && switch.right() <= win_size.width
+                    && switch.top() >= px(0.0),
+                "登录方式入口越界或被裁剪：{switch:?} vs {win_size:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn busy_blocks_mode_switch_and_stale_login_attempt_is_discarded(cx: &mut TestAppContext) {
+        let backend = TestBackend::new();
+        let driver = TrackingQrDriver::new();
+        backend.client.account().set_qr_test_driver(driver.clone());
+        // 关闭后端执行器，确保密码登录请求立即返回 Cancelled 而不会发起真实网络请求。
+        backend.client.system().shutdown();
+
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let services = ViewServices::with_snapshot(
+                backend.client.clone(),
+                AppSnapshot {
+                    logged_in: false,
+                    ..Default::default()
+                },
+                cx,
+            );
+            let mut login = LoginView::new(services, cx);
+            login.active = true;
+            login.login_mode = LoginMode::Password;
+            login.saved_credentials = SavedCredentialsState::Consumed;
+            login
+        });
+
+        view.update(cx, |login, cx| {
+            login
+                .account_input
+                .update(cx, |i, cx| i.set_text("fixture-account", cx));
+            login
+                .password_input
+                .update(cx, |i, cx| i.set_text("fixture-password", cx));
+            login.submit_login_step(cx);
+            assert!(login.busy_message(cx).is_some());
+
+            // 忙碌态下切换回扫码模式必须被拦截。
+            login.switch_login_mode(LoginMode::Qr, cx);
+            assert_eq!(login.login_mode, LoginMode::Password);
+
+            // 模拟新一次尝试或重置推进了代次，旧异步回调返回后必须被丢弃且不得清空新忙碌态。
+            login.login_attempt_epoch = login.login_attempt_epoch.wrapping_add(1);
+            login.set_busy_message(Some("新登录请求进行中…".into()), cx);
+        });
+        cx.run_until_parked();
+
+        view.update(cx, |login, cx| {
+            assert!(
+                login.login_error.is_none(),
+                "过期的登录尝试结果不应回写错误信息"
+            );
+            assert_eq!(
+                login.busy_message(cx).as_deref(),
+                Some("新登录请求进行中…"),
+                "过期的登录尝试回调不应清除新一轮请求的忙碌提示"
+            );
+        });
+        assert_eq!(driver.start_count(), 0);
+    }
+
+    #[gpui::test]
+    fn saved_credentials_pending_fill_applies_on_switch_back_without_second_load(
+        cx: &mut TestAppContext,
+    ) {
+        let backend = TestBackend::new();
+        let driver = TrackingQrDriver::new();
+        backend.client.account().set_qr_test_driver(driver);
+
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let services = ViewServices::with_snapshot(
+                backend.client.clone(),
+                AppSnapshot {
+                    logged_in: false,
+                    ..Default::default()
+                },
+                cx,
+            );
+            let mut login = LoginView::new(services, cx);
+            login.on_activate(cx);
+            login
+        });
+        cx.run_until_parked();
+
+        // 切至密码登录发起异步读取后立刻切回扫码，返回结果应暂存为 LoadedPendingFill。
+        view.update(cx, |login, cx| {
+            login.switch_login_mode(LoginMode::Password, cx);
+            assert!(matches!(
+                login.saved_credentials,
+                SavedCredentialsState::Loading
+            ));
+            login.switch_login_mode(LoginMode::Qr, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(backend.client.account().saved_credentials_load_count(), 1);
+        view.read_with(cx, |login, _| {
+            assert!(matches!(
+                login.saved_credentials,
+                SavedCredentialsState::LoadedPendingFill { .. }
+            ));
+        });
+
+        // 构造待回填的已保存凭据并再次切回密码模式：应直接回填且不触发第二次密钥环查询。
+        view.update(cx, |login, cx| {
+            login.remember_password = true;
+            login
+                .account_input
+                .update(cx, |i, cx| i.set_text("fixture-account", cx));
+            login.password_input.update(cx, |i, cx| i.clear(cx));
+            login.saved_credentials = SavedCredentialsState::LoadedPendingFill {
+                account: "fixture-account".into(),
+                password: "fixture-secret".into(),
+                remember: true,
+            };
+            login.switch_login_mode(LoginMode::Password, cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(backend.client.account().saved_credentials_load_count(), 1);
+        view.read_with(cx, |login, cx| {
+            assert_eq!(login.password_input.read(cx).text(), "fixture-secret");
+            assert!(matches!(
+                login.saved_credentials,
+                SavedCredentialsState::Consumed
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn deactivate_and_uncheck_remember_clear_cached_saved_password(cx: &mut TestAppContext) {
+        let backend = TestBackend::new();
+        // 只验证视图立即释放缓存，持久化请求由关闭的测试后端取消。
+        backend.client.system().shutdown();
+        let driver = TrackingQrDriver::new();
+        backend.client.account().set_qr_test_driver(driver);
+
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let services = ViewServices::with_snapshot(
+                backend.client.clone(),
+                AppSnapshot {
+                    logged_in: false,
+                    ..Default::default()
+                },
+                cx,
+            );
+            let mut login = LoginView::new(services, cx);
+            login.active = true;
+            login.login_mode = LoginMode::Password;
+            login.remember_password = true;
+            login.saved_credentials = SavedCredentialsState::LoadedPendingFill {
+                account: "fixture-account".into(),
+                password: "fixture-secret".into(),
+                remember: true,
+            };
+            login
+        });
+        cx.simulate_resize(crate::gpui_app::workspace_window_sizes(false).0);
+        cx.run_until_parked();
+
+        // 取消勾选“记住密码”应立即释放内存中的待回填密码缓存。
+        let remember_row = cx
+            .debug_bounds("remember-password-row")
+            .expect("记住密码复选行");
+        cx.simulate_click(remember_row.center(), Default::default());
+        cx.run_until_parked();
+        view.read_with(cx, |login, _| {
+            assert!(!login.remember_password);
+            assert!(matches!(
+                login.saved_credentials,
+                SavedCredentialsState::Unloaded
+            ));
+        });
+
+        // 离开登录页同样必须立即释放内存中的待回填密码缓存。
+        view.update(cx, |login, cx| {
+            login.saved_credentials = SavedCredentialsState::LoadedPendingFill {
+                account: "fixture-account".into(),
+                password: "fixture-secret".into(),
+                remember: true,
+            };
+            login.on_deactivate(cx);
+        });
+        view.read_with(cx, |login, _| {
+            assert!(!login.active);
+            assert!(matches!(
+                login.saved_credentials,
+                SavedCredentialsState::Unloaded
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn deactivate_clears_sensitive_inputs_and_restores_password_mask(cx: &mut TestAppContext) {
+        let backend = TestBackend::new();
+        let driver = TrackingQrDriver::new();
+        backend.client.account().set_qr_test_driver(driver);
+
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let services = ViewServices::with_snapshot(
+                backend.client.clone(),
+                AppSnapshot {
+                    logged_in: false,
+                    ..Default::default()
+                },
+                cx,
+            );
+            let mut login = LoginView::new(services, cx);
+            login.active = true;
+            login.login_mode = LoginMode::Password;
+            login.password_input.update(cx, |input, cx| {
+                input.set_text("fixture-password", cx);
+                input.toggle_obscure(cx);
+            });
+            login
+                .code_input
+                .update(cx, |input, cx| input.set_text("123456", cx));
+            login
+        });
+
+        view.read_with(cx, |login, cx| {
+            assert_eq!(login.password_input.read(cx).text(), "fixture-password");
+            assert_eq!(login.code_input.read(cx).text(), "123456");
+            assert!(!login.password_input.read(cx).is_obscured());
+        });
+
+        // 模拟账号事件先于登录 RPC 回调到达导致登录页失活：必须清空密码与验证码并恢复遮罩。
+        view.update(cx, |login, cx| {
+            login.on_deactivate(cx);
+        });
+
+        view.read_with(cx, |login, cx| {
+            assert!(!login.active);
+            assert!(login.password_input.read(cx).text().is_empty());
+            assert!(login.code_input.read(cx).text().is_empty());
+            assert!(
+                login.password_input.read(cx).is_obscured(),
+                "失活后必须恢复密码遮罩，避免下次自动填充直接显示明文"
+            );
+            assert!(matches!(
+                login.saved_credentials,
+                SavedCredentialsState::Unloaded
+            ));
+        });
     }
 }

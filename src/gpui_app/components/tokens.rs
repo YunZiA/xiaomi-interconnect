@@ -4,12 +4,22 @@ use crate::gpui_app::theme::ThemePalette;
 
 /// 主导航与相册可用宽度计算共用的侧栏宽度（逻辑像素）。
 pub const SIDEBAR_WIDTH_PX: f32 = 174.0;
-/// 常规页顶栏与悬浮窗口控制区高度（逻辑像素）。
+/// 侧栏导航列表、分组标题、行内与底部账号入口共用的水平边距（逻辑像素）。
+pub const SIDEBAR_PADDING_X_PX: f32 = 10.0;
+/// 侧栏导航项固定高度（逻辑像素），与侧栏顶部拖拽区计算共用。
+pub const SIDEBAR_ITEM_HEIGHT_PX: f32 = 36.0;
+/// 设置弹窗上方的窗口控制区高度（逻辑像素）。
 pub const HEADER_HEIGHT_PX: f32 = 44.0;
-/// 设备互联首页在标题上下保留更多拖动空间。
-pub const DEVICE_HEADER_HEIGHT_PX: f32 = 68.0;
-/// 右上角三枚悬浮窗口控制键的安全右侧边距（`112px`）。
-pub const WIN_CONTROLS_SAFE_RIGHT_PX: f32 = 112.0;
+/// 工作台标题、工具和右侧窗口按钮共用的高度（逻辑像素）。
+pub const PAGE_HEADER_HEIGHT_PX: f32 = 56.0;
+/// 工作台搜索框、设备范围入口和分类分段的高度（逻辑像素）。
+pub const PAGE_CONTROL_HEIGHT_PX: f32 = 34.0;
+/// 顶栏右侧留白（逻辑像素）。macOS 原生窗口按钮位于左侧，其他平台需避开右上角的悬浮按钮。
+pub const WIN_CONTROLS_SAFE_RIGHT_PX: f32 = if cfg!(target_os = "macos") {
+    16.0
+} else {
+    112.0
+};
 
 /// 辅助说明 / 徽章字号（11px）。
 pub const FONT_XS: f32 = 11.0;
@@ -38,6 +48,9 @@ pub const RADIUS_CARD_SM: f32 = 10.0;
 pub const RADIUS_CARD: f32 = 12.0;
 pub const RADIUS_CARD_LG: f32 = 14.0;
 pub const RADIUS_DIALOG: f32 = 16.0;
+/// 登录卡片和地图浮层使用的大圆角（20px）。
+pub const RADIUS_PANEL: f32 = 20.0;
+pub const RADIUS_LOGIN_CARD: f32 = RADIUS_PANEL;
 
 pub fn card_bg(palette: ThemePalette) -> gpui::Hsla {
     palette.card_bg

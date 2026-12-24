@@ -1,11 +1,15 @@
-//! 进程启动时的依赖装配。只有获取单实例锁的主窗口进程才打开数据库和启动通信服务。
+//! 进程启动时的依赖装配。只有获取单实例锁的后台守护进程才打开数据库和启动通信服务。
 
 use crate::application_api::{AppClient, ReceivePromptHandler};
 use crate::runtime::Runtime;
 use crate::services::file_transfer::confirmation::SameAccountReceivePolicy;
 use std::{path::Path, sync::Arc};
 
-pub(crate) fn start(data_dir: &Path, prompt: ReceivePromptHandler) -> anyhow::Result<AppClient> {
+/// 打开并装配底层运行时（含凭据加载、通知策略、互传确认与剪贴板监听）。
+pub(crate) fn start_runtime(
+    data_dir: &Path,
+    prompt: ReceivePromptHandler,
+) -> anyhow::Result<Arc<Runtime>> {
     let runtime = Runtime::open(data_dir)?;
     let _ = runtime.load_credential();
     let owner = Arc::downgrade(&runtime);
@@ -38,5 +42,11 @@ pub(crate) fn start(data_dir: &Path, prompt: ReceivePromptHandler) -> anyhow::Re
         }
     }
     let _ = runtime.start_clipboard_monitor_worker();
-    Ok(AppClient::new(runtime))
+    Ok(runtime)
+}
+
+/// 启动进程内运行时并包装为 [`AppClient`]（供单测及进程内模式使用）。
+#[allow(dead_code)]
+pub(crate) fn start(data_dir: &Path, prompt: ReceivePromptHandler) -> anyhow::Result<AppClient> {
+    Ok(AppClient::new(start_runtime(data_dir, prompt)?))
 }

@@ -1,7 +1,7 @@
 //! 妙享投屏 BLE GATT -> Wi-Fi Direct (P2P) 建组协商客户端。
 //!
 //! 当目标小米手机未与电脑处于同一局域网 Wi-Fi（仅 BLE 可达）时，通过 BLE GATT：
-//! 1. 建立 `com.xiaomi.continuity.messagecenter`（`local_id = 1`）并同步携带 P2P 介质能力（`medium_type = 32`）的 `TrustedDeviceInfoFrame`；
+//! 1. 建立 `com.xiaomi.continuity.messagecenter`（`local_id = 1`）并同步 `medium_types = 0` 的本机 `TrustedDeviceInfoFrame`（P2P 能力由 `PhysConn` 与后续 `ServerQuery` 协商）；
 //! 2. 在 `local_id = 2` 上发起 `com.xiaomi.mirror:cast` 逻辑通道请求，携带 `request_conn_type = 32` 与 `ServerQuery` 升级帧；
 //! 3. 接收手机创建的 Wi-Fi Direct Group Owner 参数（`WifiP2pConfig`：SSID、密码、频段及 `192.168.49.1` KCP 端口），交由平台 P2P 模块入组后建立高速投屏会话。
 
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use tokio::time::sleep;
 use tracing::{info, warn};
 
-use interconnect_core::driver_api::{BleAddress as Address, GattNotifications};
+use interconnect_core::driver_api::{BleEndpoint, GattNotifications};
 use interconnect_core::sdk::ble::{BleSessionManager, GattClient};
 use crate::continuity::auth::d2d_cipher::DirectionalD2dKeys;
 use crate::continuity::channel_rpc::ChannelRpcClient;
@@ -111,7 +111,7 @@ impl MirrorGattSession {
     #[allow(clippy::too_many_arguments)]
     pub async fn negotiate_mirror_p2p_over_gatt(
         adapter: Arc<BleSessionManager>,
-        addr: Address,
+        endpoint: BleEndpoint,
         fallback_short_id: [u8; 4],
         local_device_name: &str,
         d2d_keys: Option<DirectionalD2dKeys>,
@@ -127,9 +127,9 @@ impl MirrorGattSession {
         let credential = local_cred.as_ref();
         let local_info = local_device_info.as_ref();
         let lan_policy = &lan_policy;
-        let ((endpoint, notifications), lease) = run_interactive_gatt_retry_with_lease(
+        let ((negotiated, notifications), lease) = run_interactive_gatt_retry_with_lease(
             &adapter,
-            addr,
+            endpoint,
             can_connect,
             BleInteractiveRetryPolicy {
                 operation: "MirrorCast",
@@ -142,7 +142,7 @@ impl MirrorGattSession {
                     let session = Self(client);
                     let mut notifications = session.subscribe_notifications().await
                         .context("订阅投屏 BLE GATT 通知失败")?;
-                    let endpoint = session.negotiate_mirror_p2p_inner(
+                    let negotiated = session.negotiate_mirror_p2p_inner(
                         fallback_short_id,
                         local_device_name,
                         keys,
@@ -154,11 +154,11 @@ impl MirrorGattSession {
                         p2p,
                         &mut notifications,
                     ).await?;
-                    Ok((endpoint, notifications))
+                    Ok((negotiated, notifications))
                 }
             },
         ).await?;
-        Ok((endpoint, MirrorBleHandoff { _notifications: notifications, _lease: lease }))
+        Ok((negotiated, MirrorBleHandoff { _notifications: notifications, _lease: lease }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -175,18 +175,8 @@ impl MirrorGattSession {
         p2p: &crate::continuity::transport::p2p::P2pPolicy,
         notify_stream: &mut GattNotifications,
     ) -> Result<MirrorBleNegotiatedEndpoint> {
-        // 确保上报给手机的 `TrustedDeviceInfoFrame` 声明支持 P2P (medium 32) 且在线码包含 32
-        let local_dev_info_p2p = local_device_info.map(|info| {
-            let mut cloned = info.clone();
-            cloned.medium_types |= 32 | 2;
-            let ver = cloned.state_version.max(51000);
-            cloned.online_codes.insert(32, ver);
-            cloned.online_codes.insert(2, ver);
-            cloned
-        });
-
         let local_short_id = crate::continuity::netbus::ble_session::resolve_local_short_id(
-            local_dev_info_p2p.as_ref().map(|d| d.device_id.as_str()),
+            local_device_info.map(|d| d.device_id.as_str()),
             identity.as_ref().map(|id| id.did.as_str()),
             fallback_short_id,
         );
@@ -213,7 +203,7 @@ impl MirrorGattSession {
         let mc_request_inner =
             crate::continuity::netbus::ble_session::message_center_request(false);
 
-        let open_mc_first = local_dev_info_p2p.is_some();
+        let open_mc_first = local_device_info.is_some();
         use crate::continuity::netbus::routes::NetBusSessionEngine;
         let logi_conn_id_mc = NetBusSessionEngine::new_ble_connection_id();
         let logi_conn_id_cast = logi_conn_id_mc.wrapping_add(1).max(102);
@@ -323,7 +313,7 @@ impl MirrorGattSession {
                     let peer_dev_opt = match exchange {
                         DeviceInfoExchange::Request { device } => {
                             if let (Some(dev_info), Some(keys)) =
-                                (local_dev_info_p2p.as_ref(), auth_state.active_keys.as_ref())
+                                (local_device_info, auth_state.active_keys.as_ref())
                             {
                                 if let Ok(reply_body) =
                                     build_device_info_reply(0, Some(dev_info.clone()))
@@ -518,7 +508,7 @@ impl MirrorGattSession {
                                         mc_peer_logical_id,
                                         "Received LogiConnResponse for 00150323 in Mirror P2P negotiation"
                                     );
-                                    let info = local_dev_info_p2p.as_ref().filter(|_| resp.status == 0);
+                                    let info = local_device_info.filter(|_| resp.status == 0);
                                     let _ = auth_state.acknowledge(self, (1, mc_peer_logical_id, logi_conn_id_mc), info).await;
                                 } else {
                                     info!(

@@ -33,7 +33,13 @@ impl ViewServices {
         services.runtime.update(cx, |store, cx| {
             for (domain, subscription) in subscriptions {
                 store.observe(domain, subscription, cx);
-                store.refresh(domain);
+            }
+            // 首帧已有 Account 快照，优先刷新 Device 以加快主屏可用，再依次安排其余域刷新。
+            store.refresh(Domain::Device);
+            for domain in Domain::ALL {
+                if domain != Domain::Device {
+                    store.refresh(domain);
+                }
             }
         });
         services

@@ -1,27 +1,34 @@
 use crate::gpui_app::components::tokens::{
-    FONT_BODY_COMPACT, FONT_BODY_SM, FONT_CAPTION_COMPACT, FONT_LG, FONT_MD, RADIUS_CARD_SM,
+    FONT_BODY_COMPACT, FONT_BODY_SM, FONT_CAPTION_COMPACT, RADIUS_CARD_SM,
 };
 use gpui::{
     div, img, prelude::*, px, svg, transparent_black, Context, InteractiveElement, IntoElement,
     MouseButton, ParentElement, StatefulInteractiveElement, Styled,
 };
 
-use crate::gpui_app::assets::{app_icon, avatar_image_sized};
+use crate::gpui_app::assets::{avatar_image_sized, embedded_image_source};
 use crate::gpui_app::components::{
-    ui_icon_button, ui_window_controls, WindowDragExt, HEADER_HEIGHT_PX, SIDEBAR_WIDTH_PX,
+    ui_icon_button, WindowDragExt, PAGE_HEADER_HEIGHT_PX, SIDEBAR_ITEM_HEIGHT_PX,
+    SIDEBAR_PADDING_X_PX, SIDEBAR_WIDTH_PX,
 };
 use crate::gpui_app::theme::ThemePalette;
+use crate::gpui_app::views::page_layout::PageLayout;
 use crate::gpui_app::workspace::{ControlTab, InterconnectWorkspace, SidebarNavItem};
 
 impl InterconnectWorkspace {
-    /// 顶部品牌区用于拖动窗口，底部账号入口不随导航项移动。
+    /// 顶部留白可拖动窗口，底部账号入口不随导航项移动。
     pub(crate) fn render_sidebar_pane(
         &self,
         palette: ThemePalette,
         scale_factor: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let title_col = palette.sidebar_title;
+        // macOS 与主区顶栏同高使红绿灯上下对称且首项与正文起点齐平；其他平台让首项与标题居中对齐。
+        let drag_height = if cfg!(target_os = "macos") {
+            PAGE_HEADER_HEIGHT_PX
+        } else {
+            (PAGE_HEADER_HEIGHT_PX - SIDEBAR_ITEM_HEIGHT_PX) / 2.0
+        };
 
         div()
             .id("left-sidebar-pane")
@@ -49,33 +56,16 @@ impl InterconnectWorkspace {
                     .flex_col()
                     .child(
                         div()
-                            .id("left-sidebar-header-bar")
+                            .id("left-sidebar-drag-area")
                             .w_full()
-                            .h(px(54.0))
-                            .px_4()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .window_drag_area()
-                            .child(
-                                img(app_icon())
-                                    .size(px(27.0))
-                                    .flex_shrink_0()
-                                    .object_fit(gpui::ObjectFit::Contain),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(FONT_MD))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(title_col)
-                                    .child("小米互联"),
-                            ),
+                            .h(px(drag_height))
+                            .flex_shrink_0()
+                            .window_drag_area(),
                     )
                     .child(
                         div()
                             .w_full()
-                            .pt_1()
-                            .px(px(12.0))
+                            .px(px(SIDEBAR_PADDING_X_PX))
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -114,7 +104,7 @@ impl InterconnectWorkspace {
                                     .w_full()
                                     .pt_4()
                                     .pb_1()
-                                    .px_2p5()
+                                    .px(px(SIDEBAR_PADDING_X_PX))
                                     .text_size(px(FONT_CAPTION_COMPACT))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(palette.text_muted)
@@ -143,7 +133,7 @@ impl InterconnectWorkspace {
             .child(
                 div()
                     .w_full()
-                    .px_2p5()
+                    .px(px(SIDEBAR_PADDING_X_PX))
                     .child(self.render_sidebar_account_footer(palette, scale_factor, cx)),
             )
             .when(self.has_open_scope_popover(cx), |el| {
@@ -185,10 +175,10 @@ impl InterconnectWorkspace {
             || (item == SidebarNavItem::CloudNotes
                 && self.sidebar_nav() == SidebarNavItem::CloudTodos))
             && !self.has_subpage();
-        let active_bg = palette.sidebar_item_active_bg;
+        let active_bg = palette.selection_overlay;
         let hover_bg = palette.sidebar_item_hover_bg;
         let text_col = if selected {
-            palette.sidebar_item_active_fg
+            palette.text_primary
         } else {
             palette.sidebar_item_fg
         };
@@ -204,7 +194,7 @@ impl InterconnectWorkspace {
                 })
                 .into_any_element()
         } else {
-            img(path)
+            img(embedded_image_source(path, cx))
                 .size(px(18.0))
                 .object_fit(gpui::ObjectFit::Contain)
                 .into_any_element()
@@ -212,9 +202,10 @@ impl InterconnectWorkspace {
 
         div()
             .id(id)
+            .debug_selector(move || id.into())
             .w_full()
-            .h(px(36.0))
-            .px_2p5()
+            .h(px(SIDEBAR_ITEM_HEIGHT_PX))
+            .px(px(SIDEBAR_PADDING_X_PX))
             .rounded(px(RADIUS_CARD_SM))
             .bg(if selected {
                 active_bg
@@ -298,7 +289,7 @@ impl InterconnectWorkspace {
             .debug_selector(|| "sidebar-account-footer".into())
             .w_full()
             .flex_shrink_0()
-            .px_2p5()
+            .px(px(SIDEBAR_PADDING_X_PX))
             .py_1p5()
             .rounded(px(RADIUS_CARD_SM))
             .cursor_pointer()
@@ -356,58 +347,30 @@ impl InterconnectWorkspace {
             )
     }
 
-    /// 内联二级子页面顶部栏（`44px` 高）：左侧返回按钮与左对齐标题，中部可拖拽空白区，右侧统一三枚窗口控制键。
+    /// 内联详情与一级页面共用工作台的悬浮窗口控件。
     pub(crate) fn render_subpage_header_bar(
         &self,
+        layout: PageLayout,
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let title = self.current_view_title(cx);
+        let title = self.current_view_title();
 
-        div()
+        layout
+            .bar()
             .id("right-pane-header-bar")
-            .w_full()
-            .h(px(HEADER_HEIGHT_PX))
-            .flex_shrink_0()
-            .pl_3()
-            .pr(px(10.0))
-            .bg(palette.bg_canvas)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .on_mouse_down(MouseButton::Right, |e, window, _cx| {
-                window.show_window_menu(e.position);
-            })
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        ui_icon_button(
-                            "right-header-back-btn",
-                            "icons/arrow_left.svg",
-                            palette.text_primary,
-                            palette,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.close_inline_detail(cx);
-                        })),
-                    )
-                    .child(
-                        div()
-                            .max_w(px(360.0))
-                            .truncate()
-                            .text_size(px(FONT_LG))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.text_primary)
-                            .child(title),
-                    ),
-            )
-            .child(div().flex_1().h_full().window_drag_area())
-            .child(ui_window_controls("subpage-win", palette))
+            .debug_selector(|| "detail-header".into())
+            .child(PageLayout::leading_icon(
+                ui_icon_button(
+                    "right-header-back-btn",
+                    "icons/arrow_left.svg",
+                    palette.text_primary,
+                    palette,
+                )
+                .debug_selector(|| "detail-back".into())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| this.close_inline_detail(cx))),
+            ))
+            .child(layout.title(title, palette).min_w_0())
     }
 }

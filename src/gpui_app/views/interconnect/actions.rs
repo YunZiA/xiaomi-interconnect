@@ -10,8 +10,13 @@ impl InterconnectView {
         device_name: String,
         cx: &mut Context<Self>,
     ) {
-        let is_ringing_this = self.snapshot(cx).ringfind_operations.iter()
-            .any(|operation| operation.target.eq_ignore_ascii_case(&device_id) && operation.wants_ringing());
+        let is_ringing_this = self
+            .snapshot(cx)
+            .ringfind_operations
+            .iter()
+            .any(|operation| {
+                operation.target.eq_ignore_ascii_case(&device_id) && operation.wants_ringing()
+            });
         let next_ring = !is_ringing_this;
         cx.notify();
         let client = self.client.clone();
@@ -25,14 +30,16 @@ impl InterconnectView {
             let _ = this.update(cx, |this, cx| {
                 if let Err(error) = result {
                     this.report_error("响铃操作", error, cx);
-                } else { this.show_toast(
-                    if next_ring {
-                        format!("已向「{dev_name_toast}」发起响铃查找（再按一次停止）")
-                    } else {
-                        format!("已请求停止「{dev_name_toast}」响铃查找，等待手机确认")
-                    },
-                    cx,
-                ); }
+                } else {
+                    this.show_toast(
+                        if next_ring {
+                            format!("已向「{dev_name_toast}」发起响铃查找（再按一次停止）")
+                        } else {
+                            format!("已请求停止「{dev_name_toast}」响铃查找，等待设备确认")
+                        },
+                        cx,
+                    );
+                }
                 cx.notify();
             });
         })
@@ -96,7 +103,8 @@ impl InterconnectView {
             if let Err(error) = client.mirror().close_session(id).await {
                 let _ = this.update(cx, |this, cx| this.report_error("关闭投屏窗口", error, cx));
             }
-        }).detach();
+        })
+        .detach();
     }
 
     pub(crate) fn send_mirror_nav_command(
@@ -163,6 +171,7 @@ impl InterconnectView {
     }
 
     /// 切换指定设备的手机个人热点开关（`hotspot.start` / `hotspot.stop`）。
+    /// 界面状态完全派生自后端权威 `HotspotDeviceView`，不维护前端乐观镜像。
     pub(crate) fn toggle_device_hotspot(
         &mut self,
         device_id: String,
@@ -172,22 +181,16 @@ impl InterconnectView {
         let currently_active = self
             .snapshot(cx)
             .hotspot_for_device(&device_id)
-            .is_some_and(|h| h.is_active_or_opening())
-            || self.runtime.read(cx).hotspot_target_device_id() == Some(device_id.as_str());
+            .is_some_and(|h| h.is_active_or_opening());
         let next_open = !currently_active;
-        let target = next_open.then(|| device_id.clone());
-        self.runtime
-            .update(cx, |store, cx| store.set_hotspot_target(target, cx));
-        cx.notify();
         let client = self.client.clone();
         let dev_name_toast = device_name;
         cx.spawn(async move |this, cx| {
             let res = client.hotspot().set_enabled(device_id, next_open).await;
             let _ = this.update(cx, |this, cx| {
-                if !next_open {
-                    this.runtime
-                        .update(cx, |store, cx| store.set_hotspot_target(None, cx));
-                }
+                this.runtime.update(cx, |store, _| {
+                    store.refresh(crate::application_api::events::Domain::Hotspot);
+                });
                 match res {
                     Ok(()) => {
                         this.show_toast(
@@ -200,8 +203,6 @@ impl InterconnectView {
                         );
                     }
                     Err(err) => {
-                        this.runtime
-                            .update(cx, |store, cx| store.set_hotspot_target(None, cx));
                         this.report_error("手机热点操作", err, cx);
                     }
                 }
@@ -211,34 +212,26 @@ impl InterconnectView {
         .detach();
     }
 
-    /// 请求同步指定设备的手机最近任务列表（`mirror.query_recent_apps`）。
-    pub(crate) fn refresh_recent_apps(
+    /// 手动请求本机连接指定设备已开启的手机个人热点 Wi-Fi。
+    pub(crate) fn connect_device_hotspot_wifi(
         &mut self,
         device_id: String,
         device_name: String,
         cx: &mut Context<Self>,
     ) {
-        if self.recent_apps_loading {
-            return;
-        }
-        self.recent_apps_loading = true;
-        cx.notify();
         let client = self.client.clone();
-        let dev_name_toast = device_name;
         cx.spawn(async move |this, cx| {
-            let res = client.mirror().query_recent_apps(device_id).await;
+            let res = client.hotspot().connect_wifi(device_id).await;
             let _ = this.update(cx, |this, cx| {
-                this.recent_apps_loading = false;
-                this.refresh_now(Domain::Mirror, cx);
+                this.runtime.update(cx, |store, _| {
+                    store.refresh(crate::application_api::events::Domain::Hotspot);
+                });
                 match res {
                     Ok(()) => {
-                        this.show_toast(
-                            format!("已向「{dev_name_toast}」请求同步最近应用列表"),
-                            cx,
-                        );
+                        this.show_toast(format!("正在连接「{device_name}」的热点 Wi-Fi…"), cx);
                     }
                     Err(err) => {
-                        this.report_error("同步最近应用", err, cx);
+                        this.report_error("连接手机热点 Wi-Fi", err, cx);
                     }
                 }
                 cx.notify();

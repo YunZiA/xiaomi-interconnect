@@ -158,7 +158,148 @@ pub(crate) fn local_battery() -> Option<(u8, bool)> {
     Some((power.BatteryLifePercent, power.BatteryFlag & 8 != 0))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+/// 解析 macOS IOKit 电源描述中的内置电池电量百分比与充电状态。
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_battery_sample(
+    source_type: Option<&str>,
+    current_capacity: Option<i64>,
+    max_capacity: Option<i64>,
+    is_charging: Option<bool>,
+) -> Option<(u8, bool)> {
+    if source_type != Some("InternalBattery") {
+        return None;
+    }
+    let current = current_capacity?;
+    let max = max_capacity?;
+    if current < 0 || max <= 0 {
+        return None;
+    }
+    let charging = is_charging?;
+    let pct = ((current.saturating_mul(100) + max / 2) / max).clamp(0, 100) as u8;
+    Some((pct, charging))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn local_battery() -> Option<(u8, bool)> {
+    use core_foundation::array::CFArray;
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+    use core_foundation::string::CFString;
+    use core_foundation_sys::array::CFArrayRef;
+    use core_foundation_sys::base::CFTypeRef;
+    use core_foundation_sys::dictionary::CFDictionaryRef;
+
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOPSCopyPowerSourcesInfo() -> CFTypeRef;
+        fn IOPSCopyPowerSourcesList(blob: CFTypeRef) -> CFArrayRef;
+        fn IOPSGetPowerSourceDescription(blob: CFTypeRef, ps: CFTypeRef) -> CFDictionaryRef;
+    }
+
+    // SAFETY: `IOPSCopyPowerSourcesInfo` 遵循 Create Rule，返回非空时交由 `CFType` 自动释放。
+    let blob_raw = unsafe { IOPSCopyPowerSourcesInfo() };
+    if blob_raw.is_null() {
+        return None;
+    }
+    let blob = unsafe { CFType::wrap_under_create_rule(blob_raw) };
+
+    // SAFETY: `IOPSCopyPowerSourcesList` 遵循 Create Rule，返回非空时交由 `CFArray` 自动释放。
+    let list_raw = unsafe { IOPSCopyPowerSourcesList(blob.as_CFTypeRef()) };
+    if list_raw.is_null() {
+        return None;
+    }
+    let list: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(list_raw) };
+
+    let key_type = CFString::from_static_string("Type");
+    let key_current = CFString::from_static_string("Current Capacity");
+    let key_max = CFString::from_static_string("Max Capacity");
+    let key_charging = CFString::from_static_string("Is Charging");
+
+    let mut batteries = Vec::new();
+    for item in list.iter() {
+        // SAFETY: `IOPSGetPowerSourceDescription` 遵循 Get Rule，借用 `blob` 生命周期内的字典。
+        let desc_raw = unsafe { IOPSGetPowerSourceDescription(blob.as_CFTypeRef(), item.as_CFTypeRef()) };
+        if desc_raw.is_null() {
+            continue;
+        }
+        let desc: CFDictionary<CFString, CFType> =
+            unsafe { CFDictionary::wrap_under_get_rule(desc_raw) };
+
+        let source_type = desc
+            .find(&key_type)
+            .and_then(|v| v.downcast::<CFString>())
+            .map(|s| s.to_string());
+        let current = desc
+            .find(&key_current)
+            .and_then(|v| v.downcast::<CFNumber>())
+            .and_then(|n| n.to_i64());
+        let max = desc
+            .find(&key_max)
+            .and_then(|v| v.downcast::<CFNumber>())
+            .and_then(|n| n.to_i64());
+        let charging = desc
+            .find(&key_charging)
+            .and_then(|v| v.downcast::<CFBoolean>())
+            .map(bool::from);
+
+        if let Some(sample) =
+            parse_macos_battery_sample(source_type.as_deref(), current, max, charging)
+        {
+            batteries.push(sample);
+        }
+    }
+
+    if batteries.len() == 1 {
+        batteries.pop()
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub(crate) fn local_battery() -> Option<(u8, bool)> {
     None
+}
+
+#[cfg(test)]
+mod macos_tests {
+    use super::parse_macos_battery_sample;
+
+    #[test]
+    fn parse_macos_battery_sample_handles_internal_and_non_internal_sources() {
+        assert_eq!(
+            parse_macos_battery_sample(Some("InternalBattery"), Some(78), Some(100), Some(true)),
+            Some((78, true))
+        );
+        assert_eq!(
+            parse_macos_battery_sample(Some("InternalBattery"), Some(4000), Some(5000), Some(false)),
+            Some((80, false))
+        );
+        assert_eq!(
+            parse_macos_battery_sample(Some("InternalBattery"), Some(120), Some(100), Some(true)),
+            Some((100, true))
+        );
+        assert_eq!(
+            parse_macos_battery_sample(Some("UPS"), Some(100), Some(100), Some(false)),
+            None
+        );
+        assert_eq!(
+            parse_macos_battery_sample(None, Some(80), Some(100), Some(false)),
+            None
+        );
+        assert_eq!(
+            parse_macos_battery_sample(Some("InternalBattery"), Some(-1), Some(100), Some(false)),
+            None
+        );
+        assert_eq!(
+            parse_macos_battery_sample(Some("InternalBattery"), Some(50), Some(0), Some(false)),
+            None
+        );
+        assert_eq!(
+            parse_macos_battery_sample(Some("InternalBattery"), Some(50), Some(100), None),
+            None
+        );
+    }
 }

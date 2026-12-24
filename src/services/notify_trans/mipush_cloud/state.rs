@@ -4,7 +4,20 @@ use super::{PersistedMiPushState, PersistedPeerKeyEntry, mipush_cloud_worker_loo
 #[cfg(test)]
 use super::NotifyTransService;
 use std::{collections::{HashSet, BTreeMap}, path::{Path, PathBuf}, net::TcpStream, sync::{Arc, Mutex}};
+use anyhow::Context;
 use base64::Engine;
+
+/// 云端通知订阅所需的最小账号凭据快照，由 Runtime 内存态提供，不接触磁盘或系统钥匙串。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CloudAccountCredential {
+    pub(crate) user_id: String,
+    pub(crate) c_user_id: String,
+    pub(crate) pass_token: String,
+}
+
+/// 账号凭据只读内存提供器：由 `Runtime` 激活会话时注入，自动反映刷新后的最新内存凭据。
+pub(crate) type CloudCredentialProvider =
+    Arc<dyn Fn() -> Option<CloudAccountCredential> + Send + Sync>;
 
 /// 每个通知服务实例独占云连接、订阅队列与账号代次。工作者仅持有该状态，不持有 Runtime。
 #[derive(Default)]
@@ -35,6 +48,7 @@ pub(super) struct CloudAccountSession {
     pub(super) data_dir: Option<PathBuf>,
     pub(super) stream: Option<TcpStream>,
     pub(super) service: std::sync::Weak<super::NotifyTransService>,
+    pub(super) credential_provider: Option<CloudCredentialProvider>,
 }
 
 impl CloudAccountSession {
@@ -47,13 +61,20 @@ impl CloudAccountSession {
         self.user_id = None;
         self.data_dir = None;
         self.service = std::sync::Weak::new();
+        self.credential_provider = None;
         if let Some(stream) = self.stream.take() {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
     }
 }
 
-pub(crate) fn activate_account_session(cloud: &MiPushCloud, data_dir: &Path, user_id: &str, service: &std::sync::Arc<super::NotifyTransService>) {
+pub(crate) fn activate_account_session(
+    cloud: &MiPushCloud,
+    data_dir: &Path,
+    user_id: &str,
+    service: &std::sync::Arc<super::NotifyTransService>,
+    credential_provider: CloudCredentialProvider,
+) {
     if !cloud.healthy() { return; }
     let Ok(_delivery) = crate::host::lock_policy::lock_required(&cloud.delivery_gate, "云通知投递门禁") else { return; };
     let Ok(mut session) = crate::host::lock_policy::lock_required(&cloud.account, "云通知账号会话") else { return; };
@@ -68,6 +89,29 @@ pub(crate) fn activate_account_session(cloud: &MiPushCloud, data_dir: &Path, use
     session.user_id = Some(user_id.to_string());
     session.data_dir = Some(data_dir.to_path_buf());
     session.service = std::sync::Arc::downgrade(service);
+    session.credential_provider = Some(credential_provider);
+}
+
+/// 从 `Runtime` 注入的只读内存提供器获取当前代次的账号凭据，先释放会话锁再回调外部提供器。
+pub(super) fn load_session_credential(
+    cloud: &MiPushCloud,
+    generation: u64,
+) -> anyhow::Result<CloudAccountCredential> {
+    anyhow::ensure!(cloud.healthy(), "云通知状态锁已毒化");
+    let (expected_user, provider) = {
+        let session = crate::host::lock_policy::lock_required(&cloud.account, "云通知账号会话")?;
+        anyhow::ensure!(session.generation == generation, "云通知账号会话已变化");
+        let user_id = session.user_id.clone().context("云通知账号已退出")?;
+        let provider = session
+            .credential_provider
+            .clone()
+            .context("云通知内存账号凭据提供器未初始化")?;
+        (user_id, provider)
+    };
+    let cred = provider().context("云通知内存账号凭据不可用")?;
+    anyhow::ensure!(cred.user_id == expected_user, "云通知账号会话已变化");
+    anyhow::ensure!(!cred.pass_token.is_empty(), "云通知内存 passToken 不可用");
+    Ok(cred)
 }
 
 /// 使旧会话的所有回调立即失效，并关闭阻塞在读取上的长连接。
@@ -103,12 +147,29 @@ pub(super) fn is_current_session(cloud: &MiPushCloud, generation: u64) -> bool {
 mod account_session_tests {
     use super::*;
 
+    fn fixture_credential_provider(user_id: &str) -> CloudCredentialProvider {
+        let uid = user_id.to_owned();
+        Arc::new(move || {
+            Some(CloudAccountCredential {
+                user_id: uid.clone(),
+                c_user_id: format!("c-{uid}"),
+                pass_token: format!("pass-{uid}"),
+            })
+        })
+    }
+
     #[test]
     fn poisoned_cloud_session_denies_access_and_cannot_be_reactivated() {
         use std::panic::{AssertUnwindSafe, catch_unwind};
         let service = Arc::new(NotifyTransService::new());
         let root = PathBuf::from("fixture-poisoned-account");
-        activate_account_session(&service.cloud, &root, "fixture-account", &service);
+        activate_account_session(
+            &service.cloud,
+            &root,
+            "fixture-account",
+            &service,
+            fixture_credential_provider("fixture-account"),
+        );
         let generation = service.cloud.account.lock().unwrap().generation;
         assert!(is_current_session(&service.cloud, generation));
 
@@ -119,7 +180,13 @@ mod account_session_tests {
         assert!(!is_current_session(&service.cloud, generation));
         assert!(load_persisted_peer_key_with_number(&service.cloud, "fixture-peer").is_none());
         deactivate_account_session(&service.cloud);
-        activate_account_session(&service.cloud, &root, "fixture-next-account", &service);
+        activate_account_session(
+            &service.cloud,
+            &root,
+            "fixture-next-account",
+            &service,
+            fixture_credential_provider("fixture-next-account"),
+        );
         assert!(service.cloud.account.is_poisoned());
         let session = service.cloud.account.lock().err().expect("账号会话必须保持毒化").into_inner();
         assert!(session.user_id.is_none());
@@ -146,8 +213,20 @@ mod account_session_tests {
         let a = Arc::new(NotifyTransService::new());
         let b = Arc::new(NotifyTransService::new());
         let root = std::env::temp_dir().join(format!("mipush-cloud-fixture-{}", uuid::Uuid::new_v4()));
-        activate_account_session(&a.cloud, &root.join("a"), "fixture-account-a", &a);
-        activate_account_session(&b.cloud, &root.join("b"), "fixture-account-b", &b);
+        activate_account_session(
+            &a.cloud,
+            &root.join("a"),
+            "fixture-account-a",
+            &a,
+            fixture_credential_provider("fixture-account-a"),
+        );
+        activate_account_session(
+            &b.cloud,
+            &root.join("b"),
+            "fixture-account-b",
+            &b,
+            fixture_credential_provider("fixture-account-b"),
+        );
         persist_peer_encryption_key(&a.cloud, "AABBCCDD", [7; 32], 1);
         persist_peer_encryption_key(&b.cloud, "AABBCCDD", [8; 32], 2);
         assert_eq!(load_persisted_peer_key_with_number(&a.cloud, "AABBCCDD"), Some(([7; 32], 1)));
@@ -160,6 +239,56 @@ mod account_session_tests {
         assert!(!*a.cloud.worker_started.lock().unwrap());
         deactivate_account_session(&b.cloud);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn load_session_credential_reads_live_memory_provider_and_rejects_stale_or_mismatched_user() {
+        let service = Arc::new(NotifyTransService::new());
+        let root = PathBuf::from("fixture-live-cred");
+        let live_cred = Arc::new(Mutex::new(Some(CloudAccountCredential {
+            user_id: "fixture-user-1".into(),
+            c_user_id: "c-user-1".into(),
+            pass_token: "pass-v1".into(),
+        })));
+        let reader_cell = Arc::clone(&live_cred);
+        let provider: CloudCredentialProvider =
+            Arc::new(move || reader_cell.lock().ok().and_then(|g| g.clone()));
+
+        activate_account_session(&service.cloud, &root, "fixture-user-1", &service, provider);
+        let generation = service.cloud.account.lock().unwrap().generation;
+
+        assert_eq!(
+            load_session_credential(&service.cloud, generation).unwrap().pass_token,
+            "pass-v1"
+        );
+
+        // 模拟 Runtime 自动刷新凭据后原地更新内存值，云会话无需重读钥匙串即可看到新 passToken。
+        live_cred.lock().unwrap().as_mut().unwrap().pass_token = "pass-v2".into();
+        assert_eq!(
+            load_session_credential(&service.cloud, generation).unwrap().pass_token,
+            "pass-v2"
+        );
+
+        // 空 passToken 或不匹配账号必须被拒绝。
+        live_cred.lock().unwrap().as_mut().unwrap().pass_token.clear();
+        assert!(load_session_credential(&service.cloud, generation).is_err());
+
+        *live_cred.lock().unwrap() = Some(CloudAccountCredential {
+            user_id: "fixture-other-user".into(),
+            c_user_id: "c-other".into(),
+            pass_token: "pass-other".into(),
+        });
+        assert!(load_session_credential(&service.cloud, generation).is_err());
+
+        // 退出会话后旧代次立刻失效，且提供器被清空。
+        *live_cred.lock().unwrap() = Some(CloudAccountCredential {
+            user_id: "fixture-user-1".into(),
+            c_user_id: "c-user-1".into(),
+            pass_token: "pass-v3".into(),
+        });
+        deactivate_account_session(&service.cloud);
+        assert!(load_session_credential(&service.cloud, generation).is_err());
+        assert!(service.cloud.account.lock().unwrap().credential_provider.is_none());
     }
 }
 

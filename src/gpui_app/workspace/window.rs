@@ -1,16 +1,21 @@
 //! 窗口尺寸切换、边框、主容器和全局反馈绘制。
 
-use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT};
 use super::*;
-use crate::gpui_app::components::{FocusScopeExt, ui_floating_window_controls};
+use crate::gpui_app::components::tokens::FONT_BODY_COMPACT;
+use crate::gpui_app::components::{ui_floating_window_controls, FocusScopeExt};
 use crate::gpui_app::theme::ThemePalette;
+use crate::gpui_app::views::page_layout::PageLayout;
 use gpui::{
-    BoxShadow, CursorStyle, Div, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Render, ResizeEdge, Stateful, Styled, Window, div, point, px,
+    div, point, px, BoxShadow, CursorStyle, InteractiveElement, IntoElement, ParentElement, Render,
+    Styled, Window,
 };
+#[cfg(not(target_os = "macos"))]
+use gpui::{Div, MouseButton, ResizeEdge, Stateful};
 
+#[cfg(not(target_os = "macos"))]
 impl InterconnectWorkspace {
     /// 客户端自绘窗口 (`WindowDecorations::Client`) 四边与四角八向隐式缩放拖拽热区。
+    /// macOS 使用原生 NSWindow 边缘缩放与圆角，不挂载手动缩放热区。
     fn render_window_resize_handles() -> [Stateful<Div>; 8] {
         let edge_strip = |id: &'static str,
                           edge: ResizeEdge,
@@ -97,9 +102,9 @@ impl Render for InterconnectWorkspace {
                 self.window_rebuild_pending = true;
                 cx.defer(move |cx| {
                     entity.update(cx, |workspace, _| workspace.window_rebuild_pending = false);
-                    // 绘制期间只安排转换，真正的窗口销毁与创建在本次绘制结束后执行。
-                    if old_window.update(cx, |_, window, _| window.remove_window()).is_ok() {
-                        crate::gpui_app::reopen_centered_workspace_window(entity, logged_in, cur_bounds, cx);
+                    // 先打开新尺寸窗口再销毁旧窗口，避免 `QuitMode::LastWindowClosed` 在短暂 0 窗口瞬间误退 `--ui`。
+                    if crate::gpui_app::reopen_centered_workspace_window(entity, logged_in, cur_bounds, cx) {
+                        let _ = old_window.update(cx, |_, window, _| window.remove_window());
                     }
                 });
             }
@@ -112,6 +117,7 @@ impl Render for InterconnectWorkspace {
                 .focus_scope(0, cx)
                 .on_action(cx.listener(Self::on_hide_window))
                 .on_action(cx.listener(Self::on_quit_window))
+                .when_some(self.ui_font, |root, family| root.font_family(family))
                 .cursor(CursorStyle::Arrow)
                 .relative()
                 .size_full()
@@ -127,7 +133,7 @@ impl Render for InterconnectWorkspace {
 
         let active_body = self.active_body();
 
-        div()
+        let root = div()
             .id("window-root")
             .track_focus(&self.focus_handle(cx))
             .focus_scope(0, cx)
@@ -163,7 +169,7 @@ impl Render for InterconnectWorkspace {
             .child(self.render_sidebar_pane(palette, window.scale_factor(), cx))
             .child({
                 let show_subpage_header = self.route.detail.is_some() && !self.route.login_open;
-                let show_floating_controls = !self.has_subpage();
+                let show_floating_controls = !self.route.login_open;
                 div()
                     .relative()
                     .flex_1()
@@ -173,7 +179,8 @@ impl Render for InterconnectWorkspace {
                     .flex()
                     .flex_col()
                     .when(show_subpage_header, |col| {
-                        col.child(self.render_subpage_header_bar(palette, cx))
+                        let layout = PageLayout::new(cur_bounds.size.width.into());
+                        col.child(self.render_subpage_header_bar(layout, palette, cx))
                     })
                     .child(
                         div()
@@ -187,13 +194,27 @@ impl Render for InterconnectWorkspace {
                         col.child(ui_floating_window_controls("float-win", palette))
                     })
             })
+            .when(self.route.escape_layer() == EscapeLayer::DeviceInfo, |el| {
+                let workspace = cx.weak_entity();
+                el.children(
+                    self.interconnect
+                        .read(cx)
+                        .device_info_modal(palette, cx, move |cx| {
+                            let _ = workspace.update(cx, |root, cx| root.close_device_info(cx));
+                        }),
+                )
+            })
             .when(self.route.control_open && !self.route.login_open, |el| {
                 el.child(self.control.clone())
             })
             .when_some(self.feedback.read(cx).message(), |el, msg| {
                 el.child(self.render_feedback_toast(msg, palette))
-            })
-            .children(Self::render_window_resize_handles())
+            });
+
+        #[cfg(not(target_os = "macos"))]
+        let root = root.children(Self::render_window_resize_handles());
+
+        root
     }
 }
 

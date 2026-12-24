@@ -1,12 +1,22 @@
 use super::{
-    client::NotificationApi, AppError, AppResult, ClientStatus, NotificationHistoryView, RelayState,
-    HistoryQuery, HistoryRead, NotificationState,
+    client::NotificationApi, AppClient, AppError, AppResult, ClientStatus, HistoryQuery,
+    HistoryRead, NotificationHistoryView, NotificationState, RelayState,
 };
+use crate::ipc::protocol::{RpcRequest, RpcResponse};
 
 impl NotificationApi<'_> {
     /// 来源索引覆盖历史全域。仅克隆当前页命中的正文，释放历史锁后再解析图标。
     pub(crate) fn history_page(&self, read: HistoryRead) -> AppResult<NotificationState> {
-        let runtime = &self.0.runtime;
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc.request_blocking(RpcRequest::NotificationHistoryPage(read))? {
+                RpcResponse::NotificationState(page) => Ok(page),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
+        let runtime = self
+            .0
+            .runtime()
+            .expect("NotificationApi::history_page 进程内路径缺少 Runtime");
         let (sources, rows, more) = runtime.plugin_host.notify_trans.read_history(|items, sources| {
             let HistoryQuery::Notifications { ids, search } = &read.query else {
                 return Ok((sources, Vec::new(), false));
@@ -37,9 +47,18 @@ impl NotificationApi<'_> {
     }
 
     pub(crate) fn relay(&self) -> RelayState {
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc.request_blocking(RpcRequest::NotificationRelay) {
+                Ok(RpcResponse::RelayState(state)) => state,
+                _ => RelayState {
+                    notification_relay: Vec::new(),
+                },
+            };
+        }
         let notification_relay = self
             .0
-            .runtime
+            .runtime()
+            .expect("NotificationApi::relay 进程内路径缺少 Runtime")
             .plugin_host
             .notify_trans
             .client_statuses()
@@ -54,6 +73,12 @@ impl NotificationApi<'_> {
     }
 
     pub(crate) async fn delete(&self, ids: Vec<i64>) -> AppResult<()> {
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc.request_async(RpcRequest::NotificationDelete { ids }).await? {
+                RpcResponse::Unit => Ok(()),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
         self.0
             .run(move |rt| {
                 if rt.delete_notifications(&ids)? != ids.len() {
@@ -65,6 +90,12 @@ impl NotificationApi<'_> {
     }
 
     pub(crate) async fn clear(&self) -> AppResult<()> {
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc.request_async(RpcRequest::NotificationClear).await? {
+                RpcResponse::Unit => Ok(()),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
         self.0.run(|rt| Ok(rt.clear_notifications()?)).await
     }
 }

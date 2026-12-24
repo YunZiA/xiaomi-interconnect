@@ -19,7 +19,6 @@ pub(crate) struct RuntimeStore {
     observers: Vec<Task<()>>,
     account_generation: u64,
     backend_account_generation: u64,
-    hotspot_target_device_id: Option<String>,
 }
 
 impl EventEmitter<Domain> for RuntimeStore {}
@@ -39,7 +38,6 @@ impl RuntimeStore {
             observers: Vec::new(),
             account_generation: 0,
             backend_account_generation,
-            hotspot_target_device_id: None,
         }
     }
 
@@ -172,23 +170,13 @@ impl RuntimeStore {
         self.domains[domain as usize].begin()
     }
 
-    pub(super) fn refresh(&self, domain: Domain) {
+    pub(crate) fn refresh(&self, domain: Domain) {
         self.domains[domain as usize].refresh.notify_one();
-    }
-
-    pub(crate) fn hotspot_target_device_id(&self) -> Option<&str> {
-        self.hotspot_target_device_id.as_deref()
-    }
-
-    pub(crate) fn set_hotspot_target(&mut self, target: Option<String>, cx: &mut Context<Self>) {
-        self.hotspot_target_device_id = target;
-        cx.emit(Domain::Hotspot);
     }
 
     fn account_changed(&mut self, generation: u64) {
         self.backend_account_generation = generation;
         self.account_generation = self.account_generation.wrapping_add(1);
-        self.hotspot_target_device_id = None;
     }
 
     /// 登录操作完成后立即对齐用户，保证本轮界面事件中启动的云同步拿到新凭据。
@@ -206,6 +194,12 @@ impl RuntimeStore {
             self.snapshot.account_user_id != next.account_user_id ||
             (next.logged_in && self.backend_account_generation != generation));
         let last = self.snapshot.ringfind_status_event_id;
+        let prev_hotspot_events: std::collections::HashMap<String, u64> = self
+            .snapshot
+            .hotspot_devices
+            .iter()
+            .map(|h| (h.device_id.to_ascii_uppercase(), h.status_event_id))
+            .collect();
         let changed = update.apply(Arc::make_mut(&mut self.snapshot));
         if identity_changed {
             self.account_changed(generation);
@@ -216,6 +210,19 @@ impl RuntimeStore {
         if last != self.snapshot.ringfind_status_event_id {
             if let Some(message) = self.snapshot.ringfind_status_message.clone() {
                 self.feedback.update(cx, |bus, cx| bus.toast(message, cx));
+            }
+        }
+        if domain == Domain::Hotspot {
+            for hs in &self.snapshot.hotspot_devices {
+                let prev = prev_hotspot_events
+                    .get(&hs.device_id.to_ascii_uppercase())
+                    .copied()
+                    .unwrap_or(0);
+                if hs.status_event_id > prev {
+                    if let Some(message) = hs.status_message.clone() {
+                        self.feedback.update(cx, |bus, cx| bus.toast(message, cx));
+                    }
+                }
             }
         }
         cx.emit(domain);

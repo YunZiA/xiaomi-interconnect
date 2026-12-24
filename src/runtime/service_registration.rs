@@ -8,7 +8,7 @@ pub(super) fn legacy_mdns_extensions() -> Vec<(u8, Vec<u8>)> {
 }
 
 /// 按当前流转分项开关生成本机对外宣告的 `business_services` 列表：
-/// - `universalClipboard` / `UniversalClipboard`、`CrossFileShare` 与 `shared_channel` 始终保留，供基础互联业务协商；
+/// - `universalClipboard` / `UniversalClipboard`、`CrossFileShare`、`shared_channel` 与 `LyraAccountApService` 始终保留，供基础互联与个人热点协商；
 /// - `notification_relay_enabled == false` 时隐藏 `notifi_trans` / `NotificationTrans`；
 /// - `mirror_relay_enabled == false` 时隐藏 `cast` 与 `miplayService`。
 /// - 接续、AIoT 全量动作和键鼠协同尚未完整实现，不向对端宣告能力。
@@ -157,6 +157,13 @@ pub fn linux_pc_business_services_for(
             flag: 0,
             customized_app_name: String::new(),
         },
+        BusinessServiceInfo {
+            service_name: "LyraAccountApService".to_owned(),
+            package_name: "com.xiaomi.hyperConnect".to_owned(),
+            service_data: vec![1],
+            flag: 0,
+            customized_app_name: String::new(),
+        },
     ];
     if mirror_relay_enabled {
         services.extend([
@@ -170,6 +177,13 @@ pub fn linux_pc_business_services_for(
             BusinessServiceInfo {
                 service_name: "miplayService".to_owned(),
                 package_name: "com.milink.service".to_owned(),
+                service_data: vec![1],
+                flag: 0,
+                customized_app_name: String::new(),
+            },
+            BusinessServiceInfo {
+                service_name: "RecentApps".to_owned(),
+                package_name: "com.xiaomi.mirror".to_owned(),
                 service_data: vec![1],
                 flag: 0,
                 customized_app_name: String::new(),
@@ -216,7 +230,14 @@ mod switch_filter_tests {
         assert!(!all.iter().any(|service| service.service_name == "aiAction"));
         assert!(all.iter().any(|s| s.service_name == "cast"));
         assert!(all.iter().any(|s| s.service_name == "miplayService"));
+        assert!(all.iter().any(|s| {
+            s.service_name == "RecentApps" && s.package_name == "com.xiaomi.mirror"
+        }));
         assert!(all.iter().any(|s| s.service_name == "notifi_trans"));
+        assert!(all.iter().any(|s| {
+            s.service_name == "LyraAccountApService"
+                && s.package_name == "com.xiaomi.hyperConnect"
+        }));
 
         let no_mirror = linux_pc_business_services_for(true, false);
         assert!(!no_mirror.iter().any(|s| s.service_name == "cast"));

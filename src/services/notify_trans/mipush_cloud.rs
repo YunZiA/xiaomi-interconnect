@@ -6,7 +6,7 @@
 //! （`NotificationTransMessage.MessageContent`）发往小米云
 //! （`mic/interconnect/v1/notification/trans/notify`），再经由 MiPush（`channel_id = 143442`）推送。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
@@ -84,8 +84,58 @@ struct MiCloudAuth {
 
 mod state;
 mod wire;
-pub(crate) use state::{MiPushCloud, activate_account_session, deactivate_account_session, clear_account_session, clear_subscribed_cloud_peers, ensure_mipush_cloud_subscriber, persist_peer_encryption_key, load_persisted_peer_key_with_number, load_persisted_peer_keys};
-use state::{is_current_session, is_cloud_relay_enabled, load_mipush_state, save_mipush_state};
+pub(crate) use state::{
+    CloudAccountCredential, CloudCredentialProvider, MiPushCloud, activate_account_session,
+    clear_account_session, clear_subscribed_cloud_peers, deactivate_account_session,
+    ensure_mipush_cloud_subscriber, load_persisted_peer_key_with_number, load_persisted_peer_keys,
+    persist_peer_encryption_key,
+};
+use state::{
+    is_cloud_relay_enabled, is_current_session, load_mipush_state, load_session_credential,
+    save_mipush_state,
+};
+
+/// 周期检查本地待订阅设备集合的轻量间隔（纯内存与本地状态比对，不发起网络或钥匙串访问）。
+const SUB_CHECK_INTERVAL: Duration = Duration::from_secs(6);
+/// 云端订阅失败后的指数退避阶梯（秒），避免异常时高频重试小米云接口。
+const SUB_RETRY_BACKOFF_SECS: [u64; 5] = [15, 30, 60, 120, 300];
+
+/// 云端通知订阅失败退避状态机：对同一批失败设备指数退避，发现新设备时立即尝试。
+#[derive(Default)]
+struct CloudSubscribeBackoff {
+    consecutive_failures: u32,
+    next_retry_at: Option<Instant>,
+    failed_peers: HashSet<String>,
+}
+
+impl CloudSubscribeBackoff {
+    fn should_attempt(&self, now: Instant, unsynced: &[String]) -> bool {
+        if unsynced.is_empty() {
+            return false;
+        }
+        if unsynced.iter().any(|peer| !self.failed_peers.contains(peer)) {
+            return true;
+        }
+        self.next_retry_at.is_none_or(|due| now >= due)
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.next_retry_at = None;
+        self.failed_peers.clear();
+    }
+
+    fn record_failure(&mut self, now: Instant, remaining: Vec<String>) -> Duration {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let idx = (self.consecutive_failures as usize)
+            .saturating_sub(1)
+            .min(SUB_RETRY_BACKOFF_SECS.len() - 1);
+        let delay = Duration::from_secs(SUB_RETRY_BACKOFF_SECS[idx]);
+        self.next_retry_at = Some(now + delay);
+        self.failed_peers = remaining.into_iter().collect();
+        delay
+    }
+}
 use wire::{rsa1024_encrypt_pkcs1v15, rc4_crypt, pb_field_varint, pb_field_str, pb_parse, th_bool, th_i16, th_i32, th_i64, th_bytes, th_str, th_struct, th_parse_struct, decompress_push_payload, build_slim_frame, read_slim_frame, ThVal, T_STOP};
 
 fn register_mipush_account_http(
@@ -175,28 +225,11 @@ fn register_mipush_account_http(
     Ok(state)
 }
 
-fn acquire_micloud_auth(cloud: &MiPushCloud, data_dir: &Path, generation: u64) -> anyhow::Result<MiCloudAuth> {
-    anyhow::ensure!(cloud.healthy(), "云通知状态锁已毒化");
-    let expected_user = {
-        let session = crate::host::lock_policy::lock_required(&cloud.account, "云通知账号会话")?;
-        anyhow::ensure!(session.generation == generation, "云通知账号会话已变化");
-        session.user_id.clone().context("云通知账号已退出")?
-    };
-    let config = crate::host::config::AppConfig::load_readonly(data_dir);
-    let db_path = config.db_path();
-    let db = crate::host::storage::Database::open(&db_path)?;
-    let vault = crate::host::credential_vault::system_vault(&config.device_id, data_dir);
-    let stored = vault
-        .load::<crate::continuity::identity::account::ServiceToken>(&db)?
-        .context("no Xiaomi account credential in vault")?;
-    anyhow::ensure!(stored.user_id == expected_user, "云通知账号会话已变化");
-    let pass_token = stored
-        .pass_token
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .context("Xiaomi passToken unavailable in vault")?
-        .to_string();
-    let user_id = stored.user_id.clone();
+fn acquire_micloud_auth(cloud: &MiPushCloud, generation: u64) -> anyhow::Result<MiCloudAuth> {
+    let stored = load_session_credential(cloud, generation)?;
+    let pass_token = stored.pass_token;
+    let user_id = stored.user_id;
+    let fallback_c_user_id = stored.c_user_id;
 
     crate::host::async_rt::block_on(async move {
         let client = crate::tls::client_builder()
@@ -243,7 +276,7 @@ fn acquire_micloud_auth(cloud: &MiPushCloud, data_dir: &Path, generation: u64) -
         let mut c_user_id = sl
             .get("cUserId")
             .and_then(|v| v.as_str())
-            .unwrap_or(&stored.c_user_id)
+            .unwrap_or(&fallback_c_user_id)
             .to_string();
 
         let sign_input = format!("nonce={nonce}&{ssecurity}");
@@ -368,14 +401,13 @@ fn collect_target_peers(cloud: &MiPushCloud, data_dir: &Path, local_short_id: &s
 
 fn register_and_subscribe_on_micloud(
     cloud: &MiPushCloud,
-    data_dir: &Path,
     local_short_id: &str,
     account_did: &str,
     reg_id: &str,
     peers: &[String],
     generation: u64,
 ) -> anyhow::Result<()> {
-    let auth = acquire_micloud_auth(cloud, data_dir, generation)?;
+    let auth = acquire_micloud_auth(cloud, generation)?;
     anyhow::ensure!(is_current_session(cloud, generation), "云通知账号会话已变化");
     let client_info = serde_json::json!({
         "spType": "0",
@@ -436,6 +468,50 @@ fn register_and_subscribe_on_micloud(
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_sync_cloud_subscriptions(
+    cloud: &MiPushCloud,
+    local_short_id: &str,
+    account_did: &str,
+    reg_id: &str,
+    peers: &[String],
+    generation: u64,
+    backoff: &mut CloudSubscribeBackoff,
+) {
+    let res = register_and_subscribe_on_micloud(
+        cloud,
+        local_short_id,
+        account_did,
+        reg_id,
+        peers,
+        generation,
+    );
+    let already = crate::host::lock_policy::lock_required(&cloud.subscribed_peers, "云通知订阅状态")
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    let remaining: Vec<String> = peers
+        .iter()
+        .filter(|p| !already.contains(*p))
+        .cloned()
+        .collect();
+    if let Err(err) = res {
+        let retry_in = backoff.record_failure(Instant::now(), remaining);
+        tracing::warn!(
+            %err,
+            retry_after_secs = retry_in.as_secs(),
+            "云端通知注册/订阅失败，进入指数退避"
+        );
+    } else if !remaining.is_empty() {
+        let retry_in = backoff.record_failure(Instant::now(), remaining);
+        tracing::warn!(
+            retry_after_secs = retry_in.as_secs(),
+            "部分设备云端通知订阅未完成，进入指数退避"
+        );
+    } else {
+        backoff.record_success();
+    }
 }
 
 fn build_ack_secmsg(
@@ -690,17 +766,22 @@ fn run_single_mipush_session(cloud: &MiPushCloud, data_dir: &Path, generation: u
 
         stream.write_all(&build_slim_frame(&x1_sec, &enc_v5, Some(&session_key), 1))?;
         stream.flush()?;
-    } else {
+    }
+
+    let mut sub_backoff = CloudSubscribeBackoff::default();
+    if !acct.reg_id.is_empty() {
         let peers = collect_target_peers(cloud, data_dir, &local_short_id)?;
-        let _ = register_and_subscribe_on_micloud(
-            cloud,
-            data_dir,
-            &local_short_id,
-            &account_did,
-            &acct.reg_id,
-            &peers,
-            generation,
-        );
+        if !peers.is_empty() {
+            try_sync_cloud_subscriptions(
+                cloud,
+                &local_short_id,
+                &account_did,
+                &acct.reg_id,
+                &peers,
+                generation,
+                &mut sub_backoff,
+            );
+        }
     }
 
     let mut ping_seq = 10u64;
@@ -720,8 +801,9 @@ fn run_single_mipush_session(cloud: &MiPushCloud, data_dir: &Path, generation: u
             );
             return Ok(());
         }
-        if !acct.reg_id.is_empty() && last_sub_check.elapsed() >= Duration::from_secs(6) {
-            last_sub_check = Instant::now();
+        if !acct.reg_id.is_empty() && last_sub_check.elapsed() >= SUB_CHECK_INTERVAL {
+            let now = Instant::now();
+            last_sub_check = now;
             let all_peers = collect_target_peers(cloud, data_dir, &local_short_id)?;
             let already = crate::host::lock_policy::lock_required(&cloud.subscribed_peers, "云通知订阅状态")?
                 .clone();
@@ -729,15 +811,15 @@ fn run_single_mipush_session(cloud: &MiPushCloud, data_dir: &Path, generation: u
                 .into_iter()
                 .filter(|p| !already.contains(p))
                 .collect();
-            if !unsynced.is_empty() {
-                let _ = register_and_subscribe_on_micloud(
+            if sub_backoff.should_attempt(now, &unsynced) {
+                try_sync_cloud_subscriptions(
                     cloud,
-                    data_dir,
                     &local_short_id,
                     &account_did,
                     &acct.reg_id,
                     &unsynced,
                     generation,
+                    &mut sub_backoff,
                 );
             }
         }
@@ -808,16 +890,19 @@ fn run_single_mipush_session(cloud: &MiPushCloud, data_dir: &Path, generation: u
                                 tracing::info!(
                                     "MiPush Registration succeeded; syncing with Xiaomi Cloud"
                                 );
+                                sub_backoff.record_success();
                                 let peers = collect_target_peers(cloud, data_dir, &local_short_id)?;
-                                let _ = register_and_subscribe_on_micloud(
-                                    cloud,
-                                    data_dir,
-                                    &local_short_id,
-                                    &account_did,
-                                    &acct.reg_id,
-                                    &peers,
-                                    generation,
-                                );
+                                if !peers.is_empty() {
+                                    try_sync_cloud_subscriptions(
+                                        cloud,
+                                        &local_short_id,
+                                        &account_did,
+                                        &acct.reg_id,
+                                        &peers,
+                                        generation,
+                                        &mut sub_backoff,
+                                    );
+                                }
                             }
                         }
                     } else if action == 5 || action == 9 {
@@ -1032,5 +1117,41 @@ impl NotifyTransService {
             device_name.as_str()
         };
         self.publish_notification(peer_label, &message);
+    }
+}
+
+#[cfg(test)]
+mod backoff_tests {
+    use super::*;
+
+    #[test]
+    fn cloud_subscribe_backoff_escalates_caps_and_resets_on_new_peer_or_success() {
+        let mut backoff = CloudSubscribeBackoff::default();
+        let peer_a = vec!["AABBCCDD".to_string()];
+        let t0 = Instant::now();
+
+        assert!(!backoff.should_attempt(t0, &[]));
+        assert!(backoff.should_attempt(t0, &peer_a));
+
+        let expected = [15u64, 30, 60, 120, 300, 300];
+        let mut now = t0;
+        for secs in expected {
+            let delay = backoff.record_failure(now, peer_a.clone());
+            assert_eq!(delay, Duration::from_secs(secs));
+            assert!(!backoff.should_attempt(now + Duration::from_secs(secs - 1), &peer_a));
+            assert!(backoff.should_attempt(now + Duration::from_secs(secs), &peer_a));
+            now += Duration::from_secs(secs);
+        }
+
+        // 发现未记录失败的新设备时，不受旧设备退避窗阻塞。
+        let with_new_peer = vec!["AABBCCDD".to_string(), "11223344".to_string()];
+        assert!(backoff.should_attempt(now - Duration::from_secs(100), &with_new_peer));
+
+        // 成功后彻底清零退避状态。
+        backoff.record_success();
+        assert_eq!(
+            backoff.record_failure(now, peer_a),
+            Duration::from_secs(15)
+        );
     }
 }

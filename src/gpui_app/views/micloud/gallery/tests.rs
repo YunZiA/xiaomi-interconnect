@@ -4,6 +4,58 @@ use crate::gpui_app::store::test_support::TestBackend;
 use gpui::TestAppContext;
 
 #[gpui::test]
+fn empty_tabs_and_long_album_names_respect_the_page_edges(cx: &mut TestAppContext) {
+    let backend = TestBackend::new();
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let services =
+            ViewServices::with_snapshot(backend.client.clone(), AppSnapshot::default(), cx);
+        CloudGalleryView::new(services, cx)
+    });
+    // 独立挂载页面时只分配主窗口扣除侧栏与边框后的宽度。
+    let minimum = crate::gpui_app::workspace_window_sizes(true).1;
+    let layout = PageLayout::new(minimum.width.into());
+    cx.simulate_resize(gpui::size(
+        px(layout.content_width) + layout.inset * 2.0,
+        minimum.height,
+    ));
+    for tab in [
+        CloudGalleryTab::Photos,
+        CloudGalleryTab::Videos,
+        CloudGalleryTab::Albums,
+        CloudGalleryTab::Trash,
+        CloudGalleryTab::Transfers,
+    ] {
+        view.update(cx, |view, cx| {
+            view.gallery_subtab = tab;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let empty = cx.debug_bounds("empty-state-card").unwrap();
+        let title = cx.debug_bounds("page-title").unwrap();
+        assert_eq!(empty.left(), title.left(), "{tab:?}");
+        assert_eq!(empty.size.width, px(layout.content_width), "{tab:?}");
+    }
+    view.update(cx, |view, cx| {
+        view.services.update_cloud(cx, false, |snapshot| {
+            snapshot.albums.resize_with(1, Default::default);
+            snapshot.albums[0].album_id = "example-album".into();
+            snapshot.albums[0].name = "示例长相册名称".repeat(15);
+        });
+        view.gallery_subtab = CloudGalleryTab::Albums;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let album = cx.debug_bounds("gal-album-0").unwrap();
+    cx.simulate_click(album.center(), Default::default());
+    cx.run_until_parked();
+    let back = cx.debug_bounds("gallery-back").unwrap();
+    assert!(cx.debug_bounds("page-scope").unwrap().right() < back.left());
+    cx.simulate_click(back.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("gal-album-0").is_some());
+}
+
+#[gpui::test]
 fn gallery_reuses_index_and_builds_only_visible_grid_rows(cx: &mut TestAppContext) {
     let backend = TestBackend::new();
     let (view, cx) = cx.add_window_view(|_, cx| {

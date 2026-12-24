@@ -1,8 +1,7 @@
 //! 控制栏命中测试、动画与手势处理；实际会话控制由适配器完成。
 
 use super::geometry::chrome_bar_height_for_window;
-use super::session_control::{MirrorWindowControl, MirrorSessionContext};
-use std::sync::Arc;
+use super::session_control::{MirrorWindowBackend, MirrorWindowControl};
 use crate::services::mirror::protocol::command_type;
 use std::time::{Duration, Instant};
 
@@ -25,13 +24,15 @@ pub(super) struct MirrorInputHandler {
     hovering_chrome: bool,
     chrome_visible_until: Instant,
     pub(super) chrome_anim: f32,
+    /// 与渲染器同步的原生标题栏高度，单位为物理像素，0 表示自绘窗口键。
+    pub(super) native_titlebar_height: f32,
     chrome_vel: f32,
     last_anim_tick: Instant,
     last_motion_sent: Instant,
 }
 
 impl MirrorInputHandler {
-    pub(super) fn new(source_ip: impl Into<String>, context: Arc<MirrorSessionContext>) -> Self {
+    pub(super) fn new(source_ip: impl Into<String>, context: MirrorWindowBackend) -> Self {
         let now = Instant::now();
         Self {
             control: MirrorWindowControl::new(source_ip, context),
@@ -42,6 +43,7 @@ impl MirrorInputHandler {
             // 启动后前 2.2s 展示顶部与底部控制栏，随后自动平滑收起
             chrome_visible_until: now + Duration::from_millis(2200),
             chrome_anim: 1.0,
+            native_titlebar_height: 0.0,
             chrome_vel: 0.0,
             last_anim_tick: now,
             last_motion_sent: now,
@@ -52,8 +54,7 @@ impl MirrorInputHandler {
     /// - 10：右上关闭
     /// - 11：右上最小化
     /// - 12：右上缩放
-    /// - 20：左上刷新 IDR
-    /// - 21：左上置顶
+    /// - 20、21、22：刷新 IDR、置顶、声音，原生标题栏靠右，其余靠左
     /// - 30：顶部可拖动区域
     /// - 0..=2：底部导航栏（最近任务、主页、返回）
     /// - -1：视频区域
@@ -63,6 +64,7 @@ impl MirrorInputHandler {
         win_w: f32,
         win_h: f32,
         video_rect: [f32; 4],
+        native_titlebar_height: f32,
     ) -> i32 {
         let bar_h = chrome_bar_height_for_window(win_h);
         let s = (bar_h / 42.0).clamp(1.0, 2.2);
@@ -76,29 +78,36 @@ impl MirrorInputHandler {
         let sy0 = (vy0 - bar_h).max(0.0);
         let sy1 = (vy0 + vh + bar_h).min(win_h);
 
-        if y >= sy0 && y < vy0 && x >= sx0 && x <= sx1 {
-            let local_y = y - sy0;
-            let cy = (vy0 - sy0) * 0.52;
+        let native = native_titlebar_height > 0.0;
+        let in_top = if native {
+            y >= 0.0 && y < vy0 && x >= 0.0 && x <= win_w
+        } else {
+            y >= sy0 && y < vy0 && x >= sx0 && x <= sx1
+        };
+        if in_top {
+            // AppKit 标题栏跨越整个窗口，视频留黑或横竖屏切换时工具仍锚定窗口右上角。
+            let (first, cy, scale) = if native {
+                let scale = native_titlebar_height / 42.0;
+                (win_w - 92.0 * scale, native_titlebar_height * 0.5, scale)
+            } else {
+                (sx0 + 24.0 * s, sy0 + (vy0 - sy0) * 0.52, s)
+            };
+            for (offset, id) in [(0.0, 21), (34.0, 20), (68.0, 22)] {
+                if (x - (first + offset * scale)).abs() <= 15.0 * scale
+                    && (y - cy).abs() <= 13.0 * scale
+                {
+                    return id;
+                }
+            }
+            if native {
+                return 30;
+            }
             let hit_r = 12.5 * s;
-            // 左侧工具按钮：置顶（21）位于 sx0 + 24*s，刷新（20）位于 sx0 + 58*s，声音（22）位于 sx0 + 92*s
-            if (x - (sx0 + 24.0 * s)).abs() <= 15.0 * s && (local_y - cy).abs() <= 13.0 * s {
-                return 21;
-            }
-            if (x - (sx0 + 58.0 * s)).abs() <= 15.0 * s && (local_y - cy).abs() <= 13.0 * s {
-                return 20;
-            }
-            if (x - (sx0 + 92.0 * s)).abs() <= 15.0 * s && (local_y - cy).abs() <= 13.0 * s {
-                return 22;
-            }
             // 右侧窗口控制：最小化（11）、缩放（12）、关闭（10）。
-            if ((x - (sx1 - 92.0 * s)).hypot(local_y - cy)) <= hit_r {
-                return 11;
-            }
-            if ((x - (sx1 - 58.0 * s)).hypot(local_y - cy)) <= hit_r {
-                return 12;
-            }
-            if ((x - (sx1 - 24.0 * s)).hypot(local_y - cy)) <= hit_r {
-                return 10;
+            for (offset, id) in [(92.0, 11), (58.0, 12), (24.0, 10)] {
+                if (x - (sx1 - offset * s)).hypot(y - cy) <= hit_r {
+                    return id;
+                }
             }
             return 30;
         }
@@ -118,7 +127,11 @@ impl MirrorInputHandler {
             (win_w - 4.0).max(1.0),
             (win_h - bar_h * 2.0).max(1.0),
         ];
-        Self::hit_test_chrome_with_rect(x, y, win_w, win_h, rect)
+        Self::hit_test_chrome_with_rect(x, y, win_w, win_h, rect, 0.0)
+    }
+
+    fn pointer_target(&self, x: f32, y: f32, win_w: f32, win_h: f32, video_rect: [f32; 4]) -> i32 {
+        Self::hit_test_chrome_with_rect(x, y, win_w, win_h, video_rect, self.native_titlebar_height)
     }
 
     pub(super) fn hit_test_nav_bar(x: f32, y: f32, win_w: f32, win_h: f32) -> i32 {
@@ -150,7 +163,11 @@ impl MirrorInputHandler {
         let sy1 = (vy0 + vh + bar_h).min(win_h);
 
         let in_x = x >= sx0 && x <= sx1;
-        let in_top = in_x && y >= sy0 && y <= vy0 + 18.0;
+        let in_top = if self.native_titlebar_height > 0.0 {
+            y >= 0.0 && y <= vy0 + 18.0
+        } else {
+            in_x && y >= sy0 && y <= vy0 + 18.0
+        };
         let in_bottom = in_x && y >= (vy0 + vh - 18.0).max(vy0) && y <= sy1;
         let was_hovering = self.hovering_chrome;
         self.hovering_chrome = in_top || in_bottom;
@@ -160,7 +177,7 @@ impl MirrorInputHandler {
         }
 
         let raw_hit = if self.chrome_anim > 0.25 {
-            Self::hit_test_chrome_with_rect(x, y, win_w, win_h, video_rect)
+            self.pointer_target(x, y, win_w, win_h, video_rect)
         } else {
             -1
         };
@@ -221,7 +238,7 @@ impl MirrorInputHandler {
         win_h: f32,
         video_rect: [f32; 4],
     ) -> ChromeAction {
-        let hit = Self::hit_test_chrome_with_rect(x, y, win_w, win_h, video_rect);
+        let hit = self.pointer_target(x, y, win_w, win_h, video_rect);
         if hit == 30 {
             return ChromeAction::StartWindowDrag;
         }
@@ -244,7 +261,7 @@ impl MirrorInputHandler {
         video_rect: [f32; 4],
     ) -> ChromeAction {
         if self.pressed_id >= 0 {
-            let released = Self::hit_test_chrome_with_rect(x, y, win_w, win_h, video_rect);
+            let released = self.pointer_target(x, y, win_w, win_h, video_rect);
             let clicked = self.pressed_id;
             self.pressed_id = -1;
             if released == clicked {
@@ -269,5 +286,48 @@ impl MirrorInputHandler {
             self.control.send_finger_event(1, x, y, video_rect);
         }
         ChromeAction::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MirrorInputHandler;
+
+    #[test]
+    fn native_titlebar_anchors_tools_to_window_and_leaves_window_controls_to_appkit() {
+        for scale in [1.0, 2.0] {
+            let hit = |x: f32, y: f32| {
+                MirrorInputHandler::hit_test_chrome_with_rect(
+                    x * scale,
+                    y * scale,
+                    480.0 * scale,
+                    600.0 * scale,
+                    [100.0, 64.0, 280.0, 460.0].map(|v| v * scale),
+                    30.0 * scale,
+                )
+            };
+            assert_eq!(hit(414.0, 15.0), 21);
+            assert_eq!(hit(439.0, 15.0), 20);
+            assert_eq!(hit(463.0, 15.0), 22);
+            assert_eq!(hit(24.0, 15.0), 30);
+            assert_eq!(hit(240.0, 15.0), 30);
+            assert_eq!(hit(240.0, 64.0), -1);
+            assert_eq!(hit(240.0, 540.0), 1);
+            for x in 0..480 {
+                assert!(!matches!(hit(x as f32, 15.0), 10..=12));
+            }
+        }
+    }
+
+    #[test]
+    fn custom_titlebar_keeps_window_controls_and_tools_aligned_to_video() {
+        let hit = |x| {
+            MirrorInputHandler::hit_test_chrome_with_rect(
+                x, 40.0, 600.0, 800.0, [52.0, 60.0, 496.0, 680.0], 0.0,
+            )
+        };
+        assert_eq!([74.0, 108.0, 142.0].map(hit), [21, 20, 22]);
+        assert_eq!([458.0, 492.0, 526.0].map(hit), [11, 12, 10]);
+        assert_eq!(hit(300.0), 30);
     }
 }

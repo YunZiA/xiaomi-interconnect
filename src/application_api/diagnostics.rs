@@ -16,7 +16,10 @@ impl DiagnosticsApi<'_> {
     }
 
     pub(super) fn sample(&self) -> ServiceApiSnapshot {
-        self.0.runtime.service_api_snapshot_typed()
+        self.0
+            .runtime()
+            .expect("diagnostics::sample 仅可在进程内模式调用")
+            .service_api_snapshot_typed()
     }
 
     /// 设备列表与无线电诊断来自同一轮采样，避免重复遍历发现和认证缓存。

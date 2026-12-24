@@ -15,6 +15,7 @@ const CACHE_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 const MAX_WORKERS: usize = 4;
 const MAX_DOWNLOAD: usize = 2 * 1024 * 1024;
+const ICON_SIZE_PX: u32 = 96;
 
 #[derive(Default)]
 struct Lookups {
@@ -49,6 +50,23 @@ impl AppIconCache {
                 hex::encode(Sha256::digest(package.as_bytes()))
             ))
         })
+    }
+
+    /// 将手机直接回传的应用图标字节（例如最近任务响应）解码并原子落盘到本地图标缓存。
+    pub fn store_bytes(self: &Arc<Self>, package: &str, bytes: &[u8]) -> Option<PathBuf> {
+        if bytes.is_empty() || bytes.len() > MAX_DOWNLOAD {
+            return None;
+        }
+        let path = self.path(package)?;
+        if write_icon(&path, bytes).is_err() {
+            return None;
+        }
+        if let Ok(mut lookups) =
+            crate::host::lock_policy::lock_required(&self.lookups, "应用图标调度")
+        {
+            lookups.pending.remove(package);
+        }
+        Some(path)
     }
 
     /// 立即返回本地已缓存的图标路径，并在需要时调度有界后台刷新；离线时过期的旧图标仍可继续使用。
@@ -247,17 +265,60 @@ fn download_icon(package: &str) -> anyhow::Result<Vec<u8>> {
     })
 }
 
+fn icon_limits(max_side_px: u32) -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_side_px);
+    limits.max_image_height = Some(max_side_px);
+    limits.max_alloc = Some(16 * 1024 * 1024);
+    limits
+}
+
 fn write_icon(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    reader.limits(icon_limits(1024));
+    let image = reader.decode()?.thumbnail(ICON_SIZE_PX, ICON_SIZE_PX);
+    write_png(path, &image, None)
+}
+
+/// 系统通知不经过 GPUI 裁剪。按原图修改时间复用圆角副本，保留其他视图共用的原图。
+pub(super) fn rounded_notification_icon(path: &Path) -> anyhow::Result<PathBuf> {
+    let target = path.with_extension("rounded.png");
+    let file = std::fs::File::open(path)?;
+    let source = file.metadata()?;
+    let modified = source.modified()?;
+    if std::fs::metadata(&target)
+        .is_ok_and(|m| m.is_file() && m.len() > 0 && m.modified().ok() == Some(modified))
+    {
+        return Ok(target);
+    }
+    if source.len() > MAX_DOWNLOAD as u64 {
+        bail!("cached application icon is too large");
+    }
+    let mut reader =
+        image::ImageReader::with_format(std::io::BufReader::new(file), image::ImageFormat::Png);
+    reader.limits(icon_limits(ICON_SIZE_PX));
+    let mut icon = reader.decode()?.into_rgba8();
+    let (width, height) = icon.dimensions();
+    // 对齐通知卡片 40 像素图标的 10 像素圆角。按像素中心计算覆盖率，保留原有透明度。
+    let radius = width.min(height) as f32 / 4.0;
+    for (x, y, pixel) in icon.enumerate_pixels_mut() {
+        let dx = (radius - x.min(width - 1 - x) as f32 - 0.5).max(0.0);
+        let dy = (radius - y.min(height - 1 - y) as f32 - 0.5).max(0.0);
+        let coverage = (radius + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+        pixel[3] = (f32::from(pixel[3]) * coverage).round() as u8;
+    }
+    write_png(&target, &icon.into(), Some(modified))?;
+    Ok(target)
+}
+
+fn write_png(
+    path: &Path,
+    image: &image::DynamicImage,
+    modified: Option<SystemTime>,
+) -> anyhow::Result<()> {
     use std::io::Write;
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
-    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(1024);
-    limits.max_image_height = Some(1024);
-    limits.max_alloc = Some(16 * 1024 * 1024);
-    reader.limits(limits);
-    let image = reader.decode()?.thumbnail(96, 96);
     let mut png = Cursor::new(Vec::new());
     image.write_to(&mut png, image::ImageFormat::Png)?;
     std::fs::create_dir_all(path.parent().context("icon cache has no directory")?)?;
@@ -269,6 +330,10 @@ fn write_icon(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         opts.mode(0o600);
         let mut file = opts.open(&temporary)?;
         file.write_all(png.get_ref())?;
+        // 与内容一起原子发布来源时间，避免并发刷新后把旧图误认为最新副本。
+        if let Some(modified) = modified {
+            file.set_modified(modified)?;
+        }
         std::fs::rename(&temporary, path)?;
         Ok(())
     })();
@@ -276,5 +341,35 @@ fn write_icon(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         let _ = std::fs::remove_file(temporary);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_bytes_caches_valid_png_and_rejects_invalid_input() {
+        let dir = std::env::temp_dir().join(format!("app-icon-cache-{}", uuid::Uuid::new_v4()));
+        let cache = AppIconCache::new(&dir, || {});
+        cache.network_enabled.store(false, Ordering::Release);
+
+        let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            4,
+            4,
+            image::Rgba([0x22, 0x66, 0xEE, 0xFF]),
+        ));
+        let mut png = Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+
+        let stored = cache
+            .store_bytes("com.example.recent", png.get_ref())
+            .expect("valid png should be stored");
+        assert!(stored.is_file());
+        assert_eq!(cache.resolve("com.example.recent"), Some(stored));
+        assert!(cache.store_bytes("invalid-pkg", png.get_ref()).is_none());
+        assert!(cache.store_bytes("com.example.bad", b"not-an-image").is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 

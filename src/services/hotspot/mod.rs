@@ -8,12 +8,19 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, RwLock};
+use std::time::Instant;
 
 use anyhow::{bail, Result};
+use interconnect_core::sdk::{ChannelLeaseId, ChannelLeaseKey, DeliveryReceipt};
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info};
+use tracing::info;
 
 use crate::services::{service_mask, InterconnectService};
+
+pub(crate) mod ble_gatt;
+pub(crate) mod remote_state;
+
+pub(crate) use remote_state::{HotspotAction, HotspotToken};
 
 pub const HOTSPOT_SERVICE_NAME: &str = "LyraAccountApService";
 pub const HOTSPOT_FULL_SERVICE_NAME: &str = "com.xiaomi.hyperConnect:LyraAccountApService";
@@ -25,10 +32,10 @@ pub const HOTSPOT_DEFAULT_LINE_TYPE: u8 = 3;
 pub mod msg_type {
     /// 电脑 -> 手机：请求手机开启个人热点（`HCNCOpenHotspotBackRequestOpenMessagePayload`）。
     pub const REQUEST_OPEN_HOTSPOT: u8 = 1;
-    /// 手机 -> 电脑：手机热点开启成功，返回 SSID 与密码（`HCNCOpenHotspotBackOpenSuccessMessagePayload`）。
-    pub const RESPONSE_OPEN_SUCCESS: u8 = 2;
-    /// 手机 -> 电脑：热点开启进度或错误码（`HCNCOpenHotspotBackOpeningStatusMessagePayload`）。
-    pub const RESPONSE_OPENING_STATUS: u8 = 3;
+    /// 手机 -> 电脑：热点开启进度或错误码（`HCNCOpenHotspotBackOpeningStatusMessagePayload`，`0` 表示正在开启中，非零表示开启失败错误码）。
+    pub const RESPONSE_OPENING_STATUS: u8 = 2;
+    /// 手机 -> 电脑：手机热点开启成功，返回 SSID、密码及可选扩展尾字节（`HCNCOpenHotspotBackOpenSuccessMessagePayload`）。
+    pub const RESPONSE_OPEN_SUCCESS: u8 = 3;
     /// 手机 -> 电脑：手机网络与 SoftAP 可用状态（`HCNCOpenHotspotBackNetworkingStatusPayload`）。
     pub const RESPONSE_NETWORKING_STATUS: u8 = 5;
     /// 电脑 -> 手机：查询手机网络状态（`getRequestNetworkingStatusMessageData`）。
@@ -43,6 +50,47 @@ pub mod msg_type {
     pub const REQUEST_LINKED_DEVICE_NUMBERS: u8 = 23;
     /// 手机 -> 电脑：返回已连接手机热点的设备数量（`HCNCGetMiDeviceLinkedDeviceNumbersPayload`）。
     pub const RESPONSE_LINKED_DEVICE_NUMBERS: u8 = 24;
+}
+
+/// 将字节切片前 `max_bytes` 字节格式化为空格分隔的小写十六进制，超出上限时追加 ` ..`。
+fn format_hex_prefix(bytes: &[u8], max_bytes: usize) -> String {
+    let shown = bytes.len().min(max_bytes);
+    let mut out = String::with_capacity(shown.saturating_mul(3) + 3);
+    for (idx, byte) in bytes[..shown].iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
+    }
+    if bytes.len() > max_bytes {
+        out.push_str(" ..");
+    }
+    out
+}
+
+/// 生成脱敏的热点协议帧头摘要，仅包含长度、4 字节协议头及最多前 4 字节载荷元数据前缀，
+/// 避免在解析失败日志中泄露 SSID 或密码。
+pub(crate) fn format_payload_header_summary(payload: &[u8]) -> String {
+    if payload.len() < HOTSPOT_HEADER_LEN {
+        return format!(
+            "raw_len={} prefix=[{}]",
+            payload.len(),
+            format_hex_prefix(payload, HOTSPOT_HEADER_LEN)
+        );
+    }
+    let version = payload[0];
+    let message_type = payload[1];
+    let declared_len = u16::from_be_bytes([payload[2], payload[3]]);
+    let body = &payload[HOTSPOT_HEADER_LEN..];
+    format!(
+        "raw_len={} version={} msg_type={} declared_len={} body_len={} meta_prefix=[{}]",
+        payload.len(),
+        version,
+        message_type,
+        declared_len,
+        body.len(),
+        format_hex_prefix(body, 4)
+    )
 }
 
 /// 4 字节热点协议帧头（`[version: u8][message_type: u8][payload_len: u16_be]`）。
@@ -104,7 +152,7 @@ impl Default for RequestOpenHotspotPayload {
     }
 }
 
-/// 热点开启成功响应载荷 `HCNCOpenHotspotBackOpenSuccessMessagePayload`（`message_type = 2`）。
+/// 热点开启成功响应载荷 `HCNCOpenHotspotBackOpenSuccessMessagePayload`（`message_type = 3`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenHotspotSuccessPayload {
     pub auto_type: u8,
@@ -130,9 +178,9 @@ pub struct NetworkingStatusPayload {
 pub enum HotspotMessage {
     /// `type = 1`：电脑请求手机开启个人热点。
     RequestOpen(RequestOpenHotspotPayload),
-    /// `type = 2`：手机通知热点已开启并返回 SSID 与密码。
+    /// `type = 3`：手机通知热点已开启并返回 SSID 与密码。
     OpenSuccess(OpenHotspotSuccessPayload),
-    /// `type = 3`：手机上报热点开启状态或错误码。
+    /// `type = 2`：手机上报热点开启状态或错误码（`0` 表示开启中，非零表示开启失败错误码）。
     OpeningStatus { error_status: u8 },
     /// `type = 5`：手机上报移动网络与 SoftAP 状态。
     NetworkingStatus(NetworkingStatusPayload),
@@ -224,14 +272,16 @@ impl HotspotMessage {
     /// 从线缆帧解码（对应 `+[HCNCOpenHotspotBackMessagePayload factoryMethodPayload:]`）。
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let header = HotspotProtocolHeader::decode(bytes)?;
-        let body = &bytes[HOTSPOT_HEADER_LEN..];
-        if (header.payload_length as usize) > body.len() {
+        let declared_len = usize::from(header.payload_length);
+        let raw_body = &bytes[HOTSPOT_HEADER_LEN..];
+        if declared_len > raw_body.len() {
             bail!(
                 "HotspotMessage payload truncated: header={} > body={}",
                 header.payload_length,
-                body.len()
+                raw_body.len()
             );
         }
+        let body = &raw_body[..declared_len];
         match header.message_type {
             msg_type::REQUEST_OPEN_HOTSPOT => {
                 if body.len() < 3 {
@@ -319,6 +369,16 @@ pub enum HotspotPhase {
     Failed,
 }
 
+/// 本机自动连接手机个人热点 Wi-Fi 的状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum HotspotWifiState {
+    #[default]
+    Idle,
+    Connecting,
+    Connected,
+    Failed,
+}
+
 /// [`HotspotService`] 按设备维度追踪的手机个人热点状态。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotspotDeviceState {
@@ -334,11 +394,28 @@ pub struct HotspotDeviceState {
     pub network_type: Option<u8>,
     pub softap_disable_reason: Option<u8>,
     pub linked_device_numbers: Option<u8>,
+    #[serde(default)]
+    pub error_message: Option<String>,
+    #[serde(default)]
+    pub route_status: Option<u32>,
+    #[serde(default)]
+    pub transport: Option<String>,
+    #[serde(default)]
+    pub wifi_state: HotspotWifiState,
+    #[serde(default)]
+    pub wifi_error: Option<String>,
+    #[serde(default)]
+    pub status_event_id: u64,
+    #[serde(default)]
+    pub status_message: Option<String>,
 }
 
 /// 管理 `com.xiaomi.hyperConnect:LyraAccountApService` 的一键手机热点服务（对应 `HCNCHotspotManager`）。
 pub struct HotspotService {
+    /// 锁顺序约定：始终先获取 `remote` 再获取 `devices`，并在释放全部锁后再调用 `self.changed()`。
+    remote: Mutex<remote_state::HotspotRemoteBook>,
     devices: RwLock<HashMap<String, HotspotDeviceState>>,
+    peer_services: RwLock<HashMap<String, String>>,
     observer: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     outbound: Mutex<VecDeque<Vec<u8>>>,
     outbound_by_peer: Mutex<HashMap<String, VecDeque<Vec<u8>>>>,
@@ -353,7 +430,9 @@ impl Default for HotspotService {
 impl HotspotService {
     pub fn new() -> Self {
         Self {
+            remote: Mutex::new(remote_state::HotspotRemoteBook::default()),
             devices: RwLock::new(HashMap::new()),
+            peer_services: RwLock::new(HashMap::new()),
             observer: Default::default(),
             outbound: Mutex::new(VecDeque::new()),
             outbound_by_peer: Mutex::new(HashMap::new()),
@@ -371,13 +450,370 @@ impl HotspotService {
         }
     }
 
+    /// 记录对端在 `business_services` 中实际宣告的热点服务全名（例如 `<package>:LyraAccountApService`）。
+    pub(crate) fn record_peer_service(&self, peer_id: &str, full_service_name: String) {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        let trimmed = full_service_name.trim();
+        if key.is_empty() || trimmed.is_empty() {
+            return;
+        }
+        self.peer_services
+            .write()
+            .unwrap()
+            .insert(key, trimmed.to_owned());
+    }
+
+    /// 解析发送给对端时使用的热点服务全名；若对端未宣告则回退至默认规范名。
+    pub(crate) fn resolve_peer_service(&self, peer_id: &str, fallback_device_id: &str) -> String {
+        let services = self.peer_services.read().unwrap();
+        let peer_key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        if let Some(found) = services.get(&peer_key) {
+            return found.clone();
+        }
+        let fallback_key = crate::continuity::netbus::peer::canonical_peer_key(fallback_device_id);
+        if let Some(found) = services.get(&fallback_key) {
+            return found.clone();
+        }
+        HOTSPOT_FULL_SERVICE_NAME.to_owned()
+    }
+
     pub fn device_state(&self, device_id: &str) -> Option<HotspotDeviceState> {
-        let id = crate::continuity::netbus::peer::canonical_peer_key(device_id);
-        self.devices.read().unwrap().get(&id).cloned()
+        let target = self.remote.lock().unwrap().resolve_target_key(device_id);
+        self.devices.read().unwrap().get(&target).cloned()
     }
 
     pub fn all_device_states(&self) -> Vec<HotspotDeviceState> {
-        self.devices.read().unwrap().values().cloned().collect()
+        let mut states: Vec<_> = self.devices.read().unwrap().values().cloned().collect();
+        states.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        states
+    }
+
+    /// 启动一次受令牌与交付凭据追踪的热点开启操作，返回 `(token, RequestOpen 帧)`。
+    pub(crate) fn begin_open(
+        &self,
+        target_device_id: &str,
+        canonical_peer: &str,
+        auto_type: u8,
+        frequency_band: u8,
+    ) -> (HotspotToken, Vec<u8>) {
+        let frame = HotspotMessage::RequestOpen(RequestOpenHotspotPayload {
+            auto_type,
+            frequency_band,
+            line_type: HOTSPOT_DEFAULT_LINE_TYPE,
+        })
+        .encode();
+        let token = {
+            let mut remote = self.remote.lock().unwrap();
+            let token = remote.begin_open(
+                target_device_id,
+                canonical_peer,
+                frame.clone(),
+                Instant::now(),
+            );
+            let mut devs = self.devices.write().unwrap();
+            let entry = devs
+                .entry(token.target.clone())
+                .or_insert_with(|| HotspotDeviceState {
+                    device_id: token.target.clone(),
+                    ..Default::default()
+                });
+            remote_state::reset_device_to_idle(entry);
+            entry.phase = HotspotPhase::Opening;
+            token
+        };
+        self.changed();
+        (token, frame)
+    }
+
+    /// 启动一次热点关闭操作，立即清理敏感凭据并返回 `(token, RequestCloseHotspot 帧, 是否需要远端发送关闭)`。
+    pub(crate) fn begin_close(
+        &self,
+        target_device_id: &str,
+        canonical_peer: &str,
+    ) -> (HotspotToken, Vec<u8>, bool) {
+        let frame = HotspotMessage::RequestCloseHotspot.encode();
+        let (token, need_remote_close) = {
+            let mut remote = self.remote.lock().unwrap();
+            let target_key = remote.resolve_target_key(target_device_id);
+            let mut devs = self.devices.write().unwrap();
+            let was_active = devs
+                .get(&target_key)
+                .is_some_and(|d| d.phase == HotspotPhase::Active);
+            let (token, need_remote) = remote.begin_close(
+                &target_key,
+                canonical_peer,
+                frame.clone(),
+                was_active,
+                Instant::now(),
+            );
+            if let Some(entry) = devs.get_mut(&token.target) {
+                remote_state::reset_device_to_idle(entry);
+                if need_remote {
+                    entry.phase = HotspotPhase::Closing;
+                }
+            }
+            (token, need_remote)
+        };
+        self.changed();
+        (token, frame, need_remote_close)
+    }
+
+    pub(crate) fn is_operation_current(&self, token: &HotspotToken) -> bool {
+        self.remote.lock().unwrap().is_current(token)
+    }
+
+    pub(crate) fn bind_wlan_delivery(
+        &self,
+        token: &HotspotToken,
+        lease: ChannelLeaseId,
+        receipt: DeliveryReceipt,
+        trust: u32,
+    ) -> bool {
+        let bound = {
+            let mut remote = self.remote.lock().unwrap();
+            let bound = remote.bind_wlan_delivery(token, lease, receipt, trust);
+            if bound {
+                if let Some(entry) = self.devices.write().unwrap().get_mut(&token.target) {
+                    entry.transport = Some("wlan".to_owned());
+                }
+            }
+            bound
+        };
+        if bound {
+            self.changed();
+        }
+        bound
+    }
+
+    pub(crate) fn mark_ble_attempt(&self, token: &HotspotToken) {
+        let marked = {
+            let mut remote = self.remote.lock().unwrap();
+            let marked = remote.mark_ble_attempt(token);
+            if marked {
+                if let Some(entry) = self.devices.write().unwrap().get_mut(&token.target) {
+                    entry.transport = Some("ble".to_owned());
+                }
+            }
+            marked
+        };
+        if marked {
+            self.changed();
+        }
+    }
+
+    pub(crate) fn record_logical_channel_failure(
+        &self,
+        peer_id: &str,
+        lease: Option<ChannelLeaseKey>,
+        trust_level: u32,
+        status: Option<u32>,
+        detail: String,
+    ) {
+        let _ = self.remote.lock().unwrap().record_logical_channel_failure(
+            peer_id,
+            lease,
+            trust_level,
+            status,
+            detail,
+        );
+    }
+
+    pub(crate) fn last_route_failure(&self, token: &HotspotToken) -> (Option<u32>, Option<String>) {
+        self.remote.lock().unwrap().last_route_failure(token)
+    }
+
+    pub(crate) fn mark_open_failed(
+        &self,
+        token: &HotspotToken,
+        route_status: Option<u32>,
+        message: impl Into<String>,
+    ) {
+        let message = message.into();
+        let updated = {
+            let mut remote = self.remote.lock().unwrap();
+            if !remote.mark_terminal(token) {
+                false
+            } else {
+                let event_id = remote.next_status_event_id();
+                let mut devs = self.devices.write().unwrap();
+                let entry = devs
+                    .entry(token.target.clone())
+                    .or_insert_with(|| HotspotDeviceState {
+                        device_id: token.target.clone(),
+                        ..Default::default()
+                    });
+                entry.phase = HotspotPhase::Failed;
+                entry.route_status = route_status;
+                entry.error_message = Some(message.clone());
+                entry.status_event_id = event_id;
+                entry.status_message = Some(message);
+                true
+            }
+        };
+        if updated {
+            self.changed();
+        }
+    }
+
+    pub(crate) fn mark_close_finished(&self, token: &HotspotToken) {
+        let updated = {
+            let mut remote = self.remote.lock().unwrap();
+            let _ = remote.mark_terminal(token);
+            if let Some(entry) = self.devices.write().unwrap().get_mut(&token.target) {
+                if matches!(entry.phase, HotspotPhase::Closing | HotspotPhase::Opening) {
+                    remote_state::reset_device_to_idle(entry);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.changed();
+        }
+    }
+
+    pub(crate) fn current_active_wifi_target(
+        &self,
+        device_id: &str,
+    ) -> Option<(String, u64, String, String, Option<u8>)> {
+        let remote = self.remote.lock().unwrap();
+        let target = remote.resolve_target_key(device_id);
+        let token_id = remote.current_token_id(&target).unwrap_or(0);
+        let devs = self.devices.read().unwrap();
+        let dev = devs.get(&target)?;
+        if dev.phase != HotspotPhase::Active || dev.ssid.trim().is_empty() {
+            return None;
+        }
+        Some((
+            target,
+            token_id,
+            dev.ssid.clone(),
+            dev.password.clone(),
+            dev.encrypt_type,
+        ))
+    }
+
+    pub(crate) fn is_wifi_connect_still_valid(&self, device_id: &str, token_id: u64) -> bool {
+        let remote = self.remote.lock().unwrap();
+        let target = remote.resolve_target_key(device_id);
+        if token_id != 0 && remote.current_token_id(&target) != Some(token_id) {
+            return false;
+        }
+        self.devices
+            .read()
+            .unwrap()
+            .get(&target)
+            .is_some_and(|d| d.phase == HotspotPhase::Active && !d.ssid.trim().is_empty())
+    }
+
+    pub(crate) fn mark_wifi_connecting(&self, device_id: &str, token_id: u64) -> bool {
+        let updated = {
+            let remote = self.remote.lock().unwrap();
+            let target = remote.resolve_target_key(device_id);
+            if token_id != 0 && remote.current_token_id(&target) != Some(token_id) {
+                false
+            } else if let Some(entry) = self.devices.write().unwrap().get_mut(&target) {
+                if entry.phase == HotspotPhase::Active && !entry.ssid.trim().is_empty() {
+                    entry.wifi_state = HotspotWifiState::Connecting;
+                    entry.wifi_error = None;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.changed();
+        }
+        updated
+    }
+
+    pub(crate) fn mark_wifi_connected(&self, device_id: &str, token_id: u64, ssid: &str) {
+        let updated = {
+            let mut remote = self.remote.lock().unwrap();
+            let target = remote.resolve_target_key(device_id);
+            if token_id != 0 && remote.current_token_id(&target) != Some(token_id) {
+                false
+            } else {
+                let event_id = remote.next_status_event_id();
+                if let Some(entry) = self.devices.write().unwrap().get_mut(&target) {
+                    if entry.phase == HotspotPhase::Active {
+                        entry.wifi_state = HotspotWifiState::Connected;
+                        entry.wifi_error = None;
+                        entry.status_event_id = event_id;
+                        entry.status_message = Some(format!("已自动连接手机热点「{ssid}」"));
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+        };
+        if updated {
+            self.changed();
+        }
+    }
+
+    pub(crate) fn mark_wifi_failed(&self, device_id: &str, token_id: u64, error: String) {
+        let updated = {
+            let mut remote = self.remote.lock().unwrap();
+            let target = remote.resolve_target_key(device_id);
+            if token_id != 0 && remote.current_token_id(&target) != Some(token_id) {
+                false
+            } else {
+                let event_id = remote.next_status_event_id();
+                if let Some(entry) = self.devices.write().unwrap().get_mut(&target) {
+                    if entry.phase == HotspotPhase::Active {
+                        entry.wifi_state = HotspotWifiState::Failed;
+                        entry.wifi_error = Some(error.clone());
+                        entry.status_event_id = event_id;
+                        entry.status_message = Some(error);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+        };
+        if updated {
+            self.changed();
+        }
+    }
+
+    pub(crate) fn reconcile(&self) -> (Vec<HotspotAction>, bool) {
+        let (actions, changed) = {
+            let mut remote = self.remote.lock().unwrap();
+            let mut devs = self.devices.write().unwrap();
+            remote.reconcile(&mut devs, Instant::now())
+        };
+        if changed {
+            self.changed();
+        }
+        (actions, changed)
+    }
+
+    pub(crate) fn clear_runtime_state(&self) {
+        let had_any = {
+            let mut remote = self.remote.lock().unwrap();
+            remote.clear();
+            let mut devs = self.devices.write().unwrap();
+            let non_empty = !devs.is_empty();
+            devs.clear();
+            self.peer_services.write().unwrap().clear();
+            non_empty
+        };
+        if had_any {
+            self.changed();
+        }
     }
 
     /// 入队开启手机个人热点请求（`messageType = 1`）。
@@ -498,53 +934,150 @@ impl HotspotService {
 
     /// 处理来自对端 `peer_id` 的 `LyraAccountApService` 入站载荷。
     pub fn handle_payload(&self, peer_id: &str, payload: &[u8]) -> Result<HotspotMessage> {
+        self.handle_payload_leased(peer_id, None, payload)
+    }
+
+    /// 处理携带可选租约上下文的 `LyraAccountApService` 入站载荷，并按别名映射回写目标设备状态。
+    pub(crate) fn handle_payload_leased(
+        &self,
+        peer_id: &str,
+        _lease: Option<&ChannelLeaseId>,
+        payload: &[u8],
+    ) -> Result<HotspotMessage> {
+        let header = HotspotProtocolHeader::decode(payload)?;
+        let body = &payload[HOTSPOT_HEADER_LEN..];
         let msg = HotspotMessage::decode(payload)?;
-        let peer_id = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
-        let mut devs = self.devices.write().unwrap();
-        let entry = devs
-            .entry(peer_id.clone())
-            .or_insert_with(|| HotspotDeviceState {
-                device_id: peer_id.clone(),
-                ..Default::default()
-            });
-        match &msg {
-            HotspotMessage::OpenSuccess(ok) => {
-                info!(
-                    peer_id,
-                    ssid = %ok.ssid,
-                    battery = ok.battery,
-                    band = ok.frequency_band,
-                    "Phone hotspot opened successfully"
-                );
-                entry.phase = HotspotPhase::Active;
-                entry.ssid = ok.ssid.clone();
-                entry.password = ok.password.clone();
-                entry.battery = Some(ok.battery);
-                entry.encrypt_type = Some(ok.encrypt_type);
-                entry.frequency_band = Some(ok.frequency_band);
-                entry.error_status = Some(0);
-            }
-            HotspotMessage::OpeningStatus { error_status } => {
-                debug!(peer_id, error_status, "Phone hotspot opening status received");
-                entry.error_status = Some(*error_status);
-                if *error_status != 0 {
-                    entry.phase = HotspotPhase::Failed;
+        {
+            let mut remote = self.remote.lock().unwrap();
+            let target_key = remote.resolve_target_key(peer_id);
+            let mut devs = self.devices.write().unwrap();
+            let entry = devs
+                .entry(target_key.clone())
+                .or_insert_with(|| HotspotDeviceState {
+                    device_id: target_key.clone(),
+                    ..Default::default()
+                });
+            match &msg {
+                HotspotMessage::OpenSuccess(ok) => {
+                    info!(
+                        target = %target_key,
+                        version = header.version,
+                        declared_len = header.payload_length,
+                        raw_len = payload.len(),
+                        auto_type = ok.auto_type,
+                        battery = ok.battery,
+                        encrypt_type = ok.encrypt_type,
+                        band = ok.frequency_band,
+                        ssid_len = ok.ssid.len(),
+                        pwd_len = ok.password.len(),
+                        "手机个人热点已开启"
+                    );
+                    entry.phase = HotspotPhase::Active;
+                    entry.ssid = ok.ssid.clone();
+                    entry.password = ok.password.clone();
+                    entry.battery = Some(ok.battery);
+                    entry.encrypt_type = Some(ok.encrypt_type);
+                    entry.frequency_band = Some(ok.frequency_band);
+                    entry.error_status = Some(0);
+                    entry.error_message = None;
+                    entry.route_status = None;
+                    entry.wifi_state = HotspotWifiState::Idle;
+                    entry.wifi_error = None;
+                    remote.mark_completed_open(
+                        &target_key,
+                        ok.ssid.clone(),
+                        ok.password.clone(),
+                        Some(ok.encrypt_type),
+                    );
+                }
+                HotspotMessage::OpeningStatus { error_status } => {
+                    info!(
+                        target = %target_key,
+                        version = header.version,
+                        declared_len = header.payload_length,
+                        raw_len = payload.len(),
+                        error_status,
+                        body_len = body.len(),
+                        body_hex = %format_hex_prefix(body, 16),
+                        "收到手机热点开启状态回包"
+                    );
+                    entry.error_status = Some(*error_status);
+                    if *error_status != 0 {
+                        remote.mark_peer_terminal(&target_key);
+                        let event_id = remote.next_status_event_id();
+                        let message = format!("手机开启个人热点失败（错误码 {error_status}）");
+                        entry.phase = HotspotPhase::Failed;
+                        entry.error_message = Some(message.clone());
+                        entry.status_event_id = event_id;
+                        entry.status_message = Some(message);
+                    }
+                }
+                HotspotMessage::NetworkingStatus(st) => {
+                    info!(
+                        target = %target_key,
+                        version = header.version,
+                        declared_len = header.payload_length,
+                        raw_len = payload.len(),
+                        auto_type = st.auto_type,
+                        online = st.online,
+                        offline_reason = st.offline_reason,
+                        softap_disable_reason = st.softap_disable_reason,
+                        network_type = st.network_type,
+                        "收到手机热点网络状态回包"
+                    );
+                    entry.online = Some(st.online != 0);
+                    entry.network_type = Some(st.network_type);
+                    entry.softap_disable_reason = Some(st.softap_disable_reason);
+                }
+                HotspotMessage::MiPhoneNetworkStatus { status } => {
+                    info!(
+                        target = %target_key,
+                        version = header.version,
+                        declared_len = header.payload_length,
+                        raw_len = payload.len(),
+                        status,
+                        "收到手机移动网络状态回包"
+                    );
+                    entry.network_type = Some(*status);
+                }
+                HotspotMessage::LinkedDeviceNumbers { count } => {
+                    info!(
+                        target = %target_key,
+                        version = header.version,
+                        declared_len = header.payload_length,
+                        raw_len = payload.len(),
+                        count,
+                        "收到手机热点已连设备数回包"
+                    );
+                    entry.linked_device_numbers = Some(*count);
+                }
+                HotspotMessage::Unknown {
+                    message_type,
+                    payload: raw,
+                } => {
+                    info!(
+                        target = %target_key,
+                        version = header.version,
+                        message_type,
+                        declared_len = header.payload_length,
+                        raw_len = payload.len(),
+                        body_len = raw.len(),
+                        prefix_hex = %format_hex_prefix(raw, 6),
+                        "收到未识别的手机热点协议消息"
+                    );
+                }
+                _ => {
+                    info!(
+                        target = %target_key,
+                        version = header.version,
+                        message_type = header.message_type,
+                        declared_len = header.payload_length,
+                        raw_len = payload.len(),
+                        "收到手机热点协议帧"
+                    );
                 }
             }
-            HotspotMessage::NetworkingStatus(st) => {
-                entry.online = Some(st.online != 0);
-                entry.network_type = Some(st.network_type);
-                entry.softap_disable_reason = Some(st.softap_disable_reason);
-            }
-            HotspotMessage::MiPhoneNetworkStatus { status } => {
-                entry.network_type = Some(*status);
-            }
-            HotspotMessage::LinkedDeviceNumbers { count } => {
-                entry.linked_device_numbers = Some(*count);
-            }
-            _ => {}
         }
-        drop(devs);
         self.changed();
         Ok(msg)
     }
@@ -624,5 +1157,112 @@ mod tests {
         assert_eq!(st.ssid, "Xiaomi_15_Pro");
         assert_eq!(st.password, "{{SECRET_tpgvsq2k}}");
         assert_eq!(st.battery, Some(85));
+    }
+
+    #[test]
+    fn payload_header_summary_redacts_credentials_and_formats_status() {
+        let mut malformed_open = vec![0x03, msg_type::RESPONSE_OPEN_SUCCESS, 0x00, 0x20];
+        // 4 字节元数据后紧跟 SSID 长度与模拟密码字节，摘要只允许包含前 4 字节元数据。
+        malformed_open.extend_from_slice(&[0x00, 0x55, 0x02, 0x02, 0x04]);
+        malformed_open.extend_from_slice(b"Demo");
+        malformed_open.push(0x08);
+        malformed_open.extend_from_slice(b"Pass9999");
+
+        let open_summary = format_payload_header_summary(&malformed_open);
+        assert!(open_summary.contains("version=3"));
+        assert!(open_summary.contains("msg_type=3"));
+        assert!(open_summary.contains("declared_len=32"));
+        assert!(open_summary.contains("meta_prefix=[00 55 02 02 ..]"));
+        assert!(!open_summary.contains("50 61 73 73"));
+        assert!(!open_summary.contains("Pass"));
+
+        let status_frame = [0x03, msg_type::RESPONSE_OPENING_STATUS, 0x00, 0x01, 0x02];
+        let status_summary = format_payload_header_summary(&status_frame);
+        assert_eq!(
+            status_summary,
+            "raw_len=5 version=3 msg_type=2 declared_len=1 body_len=1 meta_prefix=[02]"
+        );
+    }
+
+    #[test]
+    fn opening_progress_followed_by_v2_open_success_with_trailing_bytes_activates_and_queues_wifi()
+    {
+        let svc = HotspotService::new();
+        let (_token, _req) = svc.begin_open("DEV_HOTSPOT_REG", "DEV_HOTSPOT_REG", 0, 0);
+        assert_eq!(
+            svc.device_state("DEV_HOTSPOT_REG").unwrap().phase,
+            HotspotPhase::Opening
+        );
+
+        // 第 1 帧：version=2, msg_type=2 (OpeningStatus), error_status=0（正在开启中）。
+        let progress_frame = [0x02, 0x02, 0x00, 0x01, 0x00];
+        let progress = svc
+            .handle_payload("DEV_HOTSPOT_REG", &progress_frame)
+            .expect("progress frame should decode");
+        assert_eq!(progress, HotspotMessage::OpeningStatus { error_status: 0 });
+        assert_eq!(
+            svc.device_state("DEV_HOTSPOT_REG").unwrap().phase,
+            HotspotPhase::Opening
+        );
+
+        // 第 2 帧：version=2, msg_type=3 (OpenSuccess)，含虚构 SSID/密码与 21 字节扩展尾字节。
+        let ssid = b"ExamplePhoneAP";
+        let password = b"FixturePass1234";
+        let mut body = vec![0x02, 59, 0x02, 0x04, ssid.len() as u8];
+        body.extend_from_slice(ssid);
+        body.push(password.len() as u8);
+        body.extend_from_slice(password);
+        body.extend_from_slice(&[0x00; 21]);
+        let mut success_frame = vec![0x02, 0x03];
+        success_frame.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        success_frame.extend_from_slice(&body);
+
+        let decoded = svc
+            .handle_payload("DEV_HOTSPOT_REG", &success_frame)
+            .expect("v2 open success with trailing bytes should decode");
+        assert_eq!(
+            decoded,
+            HotspotMessage::OpenSuccess(OpenHotspotSuccessPayload {
+                auto_type: 2,
+                battery: 59,
+                encrypt_type: 2,
+                frequency_band: 4,
+                ssid: "ExamplePhoneAP".into(),
+                password: "FixturePass1234".into(),
+            })
+        );
+
+        let st = svc.device_state("DEV_HOTSPOT_REG").unwrap();
+        assert_eq!(st.phase, HotspotPhase::Active);
+        assert_eq!(st.ssid, "ExamplePhoneAP");
+        assert_eq!(st.password, "FixturePass1234");
+        assert_eq!(st.battery, Some(59));
+        assert_eq!(st.encrypt_type, Some(2));
+        assert_eq!(st.frequency_band, Some(4));
+
+        let (actions, _) = svc.reconcile();
+        assert!(matches!(
+            actions.as_slice(),
+            [HotspotAction::AutoConnectWifi {
+                target,
+                ssid,
+                password,
+                encrypt_type: Some(2),
+                ..
+            }] if target == "DEV_HOTSPOT_REG"
+                && ssid == "ExamplePhoneAP"
+                && password == "FixturePass1234"
+        ));
+
+        // 真正携带非零错误码的 msg_type=2 仍应标记为 Failed。
+        let (_err_token, _) = svc.begin_open("DEV_HOTSPOT_ERR", "DEV_HOTSPOT_ERR", 0, 0);
+        let err_frame = [0x02, 0x02, 0x00, 0x01, 0x02];
+        let err_msg = svc
+            .handle_payload("DEV_HOTSPOT_ERR", &err_frame)
+            .expect("error status frame should decode");
+        assert_eq!(err_msg, HotspotMessage::OpeningStatus { error_status: 2 });
+        let err_state = svc.device_state("DEV_HOTSPOT_ERR").unwrap();
+        assert_eq!(err_state.phase, HotspotPhase::Failed);
+        assert_eq!(err_state.error_status, Some(2));
     }
 }

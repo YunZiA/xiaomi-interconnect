@@ -3,12 +3,21 @@ use std::path::Path;
 
 impl SystemApi<'_> {
     pub(crate) fn shutdown(&self) {
-        self.0.runtime.shutdown_daemon_runtime();
+        if let Some(ipc) = self.0.ipc_client() {
+            // 服务端可能在处理退出命令时立即断开连接，忽略断连错误即可。
+            let _ = ipc.request_blocking(crate::ipc::protocol::RpcRequest::SystemShutdown);
+            return;
+        }
+        if let Some(rt) = self.0.runtime() {
+            rt.shutdown_daemon_runtime();
+        }
     }
 
     /// 等待提示或设置变化。禁用时返回 None 并丢弃未消费的提示。
     pub(crate) async fn next_tray_flash(&self) -> Option<bool> {
-        let rt = &self.0.runtime;
+        let Some(rt) = self.0.runtime() else {
+            return std::future::pending().await;
+        };
         rt.wait_for_tray_flash_change().await;
         rt.tray_flash_enabled()
             .then_some(rt.take_tray_flash_requested())
@@ -42,7 +51,7 @@ mod tests {
     #[tokio::test]
     async fn tray_flash_coalesces_requests_and_wakes_on_disable() {
         let backend = TestBackend::new();
-        let rt = &backend.client.runtime;
+        let rt = backend.client.test_runtime();
         let system = backend.client.system();
         let next = || tokio::time::timeout(Duration::from_secs(1), system.next_tray_flash());
         rt.set_tray_flash_enabled(true).unwrap();

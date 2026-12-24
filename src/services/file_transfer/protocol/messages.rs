@@ -263,3 +263,243 @@ pub fn encode_mishare_cancel_frame(transfer_id: &str) -> Vec<u8> {
     }
     .encode_to_vec()
 }
+
+/// 专享单任务加密通道上对端 `FileSendRequestResponse`（`tag = 2`）的解析结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MiShareSendRequestReply {
+    /// 对端同意接收（`reject_reason == 0`）；若对端返回非空 `task_id`，保留用于后续完成确认比对。
+    Accepted { peer_task_id: Option<String> },
+    /// 对端明确拒绝接收，携带协议拒绝码（如 `1` 拒绝、`5` 超时、`127` 忙）。
+    Rejected(i32),
+}
+
+/// 统一裁决出站 `FileSendRequestResponse`（`tag = 2`）。
+///
+/// 每次出站互传都运行在独立认证、单任务的加密通道上；真实 HyperOS 的 `FileSendRequestResponse`
+/// 可能省略 `task_id`/`request_id` 或填写接收端自行分配的 `task_id`，不能强制要求回显
+/// `request_id == 1 && task_id == job_id`，必须以 `reject_reason` 为准并记录对端实际字段值。
+pub fn evaluate_mishare_send_request_response(
+    transfer_id: &str,
+    response: &MiShareFileSendRequestResponse,
+) -> MiShareSendRequestReply {
+    tracing::info!(
+        %transfer_id,
+        response_request_id = response.request_id,
+        response_task_id = %response.task_id,
+        reject_reason = response.reject_reason,
+        "收到对端 MiShare FileSendRequestResponse"
+    );
+    if response.reject_reason != 0 {
+        return MiShareSendRequestReply::Rejected(response.reject_reason);
+    }
+    let peer_task_id = (!response.task_id.is_empty()).then(|| response.task_id.clone());
+    MiShareSendRequestReply::Accepted { peer_task_id }
+}
+
+/// 统一校验出站 `FileSendCompleteResponse`（`tag = 8`）。
+///
+/// 允许对端省略 `task_id`、回显发送端 `transfer_id`，或沿用 `FileSendRequestResponse` 确立的
+/// `peer_task_id`；若此前已确立非空 `peer_task_id`，而完成应答携带了互不匹配的另一非空任务 ID，
+/// 则拒绝视为本次任务完成确认。
+pub fn validate_mishare_complete_response(
+    transfer_id: &str,
+    peer_task_id: Option<&str>,
+    confirmation: &MiShareFileSendCompleteResponse,
+) -> anyhow::Result<()> {
+    tracing::info!(
+        %transfer_id,
+        response_request_id = confirmation.request_id,
+        response_task_id = %confirmation.task_id,
+        action = %confirmation.action,
+        "收到对端 MiShare FileSendCompleteResponse"
+    );
+    let matches = confirmation.task_id.is_empty()
+        || confirmation.task_id == transfer_id
+        || peer_task_id.is_none()
+        || peer_task_id == Some(confirmation.task_id.as_str());
+    if !matches {
+        tracing::warn!(
+            %transfer_id,
+            ?peer_task_id,
+            actual_task_id = %confirmation.task_id,
+            "MiShare FileSendCompleteResponse 任务标识与当前会话冲突"
+        );
+        anyhow::bail!(
+            "互传完成确认与本次任务不匹配 (expected={}, peer_task_id={:?}, actual={})",
+            transfer_id,
+            peer_task_id,
+            confirmation.task_id
+        );
+    }
+    Ok(())
+}
+
+/// 判断在已收到对端文件流完成确认（`Packet::FromFile state=3` / `STREAM_RCV_END(0)`）之后，
+/// 底层传输 I/O 错误是否属于对端直接关闭连接（不包含本地取消或运行代次停止）。
+pub fn is_peer_closed_after_stream_ack(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io_err| {
+            matches!(
+                io_err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            )
+        })
+    })
+}
+
+/// 结合底层错误与流关闭原因，严格判定文件流完成确认之后是否属于「对端主动关闭」。
+///
+/// 本地取消、运行代次停止（账号切换/退出）、服务停用、路由替换或本地关闭均返回 `false`，
+/// 防止本地中断被误判为传输成功。
+pub fn is_peer_closed_stream_after_ack(
+    error: &anyhow::Error,
+    close_reason: Option<interconnect_core::sdk::CloseReason>,
+    locally_cancelled: bool,
+) -> bool {
+    if locally_cancelled {
+        return false;
+    }
+    if is_peer_closed_after_stream_ack(error) {
+        return true;
+    }
+    error.is::<interconnect_core::sdk::ChannelStreamCancelled>()
+        && close_reason == Some(interconnect_core::sdk::CloseReason::PeerClosed)
+}
+
+#[cfg(test)]
+mod outbound_response_tests {
+    use super::*;
+
+    #[test]
+    fn evaluate_send_request_response_accepts_echoed_empty_and_peer_assigned_ids() {
+        assert_eq!(
+            evaluate_mishare_send_request_response(
+                "fixture-job",
+                &MiShareFileSendRequestResponse {
+                    request_id: 1,
+                    task_id: "fixture-job".into(),
+                    reject_reason: 0,
+                },
+            ),
+            MiShareSendRequestReply::Accepted {
+                peer_task_id: Some("fixture-job".into()),
+            }
+        );
+        assert_eq!(
+            evaluate_mishare_send_request_response(
+                "fixture-job",
+                &MiShareFileSendRequestResponse {
+                    request_id: 0,
+                    task_id: String::new(),
+                    reject_reason: 0,
+                },
+            ),
+            MiShareSendRequestReply::Accepted { peer_task_id: None }
+        );
+        assert_eq!(
+            evaluate_mishare_send_request_response(
+                "fixture-job",
+                &MiShareFileSendRequestResponse {
+                    request_id: 7,
+                    task_id: "peer-task-42".into(),
+                    reject_reason: 0,
+                },
+            ),
+            MiShareSendRequestReply::Accepted {
+                peer_task_id: Some("peer-task-42".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn evaluate_send_request_response_reports_rejection_even_when_task_id_is_empty() {
+        assert_eq!(
+            evaluate_mishare_send_request_response(
+                "fixture-job",
+                &MiShareFileSendRequestResponse {
+                    request_id: 0,
+                    task_id: String::new(),
+                    reject_reason: 1,
+                },
+            ),
+            MiShareSendRequestReply::Rejected(1)
+        );
+    }
+
+    #[test]
+    fn validate_complete_response_allows_consistent_ids_and_rejects_contradiction() {
+        let ok_cases = [
+            (Some("fixture-job"), ""),
+            (Some("fixture-job"), "fixture-job"),
+            (Some("peer-task-42"), "peer-task-42"),
+            (Some("peer-task-42"), "fixture-job"),
+            (None, "peer-task-42"),
+            (None, ""),
+        ];
+        for (peer_task_id, actual_task_id) in ok_cases {
+            let resp = MiShareFileSendCompleteResponse {
+                request_id: 0,
+                task_id: actual_task_id.into(),
+                action: String::new(),
+            };
+            assert!(
+                validate_mishare_complete_response("fixture-job", peer_task_id, &resp).is_ok(),
+                "expected Ok for peer_task_id={peer_task_id:?}, actual={actual_task_id}"
+            );
+        }
+
+        let contradictory = MiShareFileSendCompleteResponse {
+            request_id: 1,
+            task_id: "fixture-other-job".into(),
+            action: String::new(),
+        };
+        assert!(
+            validate_mishare_complete_response(
+                "fixture-job",
+                Some("fixture-job"),
+                &contradictory,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn peer_closed_after_stream_ack_never_treats_local_cancellation_or_stop_as_peer_close() {
+        use interconnect_core::sdk::{ChannelStreamCancelled, CloseReason};
+
+        let cancelled_err: anyhow::Error = ChannelStreamCancelled.into();
+        assert!(!is_peer_closed_after_stream_ack(&cancelled_err));
+        assert!(is_peer_closed_stream_after_ack(
+            &cancelled_err,
+            Some(CloseReason::PeerClosed),
+            false,
+        ));
+        assert!(!is_peer_closed_stream_after_ack(
+            &cancelled_err,
+            Some(CloseReason::PeerClosed),
+            true,
+        ));
+        for non_peer in [
+            None,
+            Some(CloseReason::GenerationStopped),
+            Some(CloseReason::LocalClosed),
+            Some(CloseReason::ServiceDisabled),
+            Some(CloseReason::Replaced),
+            Some(CloseReason::TransportError),
+        ] {
+            assert!(
+                !is_peer_closed_stream_after_ack(&cancelled_err, non_peer, false),
+                "non-peer close reason {non_peer:?} must not be treated as peer close"
+            );
+        }
+
+        let reset_err: anyhow::Error = std::io::Error::from(std::io::ErrorKind::ConnectionReset).into();
+        assert!(is_peer_closed_after_stream_ack(&reset_err));
+        assert!(is_peer_closed_stream_after_ack(&reset_err, None, false));
+        assert!(!is_peer_closed_stream_after_ack(&reset_err, None, true));
+    }
+}

@@ -32,7 +32,7 @@ impl std::fmt::Display for CommandError {
 
 impl std::error::Error for CommandError {}
 
-type CommandResult<T> = Result<T, CommandError>;
+pub(crate) type CommandResult<T> = Result<T, CommandError>;
 
 impl Runtime {
     fn legacy_command_error(&self, fallback: &'static str) -> anyhow::Error {
@@ -54,6 +54,34 @@ impl Runtime {
         }
     }
 
+    /// 解析可见目标设备并校验其设备类型是否支持指定能力。
+    /// 当目标已出现在当前可见设备列表中但不具备该能力时，返回稳定错误码 `device_not_supported`。
+    pub(super) fn require_target_capability(
+        self: &Arc<Self>,
+        target: &str,
+        supports: impl FnOnce(crate::continuity::device_type::DeviceCapabilities) -> bool,
+        unsupported_message: &'static str,
+    ) -> CommandResult<()> {
+        let target = target.trim();
+        if target.is_empty() || target == "default" {
+            return Ok(());
+        }
+        let visible = self.current_visible_discovered_devices();
+        let matched = match crate::runtime::sync::resolve_visible_device(&visible, target) {
+            Ok(device) => device,
+            Err(error) => return Err(CommandError::new("ambiguous_device", error.to_string())),
+        };
+        if let Some(device) = matched {
+            if !supports(device.capabilities()) {
+                return Err(CommandError::new(
+                    "device_not_supported",
+                    unsupported_message,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn start_ringfind(
         self: &Arc<Self>,
         user: &str,
@@ -65,6 +93,11 @@ impl Runtime {
         if target.is_empty() {
             Ok(handle.start_ring(user, device))
         } else {
+            self.require_target_capability(
+                target,
+                |caps| caps.ringfind,
+                "该设备不支持响铃查找",
+            )?;
             self.send_xiaomi_ringfind(target, true);
             Ok(crate::services::ringfind::packet::ring_state::OK)
         }
@@ -80,21 +113,22 @@ impl Runtime {
     }
 
     pub(crate) fn start_hotspot(
-        &self,
+        self: &Arc<Self>,
         device_id: &str,
         auto_type: u8,
         frequency_band: u8,
     ) -> CommandResult<usize> {
         self.require_cross_device_flow()?;
-        self.plugin_host
-            .hotspot
-            .queue_start_hotspot(device_id, auto_type, frequency_band);
-        Ok(self.plugin_host.flush_outbound_for(device_id))
+        self.require_target_capability(
+            device_id,
+            |caps| caps.hotspot,
+            "该设备不支持一键手机热点",
+        )?;
+        self.send_xiaomi_hotspot_open(device_id, auto_type, frequency_band)
     }
 
-    pub(crate) fn stop_hotspot(&self, device_id: &str) -> usize {
-        self.plugin_host.hotspot.queue_close_hotspot(device_id);
-        self.plugin_host.flush_outbound_for(device_id)
+    pub(crate) fn stop_hotspot(self: &Arc<Self>, device_id: &str) -> CommandResult<usize> {
+        self.send_xiaomi_hotspot_close(device_id)
     }
 
     fn require_open(&self) -> CommandResult<()> {
@@ -324,6 +358,214 @@ mod tests {
         let error = response.error.unwrap();
         assert_eq!(error.code, typed_error.code);
         assert_eq!(error.message, typed_error.message);
+
+        drop(runtime);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn capability_gates_reject_unsupported_device_types_across_typed_and_json_commands() {
+        let dir = std::env::temp_dir().join(format!(
+            "ui-device-capability-gate-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = AppConfig::load_readonly(&dir);
+        let db = Arc::new(Database::open(&config.db_path()).unwrap());
+        let runtime = Runtime::from_parts(config, db, Some("FEEDBEEF".into())).unwrap();
+
+        let account_uid = "fixture-account";
+        let account_hash = [0x12, 0x34];
+        *runtime.account.same_account_hash.lock().unwrap() = Some(account_hash);
+        *runtime.account.credential.lock().unwrap() =
+            Some(crate::continuity::identity::account::ServiceToken {
+                sid: crate::continuity::identity::account::XIAOMI_ACCOUNT_SID.into(),
+                user_id: account_uid.into(),
+                c_user_id: String::new(),
+                service_token: "fixture-token".into(),
+                ssecurity: "fixture-ssecurity".into(),
+                pass_token: None,
+                user_name: Some("示例用户".into()),
+            });
+        runtime
+            .transport
+            .service_requested
+            .store(true, std::sync::atomic::Ordering::Release);
+        crate::continuity::discovery::endpoint_cache::set_account_cache_owner(&dir, account_uid)
+            .unwrap();
+
+        for (id, kind, name) in [
+            ("AA000001", 1u8, "示例手机"),
+            ("AA000002", 2u8, "示例平板"),
+            ("AA000004", 4u8, "示例电脑"),
+            ("AA000003", 3u8, "示例电视"),
+        ] {
+            let written = crate::continuity::discovery::endpoint_cache::upsert_endpoint_entry(
+                &dir,
+                Some(account_uid),
+                id,
+                |obj| {
+                    obj.insert("device_type".into(), serde_json::json!(kind));
+                    obj.insert("device_name".into(), serde_json::json!(name));
+                    obj.insert("updated_at_ms".into(), serde_json::json!(1_700_000_000_000i64));
+                },
+            )
+            .unwrap();
+            assert!(written);
+            runtime
+                .transport
+                .connected_xiaomi_devices
+                .lock()
+                .unwrap()
+                .insert(id.to_string());
+        }
+
+        // PC 不允许投屏、最近应用、热点与远程文件管理。
+        let pc_denied = [
+            (
+                "mirror.open_screen",
+                serde_json::json!({"device_id": "AA000004"}),
+                runtime.open_mirror_screen("AA000004", "").err().unwrap(),
+            ),
+            (
+                "mirror.query_recent_apps",
+                serde_json::json!({"device_id": "AA000004"}),
+                runtime.query_recent_apps("AA000004").err().unwrap(),
+            ),
+            (
+                "mirror.open_recent_app",
+                serde_json::json!({"device_id": "AA000004", "package_name": "com.example.app"}),
+                runtime
+                    .open_recent_app("AA000004", 1, "com.example.app")
+                    .err()
+                    .unwrap(),
+            ),
+            (
+                "hotspot.start",
+                serde_json::json!({"device_id": "AA000004"}),
+                runtime.start_hotspot("AA000004", 0, 0).err().unwrap(),
+            ),
+            (
+                "remote_file.connect",
+                serde_json::json!({"device_id": "AA000004"}),
+                runtime.remote_file_connect("AA000004").err().unwrap(),
+            ),
+            (
+                "remote_file.list",
+                serde_json::json!({"device_id": "AA000004", "path": "/sdcard"}),
+                runtime.remote_file_list("AA000004", "/sdcard").err().unwrap(),
+            ),
+            (
+                "remote_file.mount_open",
+                serde_json::json!({"device_id": "AA000004"}),
+                runtime.remote_file_mount_open("AA000004").err().unwrap(),
+            ),
+        ];
+        for (method, params, typed_error) in pc_denied {
+            assert_eq!(typed_error.code, "device_not_supported", "{method}");
+            let response = runtime.dispatch_daemon_value(method, params);
+            assert!(!response.ok, "{method}");
+            assert_eq!(response.error.unwrap().code, "device_not_supported", "{method}");
+        }
+
+        // mirror.cast 控制面同样拒绝 PC。
+        let cast_resp = runtime.dispatch_daemon_value(
+            "mirror.cast",
+            serde_json::json!({"device_id": "AA000004", "device_key": "AA000004"}),
+        );
+        assert!(!cast_resp.ok);
+        assert_eq!(cast_resp.error.unwrap().code, "device_not_supported");
+
+        // PC 允许响铃查找（不返回 device_not_supported），电视仍被拒绝。
+        assert!(runtime
+            .start_ringfind("example-user", "example-device", "AA000004")
+            .is_ok());
+        assert_eq!(
+            runtime
+                .start_ringfind("example-user", "example-device", "AA000003")
+                .err()
+                .unwrap()
+                .code,
+            "device_not_supported"
+        );
+        let tv_ring_resp = runtime.dispatch_daemon_value(
+            "ringfind.start",
+            serde_json::json!({"device_id": "AA000003"}),
+        );
+        assert!(!tv_ring_resp.ok);
+        assert_eq!(tv_ring_resp.error.unwrap().code, "device_not_supported");
+
+        // 平板不支持手机热点。
+        assert_eq!(
+            runtime.start_hotspot("AA000002", 0, 0).err().unwrap().code,
+            "device_not_supported"
+        );
+
+        // 支持投屏的手机在无可用 WLAN 连接时查询/打开最近应用不得假成功，应返回 device_offline；空包名应返回 invalid_package。
+        assert_eq!(
+            runtime.query_recent_apps("AA000001").err().unwrap().code,
+            "device_offline"
+        );
+        assert_eq!(
+            runtime
+                .open_recent_app("AA000001", 1, "com.example.app")
+                .err()
+                .unwrap()
+                .code,
+            "device_offline"
+        );
+        assert_eq!(
+            runtime
+                .open_recent_app("AA000001", 1, "   ")
+                .err()
+                .unwrap()
+                .code,
+            "invalid_package"
+        );
+
+        // 支持热点的手机在无可用 WLAN/BLE 路由时不得假成功返回 Ok(0)，应报错并落入 Failed。
+        let offline_err = runtime
+            .start_hotspot("AA000001", 0, 0)
+            .expect_err("无路由时应返回错误");
+        assert_eq!(offline_err.code, "hotspot_route_unavailable");
+        let hs = runtime
+            .plugin_host
+            .hotspot
+            .device_state("AA000001")
+            .expect("hotspot failed state");
+        assert_eq!(hs.phase, crate::services::hotspot::HotspotPhase::Failed);
+        assert!(hs.error_message.as_deref().is_some_and(|m| !m.is_empty()));
+        assert_eq!(
+            runtime
+                .connect_hotspot_wifi("AA000001")
+                .err()
+                .unwrap()
+                .code,
+            "hotspot_not_active"
+        );
+
+        // 电视不支持文件互传。
+        let dummy_file = dir.join("fixture.txt");
+        std::fs::write(&dummy_file, b"hello").unwrap();
+        assert_eq!(
+            runtime
+                .send_mishare_files(std::slice::from_ref(&dummy_file), "AA000003")
+                .err()
+                .unwrap()
+                .code,
+            "device_not_supported"
+        );
+
+        // remote_file.status 只包含手机与平板，不包含 PC 与电视。
+        let rf_ids: Vec<String> = runtime
+            .remote_file_status()
+            .into_iter()
+            .map(|s| s.device_id)
+            .collect();
+        assert!(rf_ids.iter().any(|id| id == "AA000001"));
+        assert!(rf_ids.iter().any(|id| id == "AA000002"));
+        assert!(!rf_ids.iter().any(|id| id == "AA000004"));
+        assert!(!rf_ids.iter().any(|id| id == "AA000003"));
 
         drop(runtime);
         std::fs::remove_dir_all(dir).unwrap();

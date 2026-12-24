@@ -315,31 +315,34 @@ impl MirrorCastChannelService {
         )
     }
 
-    /// 入队 `OPEN_OUTBOUND_APP` 请求，在桌面独立副屏窗口中拉起指定手机应用。
-    pub fn queue_open_recent_app(&self, session_id: u64, package_name: &str) -> Vec<u8> {
-        let msg = MirrorCastMessage::ScreenAction(ProtoScreenAction::open_outbound_app(
-            session_id,
+    /// 编码打开手机最近应用的 `ProtoRequestAppScreen`（`msg_type = 62`）请求帧，供独立发送或入队复用。
+    pub fn encode_open_recent_app(&self, package_name: &str, support_screen_from: bool) -> Vec<u8> {
+        MirrorCastMessage::RequestAppScreen(ProtoRequestAppScreen::open_recent_app(
             package_name,
-            self.default_sink_width,
-            self.default_sink_height,
-            self.default_sink_density,
+            support_screen_from,
+        ))
+        .encode()
+    }
+
+    /// 入队 `ProtoRequestAppScreen` 请求，在桌面独立副屏窗口中拉起指定手机应用。
+    pub fn queue_open_recent_app(&self, package_name: &str, support_screen_from: bool) -> Vec<u8> {
+        let msg = MirrorCastMessage::RequestAppScreen(ProtoRequestAppScreen::open_recent_app(
+            package_name,
+            support_screen_from,
         ));
         self.queue_message(&msg)
     }
 
-    /// 向指定设备入队 `OPEN_OUTBOUND_APP` 请求。
+    /// 向指定设备入队 `ProtoRequestAppScreen` 请求。
     pub fn queue_open_recent_app_for(
         &self,
         target: &str,
-        session_id: u64,
         package_name: &str,
+        support_screen_from: bool,
     ) -> Vec<u8> {
-        let msg = MirrorCastMessage::ScreenAction(ProtoScreenAction::open_outbound_app(
-            session_id,
+        let msg = MirrorCastMessage::RequestAppScreen(ProtoRequestAppScreen::open_recent_app(
             package_name,
-            self.default_sink_width,
-            self.default_sink_height,
-            self.default_sink_density,
+            support_screen_from,
         ));
         self.queue_message_for(target, &msg)
     }

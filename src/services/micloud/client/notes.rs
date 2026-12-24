@@ -138,7 +138,7 @@ impl MiCloudAccountClient {
         let now = now_ms();
         let uuid = Uuid::new_v4().to_string();
         let folder_num = folder_id.parse::<i64>().unwrap_or(0);
-        let snippet: String = content.chars().take(200).collect();
+        let snippet = crate::note_document::snippet(content);
         let extra_info = json!({
             "title": subject,
             "clientUuid": uuid,
@@ -387,7 +387,7 @@ pub(super) fn parse_note_entry(entry: &Value, sync_id: &str, sync_tag: &str) -> 
     let display_snippet = if !snippet.trim().is_empty() {
         snippet
     } else {
-        display_content
+        crate::note_document::plain_text(&display_content)
             .lines()
             .find(|l| !l.trim().is_empty())
             .map(|l| l.trim().chars().take(80).collect())

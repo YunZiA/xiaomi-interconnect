@@ -1,21 +1,23 @@
 //! 小米云相册视图（时间线网格墙、相册管理、最近删除、传输列表与全屏灯箱预览）。
 
-use crate::gpui_app::components::tokens::RADIUS_DIALOG;
+#[cfg(test)]
+use gpui::px;
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Window, deferred, div, prelude::*, px,
+    div, prelude::*, App, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Window,
 };
 
 use super::render_cloud_error_banner;
 use crate::gpui_app::components::{
-    ButtonSize, ButtonVariant, HEADER_HEIGHT_PX, WIN_CONTROLS_SAFE_RIGHT_PX,
-    WindowDragExt, render_popover_menu_row, reset_scroll, ui_button, ui_icon_button,
-    ui_popover_backdrop, ui_popover_surface, ui_scope_button,
+    render_popover_menu_row, reset_scroll, ui_button, ui_icon_button, ui_scope_button, ButtonSize,
+    ButtonVariant,
 };
 use crate::gpui_app::store::{ConfirmGuard, ViewServices};
-use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::text_input::{TextInput, TextInputEvent};
-use crate::gpui_app::views::page::{WorkspacePage, impl_page_services};
+use crate::gpui_app::theme::ThemePalette;
+use crate::gpui_app::views::page::{impl_page_services, WorkspacePage};
+use crate::gpui_app::views::page_layout::PageLayout;
+use crate::gpui_app::workspace::SidebarNavItem;
 
 mod actions;
 mod grid;
@@ -208,6 +210,7 @@ impl CloudGalleryView {
         window_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let layout = PageLayout::new(window_width);
         let subtab = self.gallery_subtab;
         let snapshot = self.cloud_snapshot(cx);
         self.refresh_index(&snapshot);
@@ -218,7 +221,7 @@ impl CloudGalleryView {
         } else {
             match subtab {
                 CloudGalleryTab::Photos => "照片".to_string(),
-                CloudGalleryTab::Albums => "相册".to_string(),
+                CloudGalleryTab::Albums => "全部相册".to_string(),
                 CloudGalleryTab::Videos => "视频".to_string(),
                 CloudGalleryTab::Trash => "最近删除".to_string(),
                 CloudGalleryTab::Transfers => "传输列表".to_string(),
@@ -227,55 +230,56 @@ impl CloudGalleryView {
 
         let body_element = match subtab {
             CloudGalleryTab::Albums if self.selected_album_id.is_none() => self
-                .render_gallery_albums_wall(palette, window_width, cx)
+                .render_gallery_albums_wall(palette, layout, cx)
                 .into_any_element(),
             CloudGalleryTab::Trash => self
-                .render_gallery_trash_grid(palette, window_width, cx)
+                .render_gallery_trash_grid(palette, layout, cx)
                 .into_any_element(),
             CloudGalleryTab::Transfers => self
-                .render_gallery_transfers_panel(palette, cx)
+                .render_gallery_transfers_panel(palette, layout, cx)
                 .into_any_element(),
             CloudGalleryTab::Photos | CloudGalleryTab::Videos | CloudGalleryTab::Albums => self
-                .render_gallery_timeline_grid(palette, window_width, cx)
+                .render_gallery_timeline_grid(palette, layout, cx)
                 .into_any_element(),
         };
 
-        let lightbox_media = self.lightbox_media_id.as_deref()
-            .and_then(|fid| self.index.media(&snapshot, fid, 0)).cloned();
+        let lightbox_media = self
+            .lightbox_media_id
+            .as_deref()
+            .and_then(|fid| self.index.media(&snapshot, fid, 0))
+            .cloned();
 
-        div()
-            .relative()
-            .size_full()
-            .bg(palette.bg_canvas)
-            .flex()
-            .flex_col()
-            // 顶部相册标题与工具按钮栏
-            .child(
+        let menu = self
+            .gallery_scope_menu_open
+            .then(|| self.gallery_menu(palette, cx));
+        layout
+            .scoped_page(
+                SidebarNavItem::CloudGallery,
+                palette,
                 div()
-                    .w_full()
-                    .h(px(HEADER_HEIGHT_PX))
-                    .pl_6()
-                    .pr(px(WIN_CONTROLS_SAFE_RIGHT_PX))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .window_drag_area()
+                    .child(ui_scope_button(
+                        "gallery-scope-btn",
+                        scope_title,
+                        220.0,
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            this.gallery_scope_menu_open = !this.gallery_scope_menu_open;
+                            cx.notify();
+                        }),
+                    ))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
+                        PageLayout::actions()
+                            .ml_auto()
                             .when(self.selected_album_id.is_some(), |row| {
                                 row.child(
-                                    ui_icon_button(
-                                        "gal-back-circle-btn",
-                                        "icons/arrow_left.svg",
-                                        palette.text_primary,
+                                    ui_button(
+                                        "gal-back-btn",
+                                        "返回相册",
+                                        ButtonVariant::Subtle,
+                                        ButtonSize::Sm,
                                         palette,
                                     )
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
+                                    .debug_selector(|| "gallery-back".into())
                                     .on_click(cx.listener(
                                         |this, _, _, cx| {
                                             this.selected_album_id = None;
@@ -286,22 +290,6 @@ impl CloudGalleryView {
                                     )),
                                 )
                             })
-                            .child(
-                                ui_scope_button("gallery-scope-btn", scope_title, 220.0, false, palette,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.gallery_scope_menu_open =
-                                            !this.gallery_scope_menu_open;
-                                        cx.notify();
-                                    }),
-                                ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .flex()
-                            .items_center()
-                            .gap_1()
                             .when(
                                 subtab == CloudGalleryTab::Albums
                                     && self.selected_album_id.is_none(),
@@ -348,7 +336,7 @@ impl CloudGalleryView {
                                     },
                                 )),
                             )
-                            .child(
+                            .child(PageLayout::trailing_icon(
                                 ui_icon_button(
                                     "gal-circle-refresh-btn",
                                     "icons/refresh.svg",
@@ -364,71 +352,54 @@ impl CloudGalleryView {
                                         this.sync_cloud_all(cx);
                                     },
                                 )),
-                            ),
+                            )),
                     ),
+                menu,
+                cx,
             )
             .when_some(
                 render_cloud_error_banner(&self.services, "gal-err", palette, cx),
-                |col, banner| col.child(div().px_6().pb_2().child(banner)),
+                |col, banner| col.child(div().px(layout.inset).pb_2().child(banner)),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .child(body_element),
-            )
-            .when(self.gallery_scope_menu_open, |root| {
-                let weak = cx.weak_entity();
-                root.child(deferred(
-                    ui_popover_backdrop("gallery-scope-backdrop", move |_, cx| {
-                        let _ = weak.update(cx, |this, cx| this.close_popovers(cx));
-                    })
-                    .child(
-                        ui_popover_surface("gallery-scope-popover", palette)
-                            .absolute()
-                            .top(px(46.0))
-                            .left(px(16.0))
-                            .w(px(210.0))
-                            .p_2p5()
-                            .rounded(px(RADIUS_DIALOG))
-                                .gap_1()
-                                .children(
-                                    [
-                                        ("gpop-photos", "照片", CloudGalleryTab::Photos),
-                                        ("gpop-albums", "相册", CloudGalleryTab::Albums),
-                                        ("gpop-videos", "视频", CloudGalleryTab::Videos),
-                                        ("gpop-trash", "最近删除", CloudGalleryTab::Trash),
-                                        ("gpop-transfers", "传输列表", CloudGalleryTab::Transfers),
-                                    ]
-                                    .into_iter()
-                                    .map(|(id, label, tab)| {
-                                        render_popover_menu_row(
-                                            id,
-                                            label,
-                                            self.gallery_subtab == tab
-                                                && (tab != CloudGalleryTab::Photos
-                                                    || self.selected_album_id.is_none()),
-                                            palette,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.gallery_scope_menu_open = false;
-                                                this.gallery_subtab = tab;
-                                                this.selected_album_id = None;
-                                                this.confirm.clear();
-                                                this.timeline.top();
-                                                reset_scroll("gal-albums-wall-scroll");
-                                                reset_scroll("gal-trash-grid-scroll");
-                                                cx.notify();
-                                            }),
-                                        )
-                                    }),
-                                ),
-                        ),
-                ))
-            })
+            .child(PageLayout::body().child(body_element))
             .when_some(lightbox_media, |root, media| {
-                root.child(self.render_gallery_lightbox_overlay(media, palette, cx))
+                root.child(self.render_gallery_lightbox_overlay(media, palette, layout, cx))
             })
+    }
+
+    fn gallery_menu(
+        &self,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        PageLayout::menu("gallery-scope-popover", palette).children(
+            [
+                ("gpop-photos", "照片", CloudGalleryTab::Photos),
+                ("gpop-albums", "全部相册", CloudGalleryTab::Albums),
+                ("gpop-videos", "视频", CloudGalleryTab::Videos),
+                ("gpop-trash", "最近删除", CloudGalleryTab::Trash),
+                ("gpop-transfers", "传输列表", CloudGalleryTab::Transfers),
+            ]
+            .into_iter()
+            .map(|(id, label, tab)| {
+                render_popover_menu_row(
+                    id,
+                    label,
+                    self.gallery_subtab == tab
+                        && (tab != CloudGalleryTab::Photos || self.selected_album_id.is_none()),
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
+                        this.gallery_scope_menu_open = false;
+                        this.gallery_subtab = tab;
+                        this.selected_album_id = None;
+                        this.confirm.clear();
+                        this.timeline.top();
+                        reset_scroll("gal-albums-wall-scroll");
+                        reset_scroll("gal-trash-grid-scroll");
+                        cx.notify();
+                    }),
+                )
+            }),
+        )
     }
 }

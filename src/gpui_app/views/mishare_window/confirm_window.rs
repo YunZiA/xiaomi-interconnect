@@ -1,12 +1,16 @@
 use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT, FONT_BODY_LG, FONT_CAPTION};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, img, prelude::*, px,
+    App, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Window, div, img, prelude::*, px,
 };
+#[cfg(not(target_os = "macos"))]
+use gpui::MouseButton;
 
 use super::{AcceptOrOpenMiShare, CloseMiShareWindow, file_type_icon_path};
 use crate::application_api::{ConfirmationReply, AppClient, MiShareTransferView, SystemApi, TransferApi};
@@ -14,6 +18,7 @@ use crate::gpui_app::components::{
     ButtonSize, ButtonVariant, FocusScopeExt, WindowDragExt, ui_button, ui_progress_bar,
 };
 use crate::gpui_app::theme::ThemePalette;
+#[cfg(not(target_os = "macos"))]
 use crate::gpui_app::assets::sidebar_icon;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfirmPhase {
@@ -39,6 +44,8 @@ pub struct MiShareConfirmWindow {
     sender_name: String,
     out_path: Option<PathBuf>,
     reply: Option<ConfirmationReply>,
+    prompt_id: Option<String>,
+    decision_sent: Arc<AtomicBool>,
     remaining_secs: u32,
     phase: ConfirmPhase,
 }
@@ -50,12 +57,15 @@ impl Focusable for MiShareConfirmWindow {
 }
 
 impl MiShareConfirmWindow {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         file_name: String,
         file_size: u64,
         sender_name: String,
         out_path: Option<PathBuf>,
         reply: Option<ConfirmationReply>,
+        prompt_id: Option<String>,
+        decision_sent: Arc<AtomicBool>,
         window_handle: gpui::AnyWindowHandle,
         in_process: bool,
         auto_accept: bool,
@@ -83,6 +93,8 @@ impl MiShareConfirmWindow {
             sender_name,
             out_path,
             reply,
+            prompt_id,
+            decision_sent,
             remaining_secs: 25,
             phase: initial_phase,
         };
@@ -105,12 +117,8 @@ impl MiShareConfirmWindow {
                                 this.remaining_secs -= 1;
                                 cx.notify();
                             } else {
-                                if let Some(reply) = &this.reply { reply.decide(false); }
-                                if let Some(path) = &this.out_path {
-                                    let _ = fs::write(path, "reject");
-                                }
                                 stop_countdown = true;
-                                this.close_window_or_quit(cx);
+                                this.reject_and_quit(cx);
                             }
                         })
                         .is_ok();
@@ -139,16 +147,35 @@ impl MiShareConfirmWindow {
     }
 
     fn reject_and_quit(&self, cx: &mut Context<Self>) {
-        if self.phase == ConfirmPhase::Confirming {
-            if let Some(reply) = &self.reply { reply.decide(false); }
+        if self.phase == ConfirmPhase::Confirming && !self.decision_sent.swap(true, Ordering::AcqRel)
+        {
+            if let Some(reply) = &self.reply {
+                reply.decide(false);
+            }
             if let Some(path) = &self.out_path {
                 let _ = fs::write(path, "reject");
+            }
+            if let (Some(prompt_id), Some(client)) = (self.prompt_id.clone(), self.client.clone()) {
+                cx.spawn(async move |this, cx| {
+                    let _ = client
+                        .transfer()
+                        .reply_receive_prompt(prompt_id, false)
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.close_window_or_quit(cx);
+                    });
+                })
+                .detach();
+                return;
             }
         }
         self.close_window_or_quit(cx);
     }
 
     fn accept_and_track_progress(&mut self, cx: &mut Context<Self>) {
+        if self.decision_sent.swap(true, Ordering::AcqRel) {
+            return;
+        }
         if let Some(reply) = &self.reply {
             if !reply.decide(true) {
                 self.close_window_or_quit(cx);
@@ -157,6 +184,31 @@ impl MiShareConfirmWindow {
         }
         if let Some(path) = &self.out_path {
             let _ = fs::write(path, "accept");
+        }
+        if let (Some(prompt_id), Some(client)) = (self.prompt_id.clone(), self.client.clone()) {
+            cx.spawn(async move |this, cx| {
+                let decided = client
+                    .transfer()
+                    .reply_receive_prompt(prompt_id, true)
+                    .await
+                    .unwrap_or(false);
+                let _ = this.update(cx, |this, cx| {
+                    if !decided {
+                        this.close_window_or_quit(cx);
+                        return;
+                    }
+                    let total = this.file_size.max(1);
+                    this.phase = ConfirmPhase::Receiving {
+                        transferred_bytes: 0,
+                        total_bytes: total,
+                        pct: 0,
+                    };
+                    cx.notify();
+                    this.spawn_progress_tracker(cx);
+                });
+            })
+            .detach();
+            return;
         }
         let total = self.file_size.max(1);
         self.phase = ConfirmPhase::Receiving {
@@ -333,13 +385,16 @@ impl Render for MiShareConfirmWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette =
             ThemePalette::resolve(crate::gpui_app::theme::current_theme_mode(), window.appearance());
-        let win_btn_bg = palette.win_ctrl_bg;
-        let win_btn_hover = palette.win_ctrl_hover;
-        let close_icon = sidebar_icon(if palette.is_dark {
-            "window_close_dark.png"
-        } else {
-            "window_close.png"
-        });
+        #[cfg(not(target_os = "macos"))]
+        let (win_btn_bg, win_btn_hover, close_icon) = (
+            palette.win_ctrl_bg,
+            palette.win_ctrl_hover,
+            sidebar_icon(if palette.is_dark {
+                "window_close_dark.png"
+            } else {
+                "window_close.png"
+            }),
+        );
         let icon_path = file_type_icon_path(&[PathBuf::from(&self.file_name)]);
         let sender_line = format!("{} · {}", self.sender_name, self.size_label);
         let title_str = match &self.phase {
@@ -495,56 +550,62 @@ impl Render for MiShareConfirmWindow {
             .flex()
             .flex_col()
             .justify_between()
-            .child(
-                div()
+            .child({
+                let header = div()
                     .w_full()
                     .h(px(38.0))
-                    .px_3p5()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .window_drag_area()
-                            .child(
-                                div()
-                                    .text_size(px(FONT_BODY_COMPACT))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.text_primary)
-                                    .child(title_str),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("mishare-confirm-close")
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .rounded_full()
-                            .bg(win_btn_bg)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(win_btn_hover))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.reject_and_quit(cx);
-                            }))
-                            .child(
-                                img(close_icon)
-                                    .w(px(14.0))
-                                    .h(px(14.0))
-                                    .object_fit(gpui::ObjectFit::Contain),
-                            ),
-                    ),
-            )
+                    .justify_between();
+                #[cfg(target_os = "macos")]
+                // 原生红绿灯右缘约在 72px 处，标题与绿灯之间留出和左侧相同的 12px。
+                let header = header.pl(px(84.0)).pr_3p5();
+                #[cfg(not(target_os = "macos"))]
+                let header = header.px_3p5();
+                let header = header.child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .window_drag_area()
+                        .child(
+                            div()
+                                .text_size(px(FONT_BODY_COMPACT))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child(title_str),
+                        ),
+                );
+                #[cfg(not(target_os = "macos"))]
+                let header = header.child(
+                    div()
+                        .id("mishare-confirm-close")
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .rounded_full()
+                        .bg(win_btn_bg)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(win_btn_hover))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reject_and_quit(cx);
+                        }))
+                        .child(
+                            img(close_icon)
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .object_fit(gpui::ObjectFit::Contain),
+                        ),
+                );
+                header
+            })
             .child(
                 div()
                     .flex_1()

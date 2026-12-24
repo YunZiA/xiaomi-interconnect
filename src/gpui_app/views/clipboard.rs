@@ -1,28 +1,33 @@
 //! 剪贴板历史列表视图与记录详情子页面（单栏极简工具条、虚拟化滚动、单击即复制与清空保护）。
 
-use crate::gpui_app::components::tokens::{FONT_BODY_LG, FONT_BODY_SM, RADIUS_CARD, RADIUS_CARD_SM};
+use crate::gpui_app::components::tokens::{
+    FONT_BODY_LG, FONT_BODY_SM, RADIUS_CARD, RADIUS_CARD_SM,
+};
 use std::path::PathBuf;
 
 use gpui::{
-    Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, div, img, prelude::*, px,
+    div, img, prelude::*, px, Context, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled,
 };
 
-use crate::application_api::{events::Domain, ClipboardItemView, SystemApi, HistoryFilter, HistoryQuery};
-use crate::gpui_app::components::{
-    ButtonSize, ButtonVariant, HEADER_HEIGHT_PX, SegmentedOption, SegmentedSize,
-    WIN_CONTROLS_SAFE_RIGHT_PX, WindowDragExt, render_clipboard_row, reset_scroll, ui_button,
-    ui_empty_state_card, ui_icon_button, ui_segmented_control, ui_search_box,
-    ui_search_clear_button, SearchBoxSize,
+use crate::application_api::{
+    events::Domain, ClipboardItemView, HistoryFilter, HistoryQuery, SystemApi,
 };
-use crate::gpui_app::components::{scroll_view, virtual_scroll_list};
+use crate::gpui_app::components::{
+    render_clipboard_row, reset_scroll, ui_button, ui_clear_history_button, ui_icon_button,
+    ui_segmented_control, ButtonSize, ButtonVariant, ClipboardRowScope, SegmentedOption,
+    SegmentedSize,
+};
+use crate::gpui_app::components::{scroll_view, virtual_scroll_list_parts};
 use crate::gpui_app::store::Confirmable;
 use crate::gpui_app::theme::ThemePalette;
 use gpui::ClipboardItem;
 
 use crate::gpui_app::store::{ConfirmGuard, ViewServices};
 use crate::gpui_app::text_input::{TextInput, TextInputEvent};
-use crate::gpui_app::views::page::{PageEvent, WorkspacePage, impl_page_services};
+use crate::gpui_app::views::page::{impl_page_services, PageEvent, WorkspacePage};
+use crate::gpui_app::views::page_layout::PageLayout;
+use crate::gpui_app::workspace::SidebarNavItem;
 use gpui::{App, Entity, Focusable, Render, Window};
 
 mod actions;
@@ -56,7 +61,12 @@ impl ClipboardView {
         })
         .detach();
         cx.subscribe(&services.runtime, |this, runtime, domain, cx| {
-            if !matches!(domain, Domain::Clipboard | Domain::Settings | Domain::Account) { return; }
+            if !matches!(
+                domain,
+                Domain::Clipboard | Domain::Settings | Domain::Account
+            ) {
+                return;
+            }
             if let Some(detail_id) = this.detail_id {
                 if !runtime
                     .read(cx)
@@ -116,11 +126,15 @@ impl ClipboardView {
         cx.notify();
     }
     fn update_query(&self, cx: &mut Context<Self>) {
-        self.query_history(Domain::Clipboard, HistoryQuery::Clipboard {
-            filter: self.filter,
-            search: self.search_query.trim().to_string(),
-            ascending: self.clipboard_sort_asc,
-        }, cx);
+        self.query_history(
+            Domain::Clipboard,
+            HistoryQuery::Clipboard {
+                filter: self.filter,
+                search: self.search_query.trim().to_string(),
+                ascending: self.clipboard_sort_asc,
+            },
+            cx,
+        );
     }
 }
 impl WorkspacePage for ClipboardView {
@@ -187,77 +201,37 @@ impl ClipboardView {
         let has_history = !snapshot.history.is_empty();
         let sort_asc = self.clipboard_sort_asc;
         let clear_confirming = self.confirm.as_deref() == Some("clear_clipboard");
-        let compact = window_width < 880.0;
-        let outer_px = if compact { px(20.0) } else { px(28.0) };
+        let layout = PageLayout::for_records(window_width);
+        let filters = ui_segmented_control(
+            SegmentedSize::Page,
+            false,
+            palette,
+            HistoryFilter::ALL
+                .into_iter()
+                .map(|filter| SegmentedOption {
+                    id: ("filter-chip", filter as usize).into(),
+                    label: filter.label().into(),
+                    selected: self.filter == filter,
+                    on_click: Box::new(cx.listener(move |this, _, _, cx| {
+                        this.filter = filter;
+                        this.update_query(cx);
+                        reset_scroll("clipboard-virtual-list");
+                        cx.notify();
+                    })),
+                })
+                .collect(),
+        );
 
-        div()
-            .size_full()
-            .bg(palette.bg_canvas)
-            .flex()
-            .flex_col()
-            // 单层 44px 可拖拽顶栏：搜索 + 分类分段 + 排序切换 + 清空历史
-            .child(
+        layout
+            .page(
+                SidebarNavItem::Clipboard,
+                palette,
                 div()
-                    .w_full()
-                    .h(px(HEADER_HEIGHT_PX))
-                    .flex_shrink_0()
-                    .pl(outer_px)
-                    .pr(px(WIN_CONTROLS_SAFE_RIGHT_PX))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .window_drag_area()
+                    .child(PageLayout::search(&self.search_input, palette, cx))
                     .child(
-                        ui_search_box(self.search_input.clone(), SearchBoxSize::Standard, palette)
-                            .flex_1()
-                            .min_w_0()
-                            .max_w(px(260.0))
-                            .when(!self.search_query.is_empty(), |el| {
-                                el.child(ui_search_clear_button(
-                                    "clipboard-search-clear-btn", palette,
-                                    cx.listener(|this, _, _, cx| {
-                                            this.search_query.clear();
-                                            this.search_input.update(cx, |i, cx| i.clear(cx));
-                                            reset_scroll("clipboard-virtual-list");
-                                            cx.notify();
-                                    }),
-                                ))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(ui_segmented_control(
-                                SegmentedSize::Md,
-                                false,
-                                palette,
-                                HistoryFilter::ALL
-                                    .into_iter()
-                                    .map(|filter| SegmentedOption {
-                                        id: ("filter-chip", filter as usize).into(),
-                                        label: filter.label().into(),
-                                        selected: self.filter == filter,
-                                        on_click: Box::new(cx.listener(move |this, _, _, cx| {
-                                            this.filter = filter;
-                                            this.update_query(cx);
-                                            reset_scroll("clipboard-virtual-list");
-                                            cx.notify();
-                                        })),
-                                    })
-                                    .collect(),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                ui_icon_button(
+                        PageLayout::actions()
+                            .child({
+                                let sort = ui_icon_button(
                                     "clipboard-sort-header",
                                     "icons/sort.svg",
                                     if sort_asc {
@@ -267,6 +241,7 @@ impl ClipboardView {
                                     },
                                     palette,
                                 )
+                                .debug_selector(|| "clipboard-sort".into())
                                 .when(sort_asc, |b| b.bg(palette.accent_bg))
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
@@ -283,92 +258,76 @@ impl ClipboardView {
                                         );
                                         cx.notify();
                                     },
-                                )),
-                            )
-                            .when(has_history, |row| {
-                                if clear_confirming {
-                                    row.child(
-                                        ui_button(
-                                            "bottom-clear-rose-btn",
-                                            "确认清空",
-                                            ButtonVariant::DangerTint,
-                                            ButtonSize::Sm,
-                                            palette,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                if this.request_confirm("clear_clipboard", cx) {
-                                                    this.clear_history(cx);
-                                                }
-                                            }),
-                                        ),
-                                    )
+                                ));
+                                if has_history {
+                                    sort
                                 } else {
-                                    row.child(
-                                        ui_icon_button(
-                                            "bottom-clear-rose-btn",
-                                            "icons/trash.svg",
-                                            palette.text_secondary,
-                                            palette,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                if this.request_confirm("clear_clipboard", cx) {
-                                                    this.clear_history(cx);
-                                                }
-                                            }),
-                                        ),
-                                    )
+                                    PageLayout::trailing_icon(sort)
                                 }
+                            })
+                            .when(has_history, |row| {
+                                row.child(
+                                    ui_clear_history_button(
+                                        "bottom-clear-rose-btn",
+                                        "清空剪贴板历史",
+                                        clear_confirming,
+                                        palette,
+                                    )
+                                    .when(!clear_confirming, |button| {
+                                        PageLayout::trailing_icon(button)
+                                            .debug_selector(|| "clipboard-clear".into())
+                                    })
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            if this.request_confirm("clear_clipboard", cx) {
+                                                this.clear_history(cx);
+                                            }
+                                        },
+                                    )),
+                                )
                             }),
                     ),
             )
-            // 虚拟化滚动记录列表
-            .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(
-                if filtered_len == 0 {
-                    div()
-                        .w_full()
-                        .px(outer_px)
-                        .pt_2()
-                        .child(ui_empty_state_card(
-                            if !self.search_query.is_empty() {
-                                "没有匹配的剪贴板记录"
-                            } else {
-                                "暂无剪贴板记录"
-                            },
-                            "",
-                            true,
-                            palette,
-                        ))
-                        .into_any_element()
-                } else {
-                    let items_for_list = snapshot.history.clone();
-                    let more = snapshot.history_more;
-                    virtual_scroll_list(
-                        "clipboard-virtual-list",
-                        filtered_len,
-                        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                            if more && range.end.saturating_add(5) >= filtered_len {
-                                this.load_more(Domain::Clipboard, cx);
-                            }
-                            range
-                                .map(|idx| {
-                                    let item = items_for_list[idx].clone();
-                                    div()
-                                        .w_full()
-                                        .h(px(42.0))
-                                        .px(outer_px)
-                                        .child(
-                                            this.render_resources_clipboard_row(item, palette, cx),
-                                        )
-                                        .into_any_element()
-                                })
-                                .collect()
-                        }),
-                    )
+            .bg(palette.list_canvas)
+            .child(layout.filters().child(filters))
+            .child(PageLayout::body().child(if filtered_len == 0 {
+                div()
+                    .w_full()
+                    .px(layout.inset)
+                    .child(PageLayout::empty_state(
+                        SidebarNavItem::Clipboard,
+                        if !self.search_query.is_empty() {
+                            "没有匹配的剪贴板记录"
+                        } else {
+                            "暂无剪贴板记录"
+                        },
+                        "",
+                        palette,
+                    ))
                     .into_any_element()
-                },
-            ))
+            } else {
+                let items_for_list = snapshot.history.clone();
+                let more = snapshot.history_more;
+                PageLayout::record_list(virtual_scroll_list_parts(
+                    "clipboard-virtual-list",
+                    filtered_len,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                        if more && range.end.saturating_add(5) >= filtered_len {
+                            this.load_more(Domain::Clipboard, cx);
+                        }
+                        range
+                            .map(|idx| {
+                                let item = items_for_list[idx].clone();
+                                layout
+                                    .record_slot()
+                                    .child(this.render_resources_clipboard_row(item, palette, cx))
+                                    .into_any_element()
+                            })
+                            .collect()
+                    }),
+                ))
+                .into_any_element()
+            }))
     }
 
     fn render_resources_clipboard_row(
@@ -379,6 +338,7 @@ impl ClipboardView {
     ) -> impl IntoElement {
         render_clipboard_row(
             item,
+            ClipboardRowScope::AllDevices,
             palette,
             cx,
             Self::copy_record,
@@ -409,14 +369,13 @@ impl ClipboardView {
         };
         let del_confirm_key = format!("clip_del:{item_del_id}");
         let del_confirming = self.confirm.as_deref() == Some(del_confirm_key.as_str());
-        let compact = window_width < 880.0;
+        let layout = PageLayout::new(window_width);
 
         scroll_view(
             "item-detail-scroll",
             div()
                 .w_full()
-                .px(if compact { px(20.0) } else { px(28.0) })
-                .pt_2()
+                .px(layout.inset)
                 .pb_6()
                 .gap_3()
                 .child(

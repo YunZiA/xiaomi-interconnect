@@ -13,6 +13,7 @@ use std::sync::Arc;
 struct MiShareStreamHandler(Arc<FileTransferEngine>);
 
 const MISHARE_SERVICE_NAME: &str = "com.miui.mishare.connectivity:miShareBasic";
+const PCMANAGER_TRANSFER: &str = "pcmanager:miLyraShareTransfer";
 const MISHARE_ALIASES: &[&str] = &[
     "miShareBasic",
     "miShare",
@@ -89,9 +90,30 @@ impl StreamChannelHandler for MiShareStreamHandler {
     }
 }
 
+/// 互传与跨端文件分享共用同一套 WLAN 线路兼容配置：
+/// - 允许原生互传服务在同网回复 `52020` 快速回退 WLAN；
+/// - 电脑模式默认按平台能力升级 P2P，只有互传注册项可显式开启同网回退试探。
+fn mishare_wlan_profile() -> WlanChannelProfile {
+    WlanChannelProfile {
+        platform_type: 2,
+        allowed_wire_trust_levels: vec![0x10, 0x28, 0x30],
+        default_wire_trust: 0x30,
+        wire_timeout_ms: 15_000,
+        further_confirm: false,
+        compatible_socket_response: true,
+        accept_p2p_upgrade_fallback: true,
+        allow_p2p_upgrade: true,
+        lan_fallback_wire_service: Some(
+            "com.miui.mishare.connectivity:miLyraShareTransfer".into(),
+        ),
+        ..Default::default()
+    }
+}
+
 pub(crate) fn register(
     registry: &ServiceRegistry,
     transfer: Arc<FileTransferEngine>,
+    pcmanager_lan_probe: bool,
 ) -> anyhow::Result<()> {
     let handler = Arc::new(MiShareStreamHandler(transfer));
     let profile = ChannelProfile {
@@ -112,15 +134,14 @@ pub(crate) fn register(
         },
         handler.clone(),
     )?;
-    registry.set_wlan_profile(MISHARE_SERVICE_NAME, WlanChannelProfile {
-        platform_type: 2,
-        allowed_wire_trust_levels: vec![0x10, 0x30],
-        default_wire_trust: 0x30,
-        wire_timeout_ms: 15_000,
-        further_confirm: false,
-        compatible_socket_response: true,
-        ..Default::default()
-    })?;
+    let mut wlan = mishare_wlan_profile();
+    if pcmanager_lan_probe {
+        wlan.lan_fallback_probe_wire_service = Some(PCMANAGER_TRANSFER.into());
+    }
+    registry.set_wlan_profile(MISHARE_SERVICE_NAME, wlan)?;
+    if pcmanager_lan_probe {
+        tracing::info!(wire_service = PCMANAGER_TRANSFER, "已开启电脑互传同网 52020 回退试探");
+    }
     registry.register_stream(
         ServiceSpec {
             canonical_name: CROSS_FILE_SERVICE_NAME.into(),
@@ -130,7 +151,8 @@ pub(crate) fn register(
             mdns_extensions: Vec::new(),
         },
         handler,
-    )
+    )?;
+    registry.set_wlan_profile(CROSS_FILE_SERVICE_NAME, mishare_wlan_profile())
 }
 
 #[cfg(test)]
@@ -167,7 +189,7 @@ mod inline_tests {
         let root =
             std::env::temp_dir().join(format!("inline-mishare-fixture-{}", uuid::Uuid::new_v4()));
         let transfer = Arc::new(FileTransferEngine::new(&root, &root));
-        register(&services, transfer.clone()).unwrap();
+        register(&services, transfer.clone(), false).unwrap();
         let mut inline = InlineBusinessRegistry::new(services.clone());
         register_inline(&mut inline, transfer.clone()).unwrap();
         let manual = Arc::new(AtomicUsize::new(0));
@@ -243,6 +265,39 @@ mod inline_tests {
                 || true
             )
             .is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mishare_and_cross_file_share_enable_wlan_p2p_upgrade_fallback() {
+        let services = Arc::new(ServiceRegistry::default());
+        let root = std::env::temp_dir().join(format!("mishare-profile-fixture-{}", uuid::Uuid::new_v4()));
+        let transfer = Arc::new(FileTransferEngine::new(&root, &root));
+        register(&services, transfer.clone(), false).unwrap();
+        for name in [
+            "com.miui.mishare.connectivity:miShareBasic",
+            "com.miui.mishare.connectivity:miLyraShareTransfer",
+            "com.xiaomi.mirror:CrossFileShare",
+        ] {
+            let profile = services.wlan_profile(name).expect("应已登记互传 WLAN 线路配置");
+            assert!(profile.accept_p2p_upgrade_fallback, "{name} 应允许同网 P2P 试探回落 WLAN");
+            assert!(profile.allow_p2p_upgrade, "{name} 应允许在支持 P2P 时应答 ServerQuery 并升级");
+            assert!(profile.lan_fallback_probe_wire_service.is_none());
+            assert_eq!(
+                profile.lan_fallback_wire_service.as_deref(),
+                Some("com.miui.mishare.connectivity:miLyraShareTransfer")
+            );
+            assert_eq!(profile.allowed_wire_trust_levels, vec![0x10, 0x28, 0x30]);
+        }
+        let experimental = ServiceRegistry::default();
+        register(&experimental, transfer, true).unwrap();
+        let mut expected = services.wlan_profile(PCMANAGER_TRANSFER).unwrap();
+        expected.lan_fallback_probe_wire_service = Some(PCMANAGER_TRANSFER.into());
+        assert_eq!(experimental.wlan_profile(PCMANAGER_TRANSFER), Some(expected));
+        assert_eq!(
+            experimental.wlan_profile(CROSS_FILE_SERVICE_NAME),
+            services.wlan_profile(CROSS_FILE_SERVICE_NAME)
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -4,7 +4,7 @@
 //! - 多线程非阻塞异步 I/O。
 //! - 自适应分块大小（128 KiB 至 1 MiB）。
 //! - 持续 SHA-256 完整性校验。
-//! - 基于分块位图的断点续传跟踪。
+//! - 基于分块位图的会话内乱序分块去重跟踪（协议层不支持跨会话断点续传）。
 //! - 实现 `InterconnectService` 以支持即插即用 NetBus 集成。
 
 mod inbound_tcp;
@@ -30,6 +30,35 @@ pub(super) use super::{pc_http, protocol};
 use crate::services::{service_mask, InterconnectService};
 
 pub const DEFAULT_CHUNK_SIZE: usize = 512 * 1024; // 默认分块大小 512 KiB
+
+/// 透传流式读取的同时计算实际发送字节的 SHA-256，防止文件在排队或发送期间被等长替换。
+pub(super) struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R> HashingReader<R> {
+    pub(super) fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    pub(super) fn finalize_hex(&self) -> String {
+        hex::encode(self.hasher.clone().finalize())
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
 
 /// 已进入互传业务阶段后，即使传输失败也不能改用其他介质再次请求对端确认。
 #[derive(Debug)]

@@ -1,15 +1,18 @@
 //! 云请求绑定发起时的账号和凭据代次。即使重新登录同一个账号，旧请求也不能写回。
 
 use super::{
-    client::CloudApi, map_tiles::TileCache, AppClient, AppError, AppResult, CloudSnapshot,
+    client::{ClientBackend, CloudApi},
+    map_tiles::TileCache,
+    AppClient, AppError, AppResult, CloudSnapshot,
 };
+use crate::ipc::protocol::{CloudSimpleOp, RpcRequest, RpcResponse};
 use crate::services::micloud::{
     self, CloudAlbumView, CloudFindDeviceView, CloudMediaView, CloudNoteFolderView, CloudNoteView,
     CloudTodoView, CloudTransferTaskView, MiCloudAccountClient,
 };
 use std::{future::Future, path::PathBuf, sync::Arc};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum FindCommand {
     Ring,
     StopRing,
@@ -24,51 +27,112 @@ pub(crate) struct CloudSession {
 
 impl CloudApi<'_> {
     pub(crate) fn session(&self, uid: &str) -> CloudSession {
+        self.session_with_generation(uid, self.0.account().generation())
+    }
+
+    /// 按调用方指定的账号代次复原云会话，供 IPC 服务端维持跨代防覆盖不变量。
+    pub(crate) fn session_with_generation(&self, uid: &str, generation: u64) -> CloudSession {
         CloudSession {
             client: self.0.clone(),
-            generation: self.0.account().generation(),
+            generation,
             uid: uid.into(),
         }
     }
 
     pub(crate) fn load_snapshot(&self, uid: &str) -> Option<CloudSnapshot> {
-        micloud::load_cached_cloud_snapshot(&self.0.runtime.config.data_dir, uid)
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc.request_blocking(RpcRequest::CloudLoadSnapshot {
+                uid: uid.to_owned(),
+            }) {
+                Ok(RpcResponse::CloudSnapshotOpt(snapshot)) => snapshot,
+                _ => None,
+            };
+        }
+        micloud::load_cached_cloud_snapshot(
+            &self
+                .0
+                .runtime()
+                .expect("CloudApi::load_snapshot 进程内路径缺少 Runtime")
+                .config
+                .data_dir,
+            uid,
+        )
     }
 
     pub(crate) fn map_tile_cache(&self) -> Arc<TileCache> {
-        Arc::new(TileCache::new(
-            self.0.runtime.config.data_dir.join("map_tiles"),
-        ))
+        let data_dir = match &self.0.backend {
+            ClientBackend::InProcess(rt) => rt.config.data_dir.as_path(),
+            ClientBackend::Ipc(ipc) => ipc.data_dir(),
+        };
+        Arc::new(TileCache::new(data_dir.join("map_tiles")))
     }
 }
 
 impl CloudSession {
     pub(crate) fn is_current(&self) -> bool {
-        let rt = &self.client.runtime;
-        !rt.is_closed()
-            && rt
-                .current_credential()
-                .is_some_and(|cred| cred.user_id == self.uid)
-            && self.generation == rt.account_session_generation()
+        match &self.client.backend {
+            ClientBackend::InProcess(rt) => {
+                !rt.is_closed()
+                    && rt
+                        .current_credential()
+                        .is_some_and(|cred| cred.user_id == self.uid)
+                    && self.generation == rt.account_session_generation()
+            }
+            ClientBackend::Ipc(ipc) => {
+                !ipc.is_disconnected()
+                    && ipc.current_uid().as_deref() == Some(self.uid.as_str())
+                    && self.generation == ipc.account_generation()
+            }
+        }
     }
 
-    /// 后台写入与退登共用账号锁。在锁内检查提交序号，避免晚调度的旧快照覆盖新内容。
+    /// 后台写入与退登共用账号锁。同步分配单调写序号并在锁内严格单调提交，避免乱序旧快照覆盖新内容。
     pub(crate) fn save_snapshot(&self, snapshot: Arc<CloudSnapshot>) {
         use std::sync::atomic::Ordering;
         if snapshot.user_id != self.uid || !self.is_current() {
             return;
         }
-        let rt = self.client.runtime.clone();
-        let generation = self.generation;
-        let writes = self.client.cloud_write.clone();
-        let previous = writes.fetch_add(1, Ordering::AcqRel);
-        crate::host::async_rt::shared_runtime().spawn_blocking(move || {
-            rt.with_account_cache_write_for_generation(&snapshot.user_id, generation, || {
-                if writes.load(Ordering::Acquire) == previous.wrapping_add(1) {
-                    micloud::save_cached_cloud_snapshot(&rt.config.data_dir, &snapshot);
-                }
+        let write_seq = self
+            .client
+            .cloud_write
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        if let Some(ipc) = self.client.ipc_client() {
+            ipc.send_unawaited(RpcRequest::CloudSaveSnapshot {
+                uid: self.uid.clone(),
+                generation: self.generation,
+                write_seq,
+                snapshot: (*snapshot).clone(),
             });
+            return;
+        }
+        let session = self.clone();
+        let writer_epoch = self.client.cloud_writer_epoch;
+        crate::host::async_rt::shared_runtime().spawn_blocking(move || {
+            session.save_snapshot_with_order(snapshot, writer_epoch, write_seq);
         });
+    }
+
+    /// 按 `(writer_epoch, write_seq)` 严格单调提交云快照缓存，由守护进程 `Runtime` 统一裁决落盘。
+    pub(crate) fn save_snapshot_with_order(
+        &self,
+        snapshot: Arc<CloudSnapshot>,
+        writer_epoch: u64,
+        write_seq: u64,
+    ) {
+        if snapshot.user_id != self.uid || !self.is_current() {
+            return;
+        }
+        let Some(rt) = self.client.runtime().cloned() else {
+            return;
+        };
+        rt.commit_cloud_snapshot(
+            &snapshot.user_id,
+            self.generation,
+            writer_epoch,
+            write_seq,
+            &snapshot,
+        );
     }
 
     fn authenticated(&self) -> AppResult<MiCloudAccountClient> {
@@ -114,6 +178,19 @@ impl CloudSession {
     }
 
     pub(crate) async fn sync(&self, previous: CloudSnapshot) -> AppResult<CloudSnapshot> {
+        if let Some(ipc) = self.client.ipc_client() {
+            return match ipc
+                .request_async(RpcRequest::CloudSync {
+                    uid: self.uid.clone(),
+                    generation: self.generation,
+                    previous,
+                })
+                .await?
+            {
+                RpcResponse::CloudSnapshot(snapshot) => Ok(snapshot),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
         self.run(|mc| async move { mc.sync_all_snapshot(16, previous).await })
             .await
     }
@@ -123,6 +200,20 @@ impl CloudSession {
         device: CloudFindDeviceView,
         command: FindCommand,
     ) -> AppResult<()> {
+        if let Some(ipc) = self.client.ipc_client() {
+            return match ipc
+                .request_async(RpcRequest::CloudSendFindCommand {
+                    uid: self.uid.clone(),
+                    generation: self.generation,
+                    device,
+                    command,
+                })
+                .await?
+            {
+                RpcResponse::Unit => Ok(()),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
         let cmd = match command {
             FindCommand::Ring => micloud::FIND_CMD_RING,
             FindCommand::StopRing => micloud::FIND_CMD_STOP_RING,
@@ -144,6 +235,19 @@ impl CloudSession {
         &self,
         device: CloudFindDeviceView,
     ) -> AppResult<CloudFindDeviceView> {
+        if let Some(ipc) = self.client.ipc_client() {
+            return match ipc
+                .request_async(RpcRequest::CloudRefreshFindDevice {
+                    uid: self.uid.clone(),
+                    generation: self.generation,
+                    device,
+                })
+                .await?
+            {
+                RpcResponse::CloudFindDevice(updated) => Ok(updated),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
         self.run(|mc| async move {
             if device.can_locate {
                 let _ = mc
@@ -168,6 +272,22 @@ impl CloudSession {
         content: String,
         folder_id: String,
     ) -> AppResult<CloudNoteView> {
+        if let Some(ipc) = self.client.ipc_client() {
+            return match ipc
+                .request_async(RpcRequest::CloudSaveNote {
+                    uid: self.uid.clone(),
+                    generation: self.generation,
+                    existing,
+                    subject,
+                    content,
+                    folder_id,
+                })
+                .await?
+            {
+                RpcResponse::CloudNote(note) => Ok(note),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
         self.run(|mc| async move {
             match existing {
                 Some(note) => {
@@ -186,6 +306,21 @@ impl CloudSession {
         title: String,
         done: bool,
     ) -> AppResult<CloudTodoView> {
+        if let Some(ipc) = self.client.ipc_client() {
+            return match ipc
+                .request_async(RpcRequest::CloudUpdateTodo {
+                    uid: self.uid.clone(),
+                    generation: self.generation,
+                    item,
+                    title,
+                    done,
+                })
+                .await?
+            {
+                RpcResponse::CloudTodo(todo) => Ok(todo),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
         self.run(|mc| async move { mc.update_todo(&item, &title, done).await })
             .await
     }
@@ -195,6 +330,20 @@ impl CloudSession {
         media: CloudMediaView,
         dir: PathBuf,
     ) -> AppResult<(PathBuf, CloudTransferTaskView)> {
+        if let Some(ipc) = self.client.ipc_client() {
+            return match ipc
+                .request_async(RpcRequest::CloudDownloadMedia {
+                    uid: self.uid.clone(),
+                    generation: self.generation,
+                    media,
+                    dir,
+                })
+                .await?
+            {
+                RpcResponse::CloudDownloadedMedia { path, task } => Ok((path, task)),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
         self.run(|mc| async move {
             let path = mc.download_media(&media, &dir).await?;
             Ok((
@@ -222,6 +371,24 @@ impl CloudSession {
         Vec<CloudAlbumView>,
         Vec<CloudMediaView>,
     )> {
+        if let Some(ipc) = self.client.ipc_client() {
+            return match ipc
+                .request_async(RpcRequest::CloudUploadMedia {
+                    uid: self.uid.clone(),
+                    generation: self.generation,
+                    paths,
+                    album_id,
+                })
+                .await?
+            {
+                RpcResponse::CloudUploadedMedia {
+                    tasks,
+                    albums,
+                    media,
+                } => Ok((tasks, albums, media)),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
         let session = self.clone();
         self.run(|mc| async move {
             let mut tasks = Vec::new();
@@ -254,9 +421,22 @@ impl CloudSession {
 
 // 简单命令统一在账号代次检查内执行，不向页面交出云客户端。
 macro_rules! cloud_commands {
-    ($($name:ident($($arg:ident),+) -> $result:ty;)+) => {
+    ($($name:ident($($arg:ident),+) -> $result:ty => ($op:ident, $resp:pat => $extract:expr);)+) => {
         impl CloudSession {
             $(pub(crate) async fn $name(&self, $($arg: String),+) -> AppResult<$result> {
+                if let Some(ipc) = self.client.ipc_client() {
+                    return match ipc
+                        .request_async(RpcRequest::CloudSimpleCommand {
+                            uid: self.uid.clone(),
+                            generation: self.generation,
+                            op: CloudSimpleOp::$op { $($arg),+ },
+                        })
+                        .await?
+                    {
+                        $resp => Ok($extract),
+                        _ => Err(AppClient::unexpected_ipc_response()),
+                    };
+                }
                 self.run(|mc| async move { mc.$name($(&$arg),+).await }).await
             })+
         }
@@ -264,16 +444,18 @@ macro_rules! cloud_commands {
 }
 
 cloud_commands! {
-    create_album(name) -> CloudAlbumView;
-    delete_album(id, tag) -> ();
-    delete_media(id, tag) -> ();
-    recover_media(id, tag) -> ();
-    purge_media(id, tag) -> ();
-    get_note_detail(id) -> CloudNoteView;
-    delete_note_or_folder(id, tag) -> ();
-    create_note_folder(name) -> CloudNoteFolderView;
-    restore_note(id) -> ();
-    purge_note_or_folder(id, tag) -> ();
-    create_todo(title) -> CloudTodoView;
-    delete_todo(id, tag) -> ();
+    create_album(name) -> CloudAlbumView => (CreateAlbum, RpcResponse::CloudAlbum(v) => v);
+    delete_album(id, tag) -> () => (DeleteAlbum, RpcResponse::Unit => ());
+    delete_media(id, tag) -> () => (DeleteMedia, RpcResponse::Unit => ());
+    recover_media(id, tag) -> () => (RecoverMedia, RpcResponse::Unit => ());
+    purge_media(id, tag) -> () => (PurgeMedia, RpcResponse::Unit => ());
+    get_note_detail(id) -> CloudNoteView => (GetNoteDetail, RpcResponse::CloudNote(v) => v);
+    get_note_image(id) -> String => (GetNoteImage, RpcResponse::Text(v) => v);
+    upload_note_image(data) -> String => (UploadNoteImage, RpcResponse::Text(v) => v);
+    delete_note_or_folder(id, tag) -> () => (DeleteNoteOrFolder, RpcResponse::Unit => ());
+    create_note_folder(name) -> CloudNoteFolderView => (CreateNoteFolder, RpcResponse::CloudNoteFolder(v) => v);
+    restore_note(id) -> () => (RestoreNote, RpcResponse::Unit => ());
+    purge_note_or_folder(id, tag) -> () => (PurgeNoteOrFolder, RpcResponse::Unit => ());
+    create_todo(title) -> CloudTodoView => (CreateTodo, RpcResponse::CloudTodo(v) => v);
+    delete_todo(id, tag) -> () => (DeleteTodo, RpcResponse::Unit => ());
 }

@@ -1,6 +1,7 @@
 //! 测试使用隔离的数据目录，不启动发现服务，不读取账号凭据。
 
 use super::AppClient;
+pub(crate) use super::remote_file::StorageInfo;
 pub(crate) use crate::continuity::netbus::options::screen_state;
 
 pub(crate) struct TestBackend {
@@ -15,11 +16,20 @@ impl TestBackend {
     }
 
     fn open(directory: std::path::PathBuf) -> Self {
-        let runtime = crate::runtime::Runtime::open(&directory).expect("打开测试运行时");
-        Self {
-            client: AppClient::new(runtime),
-            directory,
-        }
+        let runtime = crate::runtime::Runtime::open_for_test(&directory).expect("打开测试运行时");
+        let mut client = AppClient::new(runtime);
+        client.recent_app_queries = Some(Default::default());
+        Self { client, directory }
+    }
+
+    pub(crate) fn recent_app_queries(&self) -> Vec<String> {
+        self.client
+            .recent_app_queries
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .clone()
     }
 
     pub(crate) fn with_histories(persistent: bool) -> Self {
@@ -45,7 +55,7 @@ impl TestBackend {
     }
 
     pub(crate) fn insert_clip(&self, index: usize) {
-        self.client.runtime.enqueue_record(crate::host::storage::ClipboardRecord {
+        self.client.test_runtime().enqueue_record(crate::host::storage::ClipboardRecord {
             id: 0, content: format!("sample-{index:03}"), mime_type: "text/plain".into(),
             is_across_devices: index <= 10, source_device_id: Some("fixture-a".into()),
             source_device_name: Some("示例设备".into()), source_device_type: None,
@@ -55,7 +65,7 @@ impl TestBackend {
 
     pub(crate) fn set_notifications(&self, enabled: bool) {
         self.client
-            .runtime
+            .test_runtime()
             .set_notifications_enabled(enabled)
             .unwrap();
     }
@@ -69,7 +79,7 @@ impl TestBackend {
     }
 
     pub(crate) fn progress(&self, task: &str, bytes: i64) {
-        self.client.runtime.file_transfer.report_external_progress(
+        self.client.test_runtime().file_transfer.report_external_progress(
             task,
             "fixture.txt",
             bytes,
@@ -83,6 +93,22 @@ impl Drop for TestBackend {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.directory);
     }
+}
+
+#[test]
+fn file_query_after_shutdown_is_cancelled_on_first_poll() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    let backend = TestBackend::new();
+    backend.client.system().shutdown();
+    let files = backend.client.remote_file();
+    let mut request = std::pin::pin!(files.status());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        request.as_mut().poll(&mut cx),
+        Poll::Ready(Err(super::AppError::Cancelled))
+    ));
 }
 
 #[tokio::test]
@@ -99,7 +125,7 @@ async fn rust_and_v1_share_settings_validation_and_disabled_service_policy() {
         .unwrap();
     assert!(settings.pending());
     assert!(!history.pending());
-    let call = |method, params| client.runtime.dispatch_daemon_value(method, params);
+    let call = |method, params| client.test_runtime().dispatch_daemon_value(method, params);
     let snapshot = call("ui.full_snapshot", serde_json::json!({}))
         .result
         .unwrap();
@@ -185,7 +211,7 @@ async fn typed_rename_preserves_files_and_relocates_nested_mount_entries() {
     fs::create_dir_all(root.join("folder/sub")).unwrap();
     fs::write(root.join("folder/sub/old.txt"), b"fixture-original").unwrap();
     fs::write(root.join("folder/sub/busy.txt"), b"fixture-other").unwrap();
-    let service = &backend.client.runtime.plugin_host.remote_file;
+    let service = &backend.client.test_runtime().plugin_host.remote_file;
     service.bind_test_mount(id, &root);
     for dir in ["/sdcard", "/sdcard/folder", "/sdcard/folder/sub"] {
         service.list_directory(id, dir).unwrap();
@@ -216,7 +242,7 @@ async fn typed_rename_preserves_files_and_relocates_nested_mount_entries() {
     assert_eq!(hit.parent_path, "/sdcard/新版/sub");
     assert_eq!(hit.local_cache_path.as_deref().map(std::path::Path::new), Some(renamed.as_path()));
     assert_eq!(api.category(id, super::RemoteFileCategory::Archive).unwrap().len(), 1);
-    let response = backend.client.runtime.dispatch_daemon_value("remote_file.rename", serde_json::json!({
+    let response = backend.client.test_runtime().dispatch_daemon_value("remote_file.rename", serde_json::json!({
         "device_id": id, "src_path": hit.path, "dst_path": "/sdcard/新版/sub/final.zip"
     }));
     assert_eq!(response.result.unwrap()["ok"], true);
@@ -231,7 +257,7 @@ async fn typed_rename_preserves_files_and_relocates_nested_mount_entries() {
 async fn typed_rename_and_v1_report_the_same_missing_mount() {
     let backend = TestBackend::new();
     let client = &backend.client;
-    let error = client.runtime.dispatch_daemon_value("remote_file.rename", serde_json::json!({
+    let error = client.test_runtime().dispatch_daemon_value("remote_file.rename", serde_json::json!({
         "device_id": "fixture-peer", "src_path": "/sdcard/example.txt", "dst_path": "/sdcard/renamed.txt"
     })).error.unwrap();
     assert_eq!(error.code, "remote_file_rename_failed");
@@ -247,7 +273,7 @@ fn rejection_is_distinct_from_unconfirmed_completion_and_late_failure() {
     backend.progress("fixture-task", 10000);
     let transfer = backend.client.transfer();
     assert!(!transfer.task("fixture-task").unwrap().is_complete);
-    let engine = &backend.client.runtime.file_transfer;
+    let engine = &backend.client.test_runtime().file_transfer;
     engine.mark_rejected("fixture-task", 1);
     engine.mark_failed("fixture-task", "fixture-late-failure");
     let rejected = transfer.task("fixture-task").unwrap();

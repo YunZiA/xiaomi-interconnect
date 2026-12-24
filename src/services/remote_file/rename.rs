@@ -18,7 +18,6 @@ impl RemoteFileService {
         }
         let state = self.devices.read().unwrap().get(&device).cloned()
             .context("手机文件服务尚未连接")?;
-        self.ensure_disk_index_loaded(&device);
         let mount = state.local_mount_path.as_deref();
         if let Some(root) = mount {
             rename_exclusive(
@@ -42,18 +41,7 @@ impl RemoteFileService {
         }
 
         let prefix = format!("{src}/");
-        if let Some(tree) = self.indexed_files.write().unwrap().get_mut(&device) {
-            let mut keys = vec![src.clone()];
-            keys.extend(tree.range(prefix.clone()..)
-                .take_while(|(path, _)| path.starts_with(&prefix))
-                .map(|(path, _)| path.clone()));
-            for key in keys {
-                if let Some(mut entry) = tree.remove(&key) {
-                    relocate(&mut entry, &src, &dst, mount);
-                    tree.insert(entry.path.clone(), entry);
-                }
-            }
-        }
+        let _ = self.rename_indexed_entry_or_subtree(&device, &src, &dst, mount);
         if let Some(hits) = self.search_results.write().unwrap().get_mut(&device) {
             for entry in hits {
                 if entry.path == src || entry.path.starts_with(&prefix) {
@@ -61,7 +49,6 @@ impl RemoteFileService {
                 }
             }
         }
-        self.persist_index_snapshot(&device);
         Ok(())
     }
 
@@ -76,7 +63,7 @@ impl RemoteFileService {
     }
 }
 
-fn relocate(entry: &mut RemoteFileEntry, src: &str, dst: &str, mount: Option<&str>) {
+pub(super) fn relocate(entry: &mut RemoteFileEntry, src: &str, dst: &str, mount: Option<&str>) {
     let path = format!("{dst}{}", &entry.path[src.len()..]);
     if entry.id == entry.path {
         entry.id = path.clone();
@@ -138,7 +125,20 @@ fn rename_exclusive(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+fn rename_exclusive(from: &Path, to: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: 两个以 NUL 结尾的路径在系统调用返回前均保持有效，`RENAME_EXCL` 保证原子拒绝覆盖已有目标。
+    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn rename_exclusive(_: &Path, _: &Path) -> Result<()> {
     bail!("当前平台不支持无覆盖重命名")
 }

@@ -106,6 +106,14 @@ impl RemoteFileService {
                 .stderr(Stdio::null())
                 .spawn();
         }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("open")
+                .arg(&mount_target)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
         Ok(mount_target)
     }
 
@@ -234,11 +242,212 @@ impl RemoteFileService {
             }
             bail!("net use failed")
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(target_os = "macos")]
+        {
+            Self::try_mount_smb_macos(peer_ip, samba)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         {
             let _ = (peer_ip, samba);
             bail!("unsupported OS")
         }
+    }
+
+    /// 构造供 macOS NetFS 使用的不含凭据的 `smb://peer_ip[:port]/share` URL。
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn macos_smb_mount_url(peer_ip: &str, samba: &RemoteSambaUserInfo) -> String {
+        let host = peer_ip.trim();
+        let formatted_host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        let port = samba.effective_port();
+        let share = samba
+            .effective_share_name()
+            .split('/')
+            .filter(|seg| !seg.is_empty())
+            .map(|seg| urlencoding::encode(seg).into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        let share = if share.is_empty() {
+            "sdcard".to_string()
+        } else {
+            share
+        };
+        if port == 445 {
+            format!("smb://{formatted_host}/{share}")
+        } else {
+            format!("smb://{formatted_host}:{port}/{share}")
+        }
+    }
+
+    /// 为指定设备/端口/共享生成用户缓存目录下的独立挂载点路径。
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn macos_smb_mount_root(
+        cache_base: &Path,
+        peer_ip: &str,
+        samba: &RemoteSambaUserInfo,
+    ) -> PathBuf {
+        let sanitize = |raw: &str| -> String {
+            raw.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect()
+        };
+        let host = sanitize(peer_ip.trim());
+        let share = sanitize(samba.effective_share_name());
+        let port = samba.effective_port();
+        cache_base.join(format!("{host}_{port}_{share}"))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_smb_cache_base() -> PathBuf {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|home| home.join("Library/Caches/XiaomiInterconnect/smb_mounts"))
+            .unwrap_or_else(|| PathBuf::from("/tmp/XiaomiInterconnect/smb_mounts"))
+    }
+
+    /// 判断 `mount_point` 是否已处于独立文件系统挂载状态（与父目录所在设备号 `st_dev` 不同）。
+    #[cfg(target_os = "macos")]
+    fn macos_is_mounted(mount_point: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        let Some(parent) = mount_point.parent() else {
+            return false;
+        };
+        let (Ok(mount_meta), Ok(parent_meta)) =
+            (std::fs::metadata(mount_point), std::fs::metadata(parent))
+        else {
+            return false;
+        };
+        mount_meta.dev() != parent_meta.dev()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn try_mount_smb_macos(peer_ip: &str, samba: &RemoteSambaUserInfo) -> Result<String> {
+        use core_foundation::array::CFArray;
+        use core_foundation::base::{CFType, TCFType};
+        use core_foundation::boolean::CFBoolean;
+        use core_foundation::dictionary::CFMutableDictionary;
+        use core_foundation::string::CFString;
+        use core_foundation::url::CFURL;
+        use core_foundation_sys::array::CFArrayRef;
+        use core_foundation_sys::dictionary::CFMutableDictionaryRef;
+        use core_foundation_sys::string::CFStringRef;
+        use core_foundation_sys::url::{CFURLCreateWithString, CFURLRef};
+        use std::ptr;
+
+        #[link(name = "NetFS", kind = "framework")]
+        extern "C" {
+            fn NetFSMountURLSync(
+                url: CFURLRef,
+                mountpath: CFURLRef,
+                user: CFStringRef,
+                passwd: CFStringRef,
+                open_options: CFMutableDictionaryRef,
+                mount_options: CFMutableDictionaryRef,
+                mountpoints: *mut CFArrayRef,
+            ) -> i32;
+        }
+
+        let cache_base = Self::macos_smb_cache_base();
+        std::fs::create_dir_all(&cache_base)?;
+        let mount_point = Self::macos_smb_mount_root(&cache_base, peer_ip, samba);
+
+        // 优先复用健康的已有挂载；若为失效陈旧挂载则先强制卸载再重建。
+        if mount_point.exists() && Self::macos_is_mounted(&mount_point) {
+            if std::fs::read_dir(&mount_point).is_ok() {
+                return Ok(mount_point.to_string_lossy().to_string());
+            }
+            let _ = Command::new("diskutil")
+                .args(["unmount", "force"])
+                .arg(&mount_point)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        std::fs::create_dir_all(&mount_point)?;
+
+        let url_str = Self::macos_smb_mount_url(peer_ip, samba);
+        let cf_url_str = CFString::new(&url_str);
+        // SAFETY: `CFURLCreateWithString` 遵循 Create Rule，返回非空后由 `CFURL` 托管释放。
+        let raw_url = unsafe {
+            CFURLCreateWithString(
+                ptr::null(),
+                cf_url_str.as_concrete_TypeRef(),
+                ptr::null(),
+            )
+        };
+        if raw_url.is_null() {
+            bail!("无法构造有效的 macOS SMB 挂载地址");
+        }
+        let cf_url = unsafe { CFURL::wrap_under_create_rule(raw_url) };
+        let cf_mount_url = CFURL::from_path(&mount_point, true)
+            .ok_or_else(|| anyhow!("无法构造 macOS SMB 本地挂载点 URL"))?;
+
+        // 凭据通过 CFStringRef 传入 NetFS，绝不经由命令行参数暴露。
+        let cf_user = CFString::new(&samba.user_name);
+        let cf_passwd = CFString::new(&samba.password);
+
+        // `kNAUIOptionKey = "UIOption"` -> `kNAUIOptionNoUI = "NoUI"`：禁止后台挂载弹出认证对话框。
+        let mut open_options: CFMutableDictionary<CFString, CFType> = CFMutableDictionary::new();
+        open_options.set(
+            CFString::from_static_string("UIOption"),
+            CFString::from_static_string("NoUI").as_CFType(),
+        );
+        // `kNetFSMountAtMountDirKey = "MountAtMountDir"` -> true：直接挂载到指定目录而非其子目录。
+        let mut mount_options: CFMutableDictionary<CFString, CFType> = CFMutableDictionary::new();
+        mount_options.set(
+            CFString::from_static_string("MountAtMountDir"),
+            CFBoolean::true_value().as_CFType(),
+        );
+
+        let mut mountpoints_raw: CFArrayRef = ptr::null();
+        // SAFETY: 所有 CF 对象在调用期间保持有效，`mountpoints_raw` 为输出指针。
+        let status = unsafe {
+            NetFSMountURLSync(
+                cf_url.as_concrete_TypeRef(),
+                cf_mount_url.as_concrete_TypeRef(),
+                cf_user.as_concrete_TypeRef(),
+                cf_passwd.as_concrete_TypeRef(),
+                open_options.as_concrete_TypeRef(),
+                mount_options.as_concrete_TypeRef(),
+                &mut mountpoints_raw,
+            )
+        };
+
+        let resolved_mount = if !mountpoints_raw.is_null() {
+            // SAFETY: `NetFSMountURLSync` 成功时按 Create Rule 返回挂载路径数组。
+            let arr: CFArray<CFString> = unsafe { CFArray::wrap_under_create_rule(mountpoints_raw) };
+            arr.get(0)
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| mount_point.to_string_lossy().to_string())
+        } else {
+            mount_point.to_string_lossy().to_string()
+        };
+
+        if status != 0 {
+            let safe_msg = Self::redact_mount_secret(
+                &format!("macOS SMB 挂载失败 (NetFS status={status})"),
+                &samba.password,
+            );
+            bail!("{safe_msg}");
+        }
+
+        if std::fs::read_dir(&resolved_mount).is_err() {
+            bail!("macOS SMB 挂载已返回成功，但挂载目录暂不可读");
+        }
+        Ok(resolved_mount)
     }
 
     /// GVFS 中可能同时存在多个 NAS/手机共享，必须匹配完整挂载身份。
@@ -424,5 +633,55 @@ impl RemoteFileService {
             });
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod macos_smb_tests {
+    use super::*;
+
+    #[test]
+    fn macos_smb_mount_url_supports_custom_ports_and_never_embeds_credentials() {
+        let mut samba = RemoteSambaUserInfo {
+            user_name: "demo_user".into(),
+            password: "super_secret_password".into(),
+            port: 4445,
+            samba_root: Some("/sdcard/".into()),
+            ..Default::default()
+        };
+        let url = RemoteFileService::macos_smb_mount_url("192.0.2.10", &samba);
+        assert_eq!(url, "smb://192.0.2.10:4445/sdcard");
+        assert!(!url.contains("demo_user"));
+        assert!(!url.contains("super_secret_password"));
+
+        samba.port = 445;
+        assert_eq!(
+            RemoteFileService::macos_smb_mount_url("192.0.2.10", &samba),
+            "smb://192.0.2.10/sdcard"
+        );
+
+        samba.port = 1445;
+        assert_eq!(
+            RemoteFileService::macos_smb_mount_url("2001:db8::1", &samba),
+            "smb://[2001:db8::1]:1445/sdcard"
+        );
+    }
+
+    #[test]
+    fn macos_smb_mount_root_builds_isolated_sanitized_directory() {
+        let samba = RemoteSambaUserInfo {
+            port: 4445,
+            samba_root: Some("/sdcard/sub share".into()),
+            ..Default::default()
+        };
+        let root = RemoteFileService::macos_smb_mount_root(
+            Path::new("/example/caches/smb_mounts"),
+            "192.0.2.10",
+            &samba,
+        );
+        assert_eq!(
+            root,
+            PathBuf::from("/example/caches/smb_mounts/192.0.2.10_4445_sdcard_sub_share")
+        );
     }
 }

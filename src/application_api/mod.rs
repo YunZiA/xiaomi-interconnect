@@ -32,7 +32,7 @@ pub(crate) use crate::services::file_transfer::confirmation::{ConfirmationReply,
 pub(crate) type ReceivePromptHandler = std::sync::Arc<dyn Fn(ReceivePrompt) + Send + Sync>;
 
 /// 视图只表达导航意图，不依赖投屏协议编号。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MirrorNavigation {
     Back,
     Home,
@@ -54,10 +54,20 @@ pub fn parent_remote_path(path: &str) -> String {
     crate::services::remote_file::RemoteFileService::parent_remote_path(path)
 }
 
-pub(crate) use self::account::{LoginAction, LoginOutcome, LoginSession, VerifyChannel};
+pub(crate) use self::account::{
+    LoginAction, LoginOutcome, LoginSession, QrCodeChallenge, QrImageFormat, QrLoginSession,
+    QrWaitOutcome, VerifyChannel,
+};
+#[cfg(test)]
+pub(crate) use self::account::{QrLoginTestDriver, QrTestWaitDecision};
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use self::account::QrTestCredential;
 pub(crate) use self::client::{AppClient, SystemApi, TransferApi};
 pub(crate) use self::cloud::{CloudSession, FindCommand};
 pub(crate) use self::error::{AppError, AppResult};
+#[allow(unused_imports)]
+pub(crate) use self::error::LoginError;
 pub use self::models::*;
 pub(crate) use self::settings::RETENTION_OPTIONS;
 pub(crate) use self::state::{HistoryQuery, HistoryRead, HISTORY_PAGE_SIZE};

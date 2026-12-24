@@ -29,26 +29,29 @@ actions!(
 );
 
 pub fn bind_workspace_keys(cx: &mut App) {
+    fn bind<A: gpui::Action>(keystrokes: &str, action: A, cx: &App) -> KeyBinding {
+        crate::gpui_app::platform_key_binding(keystrokes, action, None, cx)
+    }
     cx.bind_keys([
-        KeyBinding::new("ctrl-f", FocusSearch, None),
-        KeyBinding::new("ctrl-r", RefreshState, None),
+        bind("secondary-f", FocusSearch, cx),
+        bind("secondary-r", RefreshState, cx),
         KeyBinding::new("escape", CancelOrBack, None),
-        KeyBinding::new("ctrl-s", SaveNote, None),
-        KeyBinding::new("ctrl-w", HideWindow, None),
+        bind("secondary-s", SaveNote, cx),
+        bind("secondary-w", HideWindow, cx),
         KeyBinding::new("left", LightboxPrev, Some("GalleryLightbox")),
         KeyBinding::new("right", LightboxNext, Some("GalleryLightbox")),
-        KeyBinding::new("ctrl-1", SwitchNav1, None),
-        KeyBinding::new("ctrl-2", SwitchNav2, None),
-        KeyBinding::new("ctrl-3", SwitchNav3, None),
-        KeyBinding::new("ctrl-4", SwitchNav4, None),
-        KeyBinding::new("ctrl-5", SwitchNav5, None),
-        KeyBinding::new("ctrl-6", SwitchNav6, None),
-        KeyBinding::new("ctrl-7", SwitchNav7, None),
-        KeyBinding::new("ctrl-8", SwitchNav8, None),
-        KeyBinding::new("ctrl-9", SwitchNav9, None),
-        KeyBinding::new("ctrl-,", SwitchSettings, None),
-        KeyBinding::new("ctrl-shift-d", SwitchDiagnostics, None),
-        KeyBinding::new("ctrl-q", QuitWindow, None),
+        bind("secondary-1", SwitchNav1, cx),
+        bind("secondary-2", SwitchNav2, cx),
+        bind("secondary-3", SwitchNav3, cx),
+        bind("secondary-4", SwitchNav4, cx),
+        bind("secondary-5", SwitchNav5, cx),
+        bind("secondary-6", SwitchNav6, cx),
+        bind("secondary-7", SwitchNav7, cx),
+        bind("secondary-8", SwitchNav8, cx),
+        bind("secondary-9", SwitchNav9, cx),
+        bind("secondary-,", SwitchSettings, cx),
+        bind("secondary-shift-d", SwitchDiagnostics, cx),
+        bind("secondary-q", QuitWindow, cx),
     ]);
 }
 
@@ -97,8 +100,9 @@ impl InterconnectWorkspace {
         &mut self,
         _: &HideWindow,
         window: &mut Window,
-        _: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
+        self.on_window_hidden(cx);
         crate::gpui_app::hide_active_workspace_window(window);
     }
 
@@ -152,6 +156,7 @@ impl InterconnectWorkspace {
                     self.close_control_modal(cx);
                 }
             }
+            EscapeLayer::DeviceInfo => self.close_device_info(cx),
             EscapeLayer::Page => {
                 let active = self.route.page();
                 if page_update!(self, active, cx, clear_confirmation) {
@@ -305,6 +310,11 @@ impl InterconnectWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.on_window_hidden(cx);
+        if crate::gpui_app::should_shutdown_daemon_on_ui_quit(crate::gpui_app::is_dev_attach_mode())
+        {
+            self.client.system().shutdown();
+        }
         window.remove_window();
         cx.quit();
     }

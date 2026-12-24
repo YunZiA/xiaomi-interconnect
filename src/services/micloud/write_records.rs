@@ -81,7 +81,7 @@ pub(super) fn build_note_update(
     let fields = entry.as_object_mut().context("云笔记详情不是对象")?;
     fields.insert("subject".into(), json!(subject));
     fields.insert("content".into(), json!(content));
-    fields.insert("snippet".into(), json!(content.chars().take(200).collect::<String>()));
+    fields.insert("snippet".into(), json!(crate::note_document::snippet(content)));
     fields.insert("folderId".into(), json!(folder_id.parse::<i64>().context("无效的云笔记文件夹")?));
     fields.insert("modifyDate".into(), json!(now));
     fields.insert("extraInfo".into(), json!(extra.to_string()));
@@ -159,6 +159,12 @@ mod tests {
         let extra: Value = serde_json::from_str(updated["extraInfo"].as_str().unwrap()).unwrap();
         assert_eq!(extra["custom"], true);
         assert_eq!(extra["title"], "新标题");
+        let rich = r#"<text indent="1"><b>新正文</b> &amp; 备注</text>"#;
+        let updated = build_note_update(&note, "新标题", rich, "0", 101).unwrap();
+        assert_eq!(updated["content"], rich);
+        assert_eq!(updated["snippet"], "新正文 & 备注");
+        assert_eq!(updated["setting"], original["setting"]);
+        assert_eq!(note.full_entry.as_ref(), Some(&original));
     }
 
     #[test]

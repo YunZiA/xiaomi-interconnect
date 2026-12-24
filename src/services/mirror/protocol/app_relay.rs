@@ -42,6 +42,34 @@ pub struct ProtoRequestAppScreen {
     pub screen_density_pad: u32,
 }
 
+impl ProtoRequestAppScreen {
+    /// 构造桌面点击手机「最近应用」后向 `com.xiaomi.mirror:cast` 发送的应用建屏请求（`msg_type = 62`）。
+    ///
+    /// 对齐已实机验证的应用流转建屏参数：`window_type = 2`（`WINDOW`）、`orientation = 1`（`VERTICAL`）、
+    /// `request_type = 0`（`OPEN`），宽高密度及 `screen_id` 为 0 由手机按应用原生竖屏比例分配
+    /// （真正横屏应用/游戏仍可由手机通过 `SIZE_CHANGED` 自主切换横屏）；
+    /// 对端 `cast` 能力位支持 `screen_from` 时携带 `RECENT_TASK_LIST_QUICK_START (19)`，否则为 0。
+    pub fn open_recent_app(package_name: &str, support_screen_from: bool) -> Self {
+        Self {
+            window_type: 2,
+            orientation: 1,
+            request_type: 0,
+            package_name: package_name.to_string(),
+            screen_width: 0,
+            screen_height: 0,
+            screen_id: 0,
+            screen_density: 0,
+            screen_from: if support_screen_from {
+                create_screen_reason::RECENT_TASK_LIST_QUICK_START as u32
+            } else {
+                create_screen_reason::NONE as u32
+            },
+            activity_mode: 0,
+            screen_density_pad: 0,
+        }
+    }
+}
+
 /// 同一屏幕换端口保留身份，旧租约或旧会话不能操作新窗口。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MirrorScreenKey {
@@ -73,6 +101,7 @@ pub(super) struct RelayBook {
     pub(super) explicit_windows: bool,
     pub(super) window_auth: Option<media_auth::SignaledMediaAuth>,
     pending: HashMap<u64, PendingRelay>,
+    pending_app_windows: Vec<PendingAppWindow>,
     completed: VecDeque<u64>,
 }
 
@@ -90,6 +119,13 @@ struct PendingRelay {
     source: i32,
 }
 
+#[derive(Debug, Clone)]
+struct PendingAppWindow {
+    started: Instant,
+    package_name: String,
+    source: i32,
+}
+
 impl RelayBook {
     fn begin(&mut self, id: u64, source: i32, now: Instant) {
         self.pending.insert(
@@ -102,11 +138,94 @@ impl RelayBook {
         );
     }
 
-    pub(super) fn waiting(&self) -> bool {
+    pub(super) fn has_pending_prepare(&self) -> bool {
         !self.pending.is_empty()
     }
+
+    pub(super) fn waiting(&self) -> bool {
+        !self.pending.is_empty() || !self.pending_app_windows.is_empty()
+    }
+
     pub(super) fn unique(&self) -> bool {
         self.pending.len() == 1
+    }
+
+    pub(super) fn record_app_window(&mut self, package_name: &str, source: i32, now: Instant) {
+        let trimmed = package_name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(existing) = self
+            .pending_app_windows
+            .iter_mut()
+            .find(|item| item.package_name.eq_ignore_ascii_case(trimmed))
+        {
+            existing.started = now;
+            existing.source = source;
+            return;
+        }
+        if self.pending_app_windows.len() >= 16 {
+            self.pending_app_windows.remove(0);
+        }
+        self.pending_app_windows.push(PendingAppWindow {
+            started: now,
+            package_name: trimmed.to_owned(),
+            source,
+        });
+    }
+
+    pub(super) fn cancel_app_window(&mut self, package_name: &str) -> bool {
+        let trimmed = package_name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let before = self.pending_app_windows.len();
+        self.pending_app_windows
+            .retain(|item| !item.package_name.eq_ignore_ascii_case(trimmed));
+        self.pending_app_windows.len() != before
+    }
+
+    fn find_pending_app_window_index(&self, source: i32, app_id: &str) -> Option<usize> {
+        if !self.explicit_windows {
+            return None;
+        }
+        let trimmed = app_id.trim();
+        if !trimmed.is_empty() {
+            return self.pending_app_windows.iter().position(|item| {
+                item.started.elapsed() < Duration::from_secs(25)
+                    && item.package_name.eq_ignore_ascii_case(trimmed)
+            });
+        }
+        if self.pending_app_windows.len() == 1 {
+            let item = &self.pending_app_windows[0];
+            if item.started.elapsed() < Duration::from_secs(25)
+                && (source == item.source
+                    || matches!(
+                        source,
+                        create_screen_reason::NONE
+                            | create_screen_reason::OUTBOUND_APP
+                            | create_screen_reason::RECENT_TASK_LIST_QUICK_START
+                            | create_screen_reason::SUBSCREEN_APP
+                            | create_screen_reason::RELAY_APP
+                    ))
+            {
+                return Some(0);
+            }
+        }
+        None
+    }
+
+    pub(super) fn matches_pending_app_window(&self, source: i32, app_id: &str) -> bool {
+        self.find_pending_app_window_index(source, app_id).is_some()
+    }
+
+    pub(super) fn consume_pending_app_window(&mut self, source: i32, app_id: &str) -> bool {
+        if let Some(idx) = self.find_pending_app_window_index(source, app_id) {
+            self.pending_app_windows.remove(idx);
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn awaiting_app_window(&self) -> bool {
@@ -130,7 +249,19 @@ impl RelayBook {
             }
             keep
         });
-        count != self.pending.len()
+        let app_count = self.pending_app_windows.len();
+        self.pending_app_windows.retain(|request| {
+            let keep = now.duration_since(request.started) < Duration::from_secs(25);
+            if !keep {
+                tracing::warn!(
+                    package_name = %request.package_name,
+                    source = request.source,
+                    "桌面主动打开手机应用等待建屏超时"
+                );
+            }
+            keep
+        });
+        count != self.pending.len() || app_count != self.pending_app_windows.len()
     }
 
     /// 手机可以另分配显示会话。只有明确的发送应用来源且候选唯一时，才允许跨编号关联。
@@ -224,7 +355,7 @@ impl MirrorCastChannelService {
         if duplicate || !accepted {
             return frames;
         }
-        if entry.relays.waiting()
+        if entry.relays.has_pending_prepare()
             || matches!(entry.pending_channel_auth, PendingChannelAuth::Pending(_))
         {
             entry.discard_unassigned_auth();
@@ -303,11 +434,29 @@ impl MirrorCastChannelService {
             bytes,
         );
         if bytes.first() == Some(&msg_type::REQUEST_APP_SCREEN) {
+            let decoded = MirrorCastMessage::decode(bytes).ok();
             let mut sessions = self.sessions.write().unwrap();
-            if let Some(entry) = sessions
+            let Some(entry) = sessions
                 .get_mut(peer)
-                .filter(|s| s.signaling_lease_key() == Some(lease) && s.relays.unique())
-            {
+                .filter(|s| s.signaling_lease_key() == Some(lease))
+            else {
+                return;
+            };
+            if let Some(MirrorCastMessage::RequestAppScreen(req)) = decoded {
+                if !req.package_name.trim().is_empty() && req.request_type == 0 {
+                    if submitted {
+                        entry.relays.record_app_window(
+                            &req.package_name,
+                            req.screen_from as i32,
+                            Instant::now(),
+                        );
+                    } else {
+                        entry.relays.cancel_app_window(&req.package_name);
+                    }
+                    return;
+                }
+            }
+            if entry.relays.unique() {
                 if submitted {
                     if let Some(request) = entry.relays.pending.values_mut().next() {
                         request.phase = Negotiation::CreatingScreen;
@@ -545,10 +694,33 @@ mod tests {
     #[test]
     fn recent_app_keeps_its_distinct_action() {
         let svc = MirrorCastChannelService::new("FIXTURE_PC", "测试电脑");
-        let frame = svc.queue_open_recent_app(44, "example.fixture");
-        assert!(
-            matches!(MirrorCastMessage::decode(&frame).unwrap(),MirrorCastMessage::ScreenAction(a)
-            if a.action==screen_action::OPEN_OUTBOUND_APP && a.open_mirror_screen_from==create_screen_reason::OUTBOUND_APP && a.app_id=="example.fixture")
-        );
+        let with_from = svc.queue_open_recent_app("example.fixture", true);
+        assert!(matches!(
+            MirrorCastMessage::decode(&with_from).unwrap(),
+            MirrorCastMessage::RequestAppScreen(req)
+                if req.window_type == 2
+                    && req.orientation == 1
+                    && req.request_type == 0
+                    && req.package_name == "example.fixture"
+                    && req.screen_width == 0
+                    && req.screen_height == 0
+                    && req.screen_density == 0
+                    && req.screen_id == 0
+                    && req.screen_from == create_screen_reason::RECENT_TASK_LIST_QUICK_START as u32
+        ));
+        let without_from = svc.encode_open_recent_app("example.fixture", false);
+        assert!(matches!(
+            MirrorCastMessage::decode(&without_from).unwrap(),
+            MirrorCastMessage::RequestAppScreen(req)
+                if req.window_type == 2
+                    && req.orientation == 1
+                    && req.request_type == 0
+                    && req.package_name == "example.fixture"
+                    && req.screen_width == 0
+                    && req.screen_height == 0
+                    && req.screen_density == 0
+                    && req.screen_id == 0
+                    && req.screen_from == create_screen_reason::NONE as u32
+        ));
     }
 }

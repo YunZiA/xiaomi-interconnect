@@ -2,7 +2,9 @@
 
 use super::media::{DecodedYuvFrame, MirrorVideoDecoder};
 use super::rtp_receiver::VideoCodec;
+use super::window_ipc::{HostControl, HostMessage, MIRROR_TOKEN_ENV, WindowEvent, connect_mirror_window};
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -11,10 +13,16 @@ mod geometry;
 mod input;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 mod mailbox;
 mod renderer;
 mod session_control;
-pub(crate) use session_control::{resolve_mirror_device_title, MirrorSessionContext};
+pub(crate) use session_control::{
+    MirrorSessionContext, MirrorWindowBackend, MirrorWindowControl, RemoteDisplayState,
+    RemoteMirrorBridge, dispatch_remote_window_event, request_idr_keyframe_for,
+    resolve_mirror_device_title, snapshot_display_state,
+};
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
@@ -23,13 +31,29 @@ use self::windows::run_platform_wgpu_window;
 use input::MirrorInputHandler;
 #[cfg(target_os = "linux")]
 use linux::run_platform_wgpu_window;
+#[cfg(target_os = "macos")]
+use macos::run_platform_wgpu_window;
 use mailbox::LatestFrameMailbox;
 
 /// 当投屏子窗口关闭时立即终止对应设备的 RTSP 接收线程、下发 `DESTROY_SCREEN` 并清理会话状态。
-pub(crate) fn notify_mirror_window_closed(context: &MirrorSessionContext, source_ip: &str, stop: &Arc<AtomicBool>) {
+pub(crate) fn notify_mirror_window_closed(
+    context: &MirrorSessionContext,
+    source_ip: &str,
+    stop: &Arc<AtomicBool>,
+) {
+    let backend = MirrorWindowBackend::InProcess(Arc::new(context.clone()));
+    notify_mirror_window_closed_backend(&backend, source_ip, stop);
+}
+
+/// 窗口后端统一关闭通知：进程内模式回收宿主登记与会话，子进程模式回传 `WindowEvent::Closed`。
+pub(crate) fn notify_mirror_window_closed_backend(
+    backend: &MirrorWindowBackend,
+    source_ip: &str,
+    stop: &Arc<AtomicBool>,
+) {
     let trimmed = source_ip.trim();
-    context.unregister_window(trimmed, stop);
-    session_control::close_session(context, trimmed, stop);
+    backend.unregister_window(trimmed, stop);
+    session_control::close_session(backend, trimmed, stop);
 }
 
 pub struct MirrorWgpuWindowHandle {
@@ -63,7 +87,7 @@ impl MirrorWgpuWindowHandle {
         let alive_win = alive.clone();
         let stop_win = stop_flag.clone();
         let mailbox_win = mailbox.clone();
-        let context_win = context.clone();
+        let backend_win = MirrorWindowBackend::from(context.clone());
 
         let win_thread = std::thread::Builder::new()
             .name(format!("mirror-wgpu-{}", source_ip))
@@ -75,7 +99,7 @@ impl MirrorWgpuWindowHandle {
                     alive_win,
                     stop_win,
                     ready_tx,
-                    context_win,
+                    backend_win,
                 );
             })
             .ok()?;
@@ -96,7 +120,7 @@ impl MirrorWgpuWindowHandle {
         let alive_dec = alive.clone();
         let mailbox_dec = mailbox.clone();
         let source_ip_dec = source_ip_owned.clone();
-        let context_dec = context.clone();
+        let backend_dec = MirrorWindowBackend::from(context.clone());
         let dec_thread = std::thread::Builder::new()
             .name(format!("mirror-dec-{}", source_ip))
             .spawn(move || {
@@ -129,7 +153,7 @@ impl MirrorWgpuWindowHandle {
                         decoded_frames.clear();
                         if !decoder.decode_annex_b_opts(&au, emit_yuv, &mut decoded_frames) {
                             need_keyframe = true;
-                            session_control::request_idr_keyframe_for(&context_dec, &source_ip_dec);
+                            session_control::request_idr_keyframe_for(&backend_dec, &source_ip_dec);
                             continue;
                         }
                         if let Some(latest) = decoded_frames.pop() {
@@ -173,7 +197,8 @@ impl MirrorWgpuWindowHandle {
             self.first_frame_sent = true;
             self.awaiting_keyframe = false;
         } else if !self.first_frame_sent || self.awaiting_keyframe {
-            session_control::request_idr_keyframe_for(&self.context, &self.source_ip);
+            let backend = MirrorWindowBackend::from(self.context.clone());
+            session_control::request_idr_keyframe_for(&backend, &self.source_ip);
             return true;
         }
 
@@ -186,7 +211,8 @@ impl MirrorWgpuWindowHandle {
             // 超过约 100ms（6 帧）未解码 P 帧积压时立即削峰并请求新 IDR，防止网络抖动演化为持续高延迟。
             guard.0.clear();
             self.awaiting_keyframe = true;
-            session_control::request_idr_keyframe_for(&self.context, &self.source_ip);
+            let backend = MirrorWindowBackend::from(self.context.clone());
+            session_control::request_idr_keyframe_for(&backend, &self.source_ip);
             return true;
         }
         guard.0.push_back((annex_b.to_vec(), is_keyframe));
@@ -217,7 +243,7 @@ impl Drop for MirrorWgpuWindowHandle {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 fn run_platform_wgpu_window(
     _source_ip: String,
     _title: String,
@@ -225,14 +251,309 @@ fn run_platform_wgpu_window(
     _alive: Arc<AtomicBool>,
     _stop_flag: Arc<AtomicBool>,
     ready_tx: std::sync::mpsc::SyncSender<bool>,
-    _context: Arc<MirrorSessionContext>,
+    _context: MirrorWindowBackend,
 ) {
     let _ = ready_tx.send(false);
 }
 
+/// 顺序向宿主回传窗口事件；写出终结事件（`Closed` / `Failed`）后立即退出并释放写端，
+/// 防止 `bridge` 或读线程仍持有 `event_tx` 克隆导致 `writer_thread.join()` 阻塞。
+fn run_window_event_writer_loop(
+    event_rx: std::sync::mpsc::Receiver<WindowEvent>,
+    mut ipc_writer: super::window_ipc::MirrorIpcWriter,
+) {
+    for event in event_rx {
+        let is_terminal = matches!(event, WindowEvent::Closed | WindowEvent::Failed { .. });
+        if ipc_writer.write_window_event(&event).is_err() || is_terminal {
+            break;
+        }
+    }
+    drop(ipc_writer);
+}
+
+/// 独立 `--mirror-window` 子进程入口：在独立进程中承载硬件解码与 wgpu 渲染，退出时彻底释放 GPU 驱动内存。
+pub fn run_mirror_window_process(endpoint: &str, data_dir: &Path) {
+    crate::host::logging::init_logging(data_dir, "mirror.log");
+
+    let Ok(token) = std::env::var(MIRROR_TOKEN_ENV) else {
+        tracing::error!("--mirror-window 缺少环境变量 {MIRROR_TOKEN_ENV}");
+        return;
+    };
+
+    let (mut ipc_reader, mut ipc_writer) = match connect_mirror_window(endpoint, &token) {
+        Ok(pair) => pair,
+        Err(err) => {
+            tracing::error!(%err, endpoint, "投屏子进程连接宿主通道失败");
+            return;
+        }
+    };
+
+    let _ = ipc_reader.set_read_timeout(Some(Duration::from_secs(5)));
+    let init = match ipc_reader.read_host_message() {
+        Ok(Some(HostMessage::Control(HostControl::Init {
+            title,
+            source_ip,
+            codec,
+            initial_aspect,
+            audio_enabled,
+            corner_radii_cfg,
+            is_subscreen,
+        }))) => (
+            title,
+            source_ip,
+            VideoCodec::from(codec),
+            initial_aspect,
+            audio_enabled,
+            corner_radii_cfg,
+            is_subscreen,
+        ),
+        Ok(other) => {
+            tracing::error!(?other, "投屏子进程未收到合法 HostControl::Init");
+            return;
+        }
+        Err(err) => {
+            tracing::error!(%err, "投屏子进程读取 HostControl::Init 失败");
+            return;
+        }
+    };
+    let _ = ipc_reader.set_read_timeout(None);
+
+    let (title, source_ip, codec, initial_aspect, audio_enabled, corner_radii_cfg, is_subscreen) =
+        init;
+    let Some(mut decoder) = MirrorVideoDecoder::new(codec) else {
+        let _ = ipc_writer.write_window_event(&WindowEvent::Failed {
+            reason: format!("初始化视频解码器失败: {codec:?}"),
+        });
+        return;
+    };
+
+    let (event_tx, event_rx) = std::sync::mpsc::channel::<WindowEvent>();
+    let bridge = RemoteMirrorBridge::new(
+        RemoteDisplayState {
+            aspect: initial_aspect,
+            audio_enabled,
+            corner_radii_cfg,
+            is_subscreen,
+        },
+        event_tx.clone(),
+    );
+    let backend = MirrorWindowBackend::Remote(Arc::clone(&bridge));
+    let mailbox = Arc::new(LatestFrameMailbox::default());
+    let alive = Arc::new(AtomicBool::new(true));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    // IPC 写线程：将反控与生命周期事件顺序回传宿主。
+    let writer_thread = std::thread::Builder::new()
+        .name("mirror-win-ipc-tx".into())
+        .spawn(move || {
+            run_window_event_writer_loop(event_rx, ipc_writer);
+        })
+        .ok();
+
+    // IPC 读 + 视频解码线程：接收二进制视频帧并写入 LatestFrameMailbox，同时同步显示状态与停机信号。
+    let reader_mailbox = Arc::clone(&mailbox);
+    let reader_alive = Arc::clone(&alive);
+    let reader_stop = Arc::clone(&stop_flag);
+    let reader_bridge = Arc::clone(&bridge);
+    let reader_event_tx = event_tx.clone();
+    let _reader_thread = std::thread::Builder::new()
+        .name("mirror-win-ipc-rx".into())
+        .spawn(move || {
+            let mut decoded_frames = Vec::with_capacity(4);
+            let mut need_keyframe = true;
+            loop {
+                match ipc_reader.read_host_message() {
+                    Ok(Some(HostMessage::VideoFrame { is_keyframe, data })) => {
+                        if is_keyframe {
+                            need_keyframe = false;
+                        } else if need_keyframe {
+                            continue;
+                        }
+                        decoded_frames.clear();
+                        if !decoder.decode_annex_b_opts(&data, true, &mut decoded_frames) {
+                            need_keyframe = true;
+                            let _ = reader_event_tx.send(WindowEvent::RequestIdr);
+                            continue;
+                        }
+                        if let Some(latest) = decoded_frames.pop() {
+                            reader_mailbox.publish(latest);
+                        }
+                    }
+                    Ok(Some(HostMessage::Control(HostControl::DisplayState {
+                        aspect,
+                        audio_enabled,
+                        corner_radii_cfg,
+                        is_subscreen,
+                    }))) => {
+                        reader_bridge.update_display_state(
+                            aspect,
+                            audio_enabled,
+                            corner_radii_cfg,
+                            is_subscreen,
+                        );
+                        reader_mailbox.notify_waiters();
+                    }
+                    Ok(Some(HostMessage::Control(HostControl::Stop))) | Ok(None) | Err(_) => {
+                        reader_stop.store(true, Ordering::Release);
+                        reader_alive.store(false, Ordering::Release);
+                        reader_mailbox.notify_waiters();
+                        break;
+                    }
+                    Ok(Some(HostMessage::Control(HostControl::Init { .. }))) => {}
+                }
+            }
+        });
+
+    run_subprocess_platform_window(
+        source_ip,
+        title,
+        mailbox,
+        Arc::clone(&alive),
+        Arc::clone(&stop_flag),
+        backend,
+        event_tx.clone(),
+    );
+
+    alive.store(false, Ordering::Release);
+    stop_flag.store(true, Ordering::Release);
+    let _ = event_tx.send(WindowEvent::Closed);
+    drop(event_tx);
+    if let Some(handle) = writer_thread {
+        let _ = handle.join();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_subprocess_platform_window(
+    source_ip: String,
+    title: String,
+    mailbox: Arc<LatestFrameMailbox>,
+    alive: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    backend: MirrorWindowBackend,
+    event_tx: std::sync::mpsc::Sender<WindowEvent>,
+) {
+    use dispatch2::DispatchQueue;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{ClassType, MainThreadMarker, msg_send};
+    use objc2_app_kit::{
+        NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
+    };
+    use objc2_foundation::NSPoint;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        let _ = event_tx.send(WindowEvent::Failed {
+            reason: "macOS 投屏窗口子进程必须在主线程启动".into(),
+        });
+        return;
+    };
+
+    let app = NSApplication::sharedApplication(mtm);
+    // 投屏子进程与 `--ui` 共享同一 `.app` Bundle，保持 `Accessory` 避免产生第二个重复 Dock 图标；
+    // 窗口仍可通过 `activateIgnoringOtherApps` 与点击正常获焦。
+    if !app.setActivationPolicy(NSApplicationActivationPolicy::Accessory) {
+        tracing::warn!("macOS 投屏窗口子进程切换 Accessory 激活策略未生效");
+    }
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+    let ready_event_tx = event_tx.clone();
+    std::thread::Builder::new()
+        .name("mirror-win-ready-fwd".into())
+        .spawn(move || match ready_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(true) => {
+                let _ = ready_event_tx.send(WindowEvent::Ready);
+            }
+            _ => {
+                let _ = ready_event_tx.send(WindowEvent::Failed {
+                    reason: "macOS wgpu 投屏窗口初始化失败".into(),
+                });
+            }
+        })
+        .ok();
+
+    // 派发到主队列后在 `app.run()` 进入运行循环的第一时间启动工作线程，保证 `is_appkit_running()` 为真。
+    DispatchQueue::main().exec_async(move || {
+        let _ = std::thread::Builder::new()
+            .name("mirror-wgpu-subproc".into())
+            .spawn(move || {
+                run_platform_wgpu_window(
+                    source_ip,
+                    title,
+                    mailbox,
+                    alive,
+                    stop_flag,
+                    ready_tx,
+                    backend,
+                );
+                DispatchQueue::main().exec_async(|| {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        let app = NSApplication::sharedApplication(mtm);
+                        app.stop(None);
+                        let event: Option<Retained<NSEvent>> = unsafe {
+                            msg_send![
+                                NSEvent::class(),
+                                otherEventWithType: NSEventType::ApplicationDefined,
+                                location: NSPoint::new(0.0, 0.0),
+                                modifierFlags: NSEventModifierFlags::empty(),
+                                timestamp: 0.0f64,
+                                windowNumber: 0isize,
+                                context: std::ptr::null::<AnyObject>(),
+                                subtype: 0i16,
+                                data1: 0isize,
+                                data2: 0isize,
+                            ]
+                        };
+                        if let Some(event) = event {
+                            app.postEvent_atStart(&event, true);
+                        }
+                    }
+                });
+            });
+    });
+
+    app.run();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run_subprocess_platform_window(
+    source_ip: String,
+    title: String,
+    mailbox: Arc<LatestFrameMailbox>,
+    alive: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    backend: MirrorWindowBackend,
+    event_tx: std::sync::mpsc::Sender<WindowEvent>,
+) {
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+    let ready_event_tx = event_tx.clone();
+    std::thread::Builder::new()
+        .name("mirror-win-ready-fwd".into())
+        .spawn(move || match ready_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(true) => {
+                let _ = ready_event_tx.send(WindowEvent::Ready);
+            }
+            _ => {
+                let _ = ready_event_tx.send(WindowEvent::Failed {
+                    reason: "wgpu 投屏窗口初始化失败".into(),
+                });
+            }
+        })
+        .ok();
+
+    run_platform_wgpu_window(
+        source_ip, title, mailbox, alive, stop_flag, ready_tx, backend,
+    );
+}
+
 #[cfg(test)]
 mod tests {
-    use super::geometry::{chrome_bar_height_for_window, compute_window_size_for_aspect};
+    use super::geometry::{
+        chrome_bar_height_for_window, compute_window_size_for_aspect,
+        compute_window_size_for_display,
+    };
     use super::*;
 
     #[test]
@@ -280,6 +601,42 @@ mod tests {
             (canvas_aspect - land_aspect).abs() < 0.02,
             "landscape window canvas aspect {canvas_aspect} must tightly fit video aspect {land_aspect}"
         );
+    }
+
+    #[test]
+    fn retina_window_geometry_matches_renderer_physical_chrome_for_portrait_and_landscape() {
+        let backing_scale = 2.0_f32;
+        let titlebar_pt = 28.0_f32;
+
+        for (screen_w, screen_h) in [(1512_u32, 920_u32), (1728_u32, 1051_u32)] {
+            for aspect in [1220.0 / 2656.0, 3048.0 / 2032.0, 2656.0 / 1220.0] {
+                let (win_w_pt, win_h_pt) = compute_window_size_for_display(
+                    screen_w,
+                    screen_h,
+                    aspect,
+                    1.0,
+                    backing_scale,
+                    titlebar_pt,
+                );
+                let phys_w = (win_w_pt as f32) * backing_scale;
+                let phys_h = (win_h_pt as f32) * backing_scale;
+                let top_h = titlebar_pt * backing_scale;
+                let bar_h = chrome_bar_height_for_window(phys_h);
+                let avail_w = phys_w - 4.0;
+                let avail_h = phys_h - top_h - bar_h;
+                let canvas_aspect = avail_w / avail_h;
+                assert!(
+                    (canvas_aspect - aspect).abs() < 0.015,
+                    "screen {screen_w}x{screen_h} aspect {aspect:.4}: window {win_w_pt}x{win_h_pt}pt gives canvas {canvas_aspect:.4}"
+                );
+                if aspect > 1.0 {
+                    assert!(
+                        win_w_pt < 920,
+                        "landscape window on {screen_w}x{screen_h} should stay compact (~51% width), got {win_w_pt}pt"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -365,5 +722,53 @@ mod tests {
             }
         }
         handle.stop();
+    }
+
+    #[test]
+    fn window_event_writer_exits_on_terminal_events_despite_extra_sender_clones() {
+        use super::super::window_ipc::{MirrorIpcServer, connect_mirror_window};
+
+        for terminal_event in [
+            WindowEvent::Closed,
+            WindowEvent::Failed {
+                reason: "mock-init-error".into(),
+            },
+        ] {
+            let base_dir = cfg!(unix).then(|| Path::new("/tmp"));
+            let server = MirrorIpcServer::bind(base_dir).expect("绑定投屏通道");
+            let endpoint = server.endpoint().to_string();
+            let token = server.token().to_string();
+
+            let (event_tx, event_rx) = std::sync::mpsc::channel::<WindowEvent>();
+            // 模拟 bridge 或 reader_thread 仍持有的额外发送端克隆。
+            let _extra_clone = event_tx.clone();
+
+            let client_thread = std::thread::spawn(move || {
+                let (reader, writer) =
+                    connect_mirror_window(&endpoint, &token).expect("客户端握手连接");
+                drop(reader);
+                run_window_event_writer_loop(event_rx, writer);
+            });
+
+            let (mut host_reader, _host_writer) = server
+                .accept_with_timeout(Duration::from_secs(2))
+                .expect("宿主接受连接");
+            let _ = host_reader.set_read_timeout(Some(Duration::from_secs(2)));
+
+            event_tx
+                .send(terminal_event.clone())
+                .expect("发送终结事件");
+            assert_eq!(
+                host_reader.read_window_event().expect("读取终结事件"),
+                Some(terminal_event)
+            );
+            // 写线程退出并 drop ipc_writer 后，宿主读端应立即感知 EOF，即使 _extra_clone 仍存活。
+            assert_eq!(
+                host_reader.read_window_event().expect("读取写端释放后的 EOF"),
+                None
+            );
+            client_thread.join().expect("写线程应在终结事件后立即退出");
+            drop(_extra_clone);
+        }
     }
 }

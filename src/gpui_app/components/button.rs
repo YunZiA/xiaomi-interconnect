@@ -1,13 +1,30 @@
 use crate::gpui_app::components::tokens::{
-    FONT_BODY_SM, FONT_CAPTION, FONT_LG, RADIUS_CONTROL, RADIUS_MD, RADIUS_SM,
+    FONT_BODY_SM, FONT_CAPTION, FONT_LG, RADIUS_CARD_SM, RADIUS_CONTROL, RADIUS_MD,
 };
 use gpui::{
-    Div, ElementId, Hsla, InteractiveElement, ParentElement, SharedString, Stateful, Styled, div,
-    prelude::*, px, svg,
+    div, prelude::*, px, svg, Div, ElementId, Hsla, InteractiveElement, ParentElement,
+    SharedString, Stateful, Styled,
 };
 
 use super::tokens::{accent_tint_bg, subtle_button_bg, subtle_button_hover_bg};
 use crate::gpui_app::theme::ThemePalette;
+
+/// 工具栏悬停提示，既可显示操作名称，也可显示当前设备的动态信息。
+pub(crate) struct ToolHint(pub SharedString, pub ThemePalette);
+
+impl Render for ToolHint {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        div()
+            .debug_selector(|| "toolbar-hint".into())
+            .px_2()
+            .py_1()
+            .rounded(px(RADIUS_CONTROL))
+            .bg(self.1.toast_bg)
+            .text_color(gpui::white())
+            .text_size(px(FONT_CAPTION))
+            .child(self.0.clone())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonVariant {
@@ -31,17 +48,41 @@ pub enum ButtonSize {
     Md,
     /// 卡片主行动按钮（`h: 32px`, `px: 16px`, `text: 12.5px`, `rounded: 8px`）
     Lg,
-    /// 全宽表单提交按钮（`h: 40px`, `px: 20px`, `text: 14.5px`, `rounded: 8px`）
+    /// 全宽表单提交按钮（`h: 40px`, `px: 20px`, `text: 14.5px`, `rounded: 10px`）
     Xl,
 }
 
 impl ButtonSize {
     fn dimensions(self) -> (f32, f32, f32, f32, gpui::FontWeight) {
         match self {
-            Self::Sm => (28.0, 12.0, RADIUS_CONTROL, FONT_CAPTION, gpui::FontWeight::MEDIUM),
-            Self::Md => (30.0, 12.0, RADIUS_CONTROL, FONT_CAPTION, gpui::FontWeight::MEDIUM),
-            Self::Lg => (32.0, 16.0, RADIUS_MD, FONT_BODY_SM, gpui::FontWeight::MEDIUM),
-            Self::Xl => (40.0, 20.0, RADIUS_MD, FONT_LG, gpui::FontWeight::BOLD),
+            Self::Sm => (
+                28.0,
+                12.0,
+                RADIUS_CONTROL,
+                FONT_CAPTION,
+                gpui::FontWeight::MEDIUM,
+            ),
+            Self::Md => (
+                30.0,
+                12.0,
+                RADIUS_CONTROL,
+                FONT_CAPTION,
+                gpui::FontWeight::MEDIUM,
+            ),
+            Self::Lg => (
+                32.0,
+                16.0,
+                RADIUS_MD,
+                FONT_BODY_SM,
+                gpui::FontWeight::MEDIUM,
+            ),
+            Self::Xl => (
+                40.0,
+                20.0,
+                RADIUS_CARD_SM,
+                FONT_LG,
+                gpui::FontWeight::SEMIBOLD,
+            ),
         }
     }
 }
@@ -90,30 +131,31 @@ pub fn ui_button(
         .child(label.into())
 }
 
-/// 「详情」图标按钮：24×24 圆角热区内的 14px `icons/info.svg` 矢量图标，悬停出现底色。
-///
-/// 剪贴板行与设备卡片的详情入口共用这一份实现，避免样式漂移。
-pub fn ui_detail_icon_button(id: impl Into<ElementId>, palette: ThemePalette) -> Stateful<Div> {
-    div()
-        .id(id)
-        .w(px(24.0))
-        .h(px(24.0))
-        .flex_shrink_0()
-        .rounded(px(RADIUS_SM))
-        .cursor_pointer()
-        .hover(move |s| s.bg(palette.subtle_btn_hover))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            svg()
-                .path("icons/info.svg")
-                .size(px(14.0))
-                .text_color(palette.text_muted),
+/// 历史清空入口仅负责展示两种状态。每个页面仍通过自己的确认器决定是否执行清空。
+pub(crate) fn ui_clear_history_button(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    confirming: bool,
+    palette: ThemePalette,
+) -> Stateful<Div> {
+    let button = if confirming {
+        ui_button(
+            id,
+            "确认清空",
+            ButtonVariant::DangerTint,
+            ButtonSize::Sm,
+            palette,
         )
+        .rounded_full()
+    } else {
+        ui_icon_button(id, "icons/trash.svg", palette.text_secondary, palette)
+    };
+    button
+        .role(gpui::Role::Button)
+        .aria_label(if confirming { "确认清空" } else { label })
 }
 
-/// 28×28 的图标按钮：使用 14px 线性图标，图标由 `text_color` 着色，悬停出现底色。
+/// 28×28 的圆形图标按钮，16px 图标两侧各留 6px，与顶栏端点的对齐补偿一致。
 ///
 /// 用于列表行或顶栏内的轻量操作（刷新 / 取消 / 删除），与文字按钮同高，不挤占行内空间。
 pub fn ui_icon_button(
@@ -125,15 +167,14 @@ pub fn ui_icon_button(
     div()
         .id(id)
         .flex_shrink_0()
-        .w(px(28.0))
-        .h(px(28.0))
-        .rounded(px(RADIUS_MD))
+        .size(px(28.0))
+        .rounded_full()
         .cursor_pointer()
         .flex()
         .items_center()
         .justify_center()
         .hover(move |s| s.bg(subtle_button_hover_bg(palette)))
-        .child(svg().path(icon).size(px(14.0)).text_color(tint))
+        .child(svg().path(icon).size(px(16.0)).text_color(tint))
 }
 
 /// 用于整卡可点击容器内部的静态按钮视觉标签。

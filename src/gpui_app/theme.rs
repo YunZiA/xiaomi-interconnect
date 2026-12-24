@@ -117,7 +117,7 @@ pub fn set_current_theme_mode(mode: ThemeMode) {
 }
 
 /// 统一语义色板（融合 GNOME Libadwaita 层次感与小米澎湃蓝品牌强调色）：
-/// - 主导航浅色使用白色 `elevated_bg`，设置侧栏浅色使用 `#F2F3F5`，深色均为 `#232327`
+/// - 主导航与设置侧栏共用浅色的白色 `elevated_bg` 和深色的 `bg_sidebar`。
 /// - 主画布：`#FAFAFA`（浅色）/ `#1B1B1E`（深色）
 /// - 强调色：统一使用澎湃蓝体系（文字/线框在深色下提亮以保证对比度，实心按钮保持 `#3478F6`）
 #[derive(Clone, Copy, Debug)]
@@ -125,12 +125,20 @@ pub struct ThemePalette {
     pub is_dark: bool,
     pub bg_sidebar: Hsla,
     pub bg_canvas: Hsla,
+    /// 互联业务列表的画布与工具栏底色。内容卡片使用 elevated_bg。
+    pub list_canvas: Hsla,
+    pub list_control: Hsla,
     pub surface: Hsla,
     pub card_bg: Hsla,
     pub elevated_bg: Hsla,
     pub input_bg: Hsla,
     pub surface_hover: Hsla,
     pub surface_subtle: Hsla,
+    /// 侧栏当前项的半透明选中层，叠在当前主题的侧栏底色上。
+    pub selection_overlay: Hsla,
+    /// 文件悬停的投送目标使用独立的底色和文字色，避免影响常规选中态。
+    pub drop_tint: Hsla,
+    pub drop_label: Hsla,
     pub border: Hsla,
     pub text_primary: Hsla,
     pub text_secondary: Hsla,
@@ -153,18 +161,29 @@ pub struct ThemePalette {
     pub danger_bg: Hsla,
     // 侧边栏与头像语义色
     pub sidebar_title: Hsla,
-    pub sidebar_item_active_bg: Hsla,
     pub sidebar_item_hover_bg: Hsla,
-    pub sidebar_item_active_fg: Hsla,
     pub sidebar_item_fg: Hsla,
     pub sidebar_item_icon_fg: Hsla,
     pub avatar_placeholder_bg: Hsla,
-    // 登录页语义色
+    // 登录页语义色（小米澎湃灰画布独立白块）
     pub login_bg: Hsla,
+    /// 登录输入框的柔和填充底色。
     pub login_input_bg: Hsla,
+    /// 登录输入框悬停态填充底色。
+    pub login_input_hover_bg: Hsla,
+    /// 登录输入框聚焦态填充底色。
+    pub login_input_focus_bg: Hsla,
+    /// 登录输入框聚焦时的柔和蓝晕外光。
+    pub login_focus_ring: Hsla,
     pub login_title: Hsla,
     pub login_link: Hsla,
     pub login_subtle: Hsla,
+    /// 未勾选圆形复选框描边。
+    pub login_checkbox_border: Hsla,
+    /// 二维码卡片底色（深浅主题均保持纯白以确保高对比度与标准静区）。
+    pub qr_surface: Hsla,
+    /// 二维码失效或异常时的半透明遮罩层。
+    pub qr_overlay_scrim: Hsla,
     // 控件、浮层、遮罩与状态指示语义色
     pub progress_track_bg: Hsla,
     pub segmented_active_bg: Hsla,
@@ -191,6 +210,10 @@ pub struct ThemePalette {
     pub shadow_md: Hsla,
     pub shadow_lg: Hsla,
     pub shadow_pin: Hsla,
+    // 云笔记富文本语义色
+    pub note_task_checked: Hsla,
+    pub note_task_check_fg: Hsla,
+    pub note_link: Hsla,
 }
 
 impl ThemePalette {
@@ -209,12 +232,17 @@ impl ThemePalette {
                 is_dark: true,
                 bg_sidebar: rgb(0x232327).into(),
                 bg_canvas: rgb(0x1B1B1E).into(),
+                list_canvas: rgb(0x1B1B1E).into(),
+                list_control: rgb(0x313136).into(),
                 surface: rgb(0x28282C).into(),
                 card_bg: rgb(0x28282B).into(),
                 elevated_bg: rgb(0x2C2C30).into(),
                 input_bg: rgb(0x28282C).into(),
                 surface_hover: rgba(0xFFFFFF0D).into(),
                 surface_subtle: rgba(0xFFFFFF0A).into(),
+                selection_overlay: rgba(0xFFFFFF1A).into(),
+                drop_tint: rgb(0xFF6900).into(),
+                drop_label: rgb(0xFFC693).into(),
                 border: rgba(0xFFFFFF0D).into(),
                 text_primary: rgb(0xF6F6F7).into(),
                 text_secondary: rgb(0xA0A0A8).into(),
@@ -236,17 +264,21 @@ impl ThemePalette {
                 danger: rgb(0xF05252).into(),
                 danger_bg: rgba(0xE01B2428).into(),
                 sidebar_title: rgb(0xF5F5F7).into(),
-                sidebar_item_active_bg: rgba(0xFFFFFF18).into(),
                 sidebar_item_hover_bg: rgba(0xFFFFFF0C).into(),
-                sidebar_item_active_fg: rgb(0xF5F5F7).into(),
                 sidebar_item_fg: rgb(0xB0B0B4).into(),
                 sidebar_item_icon_fg: rgb(0xB0B0B4).into(),
-                avatar_placeholder_bg: rgb(0x1E62EC).into(),
-                login_bg: rgb(0x1C1C1F).into(),
-                login_input_bg: rgb(0x28282D).into(),
+                avatar_placeholder_bg: rgb(0x55555C).into(),
+                login_bg: rgb(0x141416).into(),
+                login_input_bg: rgb(0x222227).into(),
+                login_input_hover_bg: rgb(0x292930).into(),
+                login_input_focus_bg: rgb(0x1E1F25).into(),
+                login_focus_ring: rgba(0x4C8DFF2C).into(),
                 login_title: rgb(0xF5F5F7).into(),
-                login_link: rgb(0x7E96C4).into(),
-                login_subtle: rgb(0x8E8E93).into(),
+                login_link: rgb(0x5A9BFF).into(),
+                login_subtle: rgb(0x8E9099).into(),
+                login_checkbox_border: rgb(0x565862).into(),
+                qr_surface: rgb(0xFFFFFF).into(),
+                qr_overlay_scrim: rgba(0xFFFFFFEB).into(),
                 progress_track_bg: rgba(0xFFFFFF18).into(),
                 segmented_active_bg: rgba(0xFFFFFF1E).into(),
                 scrim_light: rgba(0x00000038).into(),
@@ -270,18 +302,26 @@ impl ThemePalette {
                 shadow_md: rgba(0x00000024).into(),
                 shadow_lg: rgba(0x00000030).into(),
                 shadow_pin: rgba(0x00000044).into(),
+                note_task_checked: rgb(0xF5AC21).into(),
+                note_task_check_fg: rgb(0xFFFFFF).into(),
+                note_link: rgb(0x5A9BFF).into(),
             }
         } else {
             Self {
                 is_dark: false,
                 bg_sidebar: rgb(0xF2F3F5).into(),
                 bg_canvas: rgb(0xFAFAFA).into(),
+                list_canvas: rgb(0xF4F5F7).into(),
+                list_control: rgb(0xE9EAEE).into(),
                 surface: rgb(0xF2F2F4).into(),
                 card_bg: rgb(0xF4F4F5).into(),
                 elevated_bg: rgb(0xFFFFFF).into(),
                 input_bg: rgb(0xEFEFF1).into(),
                 surface_hover: rgba(0x00000009).into(),
                 surface_subtle: rgba(0x00000006).into(),
+                selection_overlay: rgba(0x18181C14).into(),
+                drop_tint: rgb(0xFF6900).into(),
+                drop_label: rgb(0xA43A00).into(),
                 border: rgb(0xE5E5E8).into(),
                 text_primary: rgb(0x202022).into(),
                 text_secondary: rgb(0x5E5E64).into(),
@@ -303,17 +343,21 @@ impl ThemePalette {
                 danger: rgb(0xC82838).into(),
                 danger_bg: rgb(0xF6E4E7).into(),
                 sidebar_title: rgb(0x1B1D1F).into(),
-                sidebar_item_active_bg: rgb(0xEAF2FF).into(),
                 sidebar_item_hover_bg: rgb(0xF4F4F5).into(),
-                sidebar_item_active_fg: rgb(0x246BEE).into(),
                 sidebar_item_fg: rgb(0x303136).into(),
                 sidebar_item_icon_fg: rgb(0x58585A).into(),
-                avatar_placeholder_bg: rgb(0xE6E9EF).into(),
-                login_bg: rgb(0xFFFFFF).into(),
-                login_input_bg: rgb(0xF3F3F6).into(),
-                login_title: rgb(0x1A1A1A).into(),
-                login_link: rgb(0x576B95).into(),
-                login_subtle: rgb(0x8E8E93).into(),
+                avatar_placeholder_bg: rgb(0xDFDFE3).into(),
+                login_bg: rgb(0xF4F5F7).into(),
+                login_input_bg: rgb(0xFFFFFF).into(),
+                login_input_hover_bg: rgb(0xFBFBFC).into(),
+                login_input_focus_bg: rgb(0xFFFFFF).into(),
+                login_focus_ring: rgba(0x3478F622).into(),
+                login_title: rgb(0x141518).into(),
+                login_link: rgb(0x3478F6).into(),
+                login_subtle: rgb(0x868992).into(),
+                login_checkbox_border: rgb(0xC5C8D0).into(),
+                qr_surface: rgb(0xFFFFFF).into(),
+                qr_overlay_scrim: rgba(0xFFFFFFEB).into(),
                 progress_track_bg: rgba(0x00000012).into(),
                 segmented_active_bg: rgb(0xFFFFFF).into(),
                 scrim_light: rgba(0x00000038).into(),
@@ -337,14 +381,48 @@ impl ThemePalette {
                 shadow_md: rgba(0x00000024).into(),
                 shadow_lg: rgba(0x00000030).into(),
                 shadow_pin: rgba(0x00000044).into(),
+                note_task_checked: rgb(0xF5AC21).into(),
+                note_task_check_fg: rgb(0xFFFFFF).into(),
+                note_link: rgb(0x3687ED).into(),
             }
         }
+    }
+}
+
+/// 将云笔记文档中的 RGBA 荧光笔色值转换为适配当前文字明度的背景色。
+pub fn note_highlight_bg(rgba_value: u32, text_color: Hsla) -> Hsla {
+    if text_color.l > 0.55 {
+        Hsla::from(rgba(rgba_value)).opacity(0.34)
+    } else {
+        rgba(rgba_value).into()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_overlay_remains_neutral_and_more_distinct_than_hover() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let palette = ThemePalette::resolve(mode, WindowAppearance::Light);
+            let overlay = palette.selection_overlay;
+            assert!(overlay.a > 0.0 && overlay.a < 1.0);
+            let sidebar = if palette.is_dark {
+                palette.bg_sidebar
+            } else {
+                palette.elevated_bg
+            };
+            let selected = sidebar.blend(overlay);
+            let hovered = sidebar.blend(palette.sidebar_item_hover_bg);
+            assert!(selected.s < 0.1);
+            if palette.is_dark {
+                assert!(selected.l > hovered.l);
+            } else {
+                assert!(selected.l < hovered.l);
+            }
+        }
+    }
 
     #[test]
     fn theme_preferences_are_scoped_and_replace_existing_file() {

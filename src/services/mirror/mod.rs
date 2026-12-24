@@ -22,3 +22,5 @@ pub mod touch_injector;
 pub mod wgpu_window;
 pub(crate) mod ble_gatt;
 pub(crate) mod channel_adapter;
+pub(crate) mod recent_apps;
+pub(crate) mod window_ipc;

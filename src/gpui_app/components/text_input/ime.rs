@@ -1,8 +1,8 @@
 //! 平台输入法、UTF-16 范围与预编辑文本处理。
 
-use std::ops::Range;
-use gpui::{Bounds, Context, EntityInputHandler, Pixels, UTF16Selection, Window, point};
 use super::{TextInput, TextInputEvent};
+use gpui::{point, Bounds, Context, EntityInputHandler, Pixels, UTF16Selection, Window};
+use std::ops::Range;
 
 impl EntityInputHandler for TextInput {
     fn text_for_range(
@@ -39,8 +39,9 @@ impl EntityInputHandler for TextInput {
             .map(|range| self.range_to_utf16(range))
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
+        cx.notify();
     }
 
     fn replace_text_in_range(
@@ -54,7 +55,8 @@ impl EntityInputHandler for TextInput {
             return;
         }
         let filtered: String;
-        let insert_text = if !self.multiline && (new_text.contains('\n') || new_text.contains('\r')) {
+        let insert_text = if !self.multiline && (new_text.contains('\n') || new_text.contains('\r'))
+        {
             filtered = new_text.replace("\r\n", " ").replace(['\n', '\r'], " ");
             filtered.as_str()
         } else {
@@ -69,10 +71,10 @@ impl EntityInputHandler for TextInput {
             .unwrap_or(self.selected_range.clone());
 
         self.record_undo(range.clone(), insert_text.len(), update_marked_edit);
-        self.content = (self.content[0..range.start].to_owned()
-            + insert_text
-            + &self.content[range.end..])
-            .into();
+        self.replace_styles(range.clone(), insert_text);
+        self.content =
+            (self.content[0..range.start].to_owned() + insert_text + &self.content[range.end..])
+                .into();
         self.selected_range = range.start + insert_text.len()..range.start + insert_text.len();
         self.marked_range.take();
         cx.emit(TextInputEvent::Changed(self.content.to_string()));
@@ -107,6 +109,7 @@ impl EntityInputHandler for TextInput {
             .unwrap_or(self.selected_range.clone());
 
         self.record_undo(range.clone(), clean_text.len(), update_marked_edit);
+        self.replace_styles(range.clone(), clean_text);
         self.content =
             (self.content[0..range.start].to_owned() + clean_text + &self.content[range.end..])
                 .into();
@@ -115,10 +118,11 @@ impl EntityInputHandler for TextInput {
         } else {
             self.marked_range = None;
         }
+        // 平台给出的是相对新组词串的 UTF-16 位置，旧选区的字节长度不能带入。
+        let start = self.offset_to_utf16(range.start);
+        let len = clean_text.encode_utf16().count();
         self.selected_range = new_selected_range_utf16
-            .as_ref()
-            .map(|range_utf16| self.range_from_utf16(range_utf16))
-            .map(|new_range| new_range.start + range.start..new_range.end + range.end)
+            .map(|r| self.range_from_utf16(&(start + r.start.min(len)..start + r.end.min(len))))
             .unwrap_or_else(|| range.start + clean_text.len()..range.start + clean_text.len());
 
         cx.emit(TextInputEvent::Changed(self.content.to_string()));
@@ -140,12 +144,13 @@ impl EntityInputHandler for TextInput {
         let disp_end = self.map_raw_to_display_offset(range.end);
         let (start_line, start_local) = self.visual_line_for_display_offset(disp_start)?;
         let (end_line, end_local) = self.visual_line_for_display_offset(disp_end)?;
-        let line_h = self.last_line_height;
-        let y_top = bounds.top() + line_h * (start_line as f32);
-        let y_bottom = bounds.top() + line_h * ((end_line + 1) as f32);
-        let x_left = bounds.left() + self.last_visual_lines[start_line].shaped.x_for_index(start_local);
+        let first = &self.last_visual_lines[start_line];
+        let last = &self.last_visual_lines[end_line];
+        let y_top = bounds.top() + first.origin.y;
+        let y_bottom = bounds.top() + last.origin.y + last.height;
+        let x_left = bounds.left() + first.origin.x + first.shaped.x_for_index(start_local);
         let x_right = if start_line == end_line {
-            bounds.left() + self.last_visual_lines[end_line].shaped.x_for_index(end_local)
+            bounds.left() + last.origin.x + last.shaped.x_for_index(end_local)
         } else {
             bounds.right()
         };

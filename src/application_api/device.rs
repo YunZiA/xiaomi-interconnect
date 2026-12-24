@@ -1,9 +1,16 @@
-use super::{client::DeviceApi, AppResult, DeviceInfo, DeviceState};
+use super::{client::DeviceApi, AppClient, AppResult, DeviceInfo, DeviceState};
+use crate::ipc::protocol::{RpcRequest, RpcResponse};
 use crate::runtime::sync_state::SyncState;
 
 impl DeviceApi<'_> {
     /// 只等待刷新请求提交，设备出现由订阅通知。
     pub(crate) async fn refresh(&self) -> AppResult<()> {
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc.request_async(RpcRequest::DeviceRefresh).await? {
+                RpcResponse::Unit => Ok(()),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
         self.0
             .run(|runtime| {
                 runtime.request_ble_refresh();
@@ -13,7 +20,32 @@ impl DeviceApi<'_> {
     }
 
     pub(crate) fn snapshot(&self) -> DeviceState {
-        let runtime = &self.0.runtime;
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc.request_blocking(RpcRequest::DeviceSnapshot) {
+                Ok(RpcResponse::DeviceState(state)) => state,
+                _ => DeviceState {
+                    service_running: false,
+                    transport_ready: false,
+                    local_monitor_running: false,
+                    phase: "disconnected".into(),
+                    connected_device_count: 0,
+                    device_id: String::new(),
+                    app_version: env!("CARGO_PKG_VERSION").into(),
+                    build_id: ipc.server_build_id().to_owned(),
+                    service_start_count: 0,
+                    pending_event_count: 0,
+                    diagnostic: None,
+                    last_error: None,
+                    devices: Vec::new().into(),
+                    ble: Default::default(),
+                    p2p: Default::default(),
+                },
+            };
+        }
+        let runtime = self
+            .0
+            .runtime()
+            .expect("DeviceApi::snapshot 进程内路径缺少 Runtime");
         let service = self.0.diagnostics().sample();
         let (phase, diagnostic) = match &service.state {
             SyncState::DiscoveryOnly { .. } => ("discovery_only", None),

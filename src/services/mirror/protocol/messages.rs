@@ -10,6 +10,11 @@ pub const MIRROR_CAR_CAST_SERVICE_ID: &str = "car-cast";
 pub const MIRROR_INPUT_SERVICE_ID: &str = "mirror_cast";
 pub const MIRROR_INPUT_FULL_SERVICE_NAME: &str = "com.xiaomi.mirror:mirror_cast";
 pub const MIRROR_CAST_TRUST_LEVEL: u32 = 48;
+pub const MIRROR_RECENT_APPS_SERVICE_ID: &str = "RecentApps";
+pub const MIRROR_RECENT_APPS_FULL_SERVICE_NAME: &str = "com.xiaomi.mirror:RecentApps";
+pub const MIRROR_RECENT_APPS_TRUST_LEVEL: u32 = 0x10;
+pub const RECENT_APPS_ACTION_REQUEST: i32 = 1;
+pub const RECENT_APPS_ACTION_RESPONSE: i32 = 2;
 pub const MIRROR_DIRECT_TCP_PORT: u16 = 65502;
 
 /// MessageConvert 固定帧头（type: u8，len: u32_le）。
@@ -130,6 +135,9 @@ pub mod create_screen_reason {
     pub const PHONE_SMART_HUB_OR_NFC: i32 = 13;
     pub const PAD_SMART_HUB: i32 = 14;
     pub const PAD_DOCKER: i32 = 15;
+    pub const IPHONE_CROSS_DEVICE_NOTIFICATION: i32 = 17;
+    pub const IPHONE_PASS_THROUGH_SHARING: i32 = 18;
+    pub const RECENT_TASK_LIST_QUICK_START: i32 = 19;
 }
 
 /// `ProtoScreenConfigurationChanged.Configuration` 配置事件枚举值（`Screen.java:1739-1772`）。
@@ -674,7 +682,7 @@ pub struct ProtoClipData {
     pub datas: Vec<ProtoClipDataItem>,
 }
 
-/// `duo.screen.AppInfo` 应用能力描述（对应 `ProtoRecentApps.pb.cc`，`0x94158c`）。
+/// `duo.screen.AppInfo` 应用能力描述（对应 `HyperConnectSDK` 中 `ProtoRecentApps` 的 `AppInfo`）。
 #[derive(Clone, PartialEq, Eq, Message, Serialize, Deserialize)]
 pub struct ProtoAppInfo {
     #[prost(string, tag = "1")]
@@ -682,14 +690,14 @@ pub struct ProtoAppInfo {
     #[prost(bool, tag = "2")]
     pub sub_screen_enabled: bool,
     #[prost(int32, tag = "3")]
-    pub fold_screen_state: i32,
-    #[prost(int32, tag = "4")]
     pub phone_type: i32,
+    #[prost(int32, tag = "4")]
+    pub fold_screen_state: i32,
     #[prost(bool, tag = "5")]
     pub support_out_screen: bool,
 }
 
-/// 从 `duo.screen.ProtoRecentApps` 解析出的手机最近任务条目（对应 `HCRecentApps.mm`）。
+/// 从 `duo.screen.ProtoRecentApps` 解析出的手机最近任务条目（对应 `HCRecentApps`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecentAppEntry {
     pub package_name: String,
@@ -702,11 +710,12 @@ pub struct RecentAppEntry {
     pub support_out_screen: bool,
 }
 
-/// `duo.screen.ProtoRecentApps` 最近应用同步消息（对应 `ProtoRecentApps.pb.cc`，`0x9a84fc`，`type = 72`）。
+/// `duo.screen.ProtoRecentApps` 最近应用同步消息（`type = 72`，独立服务 `com.xiaomi.mirror:RecentApps`）。
 #[derive(Clone, PartialEq, Eq, Message, Serialize, Deserialize)]
 pub struct ProtoRecentApps {
     #[prost(message, optional, tag = "1")]
     pub data: Option<ProtoClipData>,
+    /// `1` 为桌面端查询请求，`2` 为手机端最近任务响应。
     #[prost(int32, tag = "2")]
     pub action: i32,
     #[prost(message, repeated, tag = "3")]
@@ -714,16 +723,27 @@ pub struct ProtoRecentApps {
 }
 
 impl ProtoRecentApps {
-    /// 构造请求手机最近任务列表的查询消息，对应 `-[HCRecentApps createProtoRecentApps]`（`action = 1`）。
+    /// 构造请求手机最近任务列表的查询消息（`action = 1`）。
     pub fn request() -> Self {
         Self {
             data: None,
-            action: 1,
+            action: RECENT_APPS_ACTION_REQUEST,
             app_info: Vec::new(),
         }
     }
 
-    /// 从响应消息中提取结构化 [`RecentAppEntry`] 列表，对应 `-[HCRecentApps handleProtoRecentApps:fromDevice:]`。
+    /// 是否为手机返回的最近应用响应（过滤 `action = 1` 入站查询，避免覆盖缓存）。
+    pub fn is_response(&self) -> bool {
+        self.action == RECENT_APPS_ACTION_RESPONSE
+            || (self.action == 0 && (self.data.is_some() || !self.app_info.is_empty()))
+    }
+
+    /// 从响应消息中提取结构化 [`RecentAppEntry`] 列表。
+    ///
+    /// 对照官方 `HyperConnectSDK` `HCRecentApps` 解析规则：
+    /// - `ProtoClipData.File.name`（tag 2）为 Android 包名；
+    /// - `ProtoClipData.Data.content`（tag 2，要求 `format == 0` 文本项）为应用展示名称；
+    /// - `ProtoClipData.File.icon_bytes`（tag 4）为手机回传的应用图标原始字节。
     pub fn extract_recent_apps(&self) -> Vec<RecentAppEntry> {
         let mut info_map: HashMap<&str, &ProtoAppInfo> = HashMap::new();
         for info in &self.app_info {
@@ -753,18 +773,21 @@ impl ProtoRecentApps {
                 continue;
             }
             let file_item = &clip.files[idx];
-            let (pkg, name) = match data_item.content.split_once(',') {
-                Some((p, n)) => (p.trim().to_string(), n.trim().to_string()),
-                None => {
-                    let s = data_item.content.trim().to_string();
-                    (s.clone(), s)
-                }
+            let pkg = file_item.name.trim().to_string();
+            if pkg.is_empty() {
+                continue;
+            }
+            let raw_name = data_item.content.trim();
+            let app_name = if raw_name.is_empty() {
+                pkg.clone()
+            } else {
+                raw_name.to_string()
             };
             let info = info_map.get(pkg.as_str()).copied();
             out.push(RecentAppEntry {
                 package_name: pkg,
-                app_name: name,
-                icon_name: file_item.name.clone(),
+                app_name,
+                icon_name: file_item.url.clone(),
                 icon_bytes: file_item.icon_bytes.clone(),
                 sub_screen_enabled: info.map_or(true, |i| i.sub_screen_enabled),
                 fold_screen_state: info.map_or(0, |i| i.fold_screen_state),

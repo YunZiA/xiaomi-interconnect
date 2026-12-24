@@ -2,7 +2,7 @@
 
 use super::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HistoryFilter {
     All,
     Text,
@@ -45,7 +45,7 @@ impl HistoryFilter {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ContentKind {
     Text,
     Image,
@@ -65,7 +65,53 @@ impl ContentKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// 将跨进程反序列化的类型标签映射回静态文案，避免为展示标签泄漏堆内存。
+fn static_kind_label(raw: &str) -> &'static str {
+    match raw {
+        "图片" => "图片",
+        "文件" => "文件",
+        "跨端文本" => "跨端文本",
+        _ => "文本",
+    }
+}
+
+/// 跨进程反序列化载体：规避 `serde_derive` 对 `&'static str` 字段自动施加 `'de: 'static` 约束。
+#[derive(serde::Deserialize)]
+struct ClipboardItemViewWire {
+    id: i64,
+    content: String,
+    mime_type: String,
+    is_across_devices: bool,
+    source_device_id: Option<String>,
+    source_device_name: Option<String>,
+    source_device_type: Option<String>,
+    created_at_ms: i64,
+    is_favorite: bool,
+    single_line_preview: String,
+    source_short: String,
+    kind_label: String,
+}
+
+impl From<ClipboardItemViewWire> for ClipboardItemView {
+    fn from(wire: ClipboardItemViewWire) -> Self {
+        Self {
+            id: wire.id,
+            content: wire.content,
+            mime_type: wire.mime_type,
+            is_across_devices: wire.is_across_devices,
+            source_device_id: wire.source_device_id,
+            source_device_name: wire.source_device_name,
+            source_device_type: wire.source_device_type,
+            created_at_ms: wire.created_at_ms,
+            is_favorite: wire.is_favorite,
+            single_line_preview: wire.single_line_preview,
+            source_short: wire.source_short,
+            kind_label: static_kind_label(&wire.kind_label),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ClipboardItemView {
     pub id: i64,
     pub content: String,
@@ -79,6 +125,15 @@ pub struct ClipboardItemView {
     pub single_line_preview: String,
     pub source_short: String,
     pub kind_label: &'static str,
+}
+
+impl<'de> serde::Deserialize<'de> for ClipboardItemView {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        ClipboardItemViewWire::deserialize(deserializer).map(Self::from)
+    }
 }
 
 impl ClipboardItemView {

@@ -1,0 +1,471 @@
+//! IPC 强类型线路协议定义。
+//!
+//! 所有跨进程请求、应答与服务端推送事件均使用强类型枚举编码，
+//! 不引入动态 JSON 对象或字符串分发器，确保与 `application_api` 领域模型单源一致。
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::application_api::{
+    AccountState, AppResult, ClipboardItemView, ClipboardState, CloudFindDeviceView,
+    CloudMediaView, CloudNoteView, CloudSnapshot, CloudTodoView, DeviceState, FindCommand,
+    HistoryRead, HotspotState, LoginAction, LoginOutcome, MiShareTransferView, MirrorNavigation,
+    MirrorSnapshot, NotificationState, QrImageFormat, QrWaitOutcome, RelayState,
+    RemoteDeviceFileState, RemoteFileCategory, RemoteFileEntry, RingState, SessionId,
+    SettingsState, Update,
+};
+use crate::application_events::Domain;
+use crate::services::micloud::{CloudAlbumView, CloudNoteFolderView, CloudTransferTaskView};
+
+/// 接入守护进程 IPC 的客户端角色。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) enum ClientRole {
+    /// 主桌面工作台界面进程，接收领域变更与窗口激活推送。
+    Ui,
+    /// 短生命周期启动器进程，仅用于探测或转发激活请求。
+    Launcher,
+    /// 独立互传确认弹窗进程，订阅相关状态并回传确认结果。
+    ConfirmWindow,
+    /// 独立投屏渲染窗口进程。
+    MirrorWindow,
+}
+
+/// 跨进程传输的顶层帧消息。
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum WireMessage {
+    /// 客户端连接建立后的首帧握手。
+    Hello {
+        build_id: String,
+        role: ClientRole,
+    },
+    /// 服务端握手应答，携带构建标识与初始元数据快照。
+    HelloAck {
+        build_id: String,
+        data_dir: PathBuf,
+        account_generation: u64,
+        current_uid: Option<String>,
+        history_ttl_seconds: i32,
+        mishare_save_dir: PathBuf,
+        server_pid: u32,
+    },
+    /// 客户端发起的强类型 RPC 请求。
+    Request {
+        id: u64,
+        op: RpcRequest,
+    },
+    /// 服务端针对指定请求编号返回的强类型结果。
+    Response {
+        id: u64,
+        result: AppResult<RpcResponse>,
+    },
+    /// 服务端主动推送的异步事件。
+    Event(ServerEvent),
+}
+
+/// 服务端向已连接客户端推送的事件。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ServerEvent {
+    /// 业务领域缓存失效通知；`Domain::Transfer` 可附带增量任务号列表。
+    DomainChanged {
+        domain: Domain,
+        tasks: Option<Vec<String>>,
+    },
+    /// 账号代次或高频只读配置的实时同步快照。
+    StateSync {
+        account_generation: u64,
+        current_uid: Option<String>,
+        history_ttl_seconds: i32,
+        mishare_save_dir: PathBuf,
+    },
+    /// 通知主界面进程置前并激活主窗口。
+    ActivateWindow,
+    /// 通知主界面进程进入互传页并暂存待发送的外部文件路径。
+    OpenMiShareSend { paths: Vec<PathBuf> },
+    /// 通知客户端守护进程即将退出。
+    Shutdown,
+}
+
+/// 布尔类系统设置的强类型键。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum BoolSettingKey {
+    Notifications,
+    TrayFlash,
+    CrossDeviceFlow,
+    NotificationRelay,
+    MirrorRelay,
+    SpoofAsPad,
+    HistoryPersistence,
+    Autostart,
+    ClipboardSync,
+}
+
+/// 对应 `CloudSession` 简单云命令集合的强类型操作枚举。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum CloudSimpleOp {
+    CreateAlbum { name: String },
+    DeleteAlbum { id: String, tag: String },
+    DeleteMedia { id: String, tag: String },
+    RecoverMedia { id: String, tag: String },
+    PurgeMedia { id: String, tag: String },
+    GetNoteDetail { id: String },
+    GetNoteImage { id: String },
+    UploadNoteImage { data: String },
+    DeleteNoteOrFolder { id: String, tag: String },
+    CreateNoteFolder { name: String },
+    RestoreNote { id: String },
+    PurgeNoteOrFolder { id: String, tag: String },
+    CreateTodo { title: String },
+    DeleteTodo { id: String, tag: String },
+}
+
+/// 覆盖全部 13 个领域 API 及系统控制的强类型 RPC 请求。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum RpcRequest {
+    /// 统一领域读取入口。
+    ReadDomain {
+        domain: Domain,
+        tasks: Option<Vec<String>>,
+        history: HistoryRead,
+    },
+
+    // 账号领域
+    AccountSnapshot,
+    AccountRefreshProfile,
+    AccountLogout,
+    AccountLoginSubmit {
+        session_id: u64,
+        generation: u64,
+        action: LoginAction,
+        account: String,
+        secret: String,
+        remember: bool,
+    },
+    AccountQrLoginStart {
+        session_id: u64,
+        generation: u64,
+    },
+    AccountQrLoginWait {
+        session_id: u64,
+        generation: u64,
+    },
+    AccountQrLoginCancel {
+        session_id: u64,
+    },
+    AccountMigrateSavedLogin,
+    AccountLoadSavedLoginMetadata,
+    AccountLoadSavedLoginCredentials,
+    AccountForgetSavedPassword {
+        account: String,
+    },
+
+    // 设备领域
+    DeviceRefresh,
+    DeviceSnapshot,
+
+    // 剪贴板领域
+    ClipboardHistoryPage(HistoryRead),
+    ClipboardWriteText {
+        text: String,
+    },
+    ClipboardCopyItem {
+        item: ClipboardItemView,
+    },
+    ClipboardToggleFavorite {
+        id: i64,
+    },
+    ClipboardDeleteRecord {
+        id: i64,
+    },
+    ClipboardClearHistory,
+
+    // 互传领域
+    TransferSendFiles {
+        target: Option<String>,
+        paths: Vec<PathBuf>,
+    },
+    TransferList,
+    TransferTask {
+        id: String,
+    },
+    TransferClear,
+    TransferCancel {
+        id: String,
+    },
+    TransferRemove {
+        id: String,
+    },
+    TransferReplyReceivePrompt {
+        prompt_id: String,
+        accepted: bool,
+    },
+
+    // 投屏领域
+    MirrorSnapshot,
+    MirrorOpenScreen {
+        device: String,
+        ip: Option<String>,
+    },
+    MirrorStopDevice {
+        device: String,
+        ip: Option<String>,
+    },
+    MirrorCloseSession {
+        id: SessionId,
+    },
+    MirrorNavigate {
+        id: SessionId,
+        command: MirrorNavigation,
+    },
+    MirrorRequestIdr {
+        id: SessionId,
+    },
+    MirrorSetAudioRouting {
+        id: SessionId,
+        on_pc: bool,
+    },
+    MirrorQueryRecentApps {
+        device: String,
+    },
+    MirrorOpenApp {
+        device: String,
+        package: String,
+    },
+
+    // 远程文件领域
+    RemoteFileStatus,
+    RemoteFileConnect {
+        device: String,
+    },
+    RemoteFileList {
+        device: String,
+        path: String,
+    },
+    RemoteFileCategory {
+        id: String,
+        category: RemoteFileCategory,
+    },
+    RemoteFileSearch {
+        id: String,
+        query: String,
+    },
+    RemoteFileMkdir {
+        id: String,
+        path: String,
+    },
+    RemoteFileRename {
+        id: String,
+        source: String,
+        destination: String,
+    },
+    RemoteFileDelete {
+        id: String,
+        path: String,
+        is_dir: bool,
+    },
+    RemoteFileDownload {
+        id: String,
+        path: String,
+        dir: Option<PathBuf>,
+    },
+    RemoteFileUpload {
+        id: String,
+        path: PathBuf,
+        dir: String,
+    },
+    RemoteFileMountOpen {
+        id: String,
+    },
+    RemoteFileWriteback {
+        url: String,
+        path: String,
+    },
+
+    // 通知与中继领域
+    NotificationHistoryPage(HistoryRead),
+    NotificationRelay,
+    NotificationDelete {
+        ids: Vec<i64>,
+    },
+    NotificationClear,
+
+    // 查找响铃领域
+    RingSnapshot,
+    RingStart {
+        device_id: String,
+        name: String,
+    },
+    RingStop {
+        device_id: String,
+    },
+
+    // 便携热点领域
+    HotspotSnapshot,
+    HotspotSetEnabled {
+        device_id: String,
+        enabled: bool,
+    },
+    HotspotConnectWifi {
+        device_id: String,
+    },
+
+    // 云服务领域
+    CloudLoadSnapshot {
+        uid: String,
+    },
+    CloudSaveSnapshot {
+        uid: String,
+        generation: u64,
+        write_seq: u64,
+        snapshot: CloudSnapshot,
+    },
+    CloudSync {
+        uid: String,
+        generation: u64,
+        previous: CloudSnapshot,
+    },
+    CloudSendFindCommand {
+        uid: String,
+        generation: u64,
+        device: CloudFindDeviceView,
+        command: FindCommand,
+    },
+    CloudRefreshFindDevice {
+        uid: String,
+        generation: u64,
+        device: CloudFindDeviceView,
+    },
+    CloudSaveNote {
+        uid: String,
+        generation: u64,
+        existing: Option<CloudNoteView>,
+        subject: String,
+        content: String,
+        folder_id: String,
+    },
+    CloudUpdateTodo {
+        uid: String,
+        generation: u64,
+        item: CloudTodoView,
+        title: String,
+        done: bool,
+    },
+    CloudDownloadMedia {
+        uid: String,
+        generation: u64,
+        media: CloudMediaView,
+        dir: PathBuf,
+    },
+    CloudUploadMedia {
+        uid: String,
+        generation: u64,
+        paths: Vec<PathBuf>,
+        album_id: String,
+    },
+    CloudSimpleCommand {
+        uid: String,
+        generation: u64,
+        op: CloudSimpleOp,
+    },
+
+    // 设置领域
+    SettingsSnapshot,
+    SettingsSetBool {
+        key: BoolSettingKey,
+        value: bool,
+    },
+    SettingsSetHistoryTtl {
+        seconds: i32,
+    },
+    SettingsSetDeviceName {
+        name: String,
+    },
+    SettingsSetMishareSaveDir {
+        path: PathBuf,
+    },
+
+    // 系统与生命周期控制
+    ActivateUi,
+    OpenMiShareSend {
+        paths: Vec<PathBuf>,
+    },
+    SystemShutdown,
+}
+
+/// 与 [`RpcRequest`] 一一对应的强类型 RPC 应答载荷。
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum RpcResponse {
+    Unit,
+    Bool(bool),
+    Text(String),
+    Path(PathBuf),
+    Update(Update),
+    AccountState(AccountState),
+    LoginOutcome {
+        outcome: LoginOutcome,
+        account_generation: u64,
+        current_uid: Option<String>,
+    },
+    QrCodeChallenge {
+        image_bytes: Vec<u8>,
+        image_format: QrImageFormat,
+        expires_in: std::time::Duration,
+    },
+    QrWaitOutcome {
+        outcome: QrWaitOutcome,
+        account_generation: u64,
+        current_uid: Option<String>,
+    },
+    AccountLoggedOut {
+        account_generation: u64,
+        current_uid: Option<String>,
+    },
+    SavedLoginMetadata {
+        account: String,
+        remember: bool,
+    },
+    SavedLoginCredentials {
+        account: String,
+        secret: String,
+        remember: bool,
+    },
+    DeviceState(DeviceState),
+    ClipboardState(ClipboardState),
+    AcceptedTransfers {
+        ids: Vec<String>,
+    },
+    Transfers(Vec<MiShareTransferView>),
+    TransferTask(Option<MiShareTransferView>),
+    MirrorSnapshot(MirrorSnapshot),
+    RemoteFileDevices(Vec<RemoteDeviceFileState>),
+    RemoteFileConnected {
+        device_id: String,
+        states: Vec<RemoteDeviceFileState>,
+    },
+    RemoteFileListed {
+        path: String,
+        entries: Vec<RemoteFileEntry>,
+    },
+    RemoteFileEntries(Vec<RemoteFileEntry>),
+    NotificationState(NotificationState),
+    RelayState(RelayState),
+    RingState(RingState),
+    HotspotState(HotspotState),
+    CloudSnapshotOpt(Option<CloudSnapshot>),
+    CloudSnapshot(CloudSnapshot),
+    CloudFindDevice(CloudFindDeviceView),
+    CloudNote(CloudNoteView),
+    CloudNoteFolder(CloudNoteFolderView),
+    CloudTodo(CloudTodoView),
+    CloudAlbum(CloudAlbumView),
+    CloudDownloadedMedia {
+        path: PathBuf,
+        task: CloudTransferTaskView,
+    },
+    CloudUploadedMedia {
+        tasks: Vec<CloudTransferTaskView>,
+        albums: Vec<CloudAlbumView>,
+        media: Vec<CloudMediaView>,
+    },
+    SettingsState(SettingsState),
+}

@@ -3,7 +3,7 @@
 use super::*;
 use crate::application_api::AppError;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MiShareTransferView {
     pub transfer_id: String,
     pub file_name: String,
@@ -24,17 +24,18 @@ pub struct MiShareTransferView {
     pub file_path: Option<PathBuf>,
 }
 
-/// 将 Unix 时间戳（兼容秒/毫秒/微秒/纳秒）格式化为本地时间文本；无效或非真实纪元值返回空串。
+/// 互传与通知历史共用本地时间基准，兼容秒、毫秒、微秒和纳秒。无效时间不参与日期分组。
+pub(crate) fn local_history_time(timestamp: i64) -> Option<chrono::DateTime<chrono::Local>> {
+    let ms = crate::services::notify_trans::normalize_wire_timestamp_ms(timestamp)?;
+    chrono::DateTime::from_timestamp_millis(ms).map(chrono::DateTime::from)
+}
+
+/// 将 Unix 时间戳格式化为本地时间文本，无效或非真实纪元值返回空串。
 pub(crate) fn format_local_transfer_time(timestamp_ms: i64) -> String {
     use chrono::Datelike;
-    let Some(norm_ms) = crate::services::notify_trans::normalize_wire_timestamp_ms(timestamp_ms)
-    else {
+    let Some(local_dt) = local_history_time(timestamp_ms) else {
         return String::new();
     };
-    let Some(dt) = chrono::DateTime::from_timestamp_millis(norm_ms) else {
-        return String::new();
-    };
-    let local_dt: chrono::DateTime<chrono::Local> = chrono::DateTime::from(dt);
     let now: chrono::DateTime<chrono::Local> = chrono::Local::now();
     if local_dt.date_naive() == now.date_naive() {
         local_dt.format("%H:%M").to_string()

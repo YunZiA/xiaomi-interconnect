@@ -110,10 +110,10 @@ impl Runtime {
                 if attempt.request_stop(token.clone()) { return; }
             }
         }
-        let ble_addr = self.admitted_ble_route_address(&dev_id_upper);
+        let ble_endpoint = self.admitted_ble_route_endpoint(&dev_id_upper);
         let adapter = self.ble_central();
         let has_adapter = adapter.is_some();
-        if let (Some(addr), Some(adapter), Some(stop)) = (ble_addr, adapter, self.engine.stop_token()) {
+        if let (Some(endpoint), Some(adapter), Some(stop)) = (ble_endpoint.clone(), adapter, self.engine.stop_token()) {
             let runtime = Arc::clone(self);
             let account_generation = self.account_session_generation();
             let attempt = Arc::new(BleRingAttempt::new(ring.clone(), token.clone(), start));
@@ -135,7 +135,7 @@ impl Runtime {
                         device_id_upper: dev_id_upper.clone(),
                         attempt: worker_attempt.clone(),
                     });
-                    tracing::info!(%addr, %dev_id_upper, start, "Starting BLE GATT RingFind command");
+                    tracing::info!(%endpoint, %dev_id_upper, start, "Starting BLE GATT RingFind command");
                     let data_dir = runtime.config.data_dir.clone();
                     let peer_did = runtime.current_credential().and_then(|account|
                         super::devices::peer_did_for_short_id_in_account(&data_dir, &dev_id_upper, &account.user_id));
@@ -153,11 +153,12 @@ impl Runtime {
                     let route_id = dev_id_upper.clone();
                     let transport_attempt = worker_attempt.clone();
                     let route_stop = stop.clone();
+                    let endpoint_for_cmd = endpoint.clone();
                     let res = crate::host::async_rt::block_on(async move {
-                        let can_connect = || !route_stop.is_stopped() && transport_attempt.may_connect() && route_runtime.account_session_generation() == account_generation && route_runtime.admitted_ble_route_address(&route_id) == Some(addr);
+                        let can_connect = || !route_stop.is_stopped() && transport_attempt.may_connect() && route_runtime.account_session_generation() == account_generation && route_runtime.is_ble_endpoint_admitted(&route_id, &endpoint_for_cmd);
                         crate::services::ringfind::ble_gatt::RingfindGattSession::send_ringfind_command(
                             adapter,
-                            addr,
+                            endpoint_for_cmd.clone(),
                             route_runtime.local_ble_short_id(),
                             &dev_name,
                             wrapped_pkt,
@@ -177,7 +178,7 @@ impl Runtime {
                     worker_attempt.finish(res.as_ref().err().map(|error| format!("蓝牙响铃失败：{error}")));
                     match res {
                         Ok(learned_auth) => {
-                            tracing::info!(%addr, %dev_id_upper, start, "BLE GATT RingFind command completed");
+                            tracing::info!(%endpoint, %dev_id_upper, start, "BLE GATT RingFind command completed");
                             if let (Some(learned), Some(id)) = (learned_auth.as_ref(), persist_identity.as_ref()) {
                                 if let Err(error) = IdentityStores::load_for_generation(
                                     BootstrapPaths::for_data_dir(&data_dir), id, stop.clone(),
@@ -199,7 +200,7 @@ impl Runtime {
                             });
                         }
                         Err(err) => {
-                            tracing::warn!(%addr, %dev_id_upper, ?err, "BLE GATT RingFind command failed");
+                            tracing::warn!(%endpoint, %dev_id_upper, ?err, "BLE GATT RingFind command failed");
                         }
                     }
                 });
@@ -213,11 +214,11 @@ impl Runtime {
         } else {
             tracing::warn!(
                 %dev_id_upper,
-                has_address = ble_addr.is_some(),
+                has_endpoint = ble_endpoint.is_some(),
                 has_adapter,
                 "RingFind 没有可用的 BLE 路由（设备尚未被广播观测到或 BLE 运行时未启动）"
             );
-            ring.remote_failure(&token, RemoteRingPhase::Failed, "未找到可用的蓝牙连接，无法向手机发送响铃指令");
+            ring.remote_failure(&token, RemoteRingPhase::Failed, "未找到可用的局域网或蓝牙连接，无法向对端发送响铃指令");
         }
     }
 }

@@ -61,6 +61,7 @@ pub use types::*;
 mod wire;
 pub use wire::*;
 mod index;
+mod index_store;
 mod mutations;
 mod navigation;
 mod rename;
@@ -75,8 +76,6 @@ pub struct RemoteFileService {
     local_device_id: RwLock<String>,
     next_rpc_id: AtomicU64,
     devices: Arc<RwLock<HashMap<String, RemoteDeviceFileState>>>,
-    /// 每个设备已索引的文件集合（按标准化的远端绝对路径 `/sdcard/...` 索引）。
-    indexed_files: RwLock<HashMap<String, BTreeMap<String, RemoteFileEntry>>>,
     /// 最近一次搜索结果。
     search_results: RwLock<HashMap<String, Vec<RemoteFileEntry>>>,
     /// 待通过 `com.milink.service:DistributedFile` 发送的出站 JSON-RPC 队列。
@@ -96,7 +95,6 @@ impl RemoteFileService {
             local_device_id: RwLock::new(local_device_id.into()),
             next_rpc_id: AtomicU64::new(1000),
             devices: Arc::new(RwLock::new(HashMap::new())),
-            indexed_files: RwLock::new(HashMap::new()),
             search_results: RwLock::new(HashMap::new()),
             outbound_rpc: Mutex::new(HashMap::new()),
             last_connect_ms: Mutex::new(HashMap::new()),
@@ -119,7 +117,6 @@ impl RemoteFileService {
     pub(crate) fn clear_account_state(&self) {
         let _cache = self.cache_lock.lock().unwrap();
         self.devices.write().unwrap().clear();
-        self.indexed_files.write().unwrap().clear();
         self.search_results.write().unwrap().clear();
         self.outbound_rpc.lock().unwrap().clear();
         self.last_connect_ms.lock().unwrap().clear();
@@ -129,8 +126,12 @@ impl RemoteFileService {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if ((name.starts_with("index_") || name.starts_with("storage_"))
-                    && name.ends_with(".json"))
+                if (name.starts_with("index_")
+                    && (name.ends_with(".db")
+                        || name.ends_with(".db-wal")
+                        || name.ends_with(".db-shm")
+                        || name.ends_with(".json")))
+                    || (name.starts_with("storage_") && name.ends_with(".json"))
                     || (name.starts_with("mediastore_")
                         && (name.ends_with(".db")
                             || name.ends_with(".db-wal")
@@ -239,7 +240,7 @@ impl RemoteFileService {
             Self::recompute_engines(state);
             state.updated_at_ms = unix_ms_i64();
         }
-        self.ensure_disk_index_loaded(&norm_id);
+        self.load_disk_metadata_only(&norm_id);
     }
 
     fn recompute_engines(state: &mut RemoteDeviceFileState) {
@@ -476,23 +477,207 @@ mod tests {
         let service = RemoteFileService::new("test-local", &data_dir);
         let other = RemoteFileService::new("test-local", &data_dir.join("other"));
         let device_id = "1234ABCD";
-        service
-            .indexed_files
-            .write()
-            .unwrap()
-            .insert(device_id.into(), BTreeMap::new());
-        service.persist_index_snapshot(device_id);
-        let file = format!("index_{device_id}.json");
-        let contents = std::fs::read(service.cache_dir.join(&file)).unwrap();
+        assert_eq!(service.upsert_entries(device_id, Vec::new(), false).unwrap(), 0);
+        let db_file = format!("index_{device_id}.db");
+        let legacy_file = format!("index_{device_id}.json");
+        std::fs::write(service.cache_dir.join(&legacy_file), b"[]").unwrap();
+        assert!(service.cache_dir.join(&db_file).is_file());
+        assert_eq!(service.count_disk_entries(device_id), 0);
+        assert!(!other.cache_dir.join(&db_file).exists());
+        service.clear_account_state();
+        assert!(!service.cache_dir.join(&db_file).exists());
+        assert!(!service.cache_dir.join(format!("{db_file}-wal")).exists());
+        assert!(!service.cache_dir.join(format!("{db_file}-shm")).exists());
+        assert!(!service.cache_dir.join(&legacy_file).exists());
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn register_peer_does_not_eagerly_migrate_or_parse_legacy_json_until_queried() {
+        let data_dir =
+            std::env::temp_dir().join(format!("remote-lazy-migrate-{}", uuid::Uuid::new_v4()));
+        let service = RemoteFileService::new("test-local", &data_dir);
+        let device_id = "1234ABCD";
+        std::fs::create_dir_all(&service.cache_dir).unwrap();
+        let legacy_path = service.legacy_index_json_path(device_id);
+        let db_path = service.index_db_path(device_id);
+        let entries = vec![
+            RemoteFileEntry {
+                id: "/sdcard/Docs".into(),
+                name: "Docs".into(),
+                path: "/sdcard/Docs".into(),
+                parent_path: "/sdcard".into(),
+                is_dir: true,
+                size: 0,
+                modified_at: 100,
+                mime_type: "inode/directory".into(),
+                category: RemoteFileCategory::All,
+                source_engine: RemoteFileEngineKind::MilinkDistributedRpc,
+                mirror_resource_url: None,
+                local_cache_path: None,
+            },
+            RemoteFileEntry {
+                id: "1".into(),
+                name: "Report.pdf".into(),
+                path: "/sdcard/Docs/Report.pdf".into(),
+                parent_path: "/sdcard/Docs".into(),
+                is_dir: false,
+                size: 1024,
+                modified_at: 200,
+                mime_type: "application/pdf".into(),
+                category: RemoteFileCategory::Document,
+                source_engine: RemoteFileEngineKind::MilinkDistributedRpc,
+                mirror_resource_url: None,
+                local_cache_path: None,
+            },
+        ];
+        std::fs::write(&legacy_path, serde_json::to_vec(&entries).unwrap()).unwrap();
+
+        service.register_peer(device_id, "FixturePhone", "192.0.2.10");
+        assert!(!db_path.exists(), "注册设备时不应提前创建 SQLite 索引");
+        assert!(legacy_path.is_file(), "注册设备时不应提前解析或删除旧 JSON 索引");
+        assert!(service.device_states()[0].indexed_file_count > 0);
+
+        let hits = service.list_directory(device_id, "/sdcard/Docs").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "Report.pdf");
+        assert!(db_path.is_file(), "首次查询后应完成向 SQLite 的按需迁移");
+        assert!(!legacy_path.exists(), "迁移完成后应清理旧 JSON 索引");
+        assert_eq!(service.device_states()[0].indexed_file_count, 2);
+        assert_eq!(service.search_files(device_id, "report").len(), 1);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn ingest_sqlite_media_db_streams_to_index_db_without_json_snapshot() {
+        let data_dir =
+            std::env::temp_dir().join(format!("remote-media-stream-{}", uuid::Uuid::new_v4()));
+        let media_path = data_dir.join("fixture_media.db");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        {
+            let conn = Connection::open(&media_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (
+                    _id INTEGER,
+                    _data TEXT,
+                    _display_name TEXT,
+                    _size INTEGER,
+                    mime_type TEXT,
+                    date_modified INTEGER,
+                    media_type INTEGER,
+                    format INTEGER
+                );",
+            )
+            .unwrap();
+            let ft = unix_secs_to_windows_filetime(1_762_000_000);
+            conn.execute(
+                "INSERT INTO files VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    1i64,
+                    "/storage/emulated/0/DCIM/Camera/笔记Photo.JPG",
+                    "笔记Photo.JPG",
+                    2048i64,
+                    "image/jpeg",
+                    ft,
+                    1i32,
+                    0i32
+                ],
+            )
+            .unwrap();
+        }
+        let media_bytes = std::fs::read(&media_path).unwrap();
+        let service = RemoteFileService::new("fixture-local", &data_dir);
+        let dev = "aabbccdd";
+        let norm = "AABBCCDD";
+        service.register_peer(dev, "FixturePhone", "192.0.2.20");
+        assert_eq!(service.ingest_sqlite_media_db(dev, &media_bytes).unwrap(), 1);
+        assert!(service.index_db_path(norm).is_file());
+        assert!(!service.legacy_index_json_path(norm).exists());
         assert_eq!(
-            serde_json::from_slice::<Vec<RemoteFileEntry>>(&contents)
+            service
+                .list_directory(dev, "/sdcard/DCIM/Camera")
                 .unwrap()
                 .len(),
-            0
+            1
         );
-        assert!(!other.cache_dir.join(&file).exists());
-        service.clear_account_state();
-        assert!(!service.cache_dir.join(&file).exists());
+        assert_eq!(
+            service
+                .list_by_category(dev, RemoteFileCategory::Image)
+                .len(),
+            1
+        );
+        assert_eq!(service.search_files(dev, "笔记photo").len(), 1);
+
+        let reopened = RemoteFileService::new("fixture-local", &data_dir);
+        reopened.register_peer(dev, "FixturePhone", "192.0.2.20");
+        assert_eq!(reopened.search_files(dev, "笔记photo").len(), 1);
+        assert!(reopened.device_states()[0].indexed_file_count >= 3);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn delete_and_rename_update_sqlite_subtree_without_prefix_leak() {
+        let data_dir =
+            std::env::temp_dir().join(format!("remote-subtree-{}", uuid::Uuid::new_v4()));
+        let mount = data_dir.join("mount");
+        std::fs::create_dir_all(mount.join("a")).unwrap();
+        std::fs::create_dir_all(mount.join("ab")).unwrap();
+        std::fs::write(mount.join("a/target.txt"), b"one").unwrap();
+        std::fs::write(mount.join("ab/keep.txt"), b"two").unwrap();
+
+        let service = RemoteFileService::new("fixture-local", &data_dir);
+        let dev = "AABBCCDD";
+        service.bind_test_mount(dev, &mount);
+        service
+            .upsert_entries(
+                dev,
+                vec![
+                    RemoteFileEntry {
+                        id: "/sdcard/a/target.txt".into(),
+                        name: "target.txt".into(),
+                        path: "/sdcard/a/target.txt".into(),
+                        parent_path: "/sdcard/a".into(),
+                        is_dir: false,
+                        size: 3,
+                        modified_at: 10,
+                        mime_type: "text/plain".into(),
+                        category: RemoteFileCategory::Document,
+                        source_engine: RemoteFileEngineKind::MiDfsSmb,
+                        mirror_resource_url: None,
+                        local_cache_path: None,
+                    },
+                    RemoteFileEntry {
+                        id: "/sdcard/ab/keep.txt".into(),
+                        name: "keep.txt".into(),
+                        path: "/sdcard/ab/keep.txt".into(),
+                        parent_path: "/sdcard/ab".into(),
+                        is_dir: false,
+                        size: 3,
+                        modified_at: 11,
+                        mime_type: "text/plain".into(),
+                        category: RemoteFileCategory::Document,
+                        source_engine: RemoteFileEngineKind::MiDfsSmb,
+                        mirror_resource_url: None,
+                        local_cache_path: None,
+                    },
+                ],
+                true,
+            )
+            .unwrap();
+
+        service
+            .rename_or_move_entry(dev, "/sdcard/a", "/sdcard/c")
+            .unwrap();
+        assert_eq!(service.list_directory(dev, "/sdcard/c").unwrap().len(), 1);
+        assert_eq!(service.list_directory(dev, "/sdcard/ab").unwrap().len(), 1);
+
+        service.delete_entry(dev, "/sdcard/c", true).unwrap();
+        assert!(service.list_directory(dev, "/sdcard/c").unwrap().is_empty());
+        assert_eq!(service.list_directory(dev, "/sdcard/ab").unwrap().len(), 1);
+        assert!(service
+            .get_indexed_entry(dev, "/sdcard/ab/keep.txt")
+            .unwrap()
+            .is_some());
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -539,7 +724,7 @@ mod tests {
         assert!(service
             .rename_or_move_entry("mock-peer", "/sdcard/a", "/sdcard/b")
             .is_err());
-        assert!(service.indexed_files.read().unwrap().is_empty());
+        assert_eq!(service.count_disk_entries("mock-peer"), 0);
         assert!(RemoteFileService::checked_remote_file_path("/sdcard/../other").is_err());
         assert!(RemoteFileService::checked_remote_file_path("/sdcard").is_err());
         let root = std::env::temp_dir().join(format!("mock-remote-files-{}", uuid::Uuid::new_v4()));
@@ -554,7 +739,8 @@ mod tests {
             .is_err());
         assert_eq!(std::fs::read(&local).unwrap(), b"mock data");
         assert!(!root.join("other.txt").exists());
-        assert!(service.indexed_files.read().unwrap().is_empty());
+        assert_eq!(service.count_disk_entries("mock-peer"), 0);
+        assert!(!service.index_db_path(&canonical_peer_key("mock-peer")).exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 

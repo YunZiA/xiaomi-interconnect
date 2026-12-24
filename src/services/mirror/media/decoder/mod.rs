@@ -2,16 +2,22 @@
 
 use crate::services::mirror::rtp_receiver::VideoCodec;
 use tracing::info;
+#[cfg(target_os = "macos")]
+use tracing::warn;
 mod ffmpeg;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod libav;
 #[cfg(target_os = "windows")]
 mod media_foundation;
+#[cfg(target_os = "macos")]
+mod videotoolbox;
 use ffmpeg::FfmpegYuvPipeDecoder;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use libav::LinuxAvCodecDecoder;
 #[cfg(target_os = "windows")]
 use media_foundation::WindowsMfDecoder;
+#[cfg(target_os = "macos")]
+use videotoolbox::{VideoToolboxDecodeStatus, VideoToolboxDecoder};
 
 /// 紧密排列的 YUV420P（I420）视频帧，可直接上传为 GPU 纹理。
 #[derive(Clone)]
@@ -24,6 +30,8 @@ pub struct DecodedYuvFrame {
 }
 
 pub enum MirrorVideoDecoder {
+    #[cfg(target_os = "macos")]
+    VideoToolbox(VideoToolboxDecoder),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     LibAvCodec(LinuxAvCodecDecoder),
     #[cfg(target_os = "windows")]
@@ -33,6 +41,16 @@ pub enum MirrorVideoDecoder {
 
 impl MirrorVideoDecoder {
     pub fn new(codec: VideoCodec) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(dec) = VideoToolboxDecoder::new(codec) {
+                info!(
+                    ?codec,
+                    "Using macOS VideoToolbox hardware low-delay video decoder"
+                );
+                return Some(Self::VideoToolbox(dec));
+            }
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             if let Some(dec) = LinuxAvCodecDecoder::new(codec) {
@@ -70,6 +88,39 @@ impl MirrorVideoDecoder {
         out: &mut Vec<DecodedYuvFrame>,
     ) -> bool {
         match self {
+            #[cfg(target_os = "macos")]
+            Self::VideoToolbox(dec) => match dec.decode_opts_status(annex_b, emit_yuv, out) {
+                VideoToolboxDecodeStatus::Ok => true,
+                VideoToolboxDecodeStatus::WaitingForParameterSets
+                | VideoToolboxDecodeStatus::FrameError => false,
+                VideoToolboxDecodeStatus::SessionInitFailed => {
+                    let codec = dec.codec();
+                    let fallback = if let Some(av) = LinuxAvCodecDecoder::new(codec) {
+                        warn!(
+                            ?codec,
+                            "macOS VideoToolbox 延迟会话初始化失败，回退至 libavcodec 解码器并重放当前关键帧"
+                        );
+                        Some(Self::LibAvCodec(av))
+                    } else if let Some(pipe) = FfmpegYuvPipeDecoder::new(codec) {
+                        warn!(
+                            ?codec,
+                            "macOS VideoToolbox 延迟会话初始化失败，回退至 ffmpeg pipe 解码器并重放当前关键帧"
+                        );
+                        Some(Self::FfmpegPipe(pipe))
+                    } else {
+                        warn!(
+                            ?codec,
+                            "macOS VideoToolbox 延迟会话初始化失败且无可用回退解码器"
+                        );
+                        None
+                    };
+                    let Some(next_decoder) = fallback else {
+                        return false;
+                    };
+                    *self = next_decoder;
+                    self.decode_annex_b_opts(annex_b, emit_yuv, out)
+                }
+            },
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::LibAvCodec(dec) => dec.decode_opts(annex_b, emit_yuv, out),
             #[cfg(target_os = "windows")]
@@ -150,4 +201,65 @@ pub(super) unsafe fn copy_avframe_to_yuv420p(
         u_plane,
         v_plane,
     })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn videotoolbox_waiting_params_does_not_trigger_fallback_but_session_init_failure_replays_keyframe()
+    {
+        let mut vt = VideoToolboxDecoder::new(VideoCodec::H264).expect("videotoolbox init");
+        vt.set_force_session_init_fail_for_test(true);
+        let mut decoder = MirrorVideoDecoder::VideoToolbox(vt);
+        let mut frames = Vec::new();
+
+        // 参数集尚未齐全时仅返回 false，不应触发解码器降级。
+        let sps_only = [0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E];
+        assert!(!decoder.decode_annex_b_opts(&sps_only, true, &mut frames));
+        assert!(matches!(decoder, MirrorVideoDecoder::VideoToolbox(_)));
+
+        // 若本机具备 ffmpeg，构造真实 64x64 H.264 IDR 验证降级后立即重放并产出 YUV 帧。
+        let Ok(output) = std::process::Command::new("ffmpeg")
+            .args([
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x64:rate=1",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "libx264",
+                "-tune",
+                "zerolatency",
+                "-pix_fmt",
+                "yuv420p",
+                "-f",
+                "h264",
+                "pipe:1",
+            ])
+            .output()
+        else {
+            return;
+        };
+        if !output.status.success() || output.stdout.is_empty() {
+            return;
+        }
+
+        let decoded = decoder.decode_annex_b_opts(&output.stdout, true, &mut frames);
+        assert!(
+            !matches!(decoder, MirrorVideoDecoder::VideoToolbox(_)),
+            "SessionInitFailed 后应已切换为回退解码器"
+        );
+        assert!(decoded, "回退解码器应立即重放当前关键帧并解码成功");
+        assert!(
+            !frames.is_empty(),
+            "回退并重放关键帧后应立即产出 YUV420P 帧"
+        );
+        assert_eq!(frames[0].width, 64);
+        assert_eq!(frames[0].height, 64);
+    }
 }

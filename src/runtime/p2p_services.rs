@@ -554,6 +554,7 @@ mod clipboard_stream_tests {
         crate::services::file_transfer::channel_adapter::register(
             &host.registry,
             registered.clone(),
+            false,
         )
         .unwrap();
         // 旧 fallback 引擎装有同意处理器；本测试必须经 Registry 选择未装处理器的真实业务实例。

@@ -140,6 +140,12 @@ fn golden_device_info_sync_preserves_pc_identity_invariants() {
         adv_key: vec![0xAB; 32],
         ..Default::default()
     };
+    let mut polluted = frame.clone();
+    polluted.medium_types = 128 | 2;
+    assert!(
+        build_device_info_sync(polluted).is_err(),
+        "携带非零 medium_types 的设备宣告会向对端 DevRepo 注入幽灵在线介质，必须被拒绝"
+    );
     let wire = build_device_info_sync(frame).expect("encode SyncDeviceInfo");
     match parse_device_info_exchange(&wire).expect("decode SyncDeviceInfo") {
         DeviceInfoExchange::Request { device, .. } => {
@@ -148,6 +154,7 @@ fn golden_device_info_sync_preserves_pc_identity_invariants() {
             assert_eq!(device.adv_key.len(), 32);
             assert_eq!(device.device_id.len(), 8);
             assert_eq!(device.device_id_short.len(), 8);
+            assert_eq!(device.medium_types, 0);
             assert!(device.device_id.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
         }
         _ => panic!("expected DeviceInfoExchange::Request"),

@@ -22,6 +22,16 @@ impl Runtime {
         peer_ip: &str,
     ) -> CommandResult<(bool, bool)> {
         self.require_mirror_relay()?;
+        let check_target = if !target_device_id.trim().is_empty() {
+            target_device_id
+        } else {
+            peer_ip
+        };
+        self.require_target_capability(
+            check_target,
+            |caps| caps.screen_mirror,
+            "该设备不支持镜像投屏",
+        )?;
         let peer_ip = peer_ip.trim().to_owned();
         if !target_device_id.is_empty() && !peer_ip.is_empty() {
             self.plugin_host
@@ -40,7 +50,9 @@ impl Runtime {
         }
         if !reset_key.is_empty() {
             let _ = self.plugin_host.mirror_cast.drain_outbound_for(reset_key);
-            self.plugin_host.mirror_cast.clear_session_for(reset_key);
+            self.plugin_host
+                .mirror_cast
+                .clear_stale_session_for(reset_key);
         } else {
             let _ = self.plugin_host.mirror_cast.drain_outbound();
         }
@@ -168,43 +180,376 @@ impl Runtime {
         (next, delivered)
     }
 
+    /// 通过独立 WLAN 逻辑通道 `com.xiaomi.mirror:RecentApps` 拉取手机最近任务列表。
     pub(crate) fn query_recent_apps(
-        &self,
+        self: &Arc<Self>,
         peer_id: &str,
     ) -> CommandResult<(
         usize,
         Vec<crate::services::mirror::protocol::RecentAppEntry>,
     )> {
-        self.require_mirror_relay()?;
-        self.plugin_host
-            .mirror_cast
-            .queue_query_recent_apps_for(peer_id);
-        let delivered = if peer_id.is_empty() {
-            self.plugin_host.flush_outbound().0
-        } else {
-            self.plugin_host.flush_outbound_for(peer_id)
+        use crate::services::mirror::protocol::{
+            MirrorCastMessage, ProtoRecentApps, MIRROR_RECENT_APPS_TRUST_LEVEL,
         };
-        let cached = self.plugin_host.mirror_cast.recent_apps(peer_id);
-        Ok((delivered, cached))
+        use interconnect_core::sdk::{DeliveryState, MediumKind};
+        use std::time::{Duration, Instant};
+
+        self.require_mirror_relay()?;
+        self.require_target_capability(
+            peer_id,
+            |caps| caps.screen_mirror,
+            "该设备不支持应用流转与投屏",
+        )?;
+
+        let snapshot = self.engine.snapshot();
+        let peer = if peer_id.trim().is_empty() {
+            let wlan_peers: Vec<_> = snapshot
+                .message_center_peers
+                .iter()
+                .filter(|entry| entry.medium == MediumKind::Wlan)
+                .map(|entry| entry.peer.short_id)
+                .collect();
+            if wlan_peers.len() == 1 {
+                wlan_peers[0]
+            } else {
+                return Err(CommandError::new(
+                    "device_offline",
+                    "设备未建立局域网连接，无法同步最近应用",
+                ));
+            }
+        } else {
+            self.resolve_sdk_peer(peer_id).ok_or_else(|| {
+                CommandError::new("device_offline", "设备未建立局域网连接，无法同步最近应用")
+            })?
+        };
+        let has_wlan = snapshot
+            .message_center_peers
+            .iter()
+            .any(|entry| entry.peer.short_id == peer && entry.medium == MediumKind::Wlan);
+        let Some(routes) = self.engine.routing_handle() else {
+            return Err(CommandError::new(
+                "device_offline",
+                "设备未建立局域网连接，无法同步最近应用",
+            ));
+        };
+        if !has_wlan {
+            return Err(CommandError::new(
+                "device_offline",
+                "设备未建立局域网连接，无法同步最近应用",
+            ));
+        }
+
+        let peer_key = peer.to_string();
+        if !peer_id.trim().is_empty() {
+            self.plugin_host
+                .mirror_cast
+                .bind_recent_apps_alias(&peer_key, peer_id);
+        }
+        let observed = self.plugin_host.mirror_cast.recent_apps_revision();
+        let service_name = self
+            .plugin_host
+            .mirror_cast
+            .resolve_recent_apps_service(&peer_key, peer_id);
+        let payload = MirrorCastMessage::RecentApps(ProtoRecentApps::request()).encode();
+        let stop = self.engine.stop_token();
+        let is_cancelled = || self.is_closed() || stop.as_ref().is_some_and(|s| s.is_stopped());
+
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let trust_candidates = [MIRROR_RECENT_APPS_TRUST_LEVEL, 0x30, 0x28];
+
+        for (idx, &trust) in trust_candidates.iter().enumerate() {
+            if is_cancelled() {
+                return Err(CommandError::new("runtime_closed", "互联服务已停止"));
+            }
+            let (sender, receipt) = routes
+                .send_or_open_with_receipt(peer, &service_name, payload.clone(), Some(trust))
+                .map_err(|err| {
+                    tracing::warn!(%service_name, trust, %err, "最近应用查询请求入队失败");
+                    CommandError::new(
+                        "recent_apps_route_failed",
+                        format!("发送最近应用查询失败：{err}"),
+                    )
+                })?;
+
+            let delivery = loop {
+                if is_cancelled() {
+                    receipt.cancel_queued();
+                    return Err(CommandError::new("runtime_closed", "互联服务已停止"));
+                }
+                let snap = receipt.wait_terminal(Duration::from_millis(50));
+                if snap.state.is_terminal() {
+                    break snap;
+                }
+                if Instant::now() >= deadline {
+                    receipt.cancel_queued();
+                    return Err(CommandError::new("timeout", "发送最近应用查询超时"));
+                }
+            };
+
+            match delivery.state {
+                DeliveryState::Submitted => {
+                    let wait_budget = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_secs(6));
+                    let updated = self.plugin_host.mirror_cast.wait_recent_apps_updated(
+                        observed,
+                        wait_budget,
+                        is_cancelled,
+                    );
+                    if updated {
+                        self.changes.notify(super::Domain::Mirror);
+                        let list = self.plugin_host.mirror_cast.recent_apps(peer_id);
+                        return Ok((1, list));
+                    }
+                    tracing::warn!(%service_name, trust, "已发送最近应用查询但等待手机响应超时");
+                    return Err(CommandError::new(
+                        "timeout",
+                        "等待手机返回最近应用列表超时",
+                    ));
+                }
+                DeliveryState::NotSent => {
+                    let ch_snap = sender.snapshot();
+                    let detail = ch_snap
+                        .detail
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("对端拒绝逻辑通道");
+                    if ch_snap.wire_status == Some(52019) && idx + 1 < trust_candidates.len() {
+                        tracing::info!(
+                            %service_name,
+                            trust,
+                            next_trust = trust_candidates[idx + 1],
+                            "最近应用通道信任等级不匹配 (52019)，尝试切换信任等级重试"
+                        );
+                        continue;
+                    }
+                    tracing::warn!(
+                        %service_name,
+                        trust,
+                        wire_status = ?ch_snap.wire_status,
+                        detail,
+                        "最近应用 WLAN 通道建连失败"
+                    );
+                    return Err(CommandError::new(
+                        "recent_apps_route_failed",
+                        format!(
+                            "获取最近应用失败：通道被拒绝 (status={:?}, {detail})",
+                            ch_snap.wire_status
+                        ),
+                    ));
+                }
+                DeliveryState::OutcomeUnknown => {
+                    return Err(CommandError::new("timeout", "发送最近应用查询超时"));
+                }
+                DeliveryState::Queued | DeliveryState::Claimed => {
+                    receipt.cancel_queued();
+                    return Err(CommandError::new("timeout", "发送最近应用查询超时"));
+                }
+            }
+        }
+
+        Err(CommandError::new(
+            "recent_apps_route_failed",
+            "获取最近应用失败：未找到兼容的通道信任等级",
+        ))
     }
 
+    /// 通过 `com.xiaomi.mirror:cast` 发送 `ProtoRequestAppScreen`（`msg_type = 62`）在独立窗口打开手机最近应用。
     pub(crate) fn open_recent_app(
-        &self,
+        self: &Arc<Self>,
         target_device: &str,
-        session_id: u64,
+        _session_id: u64,
         package_name: &str,
     ) -> CommandResult<usize> {
-        self.require_mirror_relay()?;
-        self.plugin_host.mirror_cast.queue_open_recent_app_for(
-            target_device,
-            session_id,
-            package_name,
-        );
-        let delivered = if target_device.is_empty() {
-            self.plugin_host.flush_outbound().0
-        } else {
-            self.plugin_host.flush_outbound_for(target_device)
+        use crate::services::mirror::protocol::{
+            MIRROR_CAST_FULL_SERVICE_NAME, MIRROR_CAST_TRUST_LEVEL,
         };
-        Ok(delivered)
+        use interconnect_core::sdk::{DeliveryState, MediumKind};
+        use std::time::{Duration, Instant};
+
+        self.require_mirror_relay()?;
+        self.require_target_capability(
+            target_device,
+            |caps| caps.screen_mirror,
+            "该设备不支持应用流转与投屏",
+        )?;
+        let pkg = package_name.trim();
+        if pkg.is_empty() {
+            return Err(CommandError::new("invalid_package", "应用包名不能为空"));
+        }
+
+        let snapshot = self.engine.snapshot();
+        let peer = if target_device.trim().is_empty() {
+            let wlan_peers: Vec<_> = snapshot
+                .message_center_peers
+                .iter()
+                .filter(|entry| entry.medium == MediumKind::Wlan)
+                .map(|entry| entry.peer.short_id)
+                .collect();
+            (wlan_peers.len() == 1).then(|| wlan_peers[0])
+        } else {
+            self.resolve_sdk_peer(target_device)
+        };
+        let ready_entry = peer.and_then(|id| {
+            snapshot
+                .message_center_peers
+                .iter()
+                .find(|entry| entry.peer.short_id == id && entry.medium == MediumKind::Wlan)
+                .cloned()
+        });
+
+        if let (Some(ready), Some(routes), Some(stop)) = (
+            ready_entry,
+            self.engine.routing_handle(),
+            self.engine.stop_token(),
+        ) {
+            let peer_id = ready.peer.short_id;
+            let peer_key = peer_id.to_string();
+            let peer_ip = ready.peer.endpoint.map(|ep| ep.ip().to_string());
+            if let Some(ip) = peer_ip.as_deref() {
+                self.plugin_host
+                    .mirror_cast
+                    .set_peer_ip(&peer_key, ip.to_owned());
+            }
+            let support_screen_from = snapshot.peer_metadata.iter().any(|entry| {
+                entry.medium == MediumKind::Wlan
+                    && entry.peer.short_id == peer_id
+                    && entry.metadata.mirror_support_screen_from
+            });
+            let had_stopped_op = self
+                .plugin_host
+                .cast
+                .operation_for(&peer_key)
+                .or_else(|| {
+                    (!target_device.trim().is_empty())
+                        .then(|| self.plugin_host.cast.operation_for(target_device))
+                        .flatten()
+                })
+                .is_some_and(|op| op.is_stopped());
+            if had_stopped_op {
+                if let Some(sender) = routes.sender_for(&peer_key, MIRROR_CAST_FULL_SERVICE_NAME) {
+                    sender.close();
+                }
+                self.plugin_host
+                    .mirror_cast
+                    .clear_stale_session_for(&peer_key);
+            }
+
+            let mut targets: Vec<&str> = vec![peer_key.as_str()];
+            if !target_device.trim().is_empty() {
+                targets.push(target_device.trim());
+            }
+            if let Some(ip) = peer_ip.as_deref() {
+                targets.push(ip);
+            }
+            let (operation, created_new) = self.plugin_host.cast.ensure_operation(&targets, &stop);
+            let frame = self
+                .plugin_host
+                .mirror_cast
+                .encode_open_recent_app(pkg, support_screen_from);
+            let (sender, receipt) = match routes.send_or_open_with_receipt(
+                peer_id,
+                MIRROR_CAST_FULL_SERVICE_NAME,
+                frame,
+                Some(MIRROR_CAST_TRUST_LEVEL),
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if created_new {
+                        self.plugin_host.cast.finish_operation(&operation);
+                    }
+                    tracing::warn!(package = pkg, %err, "打开手机应用请求入队失败");
+                    return Err(CommandError::new(
+                        "mirror_app_open_failed",
+                        format!("打开手机应用失败：{err}"),
+                    ));
+                }
+            };
+
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let delivery = loop {
+                if self.is_closed() || stop.is_stopped() || operation.is_stopped() {
+                    receipt.cancel_queued();
+                    if created_new {
+                        self.plugin_host.cast.finish_operation(&operation);
+                    }
+                    return Err(CommandError::new("runtime_closed", "投屏服务已停止"));
+                }
+                let snap = receipt.wait_terminal(Duration::from_millis(50));
+                if snap.state.is_terminal() {
+                    break snap;
+                }
+                if Instant::now() >= deadline {
+                    receipt.cancel_queued();
+                    if created_new {
+                        self.plugin_host.cast.finish_operation(&operation);
+                    }
+                    return Err(CommandError::new("timeout", "发送打开手机应用请求超时"));
+                }
+            };
+
+            return match delivery.state {
+                DeliveryState::Submitted => {
+                    tracing::info!(
+                        package = pkg,
+                        support_screen_from,
+                        "已通过 com.xiaomi.mirror:cast 提交打开手机应用请求"
+                    );
+                    self.changes.notify(super::Domain::Mirror);
+                    Ok(1)
+                }
+                DeliveryState::NotSent => {
+                    let ch = sender.snapshot();
+                    let detail = ch
+                        .detail
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("投屏通道未建立");
+                    if created_new {
+                        self.plugin_host.cast.finish_operation(&operation);
+                    }
+                    tracing::warn!(
+                        package = pkg,
+                        wire_status = ?ch.wire_status,
+                        detail,
+                        "打开手机应用失败：投屏通道被拒绝"
+                    );
+                    Err(CommandError::new(
+                        "mirror_app_open_failed",
+                        format!(
+                            "打开手机应用失败：投屏通道被拒绝 (status={:?}, {detail})",
+                            ch.wire_status
+                        ),
+                    ))
+                }
+                DeliveryState::OutcomeUnknown | DeliveryState::Queued | DeliveryState::Claimed => {
+                    receipt.cancel_queued();
+                    if created_new {
+                        self.plugin_host.cast.finish_operation(&operation);
+                    }
+                    Err(CommandError::new("timeout", "发送打开手机应用请求超时"))
+                }
+            };
+        }
+
+        // 无实时 WLAN MessageCenter 时，仅在已存在直连/P2P 投屏会话时回退至定向队列。
+        if self.plugin_host.mirror_cast.has_session_for(target_device) {
+            self.plugin_host
+                .mirror_cast
+                .queue_open_recent_app_for(target_device, pkg, false);
+            let delivered = if target_device.is_empty() {
+                self.plugin_host.flush_outbound().0
+            } else {
+                self.plugin_host.flush_outbound_for(target_device)
+            };
+            if delivered > 0 {
+                self.changes.notify(super::Domain::Mirror);
+                return Ok(delivered);
+            }
+        }
+        Err(CommandError::new(
+            "device_offline",
+            "设备未建立局域网连接，无法打开手机应用",
+        ))
     }
 }

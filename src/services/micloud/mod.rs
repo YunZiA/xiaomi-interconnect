@@ -5,6 +5,8 @@
 
 pub mod client;
 pub mod passport;
+pub mod qr_login;
 
 pub use self::client::*;
 pub use self::passport::*;
+pub use self::qr_login::*;

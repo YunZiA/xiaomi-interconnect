@@ -15,6 +15,7 @@ use std::sync::Mutex;
 
 mod ble_run_state;
 mod ble_credentials;
+mod ble_outbound_clipboard;
 mod mishare_listener;
 
 
@@ -54,12 +55,17 @@ pub(super) struct TransportState {
     pub(super) connected_xiaomi_devices: Mutex<HashSet<String>>,
     pub(super) sdk_peer_aliases: Mutex<HashMap<String, crate::continuity::netbus::peer::ShortDeviceId>>,
     pub(super) ble_authenticated_devices: Mutex<HashSet<String>>,
-    pub(super) ble_device_addresses:
-        Mutex<HashMap<String, interconnect_core::driver_api::BleAddress>>,
+    pub(super) ble_device_endpoints:
+        Mutex<HashMap<String, interconnect_core::driver_api::BleEndpoint>>,
     pub(super) ble_admission: Mutex<Option<BleAdmission>>,
+    pub(super) ble_outbound_clipboard: ble_outbound_clipboard::BleOutboundClipboardState,
     pub(super) ble_learned_d2d: Mutex<HashMap<String, ([u8; 32], u32)>>,
     /// 正在进行的蓝牙响铃会话唤醒信号，供用户点击停止时立即在同连接上发送 StopRing。
     pub(super) ble_ringfind_sessions: Mutex<HashMap<String, Arc<crate::services::ringfind::remote_state::BleRingAttempt>>>,
+    /// 正在进行的蓝牙个人热点会话唤醒信号，供用户点击关闭时在同连接上取消或发送关闭帧。
+    pub(super) ble_hotspot_sessions: Mutex<HashMap<String, Arc<crate::services::hotspot::remote_state::BleHotspotAttempt>>>,
+    /// 各设备在途的自动连接热点 Wi-Fi 后台任务取消标志。
+    pub(super) hotspot_wifi_tasks: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub(super) xiaomi_inbound: Mutex<Option<XiaomiInboundService>>,
     pub(super) service_start_count: AtomicU64,
     pub(super) service_requested: AtomicBool,
@@ -207,4 +213,5 @@ mod clipboard_sync;
 pub(super) mod devices;
 mod mirror_cast;
 mod mishare;
+mod hotspot;
 mod ringfind;

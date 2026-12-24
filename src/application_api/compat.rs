@@ -20,27 +20,55 @@ pub(crate) struct UiSocketWorker {
 }
 
 impl UiSocketWorker {
+    #[allow(dead_code)]
     pub(crate) fn start(listener: UnixListener, client: &super::AppClient) -> Self {
         let activated = Arc::new(Notify::new());
         let signal = activated.clone();
-        let owner = Arc::downgrade(&client.runtime);
-        let task = crate::host::async_rt::spawn(async move {
-            let listener = match tokio::net::UnixListener::from_std(listener) {
-                Ok(listener) => listener,
-                Err(error) => {
-                    tracing::warn!(%error, "无法启动单实例控制监听");
-                    return;
-                }
-            };
-            serve_listener(listener, owner, signal).await;
+        let owner = client.runtime().map(Arc::downgrade).unwrap_or_default();
+        let on_activate: Arc<dyn Fn() + Send + Sync> = Arc::new(move || signal.notify_one());
+        let task = spawn_socket_worker(listener, owner, on_activate);
+        Self { activated, task }
+    }
+
+    /// 供后台守护进程挂载 Unix v1 兼容套接字；收到 `"activate"` 时直接触发宿主激活回调。
+    pub(crate) fn start_for_daemon(
+        listener: UnixListener,
+        runtime: Arc<Runtime>,
+        on_activate: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let activated = Arc::new(Notify::new());
+        let signal = activated.clone();
+        let owner = Arc::downgrade(&runtime);
+        let combined: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            signal.notify_one();
+            on_activate();
         });
+        let task = spawn_socket_worker(listener, owner, combined);
         Self { activated, task }
     }
 
     /// 连续启动只需抬窗一次，窗口准备好之前收到的激活请求也会保留。
+    #[allow(dead_code)]
     pub(crate) async fn activation(&self) {
         self.activated.notified().await;
     }
+}
+
+fn spawn_socket_worker(
+    listener: UnixListener,
+    owner: Weak<Runtime>,
+    on_activate: Arc<dyn Fn() + Send + Sync>,
+) -> tokio::task::JoinHandle<()> {
+    crate::host::async_rt::spawn(async move {
+        let listener = match tokio::net::UnixListener::from_std(listener) {
+            Ok(listener) => listener,
+            Err(error) => {
+                tracing::warn!(%error, "无法启动单实例控制监听");
+                return;
+            }
+        };
+        serve_listener(listener, owner, on_activate).await;
+    })
 }
 
 impl Drop for UiSocketWorker {
@@ -52,7 +80,7 @@ impl Drop for UiSocketWorker {
 async fn serve_listener(
     listener: tokio::net::UnixListener,
     owner: Weak<Runtime>,
-    signal: Arc<Notify>,
+    on_activate: Arc<dyn Fn() + Send + Sync>,
 ) {
     // 慢连接不得阻塞后续唤醒请求；JoinSet 限制在途连接数，监听器退出时会取消子任务。
     let mut connections = tokio::task::JoinSet::new();
@@ -61,7 +89,7 @@ async fn serve_listener(
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     if connections.len() < MAX_CONNECTIONS {
-                        connections.spawn(serve_connection(stream, owner.clone(), signal.clone()));
+                        connections.spawn(serve_connection(stream, owner.clone(), on_activate.clone()));
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
@@ -78,7 +106,7 @@ async fn serve_listener(
 async fn serve_connection(
     mut stream: tokio::net::UnixStream,
     owner: Weak<Runtime>,
-    signal: Arc<Notify>,
+    on_activate: Arc<dyn Fn() + Send + Sync>,
 ) {
     // 文件权限可能被外部修改，读取请求前还要验证内核报告的对端身份。
     let Ok(peer) = stream.peer_cred() else {
@@ -93,7 +121,7 @@ async fn serve_connection(
     };
     let line = line.trim();
     if line == "activate" {
-        signal.notify_one();
+        on_activate();
     } else if line.starts_with('{') {
         let Some(runtime) = owner.upgrade() else {
             return;
@@ -222,11 +250,11 @@ mod tests {
         let settings = backend.client.subscribe(Domain::Settings);
         let history = backend.client.subscribe(Domain::Clipboard);
         let (server, mut peer) = tokio::net::UnixStream::pair().unwrap();
-        let owner = Arc::downgrade(&backend.client.runtime);
+        let owner = Arc::downgrade(backend.client.test_runtime());
         let task = tokio::spawn(serve_connection(
             server,
             owner,
-            Arc::new(Notify::new()),
+            Arc::new(|| {}),
         ));
         peer.write_all(
             br#"{"version":1,"method":"config.notifications.set","params":{"enabled":false}}"#,
@@ -295,7 +323,12 @@ mod tests {
         let path = std::env::temp_dir().join(format!("ui-socket-fixture-{}", uuid::Uuid::new_v4()));
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let signal = Arc::new(Notify::new());
-        let server = tokio::spawn(serve_listener(listener, Weak::new(), signal.clone()));
+        let trigger = signal.clone();
+        let server = tokio::spawn(serve_listener(
+            listener,
+            Weak::new(),
+            Arc::new(move || trigger.notify_one()),
+        ));
         let idle = tokio::net::UnixStream::connect(&path).await.unwrap();
         let mut activating = tokio::net::UnixStream::connect(&path).await.unwrap();
         activating.write_all(b"activate\n").await.unwrap();

@@ -7,18 +7,48 @@ use super::{
 
 pub(crate) const HISTORY_PAGE_SIZE: usize = 64;
 
+/// `serde` 未开启 `rc` feature，通知来源过滤集合按 `Option<HashSet<i64>>` 编解码。
+mod option_arc_hashset {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    pub(super) fn serialize<S>(
+        value: &Option<Arc<HashSet<i64>>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        value.as_deref().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<Option<Arc<HashSet<i64>>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(Option::<HashSet<i64>>::deserialize(deserializer)?.map(Arc::new))
+    }
+}
+
 /// 设备详情与剪贴板列表互斥。通知范围按来源索引选取，None 表示全部设备。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum HistoryQuery {
     #[default]
     Hidden,
     Clipboard { filter: HistoryFilter, search: String, ascending: bool },
     Device { id: String, name: String },
-    Notifications { ids: Option<std::sync::Arc<std::collections::HashSet<i64>>>, search: String },
+    Notifications {
+        #[serde(with = "option_arc_hashset")]
+        ids: Option<std::sync::Arc<std::collections::HashSet<i64>>>,
+        search: String,
+    },
 }
 
 /// 只有同一版本的续页才携带上一页末项主键。刷新时从头恢复已展开的范围。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct HistoryRead {
     pub query: HistoryQuery,
     pub after: Option<i64>,
@@ -29,7 +59,10 @@ pub(crate) struct HistoryRead {
 
 impl AppClient {
     pub(crate) fn subscribe(&self, domain: Domain) -> Subscription {
-        self.runtime.changes.subscribe(domain)
+        match &self.backend {
+            super::client::ClientBackend::InProcess(runtime) => runtime.changes.subscribe(domain),
+            super::client::ClientBackend::Ipc(ipc) => ipc.changes.subscribe(domain),
+        }
     }
 
     #[cfg(test)]
@@ -43,7 +76,12 @@ impl AppClient {
                 }
                 Err(error) => {
                     tracing::warn!(?domain, %error, "初始化业务状态失败，通知已订阅的观察器重试");
-                    self.runtime.changes.notify(domain);
+                    match &self.backend {
+                        super::client::ClientBackend::InProcess(runtime) => {
+                            runtime.changes.notify(domain)
+                        }
+                        super::client::ClientBackend::Ipc(ipc) => ipc.changes.notify(domain),
+                    }
                 }
             }
         }
@@ -59,6 +97,16 @@ impl AppClient {
     ) -> AppResult<Update> {
         #[cfg(test)]
         self.reads[domain as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(ipc) = self.ipc_client() {
+            return match ipc.request_blocking(crate::ipc::protocol::RpcRequest::ReadDomain {
+                domain,
+                tasks,
+                history,
+            })? {
+                crate::ipc::protocol::RpcResponse::Update(update) => Ok(update),
+                _ => Err(Self::unexpected_ipc_response()),
+            };
+        }
         Ok(match domain {
             Domain::Account => self.account().snapshot().into(),
             Domain::Device => self.device().snapshot().into(),

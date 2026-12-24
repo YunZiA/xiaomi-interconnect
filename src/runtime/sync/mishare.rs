@@ -18,9 +18,10 @@ impl Runtime {
     pub(crate) fn send_mishare_to_device(
         self: &Arc<Self>,
         file_path: &Path,
-        transfer_id: &str,
+        meta: &crate::services::file_transfer::protocol::FileTransferMetaRequest,
         target: &str,
     ) -> anyhow::Result<(String, &'static str)> {
+        let transfer_id = meta.transfer_id.as_str();
         let account_generation = self.account_session_generation();
         let stop = self.engine.stop_token();
         if self.file_transfer.is_cancelled(transfer_id) {
@@ -112,7 +113,7 @@ impl Runtime {
             if let Some(peer) = ready {
                 let routes = self.engine.routing_handle().context("互传所属认证路由已撤销")?;
                     self.file_transfer.set_transfer_context(transfer_id, &target_name, "Wi-Fi", Some(file_path));
-                    self.file_transfer.send_file_via_native_wlan(&routes, peer, file_path, transfer_id, &self.device_name())?;
+                    self.file_transfer.send_file_via_native_wlan(&routes, peer, file_path, meta.clone(), &self.device_name())?;
                     self.file_transfer.set_transfer_context(transfer_id, &target_name, "Wi-Fi", Some(file_path));
                     return Ok((target_name, "continuity_kcp"));
             }
@@ -148,23 +149,18 @@ impl Runtime {
 
         // 3. 回退尝试 BLE GATT 互联通道（`com.miui.mishare.connectivity:miShareBasic`）
         if let Some(dev) = matched_device.as_ref() {
-            let ble_addr = self.admitted_ble_route_address(&dev.device_id);
+            let ble_endpoint = self.admitted_ble_route_endpoint(&dev.device_id);
             let adapter = self.ble_central();
             if self.file_transfer.is_cancelled(transfer_id) {
                 anyhow::bail!("MiShare transfer cancelled by user");
             }
-            if let (Some(addr), Some(adapter)) = (ble_addr, adapter) {
+            if let (Some(endpoint), Some(adapter)) = (ble_endpoint, adapter) {
                 anyhow::ensure!(self.account_session_generation() == account_generation, "互传所属账号已变化");
                 let p2p_stop = stop.context("互传所属 SDK 运行代次未就绪")?;
                 p2p_stop.check()?;
                 let cancel_stop = p2p_stop.clone();
                 let cancel_runtime = Arc::downgrade(self);
-                let meta =
-                    crate::services::file_transfer::FileTransferEngine::prepare_outbound_meta(
-                        file_path,
-                        transfer_id,
-                    )?;
-                self.file_transfer.begin_outbound_progress(&meta);
+                self.file_transfer.begin_outbound_progress(meta);
                 self.file_transfer.set_transfer_context(
                     transfer_id,
                     &target_name,
@@ -183,13 +179,14 @@ impl Runtime {
                 let local_device_info = local_device_info.clone();
                 let route_runtime = Arc::clone(self);
                 let route_id = dev.device_id.clone();
+                let endpoint_for_cmd = endpoint.clone();
                 let res = crate::host::async_rt::block_on(async move {
                     let can_connect = || !route_runtime.file_transfer.is_cancelled(&tid) && !p2p_stop.is_stopped() && route_runtime.account_session_generation() == account_generation
-                        && route_runtime.cross_device_flow_enabled() && route_runtime.admitted_ble_route_address(&route_id) == Some(addr);
+                        && route_runtime.cross_device_flow_enabled() && route_runtime.is_ble_endpoint_admitted(&route_id, &endpoint_for_cmd);
                     crate::services::file_transfer::ble_gatt::MiShareGattSession::send_mishare_file(
                         adapter,
                         ft.clone(),
-                        addr,
+                        endpoint_for_cmd.clone(),
                         route_runtime.local_ble_short_id(),
                         &path_buf,
                         &tid,
@@ -227,7 +224,7 @@ impl Runtime {
                         }
                         Err(err) => {
                             if interconnect_core::sdk::ble::is_gatt_peer_disconnected(&err) { return Err(err); }
-                            tracing::warn!(%addr, ?err, "MiShare BLE GATT transfer attempt failed");
+                            tracing::warn!(%endpoint, ?err, "MiShare BLE GATT transfer attempt failed");
                             last_err = Some(err);
                         }
                     }

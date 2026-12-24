@@ -86,9 +86,26 @@ impl RpcPayload for HandoffService {
 }
 
 impl RpcPayload for HotspotService {
+    fn handle_rpc_context(&self, ctx: &ChannelContext, payload: &[u8]) -> Vec<Vec<u8>> {
+        let peer = ctx.peer.short_id.to_string();
+        if let Err(error) = self.handle_payload_leased(&peer, Some(&ctx.sender.lease_id()), payload) {
+            tracing::warn!(
+                %peer,
+                %error,
+                summary = %crate::services::hotspot::format_payload_header_summary(payload),
+                "LyraAccountApService payload rejected"
+            );
+        }
+        self.drain_outbound_for(&peer)
+    }
     fn handle_rpc_payload(&self, peer: &str, payload: &[u8]) -> Vec<Vec<u8>> {
         if let Err(error) = self.handle_payload(peer, payload) {
-            tracing::debug!(%peer, %error, "LyraAccountApService payload rejected");
+            tracing::warn!(
+                %peer,
+                %error,
+                summary = %crate::services::hotspot::format_payload_header_summary(payload),
+                "LyraAccountApService payload rejected"
+            );
         }
         self.drain_outbound_for(peer)
     }

@@ -1,17 +1,33 @@
 //! 剪贴板摘要行：通过动作回调供历史列表和设备详情共同使用，不持有页面状态。
 
-use crate::gpui_app::components::tokens::{FONT_CAPTION, FONT_MD, RADIUS_MD, RADIUS_SM};
-use super::ui_detail_icon_button;
+use super::{
+    record_meta, record_row, record_text, record_title, ui_file_icon_box, ui_icon_button,
+    FONT_BODY_COMPACT, FONT_CAPTION, RADIUS_MD, RECORD_HEIGHT_PX,
+};
 use crate::application_api::ClipboardItemView;
 use crate::gpui_app::{assets::resolve_clipboard_item_icon, theme::ThemePalette};
-use gpui::{
-    Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, div, img, prelude::*, px, svg,
-};
+use gpui::{div, img, prelude::*, px, Context, IntoElement, MouseButton, Role};
 
-/// 剪贴板单行：整行点击直接复制（核心高频动作），右侧合并来源时间与星标/详情图标。
+/// 设备详情已经限定了来源，仅在跨设备列表中显示来源名称。
+pub(crate) enum ClipboardRowScope {
+    AllDevices,
+    SingleDevice,
+}
+
+impl ClipboardRowScope {
+    /// 实际可点击的高度，不含主列表中卡片之间的间距。
+    pub(crate) fn row_height(&self) -> gpui::Pixels {
+        match self {
+            Self::AllDevices => px(RECORD_HEIGHT_PX),
+            Self::SingleDevice => px(36.0),
+        }
+    }
+}
+
+/// 点击整行复制，星标与详情单独处理点击，不触发复制。
 pub(crate) fn render_clipboard_row<T: 'static>(
     item: ClipboardItemView,
+    scope: ClipboardRowScope,
     palette: ThemePalette,
     cx: &mut Context<T>,
     copy: fn(&mut T, ClipboardItemView, &mut Context<T>),
@@ -23,110 +39,120 @@ pub(crate) fn render_clipboard_row<T: 'static>(
     let item_for_detail = item.clone();
 
     let type_icon_path = resolve_clipboard_item_icon(&item);
-    let single_line_preview = item.single_line_preview.clone();
-    let meta_text = if item.source_short.trim().is_empty() {
+    let single_device = matches!(scope, ClipboardRowScope::SingleDevice);
+    let meta_color = if single_device && palette.is_dark {
+        palette.text_secondary
+    } else {
+        palette.text_muted
+    };
+    let meta_text = if single_device || item.source_short.trim().is_empty() {
         item.relative_time()
     } else {
         format!("{} · {}", item.source_short, item.relative_time())
     };
-
-    div()
-        .id(("res-clip-row", id as usize))
-        .w_full()
-        .h(px(40.0))
-        .px_3()
-        .rounded(px(RADIUS_MD))
+    let row_id = ("res-clip-row", id as usize);
+    let preview = item.single_line_preview;
+    let row = match scope {
+        ClipboardRowScope::AllDevices => record_row(row_id, palette)
+            .child(
+                ui_file_icon_box(type_icon_path).debug_selector(|| format!("clipboard-icon-{id}")),
+            )
+            .child(
+                record_text()
+                    .child(
+                        record_title(palette)
+                            .debug_selector(|| format!("clipboard-content-{id}"))
+                            .child(preview),
+                    )
+                    .child(
+                        record_meta(palette)
+                            .debug_selector(|| format!("clipboard-meta-{id}"))
+                            .truncate()
+                            .child(meta_text),
+                    ),
+            ),
+        ClipboardRowScope::SingleDevice => div()
+            .id(row_id)
+            .w_full()
+            .px_4()
+            .rounded(px(RADIUS_MD))
+            .hover(move |s| s.bg(palette.surface_hover))
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+                img(type_icon_path)
+                    .size(px(18.0))
+                    .flex_shrink_0()
+                    .object_fit(gpui::ObjectFit::Contain),
+            )
+            .child(
+                div()
+                    .debug_selector(|| format!("clipboard-content-{id}"))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(FONT_BODY_COMPACT))
+                    .text_color(palette.text_primary)
+                    .child(preview),
+            )
+            .child(
+                div()
+                    .debug_selector(|| format!("clipboard-meta-{id}"))
+                    .flex_shrink_0()
+                    .max_w(px(150.0))
+                    .truncate()
+                    .text_size(px(FONT_CAPTION))
+                    .text_color(meta_color)
+                    .child(meta_text),
+            ),
+    };
+    let (star_icon, star_color, star_label) = if item.is_favorite {
+        ("icons/star_filled.svg", palette.favorite_star, "取消收藏")
+    } else {
+        ("icons/star.svg", meta_color, "收藏")
+    };
+    row.debug_selector(|| format!("clipboard-row-{id}"))
+        .h(scope.row_height())
         .overflow_hidden()
         .cursor_pointer()
-        .hover(|s| s.bg(palette.surface_hover))
         .on_click(cx.listener(move |this, _, _, cx| {
             copy(this, item_for_copy.clone(), cx);
         }))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .flex()
-                .items_center()
-                .gap_2p5()
-                .child(
-                    img(type_icon_path)
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .flex_shrink_0()
-                        .object_fit(gpui::ObjectFit::Contain),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .line_clamp(1)
-                        .text_size(px(FONT_MD))
-                        .text_color(palette.text_primary)
-                        .child(single_line_preview),
-                ),
-        )
         .child(
             div()
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap_1p5()
+                .gap_1()
                 .child(
-                    div()
-                        .max_w(px(150.0))
-                        .truncate()
-                        .pr_1()
-                        .text_size(px(FONT_CAPTION))
-                        .text_color(palette.text_muted)
-                        .child(meta_text),
-                )
-                .child(
-                    div()
-                        .id(("fav-star", id as usize))
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .flex_shrink_0()
-                        .rounded(px(RADIUS_SM))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(palette.surface_subtle))
+                    ui_icon_button(("fav-star", id as usize), star_icon, star_color, palette)
+                        .debug_selector(|| format!("clipboard-favorite-{id}"))
+                        .role(Role::Button)
+                        .aria_label(star_label)
+                        .when(single_device, |button| button.size(px(24.0)))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             favorite(this, id, cx);
-                        }))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            svg()
-                                .path(if item.is_favorite {
-                                    "icons/star_filled.svg"
-                                } else {
-                                    "icons/star.svg"
-                                })
-                                .size(px(14.5))
-                                .text_color(if item.is_favorite {
-                                    palette.favorite_star
-                                } else {
-                                    palette.text_muted.opacity(0.65).into()
-                                }),
-                        ),
+                        })),
                 )
                 .child(
-                    ui_detail_icon_button(("clip-row-detail-btn", id as usize), palette)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            detail(this, item_for_detail.clone(), cx);
-                        })),
+                    ui_icon_button(
+                        ("clip-row-detail-btn", id as usize),
+                        "icons/info.svg",
+                        meta_color,
+                        palette,
+                    )
+                    .debug_selector(|| format!("clipboard-detail-{id}"))
+                    .role(Role::Button)
+                    .aria_label("查看详情")
+                    .when(single_device, |button| button.size(px(24.0)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        detail(this, item_for_detail.clone(), cx);
+                    })),
                 ),
         )
 }

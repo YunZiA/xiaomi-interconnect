@@ -4,16 +4,18 @@ use std::collections::VecDeque;
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, EntityInputHandler, EventEmitter,
-    FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, ShapedLine, SharedString, Window, actions, div, prelude::*, px,
+    actions, div, prelude::*, px, App, Bounds, ClipboardItem, Context, CursorStyle,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, KeyBinding, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ShapedLine, SharedString, Window,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::gpui_app::theme::{ThemePalette, current_theme_mode};
+use crate::gpui_app::theme::{current_theme_mode, ThemePalette};
 
 mod ime;
 mod layout;
+mod paragraph;
+mod rich;
 use layout::TextElement;
 
 actions!(
@@ -37,6 +39,9 @@ actions!(
         Copy,
         Submit,
         Undo,
+        ToggleBold,
+        ToggleItalic,
+        ToggleUnderline,
     ]
 );
 
@@ -52,11 +57,14 @@ pub fn bind_text_input_keys(cx: &mut App) {
         KeyBinding::new("shift-right", SelectRight, Some("TextInput")),
         KeyBinding::new("shift-up", SelectUp, Some("TextInput")),
         KeyBinding::new("shift-down", SelectDown, Some("TextInput")),
-        KeyBinding::new("ctrl-a", SelectAll, Some("TextInput")),
-        KeyBinding::new("ctrl-v", Paste, Some("TextInput")),
-        KeyBinding::new("ctrl-c", Copy, Some("TextInput")),
-        KeyBinding::new("ctrl-x", Cut, Some("TextInput")),
-        KeyBinding::new("ctrl-z", Undo, Some("TextInput")),
+        crate::gpui_app::platform_key_binding("secondary-a", SelectAll, Some("TextInput"), cx),
+        crate::gpui_app::platform_key_binding("secondary-v", Paste, Some("TextInput"), cx),
+        crate::gpui_app::platform_key_binding("secondary-c", Copy, Some("TextInput"), cx),
+        crate::gpui_app::platform_key_binding("secondary-x", Cut, Some("TextInput"), cx),
+        crate::gpui_app::platform_key_binding("secondary-z", Undo, Some("TextInput"), cx),
+        crate::gpui_app::platform_key_binding("secondary-b", ToggleBold, Some("NoteBody"), cx),
+        crate::gpui_app::platform_key_binding("secondary-i", ToggleItalic, Some("NoteBody"), cx),
+        crate::gpui_app::platform_key_binding("secondary-u", ToggleUnderline, Some("NoteBody"), cx),
         KeyBinding::new("home", Home, Some("TextInput")),
         KeyBinding::new("end", End, Some("TextInput")),
         KeyBinding::new("enter", Submit, Some("TextInput")),
@@ -73,6 +81,7 @@ const MAX_UNDO_HISTORY: usize = 128;
 
 /// 保存一条可逆编辑；`replaced_range` 指向当前文本中撤销时要替换的字节范围。
 struct UndoEntry {
+    rich: Option<rich::RichState>,
     replaced_range: Range<usize>,
     previous_text: String,
     previous_selection: Range<usize>,
@@ -94,6 +103,9 @@ impl UndoEntry {
 /// 折行后的一条视觉行，记录排版字形与对应文档字节区间 `[start, end)`（不含 `\n`）。
 #[derive(Clone)]
 struct VisualLine {
+    origin: Point<Pixels>,
+    height: Pixels,
+    decoration: Option<paragraph::Decoration>,
     shaped: ShapedLine,
     doc_range: Range<usize>,
     /// 是否为所属逻辑行的最后一段（软折行中间段为 `false`，逻辑行末尾段为 `true`）。
@@ -101,17 +113,18 @@ struct VisualLine {
 }
 
 pub struct TextInput {
+    note: Option<Box<rich::Note>>,
     focus_handle: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
     obscure: bool,
     multiline: bool,
+    horizontal_scroll: bool,
     read_only: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
     last_visual_lines: Vec<VisualLine>,
-    last_line_height: Pixels,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
     undo_stack: VecDeque<UndoEntry>,
@@ -127,16 +140,17 @@ impl TextInput {
     ) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
+            note: None,
             content: "".into(),
             placeholder: placeholder.into(),
             obscure,
             multiline: false,
+            horizontal_scroll: false,
             read_only: false,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
             last_visual_lines: Vec::new(),
-            last_line_height: px(20.0),
             last_bounds: None,
             is_selecting: false,
             undo_stack: VecDeque::new(),
@@ -149,6 +163,12 @@ impl TextInput {
         if multiline {
             self.obscure = false;
         }
+        self
+    }
+
+    /// 单行文字超出可用宽度时，让可视区域跟随光标或正在移动的选区端点。
+    pub(crate) fn with_horizontal_scroll(mut self) -> Self {
+        self.horizontal_scroll = true;
         self
     }
 
@@ -177,6 +197,14 @@ impl TextInput {
         }
     }
 
+    /// 显式设置密码遮罩状态（多行输入框不支持遮罩，调用时忽略）。
+    pub fn set_obscured(&mut self, obscured: bool, cx: &mut Context<Self>) {
+        if !self.multiline && self.obscure != obscured {
+            self.obscure = obscured;
+            cx.notify();
+        }
+    }
+
     /// 将当前输入框注册为所属 `FocusScope` 内的 Tab 焦点停靠点。
     ///
     /// GPUI 默认 `tab_stop == false`，必须同时设置 `tab_stop(true)` 与 `tab_index(index)`。
@@ -194,6 +222,7 @@ impl TextInput {
     /// 供表单/编辑器在加载或回写服务端数据时使用，避免 GPUI 延迟 effect 在宿主方法返回后误触发脏标记。
     pub fn set_text_silent(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.undo_stack.clear();
+        self.note = None;
         let incoming: SharedString = text.into();
         let normalized: SharedString = if self.multiline {
             if incoming.contains('\r') {
@@ -290,16 +319,17 @@ impl TextInput {
         }
         let cur_disp = self.map_raw_to_display_offset(self.cursor_offset());
         let (line_idx, local_off) = self.visual_line_for_display_offset(cur_disp)?;
-        let cur_x = self.last_visual_lines[line_idx]
-            .shaped
-            .x_for_index(local_off);
+        let cur_x = self.last_visual_lines[line_idx].origin.x
+            + self.last_visual_lines[line_idx]
+                .shaped
+                .x_for_index(local_off);
         if delta_lines < 0 {
             if line_idx == 0 {
                 return Some(0);
             }
             let target_idx = line_idx.saturating_sub((-delta_lines) as usize);
             let vl = &self.last_visual_lines[target_idx];
-            let target_local = vl.shaped.closest_index_for_x(cur_x);
+            let target_local = vl.shaped.closest_index_for_x(cur_x - vl.origin.x);
             Some(self.map_display_to_raw_offset(vl.doc_range.start + target_local))
         } else {
             let step = delta_lines as usize;
@@ -308,7 +338,7 @@ impl TextInput {
             }
             let target_idx = line_idx + step;
             let vl = &self.last_visual_lines[target_idx];
-            let target_local = vl.shaped.closest_index_for_x(cur_x);
+            let target_local = vl.shaped.closest_index_for_x(cur_x - vl.origin.x);
             Some(self.map_display_to_raw_offset(vl.doc_range.start + target_local))
         }
     }
@@ -377,10 +407,7 @@ impl TextInput {
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
         if self.multiline {
             let cur = self.cursor_offset().min(self.content.len());
-            let line_start = self.content[..cur]
-                .rfind('\n')
-                .map(|i| i + 1)
-                .unwrap_or(0);
+            let line_start = self.content[..cur].rfind('\n').map(|i| i + 1).unwrap_or(0);
             self.move_to(line_start, cx);
         } else {
             self.move_to(0, cx);
@@ -404,6 +431,9 @@ impl TextInput {
         if self.read_only {
             return;
         }
+        if self.exit_paragraph(false, cx) {
+            return;
+        }
         if self.selected_range.is_empty() {
             self.select_to(self.previous_boundary(self.cursor_offset()), cx);
         }
@@ -422,7 +452,7 @@ impl TextInput {
 
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
         if self.multiline {
-            if !self.read_only {
+            if !self.read_only && !self.exit_paragraph(true, cx) {
                 self.replace_text_in_range(None, "\n", window, cx);
             }
         } else {
@@ -437,6 +467,9 @@ impl TextInput {
         update_marked_edit: bool,
     ) {
         let current_range = replaced_range.start..replaced_range.start + inserted_len;
+        if let Some(n) = &mut self.note {
+            n.reveal_cursor = true;
+        }
         if update_marked_edit {
             if let Some(last) = self.undo_stack.back_mut() {
                 last.replaced_range = current_range;
@@ -447,6 +480,7 @@ impl TextInput {
             let _ = self.undo_stack.pop_front();
         }
         self.undo_stack.push_back(UndoEntry {
+            rich: self.note.as_ref().map(|n| n.state.clone()),
             replaced_range: current_range,
             previous_text: self.content[replaced_range].to_owned(),
             previous_selection: self.selected_range.clone(),
@@ -458,9 +492,13 @@ impl TextInput {
         if self.read_only {
             return;
         }
-        let Some(entry) = self.undo_stack.pop_back() else {
+        let Some(mut entry) = self.undo_stack.pop_back() else {
             return;
         };
+        if let (Some(note), Some(state)) = (&mut self.note, entry.rich.take()) {
+            note.state = state;
+            note.reveal_cursor = true;
+        }
         let (content, selection, selection_reversed) = entry.restore(&self.content);
         self.content = content.into();
         self.selected_range = selection;
@@ -477,6 +515,9 @@ impl TextInput {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.toggle_task_at(event.position, cx) {
+            return;
+        }
         self.is_selecting = true;
         if event.modifiers.shift {
             self.select_to(self.index_for_mouse_position(event.position), cx);
@@ -530,6 +571,10 @@ impl TextInput {
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        if let Some(note) = &mut self.note {
+            note.state.typing = None;
+            note.reveal_cursor = true;
+        }
         let clamped = offset.min(self.content.len());
         self.selected_range = clamped..clamped;
         cx.notify();
@@ -556,16 +601,22 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        let line_h = f32::from(self.last_line_height).max(1.0);
-        let rel_y = (f32::from(position.y) - f32::from(bounds.top())).max(0.0);
-        let line_idx = ((rel_y / line_h).floor() as usize)
+        let rel_y = position.y - bounds.top();
+        let line_idx = self
+            .last_visual_lines
+            .partition_point(|vl| vl.origin.y + vl.height <= rel_y)
             .min(self.last_visual_lines.len().saturating_sub(1));
         let vl = &self.last_visual_lines[line_idx];
-        let local_idx = vl.shaped.closest_index_for_x(position.x - bounds.left());
+        let local_idx = vl
+            .shaped
+            .closest_index_for_x(position.x - bounds.left() - vl.origin.x);
         self.map_display_to_raw_offset(vl.doc_range.start + local_idx)
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        if let Some(note) = &mut self.note {
+            note.state.typing = None;
+        }
         let offset = offset.min(self.content.len());
         if self.selection_reversed {
             self.selected_range.start = offset;
@@ -634,7 +685,11 @@ impl Render for TextInput {
         let palette = ThemePalette::resolve(current_theme_mode(), window.appearance());
         div()
             .flex()
-            .key_context("TextInput")
+            .key_context(if self.note.is_some() {
+                "TextInput NoteBody"
+            } else {
+                "TextInput"
+            })
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
@@ -655,6 +710,15 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(|input, _: &ToggleBold, window, cx| {
+                input.apply_format(crate::note_document::Format::Bold, window, cx)
+            }))
+            .on_action(cx.listener(|input, _: &ToggleItalic, window, cx| {
+                input.apply_format(crate::note_document::Format::Italic, window, cx)
+            }))
+            .on_action(cx.listener(|input, _: &ToggleUnderline, window, cx| {
+                input.apply_format(crate::note_document::Format::Underline, window, cx)
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             // 点击输入框以外的任意位置（面板空白、按钮、其他控件）立即失焦，
             // 插入光标随之停止绘制；面板内阻止冒泡也不会挡住这里。
@@ -667,11 +731,19 @@ impl Render for TextInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
+            .when(self.horizontal_scroll && !self.multiline, |field| {
+                field.overflow_hidden()
+            })
             .child(TextElement {
                 input: cx.entity(),
                 placeholder_color: palette.text_muted,
                 selection_color: palette.accent_bg,
                 cursor_color: palette.accent,
+                note_colors: paragraph::NoteColors {
+                    task_checked: palette.note_task_checked,
+                    task_check_fg: palette.note_task_check_fg,
+                    link: palette.note_link,
+                },
             })
     }
 }
@@ -689,6 +761,7 @@ mod undo_tests {
     #[test]
     fn undo_restores_replaced_unicode_text_and_selection() {
         let entry = UndoEntry {
+            rich: None,
             replaced_range: 1..3,
             previous_text: "电脑".to_owned(),
             previous_selection: 1..7,
@@ -704,6 +777,7 @@ mod undo_tests {
     #[test]
     fn undo_removes_inserted_text() {
         let entry = UndoEntry {
+            rich: None,
             replaced_range: 1..4,
             previous_text: String::new(),
             previous_selection: 1..1,
@@ -718,10 +792,10 @@ mod undo_tests {
 
 #[cfg(test)]
 mod interaction_tests {
-    use super::{TextInput, bind_text_input_keys};
+    use super::{bind_text_input_keys, TextInput};
     use gpui::{
-        AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, MouseButton,
-        ParentElement, Render, Styled, TestAppContext, Window, div, point, px,
+        div, point, px, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
+        MouseButton, ParentElement, Render, Styled, TestAppContext, Window,
     };
 
     struct TextInputTestView {
@@ -750,6 +824,36 @@ mod interaction_tests {
                         .child(div().w_full().h(px(100.0))),
                 )
         }
+    }
+
+    #[gpui::test]
+    fn single_line_scroll_keeps_caret_and_hit_testing_together(cx: &mut TestAppContext) {
+        cx.update(bind_text_input_keys);
+        let (input, cx) = cx.add_window_view(|_, cx| {
+            let mut input = TextInput::new(cx, "", false).with_horizontal_scroll();
+            input.set_text("示例电脑".repeat(5), cx);
+            input
+        });
+        cx.simulate_resize(gpui::size(px(96.), px(40.)));
+        cx.update(|window, cx| {
+            let focus = input.read(cx).focus_handle.clone();
+            window.focus(&focus, cx);
+        });
+        cx.run_until_parked();
+        input.read_with(cx, |input, _| {
+            let line = &input.last_visual_lines[0];
+            let bounds = input.last_bounds.unwrap();
+            assert!(line.origin.x < px(0.));
+            let caret = line.origin.x + line.shaped.x_for_index(input.cursor_offset());
+            assert!(caret > px(0.) && caret < bounds.size.width);
+            let end = point(bounds.left() + caret, bounds.top() + line.height / 2.);
+            assert_eq!(input.index_for_mouse_position(end), input.content.len());
+        });
+        cx.simulate_keystrokes("home");
+        cx.run_until_parked();
+        input.read_with(cx, |input, _| {
+            assert_eq!(input.last_visual_lines[0].origin.x, px(0.));
+        });
     }
 
     #[gpui::test]
@@ -789,9 +893,15 @@ mod interaction_tests {
         // 点击输入框取焦，随后验证撤销仍然有效。
         cx.simulate_click(point(px(40.0), px(10.0)), Default::default());
         cx.update(|window, _| assert!(input_focus.is_focused(window)));
+        #[cfg(target_os = "macos")]
+        cx.simulate_keystrokes("cmd-a");
+        #[cfg(not(target_os = "macos"))]
         cx.simulate_keystrokes("ctrl-a");
         cx.simulate_keystrokes("x");
         view.update(cx, |view, cx| assert_eq!(view.input.read(cx).text(), "x"));
+        #[cfg(target_os = "macos")]
+        cx.simulate_keystrokes("cmd-z");
+        #[cfg(not(target_os = "macos"))]
         cx.simulate_keystrokes("ctrl-z");
         view.update(cx, |view, cx| {
             assert_eq!(view.input.read(cx).text(), "电脑名称")
@@ -850,6 +960,9 @@ mod interaction_tests {
         });
 
         cx.update(|window, cx| window.focus(&readonly_focus, cx));
+        #[cfg(target_os = "macos")]
+        cx.simulate_keystrokes("cmd-a backspace");
+        #[cfg(not(target_os = "macos"))]
         cx.simulate_keystrokes("ctrl-a backspace");
         cx.simulate_input("篡改");
         view.update(cx, |v, cx| {
@@ -867,18 +980,25 @@ mod interaction_tests {
         }
 
         impl Render for SilentHostView {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
                 div().child(self.input.clone())
             }
         }
 
         let (view, cx) = cx.add_window_view(|_, cx| {
             let input = cx.new(|cx| TextInput::new(cx, "标题", false));
-            cx.subscribe(&input, |this: &mut SilentHostView, _, event: &TextInputEvent, _| {
-                if let TextInputEvent::Changed(_) = event {
-                    this.changed_count += 1;
-                }
-            })
+            cx.subscribe(
+                &input,
+                |this: &mut SilentHostView, _, event: &TextInputEvent, _| {
+                    if let TextInputEvent::Changed(_) = event {
+                        this.changed_count += 1;
+                    }
+                },
+            )
             .detach();
             SilentHostView {
                 input,
@@ -887,7 +1007,8 @@ mod interaction_tests {
         });
 
         view.update(cx, |v, cx| {
-            v.input.update(cx, |i, cx| i.set_text_silent("示例标题", cx));
+            v.input
+                .update(cx, |i, cx| i.set_text_silent("示例标题", cx));
         });
         cx.run_until_parked();
         view.read_with(cx, |v, cx| {

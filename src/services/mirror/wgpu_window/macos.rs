@@ -1,0 +1,1259 @@
+//! macOS AppKit 主线程 Metal 投屏窗口及事件桥接。
+//!
+//! 负责在 AppKit 主事件循环中创建带原生窗口按钮的 `NSWindow` 与 `CAMetalLayer` 承载的自定义 `NSView`，
+//! 在主线程构造并驱动 [`WgpuMirrorRenderer`]，并将鼠标/滚轮/悬停与窗口控制事件经由
+//! [`MirrorInputHandler`] 转发至投屏会话；后台 `mirror-wgpu-<ip>` 线程仅等待帧信箱与动画节拍，
+//! 通过原子合并标志向主队列异步派发渲染刷新。
+
+mod window;
+
+use super::geometry::{
+    compute_initial_window_geometry_for_display, compute_window_size_for_display,
+};
+use super::input::{ChromeAction, MirrorInputHandler};
+use super::renderer::{RenderOutcome, WgpuMirrorRenderer};
+use super::session_control::{query_protocol_video_aspect, MirrorWindowBackend};
+use super::{notify_mirror_window_closed_backend, LatestFrameMailbox};
+use crate::services::mirror::protocol::command_type;
+use dispatch2::DispatchQueue;
+use objc2::encode::{Encoding, RefEncode};
+use objc2::rc::{autoreleasepool, Retained};
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{
+    define_class, msg_send, AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly,
+};
+use objc2_app_kit::{
+    NSApplication, NSEvent, NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask,
+};
+use objc2_foundation::{
+    NSArray, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
+};
+use objc2_quartz_core::{CALayer, CAMetalLayer};
+use raw_window_handle::{
+    AppKitDisplayHandle, AppKitWindowHandle, RawDisplayHandle, RawWindowHandle,
+};
+use std::cell::RefCell;
+use std::ptr::NonNull;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::Duration;
+use tracing::warn;
+use window::MirrorWindow;
+
+/// 控制栏弹簧动画活跃时的刷新节拍（约 60Hz）。
+const ANIM_POLL_INTERVAL: Duration = Duration::from_millis(16);
+/// 无动画且无新帧时的低功耗空闲检查周期，避免空转消耗 CPU。
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {
+    static NSApp: *mut AnyObject;
+}
+
+/// CoreGraphics `CGColorSpace` 不透明类型声明，确保 `objc2` 调试态参数与返回值编码匹配 `^{CGColorSpace=}`。
+#[repr(C)]
+struct CGColorSpace {
+    _priv: [u8; 0],
+}
+
+unsafe impl RefEncode for CGColorSpace {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGColorSpace", &[]));
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    static kCGColorSpaceSRGB: *const std::ffi::c_void;
+    fn CGColorSpaceCreateWithName(name: *const std::ffi::c_void) -> *mut CGColorSpace;
+    fn CGColorSpaceRelease(space: *mut CGColorSpace);
+    #[cfg(test)]
+    fn CGColorSpaceGetName(space: *const CGColorSpace) -> *const std::ffi::c_void;
+}
+
+#[cfg(test)]
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFEqual(cf1: *const std::ffi::c_void, cf2: *const std::ffi::c_void) -> u8;
+}
+
+/// 为单个 `CAMetalLayer` 显式绑定 `kCGColorSpaceSRGB` 并立即释放临时 `CGColorSpaceRef`。
+///
+/// `wgpu-hal` 在每次 `surface.configure` 时会将 `CAMetalLayer.colorspace` 重置为 `nil`
+///（macOS 广色域屏幕上等价于未做色彩管理的 Display P3），因此需在创建与配置后显式重设。
+fn apply_srgb_colorspace_to_metal_layer(layer: &CAMetalLayer) {
+    unsafe {
+        let cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if !cs.is_null() {
+            let _: () = msg_send![layer, setColorspace: cs];
+            CGColorSpaceRelease(cs);
+        }
+    }
+}
+
+/// 递归扫描 `CALayer` 及其所有子层，为所有 `CAMetalLayer` 显式绑定 `kCGColorSpaceSRGB`，
+/// 同时兼容 `wgpu-hal` 复用宿主主层或挂载子 `CAMetalLayer` 两种模式。
+fn apply_srgb_colorspace_to_layer_tree(layer: &CALayer) {
+    unsafe {
+        let is_metal: bool = msg_send![layer, isKindOfClass: CAMetalLayer::class()];
+        if is_metal {
+            let cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            if !cs.is_null() {
+                let _: () = msg_send![layer, setColorspace: cs];
+                CGColorSpaceRelease(cs);
+            }
+        }
+        let sublayers: Option<Retained<NSArray<CALayer>>> = msg_send![layer, sublayers];
+        if let Some(sublayers) = sublayers {
+            for sub in sublayers.iter() {
+                apply_srgb_colorspace_to_layer_tree(&sub);
+            }
+        }
+    }
+}
+
+/// 为投屏视图关联的 `CAMetalLayer` 层树统一应用 sRGB 色彩空间。
+fn apply_srgb_colorspace_to_view(view: &MirrorMetalView) {
+    if let Some(layer) = view.layer() {
+        apply_srgb_colorspace_to_layer_tree(&layer);
+    }
+}
+
+/// 渲染一帧并在交换链发生重建（`Reconfigured`）后立即重设 sRGB 色彩空间，
+/// 防止 `wgpu-hal` 在 `surface.configure` 时将 `CAMetalLayer.colorspace` 清回 `nil`。
+fn render_frame_preserving_srgb(
+    renderer: &mut WgpuMirrorRenderer,
+    view: Option<&MirrorMetalView>,
+) -> RenderOutcome {
+    let outcome = renderer.render_frame();
+    if outcome == RenderOutcome::Reconfigured {
+        if let Some(view) = view {
+            apply_srgb_colorspace_to_view(view);
+        }
+    }
+    outcome
+}
+
+/// 后台泵线程与主队列渲染之间的背压门闩，确保同一时刻最多仅有一个渲染任务在途，
+/// 彻底消除主线程尚未消费帧时后台线程的忙等空转与主队列洪泛。
+struct MainTickState {
+    in_flight: bool,
+    anim_active: bool,
+    consumed_seq: u64,
+}
+
+struct MainTickGate {
+    state: Mutex<MainTickState>,
+    cvar: Condvar,
+}
+
+impl MainTickGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(MainTickState {
+                in_flight: false,
+                anim_active: false,
+                consumed_seq: 0,
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+
+    /// 若当前已有主线程渲染任务在途，则在 `Condvar` 上阻塞等待其完成或会话停止。
+    fn wait_until_idle(&self, alive: &AtomicBool, stop_flag: &AtomicBool) -> Option<(u64, bool)> {
+        let mut guard = self.state.lock().ok()?;
+        while guard.in_flight {
+            if !alive.load(Ordering::Acquire) || stop_flag.load(Ordering::Acquire) {
+                return None;
+            }
+            let (next_guard, _) = self
+                .cvar
+                .wait_timeout(guard, Duration::from_millis(50))
+                .ok()?;
+            guard = next_guard;
+        }
+        if !alive.load(Ordering::Acquire) || stop_flag.load(Ordering::Acquire) {
+            return None;
+        }
+        Some((guard.consumed_seq, guard.anim_active))
+    }
+
+    fn mark_in_flight(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.in_flight = true;
+        }
+    }
+
+    fn finish_tick(&self, consumed_seq: Option<u64>, anim_active: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.in_flight = false;
+            if let Some(seq) = consumed_seq {
+                guard.consumed_seq = seq;
+            }
+            guard.anim_active = anim_active;
+        }
+        self.cvar.notify_all();
+    }
+
+    fn notify_all(&self) {
+        let _guard = self.state.lock();
+        self.cvar.notify_all();
+    }
+}
+
+/// 主线程单次渲染任务的 RAII 完成守卫，确保无论提前返回还是正常结束，
+/// 仅在 `tick_render_on_main` 完全执行完毕后才释放 `in_flight` 并唤醒泵线程。
+struct TickCompleteGuard {
+    gate: Arc<MainTickGate>,
+    consumed_seq: Option<u64>,
+    anim_active: bool,
+}
+
+impl TickCompleteGuard {
+    fn new(gate: Arc<MainTickGate>) -> Self {
+        Self {
+            gate,
+            consumed_seq: None,
+            anim_active: false,
+        }
+    }
+
+    fn record(&mut self, consumed_seq: u64, anim_active: bool) {
+        self.consumed_seq = Some(consumed_seq);
+        self.anim_active = anim_active;
+    }
+}
+
+impl Drop for TickCompleteGuard {
+    fn drop(&mut self) {
+        self.gate.finish_tick(self.consumed_seq, self.anim_active);
+    }
+}
+
+/// 检测 AppKit 主事件循环是否正在运行。
+///
+/// 在无 GUI 的 `cargo test` 环境下 `NSApp` 为空或尚未进入运行态，
+/// 提前返回 `false` 以避免向未运行的主队列派发任务导致死锁或超时。
+pub(super) fn is_appkit_running() -> bool {
+    unsafe {
+        let app = NSApp;
+        if app.is_null() {
+            return false;
+        }
+        msg_send![app, isRunning]
+    }
+}
+
+/// 将 AppKit 视图内左下角原点的逻辑点坐标转换为物理像素左上角坐标。
+pub(super) fn appkit_point_to_physical_px(
+    point_x: f64,
+    point_y: f64,
+    view_height_pt: f64,
+    backing_scale: f64,
+) -> (f32, f32) {
+    let scale = if backing_scale.is_finite() && backing_scale > 0.0 {
+        backing_scale
+    } else {
+        1.0
+    };
+    let px = (point_x * scale) as f32;
+    let py = ((view_height_pt - point_y) * scale) as f32;
+    (px, py)
+}
+
+/// 将 AppKit 逻辑点尺寸换算为物理像素尺寸（至少为 `1x1`）。
+pub(super) fn logical_size_to_physical_px(
+    width_pt: f64,
+    height_pt: f64,
+    backing_scale: f64,
+) -> (u32, u32) {
+    let scale = if backing_scale.is_finite() && backing_scale > 0.0 {
+        backing_scale
+    } else {
+        1.0
+    };
+    let w = (width_pt * scale).round().max(1.0) as u32;
+    let h = (height_pt * scale).round().max(1.0) as u32;
+    (w, h)
+}
+
+/// 主线程持有的投屏窗口控制器状态，由 `Rc<RefCell<...>>` 独占管理，绝不跨线程直接访问。
+struct MirrorControllerState {
+    renderer: Option<WgpuMirrorRenderer>,
+    input: MirrorInputHandler,
+    window: Option<Retained<MirrorWindow>>,
+    view: Option<Retained<MirrorMetalView>>,
+    delegate: Option<Retained<MirrorWindowDelegate>>,
+    source_ip: String,
+    context: MirrorWindowBackend,
+    mailbox: Arc<LatestFrameMailbox>,
+    alive: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    last_seq: u64,
+    tick_gate: Arc<MainTickGate>,
+    last_window_aspect: f32,
+    closed: bool,
+}
+
+type SharedController = Rc<RefCell<MirrorControllerState>>;
+
+/// 跨线程传递的主线程控制器不透明指针包装；仅在主队列异步闭包中解引用，
+/// 并由退出阶段的唯一清理闭包通过 `Rc::from_raw` 回收所有权。
+#[derive(Clone, Copy)]
+struct MainThreadControllerHandle(usize);
+
+unsafe impl Send for MainThreadControllerHandle {}
+unsafe impl Sync for MainThreadControllerHandle {}
+
+impl MainThreadControllerHandle {
+    fn from_rc(rc: &SharedController) -> Self {
+        Self(Rc::into_raw(Rc::clone(rc)) as usize)
+    }
+
+    /// 借用主线程控制器（仅限主线程且在 `into_rc` 回收前调用）。
+    unsafe fn borrow_rc(self) -> Option<SharedController> {
+        let ptr = self.0 as *const RefCell<MirrorControllerState>;
+        if ptr.is_null() {
+            return None;
+        }
+        unsafe {
+            Rc::increment_strong_count(ptr);
+            Some(Rc::from_raw(ptr))
+        }
+    }
+
+    /// 回收创建时持有的强引用（仅限主线程退出清理时调用一次）。
+    unsafe fn into_rc(self) -> Option<SharedController> {
+        let ptr = self.0 as *const RefCell<MirrorControllerState>;
+        if ptr.is_null() {
+            return None;
+        }
+        unsafe { Some(Rc::from_raw(ptr)) }
+    }
+}
+
+struct MirrorViewIvars {
+    controller: RefCell<Option<SharedController>>,
+}
+
+define_class!(
+    /// 承载 `CAMetalLayer` 并处理指针/滚轮/悬停事件的自定义 `NSView`。
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "XiaomiMirrorMetalView"]
+    #[ivars = MirrorViewIvars]
+    struct MirrorMetalView;
+
+    impl MirrorMetalView {
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method_id(makeBackingLayer))]
+        fn make_backing_layer(&self) -> Retained<CALayer> {
+            let layer = CAMetalLayer::new();
+            layer.setOpaque(false);
+            apply_srgb_colorspace_to_metal_layer(&layer);
+            Retained::into_super(layer)
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            let Some(controller) = self.controller() else {
+                return;
+            };
+            let Some((x, y)) = self.event_physical_pos(event) else {
+                return;
+            };
+            let action = {
+                let mut state_guard = controller.borrow_mut();
+                let state = &mut *state_guard;
+                if state.closed {
+                    return;
+                }
+                let Some(renderer) = state.renderer.as_mut() else {
+                    return;
+                };
+                let win_w = renderer.surface_config.width as f32;
+                let win_h = renderer.surface_config.height as f32;
+                let rect = renderer.compute_video_rect();
+                let act = state.input.on_left_down(x, y, win_w, win_h, rect);
+                if matches!(act, ChromeAction::Redraw) {
+                    renderer.pressed_id = state.input.pressed_id;
+                    render_frame_preserving_srgb(renderer, state.view.as_deref());
+                }
+                act
+            };
+            if matches!(action, ChromeAction::StartWindowDrag) {
+                if let Some(window) = self.window() {
+                    window.performWindowDragWithEvent(event);
+                }
+            }
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            self.handle_pointer_move(event);
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            self.handle_pointer_move(event);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            let Some(controller) = self.controller() else {
+                return;
+            };
+            let mut state_guard = controller.borrow_mut();
+            let state = &mut *state_guard;
+            if state.closed {
+                return;
+            }
+            if state.input.on_pointer_leave() {
+                let hover_id = state.input.hover_id;
+                if let Some(renderer) = state.renderer.as_mut() {
+                    renderer.hover_id = hover_id;
+                    render_frame_preserving_srgb(renderer, state.view.as_deref());
+                }
+                state.mailbox.notify_waiters();
+            }
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            let Some(controller) = self.controller() else {
+                return;
+            };
+            let Some((x, y)) = self.event_physical_pos(event) else {
+                return;
+            };
+            let pin_change = {
+                let mut state_guard = controller.borrow_mut();
+                let state = &mut *state_guard;
+                if state.closed {
+                    return;
+                }
+                let Some(renderer) = state.renderer.as_mut() else {
+                    return;
+                };
+                let win_w = renderer.surface_config.width as f32;
+                let win_h = renderer.surface_config.height as f32;
+                let rect = renderer.compute_video_rect();
+                let action = state.input.on_left_up(x, y, win_w, win_h, rect);
+                renderer.pressed_id = state.input.pressed_id;
+                let change = match action {
+                    ChromeAction::TogglePin => {
+                        renderer.is_pinned = !renderer.is_pinned;
+                        state.window.clone().map(|window| (window, renderer.is_pinned))
+                    }
+                    ChromeAction::Redraw => None,
+                    _ => return,
+                };
+                render_frame_preserving_srgb(renderer, state.view.as_deref());
+                change
+            };
+
+            if let Some((window, pinned)) = pin_change {
+                window.set_pinned(pinned);
+            }
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, _event: &NSEvent) {
+            let Some(controller) = self.controller() else {
+                return;
+            };
+            let state = controller.borrow();
+            if !state.closed {
+                state.input.control.send_android_command(command_type::BACK);
+            }
+        }
+
+        #[unsafe(method(otherMouseDown:))]
+        fn other_mouse_down(&self, event: &NSEvent) {
+            // AppKit 中键编号固定为 2
+            if event.buttonNumber() != 2 {
+                return;
+            }
+            let Some(controller) = self.controller() else {
+                return;
+            };
+            let state = controller.borrow();
+            if !state.closed {
+                state.input.control.send_android_command(command_type::HOME);
+            }
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            let delta_y = event.scrollingDeltaY();
+            if delta_y.abs() <= 0.01 {
+                return;
+            }
+            let Some(controller) = self.controller() else {
+                return;
+            };
+            let Some((x, y)) = self.event_physical_pos(event) else {
+                return;
+            };
+            let state = controller.borrow();
+            if state.closed {
+                return;
+            }
+            let Some(renderer) = state.renderer.as_ref() else {
+                return;
+            };
+            let rect = renderer.compute_video_rect();
+            state
+                .input
+                .control
+                .send_scroll_swipe(x, y, delta_y > 0.0, rect);
+        }
+    }
+);
+
+impl MirrorMetalView {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(MirrorViewIvars {
+            controller: RefCell::new(None),
+        });
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    fn set_controller(&self, controller: Option<SharedController>) {
+        *self.ivars().controller.borrow_mut() = controller;
+    }
+
+    fn controller(&self) -> Option<SharedController> {
+        self.ivars().controller.borrow().clone()
+    }
+
+    fn event_physical_pos(&self, event: &NSEvent) -> Option<(f32, f32)> {
+        let local = self.convertPoint_fromView(event.locationInWindow(), None);
+        let bounds = self.bounds();
+        let scale = self.window().map(|w| w.backingScaleFactor()).unwrap_or(1.0);
+        Some(appkit_point_to_physical_px(
+            local.x,
+            local.y,
+            bounds.size.height,
+            scale,
+        ))
+    }
+
+    fn handle_pointer_move(&self, event: &NSEvent) {
+        let Some(controller) = self.controller() else {
+            return;
+        };
+        let Some((x, y)) = self.event_physical_pos(event) else {
+            return;
+        };
+        let mut state_guard = controller.borrow_mut();
+        let state = &mut *state_guard;
+        if state.closed {
+            return;
+        }
+        let Some(renderer) = state.renderer.as_mut() else {
+            return;
+        };
+        let win_w = renderer.surface_config.width as f32;
+        let win_h = renderer.surface_config.height as f32;
+        let rect = renderer.compute_video_rect();
+        if state.input.on_pointer_move(x, y, win_w, win_h, rect) {
+            renderer.hover_id = state.input.hover_id;
+            render_frame_preserving_srgb(renderer, state.view.as_deref());
+            state.mailbox.notify_waiters();
+        }
+    }
+}
+
+struct MirrorDelegateIvars {
+    controller: RefCell<Option<SharedController>>,
+}
+
+define_class!(
+    /// 监听窗口尺寸变化、屏幕 DPI 切换与关闭事件的 `NSWindowDelegate`。
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "XiaomiMirrorWindowDelegate"]
+    #[ivars = MirrorDelegateIvars]
+    struct MirrorWindowDelegate;
+
+    unsafe impl NSObjectProtocol for MirrorWindowDelegate {}
+
+    unsafe impl NSWindowDelegate for MirrorWindowDelegate {
+        #[unsafe(method(windowDidResize:))]
+        fn window_did_resize(&self, _notification: &NSNotification) {
+            if let Some(controller) = self.controller() {
+                sync_surface_size_on_main(&controller);
+            }
+        }
+
+        #[unsafe(method(windowDidChangeBackingProperties:))]
+        fn window_did_change_backing_properties(&self, _notification: &NSNotification) {
+            if let Some(controller) = self.controller() {
+                sync_surface_size_on_main(&controller);
+            }
+        }
+
+        #[unsafe(method(windowDidChangeOcclusionState:))]
+        fn window_did_change_occlusion_state(&self, _notification: &NSNotification) {
+            let Some(controller) = self.controller() else {
+                return;
+            };
+            let mut state_guard = controller.borrow_mut();
+            let state = &mut *state_guard;
+            if state.closed {
+                return;
+            }
+            let is_visible = state
+                .window
+                .as_ref()
+                .is_some_and(|w| w.occlusionState().contains(NSWindowOcclusionState::Visible));
+            if is_visible {
+                if let Some(renderer) = state.renderer.as_mut() {
+                    render_frame_preserving_srgb(renderer, state.view.as_deref());
+                }
+            }
+        }
+
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _notification: &NSNotification) {
+            if let Some(controller) = self.controller() {
+                // `windowWillClose:` 触发时窗口已在关闭流程中，无需再次调用 `window.close()`。
+                close_controller_on_main(&controller, false);
+            }
+        }
+    }
+);
+
+impl MirrorWindowDelegate {
+    fn new(mtm: MainThreadMarker, controller: SharedController) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(MirrorDelegateIvars {
+            controller: RefCell::new(Some(controller)),
+        });
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn set_controller(&self, controller: Option<SharedController>) {
+        *self.ivars().controller.borrow_mut() = controller;
+    }
+
+    fn controller(&self) -> Option<SharedController> {
+        self.ivars().controller.borrow().clone()
+    }
+}
+
+/// 同步 `CAMetalLayer.contentsScale` 与 `WgpuMirrorRenderer` 物理尺寸并重绘。
+fn sync_surface_size_on_main(controller: &SharedController) {
+    let mut state_guard = controller.borrow_mut();
+    let state = &mut *state_guard;
+    if state.closed {
+        return;
+    }
+    let (Some(window), Some(view)) = (state.window.as_ref(), state.view.as_ref()) else {
+        return;
+    };
+    let scale = window.backingScaleFactor();
+    if let Some(layer) = view.layer() {
+        layer.setContentsScale(scale);
+    }
+    let bounds = view.bounds();
+    let (phys_w, phys_h) =
+        logical_size_to_physical_px(bounds.size.width, bounds.size.height, scale);
+    if let Some(renderer) = state.renderer.as_mut() {
+        let titlebar_height = window.titlebar_height_px();
+        window.set_controls_alpha(state.input.chrome_anim);
+        state.input.native_titlebar_height = titlebar_height;
+        renderer.native_titlebar_height = titlebar_height;
+        renderer.resize(phys_w, phys_h);
+        // `renderer.resize` 内部会重新调用 `surface.configure`，随后需重新锁定 sRGB 色彩空间。
+        apply_srgb_colorspace_to_view(view);
+        render_frame_preserving_srgb(renderer, Some(view));
+    }
+}
+
+/// 获取当前主屏幕可用区域逻辑宽高（点）。
+fn current_screen_logical_size(mtm: MainThreadMarker) -> (u32, u32) {
+    if let Some(screen) = NSScreen::mainScreen(mtm) {
+        let visible = screen.visibleFrame();
+        return (
+            visible.size.width.round().max(640.0) as u32,
+            visible.size.height.round().max(480.0) as u32,
+        );
+    }
+    (1440, 900)
+}
+
+/// 获取当前主屏幕的 DPI 缩放因子（Retina 为 2.0，普通屏为 1.0）。
+fn current_screen_backing_scale(mtm: MainThreadMarker) -> f32 {
+    NSScreen::mainScreen(mtm)
+        .map(|screen| screen.backingScaleFactor() as f32)
+        .filter(|scale| scale.is_finite() && *scale > 0.25)
+        .unwrap_or(1.0)
+}
+
+/// 按视频宽高比调整普通窗口；原生全屏期间只更新视频布局，由 AppKit 管理窗口尺寸。
+fn resize_window_for_aspect_on_main(controller: &SharedController, aspect: f32) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let (screen_w, screen_h) = current_screen_logical_size(mtm);
+    let window_opt = {
+        let state = controller.borrow();
+        if state.closed {
+            return;
+        }
+        state.window.clone()
+    };
+    if let Some(window) = window_opt {
+        let backing_scale = (window.backingScaleFactor() as f32).max(0.25);
+        let titlebar_pt = window.titlebar_height_px() / backing_scale;
+        let (nw, nh) = compute_window_size_for_display(
+            screen_w,
+            screen_h,
+            aspect,
+            1.0,
+            backing_scale,
+            titlebar_pt,
+        );
+        if !window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+            window.setContentSize(NSSize::new(nw as f64, nh as f64));
+        }
+        sync_surface_size_on_main(controller);
+    }
+}
+
+/// 主线程单帧刷新：推进控制栏弹簧动画、暂存最新 YUV 帧、检测横竖屏宽高比变化并渲染。
+/// 返回 `(last_seq, anim_active)` 供后台泵线程选择 16ms 动画节拍或 100ms 空闲节拍。
+fn tick_render_on_main(controller: &SharedController) -> (u64, bool) {
+    let (pending_resize, consumed_seq, anim_active) = {
+        let mut state_guard = controller.borrow_mut();
+        let state = &mut *state_guard;
+        if state.closed {
+            return (state.last_seq, false);
+        }
+        if !state.alive.load(Ordering::Acquire) || state.stop_flag.load(Ordering::Acquire) {
+            let seq = state.last_seq;
+            drop(state_guard);
+            close_controller_on_main(controller, true);
+            return (seq, false);
+        }
+
+        let mut needs_redraw = false;
+        let anim_active = state.input.tick_animation();
+        if anim_active {
+            let chrome_anim = state.input.chrome_anim;
+            if let Some(window) = state.window.as_ref() {
+                window.set_controls_alpha(chrome_anim);
+            }
+            if let Some(renderer) = state.renderer.as_mut() {
+                renderer.chrome_anim = chrome_anim;
+                needs_redraw = true;
+            }
+        }
+
+        let mut last_seq = state.last_seq;
+        let next_frame = state.mailbox.take_if_newer(&mut last_seq);
+        state.last_seq = last_seq;
+
+        let mut aspect_resize = None;
+        if let Some(frame) = next_frame {
+            if let Some(renderer) = state.renderer.as_mut() {
+                renderer.stage_frame(frame);
+                needs_redraw = true;
+            }
+        } else {
+            let proto_aspect = query_protocol_video_aspect(&state.context, &state.source_ip);
+            if let Some(renderer) = state.renderer.as_mut() {
+                if let Some(aspect) = proto_aspect {
+                    if !renderer.has_video || (aspect > 1.0) != (renderer.video_aspect > 1.0) {
+                        renderer.video_aspect = aspect;
+                    }
+                }
+                if renderer.poll_corner_radii_changed() {
+                    needs_redraw = true;
+                }
+            }
+        }
+
+        if let Some(renderer) = state.renderer.as_ref() {
+            if (renderer.video_aspect - state.last_window_aspect).abs() > 0.06 {
+                let next_aspect = renderer.video_aspect;
+                state.last_window_aspect = next_aspect;
+                aspect_resize = Some(next_aspect);
+            }
+        }
+
+        if needs_redraw && aspect_resize.is_none() {
+            if let Some(renderer) = state.renderer.as_mut() {
+                render_frame_preserving_srgb(renderer, state.view.as_deref());
+            }
+        }
+        (aspect_resize, last_seq, anim_active)
+    };
+
+    if let Some(aspect) = pending_resize {
+        resize_window_for_aspect_on_main(controller, aspect);
+    }
+    (consumed_seq, anim_active)
+}
+
+/// 幂等关闭主线程窗口、释放 wgpu 渲染器并通知投屏会话结束。
+fn close_controller_on_main(controller: &SharedController, close_ns_window: bool) {
+    let (window_opt, source_ip, context, stop_flag) = {
+        let mut state = controller.borrow_mut();
+        if state.closed {
+            return;
+        }
+        state.closed = true;
+        state.alive.store(false, Ordering::Release);
+        state.stop_flag.store(true, Ordering::Release);
+        state.mailbox.notify_waiters();
+        state.tick_gate.notify_all();
+
+        // 先释放 wgpu surface 与渲染器，避免在 NSView 销毁后继续持有 Metal layer 引用。
+        state.renderer = None;
+        if let Some(view) = state.view.take() {
+            view.set_controller(None);
+        }
+        if let Some(delegate) = state.delegate.take() {
+            delegate.set_controller(None);
+        }
+        let window_opt = state.window.take();
+        if let Some(win) = window_opt.as_ref() {
+            win.setDelegate(None);
+        }
+        (
+            window_opt,
+            state.source_ip.clone(),
+            state.context.clone(),
+            state.stop_flag.clone(),
+        )
+    };
+
+    notify_mirror_window_closed_backend(&context, &source_ip, &stop_flag);
+    if close_ns_window {
+        if let Some(window) = window_opt {
+            window.close();
+        }
+    }
+}
+
+/// 在 AppKit 主线程创建窗口、`CAMetalLayer` 视图、代理与 `WgpuMirrorRenderer`。
+fn create_window_on_main(
+    source_ip: String,
+    title: String,
+    mailbox: Arc<LatestFrameMailbox>,
+    alive: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    tick_gate: Arc<MainTickGate>,
+    context: MirrorWindowBackend,
+) -> Option<MainThreadControllerHandle> {
+    let mtm = MainThreadMarker::new()?;
+    let (screen_w, screen_h) = current_screen_logical_size(mtm);
+    let initial_backing_scale = current_screen_backing_scale(mtm);
+    const DEFAULT_MACOS_TITLEBAR_PT: f32 = 28.0;
+    let initial_aspect = query_protocol_video_aspect(&context, &source_ip).unwrap_or(9.0 / 20.0);
+    let (init_w_pt, init_h_pt, init_x_pt, init_y_pt) = compute_initial_window_geometry_for_display(
+        screen_w,
+        screen_h,
+        initial_aspect,
+        initial_backing_scale,
+        DEFAULT_MACOS_TITLEBAR_PT,
+    );
+
+    let (origin_x, origin_y) = if let Some(screen) = NSScreen::mainScreen(mtm) {
+        let visible = screen.visibleFrame();
+        // AppKit 屏幕坐标系原点位于左下角，将顶部偏移换算为底部坐标。
+        let y_from_bottom =
+            visible.origin.y + (visible.size.height - init_h_pt as f64 - init_y_pt as f64).max(0.0);
+        (visible.origin.x + init_x_pt as f64, y_from_bottom)
+    } else {
+        (init_x_pt as f64, init_y_pt as f64)
+    };
+
+    let frame = NSRect::new(
+        NSPoint::new(origin_x, origin_y),
+        NSSize::new(init_w_pt as f64, init_h_pt as f64),
+    );
+    let window = MirrorWindow::new(mtm, frame, &title);
+
+    let backing_scale = window.backingScaleFactor();
+    let actual_titlebar_pt = window.titlebar_height_px() / (backing_scale as f32).max(0.25);
+    let (final_w_pt, final_h_pt) = if (actual_titlebar_pt - DEFAULT_MACOS_TITLEBAR_PT).abs() > 0.5
+        || ((backing_scale as f32) - initial_backing_scale).abs() > 0.05
+    {
+        let (w, h) = compute_window_size_for_display(
+            screen_w,
+            screen_h,
+            initial_aspect,
+            1.0,
+            backing_scale as f32,
+            actual_titlebar_pt,
+        );
+        window.setContentSize(NSSize::new(w as f64, h as f64));
+        (w, h)
+    } else {
+        (init_w_pt, init_h_pt)
+    };
+
+    let view_frame = NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(final_w_pt as f64, final_h_pt as f64),
+    );
+    let view = MirrorMetalView::new(mtm, view_frame);
+    view.setWantsLayer(true);
+
+    if let Some(layer) = view.layer() {
+        layer.setContentsScale(backing_scale);
+        layer.setOpaque(false);
+    }
+
+    // 注册全视图可见区跟踪区域，接收悬停与离开事件以驱动控制栏显隐动画。
+    let tracking_opts = NSTrackingAreaOptions::MouseEnteredAndExited
+        | NSTrackingAreaOptions::MouseMoved
+        | NSTrackingAreaOptions::ActiveAlways
+        | NSTrackingAreaOptions::InVisibleRect;
+    let owner: &AnyObject = view.as_ref();
+    let tracking_area = unsafe {
+        NSTrackingArea::initWithRect_options_owner_userInfo(
+            NSTrackingArea::alloc(),
+            view_frame,
+            tracking_opts,
+            Some(owner),
+            None,
+        )
+    };
+    view.addTrackingArea(&tracking_area);
+    window.setContentView(Some(&view));
+
+    let view_ptr = NonNull::new(Retained::as_ptr(&view) as *mut std::ffi::c_void)?;
+    let raw_display = RawDisplayHandle::AppKit(AppKitDisplayHandle::new());
+    let raw_window = RawWindowHandle::AppKit(AppKitWindowHandle::new(view_ptr));
+    let (phys_w, phys_h) =
+        logical_size_to_physical_px(final_w_pt as f64, final_h_pt as f64, backing_scale);
+
+    let mut renderer =
+        match unsafe { WgpuMirrorRenderer::new(raw_display, raw_window, phys_w, phys_h) } {
+            Ok(r) => r,
+            Err(err) => {
+                warn!("初始化 macOS Metal 投屏渲染器失败: {err}");
+                window.close();
+                return None;
+            }
+        };
+    // `WgpuMirrorRenderer::new` 首次 `surface.configure` 完成后，显式锁定层树内所有 `CAMetalLayer` 为 sRGB。
+    apply_srgb_colorspace_to_view(&view);
+    renderer.source_ip = source_ip.clone();
+    renderer.context = context.clone();
+    renderer.video_aspect = initial_aspect;
+    context.register_window_open(&source_ip, stop_flag.clone());
+
+    let controller = Rc::new(RefCell::new(MirrorControllerState {
+        renderer: Some(renderer),
+        input: MirrorInputHandler::new(source_ip.clone(), context.clone()),
+        window: Some(window.clone()),
+        view: Some(view.clone()),
+        delegate: None,
+        source_ip,
+        context,
+        mailbox,
+        alive,
+        stop_flag,
+        last_seq: 0,
+        tick_gate,
+        last_window_aspect: initial_aspect,
+        closed: false,
+    }));
+
+    let delegate = MirrorWindowDelegate::new(mtm, Rc::clone(&controller));
+    window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    view.set_controller(Some(Rc::clone(&controller)));
+    controller.borrow_mut().delegate = Some(delegate);
+
+    let app = NSApplication::sharedApplication(mtm);
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+    window.makeKeyAndOrderFront(None);
+    sync_surface_size_on_main(&controller);
+
+    Some(MainThreadControllerHandle::from_rc(&controller))
+}
+
+/// 后台泵循环：先通过 `MainTickGate` 等待在途主线程渲染彻底完成，再按动画/空闲节拍等待帧信箱，
+/// 避免主线程尚未消费帧时 0ns 空转占满 P-core。
+fn run_pump_loop_with_dispatcher<F>(
+    mailbox: &LatestFrameMailbox,
+    alive: &AtomicBool,
+    stop_flag: &AtomicBool,
+    gate: &MainTickGate,
+    mut dispatch_tick: F,
+) where
+    F: FnMut(),
+{
+    while alive.load(Ordering::Acquire) && !stop_flag.load(Ordering::Acquire) {
+        let Some((consumed_seq, anim_active)) = gate.wait_until_idle(alive, stop_flag) else {
+            break;
+        };
+        let wait_timeout = if anim_active {
+            ANIM_POLL_INTERVAL
+        } else {
+            IDLE_POLL_INTERVAL
+        };
+        mailbox.wait_for_newer(consumed_seq, wait_timeout);
+        if !alive.load(Ordering::Acquire) || stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+        gate.mark_in_flight();
+        dispatch_tick();
+    }
+}
+
+pub(super) fn run_platform_wgpu_window(
+    source_ip: String,
+    title: String,
+    mailbox: Arc<LatestFrameMailbox>,
+    alive: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    ready_tx: mpsc::SyncSender<bool>,
+    context: MirrorWindowBackend,
+) {
+    // 严格守卫：无 AppKit 主事件循环时立即返回，禁止阻塞等待主队列。
+    if !is_appkit_running() {
+        let _ = ready_tx.send(false);
+        return;
+    }
+
+    let (init_tx, init_rx) = mpsc::sync_channel::<Option<MainThreadControllerHandle>>(1);
+    let tick_gate = Arc::new(MainTickGate::new());
+    let source_ip_main = source_ip.clone();
+    let title_main = title;
+    let mailbox_main = mailbox.clone();
+    let alive_main = alive.clone();
+    let stop_main = stop_flag.clone();
+    let tick_gate_main = Arc::clone(&tick_gate);
+    let context_main = context.clone();
+
+    DispatchQueue::main().exec_async(move || {
+        autoreleasepool(|_| {
+            let handle = create_window_on_main(
+                source_ip_main,
+                title_main,
+                mailbox_main,
+                alive_main,
+                stop_main,
+                tick_gate_main,
+                context_main,
+            );
+            let _ = init_tx.send(handle);
+        });
+    });
+
+    let handle = match init_rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(Some(handle)) => handle,
+        _ => {
+            let _ = ready_tx.send(false);
+            return;
+        }
+    };
+    let _ = ready_tx.send(true);
+
+    run_pump_loop_with_dispatcher(&mailbox, &alive, &stop_flag, &tick_gate, || {
+        let gate_for_main = Arc::clone(&tick_gate);
+        DispatchQueue::main().exec_async(move || {
+            autoreleasepool(|_| {
+                let mut guard = TickCompleteGuard::new(gate_for_main);
+                if let Some(controller) = unsafe { handle.borrow_rc() } {
+                    let (seq, anim) = tick_render_on_main(&controller);
+                    guard.record(seq, anim);
+                }
+            });
+        });
+    });
+
+    alive.store(false, Ordering::Release);
+    stop_flag.store(true, Ordering::Release);
+    tick_gate.notify_all();
+
+    // 在主队列安全关闭窗口并释放渲染器与控制器强引用。
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+    DispatchQueue::main().exec_async(move || {
+        autoreleasepool(|_| {
+            if let Some(controller) = unsafe { handle.into_rc() } {
+                close_controller_on_main(&controller, true);
+            }
+            let _ = done_tx.send(());
+        });
+    });
+    let _ = done_rx.recv_timeout(Duration::from_millis(500));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appkit_bottom_left_points_convert_to_top_left_physical_pixels() {
+        // Retina 2x 屏下，视图高度 800pt：
+        // 左下角 (0, 0) -> 物理左上角坐标 (0, 1600)
+        assert_eq!(
+            appkit_point_to_physical_px(0.0, 0.0, 800.0, 2.0),
+            (0.0, 1600.0)
+        );
+        // 左上角 (0, 800) -> 物理左上角坐标 (0, 0)
+        assert_eq!(
+            appkit_point_to_physical_px(0.0, 800.0, 800.0, 2.0),
+            (0.0, 0.0)
+        );
+        // 中心点 (200, 400) -> (400, 800)
+        assert_eq!(
+            appkit_point_to_physical_px(200.0, 400.0, 800.0, 2.0),
+            (400.0, 800.0)
+        );
+        // 非法缩放因子回退 1.0
+        assert_eq!(
+            appkit_point_to_physical_px(100.0, 150.0, 500.0, 0.0),
+            (100.0, 350.0)
+        );
+    }
+
+    #[test]
+    fn logical_size_converts_to_physical_pixels_with_floor_clamp() {
+        assert_eq!(logical_size_to_physical_px(390.0, 844.0, 2.0), (780, 1688));
+        assert_eq!(logical_size_to_physical_px(0.0, 0.0, 2.0), (1, 1));
+        assert_eq!(
+            logical_size_to_physical_px(400.0, 600.0, f64::NAN),
+            (400, 600)
+        );
+    }
+
+    #[test]
+    fn metal_layer_explicitly_uses_srgb_colorspace() {
+        let layer = CAMetalLayer::new();
+        apply_srgb_colorspace_to_metal_layer(&layer);
+        unsafe {
+            let cs: *const CGColorSpace = msg_send![&*layer, colorspace];
+            assert!(!cs.is_null(), "CAMetalLayer 应显式设置 sRGB colorspace");
+            let name = CGColorSpaceGetName(cs);
+            assert!(
+                !name.is_null(),
+                "CGColorSpaceGetName 应返回有效色彩空间名称"
+            );
+            assert_ne!(
+                CFEqual(name, kCGColorSpaceSRGB),
+                0,
+                "CAMetalLayer colorspace 必须精确匹配 kCGColorSpaceSRGB"
+            );
+        }
+    }
+
+    #[test]
+    fn non_running_appkit_guard_returns_false_without_deadlock() {
+        assert!(!is_appkit_running());
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        run_platform_wgpu_window(
+            "192.0.2.10".to_string(),
+            "测试投屏窗口".to_string(),
+            Arc::new(LatestFrameMailbox::default()),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+            ready_tx,
+            MirrorWindowBackend::default(),
+        );
+        assert_eq!(ready_rx.recv_timeout(Duration::from_millis(200)), Ok(false));
+    }
+
+    #[test]
+    fn pump_loop_blocks_instead_of_busy_spinning_while_tick_in_flight() {
+        use super::super::DecodedYuvFrame;
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Instant;
+
+        let dummy_frame = || DecodedYuvFrame {
+            width: 4,
+            height: 4,
+            y_plane: vec![16; 16],
+            u_plane: vec![128; 4],
+            v_plane: vec![128; 4],
+        };
+
+        let mailbox = Arc::new(LatestFrameMailbox::default());
+        let alive = Arc::new(AtomicBool::new(true));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(MainTickGate::new());
+        let dispatch_count = Arc::new(AtomicUsize::new(0));
+        let (tick_tx, tick_rx) = mpsc::channel::<()>();
+
+        // 推入第 1 帧使 mailbox.has_newer(0) == true。
+        mailbox.publish(dummy_frame());
+
+        let mb = Arc::clone(&mailbox);
+        let al = Arc::clone(&alive);
+        let st = Arc::clone(&stop_flag);
+        let gt = Arc::clone(&gate);
+        let dc = Arc::clone(&dispatch_count);
+        let pump_thread = std::thread::spawn(move || {
+            run_pump_loop_with_dispatcher(&mb, &al, &st, &gt, || {
+                dc.fetch_add(1, Ordering::SeqCst);
+                let _ = tick_tx.send(());
+            });
+        });
+
+        // 收到第 1 次派发后模拟主线程慢渲染 60ms（期间不清除 in_flight）。
+        assert!(tick_rx.recv_timeout(Duration::from_millis(100)).is_ok());
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            dispatch_count.load(Ordering::SeqCst),
+            1,
+            "主线程在途渲染期间泵线程不得重复派发或空转"
+        );
+
+        // 消费第 1 帧并标记无动画空闲，随后 120ms 内最多触发少量空闲节拍。
+        let mut seq = 0u64;
+        assert!(mailbox.take_if_newer(&mut seq).is_some());
+        gate.finish_tick(Some(seq), false);
+
+        let idle_start = Instant::now();
+        while idle_start.elapsed() < Duration::from_millis(120) {
+            if tick_rx.recv_timeout(Duration::from_millis(20)).is_ok() {
+                let _ = mailbox.take_if_newer(&mut seq);
+                gate.finish_tick(Some(seq), false);
+            }
+        }
+        let count_after_idle = dispatch_count.load(Ordering::SeqCst);
+        assert!(
+            count_after_idle <= 3,
+            "空闲 120ms 派发次数应受 100ms 空闲节拍限制，实际为 {count_after_idle}"
+        );
+
+        // 推入第 2 帧后应在 40ms 内立即唤醒并派发。
+        let wake_start = Instant::now();
+        mailbox.publish(dummy_frame());
+        assert!(
+            tick_rx.recv_timeout(Duration::from_millis(40)).is_ok(),
+            "新帧到达后应在 40ms 内唤醒泵线程（已耗时 {:?}）",
+            wake_start.elapsed()
+        );
+        let _ = mailbox.take_if_newer(&mut seq);
+        gate.finish_tick(Some(seq), false);
+
+        // 设置 stop_flag 并通知后应在 100ms 内干净退出。
+        let exit_start = Instant::now();
+        stop_flag.store(true, Ordering::Release);
+        mailbox.notify_waiters();
+        gate.notify_all();
+        pump_thread.join().expect("泵线程应正常退出");
+        assert!(
+            exit_start.elapsed() < Duration::from_millis(100),
+            "停止信号下发后泵线程应在 100ms 内退出"
+        );
+    }
+}

@@ -1,10 +1,13 @@
-//! 通用分段选择控件原语（支持紧密与标准两种尺寸及等宽拉伸模式）。
+//! 分段选择控件。工作台使用胶囊形筛选栏，设置项和紧凑工具条保留小圆角。
 
-use crate::gpui_app::components::tokens::{FONT_CAPTION, RADIUS_CONTROL, RADIUS_MD, RADIUS_SM};
+use super::RECORD_SIDE_PADDING_PX;
+use crate::gpui_app::components::tokens::{
+    FONT_BODY_COMPACT, FONT_CAPTION, PAGE_CONTROL_HEIGHT_PX, RADIUS_CONTROL, RADIUS_MD, RADIUS_SM,
+};
 use crate::gpui_app::theme::ThemePalette;
 use gpui::{
-    App, BoxShadow, ClickEvent, Div, ElementId, InteractiveElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, point, prelude::*, px, transparent_black,
+    div, point, prelude::*, px, transparent_black, App, BoxShadow, ClickEvent, Div, ElementId,
+    InteractiveElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 
 /// 分段选择控件尺寸规格。
@@ -12,8 +15,12 @@ use gpui::{
 pub enum SegmentedSize {
     /// 紧凑高度（`28px`）：适合工具条筛选与窄侧栏。
     Sm,
-    /// 标准高度（`30px`）：适合设置行与主顶栏筛选。
+    /// 设置项使用的标准高度（30px）。
     Md,
+    /// 列表页左侧的分类栏，首项文字与页标题、记录图标对齐。
+    Page,
+    /// 与标题并排的筛选栏，保持紧凑的选项间距。
+    PageInline,
 }
 
 /// 分段选项点击回调别名。
@@ -27,37 +34,61 @@ pub struct SegmentedOption {
     pub on_click: SegmentedClickHandler,
 }
 
-/// 统一分段选择控件：外轨复用 `palette.input_bg`，激活胶囊取 `palette.segmented_active_bg`。
+/// 工作台分段与搜索框共用底色，选中项使用主题提供的独立高亮色。
 pub fn ui_segmented_control(
     size: SegmentedSize,
     fill_width: bool,
     palette: ThemePalette,
     options: Vec<SegmentedOption>,
 ) -> Div {
-    let (track_h, track_r, item_r) = match size {
-        SegmentedSize::Sm => (px(28.0), px(RADIUS_CONTROL), px(5.0)),
-        SegmentedSize::Md => (px(30.0), px(RADIUS_MD), px(RADIUS_SM)),
+    let page = matches!(size, SegmentedSize::Page | SegmentedSize::PageInline);
+    let leading = size == SegmentedSize::Page;
+    let track_padding = if page { 3.0 } else { 2.5 };
+    let (track_h, track_r, item_r, font) = match size {
+        SegmentedSize::Sm => (28.0, RADIUS_CONTROL, 5.0, FONT_CAPTION),
+        SegmentedSize::Md => (30.0, RADIUS_MD, RADIUS_SM, FONT_CAPTION),
+        SegmentedSize::Page | SegmentedSize::PageInline => {
+            let radius = PAGE_CONTROL_HEIGHT_PX / 2.0;
+            (
+                PAGE_CONTROL_HEIGHT_PX,
+                radius,
+                radius - track_padding,
+                FONT_BODY_COMPACT,
+            )
+        }
     };
 
     div()
-        .h(track_h)
+        .when(leading, |d| d.debug_selector(|| "page-filter-track".into()))
+        .h(px(track_h))
         .when(fill_width, |d| d.w_full())
-        .p(px(2.5))
-        .rounded(track_r)
-        .bg(palette.input_bg)
+        .p(px(track_padding))
+        .rounded(px(track_r))
+        .bg(if page {
+            palette.list_control
+        } else {
+            palette.input_bg
+        })
         .flex_shrink_0()
         .flex()
         .items_center()
         .gap_0p5()
-        .children(options.into_iter().map(move |opt| {
+        .children(options.into_iter().enumerate().map(move |(index, opt)| {
             let selected = opt.selected;
             let on_click = opt.on_click;
-            div()
+            let item = div()
                 .id(opt.id)
+                .when(leading && selected, |d| {
+                    d.debug_selector(|| "page-filter-selected".into())
+                })
                 .when(fill_width, |d| d.flex_1())
                 .h_full()
-                .px_2p5()
-                .rounded(item_r)
+                .when_else(
+                    leading,
+                    |d| d.px(px(RECORD_SIDE_PADDING_PX - track_padding)),
+                    |d| d.px_2p5(),
+                )
+                .rounded(px(item_r))
                 .bg(if selected {
                     palette.segmented_active_bg
                 } else {
@@ -84,7 +115,7 @@ pub fn ui_segmented_control(
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(FONT_CAPTION))
+                .text_size(px(font))
                 .font_weight(if selected {
                     gpui::FontWeight::SEMIBOLD
                 } else {
@@ -94,7 +125,15 @@ pub fn ui_segmented_control(
                     palette.text_primary
                 } else {
                     palette.text_secondary
-                })
-                .child(opt.label)
+                });
+            if leading {
+                item.child(
+                    div()
+                        .debug_selector(move || format!("page-filter-label-{index}"))
+                        .child(opt.label),
+                )
+            } else {
+                item.child(opt.label)
+            }
         }))
 }

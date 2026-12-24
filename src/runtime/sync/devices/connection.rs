@@ -158,6 +158,16 @@ pub(super) fn assemble_visible_devices(
                     device.market_name = saved_market.to_string();
                 }
             }
+            if device.device_type.is_empty() || device.device_type == "xiaomi_unknown" {
+                if let Some(saved_type) = meta
+                    .get("device_type")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u8::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                {
+                    device.device_type = lyra_device_type_label(saved_type);
+                }
+            }
 
             let matching_type = automatic_cached_type(persisted_meta.get(&id_upper).unwrap())
                 .is_some_and(|kind| lyra_device_type_label(kind) == device.device_type);
@@ -411,5 +421,37 @@ mod tests {
             |_| true,
         );
         assert!(offline.is_empty());
+    }
+
+    #[test]
+    fn live_unknown_discovery_restores_device_type_from_persisted_metadata() {
+        let mut persisted = Map::new();
+        persisted.insert(
+            "AABBCCDD".into(),
+            serde_json::json!({
+                "device_id": "AABBCCDD",
+                "device_type": 4,
+                "device_name": "示例电脑",
+                "updated_at_ms": 1700000000000i64
+            }),
+        );
+        let mut live_pc = ble_discovered_device("AABBCCDD", "Xiaomi Device (AABBCCDD)");
+        live_pc.device_type = "xiaomi_unknown".into();
+
+        let visible = assemble_visible_devices(
+            vec![live_pc],
+            Some("11223344"),
+            Some([1, 2]),
+            &persisted,
+            &HashSet::new(),
+            &HashSet::new(),
+            |_| true,
+        );
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].device_type, "xiaomi_pc");
+        assert!(visible[0].capabilities().automatic_session);
+        assert!(visible[0].capabilities().ringfind);
+        assert!(!visible[0].capabilities().notification_relay);
+        assert!(!visible[0].capabilities().screen_mirror);
     }
 }

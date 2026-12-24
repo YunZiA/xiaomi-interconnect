@@ -48,6 +48,10 @@ pub struct MirrorCastChannelService {
     sessions: RwLock<HashMap<String, MirrorCastPeerSession>>,
     peer_ips: RwLock<HashMap<String, String>>,
     display_revision: (Mutex<u64>, std::sync::Condvar),
+    recent_apps_revision: (Mutex<u64>, std::sync::Condvar),
+    recent_apps_observer: std::sync::OnceLock<Arc<dyn Fn(&str, &[RecentAppEntry]) + Send + Sync>>,
+    recent_apps_peer_services: RwLock<HashMap<String, String>>,
+    recent_apps_aliases: RwLock<HashMap<String, String>>,
     outbound: Mutex<VecDeque<Vec<u8>>>,
     /// 按设备标识或对端 IP 隔离的反向控制与投屏信令出站队列，防止多设备并发投屏时控制包串流。
     outbound_by_peer: Mutex<HashMap<String, VecDeque<Vec<u8>>>>,
@@ -68,6 +72,10 @@ impl MirrorCastChannelService {
             sessions: RwLock::new(HashMap::new()),
             peer_ips: RwLock::new(HashMap::new()),
             display_revision: (Mutex::new(0), std::sync::Condvar::new()),
+            recent_apps_revision: (Mutex::new(0), std::sync::Condvar::new()),
+            recent_apps_observer: std::sync::OnceLock::new(),
+            recent_apps_peer_services: RwLock::new(HashMap::new()),
+            recent_apps_aliases: RwLock::new(HashMap::new()),
             outbound: Mutex::new(VecDeque::new()),
             outbound_by_peer: Mutex::new(HashMap::new()),
             on_screen_ready: Mutex::new(None),
@@ -215,6 +223,136 @@ impl MirrorCastChannelService {
 
     pub fn set_screen_closed_callback(&self, cb: MirrorScreenClosedCallback) {
         *self.on_screen_closed.lock().unwrap() = Some(cb);
+    }
+
+    /// 装配时注册一次，收到手机 `ProtoRecentApps` 响应并释放内部锁后回调（用于落盘图标与通知 UI）。
+    pub(crate) fn observe_recent_apps(
+        &self,
+        callback: impl Fn(&str, &[RecentAppEntry]) + Send + Sync + 'static,
+    ) {
+        let _ = self.recent_apps_observer.set(Arc::new(callback));
+    }
+
+    /// 记录对端 `business_services` 中宣告的 `RecentApps` 完整服务名。
+    pub(crate) fn record_recent_apps_service(&self, peer_id: &str, full_service_name: String) {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        let trimmed = full_service_name.trim();
+        if key.is_empty() || trimmed.is_empty() {
+            return;
+        }
+        self.recent_apps_peer_services
+            .write()
+            .unwrap()
+            .insert(key, trimmed.to_owned());
+    }
+
+    /// 解析发往对端的 `RecentApps` 服务全名，默认 `com.xiaomi.mirror:RecentApps`。
+    pub(crate) fn resolve_recent_apps_service(&self, peer_id: &str, fallback_id: &str) -> String {
+        let map = self.recent_apps_peer_services.read().unwrap();
+        let peer_key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        if let Some(found) = map.get(&peer_key) {
+            return found.clone();
+        }
+        let fallback_key = crate::continuity::netbus::peer::canonical_peer_key(fallback_id);
+        if let Some(found) = map.get(&fallback_key) {
+            return found.clone();
+        }
+        MIRROR_RECENT_APPS_FULL_SERVICE_NAME.to_owned()
+    }
+
+    /// 记录认证对端短 ID 与 UI 目标设备 ID 的映射，确保多设备场景下按 UI 别名精准读取最近应用。
+    pub(crate) fn bind_recent_apps_alias(&self, canonical_peer: &str, target_device_id: &str) {
+        let peer_key = crate::continuity::netbus::peer::canonical_peer_key(canonical_peer);
+        let target_key = crate::continuity::netbus::peer::canonical_peer_key(target_device_id);
+        if !peer_key.is_empty() && !target_key.is_empty() {
+            self.recent_apps_aliases
+                .write()
+                .unwrap()
+                .insert(peer_key, target_key);
+        }
+    }
+
+    pub(crate) fn recent_apps_revision(&self) -> u64 {
+        *self.recent_apps_revision.0.lock().unwrap()
+    }
+
+    pub(crate) fn wait_recent_apps_updated(
+        &self,
+        observed: u64,
+        timeout: std::time::Duration,
+        should_stop: impl Fn() -> bool,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut rev = self.recent_apps_revision.0.lock().unwrap();
+        while *rev == observed {
+            if should_stop() {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, _) = self
+                .recent_apps_revision
+                .1
+                .wait_timeout(rev, remaining.min(std::time::Duration::from_millis(80)))
+                .unwrap();
+            rev = guard;
+        }
+        true
+    }
+
+    /// 应用一条入站 `ProtoRecentApps` 响应：忽略 `action == 1` 请求，写入缓存、递增版本号并触发回调。
+    pub(crate) fn apply_recent_apps_response(
+        &self,
+        peer_id: &str,
+        recent: &ProtoRecentApps,
+    ) -> Option<usize> {
+        if !recent.is_response() {
+            debug!(
+                peer = trace::anonymous(peer_id),
+                action = recent.action,
+                "忽略非响应类型的 ProtoRecentApps 帧"
+            );
+            return None;
+        }
+        let parsed = recent.extract_recent_apps();
+        let count = parsed.len();
+        let peer_key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        let storage_key = self
+            .recent_apps_aliases
+            .read()
+            .unwrap()
+            .get(&peer_key)
+            .cloned()
+            .unwrap_or_else(|| peer_id.to_string());
+        info!(
+            peer = trace::anonymous(peer_id),
+            action = recent.action,
+            count,
+            app_info_count = recent.app_info.len(),
+            "收到手机 ProtoRecentApps 最近应用响应"
+        );
+        {
+            let mut sessions = self.sessions.write().unwrap();
+            let entry = sessions
+                .entry(storage_key.clone())
+                .or_insert_with(|| MirrorCastPeerSession {
+                    peer_id: storage_key.clone(),
+                    peer_ip: self.peer_ip(peer_id),
+                    ..Default::default()
+                });
+            entry.recent_apps = parsed.clone();
+        }
+        {
+            let mut rev = self.recent_apps_revision.0.lock().unwrap();
+            *rev = rev.wrapping_add(1).max(1);
+            self.recent_apps_revision.1.notify_all();
+        }
+        if let Some(observer) = self.recent_apps_observer.get() {
+            observer(&storage_key, &parsed);
+        }
+        Some(count)
     }
 
     pub fn sessions_snapshot(&self) -> Vec<MirrorCastPeerSession> {
@@ -377,6 +515,27 @@ impl MirrorCastChannelService {
         })
     }
 
+    /// 绑定当前已开启的认证信令租约；不抢占其他仍处于开启状态的租约。
+    pub(crate) fn bind_signaling_lease(
+        &self,
+        peer: &str,
+        sender: &interconnect_core::sdk::ChannelSender,
+    ) -> bool {
+        if !sender.is_open() {
+            return false;
+        }
+        let mut sessions = self.sessions.write().unwrap();
+        let entry = sessions
+            .entry(peer.to_string())
+            .or_insert_with(|| MirrorCastPeerSession {
+                peer_id: peer.to_string(),
+                peer_ip: self.peer_ip(peer),
+                audio_to_sink: self.default_audio_to_sink.load(Ordering::Relaxed),
+                ..Default::default()
+            });
+        entry.bind_signaling_lease(sender)
+    }
+
     /// 仅清理指定设备的会话状态，不影响其他正在投屏的设备。
     pub fn clear_session_for(&self, target: &str) {
         let keys = self.candidate_keys_for(target);
@@ -403,6 +562,40 @@ impl MirrorCastChannelService {
         });
         drop(sessions);
         self.notify_display_change();
+    }
+
+    /// 仅清理指定设备已失效（无存活认证信令租约）的会话条目；
+    /// 持有存活 `signaling_lease` 的待机/活跃会话由该租约独占其 `pending_channel_auth`、
+    /// `relays` 鉴权窗口与能力状态，在发起投屏时必须完整保留以避免清空已完成的 P-256 密钥交换。
+    pub fn clear_stale_session_for(&self, target: &str) {
+        let keys = self.candidate_keys_for(target);
+        if keys.is_empty() {
+            return;
+        }
+        let mut sessions = self.sessions.write().unwrap();
+        let mut removed_any = false;
+        sessions.retain(|pid, sess| {
+            let matched = keys.iter().any(|k| {
+                pid.eq_ignore_ascii_case(k)
+                    || sess
+                        .peer_ip
+                        .as_deref()
+                        .is_some_and(|ip| ip.eq_ignore_ascii_case(k))
+            });
+            if !matched {
+                return true;
+            }
+            let stale = sess.signaling_lease.is_none() || !sess.signaling_lease_is_live();
+            if stale {
+                sess.cancel_queued_auth_replies();
+                removed_any = true;
+            }
+            !stale
+        });
+        drop(sessions);
+        if removed_any {
+            self.notify_display_change();
+        }
     }
     pub fn screen_config(
         &self,
@@ -563,39 +756,51 @@ mod tests {
     fn recent_apps_and_transparent_share_messages_roundtrip() {
         let req = MirrorCastMessage::RecentApps(ProtoRecentApps::request());
         let encoded = req.encode();
-        assert_eq!(encoded[0], msg_type::RECENT_APPS);
+        assert_eq!(encoded, vec![0x48, 0x02, 0x00, 0x00, 0x00, 0x10, 0x01]);
         let decoded = MirrorCastMessage::decode(&encoded).unwrap();
         assert_eq!(decoded, req);
 
+        // 对照官方 HyperConnectSDK：File.name 为包名、Data.content 为应用名、action=2 为响应、
+        // AppInfo tag 3 为 phone_type、tag 4 为 fold_screen_state。
         let resp = ProtoRecentApps {
             data: Some(ProtoClipData {
                 files: vec![ProtoClipDataFile {
-                    url: "/tmp/mm.png".into(),
-                    name: "mm.png".into(),
+                    url: String::new(),
+                    name: "com.example.chat".into(),
                     size: 4,
                     icon_bytes: vec![0x89, b'P', b'N', b'G'],
                 }],
                 datas: vec![ProtoClipDataItem {
                     format: 0,
-                    content: "com.tencent.mm,微信".into(),
+                    content: "示例聊天".into(),
                     text_type: String::new(),
                     flags: 0,
                     url: String::new(),
                 }],
             }),
-            action: 0,
+            action: RECENT_APPS_ACTION_RESPONSE,
             app_info: vec![ProtoAppInfo {
-                package_name: "com.tencent.mm".into(),
+                package_name: "com.example.chat".into(),
                 sub_screen_enabled: true,
-                fold_screen_state: 1,
                 phone_type: 2,
+                fold_screen_state: 1,
                 support_out_screen: true,
             }],
         };
+        let app_info_bytes = resp.app_info[0].encode_to_vec();
+        // tag 3 (0x18) = phone_type(2), tag 4 (0x20) = fold_screen_state(1)
+        assert!(app_info_bytes.windows(2).any(|w| w == [0x18, 0x02]));
+        assert!(app_info_bytes.windows(2).any(|w| w == [0x20, 0x01]));
+        assert!(resp.is_response());
+        assert!(!ProtoRecentApps::request().is_response());
+
         let entries = resp.extract_recent_apps();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].package_name, "com.tencent.mm");
-        assert_eq!(entries[0].app_name, "微信");
+        assert_eq!(entries[0].package_name, "com.example.chat");
+        assert_eq!(entries[0].app_name, "示例聊天");
+        assert_eq!(entries[0].icon_bytes, vec![0x89, b'P', b'N', b'G']);
+        assert_eq!(entries[0].phone_type, 2);
+        assert_eq!(entries[0].fold_screen_state, 1);
         assert!(entries[0].sub_screen_enabled);
         assert!(entries[0].support_out_screen);
 

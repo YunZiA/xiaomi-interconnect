@@ -1,5 +1,5 @@
 use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT, FONT_CAPTION};
-use gpui::{Div, ParentElement, SharedString, Styled, div, px, relative};
+use gpui::{div, px, relative, Div, ParentElement, SharedString, Styled};
 
 use crate::gpui_app::theme::ThemePalette;
 
@@ -11,7 +11,7 @@ pub fn ui_section_label(title: impl Into<SharedString>, palette: ThemePalette) -
         .whitespace_nowrap()
         .text_size(px(FONT_CAPTION))
         .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(palette.text_muted)
+        .text_color(palette.text_secondary)
         .child(title.into())
 }
 
@@ -36,7 +36,11 @@ fn progress_ratio(pct: u32) -> f32 {
 
 /// 水平进度条（`4px` 高，圆角胶囊），填充宽度严格按百分比换算（0% 保留 1% 可见锚点）。
 pub fn ui_progress_bar(pct: u32, palette: ThemePalette) -> Div {
-    let ratio = progress_ratio(pct);
+    ui_fraction_bar(progress_ratio(pct), palette)
+}
+
+/// 按 0 到 1 的实际占比填充。容量等静态读数为零时只显示底轨。
+pub(crate) fn ui_fraction_bar(ratio: f32, palette: ThemePalette) -> Div {
     div()
         .w_full()
         .h(px(4.0))
@@ -45,7 +49,7 @@ pub fn ui_progress_bar(pct: u32, palette: ThemePalette) -> Div {
         .overflow_hidden()
         .child(
             div()
-                .w(relative(ratio))
+                .w(relative(ratio.clamp(0.0, 1.0)))
                 .h_full()
                 .rounded_full()
                 .bg(palette.accent_solid),

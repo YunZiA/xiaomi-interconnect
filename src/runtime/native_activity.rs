@@ -1,11 +1,13 @@
 //! 将业务周期活动接入 SDK 根线路；同一个认证设备只维护一份订阅。
 
+use crate::continuity::device_type::{DeviceCapabilities, DeviceKind};
 use crate::continuity::netbus::peer::ShortDeviceId;
 use crate::continuity::session::route_activity::{
     ActivityOpenReceipt, RouteActivities, RouteActivityRegistry,
 };
 use interconnect_core::sdk::{
-    ChannelState, DeliveryReceipt, DeliveryState, EngineRoutes, EngineSnapshot, InterconnectEngine, MediumKind, TopicEnvelope,
+    ChannelState, DeliveryReceipt, DeliveryState, EngineRoutes, EngineSnapshot, InterconnectEngine,
+    MediumKind, MessageCenterPeer, PeerMetadataSnapshot, TopicEnvelope,
 };
 use std::{
     collections::HashMap,
@@ -20,11 +22,29 @@ struct Pending {
 }
 
 struct Activity {
+    cert_did: String,
+    capabilities: DeviceCapabilities,
     activity: RouteActivities,
     pending: Option<Pending>,
     opened: Option<(String, interconnect_core::sdk::ChannelSender)>,
     next_open: Instant,
     topic_deliveries: Vec<(TopicEnvelope, DeliveryReceipt)>,
+}
+
+/// 仅从当前 WLAN 认证对端的精确身份元数据推导能力集；元数据未就绪时返回 `None`，避免盲发手机专属订阅。
+fn wlan_peer_capabilities(
+    ready: &MessageCenterPeer,
+    metadata: &[PeerMetadataSnapshot],
+) -> Option<DeviceCapabilities> {
+    if ready.medium != MediumKind::Wlan {
+        return None;
+    }
+    metadata.iter().find_map(|entry| {
+        (entry.medium == MediumKind::Wlan
+            && entry.peer.short_id == ready.peer.short_id
+            && entry.peer.cert_did == ready.peer.cert_did)
+            .then(|| DeviceKind::from_lyra_type(entry.metadata.device_type).capabilities())
+    })
 }
 
 impl Drop for Activity {
@@ -56,22 +76,30 @@ impl NativeActivities {
         local_id: &str,
     ) {
         let now = Instant::now();
-        self.peers.retain(|id, _| {
-            snapshot
-                .message_center_peers
-                .iter()
-                .any(|entry| entry.medium == MediumKind::Wlan && entry.peer.short_id == *id)
+        self.peers.retain(|id, entry| {
+            snapshot.message_center_peers.iter().any(|ready| {
+                ready.medium == MediumKind::Wlan
+                    && ready.peer.short_id == *id
+                    && ready.peer.cert_did == entry.cert_did
+                    && wlan_peer_capabilities(ready, &snapshot.peer_metadata)
+                        == Some(entry.capabilities)
+            })
         });
         for ready in snapshot
             .message_center_peers
             .iter()
             .filter(|entry| entry.medium == MediumKind::Wlan)
         {
+            let Some(capabilities) = wlan_peer_capabilities(ready, &snapshot.peer_metadata) else {
+                continue;
+            };
             let id = ready.peer.short_id;
             let entry = self.peers.entry(id).or_insert_with(|| {
                 let mut activity = self.registry.create_native(self.routes.clone());
-                activity.attach(&ready.peer);
+                activity.attach_for_capabilities(&ready.peer, capabilities);
                 Activity {
+                    cert_did: ready.peer.cert_did.clone(),
+                    capabilities,
                     activity,
                     pending: None,
                     opened: None,
@@ -155,5 +183,68 @@ impl NativeActivities {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::continuity::netbus::peer::PeerIdentity;
+    use interconnect_core::sdk::PeerMetadata;
+
+    #[test]
+    fn wlan_peer_capabilities_requires_matching_wlan_metadata() {
+        let peer =
+            PeerIdentity::from_authenticated(Some("AABBCCDD"), "fixture-did-1", None).unwrap();
+        let other =
+            PeerIdentity::from_authenticated(Some("AABBCCDD"), "fixture-did-2", None).unwrap();
+        let ready = MessageCenterPeer {
+            peer: peer.clone(),
+            medium: MediumKind::Wlan,
+        };
+        assert_eq!(wlan_peer_capabilities(&ready, &[]), None);
+
+        let mismatch_cert = [PeerMetadataSnapshot {
+            peer: other,
+            medium: MediumKind::Wlan,
+            metadata: PeerMetadata {
+                device_type: 1,
+                ..Default::default()
+            },
+        }];
+        assert_eq!(wlan_peer_capabilities(&ready, &mismatch_cert), None);
+
+        let ble_only = [PeerMetadataSnapshot {
+            peer: peer.clone(),
+            medium: MediumKind::Ble,
+            metadata: PeerMetadata {
+                device_type: 1,
+                ..Default::default()
+            },
+        }];
+        assert_eq!(wlan_peer_capabilities(&ready, &ble_only), None);
+
+        let pc_meta = [PeerMetadataSnapshot {
+            peer: peer.clone(),
+            medium: MediumKind::Wlan,
+            metadata: PeerMetadata {
+                device_type: 4,
+                ..Default::default()
+            },
+        }];
+        let pc_caps = wlan_peer_capabilities(&ready, &pc_meta).unwrap();
+        assert!(!pc_caps.notification_relay);
+        assert!(pc_caps.ringfind);
+
+        let phone_meta = [PeerMetadataSnapshot {
+            peer,
+            medium: MediumKind::Wlan,
+            metadata: PeerMetadata {
+                device_type: 1,
+                ..Default::default()
+            },
+        }];
+        let phone_caps = wlan_peer_capabilities(&ready, &phone_meta).unwrap();
+        assert!(phone_caps.notification_relay);
     }
 }

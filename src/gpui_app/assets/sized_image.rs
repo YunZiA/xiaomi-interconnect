@@ -1,11 +1,12 @@
 //! 设备图与头像共用 GPUI 的异步资源缓存。路径和物理像素尺寸相同的请求只调度一次。
 
 use gpui::{
-    img, px, App, Asset, IntoElement, ObjectFit, RenderOnce, SharedString, Styled, StyledImage,
-    Window,
+    div, img, px, App, Asset, IntoElement, ObjectFit, RenderImage, RenderOnce, SharedString,
+    Styled, StyledImage, Window,
 };
 use std::{
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -15,28 +16,42 @@ pub(super) enum Transform {
     Avatar(u32),
 }
 
+#[derive(Clone)]
+struct PreparedAsset {
+    #[cfg(test)]
+    path: PathBuf,
+    image: Arc<RenderImage>,
+}
+
 struct PreparedImage;
 
 impl Asset for PreparedImage {
     type Source = (PathBuf, Transform);
-    type Output = Result<PathBuf, Instant>;
+    type Output = Result<PreparedAsset, Instant>;
 
     fn load(
         (path, transform): Self::Source,
         _: &mut App,
     ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
-        // GPUI 在前台创建 future，首次轮询及后续解码、缩放和写盘均由后台执行器负责。
+        // GPUI 在前台创建 future，首次轮询及后续生成、读盘与解码均由后台执行器单次完成。
         async move {
             if !path.is_file() {
                 return Err(Instant::now());
             }
-            Ok(match transform {
+            let derived = match transform {
                 Transform::Device(w, h) => {
                     crate::host::device_image_cache::ensure_exact_canvas_png(&path, w, h)
                 }
                 Transform::Avatar(d) => {
                     crate::host::device_image_cache::ensure_circular_avatar_png(&path, d)
                 }
+            };
+            let bytes = std::fs::read(&derived).map_err(|_| Instant::now())?;
+            let image = super::decode_raster_render_image(&bytes).ok_or_else(Instant::now)?;
+            Ok(PreparedAsset {
+                #[cfg(test)]
+                path: derived,
+                image,
             })
         }
     }
@@ -53,23 +68,42 @@ pub(super) struct SizedImage {
 
 impl RenderOnce for SizedImage {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let ready = self.source.and_then(|path| {
-            let key = (path, self.transform);
-            let mut result = window.use_asset::<PreparedImage>(&key, cx);
-            if matches!(result, Some(Err(at)) if at.elapsed() >= Duration::from_secs(10)) {
-                cx.remove_asset::<PreparedImage>(&key);
-                result = window.use_asset::<PreparedImage>(&key, cx);
-            }
-            result.and_then(Result::ok)
-        });
-        let image = match ready {
-            Some(path) => img(path).object_fit(ObjectFit::Fill),
-            None => img(self.fallback).object_fit(ObjectFit::Contain),
+        let Some(path) = self.source else {
+            return img(super::embedded_image_source(&self.fallback, cx))
+                .object_fit(ObjectFit::Contain)
+                .w(px(self.width_dp))
+                .h(px(self.height_dp))
+                .flex_shrink_0()
+                .into_any_element();
         };
-        image
-            .w(px(self.width_dp))
-            .h(px(self.height_dp))
-            .flex_shrink_0()
+
+        let key = (path, self.transform);
+        let mut result = window.use_asset::<PreparedImage>(&key, cx);
+        if matches!(result, Some(Err(at)) if at.elapsed() >= Duration::from_secs(10)) {
+            cx.remove_asset::<PreparedImage>(&key);
+            result = window.use_asset::<PreparedImage>(&key, cx);
+        }
+
+        match result {
+            Some(Ok(prepared)) => img(prepared.image)
+                .object_fit(ObjectFit::Fill)
+                .w(px(self.width_dp))
+                .h(px(self.height_dp))
+                .flex_shrink_0()
+                .into_any_element(),
+            // 已有本地图片时等待后台单次解码完成，避免先闪现默认蓝色设备图再跳变。
+            None => div()
+                .w(px(self.width_dp))
+                .h(px(self.height_dp))
+                .flex_shrink_0()
+                .into_any_element(),
+            Some(Err(_)) => img(super::embedded_image_source(&self.fallback, cx))
+                .object_fit(ObjectFit::Contain)
+                .w(px(self.width_dp))
+                .h(px(self.height_dp))
+                .flex_shrink_0()
+                .into_any_element(),
+        }
     }
 }
 
@@ -97,8 +131,10 @@ mod tests {
         cx.run_until_parked();
         cx.update(|cx| {
             for (key, size) in [(&canvas, (48, 52)), (&avatar, (32, 32))] {
-                let path = cx.fetch_asset::<PreparedImage>(key).unwrap().unwrap();
-                assert_eq!(image::image_dimensions(path).unwrap(), size);
+                let prepared = cx.fetch_asset::<PreparedImage>(key).unwrap().unwrap();
+                assert_eq!(image::image_dimensions(&prepared.path).unwrap(), size);
+                let img_size = prepared.image.size(0);
+                assert_eq!((img_size.width.0 as u32, img_size.height.0 as u32), size);
             }
         });
         std::fs::remove_dir_all(dir).unwrap();

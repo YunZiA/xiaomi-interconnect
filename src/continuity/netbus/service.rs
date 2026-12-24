@@ -26,6 +26,7 @@ pub fn supported_logical_service(service_name: &str) -> Option<SupportedLogicalS
             | "miplayService"
             | "cast"
             | "car-cast"
+            | "RecentApps"
             | "LyraAccountApService"
             | "DistributedFile"
             | "DistributedFileServer"
@@ -75,6 +76,10 @@ mod tests {
         );
         assert_eq!(
             supported_logical_service("com.xiaomi.hyperConnect:LyraAccountApService"),
+            Some(SupportedLogicalService::Plugin)
+        );
+        assert_eq!(
+            supported_logical_service("com.xiaomi.mirror:RecentApps"),
             Some(SupportedLogicalService::Plugin)
         );
     }

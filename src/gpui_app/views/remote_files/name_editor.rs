@@ -1,6 +1,7 @@
 //! 目录创建与重命名共用一个编辑框。搜索和分类页中的条目可能来自不同的父目录。
 
 use super::*;
+use crate::gpui_app::components::record_surface;
 
 #[derive(Clone)]
 pub(super) enum NameEdit {
@@ -20,7 +21,10 @@ impl NameEdit {
         if name.is_empty() || matches!(name, "." | "..") {
             return Err("请输入有效名称");
         }
-        if input.chars().any(|c| c.is_control() || r#"/\:*?"<>|;"#.contains(c)) {
+        if input
+            .chars()
+            .any(|c| c.is_control() || r#"/\:*?"<>|;"#.contains(c))
+        {
             return Err("名称不能包含路径分隔符、控制字符或特殊符号");
         }
         let parent = match self {
@@ -41,8 +45,14 @@ impl NameEdit {
 }
 
 impl RemoteFilesView {
-    pub(super) fn edit_name(&mut self, edit: NameEdit, window: &mut Window, cx: &mut Context<Self>) {
-        if edit.device().is_empty() || self.remote_file_device_id.as_deref() != Some(edit.device()) {
+    pub(super) fn edit_name(
+        &mut self,
+        edit: NameEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if edit.device().is_empty() || self.remote_file_device_id.as_deref() != Some(edit.device())
+        {
             self.show_toast("请先选择设备", cx);
             return;
         }
@@ -51,7 +61,8 @@ impl RemoteFilesView {
             NameEdit::Create { .. } => "",
             NameEdit::Rename { source, .. } => source.rsplit('/').next().unwrap_or_default(),
         };
-        self.name_input.update(cx, |i, cx| i.set_text_silent(initial.to_string(), cx));
+        self.name_input
+            .update(cx, |i, cx| i.set_text_silent(initial.to_string(), cx));
         self.name_edit = Some(edit);
         window.focus(&self.name_input.read(cx).focus_handle(cx), cx);
         cx.notify();
@@ -67,26 +78,46 @@ impl RemoteFilesView {
             NameEdit::Create { .. } => "创建文件夹",
             NameEdit::Rename { .. } => "确认重命名",
         };
-        ui_grouped_card(palette).py_2().child(
-            div().w_full().flex().items_center().gap_2()
+        record_surface(palette).px_4().py_2().child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2()
                 .child(div().flex_1().min_w_0().child(self.name_input.clone()))
                 .child(
-                    ui_button("rf-name-confirm", label, ButtonVariant::Primary, ButtonSize::Sm, palette)
-                        .on_click(cx.listener(|this, _, _, cx| this.submit_name(cx))),
+                    ui_button(
+                        "rf-name-confirm",
+                        label,
+                        ButtonVariant::Primary,
+                        ButtonSize::Sm,
+                        palette,
+                    )
+                    .rounded_full()
+                    .on_click(cx.listener(|this, _, _, cx| this.submit_name(cx))),
                 )
                 .child(
-                    ui_button("rf-name-cancel", "取消", ButtonVariant::Ghost, ButtonSize::Sm, palette)
-                        .debug_selector(|| "rf-name-cancel".into())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.name_edit = None;
-                            cx.notify();
-                        })),
+                    ui_button(
+                        "rf-name-cancel",
+                        "取消",
+                        ButtonVariant::Ghost,
+                        ButtonSize::Sm,
+                        palette,
+                    )
+                    .rounded_full()
+                    .debug_selector(|| "rf-name-cancel".into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.name_edit = None;
+                        cx.notify();
+                    })),
                 ),
         )
     }
 
     pub(super) fn submit_name(&mut self, cx: &mut Context<Self>) {
-        let Some(edit) = self.name_edit.as_ref() else { return };
+        let Some(edit) = self.name_edit.as_ref() else {
+            return;
+        };
         let device = edit.device().to_string();
         let account = self.account_generation;
         if self.remote_file_device_id.as_ref() != Some(&device)
@@ -100,7 +131,11 @@ impl RemoteFilesView {
             Ok(path) => path,
             Err(message) => return self.show_toast(message, cx),
         };
-        if self.remote_file_entries.iter().any(|e| e.path == destination) {
+        if self
+            .remote_file_entries
+            .iter()
+            .any(|e| e.path == destination)
+        {
             self.show_toast("目标已存在，请换一个名称", cx);
             return;
         }
@@ -113,9 +148,17 @@ impl RemoteFilesView {
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let result = match &edit {
-                NameEdit::Create { .. } => client.remote_file().mkdir(device.clone(), destination).await,
+                NameEdit::Create { .. } => {
+                    client
+                        .remote_file()
+                        .mkdir(device.clone(), destination)
+                        .await
+                }
                 NameEdit::Rename { source, .. } => {
-                    client.remote_file().rename(device.clone(), source.clone(), destination).await
+                    client
+                        .remote_file()
+                        .rename(device.clone(), source.clone(), destination)
+                        .await
                 }
             };
             let _ = this.update(cx, |this, cx| {
@@ -148,10 +191,13 @@ mod tests {
     use crate::gpui_app::store::test_support::TestBackend;
 
     #[gpui::test]
-    fn clicking_directory_rename_focuses_editor_without_opening_directory(cx: &mut gpui::TestAppContext) {
+    fn clicking_directory_rename_focuses_editor_without_opening_directory(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let backend = TestBackend::new();
         let (view, cx) = cx.add_window_view(|_, cx| {
-            let services = ViewServices::with_snapshot(backend.client.clone(), AppSnapshot::default(), cx);
+            let services =
+                ViewServices::with_snapshot(backend.client.clone(), AppSnapshot::default(), cx);
             let mut view = RemoteFilesView::new(services, cx);
             view.remote_file_device_id = Some("fixture-peer".into());
             view.remote_file_entries = Arc::new(vec![crate::application_api::RemoteFileEntry {
@@ -186,7 +232,8 @@ mod tests {
     fn rename_uses_row_parent_and_cancels_on_navigation(cx: &mut gpui::TestAppContext) {
         let backend = TestBackend::new();
         let (view, cx) = cx.add_window_view(|_, cx| {
-            let services = ViewServices::with_snapshot(backend.client.clone(), AppSnapshot::default(), cx);
+            let services =
+                ViewServices::with_snapshot(backend.client.clone(), AppSnapshot::default(), cx);
             RemoteFilesView::new(services, cx)
         });
         view.update_in(cx, |view, window, cx| {

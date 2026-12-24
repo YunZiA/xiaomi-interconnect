@@ -20,14 +20,22 @@ impl CloudNotesView {
         });
         self.note_body_input.update(cx, |input, cx| {
             input.set_read_only(read_only, cx);
-            input.set_text_silent(body, cx);
+            let scroll =
+                crate::gpui_app::components::scroll_view_handle("official-note-doc-scroll");
+            input.set_note_document(body, scroll, cx);
         });
     }
 
-    /// 比较当前输入框文本与基准快照，判定当前笔记是否存在真正待保存的修改。
+    /// 以云端正文快照比较内容和样式，选区、光标和待输入字形不影响脏状态。
     pub(super) fn is_dirty(&self, cx: &gpui::App) -> bool {
         let title = self.note_title_input.read(cx).text();
-        let body = self.note_body_input.read(cx).text();
+        let input = self.note_body_input.read(cx);
+        // 空白新稿只设置段落格式时没有可保存内容，不能阻止切换到其他笔记。
+        let body = if self.selected_note_id.as_deref() == Some("__new__") {
+            input.text()
+        } else {
+            input.note_content()
+        };
         editor_is_dirty(
             self.selected_note_id.as_deref(),
             self.note_trash_mode,
@@ -84,6 +92,9 @@ impl CloudNotesView {
                 .cloned()
             {
                 self.set_note_inputs_programmatically(note.subject, note.content, true, cx);
+                if in_trash {
+                    self.load_note_images(cx);
+                }
                 if !in_trash {
                     self.load_note_detail(id.clone(), generation, None, cx);
                 }
@@ -113,7 +124,7 @@ impl CloudNotesView {
                 }
                 if let Some((subject, body)) = draft {
                     if this.note_title_input.read(cx).text() != subject
-                        || this.note_body_input.read(cx).text() != body
+                        || this.note_body_input.read(cx).note_content() != body
                     {
                         this.show_toast("重新加载期间笔记已修改，仍保留本地草稿", cx);
                         return;
@@ -138,6 +149,7 @@ impl CloudNotesView {
                             cx,
                         );
                         this.note_editor_base = Some(detail);
+                        this.load_note_images(cx);
                     }
                     Err(err) => this.show_toast(format!("加载完整云笔记失败：{err}"), cx),
                 }
@@ -160,7 +172,7 @@ impl CloudNotesView {
         }
         let draft = (
             self.note_title_input.read(cx).text(),
-            self.note_body_input.read(cx).text(),
+            self.note_body_input.read(cx).note_content(),
         );
         self.note_load_generation = self.note_load_generation.wrapping_add(1);
         self.load_note_detail(id, self.note_load_generation, Some(draft), cx);
@@ -193,8 +205,10 @@ impl CloudNotesView {
             Some(note)
         };
         let subject = self.note_title_input.read(cx).text().trim().to_owned();
-        let content = self.note_body_input.read(cx).text();
-        if subject.is_empty() && content.trim().is_empty() {
+        let input = self.note_body_input.read(cx);
+        let content = input.note_content();
+        let pending = input.pending_images();
+        if subject.is_empty() && input.text().trim().is_empty() {
             self.show_toast("笔记标题和正文不能同时为空", cx);
             return;
         }
@@ -208,13 +222,38 @@ impl CloudNotesView {
         cx.notify();
         let session = client.clone();
         let submitted_subject = final_subject.clone();
-        let submitted_content = content.clone();
         cx.spawn(async move |this, cx| {
-            let res = client.save_note(existing_note, final_subject, content, folder_id).await;
+            let mut submitted_content = content;
+            let mut uploaded = Vec::new();
+            let res = async {
+                if !pending.is_empty() {
+                    let (text, mut styles) = crate::note_document::decode(&submitted_content);
+                    for (local, bytes) in pending {
+                        let remote = super::images::upload_image(&client, bytes).await?;
+                        styles.resolve_image(&local, &remote);
+                        uploaded.push((local, remote));
+                    }
+                    submitted_content = styles.encode(&text, &submitted_content);
+                }
+                client
+                    .save_note(
+                        existing_note,
+                        final_subject,
+                        submitted_content.clone(),
+                        folder_id,
+                    )
+                    .await
+            }
+            .await;
             let _ = this.update(cx, |this, cx| {
                 if !session.is_current() {
                     return;
                 }
+                this.note_body_input.update(cx, |input, _| {
+                    for (local, remote) in uploaded {
+                        input.resolve_note_image(&local, &remote);
+                    }
+                });
                 this.note_saving = false;
                 match res {
                     Ok(saved) => {
@@ -222,14 +261,18 @@ impl CloudNotesView {
                         this.note_editor_base = Some(saved.clone());
                         let edited_during_save = this.note_title_input.read(cx).text().trim()
                             != submitted_subject
-                            || this.note_body_input.read(cx).text() != submitted_content;
-                        if !edited_during_save {
+                            || this.note_body_input.read(cx).note_content() != submitted_content;
+                        if !edited_during_save
+                            && (saved.content != submitted_content
+                                || saved.subject != submitted_subject)
+                        {
                             this.set_note_inputs_programmatically(
                                 saved.subject.clone(),
                                 saved.content.clone(),
                                 false,
                                 cx,
                             );
+                            this.load_note_images(cx);
                         }
                         this.update_cloud(cx, false, |snapshot| {
                             if let Some(slot) = snapshot.notes.iter_mut().find(|n| n.sync_id == sid)
@@ -488,9 +531,9 @@ fn editor_is_dirty(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpui_app::views::page::WorkspacePage;
     use crate::application_api::{AppSnapshot, CloudNoteView};
-    use crate::gpui_app::store::{ViewServices, test_support::TestBackend};
+    use crate::gpui_app::store::{test_support::TestBackend, ViewServices};
+    use crate::gpui_app::views::page::WorkspacePage;
     use gpui::{AppContext, TestAppContext};
 
     #[gpui::test]

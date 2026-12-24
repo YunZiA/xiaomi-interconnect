@@ -1,7 +1,9 @@
-use crate::gpui_app::components::tokens::{FONT_BODY_SM, FONT_CAPTION, FONT_MD, FONT_TITLE, RADIUS_CARD, RADIUS_CARD_LG};
-use gpui::{Div, ImageSource, ParentElement, SharedString, Styled, div, img, prelude::*, px};
+use crate::gpui_app::components::tokens::{
+    FONT_BODY_SM, FONT_CAPTION, FONT_MD, FONT_TITLE, RADIUS_CARD, RADIUS_CARD_LG,
+};
+use gpui::{div, img, prelude::*, px, Div, ImageSource, SharedString};
 
-use super::tokens::card_bg;
+use super::{tokens::card_bg, RECORD_ICON_PX};
 use crate::gpui_app::theme::ThemePalette;
 
 /// 分组设置项与键值信息卡片容器（圆角 `12px`，左右内边距 `16px`）。
@@ -25,6 +27,7 @@ pub fn ui_empty_state_card(
     let subtitle_str: SharedString = subtitle.into();
     let has_subtitle = !subtitle_str.trim().is_empty();
     div()
+        .debug_selector(|| "empty-state-card".into())
         .w_full()
         .when(compact, |d| d.py_10())
         .when(!compact, |d| d.py_12())
@@ -65,19 +68,17 @@ pub fn ui_empty_state_card(
         })
 }
 
-/// 文件类型或能力图标容器（`36×36px`）。
-pub fn ui_file_icon_box(icon_path: impl Into<ImageSource>, _palette: ThemePalette) -> Div {
+/// 文件图标在相同的正方形区域内等比缩放，保证文件夹和文档的正文起点一致。
+pub fn ui_file_icon_box(icon_path: impl Into<ImageSource>) -> Div {
     div()
-        .w(px(36.0))
-        .h(px(36.0))
+        .size(px(RECORD_ICON_PX))
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
         .child(
             img(icon_path)
-                .w(px(28.0))
-                .h(px(32.0))
+                .size(px(30.0))
                 .object_fit(gpui::ObjectFit::Contain),
         )
 }

@@ -1,337 +1,306 @@
 //! `我的账号`分页：小米账号登录状态与本机名称、设备标识管理。
 
-use crate::gpui_app::components::tokens::{FONT_BODY_SM, FONT_CAPTION_COMPACT, FONT_LG, FONT_MD, FONT_TITLE, RADIUS_CARD};
-use crate::gpui_app::components::{InputFrameStyle, ui_input_frame};
-use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px};
+mod device_name;
 
-use super::ControlCenterModal;
-use crate::gpui_app::assets::avatar_image_sized;
-use crate::gpui_app::components::{
-    ButtonSize, ButtonVariant, card_bg as comp_card_bg, ui_button, ui_grouped_card, ui_section_label,
+use crate::gpui_app::components::tokens::{FONT_BODY_LG, FONT_BODY_SM, RADIUS_CARD};
+use gpui::{
+    div, prelude::*, px, svg, Context, Div, IntoElement, ParentElement, Styled, Svg, Window,
 };
+
+use super::{layout::card, AppSnapshot, ControlCenterModal, Domain};
+use crate::gpui_app::assets::avatar_image_sized;
+use crate::gpui_app::components::{ui_button, ui_section_label, ButtonSize, ButtonVariant};
 use crate::gpui_app::store::Confirmable;
 use crate::gpui_app::theme::ThemePalette;
 
 impl ControlCenterModal {
-    /// 渲染账号资料卡片与本机设备信息卡片。
     pub(super) fn render_control_tab_account(
         &self,
         palette: ThemePalette,
-        scale_factor: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let card_bg = comp_card_bg(palette);
-        let display_name = if !self.snapshot(cx).logged_in {
-            "未登录小米账号".to_owned()
-        } else if !self.snapshot(cx).account_nickname.is_empty() {
-            self.snapshot(cx).account_nickname.clone()
-        } else {
-            "小米账号（已连接）".to_owned()
-        };
-        let logout_confirming = self.confirm.as_deref() == Some("ctrl_logout");
-        let device_name_changed =
-            self.device_name_input.read(cx).text().trim() != self.snapshot(cx).device_name;
-        let show_save_btn = device_name_changed || self.device_name_saving;
-        let save_device_name_enabled = device_name_changed && !self.device_name_saving;
-        let device_id = self.snapshot(cx).device_id.clone();
-
+        let snapshot = self.snapshot(cx);
         div()
             .w_full()
             .flex()
             .flex_col()
-            .gap_3p5()
-            .child(
-                div()
-                    .w_full()
-                    .px_4()
-                    .py_3()
-                    .rounded(px(RADIUS_CARD))
-                    .bg(card_bg)
-                    .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                if let Some(ref avatar_path) = self.snapshot(cx).account_avatar_path
-                                {
-                                    avatar_image_sized(avatar_path, 42.0, scale_factor)
-                                        .into_any_element()
-                                } else {
-                                    div()
-                                        .w(px(42.0))
-                                        .h(px(42.0))
-                                        .flex_shrink_0()
-                                        .rounded_full()
-                                        .bg(palette.accent_solid)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(FONT_TITLE))
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(gpui::white())
-                                        .child("米")
-                                        .into_any_element()
-                                },
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(FONT_LG))
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(palette.text_primary)
-                                            .child(display_name),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(FONT_CAPTION_COMPACT))
-                                            .text_color(palette.text_muted)
-                                            .child(if !self.snapshot(cx).logged_in {
-                                                "登录后自动发现同账号小米设备".to_owned()
-                                            } else {
-                                                format!(
-                                                    "小米 ID · {}",
-                                                    self.snapshot(cx).account_user_id
-                                                )
-                                            }),
-                                    ),
-                            ),
-                    )
-                    .child(if self.snapshot(cx).logged_in {
-                        ui_button(
-                            "ctrl-logout-btn",
-                            if logout_confirming {
-                                "确认退出"
-                            } else {
-                                "退出登录"
-                            },
-                            if logout_confirming {
-                                ButtonVariant::DangerTint
-                            } else {
-                                ButtonVariant::Subtle
-                            },
-                            ButtonSize::Sm,
-                            palette,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.busy_message(cx).is_some() {
-                                return;
-                            }
-                            if !this.request_confirm("ctrl_logout", cx) {
-                                return;
-                            }
-                            this.set_busy_message(Some("正在退出小米账号…".into()), cx);
-                            cx.notify();
-                            let client = this.client.clone();
-                            cx.spawn(async move |this, cx| {
-                                let result = client.account().logout().await;
-                                let _ = this.update(cx, |this, cx| {
-                                    this.set_busy_message(None, cx);
-                                    this.align_account(cx);
-                                    match result {
-                                        Ok(()) => this.show_toast("已退出小米账号", cx),
-                                        Err(err) => {
-                                            this.show_toast(format!("退出小米账号失败：{err}"), cx)
-                                        }
-                                    }
-                                    cx.notify();
-                                });
-                            })
-                            .detach();
-                        }))
-                        .into_any_element()
-                    } else {
-                        ui_button(
-                            "ctrl-login-btn",
-                            "立即登录",
-                            ButtonVariant::Primary,
-                            ButtonSize::Sm,
-                            palette,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_login_view(cx);
-                        }))
-                        .into_any_element()
-                    }),
-            )
+            .gap_4()
+            .child(Self::profile(&snapshot, palette, window.scale_factor()))
+            .child(self.device_info(palette, window, cx))
+            .child(self.account_action(palette, cx))
+    }
+
+    fn profile(snapshot: &AppSnapshot, palette: ThemePalette, scale_factor: f32) -> gpui::Div {
+        let display_name = if !snapshot.logged_in {
+            "未登录小米账号".to_owned()
+        } else if !snapshot.account_nickname.is_empty() {
+            snapshot.account_nickname.clone()
+        } else {
+            "小米账号（已连接）".to_owned()
+        };
+
+        div()
+            .debug_selector(|| "settings-profile".into())
+            .w_full()
+            .h(px(144.))
+            .px_4()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .child(Self::avatar(snapshot, palette, scale_factor))
             .child(
                 div()
                     .w_full()
                     .flex()
                     .flex_col()
-                    .child(ui_section_label("本机信息", palette))
+                    .items_center()
+                    .gap_0p5()
                     .child(
-                        ui_grouped_card(palette)
-                            .child(
-                                div()
-                                    .w_full()
-                                    .py_2p5()
-                                    .min_h(px(44.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(FONT_MD))
-                                            .text_color(palette.text_primary)
-                                            .child("本机名称"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_end()
-                                            .gap_2()
-                                            .child(
-                                                ui_input_frame(
-                                                    InputFrameStyle::Standard,
-                                                    palette,
-                                                )
-                                                    .w(px(210.0))
-                                                    .max_w_full()
-                                                    .px_2p5()
-                                                    .child(self.device_name_input.clone()),
-                                            )
-                                            .when(show_save_btn, |row| {
-                                                row.child(
-                                                    ui_button(
-                                                        "ctrl-device-name-save-btn",
-                                                        if self.device_name_saving {
-                                                            "保存中…"
-                                                        } else {
-                                                            "保存"
-                                                        },
-                                                        ButtonVariant::Primary,
-                                                        ButtonSize::Sm,
-                                                        palette,
-                                                    )
-                                                    .when(save_device_name_enabled, |button| {
-                                                        button.on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                window
-                                                                    .focus(&this.focus_handle, cx);
-                                                                this.save_device_name(cx);
-                                                            },
-                                                        ))
-                                                    })
-                                                    .when(!save_device_name_enabled, |button| {
-                                                        button.cursor_default().opacity(0.6)
-                                                    }),
-                                                )
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .py_2p5()
-                                    .min_h(px(42.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(FONT_MD))
-                                            .text_color(palette.text_primary)
-                                            .child("设备标识"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .flex()
-                                            .items_center()
-                                            .justify_end()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .max_w_full()
-                                                    .truncate()
-                                                    .text_size(px(FONT_BODY_SM))
-                                                    .text_color(palette.text_secondary)
-                                                    .child(if device_id.is_empty() {
-                                                        "—".to_owned()
-                                                    } else {
-                                                        device_id.clone()
-                                                    }),
-                                            )
-                                            .when(!device_id.is_empty(), |row| {
-                                                row.child(
-                                                    ui_button(
-                                                        "ctrl-copy-device-id-btn",
-                                                        "复制",
-                                                        ButtonVariant::Subtle,
-                                                        ButtonSize::Sm,
-                                                        palette,
-                                                    )
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.copy_text_with_toast(
-                                                            device_id.clone(),
-                                                            "已复制本机设备标识",
-                                                            cx,
-                                                        );
-                                                    })),
-                                                )
-                                            }),
-                                    ),
-                            ),
+                        div()
+                            .debug_selector(|| "settings-profile-name".into())
+                            .max_w_full()
+                            .truncate()
+                            .text_size(px(17.))
+                            .line_height(px(24.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(palette.text_primary)
+                            .child(display_name),
+                    )
+                    .child(
+                        div()
+                            .max_w_full()
+                            .truncate()
+                            .text_size(px(FONT_BODY_SM))
+                            .line_height(px(18.))
+                            .text_color(palette.text_secondary)
+                            .child(if !snapshot.logged_in {
+                                "登录后自动发现同账号小米设备".to_owned()
+                            } else if snapshot.account_user_id.is_empty() {
+                                "已登录".into()
+                            } else {
+                                format!("小米 ID {}", snapshot.account_user_id)
+                            }),
                     ),
             )
     }
 
-    /// 保存本机名称并刷新服务快照；失败时保留输入内容供用户修正重试。
-    pub(crate) fn save_device_name(&mut self, cx: &mut Context<Self>) {
+    fn avatar(snapshot: &AppSnapshot, palette: ThemePalette, scale: f32) -> gpui::AnyElement {
+        const SIDE: f32 = 60.;
+        if let Some(path) = snapshot
+            .account_avatar_path
+            .as_ref()
+            .filter(|_| snapshot.logged_in)
+        {
+            return avatar_image_sized(path, SIDE, scale).into_any_element();
+        }
+        div()
+            .size(px(SIDE))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(palette.avatar_placeholder_bg)
+            .child(
+                svg()
+                    .path("icons/account.svg")
+                    .size_full()
+                    .text_color(gpui::white()),
+            )
+            .into_any_element()
+    }
+
+    fn account_action(&self, palette: ThemePalette, cx: &Context<Self>) -> impl IntoElement {
+        let logout_confirming = self.confirm.as_deref() == Some("ctrl_logout");
+        let button = if self.snapshot(cx).logged_in {
+            ui_button(
+                "ctrl-logout-btn",
+                if logout_confirming {
+                    "确认退出"
+                } else {
+                    "退出登录"
+                },
+                if logout_confirming {
+                    ButtonVariant::DangerTint
+                } else {
+                    ButtonVariant::Ghost
+                },
+                ButtonSize::Xl,
+                palette,
+            )
+            .when(!logout_confirming, |button| {
+                button
+                    .bg(if palette.is_dark {
+                        palette.card_bg
+                    } else {
+                        palette.elevated_bg
+                    })
+                    .text_color(palette.text_primary)
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.busy_message(cx).is_some() {
+                    return;
+                }
+                if !this.request_confirm("ctrl_logout", cx) {
+                    return;
+                }
+                this.set_busy_message(Some("正在退出小米账号…".into()), cx);
+                cx.notify();
+                let client = this.client.clone();
+                cx.spawn(async move |this, cx| {
+                    let result = client.account().logout().await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.set_busy_message(None, cx);
+                        this.align_account(cx);
+                        match result {
+                            Ok(()) => this.show_toast("已退出小米账号", cx),
+                            Err(err) => this.show_toast(format!("退出小米账号失败：{err}"), cx),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }))
+        } else {
+            ui_button(
+                "ctrl-login-btn",
+                "立即登录",
+                ButtonVariant::Primary,
+                ButtonSize::Xl,
+                palette,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_login_view(cx);
+            }))
+        };
+        button
+            .debug_selector(|| "settings-account-action".into())
+            .w_full()
+            .h(px(48.))
+            .text_size(px(FONT_BODY_LG))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .rounded(px(RADIUS_CARD))
+    }
+
+    fn device_info(
+        &self,
+        palette: ThemePalette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let device_id = self.snapshot(cx).device_id.clone();
+        let id_row = Self::device_row("设备标识", "settings-device-id-label", palette)
+            .id("ctrl-device-id")
+            .child(
+                Self::device_value(
+                    if device_id.is_empty() {
+                        "—".into()
+                    } else {
+                        device_id.clone()
+                    },
+                    palette,
+                )
+                .debug_selector(|| "settings-id-value".into()),
+            )
+            .when(!device_id.is_empty(), |row| {
+                row.group("device-info-row")
+                    .cursor_pointer()
+                    .child(
+                        Self::device_indicator("icons/copy.svg", palette)
+                            .debug_selector(|| "settings-copy-id".into()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.copy_text_with_toast(device_id.clone(), "已复制本机设备标识", cx);
+                    }))
+            });
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(ui_section_label("本机信息", palette))
+            .child(
+                card(palette)
+                    .child(self.device_name_row(palette, window, cx))
+                    .child(id_row),
+            )
+    }
+
+    fn device_row(label: &'static str, selector: &'static str, palette: ThemePalette) -> Div {
+        div()
+            .w_full()
+            .h(px(56.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .debug_selector(|| selector.into())
+                    .flex_shrink_0()
+                    .mr_1()
+                    .text_size(px(FONT_BODY_LG))
+                    .text_color(palette.text_primary)
+                    .child(label),
+            )
+    }
+
+    fn device_value(value: String, palette: ThemePalette) -> Div {
+        div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_right()
+            .text_size(px(FONT_BODY_SM))
+            .text_color(palette.text_secondary)
+            .group_hover("device-info-row", move |s| {
+                s.text_color(palette.text_primary)
+            })
+            .child(value)
+    }
+
+    fn device_indicator(path: &'static str, palette: ThemePalette) -> Svg {
+        svg()
+            .path(path)
+            .size(px(16.))
+            .flex_shrink_0()
+            .text_color(palette.text_muted)
+            .group_hover("device-info-row", move |s| {
+                s.text_color(palette.text_primary)
+            })
+    }
+
+    /// 回车和点击保存都收起键盘焦点。失败时保留草稿供用户修正重试。
+    fn save_device_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.device_name_saving {
             return;
         }
         let name = self.device_name_input.read(cx).text().trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        window.focus(&self.focus_handle, cx);
         if name == self.snapshot(cx).device_name {
+            cx.notify();
             return;
         }
 
         self.device_name_saving = true;
         cx.notify();
         let client = self.client.clone();
-        let command = self.begin_snapshot_command(crate::application_api::events::Domain::Settings, cx);
-        let submitted_name = name.clone();
+        let command = self.begin_snapshot_command(Domain::Settings, cx);
         cx.spawn(async move |this, cx| {
-            let result = client.settings().set_device_name(name).await;
-            drop(command);
+            let result = client.settings().set_device_name(name.clone()).await;
             let _ = this.update(cx, |this, cx| {
                 this.device_name_saving = false;
                 match result {
                     Ok(()) => {
-                        let confirmed_name = submitted_name.clone();
-                        this.last_synced_device_name = confirmed_name.clone();
+                        this.last_synced_device_name.clone_from(&name);
+                        this.update_snapshot(Domain::Settings, cx, |snapshot| {
+                            snapshot.device_name.clone_from(&name);
+                        });
                         // 只回写本次提交的输入，保留请求期间产生的尚未提交草稿。
-                        if this.device_name_input.read(cx).text().trim() == submitted_name {
-                            this.device_name_input.update(cx, |input, cx| {
-                                input.set_text_silent(confirmed_name, cx)
-                            });
+                        if this.device_name_input.read(cx).text().trim() == name {
+                            this.device_name_input
+                                .update(cx, |input, cx| input.set_text_silent(name, cx));
                         }
                         this.show_toast("本机名称已保存，设备广播将自动更新", cx);
                     }
@@ -339,17 +308,8 @@ impl ControlCenterModal {
                 }
                 cx.notify();
             });
+            drop(command);
         })
         .detach();
-    }
-
-    pub(crate) fn toggle_spoof_as_pad(&mut self, cx: &mut Context<Self>) {
-        let next = !self.snapshot(cx).spoof_as_pad;
-        self.update_setting(
-            |snapshot| snapshot.spoof_as_pad = next,
-            move |client| async move { client.settings().set_spoof_as_pad(next).await },
-            Some(if next { "已切换为平板标识，正在同步至手机" } else { "已切换为电脑标识，正在同步至手机" }),
-            "保存设备标识失败", cx,
-        );
     }
 }

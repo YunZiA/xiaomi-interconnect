@@ -1,5 +1,6 @@
 //! 小米云服务（笔记、待办、相册、查找设备）视图模块与共享辅助组件。
 
+mod editor;
 mod find;
 mod gallery;
 mod notes;
@@ -53,28 +54,6 @@ pub(super) fn format_official_note_list_date(ts_ms: i64) -> String {
     } else {
         format!("{}年{}月{}日", dt.year(), dt.month(), dt.day())
     }
-}
-
-/// 笔记编辑区元信息副标题（修改时间与字数统计）。
-pub(super) fn format_official_editor_meta(ts_ms: i64, char_count: usize) -> String {
-    let ts = if ts_ms > 0 {
-        ts_ms
-    } else {
-        Local::now().timestamp_millis()
-    };
-    let date_part = if let Some(dt) = Local.timestamp_millis_opt(ts).single() {
-        format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}",
-            dt.year(),
-            dt.month(),
-            dt.day(),
-            dt.hour(),
-            dt.minute()
-        )
-    } else {
-        "-".to_string()
-    };
-    format!("{date_part}  ·  {char_count} 字")
 }
 
 pub(super) fn format_timestamp_ms(ts_ms: i64) -> String {
