@@ -209,7 +209,7 @@ Windows 上 `discoverable` / `pairable` 恒为 `false`（WinRT 无对应可读�
 | `state` | `ready` 表示平台后端与无线接口可用（不代表已成功加入某台手机的 GO 组）/ `unsupported` 平台或硬件不支持（带 `reason`）/ `failed` 探测失败（带 `reason`）/ `unknown` 老快照没有该段 |
 | `backend` | `wlanapi`（Windows `wlanapi.dll`）或 `nmcli`（Linux NetworkManager），不可用时为空 |
 | `interface` / `interface_guid` | 选中的无线网卡名与接口 GUID（Linux 侧 GUID 为空） |
-| `advertised_medium` | 本轮同步帧是否声明 `WIFI_P2P`（medium 32）；与 `medium_types` 同源 |
+| `advertised_medium` | 本轮物理同步帧是否声明 `WIFI_P2P`（medium 32）；与 `PhysConn` 的 `wifi_capabilities` / `network_infos` 同源 |
 | `preference` | `MISHARE_P2P` 的值：`auto`（默认；确认对端在同一局域网时保持 WLAN、不声明 P2P）/ `always`（后端可用时强制声明并升级）/ `never`（不声明或接受 P2P；手机仍可能按缓存询问） |
 | `lan_peer` | 最近 2 分钟内是否确认过有小米设备与本机在同一局域网（mDNS / 同网段 KCP 端点 / 已认证路由） |
 | `lan_wifi` | 本机是否已关联某个 Wi-Fi 热点（仅诊断展示，不参与 `auto` 判定） |

@@ -7,7 +7,7 @@
 > - `src/services/file_transfer/engine/`：双向传输引擎（`mod.rs` 状态与分块、`inbound_tcp.rs` 入站监听、`outbound_express.rs` Express 通道、`outbound_kcp.rs` Continuity KCP 通道）
 > - `src/runtime/sync/mishare.rs`：路由调度器（KCP → Express TCP → BLE GATT；P2P KCP 为 GATT 内升级）
 > - `src/services/file_transfer/ble_gatt.rs`：BLE GATT 流式分块传输与 ATT WriteRequest 硬件确认流控
-> - `src/platform/wifi_p2p/` 与 `interconnect-sdk/crates/interconnect-driver-{linux,windows}/src/wifi_p2p/`：NetworkManager / Windows WLAN 临时网络关联、能力探测及恢复守卫（平台桥接位于 `src/platform/wifi_p2p/mod.rs`，原生实现位于 SDK 驱动 crate）
+> - `src/platform/wifi_p2p/` 与 `interconnect-sdk/crates/interconnect-driver-{linux,windows,macos}/src/wifi_p2p/`：NetworkManager / Windows WLAN / macOS `CoreWLAN` 临时网络关联、能力探测及恢复守卫（平台桥接位于 `src/platform/wifi_p2p/mod.rs`，原生实现位于 SDK 驱动 crate）
 > - SDK Core 的 `transport/p2p/` 负责介质协商，`session/p2p/` 负责 KCP 会话与通道交接，应用 `src/runtime/p2p_services.rs` 提供准入与保活策略
 > - `src/gpui_app/views/mishare.rs`：主工作台设备卡片、拖拽投送与历史列表视图
 > - `src/gpui_app/views/mishare_window/`：入站接收确认窗 (`confirm_window.rs`)，支持进程内直接弹出与独立子进程回退
@@ -73,10 +73,14 @@ graph TD
     KCP -->|最后一个共享业务退出| End
 ```
 
-- **设备级能力宣告（`p2p_advertise_medium` / `wifi_capabilities`）**：只要平台 P2P 后端可用（`p2p_supported()`）且 `MISHARE_P2P != never`，物理同步帧始终宣告完整能力值 `0x0078_BCEF`（`WIFI_CAPABILITIES_BASE | WIFI_CAPABILITIES_P2P_BITS`）与 medium `32`，确保手机在电脑模式下发起互传时通过 `36018` 校验。
-- **路由级升级判定**由 `P2pPolicy` 结合平台能力、偏好和当前路由的同网证据决定。独立的 BLE 被动升级没有已认证 WLAN 父路由，不能承诺失败后自动恢复 WLAN 业务。
+- **设备级能力宣告（`p2p_advertise_medium` / `wifi_capabilities`）**：只要平台 P2P 后端可用（`p2p_supported()`）且 `MISHARE_P2P != never`，物理同步帧始终宣告完整能力值 `0x0078_BCEF`（`WIFI_CAPABILITIES_BASE | WIFI_CAPABILITIES_P2P_BITS`）与 medium `32`，确保手机在电脑模式下发起互传时通过 `36018` 校验。macOS 通过 `interconnect-driver-macos::wifi_p2p::MacosWifiP2pDriver`（`CoreWLAN` 关联与 `AF_LINK` MAC 探测）接入同一契约。
+- **路由级升级判定**由 `P2pPolicy` 与 `WlanChannelProfile` 结合平台能力、偏好和当前路由的同网证据决定：已认证 WLAN 上收到 `com.miui.mishare.connectivity:miLyraShareTransfer` 的同网 medium 32 请求时回复 `52020` 快速回退 WLAN；收到 `pcmanager:miLyraShareTransfer` 等电脑模式 P2P 请求时应答 `ServerQuery` 并在收到加密 `ServerAvailable` 后移交 `session::p2p::run_wlan_upgrade` 入组并同步服务已认证 Stream 处理器。独立的 BLE 被动升级没有已认证 WLAN 父路由，不能承诺失败后自动恢复 WLAN 业务。
+- **电脑模式同网试探（默认关闭）**。在关闭「对外显示为平板」、`MISHARE_P2P=auto` 的条件下，给后台进程设置 `MISHARE_PCMANAGER_LAN_PROBE=1` 并重启。仅当已认证 WLAN 子路由的 `SyncInfo` 完整服务名为 `pcmanager:miLyraShareTransfer`、请求介质恰为 32 且通过[同网判定](../xiaomi_continuity_wire_invariants.md#11-已认证的系统分享优先使用现有局域网)时，才试回加密 `52020`。保留 P2P 能力声明、父会话和原接收确认策略。直接业务根、BLE 和其他服务不参与此实验。退出并移除环境变量后重启即可恢复默认策略。
+- **真机判据**。用手机系统分享发一份小文件，在后台信息级日志中依次核对该服务的 `conn_type=32`、`status=52020 probing=true`、同一次分享重新申请 WLAN 通道及文件落盘。只有实际通过局域网完成接收才能判定试探成功。应区分手机重复请求 32、手机提示失败和本机未命中同网判定，其他服务的 `conn_type=128` 不计入结果。
 - **端口协商与退出恢复**。手机可以在 `LogiConnRequestFrame.private_data` 中仅携带 `NfcShareClientInfo` JSON，完成引入后再通过逻辑载荷发送 `RequestOfPeerPort` 或 `RequestOfCreateProxyChannel`。SDK 在识别到请求后创建通道。断开时撤销对应逻辑路由，若同一对端仍在共享网络投屏则继续保活。会话结束后入组守卫负责恢复原网络。
 - **Linux 临时连接生命周期**：Linux P2P 原生驱动（原 `platform/wifi_p2p/linux.rs`，现迁入 `interconnect-sdk/crates/interconnect-driver-linux/src/wifi_p2p/native.rs`）为每次协商使用独立 profile，直接对已知 SSID 定向探测，并在配置提供有效单播 BSSID 和 2.4/5 GHz 频道时限定目标与频段。一次配置只激活一次，`nmcli` 等待 18 秒，子进程另有 20 秒上限，给首次扫描和随后认证保留余量。失败时主动停止该 profile 的激活并删除它，再恢复原连接；如果 NetworkManager 已自动恢复则不重复切网。网卡独占令牌在清理结束后释放，不修改原 Wi-Fi profile 或 Windows 后端。
+
+2026-12-24，macOS 27.3 同网实测，保留电脑身份（`device_type = 4`），开启上述试探后从手机系统分享向电脑发送文件。桌面端在已认证 WLAN 子路由上共收到 4 个 `pcmanager:miLyraShareTransfer` 请求，介质均为 32，每次均回复加密 `52020`。最后一条应答后继续观察超过 30 秒，未见互传改用 128 或进入文件接收阶段。恢复默认策略后，下一条请求完成 `ServerQuery` / `ServerAvailable` 协商，随后约 10 秒内未扫描到手机热点。手机系统及互传组件版本未核实，仅凭桌面记录不能区分自动重试和用户重复分享，也不能将结论推广到其他版本。
 
 2026-11-10，REDMI K90 Pro Max / HyperOS 4 的 Linux 现场诊断：电脑模式已完成认证并收到 `ServerAvailable`，多次关联被手机以 `ASSOC-REJECT status_code=1` 拒绝；旧流程在同一 SSID 上连续重试，使后续请求遭遇会话占用。首轮修复试用中首次激活在刚结束扫描时被 8 秒上限中断，第二次约 8.6 秒成功入组并完整接收图片。
 
@@ -158,7 +162,7 @@ message MiShareFileInfo {
 }
 ```
 
-应答消息 `MiShareFileSendRequestResponse {request_id, task_id, reject_reason}`，`reject_reason = 0` 表示接受。
+应答消息 `MiShareFileSendRequestResponse {request_id, task_id, reject_reason}`，`reject_reason = 0` 表示接受；单任务专享加密通道上，HyperOS 可能省略 `task_id`/`request_id` 或填写接收端自行分配的 `task_id`，`FileSendCompleteResponse` 同样遵循该语义（若已确立非空对端 `task_id`，完成确认仍会拒绝互相冲突的非空任务 ID）。
 
 ### 2.3 ExpressChannel TLV 帧
 
@@ -177,7 +181,7 @@ Express 通道（`libmiexpress-jni.so` / `ExpressChannelImpl`）的 TCP 流帧�
 
 ### 2.5 分块与流式传输参数
 
-- **Continuity KCP 文件流（`Packet::FromFile`）**：严格保留 `miShareBasic` 物理/逻辑握手与 `Packet::FromFile` 线协议不变（业务层分块 `CHANNEL_FILE_DATA_CHUNK_LEN = 64_592` 字节 = 48 个 KCP PUSH 分段，加密分片明文上限 `CHANNEL_FRAGMENT_PLAINTEXT_LEN = 65_244` 字节）；待对端返回流接受帧后在发送侧本地启用 `enable_bulk_stream_mode()` + `wait_for_bulk_send_slot()`：初始水位固定为 `XIAOMI_KCP_STREAM_HIGH_WATERMARK = 24` 段并由 `send_budget` 令牌桶限制最高 2x ACK-clocking 注入节拍（空闲时重置为单块 48 段，防止背靠背微突发冲爆 Android 默认 `rmem_default = 212_992` B 的约 85 包接收上限），同时按实测最小 RTT 与双桶滑动窗口交付速率（BDP）动态扩窗至最高 `640` 段并在重传或显著排队时延膨胀时按 AIMD 收敛，底层 UDP 套接字配置 4 MiB 收发缓冲并通过 `poll`（Unix）/ `WSAPoll`（Windows）按可读事件驱动唤醒；
+- **Continuity KCP 文件流（`Packet::FromFile`）**：严格保留 `miShareBasic` 物理/逻辑握手与 `Packet::FromFile` 线协议不变（业务层分块 `CHANNEL_FILE_DATA_CHUNK_LEN = 64_592` 字节 = 48 个 KCP PUSH 分段，加密分片明文上限 `CHANNEL_FRAGMENT_PLAINTEXT_LEN = 65_244` 字节）；待对端返回流接受帧后在发送侧本地启用 `enable_bulk_stream_mode()`（`fast_resend = 5`、`min_rto_ms = 60`）+ `wait_for_bulk_send_slot()`：初始水位固定为 `XIAOMI_KCP_STREAM_HIGH_WATERMARK = 24` 段，通过 `BulkStreamController`（`wire/kcp/bulk_control.rs`）结合「BDP 自适应窗口（上限 `1280` 段且受对端 `rmt_wnd` 约束）+ 随有效窗口伸缩的 ACK 令牌桶（不再用旧版 84 段硬顶丢弃批量 ACK）+ 基于时间的微突发平滑（`>= 250 us` 分块间隔，避免大批量 ACK 到达时背靠背冲爆 Android 默认 `rmem_default = 212_992` B 的约 85 包接收上限）」协同调度，直接解析入站 KCP `CMD_ACK` 时间戳计算单批最小 RTT、双桶滑动 `min_rtt`（5s/10s）与对端 ACK 批处理间隔 `ack_gap`，并区分真实拥塞/缓冲溢出丢包与偶发空口随机丢包；发送槽与 ACK 排空的 30 秒超时按真实 ACK 推进（待发分段数严格下降）动态顺延，避免慢速但持续前进的链路误超时；底层 UDP 套接字配置 4 MiB 收发缓冲、对 `WouldBlock` 与 macOS `ENOBUFS` / Windows `WSAENOBUFS` 做有界重试，并通过 `poll`（Unix）/ `WSAPoll`（Windows）与亚毫秒平滑等待驱动唤醒；流式发送与排空期间实时消费对端发来的 `FileSendCancel` / `FileSendError` / `state=4` 立即中止，同时经 `HashingReader` 边发边校验实际传输字节的 SHA-256，在发出 `state=3` 提交帧前发现文件被替换则发送 `state=4` 中止；流结束发送 `state=3` 后留出 60 秒终态确认窗口；
 - **ExpressChannel / `ExpressDataSocket` TCP 流**：Streamlet 载荷 `EXPRESS_STREAMLET_CHUNK_SIZE = 128 KiB`，监听套接字在 `bind()`/`listen()` 前即预设 4 MiB `SO_RCVBUF` 以确保 `SYN-ACK` 协商充足的 RFC 7323 窗口缩放因子（`WSOPT`），连接建立后启用 `TCP_NODELAY`，接收线程复用会话级 `Aes256Gcm` 在环形游标缓冲内原地解密（`decrypt_express_data_payload_in_place`）；
 - **流式磁盘 I/O 与同盘原子落盘**：出站（KCP / Express / BLE GATT）统一通过 `BufReader` + `read_full_chunk` 顺序流式读取，不将整份文件读入内存（流式互传上限 `MAX_MISHARE_STREAM_FILE_LEN = 64 GiB`）；入站（`ExpressDataSocket` 与 KCP `Packet::FromFile`）通过 1 MiB `BufWriter` 直接写入下载目录同盘 `.mishare_inbound_*.part`，刷盘关闭句柄后优先同目录 `rename` 提交（跨挂载点自动回退 `copy`）；
 - **内部测试管道参数**：`DEFAULT_CHUNK_SIZE = 512 KiB`，元数据校验上限 `chunk_size ≤ 4 MiB`（`FileTransferMetaRequest::validate`）。
@@ -213,7 +217,7 @@ sequenceDiagram
 ```
 
 - 进度通过 `mishare.transfers` 的 `TransferProgress` 暴露（`total_bytes`/`transferred_bytes`/
-  `total_chunks`/`received_chunks`/`is_complete`/`phase`/`transport_channel`）。同一个任务 ID 贯穿 WLAN、Express 或 BLE 介质选择，`phase` 区分连接、等待许可、传输、等待完成确认、完成、失败、取消和结果未知。出站完成必须关联本任务的真实完成应答，不能只凭字节进度、超时或断连宣布成功。
+  `total_chunks`/`received_chunks`/`is_complete`/`phase`/`transport_channel`）。同一个任务 ID 贯穿 WLAN、Express 或 BLE 介质选择，`phase` 区分连接、等待许可、传输、等待完成确认、完成、失败、取消和结果未知。出站完成必须基于对端明确的流级接收确认（`Packet::FromFile state=3` / `STREAM_RCV_END(status=0)`）并在发送且刷出 `FileSendComplete` 后收到匹配的 `FileSendCompleteResponse`（10 秒超时），或明确观测到对端主动关闭连接/路由（`CloseReason::PeerClosed` 或底层传输 EOF/Reset）；通道仍打开但超时未回、或本地取消/运行时停止/账号切换/路由撤销均不得宣布成功，进入 `AwaitingConfirmation` → `OutcomeUnknown` 或失败态。
 - 手机明确拒绝接收时，任务保持 `phase=failed` 并携带 `rejected=true`。旧记录缺少该字段时按普通失败处理。桌面通过 [Application API](12_application_api.md) 订阅任务变更，按任务 ID 合并进度，拒收对应 `AppError::TransferRejected`。
 - **介质回退白名单**：WLAN 建连阶段仅 `NotFound`、`NotSupported`、`ServiceUnavailable`、`Timeout`、`Transport` 允许尝试备用介质。认证失败、取消、非法参数/状态、代次断开、背压、内部错误和未来未识别分类均终止本任务；缺少认证对端或结构化失败原因也不能回退。等待期限到达时必须成功撤销未就绪任务，若终态并发到达则读取真实失败。Express 仅明确的 TCP 建连不可用错误允许回退，协议握手、文件 IO、权限及已进入业务阶段的失败均不允许。
 - 桌面通知只覆盖**开始**（`mishare_sending`）与**结束**（`mishare_sent`）两个时刻；没有逐百分比、
@@ -249,7 +253,10 @@ sequenceDiagram
 
 ### 4.1 投送入口
 
-- 「小米互传」视图的设备卡片：拖放文件即可发送；点击卡片可选择文件（Linux / Windows 相同）。
+- 「小米互传」收起时一排展示两台设备。用鼠标左右拖动卡片、触控板横划或按住 Shift 滚动滚轮可切换设备，单击卡片选择文件。
+- 下拉传输面板顶部的拉手展开全部设备，上推收回横向设备栏，也可点击标题旁的设备数量切换。展开后，设备较多时可在设备区内滚动。
+- 拖入文件时自动展开全部可投送设备，横划后可见的两台仍在首排。在目标卡片上松手即可发送。拖到正文上、下边缘可自动滚动。取消拖拽会恢复原来的展开状态、横向位置和记录位置。
+- macOS 安装包内置访达右键扩展 `XiaomiInterconnectFinderSync.appex`（`com.apple.FinderSync`）：右键选中文件或目录时在一级菜单展示「使用小米互传发送」；点击后写入沙盒缓存清单并通过 `xiaomi-interconnect://mishare-send?manifest=...` 唤起主应用，校验并删除清单后切至「小米互传」页暂存待发文件、展开设备列表等待点击目标发送。
 - Linux 安装包不注册文件管理器右键菜单，也不安装 Nautilus 脚本；安装脚本会主动删除历史版本遗留的
   `com.xiaomi.interconnect.mishare.desktop` 与 `~/.local/share/nautilus/scripts/发送到小米设备 (MiShare)`。
 

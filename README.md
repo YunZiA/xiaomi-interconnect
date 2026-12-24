@@ -234,8 +234,7 @@ xiaomi-interconnect/
 ├── Cargo.toml / Cargo.lock             # 主应用清单与锁文件（通过 path 依赖 interconnect-sdk/）
 ├── build.rs                            # 注入 build_id 与 git revision
 ├── assets/                             # 源图片、桌面模板；assets/images 编译期内嵌到二进制
-├── packaging/                          # Linux 桌面入口模板、安装与卸载脚本
-├── scripts/                            # 打包脚本 (.sh / .ps1)、check_arch.sh 门禁与图标渲染
+├── scripts/                            # 打包脚本 (.sh / .ps1)、packaging/ Linux 安装与卸载脚本、check_arch.sh 门禁与图标渲染
 └── README.md
 ```
 

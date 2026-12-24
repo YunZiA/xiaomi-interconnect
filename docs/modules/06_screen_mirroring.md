@@ -11,7 +11,7 @@
 > - `src/services/mirror/touch_injector.rs`：反向多指触控、滚轮、按键与 `ControlMessage` 二进制编码器
 > - `src/services/mirror/session.rs` / `session/`：投屏生命周期、MiPlay 接收器、RTSP 循环、RTP 重排与回退窗口
 > - `src/services/mirror/audio_sink.rs`：投屏音频低延迟解码（ADTS AAC-LC / 小米 `0x83` 与 WFD `0xA0` LPCM）及跨平台声卡播放（Linux `libpulse-simple` / Windows `winmm` `waveOutWrite`）
-> - `src/services/mirror/wgpu_window/`：窗口生命周期、最新帧信箱、布局几何、反向输入、wgpu 渲染与 Linux/Win32 原生窗口后端；WGSL 位于独立的 `mirror.wgsl`，协议会话访问集中在 `session_control.rs`。
+> - `src/services/mirror/wgpu_window/` 管理窗口生命周期、最新帧信箱、布局几何、反向输入、wgpu 渲染与 Linux、Win32、macOS 原生窗口后端。WGSL 位于独立的 `mirror.wgsl`，协议会话访问集中在 `session_control.rs`。
 > - `src/services/mirror/media/decoder/`：独立 H.264/HEVC 解码层（Linux `libavcodec` / Windows Media Foundation / `ffmpeg` 回退），统一输出紧密排列的 YUV420P 帧。
 > - `src/gpui_app/views/device_detail.rs`：设备详情页投屏状态展示、发声端切换与控制栏操作
 > - `src/services/mirror/ble_gatt.rs`：无局域网 IP 时通过 BLE GATT 触发手机创建 Wi-Fi Direct (P2P) Group Owner (`DIRECT-xx`) 的投屏建组协商
@@ -28,7 +28,7 @@
 2. **信令握手与参数协商 (`signaling` + `rtsp_sink`)**：
    - 在 `com.milink.service:miplayService`（`trust_level = 48`）通道上完成设备信息交换、验证码自动确认与 `DisplayPreparedData`（默认端口 `7236`）拉起。
    - 作为 WFD RTSP Sink 连接手机 `WifiDisplaySource`，自动完成 M1–M7 标准与小米扩展参数（`wfd_video_enctype`、`wfd_video_bitrate`、`wfd_idr_request`）协商。
-   - **BLE $\to$ Wi-Fi Direct (P2P) 异网/无路由直连投屏 (`src/services/mirror/ble_gatt.rs` + `src/services/ringfind/ble_gatt.rs`)**：当目标手机未与桌面端处于同一局域网（仅 BLE 广播可达）时，桌面端先通过 BLE GATT 建立 `MessageCenter`（同步宣告 `medium_types = 32` P2P 能力），再发起 `com.xiaomi.mirror:cast` 请求并附带 `LogiConnUpgradeFrame(frame_type = 2, ServerQuery)`（`can_be_client = true, can_be_server = false`）。手机侧 `ServerClientSelectorP2P` 自动拉起 `DIRECT-xx` P2P GO 热点并通过 `ServerAvailable (frame_type = 1)` 返回 SSID、密码与 `192.168.49.1` KCP 端口；桌面端自动入组并在 P2P KCP 链路上发送 `LogiConnResponseAck + ClientIntroduction (frame_type = 3)` 完成通道升级与 RTSP 投屏，会话期间持有 `JoinGuard` 保活 P2P 网卡并在投屏结束时自动恢复原 Wi-Fi。
+   - **BLE $\to$ Wi-Fi Direct (P2P) 异网/无路由直连投屏 (`src/services/mirror/ble_gatt.rs` + `src/services/ringfind/ble_gatt.rs`)**：当目标手机未与桌面端处于同一局域网（仅 BLE 广播可达）时，桌面端先通过 BLE GATT 建立 `MessageCenter`（同步 `medium_types = 0` 的本机 `TrustedDeviceInfoFrame`，P2P 能力由 `PhysConn` 与后续 `ServerQuery` 宣告），再发起 `com.xiaomi.mirror:cast` 请求并附带 `LogiConnUpgradeFrame(frame_type = 2, ServerQuery)`（`can_be_client = true, can_be_server = false`）。手机侧 `ServerClientSelectorP2P` 自动拉起 `DIRECT-xx` P2P GO 热点并通过 `ServerAvailable (frame_type = 1)` 返回 SSID、密码与 `192.168.49.1` KCP 端口；桌面端自动入组并在 P2P KCP 链路上发送 `LogiConnResponseAck + ClientIntroduction (frame_type = 3)` 完成通道升级与 RTSP 投屏，会话期间持有 `JoinGuard` 保活 P2P 网卡并在投屏结束时自动恢复原 Wi-Fi。
    - **手机端主动发起镜像投屏 (`com.xiaomi.mirror:cast` 入站 `EVENT_PREPARE_ADVANCED_CONNECTION`)**：当用户在手机端设备中心或 NFC 触碰主动开启镜像时，手机连接 `com.xiaomi.mirror:cast`（必要时经 BLE GATT 协商 P2P GO 入组）并发送 `ProtoSimpleEvent(event = 16, v_uint32 = 2)`（`REASON_PREPARE_ADVANCED_FOR_SCREEN_MIRROR`）阻塞等待应答；桌面端回复 `ProtoSimpleEvent(event = 17, v_uint32 = 1)`（`RESULT_PREPARE_ADVANCED_SUCCESS`）并紧接着下发 `ProtoTrust`、`ProtoHandshake`、`SYNC_SCREEN_INFO` 与 `OPEN_MIRROR_SCREEN (4)`，触发手机创建虚拟屏幕、启动 `:7236` RTSP 服务端并回推 `ON_CREATE` 拉起桌面投屏窗口。
 3. **媒体流解复用与多窗口硬件渲染 (`rtp_receiver` + `session` + `wgpu_window`)**：
    - **多台设备和同一设备的多个屏幕**可以共享设备信令。每个显示会话独立维护 RTSP 接收线程、统计计数和原生 `wgpu` 渲染窗口。
@@ -133,7 +133,9 @@ sequenceDiagram
 
 2026-12-21 在 Linux 电脑与手机已连同一 WLAN、未开启主屏时，从手机发送应用。电脑应答了 `com.xiaomi.mirror:cast` 子路由，但未收到 `ResponseAck`。约 20 秒后手机在 `kMediumUpgradeAsClient` 阶段报告逻辑连接超时，电脑未收到事件 16。此时尚未进入应用屏幕协商。该次失败不能用来判断手机是否支持消息 62。
 
-本地 MirrorOS3 参考实现的 `k2.m` 可以复用对端建立的投屏通道。跨设备流转和投屏流转均开启时，`session/standby.rs` 为已完成 WLAN MessageCenter 认证且声明 cast 的手机申请空的控制通道。已有通道或正在协商时跳过，短时间失败后按 30 秒到 5 分钟退避。待机沿用投屏心跳，不主动发起信任查询、开屏或媒体连接。用户从电脑开主屏时复用该通道并开始计算启动期限。关闭流转会撤销待机租约。
+本地 MirrorOS3 参考实现的 `k2.m` 可以复用对端建立的投屏通道。早期实现曾通过 `session/standby.rs` 在后台主动为所有局域网手机保持空的 `com.xiaomi.mirror:cast` 待机通道；2026-12-23 多机同局域网实测确认，手机端 `com.xiaomi.mirror` 仅允许同时存在一条活跃的 `com.xiaomi.mirror:cast` 通道，另一台电脑发起建链会立即触发手机侧 `DestroyChannel`（对端收到 `status=52011`），导致两台电脑的后台待机循环互相抢占并打断正在使用的投屏与应用窗口。现已对齐原生客户端策略：取消后台主动待机，`com.xiaomi.mirror:cast` 仅在用户发起投屏或点击最近应用时按需建链，并在最后一个窗口关闭后主动释放；手机主动发起应用流转时仍正常接收其入站通道。
+
+同时，桌面点击手机「最近应用」发送 `ProtoRequestAppScreen`（消息 62）时，统一使用已实机验证的 `window_type = 2`（`WINDOW`）、`orientation = 1`（`VERTICAL`）、`request_type = 0` 且宽高密度置零，让手机按原生竖屏比例创建应用子屏（横屏应用仍可由手机通过 `SIZE_CHANGED` 自主横屏），避免 `window_type = 1` + `orientation = 0` 触发 3:2 平板横屏布局。
 
 同日 Linux 真机复测，保持电脑主屏关闭，从手机先后发送两次应用。手机复用了 WLAN 控制通道。两次均收到事件 16、原因 1，电脑回复事件 27 并提交消息 62，手机返回来源 6 的 `ON_CREATE`，屏幕编号分别为 1 和 2，显示会话编号均为 0。事件 23 在第一次预备请求前已完成应答，两次建屏之间没有新的要约。原处理在预备时丢弃早到的材料，首屏等待鉴权超时，次屏被判为重复会话。以下实现综合了该次信令、本地 MirrorOS3 参考实现与回环测试。
 
@@ -195,6 +197,20 @@ sequenceDiagram
 ---
 
 ## 5. 调试与验证方法
+
+### macOS 台前调度
+
+macOS 13 及以上版本中，`wgpu_window/macos/window.rs` 在首次显示投屏窗口前设置 AppKit 的 [Primary 查看窗口角色](https://developer.apple.com/documentation/appkit/nswindow/collectionbehavior-swift.struct/primary)，并禁止自动合并为标签页。置顶仅改变投屏窗口的层级。应用不改动系统分组设置，也不主动隐藏工作台。
+
+2026-12-22 在 macOS 27.3 开启台前调度时，用同进程的 AppKit 测试主窗口和项目的 `MirrorWindow` 验证。默认角色下两个窗口会同时展开。设置 `Primary` 后，打开投屏、切出应用再切回投屏、在两窗间切换时，只有选中的窗口展开。置顶后切回主窗口，两窗可以同时显示。取消置顶后恢复独立切换。关闭主窗口后投屏窗口仍在，关闭投屏窗口后仍打开的主窗口回到前台。本次只验证原生窗口行为，未连接手机或验证媒体播放。
+
+### macOS 投屏标题栏
+
+窗口保留 AppKit 标准关闭、最小化和缩放按钮。透明标题栏下方的 Metal 视图只绘制右侧置顶、刷新和声音工具。标题栏高度取自窗口与 `contentLayoutRect` 的上边缘差值，换算为物理像素后同时用于画面布局和命中测试。全屏时标准按钮的显隐由系统管理。
+
+2026-12-22 在 macOS 27.3 上，用独立 AppKit 测试应用加载项目的 `MirrorWindow`。切换横竖窗口尺寸后，三个系统按钮均已启用，中心与工具栏中线对齐，右侧三个工具位置均命中内容视图。原生缩放、还原和关闭通过。点击黄色按钮后窗口失去焦点，但 `isMiniaturized` 仍为假，普通 `NSWindow` 对照窗口也未报告最小化，未确认窗口收进程序坞。本次未连接手机。
+
+### 投屏模块单元测试
 
 ```bash
 # 运行妙享投屏全链路单元测试（涵盖 00070727 位流、miplayService 信令、RTSP M1-M7、MPEG-TS 解复用与反向触控）

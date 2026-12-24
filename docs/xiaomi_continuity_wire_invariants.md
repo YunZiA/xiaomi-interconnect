@@ -30,6 +30,18 @@
 > 原生 `DeviceUtils::Merge` 会就地更新 `device_name`、`state_version`、`business_services`、`ip`、`ssid` 与 `kcp_port`，但**不会**就地覆盖已有 `DevRepo` 条目上的 `device_type`。
 > - 如果手机曾缓存了错误的 `device_type`（例如 `21`），只有先发 `build_device_offline_notify`（`SyncCommand::ChangeNotify = 3, change_type = 7`）、再发 `build_device_info_sync`（`SyncCommand::SyncDeviceInfo = 1, sync_type = 1`）才能驱逐并重建该 `DevRepo` 条目。
 > - **绝不**在常规周期轮询中、在 `DeviceInfoExchange::Request` 处理器内、或在 `send_ringfind_command_inner` / `send_mishare_file_inner` 里发送 `build_device_offline_notify`，因为它会在手机上触发异步 `onServiceOffline`（`SharedChannelImpl.activeSharedServices.remove(deviceId)`），与通道确认过程竞争。
+> - 例外：仅允许在本地引擎优雅停止/登出/身份切换的 teardown 阶段（`stop.is_stopped()`）且会话曾同步过设备信息时，向即将关闭的 WLAN `MessageCenter` 根线路发送一次 `build_device_offline_notify`，帮助丢弃 mDNS 组播的网络环境立即下线并清理旧缓存。
+
+### 1.3 `TrustedDeviceInfoFrame.medium_types` 必须恒为 `0`，mDNS TXT `MediumType` 必须为单枚举
+
+| 字段 / 位置 | 必须取值 | 对端原生强制者（`libmicontinuity.so` / `micontinuity_sdk`） | 违反后果 |
+|---|---|---|---|
+| `TrustedDeviceInfoFrame.medium_types`（tag 21，`SyncDeviceInfo` / `ReplySyncDeviceInfo`） | `0` | `FromPb` 直接 OR 进 `TrustedDeviceInfoInner.medium_types_`，随后 `DeviceInfoProcessor::GetDeviceInfo` 按真实传输连接追加实际介质（WLAN `128` / BLE `2`）；离线时 `RepoImpl::RemoveOfflineDevice` 仅在 `medium_types_ == 0` 时移除设备 | 填入 `2`（BLE）或 `32`（P2P）等未建链介质后，WLAN 断开仅清除 `128`，残留幽灵介质使 `IsEmpty` 为假，设备永久滞留为 `online: true, connectionType: "non_wlan"` |
+| `TrustedDeviceInfoFrame.online_codes`（tag 17） | 子介质键集合 `[2, 256, 8192, 16384]`（对齐 `OfflineAssistantManager::Startup`） | `OfflineAssistantManager` 按子介质索引在线码 | 混入 `32`（`WIFI_P2P`）或 `128`（组位）与原生表不一致 |
+| `_lyra-mdns._udp.local.` TXT `MediumType` | 单个接口枚举 `"256"`（`wifi_lan1`） | `DiscoveryPlatformMdns::OnDeviceFound` / `OnDeviceLost` 用精确枚举表校验 `atoi("MediumType=")` | 传入位掩码（如 `258` / `290`）校验失败并被清零为未知介质 `0`，破坏发现/下线与 `OfflineAssistant` 子介质匹配 |
+
+- Wi-Fi Direct（P2P）能力声明位于物理层 `PhysConnSyncDeviceInfoRequestFrame`（`PhysicalDeviceInfo.wifi_capabilities` 与 `network_infos` 中的 medium `32`）以及逻辑层 `LogiConnRequestFrame(request_conn_type = 32)` + `ServerQuery`，**绝不**写入 `TrustedDeviceInfoFrame.medium_types` 或 mDNS `MediumType`。
+- `build_device_info_sync` 与 `build_device_info_reply` 编码出口强制拒绝任何非零 `medium_types`；`build_device_offline_notify`（`change_type = 7`）单独在内层 `dev.medium_types` 上写入 `256 | 128 | 32 | 2` 全量驱逐掩码。
 
 ---
 
@@ -293,14 +305,16 @@ IPv4 通配监听器应通过 `IP_PKTINFO` 取得报文联系的本机地址，
 ## 11. 已认证的系统分享优先使用现有局域网
 
 HyperOS 4 互传组件的 `J1.q$a$a.onChannelCreateFailed` 支持在 P2P 失败后重试 WLAN。
-仅对完整服务名 `com.miui.mishare.connectivity:miLyraShareTransfer` 的 medium 32 请求，
+默认仅对完整服务名 `com.miui.mishare.connectivity:miLyraShareTransfer` 的 medium 32 请求，
 当已认证控制连接的本机地址、通告 KCP 地址均属于物理 LAN 接口，
 且各接口的实际子网掩码均覆盖手机地址时，可回复 `52020`（`channel not support`），
 让手机立即建立 medium 128 路由。`MISHARE_P2P=always` 强制升级时不执行此策略。
 
 拒绝仅针对 P2P 子路由，保留父级 MessageCenter 会话和现有的文件接收界面及确认策略；
 接口未知、覆盖网络、通告端点不可用、跨子网或其他服务均不适用。
-其中 `pcmanager:miLyraShareTransfer` 不适用此回退，继续使用电脑模式的 P2P 策略。
+其中 `pcmanager:miLyraShareTransfer` 默认继续使用电脑模式的 P2P 策略。
+仅在后台显式启用[电脑模式同网试探](modules/02_mishare_file_transfer.md#按服务区分的-p2p-升级与局域网策略)时，
+允许此完整服务名在自动模式下复用相同的同网判定。试探只拒绝该次升级，不能保证手机重试 WLAN。
 此行为不同于返回 `ServerQuery` 或 `ClientIntroductionAck`；后两者仍可能等待手机超时。
 
 2026-11-09，REDMI K90 Pro Max / HyperOS 4 同网实测：原先约 15 秒后回落 WLAN；
