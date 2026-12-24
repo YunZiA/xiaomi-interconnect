@@ -8,6 +8,7 @@ cd "$ROOT_DIR"
 CORE_SRC="interconnect-sdk/crates/interconnect-core/src"
 LINUX_DRIVER_SRC="interconnect-sdk/crates/interconnect-driver-linux/src"
 WINDOWS_DRIVER_SRC="interconnect-sdk/crates/interconnect-driver-windows/src"
+MACOS_DRIVER_SRC="interconnect-sdk/crates/interconnect-driver-macos/src"
 
 if [[ ! -f interconnect-sdk/Cargo.toml || ! -f interconnect-sdk/Cargo.lock ]]; then
     echo "错误：仓库中的 interconnect-sdk/ 缺少 Cargo.toml 或独立的 Cargo.lock" >&2
@@ -54,12 +55,12 @@ check_absent \
 
 check_absent \
     "GPUI 只能通过 Application API 访问业务、运行时和通信能力" \
-    -U '\b(crate|super)\s*::\s*(runtime|services|bluetooth|platform|transport|continuity|service_api)\b|use\s+(crate|super)\s*::\s*\{[^;]*\b(runtime|services|bluetooth|platform|transport|continuity|service_api)\s*(::|[},])|\buse\s+(runtime|services|continuity|bluetooth|platform|transport|service_api)\b|\binterconnect_(core|driver_linux|driver_windows)\b|\bRuntime\s*::\s*open\b' \
+    -U '\b(crate|super)\s*::\s*(runtime|services|bluetooth|platform|transport|continuity|service_api)\b|use\s+(crate|super)\s*::\s*\{[^;]*\b(runtime|services|bluetooth|platform|transport|continuity|service_api)\s*(::|[},])|\buse\s+(runtime|services|continuity|bluetooth|platform|transport|service_api)\b|\binterconnect_(core|driver_linux|driver_windows|driver_macos)\b|\bRuntime\s*::\s*open\b' \
     src/gpui_app/ --glob '*.rs'
 
 check_absent \
     "业务页面不得直接操作登录会话、云协议客户端和设备命令编号" \
-    '\b(PassportLoginSession|MiCloudAccountClient|XiaomiLoginCredential|FIND_CMD_[A-Z_]+|login_blocking|verify_code_blocking|send_code_blocking)\b' \
+    '\b(PassportLoginSession|MiCloudAccountClient|XiaomiLoginCredential|FIND_CMD_[A-Z_]+|login_blocking|verify_code_blocking|send_code_blocking|QrLogin|QrSession|QrPollMode|QrPollOutcome|create_qr_session|poll_qr(_until_done)?)\b' \
     src/gpui_app/ --glob '*.rs'
 
 check_absent \
@@ -82,7 +83,7 @@ check_absent \
 check_absent \
     "SDK 及驱动不得引用桌面应用 API" \
     '\bapplication_api\b|\bxiaomi_interconnect\s*::|\buse\s+xiaomi_interconnect\b' \
-    "$CORE_SRC" "$LINUX_DRIVER_SRC" "$WINDOWS_DRIVER_SRC" --glob '*.rs'
+    "$CORE_SRC" "$LINUX_DRIVER_SRC" "$WINDOWS_DRIVER_SRC" "$MACOS_DRIVER_SRC" --glob '*.rs'
 
 check_absent \
     "工作台的常规更新只能读取对应业务，不允许恢复全量轮询或旧版客户端" \
@@ -107,7 +108,7 @@ check_absent \
 
 check_absent \
     "SDK Core 禁止应用层、配置、凭据及原生驱动依赖" \
-    -U 'crate\s*::\s*(host|runtime|services|gpui_app|platform|bluetooth|paths)\s*(::|[;,{])|use\s+crate\s*::\s*\{[^;]*\b(host|runtime|services|gpui_app|platform|bluetooth|paths)\b|\b(AppConfig|CredentialVault|StoredCredential|DEFAULT_MAX_HISTORY)\b|interconnect_driver_(linux|windows)::|bluer::|windows::Devices::(Bluetooth|WiFiDirect)|gpui::|wgpu::|arboard::' \
+    -U 'crate\s*::\s*(host|runtime|services|gpui_app|platform|bluetooth|paths)\s*(::|[;,{])|use\s+crate\s*::\s*\{[^;]*\b(host|runtime|services|gpui_app|platform|bluetooth|paths)\b|\b(AppConfig|CredentialVault|StoredCredential|DEFAULT_MAX_HISTORY)\b|interconnect_driver_(linux|windows|macos)::|bluer::|windows::Devices::(Bluetooth|WiFiDirect)|objc2::|gpui::|wgpu::|arboard::' \
     "$CORE_SRC" --glob '*.rs'
 
 check_absent \
@@ -122,18 +123,18 @@ check_absent \
 
 check_absent \
     "业务服务禁止依赖具体互联平台驱动" \
-    'interconnect_driver_(linux|windows)::|bluer::|windows::Devices::(Bluetooth|WiFiDirect)|crate::platform::wifi_p2p' \
+    'interconnect_driver_(linux|windows|macos)::|bluer::|windows::Devices::(Bluetooth|WiFiDirect)|crate::platform::wifi_p2p' \
     src/services/ --glob '*.rs'
 
 check_absent \
     "驱动不得反向访问主应用或业务" \
     -U 'crate\s*::\s*(runtime|services|gpui_app|host)\s*(::|[;,{])|xiaomi_interconnect::|use\s+crate\s*::\s*\{[^;]*\b(runtime|services|gpui_app|host)\b' \
-    "$LINUX_DRIVER_SRC" "$WINDOWS_DRIVER_SRC" --glob '*.rs'
+    "$LINUX_DRIVER_SRC" "$WINDOWS_DRIVER_SRC" "$MACOS_DRIVER_SRC" --glob '*.rs'
 
 check_absent \
     "禁止恢复已迁出的进程级身份、P2P 或 GATT 业务调度状态" \
     '\b(PENDING_DEVICE_TYPE_EVICT_COUNT|request_device_type_cache_evict|has_pending_device_type_cache_evict|take_pending_device_type_cache_evict|GATT_SESSION_LOCKS|CLIPBOARD_PRIORITY|HIGH_PRIORITY_GATT_PENDING|PENDING_P2P_CHANNEL_SERVERS|FAILED_P2P_CHANNEL_SERVERS|LAST_LAN_PEER_MS|PLUGIN_HOST|SERVICE_COMMAND_BUS|CANCELLED_MISHARE_TRANSFERS|TRANSFER_POLICY|FORCED_INFO_SYNC)\b' \
-    src/ "$CORE_SRC" "$LINUX_DRIVER_SRC" "$WINDOWS_DRIVER_SRC" --glob '*.rs'
+    src/ "$CORE_SRC" "$LINUX_DRIVER_SRC" "$WINDOWS_DRIVER_SRC" "$MACOS_DRIVER_SRC" --glob '*.rs'
 
 check_absent \
     "宿主基础设施不得依赖应用 Runtime" \
@@ -250,11 +251,16 @@ check_absent \
     'MICLOUD_AES_IV|aes128_cbc_' \
     src/services/notify_trans/mipush_cloud.rs
 
+check_absent \
+    "mipush_cloud 必须复用 Runtime 注入的内存凭据，禁止直接打开数据库或访问系统钥匙串" \
+    'credential_vault|system_vault|system_secret_store|Database::open' \
+    src/services/notify_trans/mipush_cloud.rs src/services/notify_trans/mipush_cloud/
+
 # 传输协议不得反向进入平台接入层。
 check_absent \
     "Wi-Fi P2P 平台层禁止依赖 NetBus、KCP 或 Channel RPC" \
     'continuity::|XiaomiKcpSession|ChannelRpc(Server|Client)|LogiConn' \
-    "$LINUX_DRIVER_SRC/wifi_p2p/" "$WINDOWS_DRIVER_SRC/wifi_p2p/"
+    "$LINUX_DRIVER_SRC/wifi_p2p/" "$WINDOWS_DRIVER_SRC/wifi_p2p/" "$MACOS_DRIVER_SRC/wifi_p2p/"
 
 check_absent \
     "BLE 业务客户端禁止重复构造物理同步请求或访问平台原生 GATT 句柄" \
@@ -314,7 +320,7 @@ check_absent \
 check_absent \
     "平台驱动只能依赖 driver_api，不解析 SDK 业务广播或硬编码 Core 特征组" \
     '\bsdk\s*::|\b(XIAOMI_BLE_SERVICE_UUID|XIAOMI_MANUFACTURER_ID|GATT_CHAR_FCC0_WRITE_UUID|GATT_CHAR_FCC0_NOTIFY_UUID)\b' \
-    "$LINUX_DRIVER_SRC" "$WINDOWS_DRIVER_SRC" --glob '*.rs'
+    "$LINUX_DRIVER_SRC" "$WINDOWS_DRIVER_SRC" "$MACOS_DRIVER_SRC" --glob '*.rs'
 
 check_absent \
     "底层领域、宿主及业务契约不得反向依赖 SDK 门面" \
@@ -367,6 +373,88 @@ check_absent \
     "前端与强类型客户端不得经过 JSON 分发器调用业务" \
     '\bdispatch_(daemon_(value|request)|service_api)(_typed)?\b' \
     src/gpui_app/ src/application_api/ --glob '!compat.rs' --glob '!test_support.rs'
+
+check_absent \
+    "应用层 BLE 路由必须统一使用 BleEndpoint 单一数据源，禁止重新引入旧地址缓存表与入口" \
+    '\b(ble_device_addresses|admitted_ble_route_address|admitted_ble_addresses)\b' \
+    src/ --glob '*.rs'
+
+check_absent \
+    "应用层与 BLE 业务会话禁止绕过 BleEndpoint 直接按六字节地址调用 acquire/connect/is_connected" \
+    '\b(adapter|manager)\.(acquire|connect|is_connected)\(' \
+    src/ "$CORE_SRC/session/ble_business.rs" --glob '*.rs'
+
+check_absent \
+    "后台守护进程与 IPC 层禁止引用 GPUI 或 wgpu 图形栈" \
+    '\b(gpui|gpui_app|gpui_platform|wgpu)\b' \
+    src/daemon/ src/ipc/ --glob '*.rs'
+
+check_absent \
+    "GPUI 与应用接口层禁止直接解析 device_type 原始字符串，须经 DeviceKind/DeviceCapabilities 单源访问" \
+    '\.device_type\.(to_ascii_lowercase|to_lowercase|contains|starts_with|ends_with)\b' \
+    src/gpui_app/ src/application_api/ --glob '*.rs'
+
+check_absent \
+    "禁止重新引入把能力位混入 TrustedDeviceInfoFrame.medium_types 或 online_codes 的旧辅助方法" \
+    '\b(advertised_medium_types|advertised_online_media)\b' \
+    src/ "$CORE_SRC" --glob '*.rs'
+
+check_absent \
+    "除 wire/sync_frame.rs 显式编码下线驱逐帧外，禁止直接篡改 TrustedDeviceInfoFrame.medium_types" \
+    '\.medium_types\s*(\|=|=[^=])' \
+    src/ "$CORE_SRC" --glob '*.rs' --glob '!**/wire/sync_frame.rs' --glob '!**/invariants_tests.rs'
+
+check_absent \
+    "macOS 后台守护进程与投屏子进程禁止使用 Regular 激活策略，GPUI 禁止手写 raw setActivationPolicy: 0" \
+    'NSApplicationActivationPolicy::Regular|setActivationPolicy:\s*0' \
+    src/daemon/ src/services/mirror/wgpu_window/ src/gpui_app/ --glob '*.rs'
+
+if ! rg -qU '<key>LSUIElement</key>\s*<true/>' scripts/package_release_macos.sh; then
+    echo "[门禁失败] macOS 应用包 Info.plist 必须启用 LSUIElement=true，避免后台进程与 --ui 并存产生重复 Dock 图标"
+    echo "scripts/package_release_macos.sh"
+    echo
+    FAILED=1
+fi
+
+if [[ ! -f "assets/macos/AppIcon.icon/icon.json" ]]; then
+    echo "[门禁失败] 缺少 macOS Liquid Glass 矢量图标包清单 assets/macos/AppIcon.icon/icon.json"
+    echo "assets/macos/AppIcon.icon/icon.json"
+    echo
+    FAILED=1
+fi
+
+if ! rg -q 'CFBundleIconName' scripts/package_release_macos.sh \
+    || ! rg -q 'actool' scripts/package_release_macos.sh; then
+    echo "[门禁失败] macOS 打包脚本必须通过 actool 编译 Assets.car 并写入 CFBundleIconName，避免新版 macOS 图标退回兼容灰框"
+    echo "scripts/package_release_macos.sh"
+    echo
+    FAILED=1
+fi
+
+for f in \
+    "assets/macos/FinderSync/FinderSync.swift" \
+    "assets/macos/FinderSync/Info.plist.in" \
+    "assets/macos/FinderSync/FinderSync.entitlements"; do
+    if [[ ! -f "$f" ]]; then
+        echo "[门禁失败] 缺少 macOS 访达右键扩展源文件 $f"
+        echo "$f"
+        echo
+        FAILED=1
+    fi
+done
+
+if ! rg -qU '<key>CFBundleURLSchemes</key>\s*<array>\s*<string>xiaomi-interconnect</string>' scripts/package_release_macos.sh \
+    || ! rg -q -- '--entitlements' scripts/package_release_macos.sh; then
+    echo "[门禁失败] macOS 打包脚本必须注册 xiaomi-interconnect URL Scheme 并携带 --entitlements 签名 FinderSync 扩展"
+    echo "scripts/package_release_macos.sh"
+    echo
+    FAILED=1
+fi
+
+check_absent \
+    "macOS 打包与开发安装脚本禁止使用 codesign --force --deep，避免剥离 FinderSync 扩展的沙盒 entitlements" \
+    'codesign\s+--force\s+--deep' \
+    scripts/package_release_macos.sh scripts/dev_install_macos.sh
 
 if [[ "$FAILED" -ne 0 ]]; then
     echo "架构防回退门禁检查未通过。" >&2

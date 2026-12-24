@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-source "$ROOT_DIR/packaging/desktop_entries.sh"
+source "$ROOT_DIR/scripts/packaging/desktop_entries.sh"
 VERSION=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$ROOT_DIR/Cargo.toml" | head -1)
 if [[ -z "$VERSION" ]]; then
   echo "无法从 Cargo.toml 读取版本号" >&2
@@ -38,9 +38,9 @@ install -m 0644 "$ROOT_DIR/assets/images/app_icon.png" \
 
 mkdir -p "$STAGE_DIR"
 cp -a "$BUNDLE_DIR" "$STAGE_DIR/bundle"
-install -m 0755 "$ROOT_DIR/packaging/install.sh" "$STAGE_DIR/install.sh"
-install -m 0755 "$ROOT_DIR/packaging/uninstall.sh" "$STAGE_DIR/uninstall.sh"
-install -m 0644 "$ROOT_DIR/packaging/desktop_entries.sh" "$STAGE_DIR/desktop_entries.sh"
+install -m 0755 "$ROOT_DIR/scripts/packaging/install.sh" "$STAGE_DIR/install.sh"
+install -m 0755 "$ROOT_DIR/scripts/packaging/uninstall.sh" "$STAGE_DIR/uninstall.sh"
+install -m 0644 "$ROOT_DIR/scripts/packaging/desktop_entries.sh" "$STAGE_DIR/desktop_entries.sh"
 cat > "$STAGE_DIR/README.txt" <<EOF
 小米互联 Linux release ${VERSION}
 

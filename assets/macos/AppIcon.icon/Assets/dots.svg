@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="dot-blue" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#7484FA"/>
+      <stop offset="50%" stop-color="#9A8BFC"/>
+      <stop offset="100%" stop-color="#BC8EFF"/>
+    </linearGradient>
+    <linearGradient id="dot-green" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#C2E548"/>
+      <stop offset="50%" stop-color="#8FE58C"/>
+      <stop offset="100%" stop-color="#52E9CA"/>
+    </linearGradient>
+    <linearGradient id="dot-pink" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FF6991"/>
+      <stop offset="50%" stop-color="#FB978B"/>
+      <stop offset="100%" stop-color="#FFC27E"/>
+    </linearGradient>
+  </defs>
+  <circle cx="345.4" cy="390.5" r="164.5" fill="url(#dot-blue)"/>
+  <circle cx="718.2" cy="434.2" r="120.1" fill="url(#dot-green)"/>
+  <circle cx="528.4" cy="686.8" r="101.0" fill="url(#dot-pink)"/>
+</svg>
