@@ -36,6 +36,8 @@ impl crate::driver_api::BlePeerPolicy for XiaomiPeerPolicy {
         use crate::wire::ble_constants::*;
         observation.service_data.get(&XIAOMI_BLE_SERVICE_UUID_FCC0)
             .is_some_and(|bytes| XiaomiBleAdvertisement::parse_fcc0(observation.address, None, bytes).is_some())
+            || observation.service_data.get(&XIAOMI_BLE_SERVICE_UUID_FC66)
+                .is_some_and(|bytes| XiaomiBleAdvertisement::parse_fc66(observation.address, None, bytes).is_some())
             || observation.service_data.get(&XIAOMI_BLE_SERVICE_UUID).is_some_and(|bytes| !bytes.is_empty())
     }
 
@@ -57,15 +59,27 @@ impl XiaomiBleAdvertisement {
         use crate::wire::ble_constants::*;
         crate::driver_api::BleScanFilter {
             manufacturer_ids: vec![XIAOMI_MANUFACTURER_ID],
-            service_uuids: vec![XIAOMI_BLE_SERVICE_UUID_FCC0, XIAOMI_BLE_SERVICE_UUID],
+            service_uuids: vec![
+                XIAOMI_BLE_SERVICE_UUID_FCC0,
+                XIAOMI_BLE_SERVICE_UUID_FC66,
+                XIAOMI_BLE_SERVICE_UUID,
+            ],
         }
     }
 
-    /// 统一解释平台观察；有效扩展服务数据优先，随后才回退原有厂商数据及服务数据。
+    /// 统一解释平台观察；按 0xFCC0 > 0xFC66 > 0x038F/0xFDAA 优先级解析。
     pub(crate) fn from_observation(observation: crate::driver_api::BleScanObservation) -> Option<Self> {
         use crate::wire::ble_constants::*;
-        let mut parsed = observation.service_data.get(&XIAOMI_BLE_SERVICE_UUID_FCC0)
-            .and_then(|bytes| Self::parse_fcc0(observation.address, observation.rssi, bytes));
+        let mut parsed = observation
+            .service_data
+            .get(&XIAOMI_BLE_SERVICE_UUID_FCC0)
+            .and_then(|bytes| Self::parse_fcc0(observation.address, observation.rssi, bytes))
+            .or_else(|| {
+                observation
+                    .service_data
+                    .get(&XIAOMI_BLE_SERVICE_UUID_FC66)
+                    .and_then(|bytes| Self::parse_fc66(observation.address, observation.rssi, bytes))
+            });
         if parsed.is_none() {
             let mut data = observation.manufacturer_data.get(&XIAOMI_MANUFACTURER_ID).cloned().unwrap_or_default();
             if let Some(bytes) = observation.service_data.get(&XIAOMI_BLE_SERVICE_UUID) { data.extend_from_slice(bytes); }
@@ -75,6 +89,34 @@ impl XiaomiBleAdvertisement {
         parsed.endpoint = observation.endpoint;
         if parsed.name.is_none() { parsed.name = observation.local_name; }
         Some(parsed)
+    }
+
+    /// 解析 HyperOS 待机/息屏态紧凑型发现广播（0xFC66），提取设备类型、规范 4 字节短 ID 与可选账号哈希。
+    pub fn parse_fc66(address: Address, rssi: Option<i16>, bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 7 || (bytes[0] != 0x02 && bytes[0] != 0x03) {
+            return None;
+        }
+        let has_uid_hash = (bytes[1] & 0x01) != 0;
+        if has_uid_hash && bytes.len() < 9 {
+            return None;
+        }
+        let device_type = (bytes[2] != 0).then_some(bytes[2]);
+        let id_hash = Some(bytes[3..7].to_vec());
+        let uid_hash = has_uid_hash.then(|| [bytes[7], bytes[8]]);
+        Some(Self {
+            address,
+            endpoint: None,
+            rssi,
+            version: Some((bytes[0], 0)),
+            id_hash,
+            device_type,
+            uid_hash,
+            name: None,
+            apps_data: None,
+            raw_data: bytes.to_vec(),
+            is_fcc0: false,
+            fcc0_a2_payload: None,
+        })
     }
     /// 解析小米厂商数据（0x038F）的 TLV 字节。
     pub fn parse(address: Address, rssi: Option<i16>, bytes: &[u8]) -> Option<Self> {
@@ -438,6 +480,113 @@ mod device_type_tests {
         assert_eq!(XiaomiBleAdvertisement::parse(Address::default(), None, &bytes).unwrap().device_type, Some(2));
         let bytes = [5, 0x11, 0x44, 1, 2, 3, 4];
         assert_eq!(XiaomiBleAdvertisement::parse(Address::default(), None, &bytes).unwrap().device_type, None);
+    }
+
+    #[test]
+    fn fc66_parses_canonical_short_id_uid_hash_and_device_type() {
+        use crate::{
+            driver_api::{BlePeerPolicy, BleScanObservation},
+            wire::ble_constants::*,
+        };
+
+        // 含账号哈希（flags bit 0 = 1）且带额外尾随字节。
+        let with_uid = [0x02, 0x01, 0x01, 0xA1, 0xB2, 0xC3, 0xD4, 0x55, 0x66, 0x00];
+        let parsed = XiaomiBleAdvertisement::parse_fc66(Address::default(), Some(-60), &with_uid)
+            .expect("应解析含账号哈希的 0xFC66 载荷");
+        assert_eq!(parsed.device_type, Some(1));
+        assert_eq!(parsed.id_hash, Some(vec![0xA1, 0xB2, 0xC3, 0xD4]));
+        assert_eq!(parsed.uid_hash, Some([0x55, 0x66]));
+        assert_eq!(parsed.version, Some((0x02, 0)));
+        assert!(!parsed.is_fcc0);
+        assert!(parsed.fcc0_a2_payload.is_none());
+        assert_eq!(parsed.raw_data, with_uid);
+
+        // 不含账号哈希（flags bit 0 = 0）且版本号为 0x03。
+        let without_uid = [0x03, 0x00, 0x02, 0x11, 0x22, 0x33, 0x44];
+        let parsed = XiaomiBleAdvertisement::parse_fc66(Address::default(), None, &without_uid)
+            .expect("应解析不含账号哈希的 0xFC66 载荷");
+        assert_eq!(parsed.device_type, Some(2));
+        assert_eq!(parsed.id_hash, Some(vec![0x11, 0x22, 0x33, 0x44]));
+        assert_eq!(parsed.uid_hash, None);
+        assert_eq!(parsed.version, Some((0x03, 0)));
+
+        // device_type == 0 映射为 None。
+        let zero_type = [0x02, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44];
+        assert_eq!(
+            XiaomiBleAdvertisement::parse_fc66(Address::default(), None, &zero_type)
+                .unwrap()
+                .device_type,
+            None
+        );
+
+        // 非法版本与截断长度均返回 None。
+        assert!(XiaomiBleAdvertisement::parse_fc66(Address::default(), None, &[0x01, 0x00, 1, 1, 2, 3, 4]).is_none());
+        assert!(XiaomiBleAdvertisement::parse_fc66(Address::default(), None, &[0x04, 0x00, 1, 1, 2, 3, 4]).is_none());
+        assert!(XiaomiBleAdvertisement::parse_fc66(Address::default(), None, &[0x02, 0x00, 1, 1, 2, 3]).is_none());
+        assert!(XiaomiBleAdvertisement::parse_fc66(Address::default(), None, &[0x02, 0x01, 1, 1, 2, 3, 4, 0x55]).is_none());
+
+        // 纯 0xFC66 观察可命中扫描过滤与 LE 证据校验。
+        let fc66_only = BleScanObservation {
+            service_data: [(XIAOMI_BLE_SERVICE_UUID_FC66, with_uid.to_vec())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        assert!(XiaomiBleAdvertisement::scan_filter().matches(&fc66_only));
+        assert!(XiaomiPeerPolicy.has_le_evidence(&fc66_only));
+
+        let invalid_fc66 = BleScanObservation {
+            service_data: [(XIAOMI_BLE_SERVICE_UUID_FC66, vec![0x02, 0x01, 0x01])]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        assert!(!XiaomiPeerPolicy.has_le_evidence(&invalid_fc66));
+
+        // 优先级验证：0xFCC0 > 0xFC66 > 0x038F/0xFDAA。
+        let fcc0_bytes = build_fcc0_service_data([0x10, 0x20, 0x30, 0x40], [0x77, 0x88], "示例设备", &[]);
+        let legacy_bytes = XiaomiAdvPayloadBuilder::new(2, [0x99; 4]).build();
+        let all_three = BleScanObservation {
+            service_data: [
+                (XIAOMI_BLE_SERVICE_UUID_FCC0, fcc0_bytes),
+                (XIAOMI_BLE_SERVICE_UUID_FC66, with_uid.to_vec()),
+            ]
+            .into_iter()
+            .collect(),
+            manufacturer_data: [(XIAOMI_MANUFACTURER_ID, legacy_bytes.clone())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let from_all = XiaomiBleAdvertisement::from_observation(all_three).unwrap();
+        assert!(from_all.is_fcc0);
+        assert_eq!(from_all.id_hash, Some(vec![0x10, 0x20, 0x30, 0x40]));
+
+        // 同包携带 0x038F 0x13 载荷与 0xFC66 时，优先由 0xFC66 解出 4 字节短 ID。
+        let fc66_and_mfr13 = BleScanObservation {
+            service_data: [(XIAOMI_BLE_SERVICE_UUID_FC66, with_uid.to_vec())]
+                .into_iter()
+                .collect(),
+            manufacturer_data: [(XIAOMI_MANUFACTURER_ID, vec![0x05, 0x13, 0xAA, 0xBB, 0xCC, 0xDD])]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let from_fc66 = XiaomiBleAdvertisement::from_observation(fc66_and_mfr13).unwrap();
+        assert!(!from_fc66.is_fcc0);
+        assert_eq!(from_fc66.id_hash, Some(vec![0xA1, 0xB2, 0xC3, 0xD4]));
+        assert_eq!(from_fc66.uid_hash, Some([0x55, 0x66]));
+
+        // 仅含 0x038F 时回退旧版 TLV 解析。
+        let legacy_only = BleScanObservation {
+            manufacturer_data: [(XIAOMI_MANUFACTURER_ID, legacy_bytes)]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let from_legacy = XiaomiBleAdvertisement::from_observation(legacy_only).unwrap();
+        assert!(!from_legacy.is_fcc0);
+        assert_eq!(from_legacy.id_hash, Some(vec![0x99; 4]));
     }
 }
 

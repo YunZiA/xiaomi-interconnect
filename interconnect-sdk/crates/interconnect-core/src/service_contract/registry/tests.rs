@@ -89,6 +89,29 @@ fn stream_and_rpc_registrations_share_one_unambiguous_alias_namespace() {
 }
 
 #[test]
+fn lan_fallback_probe_requires_a_full_wire_name_for_the_registered_service() {
+    let registry = ServiceRegistry::default();
+    registry
+        .register_stream(stream_spec(), Arc::new(FixtureStream))
+        .unwrap();
+    let mut other = stream_spec();
+    other.canonical_name = "fixture.pkg:other".into();
+    other.aliases.clear();
+    registry.register_rpc(other, Arc::new(FixtureRpc)).unwrap();
+    let probe = |name: &str| WlanChannelProfile {
+        lan_fallback_probe_wire_service: Some(name.into()),
+        ..Default::default()
+    };
+    for invalid in ["stream", ":stream", "a:b:stream", "fixture.pkg:other"] {
+        assert!(registry.set_wlan_profile("stream", probe(invalid)).is_err());
+    }
+    assert_eq!(registry.wlan_profile("stream"), Some(WlanChannelProfile::default()));
+    let valid = probe("fixture.compat:stream");
+    registry.set_wlan_profile("stream", valid.clone()).unwrap();
+    assert_eq!(registry.wlan_profile("stream"), Some(valid));
+}
+
+#[test]
 fn stream_admission_checks_kind_trust_medium_identity_and_sender() {
     let registry = ServiceRegistry::default();
     registry

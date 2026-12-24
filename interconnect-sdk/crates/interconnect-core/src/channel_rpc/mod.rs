@@ -30,9 +30,15 @@ pub const BUSINESS_PACKET_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const CHANNEL_PACKET_HEADER_LEN: usize = 8;
 pub const AES_GCM_NONCE_LEN: usize = 12;
 pub const AES_GCM_TAG_LEN: usize = 16;
+/// 原生 `micontinuity_sdk` 默认单分片总长度上限（65280 字节）。
+pub const DEFAULT_CHANNEL_MTU: u16 = 0xff00;
+/// 加密分片固定开销：8 字节分片头 + 12 字节 Nonce + 16 字节 AES-GCM Tag。
+pub const CHANNEL_ENCRYPTED_OVERHEAD: usize =
+    CHANNEL_PACKET_HEADER_LEN + AES_GCM_NONCE_LEN + AES_GCM_TAG_LEN;
 // ClientChannelListener 协商 65280 字节；扣除 8 字节帧头、12 字节 Nonce 及 16 字节 Tag，
 // 明文上限为 65244。UDP 分段由 KCP 完成，不再切成小业务帧避免接收队列溢出。
-pub const CHANNEL_FRAGMENT_PLAINTEXT_LEN: usize = 65_244;
+pub const CHANNEL_FRAGMENT_PLAINTEXT_LEN: usize =
+    DEFAULT_CHANNEL_MTU as usize - CHANNEL_ENCRYPTED_OVERHEAD;
 // 原生 ChannelImplBase::ContinueSend 的读块长度，带 type-3 TLV 开销仍低于 65280 字节。
 pub const CHANNEL_FILE_DATA_CHUNK_LEN: usize = 64_592;
 // 原生发送端每块传输等待上限为 30 秒；KCP 确认沿用该上限。
@@ -73,9 +79,12 @@ mod client;
 mod rpc_worker;
 mod server;
 mod stream;
-pub use stream::{ChannelStreamCancelled, ChannelStreamLiveness, EncryptedChannelStream, read_full_chunk};
+pub use stream::{
+    ChannelStreamCancelled, ChannelStreamLiveness, EncryptedChannelStream,
+    OutboundStreamControlAction, read_full_chunk,
+};
 pub use rpc_worker::{finish_rpc_channel, run_rpc_channel};
-pub(crate) use rpc_worker::run_rpc_channel_with_poll;
+pub(crate) use rpc_worker::{finish_rpc_channel_with_mtu, run_rpc_channel_with_poll};
 pub mod wire_packet;
 
 pub use client::ChannelRpcClient;

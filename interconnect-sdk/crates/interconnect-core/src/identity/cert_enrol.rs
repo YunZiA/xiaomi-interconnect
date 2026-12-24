@@ -563,10 +563,21 @@ pub mod local_test_identity {
         }
 
         pub fn identity(&self, account: &str) -> (LinuxDeviceProfile, DeviceIdentity) {
+            self.identity_with_device_type(account, XIAOMI_DEVICE_TYPE_PC)
+        }
+
+        /// 按指定 Lyra 设备类型签发本地测试证书（例如 `1` 表示手机，供 BLE 中心测试使用）。
+        pub fn identity_with_device_type(
+            &self,
+            account: &str,
+            device_type: u32,
+        ) -> (LinuxDeviceProfile, DeviceIdentity) {
             let profile = LinuxDeviceProfile::create(&HardwareDescriptor::from([
                 "fixture-hardware".into(), "fixture-brand".into(), "fixture-product".into(), "fixture-model".into(),
             ])).unwrap();
-            let mut identity = DeviceIdentity::generate_pc(account, &profile.device_id_hash_base64()).unwrap();
+            let mut identity =
+                DeviceIdentity::generate(account, &profile.device_id_hash_base64(), device_type)
+                    .unwrap();
             identity.level2_cert_pem = Some(self.certificate.clone());
             identity.level3_cert_pem = Some(certificate(
                 &identity.subject_cn, "interconnect-local-test-authority",

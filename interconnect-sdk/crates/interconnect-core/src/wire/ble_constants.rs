@@ -10,6 +10,9 @@ pub const XIAOMI_BLE_SERVICE_UUID: Uuid = Uuid::from_u128(0x0000fdaa_0000_1000_8
 /// HyperOS 扩展广播及 GATT 主服务（0xFCC0）。
 pub const XIAOMI_BLE_SERVICE_UUID_FCC0: Uuid =
     Uuid::from_u128(0x0000fcc0_0000_1000_8000_00805f9b34fb);
+/// HyperOS 待机/息屏态持续发送的紧凑型发现广播服务（0xFC66），承载规范 4 字节短 ID 与账号哈希。
+pub const XIAOMI_BLE_SERVICE_UUID_FC66: Uuid =
+    Uuid::from_u128(0x0000fc66_0000_1000_8000_00805f9b34fb);
 /// 0xFCC0 服务主写特征 UUID。
 pub const GATT_CHAR_FCC0_WRITE_UUID: Uuid = Uuid::from_u128(0x00000001_09da_4bed_9652_f507366fcfc5);
 /// 0xFCC0 服务通知特征 UUID。
@@ -36,6 +39,8 @@ pub mod netbus_medium {
     pub const WIFI_LAN_ALT1: u32 = 256;
     pub const WIFI_LAN_ALT2: u32 = 512;
     pub const ETHERNET: u32 = 8192;
+    /// Wi-Fi Direct 建组后的 P2P 局域网介质（小米原生 `MediumType`: `"wlan on P2P"`，`0x4000`）。
+    pub const WLAN_ON_P2P: u32 = 16384;
     pub const REMOTE: u32 = 262144;
     pub const CELLULAR: u32 = 524288;
     pub const USB: u32 = 2097152;

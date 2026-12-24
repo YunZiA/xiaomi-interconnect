@@ -116,6 +116,16 @@ impl ConnectionTask {
             true
         })
     }
+    /// 请求关闭本连接任务（兼容尚未就绪与已就绪会话），供宿主在介质切换或让路时释放底层链路。
+    pub fn close(&self) -> bool {
+        self.state.update(|s| {
+            if s.state.is_terminal() || self.stop.is_stopped() {
+                return false;
+            }
+            self.stop.signal_stop();
+            true
+        })
+    }
     pub(crate) fn stop_token(&self) -> StopToken {
         self.stop.clone()
     }
@@ -183,7 +193,7 @@ impl ConnectionTask {
                 } else {
                     SdkError::classify(e).unwrap_or(code)
                 },
-                detail: e.to_string(),
+                detail: format!("{e:#}"),
             });
             s.state = if s.was_ready {
                 ConnectionTaskState::Closed
@@ -265,5 +275,62 @@ mod tests {
         assert_eq!(snapshot.state, ConnectionTaskState::Closed);
         assert!(snapshot.was_ready);
         assert_eq!(snapshot.failure.unwrap().stage, ConnectionTaskState::Ready);
+    }
+
+    #[test]
+    fn authenticating_kcp_io_error_settles_as_transport_with_full_chain() {
+        let parent = StopToken::default();
+        let transport_task = ConnectionTask::new(1, MediumKind::Wlan, &parent);
+        transport_task.authenticating();
+        let kcp_err = anyhow::Error::new(kcp::Error::IoError(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "udp unreachable",
+        )))
+        .context("update Xiaomi KCP state machine");
+        transport_task.finish(&Err(kcp_err));
+
+        let snapshot = transport_task.snapshot();
+        assert_eq!(snapshot.state, ConnectionTaskState::Failed);
+        let failure = snapshot.failure.expect("应保留结构化失败原因");
+        assert_eq!(failure.stage, ConnectionTaskState::Authenticating);
+        assert_eq!(failure.code, SdkErrorCode::Transport);
+        assert!(failure.detail.contains("update Xiaomi KCP state machine"));
+        assert!(failure.detail.contains("udp unreachable"));
+
+        // 未分类的认证期错误仍须保守归类为 AuthenticationFailed，防止放宽回退边界。
+        let auth_task = ConnectionTask::new(1, MediumKind::Wlan, &parent);
+        auth_task.authenticating();
+        auth_task.finish(&Err(anyhow::anyhow!("证书链校验失败")));
+        let auth_snapshot = auth_task.snapshot();
+        assert_eq!(auth_snapshot.state, ConnectionTaskState::Failed);
+        assert_eq!(
+            auth_snapshot.failure.expect("应保留认证失败原因").code,
+            SdkErrorCode::AuthenticationFailed
+        );
+    }
+
+    #[test]
+    fn close_works_on_ready_task_and_is_idempotent() {
+        let parent = StopToken::default();
+        let task = ConnectionTask::new(1, MediumKind::Ble, &parent);
+        let fixture =
+            PeerIdentity::from_authenticated(Some("F1F2F3F4"), "fixture-cert", None).unwrap();
+        task.authenticating();
+        task.authenticated(&fixture);
+        task.initializing();
+        task.commit_ready(|| Ok(())).unwrap();
+        assert!(!task.cancel());
+        assert!(!task.stop_token().is_stopped());
+
+        // 已就绪任务也必须允许宿主主动请求关闭，且重复调用保持幂等。
+        assert!(task.close());
+        assert!(task.stop_token().is_stopped());
+        assert!(!task.close());
+
+        task.finish(&Ok(()));
+        let snapshot = task.snapshot();
+        assert_eq!(snapshot.state, ConnectionTaskState::Closed);
+        assert!(snapshot.was_ready);
+        assert!(!task.close());
     }
 }

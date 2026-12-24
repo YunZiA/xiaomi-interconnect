@@ -82,6 +82,19 @@ impl SdkError {
         }
     }
 
+    fn classify_io_error(error: &std::io::Error) -> SdkErrorCode {
+        use std::io::ErrorKind;
+        match error.kind() {
+            ErrorKind::TimedOut => SdkErrorCode::Timeout,
+            ErrorKind::NotConnected | ErrorKind::BrokenPipe | ErrorKind::ConnectionReset => {
+                SdkErrorCode::Disconnected
+            }
+            ErrorKind::InvalidInput => SdkErrorCode::InvalidArgument,
+            ErrorKind::Unsupported => SdkErrorCode::NotSupported,
+            _ => SdkErrorCode::Transport,
+        }
+    }
+
     pub(crate) fn classify(cause: &anyhow::Error) -> Option<SdkErrorCode> {
         use SdkErrorCode::*;
         if let Some(error) = cause.downcast_ref::<Self>() {
@@ -126,17 +139,16 @@ impl SdkError {
                 _ => Transport,
             });
         }
-        if let Some(error) = cause.downcast_ref::<std::io::Error>() {
-            use std::io::ErrorKind;
-            return Some(match error.kind() {
-                ErrorKind::TimedOut => Timeout,
-                ErrorKind::NotConnected | ErrorKind::BrokenPipe | ErrorKind::ConnectionReset => {
-                    Disconnected
-                }
-                ErrorKind::InvalidInput => InvalidArgument,
-                ErrorKind::Unsupported => NotSupported,
+        // KCP 传输错误及其内层 `std::io::Error` 需在显式领域错误之后识别，
+        // 避免认证阶段首包不可达时被调用方兜底误判为 `AuthenticationFailed`。
+        if let Some(error) = cause.chain().find_map(|err| err.downcast_ref::<kcp::Error>()) {
+            return Some(match error {
+                kcp::Error::IoError(io_err) => Self::classify_io_error(io_err),
                 _ => Transport,
             });
+        }
+        if let Some(error) = cause.chain().find_map(|err| err.downcast_ref::<std::io::Error>()) {
+            return Some(Self::classify_io_error(error));
         }
         None
     }
@@ -231,5 +243,57 @@ mod tests {
         );
         assert_eq!(SdkError::from(anyhow::Error::new(ChannelStreamCancelled).context("传输已取消")).code(), SdkErrorCode::Cancelled);
         assert_eq!(SdkError::from(anyhow::Error::new(GattPeerDisconnected).context("对端关闭")).code(), SdkErrorCode::Disconnected);
+    }
+
+    #[test]
+    fn kcp_and_nested_io_errors_classify_without_masking_domain_errors() {
+        #[derive(Debug)]
+        struct NestedIoWrapper(std::io::Error);
+
+        impl std::fmt::Display for NestedIoWrapper {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("底层传输包装错误")
+            }
+        }
+
+        impl std::error::Error for NestedIoWrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        for io_err in [
+            std::io::Error::new(std::io::ErrorKind::HostUnreachable, "host unreachable"),
+            std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "udp refused"),
+            std::io::Error::from_raw_os_error(64),
+        ] {
+            let err = anyhow::Error::new(kcp::Error::IoError(io_err))
+                .context("update Xiaomi KCP state machine");
+            assert_eq!(SdkError::classify(&err), Some(SdkErrorCode::Transport));
+        }
+
+        let kcp_timeout = anyhow::Error::new(kcp::Error::IoError(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "udp timed out",
+        )))
+        .context("update Xiaomi KCP state machine");
+        assert_eq!(SdkError::classify(&kcp_timeout), Some(SdkErrorCode::Timeout));
+
+        let kcp_wire = anyhow::Error::new(kcp::Error::InvalidSegmentSize(0))
+            .context("feed Xiaomi UDP datagram into KCP");
+        assert_eq!(SdkError::classify(&kcp_wire), Some(SdkErrorCode::Transport));
+
+        let nested_io = anyhow::Error::new(NestedIoWrapper(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "nested io failure",
+        )))
+        .context("outer context");
+        assert_eq!(SdkError::classify(&nested_io), Some(SdkErrorCode::Transport));
+
+        let auth_err = anyhow::Error::new(ClientAuthError::EncodeBootstrap).context("认证失败");
+        assert_eq!(
+            SdkError::classify(&auth_err),
+            Some(SdkErrorCode::AuthenticationFailed)
+        );
     }
 }

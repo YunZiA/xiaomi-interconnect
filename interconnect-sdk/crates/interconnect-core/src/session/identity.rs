@@ -1,6 +1,5 @@
 //! 已认证会话使用的本机身份、信任存储及对端显示属性。
 use super::constants::WIFI_LAN1_MEDIUM_TYPE;
-use super::constants::WIFI_LAN_MEDIUM_GROUP;
 use crate::auth::adv_key_store::AdvKeyStore;
 use crate::auth::d2d_store::D2dKeyStore;
 use crate::auth::peer_store::TrustedPeerStore;
@@ -369,13 +368,20 @@ pub(crate) fn current_device_info_state_version() -> u32 {
         .unwrap_or_default().as_secs() % 2700) as u32)
 }
 
+/// 与小米原生 `OfflineAssistantManager::Startup` 对齐的子介质在线码键集合。
+const LOCAL_ONLINE_CODE_MEDIA: [u32; 4] = [
+    crate::wire::ble_constants::netbus_medium::BLE,
+    crate::wire::ble_constants::netbus_medium::WIFI_LAN_ALT1,
+    crate::wire::ble_constants::netbus_medium::ETHERNET,
+    crate::wire::ble_constants::netbus_medium::WLAN_ON_P2P,
+];
+
 pub fn build_local_trusted_device_info(
     host: &dyn HostAdapter,
     snapshot: &HostSnapshot,
     profile: &LinuxDeviceProfile,
     identity: &DeviceIdentity,
     local_adv_key: &[u8; 32],
-    p2p: &crate::transport::p2p::P2pPolicy,
 ) -> anyhow::Result<TrustedDeviceInfoFrame> {
     if identity.uid.is_empty() {
         bail!("Xiaomi account UID is unavailable for trusted-device sync");
@@ -388,12 +394,11 @@ pub fn build_local_trusted_device_info(
         local_device.device_name.chars().take(128).collect()
     };
     let same_account_credential = build_same_account_certificate_credential(identity)?;
-    // 基数从 30000 提到 41000：让手机按“更新的设备信息”刷新缓存里的
-    // medium_types（旧值里有 32，会一直触发 Wi-Fi Direct 询问）。
+    // 使用 51000+ 基数并保持在 u16 范围内，确保每次同步的版本号高于历史缓存值。
     let state_ver = current_device_info_state_version();
     let network = host.local_network_identity();
     let mut online_codes = std::collections::HashMap::new();
-    for medium in p2p.advertised_online_media() {
+    for medium in LOCAL_ONLINE_CODE_MEDIA {
         online_codes.insert(medium, state_ver);
     }
     Ok(TrustedDeviceInfoFrame {
@@ -417,9 +422,9 @@ pub fn build_local_trusted_device_info(
         online_codes,
         build_region: "cn".to_owned(),
         market_name: local_device.model_name.clone(),
-        medium_types: p2p.advertised_medium_types(
-            WIFI_LAN_MEDIUM_GROUP | 32 | 2,
-        ),
+        // `medium_types`（tag 21）代表对端 `DevRepo` 中的当前在线介质集合，而非能力掩码；
+        // 小米原生设备发 `0`，由接收方按真实连接追加（WLAN=128 / BLE=2），避免断网后残留幽灵在线态。
+        medium_types: 0,
         model_name: local_device.model_name.clone(),
         wifi_switch: 1,
         wifi_connect_status: 1,
@@ -500,7 +505,91 @@ pub fn local_network_infos(peer_on_lan: Option<bool>, p2p: &crate::transport::p2
 
 #[cfg(test)]
 mod tests {
-    use super::local_network_infos;
+    use super::{build_local_trusted_device_info, local_network_infos};
+    use crate::{
+        domain::{hardware::HardwareDescriptor, peer::ShortDeviceId},
+        host_api::{
+            HostAdapter, HostSnapshot, LocalCapabilities, LocalDeviceDescriptor,
+            LocalInterfaceInfo, LocalNetworkIdentity,
+        },
+        identity::cert_enrol::local_test_identity::TestAuthority,
+        wire::{
+            ble_constants::netbus_medium,
+            sync_frame::{build_device_info_sync, parse_device_info_exchange, DeviceInfoExchange},
+        },
+    };
+    use std::collections::BTreeSet;
+
+    struct FixtureHost;
+    impl HostAdapter for FixtureHost {
+        fn snapshot(&self) -> HostSnapshot {
+            HostSnapshot {
+                revision: 1,
+                identity_revision: 1,
+                local_device: LocalDeviceDescriptor {
+                    device_id: "CAFEBABE".into(),
+                    device_name: "Demo-PC".into(),
+                    device_type: 4,
+                    local_ble_short_id: ShortDeviceId::from_hex("CAFEBABE").unwrap(),
+                    model_name: "Demo Model".into(),
+                    capabilities: LocalCapabilities {
+                        business_services: Vec::new(),
+                        mdns_extensions: Vec::new(),
+                    },
+                },
+                account: None,
+            }
+        }
+        fn hardware_descriptor(&self) -> HardwareDescriptor {
+            ["fixture", "fixture", "fixture", "fixture"]
+                .map(String::from)
+                .into()
+        }
+        fn local_interfaces(&self) -> Vec<LocalInterfaceInfo> {
+            Vec::new()
+        }
+        fn local_network_identity(&self) -> LocalNetworkIdentity {
+            LocalNetworkIdentity {
+                ip: "192.0.2.10".into(),
+                ssid: "DemoWifi".into(),
+                wifi_mac: "02:00:00:00:00:01".into(),
+                bluetooth_mac: "02:00:00:00:00:02".into(),
+            }
+        }
+    }
+
+    #[test]
+    fn local_trusted_device_info_omits_phantom_online_mediums() {
+        let authority = TestAuthority::new();
+        let (profile, identity) = authority.identity("12345678");
+        let host = FixtureHost;
+        let snapshot = host.snapshot();
+        let info = build_local_trusted_device_info(&host, &snapshot, &profile, &identity, &[0xAB; 32])
+            .expect("build local trusted device info");
+
+        assert_eq!(
+            info.medium_types, 0,
+            "SyncDeviceInfo 的 medium_types 必须恒为 0，避免向对端 DevRepo 注入幽灵在线介质"
+        );
+        let keys: BTreeSet<u32> = info.online_codes.keys().copied().collect();
+        let expected: BTreeSet<u32> = [
+            netbus_medium::BLE,
+            netbus_medium::WIFI_LAN_ALT1,
+            netbus_medium::ETHERNET,
+            netbus_medium::WLAN_ON_P2P,
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(keys, expected);
+        assert!(!info.online_codes.contains_key(&netbus_medium::WIFI_P2P));
+        assert!(!info.online_codes.contains_key(&netbus_medium::WIFI_LAN));
+
+        let wire = build_device_info_sync(info).expect("encode local trusted device info");
+        match parse_device_info_exchange(&wire).expect("decode local trusted device info") {
+            DeviceInfoExchange::Request { device } => assert_eq!(device.medium_types, 0),
+            _ => panic!("expected DeviceInfoExchange::Request"),
+        }
+    }
 
     #[test]
     fn p2p_medium_is_only_advertised_when_supported() {

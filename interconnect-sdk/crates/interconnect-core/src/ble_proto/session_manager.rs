@@ -197,6 +197,41 @@ impl BleSessionManager {
     pub fn is_interactive_pending(&self) -> bool {
         self.is_active() && self.interactive.load(Ordering::Acquire) > 0
     }
+
+    /// 供后台 BLE 中心会话无锁感知交互式抢占的轻量探测句柄。
+    pub(crate) fn interactive_probe(&self) -> InteractiveProbe {
+        InteractiveProbe {
+            interactive: Arc::clone(&self.interactive),
+            stopped: self.stopped.subscribe(),
+            notify: self.interactive_notify.subscribe(),
+        }
+    }
+}
+
+/// 后台 BLE 中心会话用于协作让路的交互抢占探针；无需持有管理器引用即可唤醒退出。
+pub(crate) struct InteractiveProbe {
+    interactive: Arc<AtomicUsize>,
+    stopped: watch::Receiver<bool>,
+    notify: watch::Receiver<u64>,
+}
+
+impl InteractiveProbe {
+    pub(crate) fn is_pending(&self) -> bool {
+        !*self.stopped.borrow() && self.interactive.load(Ordering::Acquire) > 0
+    }
+
+    /// 若当前已有交互任务等待或执行则立即返回，否则挂起直到下一次交互抢占进入。
+    pub(crate) async fn wait(&mut self) {
+        if self.is_pending() {
+            return;
+        }
+        while self.notify.changed().await.is_ok() {
+            if self.is_pending() {
+                return;
+            }
+        }
+        std::future::pending::<()>().await
+    }
 }
 
 #[cfg(test)]

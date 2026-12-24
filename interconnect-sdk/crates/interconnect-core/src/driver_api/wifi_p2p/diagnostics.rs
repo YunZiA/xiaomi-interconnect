@@ -16,6 +16,8 @@ pub enum P2pBackend {
     Nmcli,
     /// Windows：`wlanapi.dll` 的 profile + connect。
     WlanApi,
+    /// macOS：基于 `CoreWLAN` 的临时热点关联与原网络恢复。
+    CoreWlan,
 }
 
 impl P2pBackend {
@@ -24,6 +26,7 @@ impl P2pBackend {
         match self {
             Self::Nmcli => "nmcli",
             Self::WlanApi => "wlanapi",
+            Self::CoreWlan => "corewlan",
         }
     }
 }

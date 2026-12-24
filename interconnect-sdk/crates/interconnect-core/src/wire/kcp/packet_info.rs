@@ -1,9 +1,17 @@
 //! 通过绑定通配地址的 UDP 监听器接收时，保留对端联系的实际本机 IPv4 地址。
+//!
+//! - Linux 通过 `IP_PKTINFO` 辅助数据读取 `in_pktinfo.ipi_spec_dst`；
+//! - macOS 通过 `IP_RECVDSTADDR` 辅助数据读取 `in_addr`。
 
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
+
+#[cfg(target_os = "linux")]
+const IPV4_DSTADDR_OPTION: libc::c_int = libc::IP_PKTINFO;
+#[cfg(target_os = "macos")]
+const IPV4_DSTADDR_OPTION: libc::c_int = libc::IP_RECVDSTADDR;
 
 pub(super) fn enable(socket: &UdpSocket) -> io::Result<()> {
     let enabled: libc::c_int = 1;
@@ -12,7 +20,7 @@ pub(super) fn enable(socket: &UdpSocket) -> io::Result<()> {
         libc::setsockopt(
             socket.as_raw_fd(),
             libc::IPPROTO_IP,
-            libc::IP_PKTINFO,
+            IPV4_DSTADDR_OPTION,
             (&enabled as *const libc::c_int).cast(),
             size_of::<libc::c_int>() as libc::socklen_t,
         )
@@ -43,7 +51,14 @@ pub(super) fn recv(
     message.msg_iov = &mut vector;
     message.msg_iovlen = 1;
     message.msg_control = control.as_mut_ptr().cast();
-    message.msg_controllen = size_of_val(&control);
+    #[cfg(target_os = "linux")]
+    {
+        message.msg_controllen = size_of_val(&control);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        message.msg_controllen = size_of_val(&control) as libc::socklen_t;
+    }
     // 安全性：message 引用的缓冲区可写，且长度与声明一致。
     let length = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut message, 0) };
     if length < 0 {
@@ -59,11 +74,12 @@ pub(super) fn recv(
         ));
     }
     // 安全性：recvmsg 已初始化辅助数据及其长度，CMSG 函数仅遍历该缓冲区。
-    // 读取 in_pktinfo 前核对长度，read_unaligned 不额外假设数据对齐。
+    // 读取辅助结构前核对长度，read_unaligned 不额外假设数据对齐。
     let destination = unsafe {
         let mut header = libc::CMSG_FIRSTHDR(&message);
         let mut destination = None;
         while !header.is_null() {
+            #[cfg(target_os = "linux")]
             if (*header).cmsg_level == libc::IPPROTO_IP
                 && (*header).cmsg_type == libc::IP_PKTINFO
                 && (*header).cmsg_len
@@ -72,6 +88,16 @@ pub(super) fn recv(
                 let info =
                     std::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<libc::in_pktinfo>());
                 destination = Some(Ipv4Addr::from(u32::from_be(info.ipi_spec_dst.s_addr)));
+                break;
+            }
+            #[cfg(target_os = "macos")]
+            if (*header).cmsg_level == libc::IPPROTO_IP
+                && (*header).cmsg_type == libc::IP_RECVDSTADDR
+                && (*header).cmsg_len >= libc::CMSG_LEN(size_of::<libc::in_addr>() as u32)
+            {
+                let addr =
+                    std::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<libc::in_addr>());
+                destination = Some(Ipv4Addr::from(u32::from_be(addr.s_addr)));
                 break;
             }
             header = libc::CMSG_NXTHDR(&message, header);
@@ -91,4 +117,32 @@ pub(super) fn recv(
         u16::from_be(peer.sin_port),
     ));
     Ok((length as usize, peer, destination))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn wildcard_udp_recv_captures_loopback_destination_address() {
+        let receiver = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        enable(&receiver).unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let port = receiver.local_addr().unwrap().port();
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let sender_addr = sender.local_addr().unwrap();
+        let payload = b"kcp-packet-info-probe";
+        sender.send_to(payload, target).unwrap();
+
+        let mut buffer = [0u8; 64];
+        let (length, peer, destination) = recv(&receiver, &mut buffer).unwrap();
+        assert_eq!(&buffer[..length], payload);
+        assert_eq!(peer, sender_addr);
+        assert_eq!(destination, Ipv4Addr::LOCALHOST);
+    }
 }

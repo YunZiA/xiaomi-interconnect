@@ -408,7 +408,7 @@ mod scoped_peer_tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     #[test]
-    fn known_short_id_requires_current_account_mobile_type_and_valid_key() {
+    fn known_short_id_requires_current_account_supported_type_and_valid_key() {
         let did = URL_SAFE_NO_PAD.encode([1, 2, 3, 4, 5, 6, 7, 8]);
         let mut file = AdvKeyStoreFile {
             version: STORE_VERSION,
@@ -430,6 +430,11 @@ mod scoped_peer_tests {
         );
         assert!(find_peer_did_in_file(&file, "01020304", Some("fictional-account-b")).is_none());
         file.remote_keys[0].device_type = 4;
+        assert_eq!(
+            find_peer_did_in_file(&file, "01020304", Some("fictional-account-a")).as_deref(),
+            Some(did.as_str())
+        );
+        file.remote_keys[0].device_type = 3;
         assert!(find_peer_did_in_file(&file, "01020304", Some("fictional-account-a")).is_none());
         file.remote_keys[0].device_type = 1;
         file.remote_keys[0].key_base64 = "invalid-key".to_owned();

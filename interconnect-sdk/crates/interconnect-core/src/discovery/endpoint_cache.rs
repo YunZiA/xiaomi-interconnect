@@ -271,7 +271,9 @@ mod tests {
         let records = serde_json::json!({
             "aabbccdd": {"device_id": "AABBCCDD", "device_type": 2},
             "11223344": {"device_id": "55667788", "device_type": 1},
-            "01020304": {"device_id": "01020304"}
+            "01020304": {"device_id": "01020304"},
+            "05060708": {"device_id": "05060708", "device_type": 4},
+            "090a0b0c": {"device_id": "090A0B0C", "device_type": 3}
         });
         std::fs::write(
             xiaomi.join("ble-wlan-endpoints.json"),
@@ -282,6 +284,8 @@ mod tests {
         assert!(load_account_endpoints(&dir, Some("fixture-account-b")).is_none());
         let map = load_account_endpoints(&dir, Some("fixture-account-a")).unwrap();
         assert_eq!(automatic_cached_type(map.get("AABBCCDD").unwrap()), Some(2));
+        assert_eq!(automatic_cached_type(map.get("05060708").unwrap()), Some(4));
+        assert_eq!(automatic_cached_type(map.get("090A0B0C").unwrap()), None);
         assert!(!map.contains_key("11223344"));
         assert_eq!(automatic_cached_type(map.get("01020304").unwrap()), None);
         std::fs::remove_dir_all(dir).unwrap();

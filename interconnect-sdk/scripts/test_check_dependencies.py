@@ -49,3 +49,15 @@ class DependencyAuditTests(unittest.TestCase):
         core = {"rand": {"1.0.0": set()}}
         standalone = {"rand": {"1.1.0": set()}}
         audit.audit_public_types(app, core, standalone)
+
+    def test_core_forbids_macos_driver_and_objc2_dependencies(self):
+        for forbidden in (
+            "interconnect-driver-macos",
+            "objc2",
+            "objc2-app-kit",
+            "objc2-user-notifications",
+            "cocoa",
+        ):
+            with patch.object(audit, "cargo_tree", return_value={forbidden: {"0.1.0": set()}}):
+                with self.assertRaisesRegex(RuntimeError, forbidden):
+                    audit.audit_core("aarch64-apple-darwin")

@@ -194,6 +194,37 @@ mod tests {
         assert_eq!(metadata.business_services[0].flag, 7);
         assert!(metadata.business_services[0].service_data.is_empty());
         assert!(metadata.business_services[0].customized_app_name.is_empty());
+        assert!(!metadata.mirror_support_screen_from);
+
+        let cast_frame = TrustedDeviceInfoFrame {
+            device_id_short: "01020304".into(),
+            device_type: 1,
+            business_services: vec![crate::wire::sync_frame::BusinessServiceInfoFrame {
+                service_name: "cast".into(),
+                package_name: "com.xiaomi.mirror".into(),
+                flag: 0,
+                service_data: vec![0x00, 0x00, 0x00, 0x40],
+                customized_app_name: String::new(),
+            }],
+            ..Default::default()
+        };
+        let cast_metadata = PeerMetadata::from_device_info(1, &cast_frame);
+        assert!(cast_metadata.mirror_support_screen_from);
+        assert!(cast_metadata.business_services[0].service_data.is_empty());
+
+        let other_frame = TrustedDeviceInfoFrame {
+            device_id_short: "01020304".into(),
+            device_type: 1,
+            business_services: vec![crate::wire::sync_frame::BusinessServiceInfoFrame {
+                service_name: "other".into(),
+                package_name: "com.xiaomi.mirror".into(),
+                flag: 0,
+                service_data: vec![0x00, 0x00, 0x00, 0x40],
+                customized_app_name: String::new(),
+            }],
+            ..Default::default()
+        };
+        assert!(!PeerMetadata::from_device_info(1, &other_frame).mirror_support_screen_from);
     }
 
     #[test]

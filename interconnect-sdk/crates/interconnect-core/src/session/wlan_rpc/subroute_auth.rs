@@ -180,6 +180,19 @@ pub(super) fn latest_outbound_d2d(
     Ok((auth.key_indices().1, auth.keys().clone()))
 }
 
+/// 入站子路由 `SyncInfo` 密钥解析结果：支持单阶段内嵌加密 `Request` 与两阶段后续加密 `Request`。
+pub(super) enum InboundSyncResolution {
+    EmbeddedRequest {
+        local_key_index: u32,
+        keys: DirectionalD2dKeys,
+        clear: Vec<u8>,
+    },
+    AwaitingRequest {
+        local_key_index: u32,
+        keys: DirectionalD2dKeys,
+    },
+}
+
 fn try_decrypt_inbound(
     keys: &DirectionalD2dKeys,
     peer: &VerifiedXiaomiPeer,
@@ -193,15 +206,25 @@ fn try_decrypt_inbound(
     Ok(clear)
 }
 
+fn try_verify_inbound_cred(
+    keys: &DirectionalD2dKeys,
+    peer: &VerifiedXiaomiPeer,
+    sync: &LogiConnSyncInfoFrame,
+) -> Result<()> {
+    let cred = keys.open_inbound(&sync.encrypted_cred)?;
+    validate_peer_credential(&cred, peer, false)
+}
+
 /// 优先用物理会话当前密钥解密入站子路由请求；若因对端已轮换 D2D 密钥而失败，
 /// 仅在同证书 DID 的已持久化 D2D 候选中尝试解密，绝不跨设备匹配其他对端密钥。
+/// 当对端采用两阶段子路由握手（`field8_unknown` 为空）时，校验账号与可选凭据后返回 `AwaitingRequest`。
 pub(super) fn resolve_inbound_sync(
     auth: &AuthenticatedWlan,
     account_uid: &str,
     sync: &LogiConnSyncInfoFrame,
     auth_ctx: Option<&SubrouteAuthContext>,
     stop: &StopToken,
-) -> Result<(u32, DirectionalD2dKeys, Vec<u8>)> {
+) -> Result<InboundSyncResolution> {
     ensure!(sync.device_key != 0, "逻辑 SyncInfo 缺少非零密钥选择器");
     ensure!(
         sync.uid_feature
@@ -209,8 +232,59 @@ pub(super) fn resolve_inbound_sync(
             .is_some_and(|uid| uid.matches_account_uid(account_uid)),
         "逻辑 SyncInfo 账号不匹配"
     );
+    if sync.field8_unknown.is_empty() {
+        if sync.encrypted_cred.is_empty() {
+            return Ok(InboundSyncResolution::AwaitingRequest {
+                local_key_index: auth.key_indices().0,
+                keys: auth.keys().clone(),
+            });
+        }
+        match try_verify_inbound_cred(auth.keys(), auth.peer(), sync) {
+            Ok(()) => {
+                return Ok(InboundSyncResolution::AwaitingRequest {
+                    local_key_index: auth.key_indices().0,
+                    keys: auth.keys().clone(),
+                });
+            }
+            Err(primary_err) => {
+                let Some(ctx) = auth_ctx else {
+                    return Err(primary_err);
+                };
+                let stores = IdentityStores::load_for_generation(
+                    ctx.paths.clone(),
+                    &ctx.identity,
+                    stop.clone(),
+                )?;
+                ensure!(
+                    stores.contains_verified_peer(auth.peer()),
+                    "已认证 WLAN 对端的可信凭据已失效"
+                );
+                for stored in stores
+                    .d2d_keys
+                    .inbound_authentication_candidates(sync.device_key, &stores.trusted_peers)
+                {
+                    if stored.peer_did() != auth.peer().subject.did
+                        || stored.local_key_index() == 0
+                    {
+                        continue;
+                    }
+                    if try_verify_inbound_cred(stored.keys(), auth.peer(), sync).is_ok() {
+                        return Ok(InboundSyncResolution::AwaitingRequest {
+                            local_key_index: stored.local_key_index(),
+                            keys: stored.into_keys(),
+                        });
+                    }
+                }
+                return Err(primary_err);
+            }
+        }
+    }
     match try_decrypt_inbound(auth.keys(), auth.peer(), sync) {
-        Ok(clear) => Ok((auth.key_indices().0, auth.keys().clone(), clear)),
+        Ok(clear) => Ok(InboundSyncResolution::EmbeddedRequest {
+            local_key_index: auth.key_indices().0,
+            keys: auth.keys().clone(),
+            clear,
+        }),
         Err(primary_err) => {
             let Some(ctx) = auth_ctx else {
                 return Err(primary_err);
@@ -229,7 +303,11 @@ pub(super) fn resolve_inbound_sync(
                     continue;
                 }
                 if let Ok(clear) = try_decrypt_inbound(stored.keys(), auth.peer(), sync) {
-                    return Ok((stored.local_key_index(), stored.into_keys(), clear));
+                    return Ok(InboundSyncResolution::EmbeddedRequest {
+                        local_key_index: stored.local_key_index(),
+                        keys: stored.into_keys(),
+                        clear,
+                    });
                 }
             }
             Err(primary_err)

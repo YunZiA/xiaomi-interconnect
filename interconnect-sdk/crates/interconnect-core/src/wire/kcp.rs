@@ -18,9 +18,14 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod packet_info;
+mod bulk_control;
 mod channel_ports;
+use bulk_control::{
+    BulkStreamController, BULK_STREAM_FAST_RESEND, BULK_STREAM_MIN_RTO_MS,
+};
+pub use bulk_control::{XiaomiKcpBulkStats, XIAOMI_KCP_STREAM_HIGH_WATERMARK};
 use channel_ports::ChannelPortLease;
 
 /// 小米原生 SDK 传入 `ikcp_create` 的固定 KCP 会话 ID。
@@ -53,27 +58,7 @@ const MAX_DATAGRAMS_PER_POLL: usize = 2_048;
 /// 极易触发 `WouldBlock` 退避或内核丢包（叠加 `min_rto_ms = 190` 造成长停顿）。
 /// 若宿主受 `rmem_max`/`wmem_max` 等内核上限约束，设置会自动降级而不会使绑定失败。
 const UDP_SOCKET_BUFFER_SIZE: usize = 4 * 1024 * 1024;
-/// 流式大块传输的初始安全水位与单次突发门控基线（分段数）。
-///
-/// 单个 `ChannelImplBase::ContinueSend` 业务分块（`64_592` B 载荷 + TLV/GCM 封装）切分为
-/// 48 个 KCP PUSH 分段（约 66 KiB）。Android 默认 `net.core.rmem_default = 212_992` B 且内核按
-/// `skb->truesize`（每包约 2.3–2.8 KiB）记账，单个 UDP 套接字未读队列仅能容纳约 75–90 个数据报
-/// （对应小米原生 SDK 设置 `initial cwnd = 32` 的原因）。初始水位固定为 `24`（首轮在途峰值 `24 + 48 = 72` 段），
-/// 随后由 `BulkStreamController` 依据实测最小 RTT 与交付速率（BDP）按对端 ACK 节拍自适应扩窗。
-pub const XIAOMI_KCP_STREAM_HIGH_WATERMARK: usize = 24;
-/// 大块文件流自适应窗口的最大在途分段上限（约 880 KiB，6 ms RTT 下可支撑 140+ MB/s 吞吐，远低于 4096 协议窗口）。
-const MAX_BULK_STREAM_WATERMARK: usize = 640;
-/// 单个 `ChannelImplBase` 加密文件分块对应的标准 KCP 分段数（`65_244` B 分片 / `1376` MSS = `48` 段）。
-const BULK_CHUNK_SEGMENTS: usize = 48;
-/// 初始及空闲恢复后的发送令牌基线（`72 < 96`，确保无新 ACK 到达时单次最多只发出 1 个 48 段分块，同时允许首半批 ACK 立即触发下一块流水线）。
-const INITIAL_BULK_SEND_BUDGET: usize = 72;
-/// ACK 节拍令牌桶硬上限（严格小于 `2 * 48 = 96` 且小于 Android 85 包接收缓冲上限，从数学上杜绝无间隔双块微突发）。
-const MAX_BULK_SEND_BUDGET: usize = 84;
-/// 大块文件流模式下的本地快速重传跨越次数阈值（不改变线协议报文头）。
-const BULK_STREAM_FAST_RESEND: i32 = 2;
-/// 大块文件流模式下的本地最小重传超时（毫秒），加快无线空口偶发尾包丢失的恢复。
-const BULK_STREAM_MIN_RTO_MS: u32 = 30;
-/// KCP 突发刷新时，非阻塞 UDP 套接字可能短暂返回 `EAGAIN`/`WouldBlock`。
+/// KCP 突发刷新时，非阻塞 UDP 套接字可能短暂返回 `EAGAIN`/`WouldBlock` 或 `ENOBUFS`（macOS XNU / Windows `WSAENOBUFS`）。
 /// 若直接把该错误返回给 KCP 并不安全：crate 内部已推进刷新状态，随后会撕毁小米通道。
 /// 因此在有界时间窗口内对同一原子数据报重试发送。
 const UDP_SEND_RETRY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -213,6 +198,24 @@ impl Write for ConnectedUdpOutput {
     }
 }
 
+/// 判断 UDP 发送错误是否属于内核发送缓冲短暂饱和，可通过有界退避重试恢复。
+fn is_transient_udp_send_error(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ENOBUFS) {
+        // macOS / BSD 在高速非阻塞 UDP 突发时返回 ENOBUFS（55）而非 WouldBlock。
+        return true;
+    }
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(10055) {
+        // Windows Winsock WSAENOBUFS（10055）：套接字发送缓冲短暂耗尽。
+        return true;
+    }
+    false
+}
+
 fn retry_nonblocking_udp_send<F>(mut send: F) -> io::Result<usize>
 where
     F: FnMut() -> io::Result<usize>,
@@ -222,11 +225,11 @@ where
         match send() {
             Ok(sent) => return Ok(sent),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            Err(error) if is_transient_udp_send_error(&error) => {
                 let now = Instant::now();
                 if now >= deadline {
                     return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
+                        error.kind(),
                         format!(
                             "connected UDP socket remained unavailable for {:?}: {error}",
                             UDP_SEND_RETRY_TIMEOUT
@@ -265,184 +268,15 @@ fn record_kcp_commands(mut datagram: &[u8], counters: &UdpTransportCounters) {
     }
 }
 
-/// 大块文件流的本地 BDP 自适应窗口与 ACK 节拍微突发控制器（不改变任何线协议报文）。
-///
-/// 设计目标：在 100% 保持小米 `miShareBasic` / `ChannelImplBase` 线协议与握手不变的前提下，
-/// 同时解决「固定大窗口冲爆手机 `sk_rcvbuf`」与「固定小窗口在高带宽链路上跑不满 BDP」两个矛盾：
-/// 1. 初始水位固定为 [`XIAOMI_KCP_STREAM_HIGH_WATERMARK`]（24 段），首轮突发不超过 `72` 段；
-/// 2. `send_budget` 令牌桶按对端 ACK 数量以最高 `2x` 慢启动速率补充，空闲时重置为单块（48 段），
-///    即使本地磁盘或线程短暂暂停后恢复，也绝不一次性背靠背倾泻大批量分块；
-/// 3. 按实测无重传最小 RTT（`min_rtt_us`）与双桶滑动窗口交付速率计算 `BDP`，慢速链路自动收敛在低水位避免排队溢出，
-///    高速 5 GHz Wi-Fi 6 / 千兆链路自动平滑扩窗至 [`MAX_BULK_STREAM_WATERMARK`] 跑满物理带宽；
-/// 4. 一旦检测到重传或显著排队时延膨胀，按 AIMD 立即收敛水位。
-#[derive(Debug, Clone)]
-struct BulkStreamController {
-    watermark: usize,
-    send_budget: usize,
-    baseline_sent_push: u64,
-    total_queued_segments: u64,
-    last_acked_segments: u64,
-    last_retransmitted_segments: u64,
-    /// 当前在途单段 RTT 探针：`(发包时刻 us, 目标累计确认段序号, 发包时累计重传数)`。
-    rtt_probe: Option<(u64, u64, u64)>,
-    min_rtt_us: u64,
-    srtt_us: u64,
-    /// 双桶滑动交付速率锚点：`(采样时刻 us, 累计确认段数)`，按 RTT 周期滚动以维持 `[1, 2)` RTT 连续观测跨度。
-    prev_rate_sample: Option<(u64, u64)>,
-    curr_rate_sample: Option<(u64, u64)>,
-    /// 最近一次发生丢包减半的时刻（微秒），用于在单个 RTT 内合并同一波重传的减半操作。
-    last_loss_backoff_us: Option<u64>,
-}
-
-impl BulkStreamController {
-    fn new(baseline_sent_push: u64, initial_pending: usize) -> Self {
-        Self {
-            watermark: XIAOMI_KCP_STREAM_HIGH_WATERMARK,
-            send_budget: INITIAL_BULK_SEND_BUDGET.saturating_sub(initial_pending),
-            baseline_sent_push,
-            total_queued_segments: initial_pending as u64,
-            last_acked_segments: 0,
-            last_retransmitted_segments: 0,
-            rtt_probe: None,
-            min_rtt_us: u64::MAX,
-            srtt_us: 0,
-            prev_rate_sample: None,
-            curr_rate_sample: None,
-            last_loss_backoff_us: None,
-        }
-    }
-
-    fn retransmitted_segments(&self, current_sent_push: u64) -> u64 {
-        current_sent_push
-            .saturating_sub(self.baseline_sent_push)
-            .saturating_sub(self.total_queued_segments)
-    }
-
-    fn can_send(&self, current_pending: usize) -> bool {
-        current_pending <= self.watermark
-            && (current_pending <= XIAOMI_KCP_STREAM_HIGH_WATERMARK
-                || self.send_budget >= BULK_CHUNK_SEGMENTS)
-    }
-
-    fn on_segments_queued(
-        &mut self,
-        now_us: u64,
-        added_segments: usize,
-        new_pending: usize,
-        current_sent_push: u64,
-    ) {
-        if added_segments == 0 {
-            return;
-        }
-        let queued_before = self.total_queued_segments;
-        self.total_queued_segments = self.total_queued_segments.saturating_add(added_segments as u64);
-        self.send_budget = self.send_budget.saturating_sub(added_segments);
-        if self.curr_rate_sample.is_none() {
-            let total_acked = self.total_queued_segments.saturating_sub(new_pending as u64);
-            self.prev_rate_sample = Some((now_us, total_acked));
-            self.curr_rate_sample = Some((now_us, total_acked));
-        }
-        if self.rtt_probe.is_none() {
-            let rtx_now = self.retransmitted_segments(current_sent_push);
-            // 采样本批首段的确认耗时，既能在空载首包测得真实传播 RTT，又能在满载时感知常驻排队时延。
-            self.rtt_probe = Some((now_us, queued_before + 1, rtx_now));
-        }
-    }
-
-    fn on_poll(&mut self, now_us: u64, current_pending: usize, current_sent_push: u64) {
-        let total_acked = self
-            .total_queued_segments
-            .saturating_sub(current_pending as u64);
-        let acked_delta = total_acked.saturating_sub(self.last_acked_segments);
-        self.last_acked_segments = total_acked;
-
-        if acked_delta > 0 {
-            self.send_budget = self
-                .send_budget
-                .saturating_add((acked_delta as usize).saturating_mul(2))
-                .min(MAX_BULK_SEND_BUDGET);
-        }
-        if current_pending == 0 && acked_delta == 0 {
-            self.send_budget = self.send_budget.min(INITIAL_BULK_SEND_BUDGET);
-        }
-
-        let total_rtx = self.retransmitted_segments(current_sent_push);
-        if let Some((sent_us, target_seq, rtx_at_send)) = self.rtt_probe {
-            if total_acked >= target_seq {
-                self.rtt_probe = None;
-                if total_rtx == rtx_at_send {
-                    let rtt_us = now_us.saturating_sub(sent_us).max(200);
-                    self.min_rtt_us = self.min_rtt_us.min(rtt_us);
-                    self.srtt_us = if self.srtt_us == 0 {
-                        rtt_us
-                    } else {
-                        (self.srtt_us * 3 + rtt_us) / 4
-                    };
-                }
-            }
-        }
-
-        if total_rtx > self.last_retransmitted_segments {
-            self.last_retransmitted_segments = total_rtx;
-            let cooldown_us = if self.srtt_us > 0 {
-                self.srtt_us
-            } else {
-                10_000
-            };
-            if self
-                .last_loss_backoff_us
-                .is_none_or(|last| now_us.saturating_sub(last) >= cooldown_us)
-            {
-                self.last_loss_backoff_us = Some(now_us);
-                self.watermark = (current_pending.min(self.watermark) / 2)
-                    .clamp(XIAOMI_KCP_STREAM_HIGH_WATERMARK, MAX_BULK_STREAM_WATERMARK);
-                self.send_budget = self.send_budget.min(BULK_CHUNK_SEGMENTS);
-            }
-        }
-
-        if self.min_rtt_us < u64::MAX {
-            let base_rtt_us = self.min_rtt_us.clamp(1_000, 50_000);
-            let mut rotated = false;
-            if let Some((curr_us, curr_acked)) = self.curr_rate_sample {
-                if now_us.saturating_sub(curr_us) >= base_rtt_us {
-                    self.prev_rate_sample = Some((curr_us, curr_acked));
-                    self.curr_rate_sample = Some((now_us, total_acked));
-                    rotated = true;
-                }
-            }
-
-            if let Some((ref_us, ref_acked)) = self.prev_rate_sample {
-                let elapsed_us = now_us.saturating_sub(ref_us);
-                if elapsed_us >= base_rtt_us && (acked_delta > 0 || rotated) && total_acked > ref_acked {
-                    let delivered = total_acked - ref_acked;
-                    let bdp = ((delivered as u128 * self.min_rtt_us as u128)
-                        / (elapsed_us as u128)) as usize;
-                    let queue_inflated = self.srtt_us > 0
-                        && self.srtt_us > (self.min_rtt_us * 7 / 4) + 2_000;
-                    let target = if queue_inflated {
-                        (bdp * 5 / 4)
-                            .clamp(XIAOMI_KCP_STREAM_HIGH_WATERMARK, MAX_BULK_STREAM_WATERMARK)
-                    } else if self.last_loss_backoff_us.is_none() {
-                        (bdp * 2).clamp(XIAOMI_KCP_STREAM_HIGH_WATERMARK, MAX_BULK_STREAM_WATERMARK)
-                    } else {
-                        (bdp * 3 / 2 + 8)
-                            .clamp(XIAOMI_KCP_STREAM_HIGH_WATERMARK, MAX_BULK_STREAM_WATERMARK)
-                    };
-                    if target > self.watermark {
-                        self.watermark = (self.watermark + 96).min(target);
-                    } else if rotated && queue_inflated && target < self.watermark {
-                        self.watermark = ((self.watermark * 3 + target) / 4)
-                            .max(XIAOMI_KCP_STREAM_HIGH_WATERMARK);
-                    }
-                }
-            }
-        }
-
-        if current_pending == 0 && acked_delta == 0 {
-            self.prev_rate_sample = None;
-            self.curr_rate_sample = None;
-        }
-    }
+/// KCP 发送等待的唤醒原因，用于在发送或排空期间即时响应对端发来的取消/错误控制帧。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KcpSendWaitOutcome {
+    /// 发送队列或流控槽位已满足条件，可继续发送。
+    Ready,
+    /// 收到了对端入站 KCP 消息，调用方应先消费并裁决控制帧。
+    InboundPending,
+    /// 调用方取消或通道准入已关闭。
+    Cancelled,
 }
 
 /// 已连接 UDP 套接字之上的同步 KCP 状态机。
@@ -466,13 +300,13 @@ pub struct XiaomiKcpSession {
 
 /// 接收手机主动发起的 Xiaomi KCP 会话。
 ///
-/// 每个对端使用独立的已连接套接字，端口与监听器相同；Linux 的 IPv4 通配监听器
+/// 每个对端使用独立的已连接套接字，端口与监听器相同；Linux / macOS 的 IPv4 通配监听器
 /// 还会保留对端联系的本机地址，使多网卡主机的回复与通告端点一致。
 /// 独立套接字用于隔离不同对端的 KCP 状态机。
 pub struct XiaomiKcpListener {
     socket: UdpSocket,
     datagram_buffer: Vec<u8>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     capture_ipv4_destination: bool,
     channel_port_lease: Option<Arc<ChannelPortLease>>,
 }
@@ -485,9 +319,9 @@ impl XiaomiKcpListener {
 
     fn bind_with_reuse_timing(bind_addr: SocketAddr, exclusive_initial: bool) -> anyhow::Result<Self> {
         let socket = bind_reusable_udp_with_initial_exclusivity(bind_addr, exclusive_initial)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let capture_ipv4_destination = bind_addr.is_ipv4() && bind_addr.ip().is_unspecified();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if capture_ipv4_destination {
             packet_info::enable(&socket)
                 .context("enable inbound Xiaomi KCP destination-address capture")?;
@@ -498,7 +332,7 @@ impl XiaomiKcpListener {
         Ok(Self {
             socket,
             datagram_buffer: vec![0; UDP_DATAGRAM_BUFFER_LEN],
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             capture_ipv4_destination,
             channel_port_lease: None,
         })
@@ -601,7 +435,7 @@ impl XiaomiKcpListener {
     }
 
     fn recv_datagram(&mut self) -> io::Result<(usize, SocketAddr, Option<IpAddr>)> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self.capture_ipv4_destination {
             return packet_info::recv(&self.socket, &mut self.datagram_buffer)
                 .map(|(length, peer, destination)| (length, peer, Some(IpAddr::V4(destination))));
@@ -625,15 +459,29 @@ fn configure_udp_socket_buffers(socket: &socket2::Socket) {
 }
 
 /// 等待非阻塞 UDP 套接字可读或超时到期，入站数据/ACK 到达时立即唤醒调用线程。
+///
+/// 对小于 1 ms 的微突发平滑等待先执行非阻塞 `poll(0)` 检查可读事件，未就绪时再精确休眠，
+/// 既避免 `poll(0)` 空转消耗 CPU，也避免亚毫秒等待被毫秒粒度向上截断。
 #[cfg(unix)]
 fn wait_udp_readable(socket: &UdpSocket, timeout: Duration) {
     use std::os::fd::AsRawFd;
-    let timeout_ms = timeout.as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
+    if timeout.is_zero() {
+        return;
+    }
     let mut pfd = libc::pollfd {
         fd: socket.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
+    if timeout < Duration::from_millis(1) {
+        // SAFETY: `pfd` 为栈上有效的单个 `pollfd`，`socket` 在本次调用期间保持借用有效。
+        let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ready <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+            thread::sleep(timeout);
+        }
+        return;
+    }
+    let timeout_ms = timeout.as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
     // SAFETY: `pfd` 为栈上有效的单个 `pollfd`，`socket` 在本次调用期间保持借用有效。
     unsafe {
         let _ = libc::poll(&mut pfd, 1, timeout_ms);
@@ -647,12 +495,23 @@ fn wait_udp_readable(socket: &UdpSocket, timeout: Duration) {
     use windows_sys::Win32::Networking::WinSock::{
         WSAPoll, POLLIN, WSAPOLLFD,
     };
-    let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    if timeout.is_zero() {
+        return;
+    }
     let mut pfd = WSAPOLLFD {
         fd: socket.as_raw_socket() as usize,
         events: POLLIN,
         revents: 0,
     };
+    if timeout < Duration::from_millis(1) {
+        // SAFETY: `pfd` 为栈上有效的单个 `WSAPOLLFD` 结构体，`socket` 在本次调用期间保持借用有效。
+        let ready = unsafe { WSAPoll(&mut pfd, 1, 0) };
+        if ready <= 0 || (pfd.revents & POLLIN) == 0 {
+            thread::sleep(timeout);
+        }
+        return;
+    }
+    let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
     // SAFETY: `pfd` 为栈上有效的单个 `WSAPOLLFD` 结构体，`socket` 在本次调用期间保持借用有效。
     unsafe {
         let _ = WSAPoll(&mut pfd, 1, timeout_ms);
@@ -664,7 +523,8 @@ fn wait_udp_readable(_socket: &UdpSocket, timeout: Duration) {
     thread::sleep(timeout);
 }
 
-/// 绑定启用 `SO_REUSEADDR` 的 UDP 套接字，使监听器与逐会话套接字可共享监听端口。
+/// 绑定启用 `SO_REUSEADDR`（macOS / BSD 同步启用 `SO_REUSEPORT`）的 UDP 套接字，
+/// 使监听器与逐会话套接字可共享同一监听端口。
 fn bind_reusable_udp(bind_addr: SocketAddr) -> anyhow::Result<UdpSocket> {
     bind_reusable_udp_with_initial_exclusivity(bind_addr, false)
 }
@@ -679,6 +539,18 @@ fn bind_reusable_udp_with_initial_exclusivity(bind_addr: SocketAddr, exclusive_i
     if !exclusive_initial {
         socket.set_reuse_address(true)
             .context("enable Xiaomi KCP UDP socket address reuse")?;
+        // macOS / BSD 仅靠 SO_REUSEADDR 不允许两个 UDP 套接字绑定到同一具体 IP:Port，
+        // 必须在 bind() 前同时开启 SO_REUSEPORT，避免逐会话套接字绑定报 EADDRINUSE。
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "ios"
+        ))]
+        socket
+            .set_reuse_port(true)
+            .context("enable Xiaomi KCP UDP socket port reuse")?;
     }
     configure_udp_socket_buffers(&socket);
     socket
@@ -687,6 +559,16 @@ fn bind_reusable_udp_with_initial_exclusivity(bind_addr: SocketAddr, exclusive_i
     if exclusive_initial {
         socket.set_reuse_address(true)
             .context("enable Xiaomi KCP accepted-session address reuse")?;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "ios"
+        ))]
+        socket
+            .set_reuse_port(true)
+            .context("enable Xiaomi KCP accepted-session port reuse")?;
     }
     Ok(UdpSocket::from(socket))
 }
@@ -781,11 +663,11 @@ impl XiaomiKcpSession {
             .context("read peer Xiaomi KCP UDP address")
     }
 
-    /// 在控制面握手与文件接收确认全部完成后，启用大块文件流自适应窗口与快速重传调度。
+    /// 在控制面握手与文件接收确认全部完成后，启用大块文件流自适应窗口与微突发平滑调度。
     ///
     /// KCP 线协议头（`conv`、`mtu`、`wnd` 等）与上层业务封包保持 100% 不变；仅在发送端本地启用
-    /// `fast_resend = 2`、`min_rto_ms = 30` 及 `BulkStreamController`，按对端 ACK 节拍与实测 BDP
-    /// 平滑扩展在途窗口，在防止手机 `sk_rcvbuf` 溢出的前提下尽量跑满物理链路。
+    /// `fast_resend = 5`、`min_rto_ms = 60` 及 `BulkStreamController`，按 KCP ACK 实测 RTT、
+    /// 对端批处理间隔与交付速率平滑扩窗，在防止手机 `sk_rcvbuf` 溢出的前提下跑满物理链路。
     pub fn enable_bulk_stream_mode(&mut self) {
         self.kcp.set_nodelay(
             true,
@@ -847,6 +729,7 @@ impl XiaomiKcpSession {
     /// 非阻塞读取当前就绪的 UDP 数据报（最多 `MAX_DATAGRAMS_PER_POLL` 个）并喂入 KCP 状态机。
     fn ingest_socket_datagrams(&mut self) -> anyhow::Result<bool> {
         let mut received_any = false;
+        let now_ms = self.now_ms();
         for _ in 0..MAX_DATAGRAMS_PER_POLL {
             match self.socket.recv(&mut self.datagram_buffer) {
                 Ok(length) => {
@@ -855,6 +738,9 @@ impl XiaomiKcpSession {
                     self.received_udp_bytes = self.received_udp_bytes.saturating_add(length as u64);
                     let datagram = &self.datagram_buffer[..length];
                     validate_kcp_datagram(datagram)?;
+                    if let Some(ctrl) = &mut self.bulk_controller {
+                        ctrl.observe_kcp_datagram(now_ms, datagram);
+                    }
                     self.kcp
                         .input(datagram)
                         .context("feed Xiaomi UDP datagram into KCP")?;
@@ -912,11 +798,17 @@ impl XiaomiKcpSession {
         self.kcp.wait_snd()
     }
 
+    /// 返回当前本地入站消息缓存中是否存在尚未消费的完整 KCP 消息。
+    pub fn has_pending_messages(&self) -> bool {
+        !self.pending_messages.is_empty()
+    }
+
     /// 持续驱动 KCP 状态机，直到挂起发送分段数回落至 `max_pending_segments` 以下。
     ///
     /// 大块流式发送时传入 [`XIAOMI_KCP_STREAM_HIGH_WATERMARK`] 可维持滑动窗口流水线而无需逐块停等；
     /// 传入 `0` 则等待全部发送分段被对端确认。等待期间收到的完整业务消息会暂存至
     /// `pending_messages`，供后续 [`Self::receive_message`] 按序读取。
+    /// `timeout` 按无 ACK 推进的空闲超时计算：只要对端持续确认待发分段，计时会自动顺延。
     pub fn wait_send_below(
         &mut self,
         max_pending_segments: usize,
@@ -925,27 +817,63 @@ impl XiaomiKcpSession {
         self.wait_send_below_while(max_pending_segments, timeout, || true).map(|_| ())
     }
 
-    /// 流发送方可撤销尚未完成的 ACK 等待，false 表示调用方取消。
+    /// 流发送方可撤销尚未完成的 ACK 等待，`false` 表示调用方取消。
+    /// 只要待发分段数严格下降（收到真实 ACK 推进），空闲超时窗口即顺延。
     pub fn wait_send_below_while(
         &mut self,
         max_pending_segments: usize,
         timeout: Duration,
-        mut alive: impl FnMut() -> bool,
+        alive: impl FnMut() -> bool,
     ) -> anyhow::Result<bool> {
-        let deadline = Instant::now() + timeout;
+        match self.wait_send_below_inner(max_pending_segments, timeout, false, alive)? {
+            KcpSendWaitOutcome::Ready => Ok(true),
+            KcpSendWaitOutcome::Cancelled => Ok(false),
+            KcpSendWaitOutcome::InboundPending => unreachable!("wake_on_inbound is false"),
+        }
+    }
+
+    /// 与 [`Self::wait_send_below_while`] 相同，但在收到对端入站 KCP 消息时立即返回
+    /// [`KcpSendWaitOutcome::InboundPending`]，使上层能在排空期间及时处理取消/错误帧。
+    pub fn wait_send_below_or_inbound_while(
+        &mut self,
+        max_pending_segments: usize,
+        timeout: Duration,
+        alive: impl FnMut() -> bool,
+    ) -> anyhow::Result<KcpSendWaitOutcome> {
+        self.wait_send_below_inner(max_pending_segments, timeout, true, alive)
+    }
+
+    fn wait_send_below_inner(
+        &mut self,
+        max_pending_segments: usize,
+        timeout: Duration,
+        wake_on_inbound: bool,
+        mut alive: impl FnMut() -> bool,
+    ) -> anyhow::Result<KcpSendWaitOutcome> {
+        let mut deadline = Instant::now() + timeout;
+        let mut min_pending_seen = self.pending_send_segments();
         loop {
-            if !alive() { return Ok(false); }
+            if !alive() {
+                return Ok(KcpSendWaitOutcome::Cancelled);
+            }
             let received = self.poll_messages()?;
             self.pending_messages.extend(received);
-            if self.pending_send_segments() <= max_pending_segments {
-                return Ok(true);
+            let pending = self.pending_send_segments();
+            if pending < min_pending_seen {
+                min_pending_seen = pending;
+                deadline = Instant::now() + timeout;
+            }
+            if wake_on_inbound && !self.pending_messages.is_empty() {
+                return Ok(KcpSendWaitOutcome::InboundPending);
+            }
+            if pending <= max_pending_segments {
+                return Ok(KcpSendWaitOutcome::Ready);
             }
 
             let now = Instant::now();
             if now >= deadline {
                 bail!(
-                    "timed out waiting for Xiaomi KCP send queue <= {max_pending_segments} after {timeout:?} ({} segments remain)",
-                    self.pending_send_segments()
+                    "timed out waiting for Xiaomi KCP send queue <= {max_pending_segments} after {timeout:?} without ACK progress ({pending} segments remain)"
                 );
             }
             let wait = self.next_poll_wait(deadline - now);
@@ -963,25 +891,57 @@ impl XiaomiKcpSession {
     pub fn wait_for_bulk_send_slot_while(
         &mut self,
         timeout: Duration,
-        mut alive: impl FnMut() -> bool,
+        alive: impl FnMut() -> bool,
     ) -> anyhow::Result<bool> {
-        let deadline = Instant::now() + timeout;
+        match self.wait_for_bulk_send_slot_inner(timeout, false, alive)? {
+            KcpSendWaitOutcome::Ready => Ok(true),
+            KcpSendWaitOutcome::Cancelled => Ok(false),
+            KcpSendWaitOutcome::InboundPending => unreachable!("wake_on_inbound is false"),
+        }
+    }
+
+    /// 等待大块发送槽位，同时在收到对端入站消息时立即唤醒上层消费（如手机取消/报错帧）。
+    pub fn wait_for_bulk_send_slot_or_inbound_while(
+        &mut self,
+        timeout: Duration,
+        alive: impl FnMut() -> bool,
+    ) -> anyhow::Result<KcpSendWaitOutcome> {
+        self.wait_for_bulk_send_slot_inner(timeout, true, alive)
+    }
+
+    fn wait_for_bulk_send_slot_inner(
+        &mut self,
+        timeout: Duration,
+        wake_on_inbound: bool,
+        mut alive: impl FnMut() -> bool,
+    ) -> anyhow::Result<KcpSendWaitOutcome> {
+        let mut deadline = Instant::now() + timeout;
+        let mut min_pending_seen = self.pending_send_segments();
         loop {
-            if !alive() { return Ok(false); }
+            if !alive() {
+                return Ok(KcpSendWaitOutcome::Cancelled);
+            }
             let received = self.poll_messages()?;
             self.pending_messages.extend(received);
+            let pending = self.pending_send_segments();
+            if pending < min_pending_seen {
+                min_pending_seen = pending;
+                deadline = Instant::now() + timeout;
+            }
+            if wake_on_inbound && !self.pending_messages.is_empty() {
+                return Ok(KcpSendWaitOutcome::InboundPending);
+            }
             if self.can_queue_bulk_chunk() {
-                return Ok(true);
+                return Ok(KcpSendWaitOutcome::Ready);
             }
 
             let now = Instant::now();
             if now >= deadline {
                 bail!(
-                    "timed out waiting for Xiaomi KCP bulk send slot after {timeout:?} ({} segments remain)",
-                    self.pending_send_segments()
+                    "timed out waiting for Xiaomi KCP bulk send slot after {timeout:?} without ACK progress ({pending} segments remain)"
                 );
             }
-            let wait = self.next_poll_wait(deadline - now);
+            let wait = self.next_bulk_poll_wait(deadline - now);
             wait_udp_readable(&self.socket, wait);
         }
     }
@@ -1047,6 +1007,16 @@ impl XiaomiKcpSession {
         }
     }
 
+    /// 返回大块文件流模式下的脱敏调度统计；未启用大块模式时返回 `None`。
+    pub fn bulk_stream_stats(&self) -> Option<XiaomiKcpBulkStats> {
+        let ctrl = self.bulk_controller.as_ref()?;
+        let sent_push = self
+            .transport_counters
+            .sent_push_segments
+            .load(Ordering::Relaxed);
+        Some(ctrl.stats(sent_push, self.kcp.rmt_wnd()))
+    }
+
     fn now_ms(&self) -> u32 {
         // KCP 协议刻意使用回绕的 32 位毫秒时间戳。
         self.epoch.elapsed().as_millis() as u32
@@ -1059,7 +1029,7 @@ impl XiaomiKcpSession {
     fn can_queue_bulk_chunk(&self) -> bool {
         let pending = self.pending_send_segments();
         match &self.bulk_controller {
-            Some(ctrl) => ctrl.can_send(pending),
+            Some(ctrl) => ctrl.can_send(self.now_us(), pending, self.kcp.rmt_wnd()),
             None => pending <= XIAOMI_KCP_STREAM_HIGH_WATERMARK,
         }
     }
@@ -1067,12 +1037,13 @@ impl XiaomiKcpSession {
     fn sync_bulk_controller(&mut self) {
         let now_us = self.now_us();
         let pending = self.kcp.wait_snd();
+        let rmt_wnd = self.kcp.rmt_wnd();
         let sent_push = self
             .transport_counters
             .sent_push_segments
             .load(Ordering::Relaxed);
         if let Some(ctrl) = &mut self.bulk_controller {
-            ctrl.on_poll(now_us, pending, sent_push);
+            ctrl.on_poll(now_us, pending, sent_push, rmt_wnd);
         }
     }
 
@@ -1098,6 +1069,18 @@ impl XiaomiKcpSession {
     fn next_poll_wait(&self, remaining: Duration) -> Duration {
         let check_ms = u64::from(self.kcp.check(self.now_ms())).clamp(1, 5);
         Duration::from_millis(check_ms).min(remaining)
+    }
+
+    fn next_bulk_poll_wait(&self, remaining: Duration) -> Duration {
+        let wait = self.next_poll_wait(remaining);
+        if let Some(ctrl) = &self.bulk_controller {
+            if let Some(pacing_us) =
+                ctrl.pacing_wait_us(self.now_us(), self.kcp.wait_snd(), self.kcp.rmt_wnd())
+            {
+                return wait.min(Duration::from_micros(pacing_us)).min(remaining);
+            }
+        }
+        wait
     }
 
     fn drain_messages(&mut self) -> anyhow::Result<Vec<Vec<u8>>> {
@@ -1331,6 +1314,99 @@ mod tests {
         );
     }
 
+    #[test]
+    fn listener_accept_next_handles_two_concurrent_sessions_on_loopback() {
+        let mut listener = XiaomiKcpListener::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let listener_addr = listener.local_addr().unwrap();
+
+        let mut client_a = XiaomiKcpSession::connect(listener_addr).unwrap();
+        client_a.send_message(b"loopback-a-init").unwrap();
+        let mut accepted_a = listener.accept_next(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            accepted_a.receive_message(Duration::from_secs(1)).unwrap(),
+            b"loopback-a-init"
+        );
+
+        let mut client_b = XiaomiKcpSession::connect(listener_addr).unwrap();
+        client_b.send_message(b"loopback-b-init").unwrap();
+        let mut accepted_b = listener.accept_next(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            accepted_b.receive_message(Duration::from_secs(1)).unwrap(),
+            b"loopback-b-init"
+        );
+
+        // 同时保留两个逐会话套接字，验证 macOS/BSD 等平台端口复用不会 EADDRINUSE 且双向收发互不串包。
+        accepted_a.send_message(b"loopback-a-reply").unwrap();
+        accepted_b.send_message(b"loopback-b-reply").unwrap();
+        assert_eq!(
+            client_a.receive_message(Duration::from_secs(1)).unwrap(),
+            b"loopback-a-reply"
+        );
+        assert_eq!(
+            client_b.receive_message(Duration::from_secs(1)).unwrap(),
+            b"loopback-b-reply"
+        );
+
+        client_a.send_message(b"loopback-a-follow").unwrap();
+        client_b.send_message(b"loopback-b-follow").unwrap();
+        assert_eq!(
+            accepted_a.receive_message(Duration::from_secs(1)).unwrap(),
+            b"loopback-a-follow"
+        );
+        assert_eq!(
+            accepted_b.receive_message(Duration::from_secs(1)).unwrap(),
+            b"loopback-b-follow"
+        );
+    }
+
+    #[test]
+    fn wildcard_listener_accept_next_handles_two_concurrent_sessions() {
+        let mut listener = XiaomiKcpListener::bind((Ipv4Addr::UNSPECIFIED, 0).into()).unwrap();
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port()));
+
+        let mut client_a = XiaomiKcpSession::connect(target).unwrap();
+        client_a.send_message(b"wildcard-a-init").unwrap();
+        let mut accepted_a = listener.accept_next(Duration::from_secs(1)).unwrap();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(accepted_a.local_addr().unwrap(), target);
+        assert_eq!(
+            accepted_a.receive_message(Duration::from_secs(1)).unwrap(),
+            b"wildcard-a-init"
+        );
+
+        let mut client_b = XiaomiKcpSession::connect(target).unwrap();
+        client_b.send_message(b"wildcard-b-init").unwrap();
+        let mut accepted_b = listener.accept_next(Duration::from_secs(1)).unwrap();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(accepted_b.local_addr().unwrap(), target);
+        assert_eq!(
+            accepted_b.receive_message(Duration::from_secs(1)).unwrap(),
+            b"wildcard-b-init"
+        );
+
+        accepted_a.send_message(b"wildcard-a-reply").unwrap();
+        accepted_b.send_message(b"wildcard-b-reply").unwrap();
+        assert_eq!(
+            client_a.receive_message(Duration::from_secs(1)).unwrap(),
+            b"wildcard-a-reply"
+        );
+        assert_eq!(
+            client_b.receive_message(Duration::from_secs(1)).unwrap(),
+            b"wildcard-b-reply"
+        );
+
+        client_a.send_message(b"wildcard-a-follow").unwrap();
+        client_b.send_message(b"wildcard-b-follow").unwrap();
+        assert_eq!(
+            accepted_a.receive_message(Duration::from_secs(1)).unwrap(),
+            b"wildcard-a-follow"
+        );
+        assert_eq!(
+            accepted_b.receive_message(Duration::from_secs(1)).unwrap(),
+            b"wildcard-b-follow"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn wildcard_one_shot_listener_replies_from_contacted_ip() {
@@ -1543,264 +1619,133 @@ mod tests {
     }
 
     #[test]
-    fn bulk_stream_avoids_bounded_receiver_overflow_and_recovers_single_loss() {
-        // 模拟慢速受限瓶颈（手机每毫秒仅消费 6 个包 ≈ 8.5 MB/s，未读队列硬上限 85 个包）
-        // 以及一次空口单包丢失，验证 `BulkStreamController` 在慢速链路上自动收敛水位、零缓冲区溢出且快速恢复。
-        const MAX_RECEIVER_QUEUE_DATAGRAMS: usize = 85;
-        const DRAIN_PER_MS: usize = 6;
-        const CHUNK_COUNT: usize = 16;
-        const CHUNK_LEN: usize = 64_592;
-
-        let s2r_wire = CaptureOutput::default();
-        let s2r_buf = Arc::clone(&s2r_wire.0);
-        let r2s_wire = CaptureOutput::default();
-        let r2s_buf = Arc::clone(&r2s_wire.0);
-
-        let mut sender = Kcp::new(XIAOMI_KCP_CONV, s2r_wire);
-        configure_kcp(&mut sender, XiaomiKcpConfig::default()).unwrap();
-        sender.set_nodelay(
-            true,
-            XIAOMI_STOCK_KCP_UPDATE_INTERVAL_MS,
-            BULK_STREAM_FAST_RESEND,
-            true,
-        );
-        sender.set_rx_minrto(BULK_STREAM_MIN_RTO_MS);
-        let mut ctrl = BulkStreamController::new(0, 0);
-
-        let mut receiver = Kcp::new(XIAOMI_KCP_CONV, r2s_wire);
-        configure_kcp(&mut receiver, XiaomiKcpConfig::default()).unwrap();
-
-        let mut in_flight_s2r: VecDeque<(u32, Vec<u8>)> = VecDeque::new();
-        let mut in_flight_r2s: VecDeque<(u32, Vec<u8>)> = VecDeque::new();
-        let mut rx_socket_queue: VecDeque<Vec<u8>> = VecDeque::new();
-        let mut overflow_drops = 0usize;
-        let mut injected_loss = false;
-        let mut s2r_emitted_push = 0u64;
-        let mut peak_rx_queue = 0usize;
-
-        let mut next_chunk_idx = 0usize;
-        let mut received_chunks = Vec::with_capacity(CHUNK_COUNT);
-        let mut now_ms = 0u32;
-
-        while received_chunks.len() < CHUNK_COUNT && now_ms < 2_000 {
-            let now_us = u64::from(now_ms) * 1_000;
-            while in_flight_r2s.front().is_some_and(|(deliver_at, _)| *deliver_at <= now_ms) {
-                let (_, pkt) = in_flight_r2s.pop_front().unwrap();
-                sender.input(&pkt).unwrap();
+    fn retry_nonblocking_udp_send_retries_would_block_and_enobufs() {
+        let mut attempts = 0usize;
+        let sent = retry_nonblocking_udp_send(|| {
+            attempts += 1;
+            match attempts {
+                1 => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                #[cfg(unix)]
+                2 => Err(io::Error::from_raw_os_error(libc::ENOBUFS)),
+                #[cfg(windows)]
+                2 => Err(io::Error::from_raw_os_error(10055)),
+                _ => Ok(128),
             }
-            sender.update(now_ms).unwrap();
-            sender.flush().unwrap();
-            for pkt in s2r_buf.lock().unwrap().drain(..) {
-                if pkt.len() >= KCP_OVERHEAD && pkt[4] == 81 {
-                    s2r_emitted_push += 1;
-                }
-                in_flight_s2r.push_back((now_ms + 1, pkt));
-            }
-            ctrl.on_poll(now_us, sender.wait_snd(), s2r_emitted_push);
+        })
+        .unwrap();
+        assert_eq!(sent, 128);
+        assert_eq!(attempts, 3);
 
-            while next_chunk_idx < CHUNK_COUNT && ctrl.can_send(sender.wait_snd()) {
-                let mut chunk = vec![(next_chunk_idx as u8).wrapping_mul(29); CHUNK_LEN];
-                chunk[..4].copy_from_slice(&(next_chunk_idx as u32).to_be_bytes());
-                let before = sender.wait_snd();
-                assert_eq!(sender.send(&chunk).unwrap(), CHUNK_LEN);
-                let added = sender.wait_snd() - before;
-                sender.update(now_ms).unwrap();
-                sender.flush().unwrap();
-                for pkt in s2r_buf.lock().unwrap().drain(..) {
-                    if pkt.len() >= KCP_OVERHEAD && pkt[4] == 81 {
-                        s2r_emitted_push += 1;
-                        if s2r_emitted_push == 120 && !injected_loss {
-                            injected_loss = true;
-                            continue;
-                        }
-                    }
-                    in_flight_s2r.push_back((now_ms + 1, pkt));
-                }
-                ctrl.on_segments_queued(now_us, added, sender.wait_snd(), s2r_emitted_push);
-                next_chunk_idx += 1;
-            }
-
-            while in_flight_s2r.front().is_some_and(|(deliver_at, _)| *deliver_at <= now_ms) {
-                let (_, pkt) = in_flight_s2r.pop_front().unwrap();
-                if rx_socket_queue.len() >= MAX_RECEIVER_QUEUE_DATAGRAMS {
-                    overflow_drops += 1;
-                } else {
-                    rx_socket_queue.push_back(pkt);
-                    peak_rx_queue = peak_rx_queue.max(rx_socket_queue.len());
-                }
-            }
-
-            let mut rx_any = false;
-            for _ in 0..DRAIN_PER_MS {
-                let Some(pkt) = rx_socket_queue.pop_front() else {
-                    break;
-                };
-                receiver.input(&pkt).unwrap();
-                rx_any = true;
-            }
-            receiver.update(now_ms).unwrap();
-            if rx_any {
-                receiver.flush().unwrap();
-            }
-            for pkt in r2s_buf.lock().unwrap().drain(..) {
-                in_flight_r2s.push_back((now_ms + 1, pkt));
-            }
-
-            while let Ok(sz) = receiver.peeksize() {
-                let mut msg = vec![0u8; sz];
-                let n = receiver.recv(&mut msg).unwrap();
-                msg.truncate(n);
-                received_chunks.push(msg);
-            }
-
-            now_ms += 1;
-        }
-
-        assert!(injected_loss, "test must exercise single-packet loss");
-        assert_eq!(
-            overflow_drops, 0,
-            "bounded slow receiver buffer overflowed (peak_rx_queue={peak_rx_queue}, watermark={})",
-            ctrl.watermark
-        );
-        assert_eq!(received_chunks.len(), CHUNK_COUNT);
-        assert!(
-            now_ms < 220,
-            "1 MiB over ~8.5 MB/s simulated link took too long: {now_ms} ms"
-        );
+        let mut fatal_attempts = 0usize;
+        let err = retry_nonblocking_udp_send(|| {
+            fatal_attempts += 1;
+            Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+        assert_eq!(fatal_attempts, 1);
     }
 
     #[test]
-    fn bulk_stream_scales_window_to_saturate_high_bdp_link() {
-        // 模拟高带宽时延积 Wi-Fi 6 链路（RTT = 6 ms，物理带宽 75 包/ms ≈ 100 MB/s，BDP = 450 段），
-        // 同时手机内核未读套接字缓冲仍严格限制为 85 包：验证自适应窗口能够突破静态 24 段上限跑满链路且零溢出。
-        const MAX_RECEIVER_QUEUE_DATAGRAMS: usize = 85;
-        const LINK_PKTS_PER_TICK_250US: usize = 19; // 76 包/ms ≈ 102 MB/s
-        const ONE_WAY_TICKS: u32 = 12; // 12 * 250 us = 3 ms 单向 -> 6 ms RTT
-        const CHUNK_COUNT: usize = 64; // 约 4 MiB
-        const CHUNK_LEN: usize = 64_592;
+    fn wait_send_below_extends_deadline_while_acks_make_progress() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
-        let s2r_wire = CaptureOutput::default();
-        let s2r_buf = Arc::clone(&s2r_wire.0);
-        let r2s_wire = CaptureOutput::default();
-        let r2s_buf = Arc::clone(&r2s_wire.0);
+        let listener = XiaomiKcpListener::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let receiver_addr = listener.local_addr().unwrap();
 
-        let mut sender = Kcp::new(XIAOMI_KCP_CONV, s2r_wire);
-        configure_kcp(&mut sender, XiaomiKcpConfig::default()).unwrap();
-        sender.set_nodelay(
-            true,
-            XIAOMI_STOCK_KCP_UPDATE_INTERVAL_MS,
-            BULK_STREAM_FAST_RESEND,
-            true,
-        );
-        sender.set_rx_minrto(BULK_STREAM_MIN_RTO_MS);
-        let mut ctrl = BulkStreamController::new(0, 0);
+        // 通过本地 UDP 代理按节拍放行数据报，精确模拟慢速但持续推进 ACK 的链路与彻底停滞的链路。
+        let proxy_s2r = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let proxy_addr = proxy_s2r.local_addr().unwrap();
+        proxy_s2r.set_nonblocking(true).unwrap();
 
-        let mut receiver = Kcp::new(XIAOMI_KCP_CONV, r2s_wire);
-        configure_kcp(&mut receiver, XiaomiKcpConfig::default()).unwrap();
+        let proxy_r2s = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        proxy_r2s.connect(receiver_addr).unwrap();
+        proxy_r2s.set_nonblocking(true).unwrap();
 
-        let mut tx_air_queue: VecDeque<Vec<u8>> = VecDeque::new();
-        let mut in_flight_s2r: VecDeque<(u32, Vec<u8>)> = VecDeque::new();
-        let mut in_flight_r2s: VecDeque<(u32, Vec<u8>)> = VecDeque::new();
-        let mut rx_socket_queue: VecDeque<Vec<u8>> = VecDeque::new();
-        let mut overflow_drops = 0usize;
-        let mut s2r_emitted_push = 0u64;
-        let mut peak_watermark = 0usize;
+        let stop_proxy = Arc::new(AtomicBool::new(false));
+        let forward_enabled = Arc::new(AtomicBool::new(true));
+        let stop_flag = Arc::clone(&stop_proxy);
+        let fwd_flag = Arc::clone(&forward_enabled);
 
-        let mut next_chunk_idx = 0usize;
-        let mut received_chunks = 0usize;
-        let mut tick = 0u32; // 每 tick = 250 us
-
-        while received_chunks < CHUNK_COUNT && tick < 2_000 {
-            let now_us = u64::from(tick) * 250;
-            let now_ms = (now_us / 1_000) as u32;
-
-            while in_flight_r2s.front().is_some_and(|(deliver_tick, _)| *deliver_tick <= tick) {
-                let (_, pkt) = in_flight_r2s.pop_front().unwrap();
-                sender.input(&pkt).unwrap();
-            }
-            sender.update(now_ms).unwrap();
-            sender.flush().unwrap();
-            for pkt in s2r_buf.lock().unwrap().drain(..) {
-                if pkt.len() >= KCP_OVERHEAD && pkt[4] == 81 {
-                    s2r_emitted_push += 1;
+        let proxy_thread = thread::spawn(move || {
+            let mut sender_peer: Option<SocketAddr> = None;
+            let mut to_receiver: VecDeque<Vec<u8>> = VecDeque::new();
+            let mut buf = vec![0u8; 65_535];
+            let mut last_release = Instant::now();
+            while !stop_flag.load(AtomicOrdering::Acquire) {
+                while let Ok((n, peer)) = proxy_s2r.recv_from(&mut buf) {
+                    sender_peer = Some(peer);
+                    to_receiver.push_back(buf[..n].to_vec());
                 }
-                tx_air_queue.push_back(pkt);
-            }
-            ctrl.on_poll(now_us, sender.wait_snd(), s2r_emitted_push);
-            peak_watermark = peak_watermark.max(ctrl.watermark);
-
-            while next_chunk_idx < CHUNK_COUNT && ctrl.can_send(sender.wait_snd()) {
-                let chunk = vec![0xa5u8; CHUNK_LEN];
-                let before = sender.wait_snd();
-                assert_eq!(sender.send(&chunk).unwrap(), CHUNK_LEN);
-                let added = sender.wait_snd() - before;
-                sender.update(now_ms).unwrap();
-                sender.flush().unwrap();
-                for pkt in s2r_buf.lock().unwrap().drain(..) {
-                    if pkt.len() >= KCP_OVERHEAD && pkt[4] == 81 {
-                        s2r_emitted_push += 1;
+                while let Ok(n) = proxy_r2s.recv(&mut buf) {
+                    if fwd_flag.load(AtomicOrdering::Acquire) {
+                        if let Some(peer) = sender_peer {
+                            let _ = proxy_s2r.send_to(&buf[..n], peer);
+                        }
                     }
-                    tx_air_queue.push_back(pkt);
                 }
-                ctrl.on_segments_queued(now_us, added, sender.wait_snd(), s2r_emitted_push);
-                peak_watermark = peak_watermark.max(ctrl.watermark);
-                next_chunk_idx += 1;
+                if fwd_flag.load(AtomicOrdering::Acquire)
+                    && last_release.elapsed() >= Duration::from_millis(45)
+                    && !to_receiver.is_empty()
+                {
+                    // 每次仅放行 8 个数据报，使 48 段总耗时 > 200 ms（超过 140 ms 单次空闲超时），
+                    // 但相邻 ACK 推进间隔约 45 ms（远小于 140 ms）。
+                    for _ in 0..8 {
+                        if let Some(pkt) = to_receiver.pop_front() {
+                            let _ = proxy_r2s.send(&pkt);
+                        }
+                    }
+                    last_release = Instant::now();
+                }
+                thread::sleep(Duration::from_millis(5));
             }
+        });
 
-            // 物理空口串行化发送（每 250us 最多承载 19 个数据包 ≈ 102 MB/s）
-            for _ in 0..LINK_PKTS_PER_TICK_250US {
-                let Some(pkt) = tx_air_queue.pop_front() else {
-                    break;
-                };
-                in_flight_s2r.push_back((tick + ONE_WAY_TICKS, pkt));
-            }
-
-            while in_flight_s2r.front().is_some_and(|(deliver_tick, _)| *deliver_tick <= tick) {
-                let (_, pkt) = in_flight_s2r.pop_front().unwrap();
-                if rx_socket_queue.len() >= MAX_RECEIVER_QUEUE_DATAGRAMS {
-                    overflow_drops += 1;
-                } else {
-                    rx_socket_queue.push_back(pkt);
-                }
-            }
-
-            // 手机接收线程消费（每 0.5 ms 唤醒一次读取套接字缓冲并回发 ACK）
-            if tick % 2 == 0 {
-                let mut rx_any = false;
-                while let Some(pkt) = rx_socket_queue.pop_front() {
-                    receiver.input(&pkt).unwrap();
-                    rx_any = true;
-                }
-                receiver.update(now_ms).unwrap();
-                if rx_any {
-                    receiver.flush().unwrap();
-                }
-                for pkt in r2s_buf.lock().unwrap().drain(..) {
-                    in_flight_r2s.push_back((tick + ONE_WAY_TICKS, pkt));
-                }
-                while let Ok(sz) = receiver.peeksize() {
-                    let mut msg = vec![0u8; sz];
-                    let _ = receiver.recv(&mut msg).unwrap();
-                    received_chunks += 1;
-                }
-            }
-
-            tick += 1;
-        }
-
-        let elapsed_ms = (tick as f64) * 0.25;
-        let throughput_mb_s = ((CHUNK_COUNT * CHUNK_LEN) as f64 / (1024.0 * 1024.0))
-            / (elapsed_ms / 1_000.0);
-        assert_eq!(overflow_drops, 0, "high-BDP stream overflowed 85-pkt rx socket");
-        assert_eq!(received_chunks, CHUNK_COUNT);
-        assert!(
-            peak_watermark >= 200,
-            "adaptive watermark failed to scale up on high-BDP link: peak_watermark={peak_watermark}"
+        let mut sender = XiaomiKcpSession::connect(proxy_addr).unwrap();
+        sender.send_message(b"slow-link-init").unwrap();
+        let mut receiver = listener.accept(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            receiver.receive_message(Duration::from_secs(2)).unwrap(),
+            b"slow-link-init"
         );
-        // 静态 24 段水位在 6 ms RTT 下理论上限仅 ~11 MB/s；自适应扩窗后应远超该上限（实测仿真 > 55 MB/s，含慢启动阶段）。
+
+        let rx_stop = Arc::clone(&stop_proxy);
+        let rx_thread = thread::spawn(move || {
+            while !rx_stop.load(AtomicOrdering::Acquire) {
+                let _ = receiver.poll_messages();
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        // 排入约 48 个 KCP 分段，慢速链路下持续推进 ACK 应跨越 140 ms 总时长并成功排空。
+        let payload = vec![0x42u8; 64_000];
+        sender.send_message(&payload).unwrap();
+        let start = Instant::now();
+        sender
+            .wait_send_below(0, Duration::from_millis(140))
+            .expect("ongoing ACK progress must extend idle timeout");
         assert!(
-            throughput_mb_s > 55.0,
-            "expected high-BDP link saturation (> 55 MB/s including slow-start), got {throughput_mb_s:.1} MB/s in {elapsed_ms:.1} ms"
+            start.elapsed() >= Duration::from_millis(160),
+            "test must span longer than a single idle timeout window (elapsed={:?})",
+            start.elapsed()
         );
+
+        // 停止转发模拟链路彻底断流，应在约 140 ms 无 ACK 推进后超时失败。
+        forward_enabled.store(false, AtomicOrdering::Release);
+        sender.send_message(&payload).unwrap();
+        let stall_start = Instant::now();
+        let err = sender
+            .wait_send_below(0, Duration::from_millis(140))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("without ACK progress"),
+            "unexpected stall error: {err}"
+        );
+        assert!(stall_start.elapsed() >= Duration::from_millis(120));
+        assert!(stall_start.elapsed() < Duration::from_secs(2));
+
+        stop_proxy.store(true, AtomicOrdering::Release);
+        proxy_thread.join().unwrap();
+        rx_thread.join().unwrap();
     }
 }

@@ -2,6 +2,7 @@
 members = [
     "crates/interconnect-core",
     "crates/interconnect-driver-linux",
+    "crates/interconnect-driver-macos",
     "crates/interconnect-driver-windows",
 ]
 resolver = "2"

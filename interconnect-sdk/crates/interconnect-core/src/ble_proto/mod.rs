@@ -8,6 +8,7 @@ mod session_manager;
 mod roles;
 pub use roles::{BleRoles, RoleResources};
 pub use session_manager::{BleSessionManager, InteractiveGattGuard};
+pub(crate) use session_manager::InteractiveProbe;
 pub use peripheral::{continuity_gatt_services, continuity_gatt_notifications};
 
 pub use advertisement::{build_fcc0_service_data, XiaomiAdvPayloadBuilder, XiaomiBleAdvertisement};

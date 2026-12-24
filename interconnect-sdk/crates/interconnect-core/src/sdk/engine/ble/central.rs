@@ -22,6 +22,7 @@ impl EngineInner {
         ensure!(snapshot.account.as_ref().is_some_and(|account| account.user_id == authenticated.identity.uid), "BLE 本机认证账号已失效");
         let identity_revision = snapshot.identity_revision;
         let current = || !stop.is_stopped() && sessions.is_active() && manager.is_active()
+            && !manager.is_interactive_pending()
             && self.ble.generation() == Some(generation)
             && self.host_snapshot.lock().is_ok_and(|host| host.identity_revision == identity_revision);
         ensure!(current(), "BLE 运行代次已结束");
@@ -43,6 +44,7 @@ impl EngineInner {
         task.authenticated(&peer);
         task.initializing();
         let registration = task.commit_ready(|| sessions.register_topic_session(&peer))?;
+        tracing::info!(medium = "ble", "BLE 中心 MessageCenter 会话已就绪");
         self.events.publish(EngineEvent::PeerAuthenticated { peer: peer.clone() });
         self.events.message_center_ready(generation, peer.clone(), MediumKind::Ble);
         let result = (|| -> Result<()> {
@@ -64,6 +66,13 @@ impl EngineInner {
         task.finish(&result);
         self.events.message_center_closed(generation, &peer, MediumKind::Ble);
         self.events.publish(EngineEvent::PeerDisconnected { peer });
+        if let Err(ref error) = result {
+            if stop.is_stopped() || manager.is_interactive_pending() {
+                tracing::debug!(error = %format!("{error:#}"), "BLE 中心 MessageCenter 会话已让路关闭");
+            } else {
+                tracing::info!(error = %format!("{error:#}"), "BLE 中心 MessageCenter 会话结束");
+            }
+        }
         result
     }
 }

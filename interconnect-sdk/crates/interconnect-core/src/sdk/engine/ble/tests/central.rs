@@ -299,3 +299,357 @@ fn exercise_native_ble_topic_routes(manage_wlan: bool) {
     server.stop().unwrap();
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[derive(Clone, Copy)]
+enum PhoneSyncQuirk {
+    /// 模拟手机端在 SyncDeviceInfoResponse 中返回空 conn_private_data，
+    /// 且不消费客户端 SyncDeviceInfoRequest 中携带的 conn_private_data。
+    EmptyPrivateData,
+    /// 模拟手机端处于 InitialConnectedState，静默忽略 SyncDeviceInfoRequest。
+    IgnorePhysicalSync,
+}
+
+struct QuirkCentralDriver {
+    scope: BleEndpointScope,
+    remote: Arc<MockDriver>,
+    quirk: PhoneSyncQuirk,
+    saw_separate_logical_opening: Arc<AtomicBool>,
+    saw_physical_sync: Arc<AtomicBool>,
+}
+
+struct QuirkLink {
+    inner: LoopbackLink,
+    quirk: PhoneSyncQuirk,
+    reassembler: Mutex<GattFrameReassembler>,
+    saw_separate_logical_opening: Arc<AtomicBool>,
+    saw_physical_sync: Arc<AtomicBool>,
+}
+
+impl GattLink for QuirkLink {
+    fn frame_payload_capacity(&self, requested: usize, overhead: usize) -> usize {
+        self.inner.frame_payload_capacity(requested, overhead)
+    }
+    fn fragment_capacity(&self, requested: usize) -> usize {
+        self.inner.fragment_capacity(requested)
+    }
+    fn invalidate(&self) {
+        self.inner.invalidate();
+    }
+    fn write_fragment<'a>(&'a self, data: &'a [u8], with_response: bool) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let packet = {
+                let mut reassembler = self.reassembler.lock().unwrap();
+                reassembler.feed(data)
+            };
+            let Some(packet) = packet else {
+                return Ok(());
+            };
+            let mut forward_packet = Some(packet.clone());
+            if let Ok(tp) = decode_trans_packet(&packet) {
+                match tp.data_type {
+                    TRANS_DATA_TYPE_PHYSICAL_PROTOCOL => {
+                        if let Ok(mut frame) = decode_miconnect_frame(tp.payload) {
+                            let is_sync_req = frame
+                                .frame_v0
+                                .as_ref()
+                                .and_then(|v0| v0.phys_conn_frame.as_ref())
+                                .and_then(|phys| phys.frame.as_ref())
+                                .is_some_and(|f| {
+                                    matches!(
+                                        f,
+                                        crate::wire::netbus_frame::phys_conn_frame::Frame::SyncDeviceInfoRequest(_)
+                                    )
+                                });
+                            if is_sync_req {
+                                self.saw_physical_sync.store(true, Ordering::Release);
+                                match self.quirk {
+                                    PhoneSyncQuirk::EmptyPrivateData => {
+                                        if let Some(crate::wire::netbus_frame::phys_conn_frame::Frame::SyncDeviceInfoRequest(ref mut req)) = frame
+                                            .frame_v0
+                                            .as_mut()
+                                            .and_then(|v0| v0.phys_conn_frame.as_mut())
+                                            .and_then(|phys| phys.frame.as_mut())
+                                        {
+                                            req.conn_private_data.clear();
+                                        }
+                                        let encoded = prost::Message::encode_to_vec(&frame);
+                                        forward_packet = Some(crate::wire::trans_packet::encode_trans_packet(
+                                            TRANS_DATA_TYPE_PHYSICAL_PROTOCOL,
+                                            &encoded,
+                                        )?);
+                                    }
+                                    PhoneSyncQuirk::IgnorePhysicalSync => {
+                                        forward_packet = None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    TRANS_DATA_TYPE_LOGICAL_PROTOCOL => {
+                        self.saw_separate_logical_opening.store(true, Ordering::Release);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(pkt) = forward_packet {
+                for fragment in encode_ble_0x55aa_fragments(&pkt, 1, 240) {
+                    self.inner.write_fragment(&fragment, with_response).await?;
+                }
+            }
+            Ok(())
+        })
+    }
+    fn subscribe(&self) -> BoxFuture<'_, Result<GattNotifications>> {
+        self.inner.subscribe()
+    }
+}
+
+impl GattConnector for QuirkCentralDriver {
+    fn endpoint_for_address(&self, address: BleAddress) -> Option<BleEndpoint> {
+        Some(self.scope.address_endpoint(address, BleAddressKind::Unknown))
+    }
+    fn owns_endpoint(&self, endpoint: &BleEndpoint) -> bool {
+        self.scope.native_id(endpoint).is_some()
+    }
+    fn is_connected<'a>(&'a self, _: &'a BleEndpoint) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+    fn open<'a>(
+        &'a self,
+        endpoint: BleEndpoint,
+        admission: ConnectionAdmission<'a>,
+        _: &'a dyn crate::driver_api::BlePeerPolicy,
+    ) -> BoxFuture<'a, Result<GattConnection>> {
+        Box::pin(async move {
+            ensure!(self.owns_endpoint(&endpoint) && admission(), "模拟端点准入失效");
+            let peripheral = self
+                .remote
+                .peripheral
+                .lock()
+                .unwrap()
+                .clone()
+                .context("模拟对端尚未启动外设")?;
+            let remote_view = self
+                .remote
+                .scope
+                .issue(b"fixture-central-quirk".to_vec(), None, BleAddressKind::Unknown);
+            let connection = peripheral.connect(remote_view);
+            let link = QuirkLink {
+                inner: LoopbackLink { peripheral, connection },
+                quirk: self.quirk,
+                reassembler: Mutex::new(GattFrameReassembler::new()),
+                saw_separate_logical_opening: self.saw_separate_logical_opening.clone(),
+                saw_physical_sync: self.saw_physical_sync.clone(),
+            };
+            Ok(GattConnection {
+                endpoint,
+                profile_index: 0,
+                link: Box::new(link),
+            })
+        })
+    }
+}
+
+impl BleDriver for QuirkCentralDriver {
+    fn capabilities(&self) -> BleCapabilities {
+        BleCapabilities { connect: true, observe: true, ..Default::default() }
+    }
+    fn local_adapter_info(&self) -> Option<BleAdapterInfo> { None }
+    fn start_scanner(&self, config: BleScanConfig) -> BoxFuture<'_, Result<Box<dyn BleScanSession>>> {
+        Box::pin(async move {
+            let bytes = self
+                .remote
+                .adv_config
+                .lock()
+                .unwrap()
+                .as_ref()
+                .context("模拟对端尚未开始广播")?
+                .manufacturer_data
+                .clone();
+            let advertisement = crate::driver_api::BleScanObservation {
+                rssi: Some(-40),
+                endpoint: Some(self.scope.issue(b"fixture-server".to_vec(), None, BleAddressKind::Unknown)),
+                manufacturer_data: [(crate::wire::ble_constants::XIAOMI_MANUFACTURER_ID, bytes)]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            };
+            config.observations.send(advertisement).await?;
+            let scanner: Box<dyn BleScanSession> = Box::new(LoopbackScanner);
+            Ok(scanner)
+        })
+    }
+    fn start_advertiser(&self, _: BleAdvConfig) -> BoxFuture<'_, Result<Box<dyn BleAdvertiseSession>>> {
+        Box::pin(async { anyhow::bail!("模拟中心驱动不需要广播") })
+    }
+    fn start_peripheral(&self, _: GattServiceConfig) -> BoxFuture<'_, Result<Box<dyn GattPeripheralSession>>> {
+        Box::pin(async { anyhow::bail!("模拟中心驱动不需要外设") })
+    }
+}
+
+fn exercise_phone_sync_quirk(quirk: PhoneSyncQuirk) {
+    let authority = TestAuthority::new();
+    let (client_profile, client_identity) = authority.identity("fixture-phone-quirk");
+    let (server_profile, server_identity) = authority.identity("fixture-phone-quirk");
+    let server_short = ShortDeviceId::from_cert_did(&server_identity.did).unwrap();
+    let root = std::env::temp_dir().join(format!("sdk-ble-quirk-{}", uuid::Uuid::new_v4()));
+    let (notifications, _probe) = std_mpsc::channel();
+    let server_driver = Arc::new(MockDriver {
+        scope: BleEndpointScope::default(),
+        peripheral: Mutex::new(None),
+        adv_config: Arc::new(Mutex::new(None)),
+        advertiser_stopped: Arc::new(AtomicBool::new(false)),
+        notifications,
+    });
+    let saw_separate_logical_opening = Arc::new(AtomicBool::new(false));
+    let saw_physical_sync = Arc::new(AtomicBool::new(false));
+    let client_driver = Arc::new(QuirkCentralDriver {
+        scope: BleEndpointScope::default(),
+        remote: server_driver.clone(),
+        quirk,
+        saw_separate_logical_opening: saw_separate_logical_opening.clone(),
+        saw_physical_sync: saw_physical_sync.clone(),
+    });
+    let (client, client_rx) = fixture_engine(
+        root.join("client"),
+        &client_profile,
+        client_identity,
+        client_driver,
+        ChannelDirection::Outbound,
+        false,
+        false,
+    );
+    let (server, server_rx) = fixture_engine(
+        root.join("server"),
+        &server_profile,
+        server_identity,
+        server_driver,
+        ChannelDirection::Inbound,
+        true,
+        false,
+    );
+    server.start().unwrap();
+    client.start().unwrap();
+    let _endpoint = wait_endpoint(&client, server_short);
+    let task = client.connect_ble_peer(server_short).unwrap();
+    let ready = task.wait_ready(Duration::from_secs(12));
+    assert_eq!(ready.state, crate::sdk::ConnectionTaskState::Ready);
+    assert!(saw_physical_sync.load(Ordering::Acquire), "应先尝试发送物理同步请求");
+    assert!(
+        saw_separate_logical_opening.load(Ordering::Acquire),
+        "在手机未消费物理私有字段或忽略物理同步时，应独立发送逻辑握手帧"
+    );
+
+    client
+        .publish_topic(server_short, TopicKey::Static(42), vec![3], b"fixture-quirk".to_vec())
+        .unwrap();
+    assert_eq!(
+        server_rx.recv_timeout(Duration::from_secs(6)).unwrap().extend_data,
+        b"fixture-quirk"
+    );
+    assert_eq!(
+        client_rx.recv_timeout(Duration::from_secs(6)).unwrap().extend_data,
+        b"fixture-reply"
+    );
+
+    client.stop().unwrap();
+    server.stop().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn real_phone_physical_sync_empty_private_data_and_initial_connected_state() {
+    exercise_phone_sync_quirk(PhoneSyncQuirk::EmptyPrivateData);
+    exercise_phone_sync_quirk(PhoneSyncQuirk::IgnorePhysicalSync);
+}
+
+#[test]
+fn interactive_preemption_and_explicit_close_release_ble_central_slot() {
+    let authority = TestAuthority::new();
+    let (client_profile, client_identity) = authority.identity("fixture-preempt");
+    let (server_profile, server_identity) = authority.identity("fixture-preempt");
+    let client_short = ShortDeviceId::from_cert_did(&client_identity.did).unwrap();
+    let server_short = ShortDeviceId::from_cert_did(&server_identity.did).unwrap();
+    let root = std::env::temp_dir().join(format!("sdk-ble-preempt-{}", uuid::Uuid::new_v4()));
+    let (notifications, _probe) = std_mpsc::channel();
+    let server_driver = Arc::new(MockDriver {
+        scope: BleEndpointScope::default(),
+        peripheral: Mutex::new(None),
+        adv_config: Arc::new(Mutex::new(None)),
+        advertiser_stopped: Arc::new(AtomicBool::new(false)),
+        notifications,
+    });
+    let client_driver = Arc::new(LoopbackCentralDriver {
+        scope: BleEndpointScope::default(),
+        remote: server_driver.clone(),
+    });
+    let (client, _client_rx) = fixture_engine(
+        root.join("client"),
+        &client_profile,
+        client_identity,
+        client_driver,
+        ChannelDirection::Outbound,
+        false,
+        false,
+    );
+    let (server, _server_rx) = fixture_engine(
+        root.join("server"),
+        &server_profile,
+        server_identity,
+        server_driver,
+        ChannelDirection::Inbound,
+        true,
+        false,
+    );
+    server.start().unwrap();
+    client.start().unwrap();
+    let endpoint = wait_endpoint(&client, server_short);
+
+    // 1. 交互任务 enter_interactive() 必须抢占后台 BLE Central 会话并释放 GATT 锁。
+    let task = client.connect_ble_peer(server_short).unwrap();
+    assert_eq!(task.wait_ready(Duration::from_secs(12)).state, crate::sdk::ConnectionTaskState::Ready);
+    assert!(
+        client
+            .snapshot()
+            .message_center_peers
+            .iter()
+            .any(|p| p.peer.short_id == server_short)
+    );
+
+    let manager = client.ble_sessions().unwrap();
+    let interactive_guard = manager.enter_interactive();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while task.snapshot().state != crate::sdk::ConnectionTaskState::Closed {
+        assert!(Instant::now() < deadline, "交互抢占未在超时前关闭 BLE Central 会话");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let acquired = crate::util::async_rt::block_on_borrowed(async {
+        tokio::time::timeout(Duration::from_secs(2), manager.acquire_endpoint(&endpoint)).await
+    });
+    let session = acquired.expect("抢占后获取端点不应死锁超时").expect("抢占后应成功获取端点");
+    drop(session);
+    drop(interactive_guard);
+
+    // 2. 宿主显式调用 task.close() 必须关闭已就绪会话并清理双方路由表。
+    let task2 = client.connect_ble_peer(server_short).unwrap();
+    assert_eq!(task2.wait_ready(Duration::from_secs(12)).state, crate::sdk::ConnectionTaskState::Ready);
+    assert!(task2.close());
+    assert!(!task2.close());
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while task2.snapshot().state != crate::sdk::ConnectionTaskState::Closed
+        || !client.snapshot().message_center_peers.is_empty()
+        || server.snapshot().authenticated_peers.contains(&client_short)
+    {
+        assert!(Instant::now() < deadline, "显式 close 未清理 BLE Central 会话与对端路由");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let acquired2 = crate::util::async_rt::block_on_borrowed(async {
+        tokio::time::timeout(Duration::from_secs(2), manager.acquire_endpoint(&endpoint)).await
+    });
+    assert!(acquired2.expect("关闭后获取端点不应超时").is_ok());
+
+    client.stop().unwrap();
+    server.stop().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -47,7 +47,11 @@ pub struct AuthenticatedWlan {
     reused_d2d: bool,
     message_center_root: bool,
     direct_request: Option<LogiConnRequestFrame>,
+    direct_request_p2p_upgrading: bool,
     pending: VecDeque<Vec<u8>>,
+    /// 回环测试只替换同网判定所见的本机与对端 IP，实际收发仍走已认证的 KCP 连接。
+    #[cfg(test)]
+    pub(super) test_lan_ips: Option<(std::net::IpAddr, std::net::IpAddr)>,
 }
 
 impl AuthenticatedWlan {
@@ -69,6 +73,7 @@ impl AuthenticatedWlan {
     pub(crate) fn reused_d2d(&self) -> bool { self.reused_d2d }
     pub(crate) fn is_message_center_root(&self) -> bool { self.message_center_root }
     pub(crate) fn take_accepted_root_request(&mut self) -> Option<LogiConnRequestFrame> { self.direct_request.take() }
+    pub(crate) fn direct_request_p2p_upgrading(&self) -> bool { self.direct_request_p2p_upgrading }
     pub fn key_indices(&self) -> (u32, u32) { self.key_indices }
     pub fn transport(&mut self) -> &mut XiaomiKcpSession { &mut self.session }
 
@@ -129,6 +134,21 @@ pub fn connect_authenticated_for_peer(
     connect_authenticated_for_peer_tracked(endpoint, identity, profile, device_name, stores, p2p, stop, expected, timeout, &|| {})
 }
 
+/// 仅当快连失败并非底层传输不可达、显式取消或对端证书身份不匹配时，才回退执行完整证书认证。
+/// 保留超时与协议/认证拒绝的重试路径，以兼容对端静默丢弃旧 D2D 快连包的场景。
+fn should_retry_full_auth_after_quick_failure(error: &anyhow::Error) -> bool {
+    if error
+        .downcast_ref::<super::quick_auth::PeerIdentityMismatchError>()
+        .is_some()
+    {
+        return false;
+    }
+    !matches!(
+        crate::errors::SdkError::classify(error),
+        Some(crate::errors::SdkErrorCode::Transport | crate::errors::SdkErrorCode::Cancelled)
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn connect_authenticated_for_peer_tracked(
     endpoint: SocketAddr,
@@ -152,7 +172,10 @@ pub(crate) fn connect_authenticated_for_peer_tracked(
             Ok(auth) => return Ok(auth),
             Err(error) => {
                 stop.check()?;
-                tracing::warn!(%error, "可信快速连接未完成，重新进行证书认证");
+                if !should_retry_full_auth_after_quick_failure(&error) {
+                    return Err(error);
+                }
+                tracing::warn!(error = %format!("{error:#}"), "可信快速连接未完成，重新进行证书认证");
                 return connect_with_bootstrap(endpoint, identity, profile, device_name, stores, p2p,
                     stop, None, expected, expected_did.as_deref(), timeout.saturating_sub(started.elapsed()), authenticating);
             }
@@ -263,7 +286,10 @@ fn connect_with_bootstrap(
                 reused_d2d: true,
                 message_center_root: true,
                 direct_request: None,
+                direct_request_p2p_upgrading: false,
                 pending,
+                #[cfg(test)]
+                test_lan_ips: None,
             });
         }
         if state.is_complete() {
@@ -284,7 +310,10 @@ fn connect_with_bootstrap(
                 reused_d2d: false,
                 message_center_root: true,
                 direct_request: None,
+                direct_request_p2p_upgrading: false,
                 pending,
+                #[cfg(test)]
+                test_lan_ips: None,
             });
         }
         poll_wait(stop, deadline)?;
@@ -460,23 +489,48 @@ fn accept_authenticated_inner(
             }
             let wire = root_wire.context("缺少已认证根线路 SyncInfo")?;
             let direct = wire.0 != MESSAGE_CENTER_SYNC_SERVICE;
+            let peer_on_lan = session.peer_addr().ok().is_some_and(addr_is_lan);
+            let mut root_upgrade = None;
             if direct && authenticated.pending_request.is_none() {
-                authenticated.pending_request = Some(direct_request::wait_for_request(&mut session, &authenticated, &mut pending, stop, deadline)?);
+                let (req, upg) = direct_request::wait_for_request(&mut session, &authenticated, &mut pending, stop, deadline)?;
+                authenticated.pending_request = Some(req);
+                root_upgrade = upg;
             }
             let accepted_request = authenticated.pending_request.take();
+            let mut direct_request_p2p_upgrading = false;
             if let Some(request) = accepted_request.as_ref() {
                 if wire.0 == MESSAGE_CENTER_SYNC_SERVICE {
                     ensure!(request.service_name == wire.0 && request.timeout == wire.1 && request.trust_level == wire.2,
                         "已认证 Request 与根线路 SyncInfo 不匹配");
+                    validate_root_request(request, registry)?;
+                    super::shared_routes::send_subroute_accept_response_with_upgrade(
+                        &mut session, authenticated.local_id, authenticated.peer_id,
+                        authenticated.logi_conn_id, &authenticated.keys, None,
+                    )?;
                 } else {
                     ensure!(same_canonical_wlan_service(&wire.0, &request.service_name, registry),
                         "已认证 Request 与根线路 SyncInfo 不匹配");
+                    let upgrade_reply = registry
+                        .and_then(|reg| reg.wlan_profile(&request.service_name))
+                        .filter(|profile| profile.allow_p2p_upgrade)
+                        .and_then(|_| {
+                            let query = root_upgrade.as_ref().and_then(|u| u.server_query.as_ref());
+                            let needs_p2p = request.request_conn_type == crate::transport::p2p::P2P_MEDIUM_TYPE
+                                || query.is_some();
+                            p2p.p2p_query_response_for_service(true, needs_p2p, query, "", peer_on_lan)
+                        });
+                    direct_request_p2p_upgrading = upgrade_reply.is_some();
+                    direct_request::validate_root_request_with_mode(
+                        request,
+                        &root_upgrade,
+                        registry,
+                        !direct_request_p2p_upgrading,
+                    )?;
+                    super::shared_routes::send_subroute_accept_response_with_upgrade(
+                        &mut session, authenticated.local_id, authenticated.peer_id,
+                        authenticated.logi_conn_id, &authenticated.keys, upgrade_reply,
+                    )?;
                 }
-                validate_root_request(request, registry)?;
-                super::shared_routes::send_subroute_accept_response_with_upgrade(
-                    &mut session, authenticated.local_id, authenticated.peer_id,
-                    authenticated.logi_conn_id, &authenticated.keys, None,
-                )?;
             }
             return Ok(AuthenticatedWlan {
                 session,
@@ -490,7 +544,10 @@ fn accept_authenticated_inner(
                 reused_d2d,
                 message_center_root: !direct,
                 direct_request: if direct { accepted_request } else { None },
+                direct_request_p2p_upgrading,
                 pending,
+                #[cfg(test)]
+                test_lan_ips: None,
             });
         }
         poll_wait(stop, deadline)?;
@@ -843,5 +900,45 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn quick_failure_retry_skips_transport_and_cancel_but_keeps_timeout_and_auth() {
+        let kcp_transport = anyhow::Error::new(kcp::Error::IoError(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "udp unreachable",
+        )))
+        .context("update Xiaomi KCP state machine");
+        assert!(!should_retry_full_auth_after_quick_failure(&kcp_transport));
+
+        let cancelled = anyhow::Error::new(crate::driver_api::StopRequested).context("代次停止");
+        assert!(!should_retry_full_auth_after_quick_failure(&cancelled));
+
+        let timed_out = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "WLAN 物理认证超时",
+        ));
+        assert!(should_retry_full_auth_after_quick_failure(&timed_out));
+
+        let auth_rejected = anyhow::anyhow!("对端拒绝物理同步");
+        assert!(should_retry_full_auth_after_quick_failure(&auth_rejected));
+
+        let identity_mismatch = super::super::quick_auth::validate_expected_peer(
+            &{
+                let authority = TestAuthority::new();
+                let (_, other) = authority.identity("fixture-account");
+                let (leaf, issuer) = other.verified_enrolled_material().unwrap();
+                crate::identity::x509::verify_xiaomi_leaf_at(
+                    &leaf,
+                    &issuer,
+                    crate::util::clock::unix_seconds(),
+                )
+                .unwrap()
+            },
+            Some(ShortDeviceId::from_hex("01020304").unwrap()),
+            None,
+        )
+        .unwrap_err();
+        assert!(!should_retry_full_auth_after_quick_failure(&identity_mismatch));
     }
 }

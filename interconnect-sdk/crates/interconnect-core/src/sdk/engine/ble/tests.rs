@@ -315,3 +315,151 @@ fn run_native_ble_mock(fresh: bool) {
     assert!(!peripheral.lifetime.is_active());
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn stop_from_shared_tokio_worker_does_not_deadlock_on_peripheral_lifo_slot() {
+    struct AsyncWorkerPeripheral {
+        lifetime: GattPeripheralLifetime,
+        worker: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    impl GattPeripheralNotifier for AsyncWorkerPeripheral {
+        fn supports_connection_target(&self) -> bool { true }
+        fn connection_active(&self, id: &GattConnectionId) -> bool {
+            self.lifetime.connection_endpoint(id).is_some()
+        }
+        fn queue_notifications(&self, _: Vec<GattNotification>) -> GattResult<()> { Ok(()) }
+    }
+
+    impl GattPeripheralSession for AsyncWorkerPeripheral {
+        fn deactivate(&self) {
+            self.lifetime.invalidate();
+        }
+        fn stop(&mut self) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                self.lifetime.invalidate();
+                if let Some(worker) = self.worker.take() {
+                    let _ = worker.await;
+                }
+            })
+        }
+    }
+
+    struct AsyncPeripheralDriver {
+        ready_tx: Mutex<Option<std_mpsc::Sender<()>>>,
+    }
+
+    impl GattConnector for AsyncPeripheralDriver {
+        fn endpoint_for_address(&self, _: BleAddress) -> Option<BleEndpoint> { None }
+        fn owns_endpoint(&self, _: &BleEndpoint) -> bool { false }
+        fn is_connected<'a>(&'a self, _: &'a BleEndpoint) -> BoxFuture<'a, bool> { Box::pin(async { false }) }
+        fn open<'a>(
+            &'a self,
+            _: BleEndpoint,
+            _: ConnectionAdmission<'a>,
+            _: &'a dyn crate::driver_api::BlePeerPolicy,
+        ) -> BoxFuture<'a, Result<GattConnection>> {
+            Box::pin(async { anyhow::bail!("测试仅使用外设角色") })
+        }
+    }
+
+    impl BleDriver for AsyncPeripheralDriver {
+        fn capabilities(&self) -> BleCapabilities {
+            BleCapabilities { serve: true, ..Default::default() }
+        }
+        fn local_adapter_info(&self) -> Option<BleAdapterInfo> { None }
+        fn start_scanner(&self, _: BleScanConfig) -> BoxFuture<'_, Result<Box<dyn BleScanSession>>> {
+            Box::pin(async { anyhow::bail!("测试仅使用外设角色") })
+        }
+        fn start_advertiser(&self, _: BleAdvConfig) -> BoxFuture<'_, Result<Box<dyn BleAdvertiseSession>>> {
+            Box::pin(async { anyhow::bail!("测试仅使用外设角色") })
+        }
+        fn start_peripheral(&self, config: GattServiceConfig) -> BoxFuture<'_, Result<Box<dyn GattPeripheralSession>>> {
+            Box::pin(async move {
+                config.validate()?;
+                let lifetime = GattPeripheralLifetime::default();
+                let worker_lifetime = lifetime.clone();
+                let ready = self.ready_tx.lock().unwrap().take();
+                let worker = tokio::spawn(async move {
+                    if let Some(tx) = ready {
+                        let _ = tx.send(());
+                    }
+                    worker_lifetime.stopped().await;
+                });
+                Ok(Box::new(AsyncWorkerPeripheral {
+                    lifetime,
+                    worker: Some(worker),
+                }) as Box<dyn GattPeripheralSession>)
+            })
+        }
+    }
+
+    let authority = TestAuthority::new();
+    let (_, identity) = authority.identity("fixture-lifo-account");
+    let root = std::env::temp_dir().join(format!("sdk-ble-lifo-fixture-{}", uuid::Uuid::new_v4()));
+    let host = Arc::new(TestHost(HostSnapshot {
+        revision: 1,
+        identity_revision: 1,
+        account: None,
+        local_device: LocalDeviceDescriptor {
+            device_id: "fixture-lifo-device".into(),
+            device_name: "测试设备".into(),
+            device_type: 4,
+            local_ble_short_id: ShortDeviceId::from_bytes([1, 2, 3, 4]),
+            model_name: "fixture".into(),
+            capabilities: LocalCapabilities {
+                business_services: Vec::new(),
+                mdns_extensions: Vec::new(),
+            },
+        },
+    }));
+    let driver = Arc::new(AsyncPeripheralDriver {
+        ready_tx: Mutex::new(None),
+    });
+    let mut config = EngineConfig::new(root.clone());
+    config.network.discovery_enabled = false;
+    config.network.manage_wlan = false;
+    config.shutdown_timeout = Duration::from_secs(2);
+    let engine = Arc::new(
+        InterconnectEngine::new(
+            config,
+            host,
+            Arc::new(TestIdentity(identity)),
+            DriverSet {
+                ble: Some(driver.clone()),
+                wifi_p2p: None,
+            },
+        )
+        .unwrap(),
+    );
+
+    // 场景 1：先在共享 Tokio worker 上同步调用 request_stop()（模拟 notify_host_changed 将外设任务唤醒到 lifo_slot），
+    // 再紧接着在同一 worker 上不 yield 直接调用 stop()，不得触发 2 秒关闭超时。
+    // 场景 2：直接在共享 Tokio worker 上调用 stop()，同样不得触发关闭超时。
+    for call_request_stop_first in [true, false] {
+        let (ready_tx, ready_rx) = std_mpsc::channel();
+        *driver.ready_tx.lock().unwrap() = Some(ready_tx);
+        engine.start().unwrap();
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        let engine_for_worker = Arc::clone(&engine);
+        let outcome = crate::util::async_rt::block_on(async move {
+            crate::util::async_rt::spawn(async move {
+                if call_request_stop_first {
+                    engine_for_worker.request_stop();
+                }
+                engine_for_worker.stop()
+            })
+            .await
+            .unwrap()
+        });
+        assert!(
+            outcome.is_ok(),
+            "在共享 Tokio worker 上停止带异步外设任务的引擎不应超时: {outcome:?}"
+        );
+        assert_eq!(engine.snapshot().state, crate::sdk::EngineState::Stopped);
+    }
+
+    let _ = std::fs::remove_dir_all(root);
+}

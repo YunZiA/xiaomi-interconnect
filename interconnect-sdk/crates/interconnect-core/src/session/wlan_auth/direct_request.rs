@@ -11,7 +11,7 @@ use crate::{
     wire::{
         logical_channel::decode_protocol_logical_frame,
         netbus_frame::{decode_miconnect_frame, logi_conn_inner_frame::Frame, LogiConnRequestFrame,
-            TRANS_DATA_TYPE_LOGICAL_PROTOCOL}, trans_packet::decode_trans_packet,
+            LogiConnUpgradeFrame, TRANS_DATA_TYPE_LOGICAL_PROTOCOL}, trans_packet::decode_trans_packet,
     },
 };
 use anyhow::{ensure, Context, Result};
@@ -29,6 +29,15 @@ pub(super) fn validate_root_service(service: &str, timeout: u32, trust: u32, reg
 }
 
 pub(super) fn validate_root_request(request: &LogiConnRequestFrame, registry: Option<&ServiceRegistry>) -> Result<()> {
+    validate_root_request_with_mode(request, &None, registry, true)
+}
+
+pub(super) fn validate_root_request_with_mode(
+    request: &LogiConnRequestFrame,
+    upgrade: &Option<LogiConnUpgradeFrame>,
+    registry: Option<&ServiceRegistry>,
+    require_socket_private_data: bool,
+) -> Result<()> {
     validate_root_service(&request.service_name, request.timeout, request.trust_level, registry)?;
     validate_request(request, request.service_name != MESSAGE_CENTER_SYNC_SERVICE, |_| true)
         .map_err(|_| anyhow::anyhow!("根线路 Request 参数不匹配"))?;
@@ -37,16 +46,25 @@ pub(super) fn validate_root_request(request: &LogiConnRequestFrame, registry: Op
             .and_then(|registry| registry.wlan_profile(&request.service_name))
             .context("直接业务根缺少 WLAN 线路配置")?;
         ensure!(
-            is_accepted_route_request_params(request, &None, &profile, true)
-                && !request.private_data.is_empty(),
-            "直接业务根线路参数不匹配"
+            is_accepted_route_request_params(request, upgrade, &profile, true)
+                && (!require_socket_private_data || !request.private_data.is_empty()),
+            "直接业务根线路参数不匹配 (service={}, conn_type={}, timeout={}, trust={}, field7={}, options={}, private_data_len={})",
+            request.service_name,
+            request.request_conn_type,
+            request.timeout,
+            request.trust_level,
+            request.field7_enabled,
+            request.options.len(),
+            request.private_data.len()
         );
-        // 原生直接业务根目前只支持独立数据 Socket，接受逻辑线路之前先验证其协商载荷。
-        let user = ChannelUserInfo::decode(request.private_data.as_slice())?;
-        let port = RequestOfPeerPort::decode(user.peer_port_request.as_slice())?;
-        ensure!(port.client_channel_id != 0 && port.trans_key.len() == 32
-            && (port.user_security_key.is_empty() || port.user_security_key.len() == 32),
-            "直接业务根缺少有效的独立数据通道请求");
+        if require_socket_private_data {
+            // 原生直接业务根非 P2P 升级路径只支持独立数据 Socket，接受逻辑线路之前先验证其协商载荷。
+            let user = ChannelUserInfo::decode(request.private_data.as_slice())?;
+            let port = RequestOfPeerPort::decode(user.peer_port_request.as_slice())?;
+            ensure!(port.client_channel_id != 0 && port.trans_key.len() == 32
+                && (port.user_security_key.is_empty() || port.user_security_key.len() == 32),
+                "直接业务根缺少有效的独立数据通道请求");
+        }
     }
     Ok(())
 }
@@ -54,7 +72,7 @@ pub(super) fn validate_root_request(request: &LogiConnRequestFrame, registry: Op
 pub(super) fn wait_for_request(
     session: &mut XiaomiKcpSession, auth: &AuthenticatedLogicalContext,
     pending: &mut VecDeque<Vec<u8>>, stop: &StopToken, deadline: Instant,
-) -> Result<LogiConnRequestFrame> {
+) -> Result<(LogiConnRequestFrame, Option<LogiConnUpgradeFrame>)> {
     loop {
         stop.check()?;
         ensure!(Instant::now() < deadline, "直接业务根 Request 等待超时");
@@ -71,12 +89,13 @@ pub(super) fn wait_for_request(
                 && frame.remote_id == u32::from(auth.local_id) && frame.logi_conn_id == auth.logi_conn_id,
                 "直接业务根 Request 不属于已认证线路");
             let inner = decode_protocol_logical_frame(&frame, Some(&auth.keys))?;
+            let upgrade = inner.upgrade;
             let Some(Frame::Request(request)) = inner.frame else { anyhow::bail!("直接业务根未收到 Request"); };
             let mut tail = VecDeque::new();
             for frame in frames { push_logical_tail(&mut tail, frame)?; }
             tail.append(pending);
             *pending = tail;
-            return Ok(request);
+            return Ok((request, upgrade));
         }
         poll_wait(stop, deadline)?;
     }

@@ -42,6 +42,14 @@ pub struct WlanChannelProfile {
     /// 允许对端在已认证 WLAN 物理会话上以 `WIFI_P2P (32)` 或 `ServerQuery` 试探升级时，
     /// 忽略升级查询并继续在当前 WLAN 会话上完成数据 Socket 协商（不执行隐式切网）。
     pub accept_p2p_upgrade_fallback: bool,
+    /// 当已认证 WLAN 会话上的对端请求 `WIFI_P2P (32)` 或携带 `ServerQuery` 且平台具备 P2P 能力时，
+    /// 是否允许按策略应答 `ServerQuery` 并在收到 `ServerAvailable` 后升级至手机 GO 组。
+    pub allow_p2p_upgrade: bool,
+    /// 当收到该完整服务名的 `WIFI_P2P (32)` 请求且物理网卡掩码证明双方同网且偏好非 `Always` 时，
+    /// 立即回复 `52020`（`channel not support`）促使对端改走 WLAN（`medium 128`）。
+    pub lan_fallback_wire_service: Option<String>,
+    /// 仅在自动模式下试探同网回退的另一个完整服务名。`None` 关闭试探，不影响已验证的回退线路。
+    pub lan_fallback_probe_wire_service: Option<String>,
 }
 
 impl Default for WlanChannelProfile {
@@ -58,6 +66,9 @@ impl Default for WlanChannelProfile {
             compatible_socket_response: false,
             allow_unwrapped_rpc: false,
             accept_p2p_upgrade_fallback: false,
+            allow_p2p_upgrade: false,
+            lan_fallback_wire_service: None,
+            lan_fallback_probe_wire_service: None,
         }
     }
 }
@@ -231,6 +242,21 @@ impl ServiceRegistry {
             "不支持的 WLAN 线路信任值");
         profile.wire_trust(None)?;
         ensure!(profile.app_id.as_ref().is_none_or(|app| !app.trim().is_empty()), "WLAN 应用标识为空");
+        ensure!(
+            profile
+                .lan_fallback_wire_service
+                .as_ref()
+                .is_none_or(|svc| !svc.trim().is_empty()),
+            "WLAN 同网回退服务名为空"
+        );
+        if let Some(probe) = &profile.lan_fallback_probe_wire_service {
+            ensure!(
+                probe.split_once(':').is_some_and(|(package, name)| {
+                    !package.trim().is_empty() && !name.trim().is_empty() && !name.contains(':')
+                }) && self.lookup(probe).is_some_and(|target| Arc::ptr_eq(&target, &entry)),
+                "WLAN 同网回退试探必须指定当前服务的完整线路名"
+            );
+        }
         ensure!(matches!(profile.platform_type, 1 | 2) && profile.proxy_conn_type == 2,
             "不支持的 WLAN Socket 协商参数");
         ensure!(matches!(profile.wire_timeout_ms, 10_000 | 15_000 | 20_000), "不支持的 WLAN 线路协商时限");
@@ -355,7 +381,15 @@ impl ServiceRegistry {
         stop: &StopToken,
         alive: Arc<AtomicBool>,
     ) -> Result<()> {
-        self.attach_authenticated_stream(ctx)?.serve_borrowed(session, transport_key, fallback_key, stop, alive, None)
+        self.attach_authenticated_stream(ctx)?.serve_borrowed(
+            session,
+            transport_key,
+            fallback_key,
+            crate::channel_rpc::CHANNEL_FRAGMENT_PLAINTEXT_LEN,
+            stop,
+            alive,
+            None,
+        )
     }
 
     fn attach(&self, mut ctx: ChannelContext, kind: ServiceChannelKind) -> Result<(Arc<RegisteredService>, ChannelContext)> {
@@ -462,14 +496,24 @@ impl StreamChannel {
         fallback_key: Option<&[u8; 32]>,
     ) -> Result<()> {
         ensure!(connection.server_channel_id == self.ctx.channel_id, "流通道协商标识不一致");
-        self.serve_borrowed(&mut connection.session, &connection.transport_key, fallback_key, stop, alive, authenticated_account)
+        self.serve_borrowed(
+            &mut connection.session,
+            &connection.transport_key,
+            fallback_key,
+            connection.max_fragment_plaintext_len,
+            stop,
+            alive,
+            authenticated_account,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn serve_borrowed(
         &self,
         session: &mut crate::wire::kcp::XiaomiKcpSession,
         transport_key: &[u8; 32],
         fallback_key: Option<&[u8; 32]>,
+        max_fragment_plaintext_len: usize,
         stop: &StopToken,
         alive: Arc<AtomicBool>,
         authenticated_account: Option<&str>,
@@ -477,6 +521,7 @@ impl StreamChannel {
         ensure!(self.is_open() && !stop.is_stopped() && alive.load(Ordering::Acquire), "流通道已关闭");
         let stream = EncryptedChannelStream::new(session, *transport_key)
             .with_fallback_key(fallback_key)
+            .with_max_fragment_plaintext_len(max_fragment_plaintext_len)
             .with_admission(stop.clone(), self.ctx.sender.clone(), alive, self.entry.spec.profile.idle_timeout);
         let mut ctx = self.context();
         ctx.authenticated_account = authenticated_account.filter(|account| !account.is_empty()).map(str::to_owned);

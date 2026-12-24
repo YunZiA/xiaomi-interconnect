@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::trusted_auth::TrustedPeerCredential;
 use crate::identity::{cert_enrol::DeviceIdentity, x509::VerifiedXiaomiPeer};
@@ -38,7 +39,10 @@ struct TrustedPeerStoreFile {
 /// 通过诊断输出泄露稳定的账号或设备标识。
 pub struct TrustedPeerStore {
     path: PathBuf,
+    local_did: String,
     file: TrustedPeerStoreFile,
+    /// 内存中预计算的公钥 SHA-256 指纹缓存，避免 D2D 匹配时重复做 P-256 曲线校验。
+    fingerprints: BTreeMap<String, [u8; 32]>,
 }
 
 impl TrustedPeerStore {
@@ -63,7 +67,16 @@ impl TrustedPeerStore {
             ),
             Err(error) => return Err(error).context("read Xiaomi trusted-peer store"),
         };
-        let store = Self { path, file };
+        let mut fingerprints = BTreeMap::new();
+        for (did, credential) in &file.peers {
+            fingerprints.insert(did.clone(), public_key_sha256(&credential.public_key_bytes()?));
+        }
+        let store = Self {
+            path,
+            local_did: identity.did.clone(),
+            file,
+            fingerprints,
+        };
         if migrated {
             store
                 .persist()
@@ -95,6 +108,11 @@ impl TrustedPeerStore {
         self.file.peers.get(did)
     }
 
+    /// 返回加载或写入时预计算的对端公钥 SHA-256 指纹。
+    pub(crate) fn public_key_fingerprint(&self, did: &str) -> Option<[u8; 32]> {
+        self.fingerprints.get(did).copied()
+    }
+
     pub fn credentials(&self) -> impl Iterator<Item = &TrustedPeerCredential> {
         self.file.peers.values()
     }
@@ -109,6 +127,9 @@ impl TrustedPeerStore {
     ) -> anyhow::Result<TrustUpdate> {
         if !peer.subject.matches_account(&self.file.account_uid) {
             bail!("verified Xiaomi peer belongs to a different account");
+        }
+        if peer.subject.did == self.local_did {
+            bail!("refusing to trust the local Xiaomi device as a remote peer");
         }
         let credential = TrustedPeerCredential::from_verified(peer);
         validate_credential(&credential, &self.file.account_uid)?;
@@ -127,7 +148,10 @@ impl TrustedPeerStore {
         };
 
         if update != TrustUpdate::Unchanged {
-            self.file.peers.insert(credential.did.clone(), credential);
+            let fingerprint = public_key_sha256(&peer.public_key);
+            let did = credential.did.clone();
+            self.file.peers.insert(did.clone(), credential);
+            self.fingerprints.insert(did, fingerprint);
             if let Err(error) = self.persist() {
                 // 下次进程启动时重新加载，比声称未持久落盘的信任更新已生效更安全；
                 // 保留内存值并向调用方暴露持久化失败错误。
@@ -141,6 +165,7 @@ impl TrustedPeerStore {
     pub fn remove(&mut self, did: &str) -> anyhow::Result<bool> {
         let removed = self.file.peers.remove(did).is_some();
         if removed {
+            self.fingerprints.remove(did);
             self.persist()?;
         }
         Ok(removed)
@@ -172,6 +197,10 @@ fn migrate_file(
     }
 
     let mut migrated = false;
+    if file.peers.remove(&identity.did).is_some() {
+        tracing::warn!("检测到可信设备存储包含本机身份记录，已自动清理");
+        migrated = true;
+    }
     for (did, credential) in &mut file.peers {
         if did != &credential.did {
             bail!("Xiaomi trusted-peer store has a mismatched device key");
@@ -212,6 +241,10 @@ fn validate_credential(credential: &TrustedPeerCredential, uid: &str) -> anyhow:
     Ok(())
 }
 
+fn public_key_sha256(public_key: &[u8]) -> [u8; 32] {
+    Sha256::digest(public_key).into()
+}
+
 fn create_private_directory(path: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(path).context("create Xiaomi trusted-peer directory")?;
     #[cfg(unix)]
@@ -221,4 +254,57 @@ fn create_private_directory(path: &Path) -> anyhow::Result<()> {
             .context("protect Xiaomi trusted-peer directory")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::{cert_enrol::local_test_identity::TestAuthority, x509::verify_xiaomi_leaf_at};
+
+    #[test]
+    fn trusted_peer_store_rejects_local_device_and_prunes_legacy_self_entry() {
+        let authority = TestAuthority::new();
+        let (_, local) = authority.identity("fixture-account");
+        let (_, remote) = authority.identity("fixture-account");
+        let verified = |id: &DeviceIdentity| {
+            verify_xiaomi_leaf_at(
+                &id.leaf_certificate_der().unwrap(),
+                &id.level2_certificate_der().unwrap(),
+                crate::util::clock::unix_seconds(),
+            )
+            .unwrap()
+        };
+        let local_peer = verified(&local);
+        let remote_peer = verified(&remote);
+        let dir = std::env::temp_dir().join(format!("trusted-peer-self-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("trusted-peers.json");
+
+        let mut store = TrustedPeerStore::load(&path, &local).unwrap();
+        assert!(store.record_account_pair(&local_peer).is_err());
+        assert_eq!(store.len(), 0);
+        store.record_account_pair(&remote_peer).unwrap();
+        assert_eq!(
+            store.public_key_fingerprint(&remote.did),
+            Some(public_key_sha256(&remote_peer.public_key))
+        );
+
+        // 模拟历史版本写入的本机自连脏记录，重新加载时必须自动裁剪并落盘。
+        let mut raw: TrustedPeerStoreFile =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        raw.peers.insert(
+            local.did.clone(),
+            TrustedPeerCredential::from_verified(&local_peer),
+        );
+        crate::util::atomic_file::write(&path, &serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+        let healed = TrustedPeerStore::load(&path, &local).unwrap();
+        assert!(healed.get(&local.did).is_none());
+        assert!(healed.get(&remote.did).is_some());
+        let on_disk: TrustedPeerStoreFile =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(!on_disk.peers.contains_key(&local.did));
+        assert!(on_disk.peers.contains_key(&remote.did));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

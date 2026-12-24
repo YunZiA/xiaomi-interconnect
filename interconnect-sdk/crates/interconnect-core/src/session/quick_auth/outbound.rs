@@ -133,11 +133,26 @@ impl OutboundQuick {
     }
 }
 
+/// 对端已通过证书验证，但身份与调用方预期的短 ID 或历史 DID 不一致；无需回退重做证书认证。
+#[derive(Debug)]
+pub(in crate::session) struct PeerIdentityMismatchError(&'static str);
+
+impl std::fmt::Display for PeerIdentityMismatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PeerIdentityMismatchError {}
+
 /// 无论快连还是证书回退，身份必须绑定到证书主体中的短 ID 与已知完整 DID。
 pub(in crate::session) fn validate_expected_peer(peer: &VerifiedXiaomiPeer, expected: Option<ShortDeviceId>, expected_did: Option<&str>) -> Result<()> {
-    ensure!(expected.is_none_or(|expected| ShortDeviceId::from_cert_did(&peer.subject.did) == Some(expected)),
-        "已认证证书主体的短 ID 与预期对端不一致");
-    ensure!(expected_did.is_none_or(|did| peer.subject.did == did), "证书回退验证的对端身份与原可信记录不一致");
+    if !expected.is_none_or(|expected| ShortDeviceId::from_cert_did(&peer.subject.did) == Some(expected)) {
+        return Err(PeerIdentityMismatchError("已认证证书主体的短 ID 与预期对端不一致").into());
+    }
+    if !expected_did.is_none_or(|did| peer.subject.did == did) {
+        return Err(PeerIdentityMismatchError("证书回退验证的对端身份与原可信记录不一致").into());
+    }
     Ok(())
 }
 

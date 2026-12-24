@@ -139,28 +139,6 @@ impl P2pPolicy {
         )
     }
 
-    /// 组装对端可见的 `medium_types`：只有本平台具备接入后端、偏好允许且策略判定应升级时才置位
-    /// `WIFI_P2P`（32）。否则手机不会因本次声明而询问；如果手机仍按缓存发起升级，实际回落延迟
-    /// 取决于它收到的帧（实测约 9–15 秒）。
-    pub fn advertised_medium_types(&self, base: u32) -> u32 {
-        let base = base & !P2P_MEDIUM_TYPE;
-        if self.p2p_advertise_medium() {
-            base | P2P_MEDIUM_TYPE
-        } else {
-            base
-        }
-    }
-
-    /// 设备在线码里要上报的介质列表：与 `advertised_medium_types` 同源，
-    /// 只有真能加入 P2P 组时才包含 `WIFI_P2P`（32），避免“介质没声明却上报在线”。
-    pub fn advertised_online_media(&self) -> Vec<u32> {
-        let mut media = vec![256, 128, 16384, 2];
-        if self.p2p_advertise_medium() {
-            media.push(P2P_MEDIUM_TYPE);
-        }
-        media
-    }
-
     /// 是否应当向手机提供/接受通用业务（如剪贴板同步）的 Wi-Fi Direct 升级。
     ///
     /// `peer_on_lan` 表示本次会话已证实在同一局域网内（见 [`addr_is_lan`]）。

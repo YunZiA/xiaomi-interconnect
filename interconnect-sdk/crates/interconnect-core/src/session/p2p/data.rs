@@ -3,9 +3,9 @@
 use crate::{
     auth::d2d_cipher::DirectionalD2dKeys,
     channel_rpc::{
-        build_negotiation_request, finish_rpc_channel, is_kcp_timeout, new_channel_cipher,
-        parse_negotiation_response, receive_encrypted_business_packet_with_cipher,
-        send_encrypted_packet_with_cipher, unwrap_packet_bytes, wrap_packet_bytes,
+        build_negotiation_request, finish_rpc_channel_with_mtu, is_kcp_timeout, new_channel_cipher,
+        parse_negotiation_response_info, receive_encrypted_business_packet_with_cipher,
+        send_encrypted_packet_with_cipher_and_mtu, unwrap_packet_bytes, wrap_packet_bytes,
         ChannelRpcClient, EncryptedChannelStream,
     },
     driver_api::{wifi_p2p::P2pAssociation, StopToken},
@@ -42,6 +42,7 @@ pub struct P2pDataChannel {
     key: [u8; 32],
     cipher: aes_gcm::Aes256Gcm,
     fallback: aes_gcm::Aes256Gcm,
+    max_fragment_plaintext_len: usize,
 }
 
 impl P2pDataChannel {
@@ -70,18 +71,15 @@ impl P2pDataChannel {
             .unwrap_or_else(|| XiaomiKcpSession::connect(address))?;
         data.send_message(&build_negotiation_request(id))?;
         let deadline = Instant::now() + timeout;
-        loop {
+        let negotiated = loop {
             check()?;
             anyhow::ensure!(Instant::now() < deadline, "P2P 数据通道协商超时");
             match data.receive_message(Duration::from_millis(100)) {
-                Ok(reply) => {
-                    parse_negotiation_response(&reply, id)?;
-                    break;
-                }
+                Ok(reply) => break parse_negotiation_response_info(&reply, id)?,
                 Err(error) if is_kcp_timeout(&error) => continue,
                 Err(error) => return Err(error),
             }
-        }
+        };
         check()?;
         let key = channel.transport_key();
         Ok(Self {
@@ -93,21 +91,24 @@ impl P2pDataChannel {
             key,
             cipher: new_channel_cipher(&key),
             fallback: new_channel_cipher(&channel.user_security_key()),
+            max_fragment_plaintext_len: negotiated.max_fragment_plaintext_len(),
         })
     }
 
     /// 借用数据线路期间仍持有原控制连接和网络租约。
     pub fn stream(&mut self) -> EncryptedChannelStream<'_> {
         EncryptedChannelStream::new(&mut self.data, self.key)
+            .with_max_fragment_plaintext_len(self.max_fragment_plaintext_len)
             .with_transport_liveness(self.stop.clone(), Arc::new(AtomicBool::new(true)))
     }
 
     pub fn send_rpc(&mut self, payload: &[u8]) -> anyhow::Result<()> {
         self.stop.check()?;
-        send_encrypted_packet_with_cipher(
+        send_encrypted_packet_with_cipher_and_mtu(
             &mut self.data,
             &self.cipher,
             &wrap_packet_bytes(payload)?,
+            self.max_fragment_plaintext_len,
         )
     }
 
@@ -201,6 +202,11 @@ impl P2pDataChannel {
     /// 仅在本代次仍有效时提交关闭前剩余的业务消息。
     pub fn finish_rpc(&mut self, sender: &PluginRouteGuard) -> anyhow::Result<()> {
         self.stop.check()?;
-        finish_rpc_channel(&mut self.data, &self.key, sender)
+        finish_rpc_channel_with_mtu(
+            &mut self.data,
+            &self.key,
+            sender,
+            self.max_fragment_plaintext_len,
+        )
     }
 }

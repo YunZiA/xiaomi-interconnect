@@ -5,7 +5,8 @@ use crate::{
     message_center::{decode_compatible_topic_sync_records, decode_topic_records, TopicEnvelope, TopicRegistry, TopicRouteContext},
     wire::{logical_channel::{decode_typed_module_payload, PayloadModule},
         sync_frame::{build_adv_key_reply, build_device_info_reply, build_device_info_sync, parse_adv_key_exchange,
-            parse_device_info_exchange, AdvKeyExchange, DeviceInfoExchange, TrustedDeviceInfoFrame}},
+            parse_change_notify, parse_device_info_exchange, AdvKeyExchange, DeviceInfoExchange,
+            ParsedChangeNotification, TrustedDeviceInfoFrame}},
 };
 use anyhow::{ensure, Context, Result};
 
@@ -47,7 +48,11 @@ pub(crate) fn dispatch_ble_module(route: &TopicRouteContext, local_info: &Truste
                         replies.push(BleModuleReply::Networking(build_adv_key_reply(0, Some(&key))?));
                     }
                     Ok(AdvKeyExchange::Reply { advertised_key }) => adv_key = Some(advertised_key),
-                    _ => {}
+                    _ => {
+                        if let Ok(ParsedChangeNotification::DeviceInfo(device)) = parse_change_notify(body) {
+                            metadata = Some(device);
+                        }
+                    }
                 },
             }
             if let Some(device) = metadata.as_ref() {

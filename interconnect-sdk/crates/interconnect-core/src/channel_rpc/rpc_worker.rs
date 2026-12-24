@@ -1,8 +1,8 @@
 //! 已建立的加密可靠消息通道。业务回调只接触解密后的完整消息。
 
 use super::{
-    is_kcp_timeout, receive_encrypted_business_packet_with_fallback, send_encrypted_packet,
-    unwrap_packet_bytes, wrap_packet_bytes,
+    is_kcp_timeout, receive_encrypted_business_packet_with_fallback, send_encrypted_packet_with_mtu,
+    unwrap_packet_bytes, wrap_packet_bytes, CHANNEL_FRAGMENT_PLAINTEXT_LEN,
 };
 use crate::netbus::session_registry::PluginRouteGuard;
 use crate::wire::kcp::XiaomiKcpSession;
@@ -15,12 +15,27 @@ pub fn finish_rpc_channel(
     transport_key: &[u8; 32],
     sender: &PluginRouteGuard,
 ) -> anyhow::Result<()> {
+    finish_rpc_channel_with_mtu(session, transport_key, sender, CHANNEL_FRAGMENT_PLAINTEXT_LEN)
+}
+
+/// 按协商后的单分片明文上限排空 RPC 邮箱并等待发送完成。
+pub(crate) fn finish_rpc_channel_with_mtu(
+    session: &mut XiaomiKcpSession,
+    transport_key: &[u8; 32],
+    sender: &PluginRouteGuard,
+    max_fragment_plaintext_len: usize,
+) -> anyhow::Result<()> {
     for delivery in sender.claim_pending() {
         if !sender.is_current() {
             break;
         }
         delivery.submit_with(|packet| {
-            send_encrypted_packet(session, transport_key, &wrap_packet_bytes(packet)?)
+            send_encrypted_packet_with_mtu(
+                session,
+                transport_key,
+                &wrap_packet_bytes(packet)?,
+                max_fragment_plaintext_len,
+            )
         })?;
     }
     session.wait_send_drained(Duration::from_secs(1))
@@ -40,6 +55,7 @@ pub fn run_rpc_channel(
         session,
         transport_key,
         fallback_key,
+        CHANNEL_FRAGMENT_PLAINTEXT_LEN,
         sender,
         idle_timeout,
         false,
@@ -56,6 +72,7 @@ pub(crate) fn run_rpc_channel_with_poll(
     session: &mut XiaomiKcpSession,
     transport_key: &[u8; 32],
     fallback_key: Option<&[u8; 32]>,
+    max_fragment_plaintext_len: usize,
     sender: &PluginRouteGuard,
     idle_timeout: Duration,
     allow_unwrapped_rpc: bool,
@@ -65,8 +82,9 @@ pub(crate) fn run_rpc_channel_with_poll(
     mut on_poll: impl FnMut() -> anyhow::Result<Vec<Vec<u8>>>,
 ) -> anyhow::Result<()> {
     let submit = |session: &mut XiaomiKcpSession, bytes: &[u8]| {
-        let result = wrap_packet_bytes(bytes)
-            .and_then(|packet| send_encrypted_packet(session, transport_key, &packet));
+        let result = wrap_packet_bytes(bytes).and_then(|packet| {
+            send_encrypted_packet_with_mtu(session, transport_key, &packet, max_fragment_plaintext_len)
+        });
         on_send_result(bytes, result.is_ok());
         result
     };

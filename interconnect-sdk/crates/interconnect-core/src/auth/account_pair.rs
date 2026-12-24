@@ -186,14 +186,18 @@ impl LocalAccountCredential {
         sender_public: &[u8],
         receiver_public: &[u8],
     ) -> anyhow::Result<VerifiedXiaomiPeer> {
-        verify_encrypted_peer_credential(
+        let peer = verify_encrypted_peer_credential(
             &self.level2_der,
             Some(self.uid()),
             encrypted,
             raw_shared,
             sender_public,
             receiver_public,
-        )
+        )?;
+        if peer.subject.did == self.identity.did {
+            bail!("Xiaomi AccountPair peer matches the local device identity");
+        }
+        Ok(peer)
     }
 }
 
@@ -1018,5 +1022,26 @@ fn parse_account_pair(
         bail!("Xiaomi AccountPair discriminator does not match payload");
     }
     Ok(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::cert_enrol::local_test_identity::TestAuthority;
+
+    #[test]
+    fn account_pair_rejects_self_authentication() {
+        let authority = TestAuthority::new();
+        let (_, identity) = authority.identity("fixture-account");
+
+        let mut client = AccountPairClient::new(identity.clone(), Vec::new()).unwrap();
+        let mut server = AccountPairServer::new(identity, Vec::new()).unwrap();
+        let client_notify = client.start().unwrap();
+        let server_notify = server.handle_client_notify(&client_notify).unwrap();
+        let err = client
+            .handle_server_notify(&server_notify)
+            .expect_err("AccountPair 必须拒绝本机自认证");
+        assert!(err.to_string().contains("local device identity"), "got: {err}");
+    }
 }
 

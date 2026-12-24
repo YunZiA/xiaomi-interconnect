@@ -12,3 +12,4 @@ pub use data::P2pDataChannel;
 pub use dial::{P2pDial, P2pOpening};
 pub use handoff::{P2pHandoff, P2pLocal};
 pub use inbound::{server_endpoint, P2pClient, P2pServices, P2pSocket};
+pub(crate) use inbound::{run_wlan_upgrade, WlanP2pUpgradeRun};

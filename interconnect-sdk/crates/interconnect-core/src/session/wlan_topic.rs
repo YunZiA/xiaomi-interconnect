@@ -55,6 +55,18 @@ impl WlanTopicSession {
         self.networking.take_updates()
     }
 
+    /// 本地运行代次停止时向已连通的 MessageCenter 根会话发送一次下线通知。
+    pub(super) fn notify_shutdown_offline(
+        &mut self,
+        auth: &mut AuthenticatedWlan,
+        local_info: &TrustedDeviceInfoFrame,
+    ) -> Result<()> {
+        if !self.connected() {
+            return Ok(());
+        }
+        self.networking.send_offline_notify(auth, local_info)
+    }
+
     pub(super) fn prepare(&mut self, auth: &mut AuthenticatedWlan, local_info: &TrustedDeviceInfoFrame) -> Result<()> {
         ensure!(self.phase != Phase::Closed, "MessageCenter 主线路已关闭");
         if self.connected() {
@@ -302,6 +314,134 @@ mod tests {
         });
         let ack_bad_pkt = encode_protocol_miconnect_frame(local_id, peer_id, conn_id, &ack_bad, Some(client.keys())).unwrap();
         client.transport().send_message(&encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &ack_bad_pkt).unwrap()).unwrap();
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn recv_networking_payloads(
+        auth: &mut AuthenticatedWlan,
+        expected: usize,
+        timeout: Duration,
+    ) -> Vec<Vec<u8>> {
+        let mut received = Vec::new();
+        let deadline = Instant::now() + timeout;
+        while received.len() < expected && Instant::now() < deadline {
+            for msg in auth.poll_messages().unwrap() {
+                let pkt = decode_trans_packet(&msg).unwrap();
+                if pkt.data_type == TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2 {
+                    let (_, encrypted, body) = decode_phys_reuse_payload_v2(pkt.payload).unwrap();
+                    let clear = if encrypted {
+                        auth.keys().open_inbound(body).unwrap()
+                    } else {
+                        body.to_vec()
+                    };
+                    let (module, module_body) = decode_typed_module_payload(&clear).unwrap();
+                    if module == PayloadModule::Networking {
+                        received.push(module_body.to_vec());
+                    }
+                }
+            }
+            if received.len() < expected {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        received
+    }
+
+    #[test]
+    fn shutdown_offline_notify_only_fires_after_device_info_sync() {
+        use crate::wire::sync_frame::{
+            build_device_offline_notify, parse_device_info_exchange, DeviceInfoExchange,
+        };
+
+        let authority = TestAuthority::new();
+        let (server_profile, server_identity) = authority.identity("fixture-account");
+        let (client_profile, client_identity) = authority.identity("fixture-account");
+        let root = std::env::temp_dir().join(format!("sdk-topic-offline-{}", uuid::Uuid::new_v4()));
+        let server_root = root.clone();
+        let listener = XiaomiKcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let endpoint = listener.local_addr().unwrap();
+
+        let local_info = TrustedDeviceInfoFrame {
+            device_name: "Demo-PC".to_owned(),
+            device_type: 4,
+            device_id: server_profile.device_id_short_hex(),
+            device_id_short: server_profile.device_id_short_hex(),
+            build_region: "cn".to_owned(),
+            adv_key: vec![0xAB; 32],
+            medium_types: 0,
+            ..Default::default()
+        };
+        let server_info = local_info.clone();
+
+        let server = std::thread::spawn(move || {
+            let stop = StopToken::default();
+            let mut stores = IdentityStores::load_for_generation(
+                BootstrapPaths::for_data_dir(&server_root.join("server")),
+                &server_identity,
+                stop.clone(),
+            )
+            .unwrap();
+            let socket = listener.accept(Duration::from_secs(5)).unwrap();
+            let mut auth = accept_authenticated(
+                socket,
+                &server_identity,
+                &server_profile,
+                "测试服务端",
+                &mut stores,
+                &P2pPolicy::default(),
+                &stop,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let mut topic = WlanTopicSession::new(&auth);
+            let mut server_queue = VecDeque::new();
+            let req = recv_logical_frame(&mut auth, &mut server_queue);
+            topic.handle_logical(&mut auth, &req).unwrap();
+
+            // 尚未同步过设备信息前，优雅关闭通知必须是无副作用的空操作。
+            topic.notify_shutdown_offline(&mut auth, &server_info).unwrap();
+            // 常规 prepare 只发送 SyncDeviceInfo，不发送 ChangeNotify(7)。
+            topic.prepare(&mut auth, &server_info).unwrap();
+            // 同步过设备信息后，优雅关闭才发送 ChangeNotify(7)。
+            topic.notify_shutdown_offline(&mut auth, &server_info).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        });
+
+        let stop = StopToken::default();
+        let mut stores = IdentityStores::load_for_generation(
+            BootstrapPaths::for_data_dir(&root.join("client")),
+            &client_identity,
+            stop.clone(),
+        )
+        .unwrap();
+        let mut client = connect_authenticated(
+            endpoint,
+            &client_identity,
+            &client_profile,
+            "测试客户端",
+            &mut stores,
+            &P2pPolicy::default(),
+            &stop,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let (local_id, peer_id, conn_id) = client.route_ids();
+        let req = request_inner_frame(master_message_center_request());
+        let req_pkt = encode_protocol_miconnect_frame(local_id, peer_id, conn_id, &req, Some(client.keys())).unwrap();
+        client.transport().send_message(&encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &req_pkt).unwrap()).unwrap();
+
+        let frames = recv_networking_payloads(&mut client, 2, Duration::from_secs(5));
+        assert_eq!(frames.len(), 2, "应依次收到 SyncDeviceInfo 与优雅关闭 ChangeNotify(7)");
+
+        match parse_device_info_exchange(&frames[0]).expect("first frame must be SyncDeviceInfo") {
+            DeviceInfoExchange::Request { device } => assert_eq!(device.medium_types, 0),
+            _ => panic!("expected first networking frame to be DeviceInfoExchange::Request"),
+        }
+
+        let expected_offline = build_device_offline_notify(&local_info).expect("expected offline notify");
+        assert_eq!(frames[1], expected_offline);
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(root);

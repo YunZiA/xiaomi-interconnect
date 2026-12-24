@@ -107,11 +107,20 @@ impl ChannelRpcClient {
         let mut session = XiaomiKcpSession::connect(endpoint.address)?;
         session.send_message(&build_negotiation_request(endpoint.channel_id))?;
         let reply = session.receive_message(NEGOTIATION_TIMEOUT)?;
-        parse_negotiation_response(&reply, endpoint.channel_id)?;
+        let negotiated = parse_negotiation_response_info(&reply, endpoint.channel_id)?;
+        if negotiated.mtu != DEFAULT_CHANNEL_MTU || negotiated.response_choice != 4 {
+            tracing::info!(
+                server_channel_id = endpoint.channel_id,
+                mtu = negotiated.mtu,
+                response_choice = negotiated.response_choice,
+                "Xiaomi Channel 数据通道协商使用了非默认参数"
+            );
+        }
         Ok(ChannelSocketConnection {
             session,
             server_channel_id: endpoint.channel_id,
             transport_key: self.transport_key,
+            max_fragment_plaintext_len: negotiated.max_fragment_plaintext_len(),
         })
     }
 
@@ -144,9 +153,25 @@ impl ChannelRpcClient {
                 Err(error) => return Err(error),
             }
         };
-        parse_negotiation_response(&reply, response.server_channel_id)?;
+        let negotiated = parse_negotiation_response_info(&reply, response.server_channel_id)?;
+        if negotiated.mtu != DEFAULT_CHANNEL_MTU || negotiated.response_choice != 4 {
+            tracing::info!(
+                server_channel_id = response.server_channel_id,
+                mtu = negotiated.mtu,
+                response_choice = negotiated.response_choice,
+                "Xiaomi Channel 数据通道协商使用了非默认参数"
+            );
+        }
         anyhow::ensure!(active(), "逻辑路由已关闭");
-        Ok((ChannelSocketConnection { session, server_channel_id: response.server_channel_id, transport_key: self.transport_key }, fallback))
+        Ok((
+            ChannelSocketConnection {
+                session,
+                server_channel_id: response.server_channel_id,
+                transport_key: self.transport_key,
+                max_fragment_plaintext_len: negotiated.max_fragment_plaintext_len(),
+            },
+            fallback,
+        ))
     }
 
     /// 逻辑通道关闭或运行代次停止时，中止数据通道协商等待。
@@ -164,12 +189,21 @@ impl ChannelRpcClient {
         let reply = super::receive_negotiation_until(
             &mut session, std::time::Instant::now() + NEGOTIATION_TIMEOUT, stop, alive,
         )?;
-        parse_negotiation_response(&reply, endpoint.channel_id)?;
+        let negotiated = parse_negotiation_response_info(&reply, endpoint.channel_id)?;
+        if negotiated.mtu != DEFAULT_CHANNEL_MTU || negotiated.response_choice != 4 {
+            tracing::info!(
+                server_channel_id = endpoint.channel_id,
+                mtu = negotiated.mtu,
+                response_choice = negotiated.response_choice,
+                "Xiaomi Channel 数据通道协商使用了非默认参数"
+            );
+        }
         super::check_negotiation_running(stop, alive)?;
         Ok(ChannelSocketConnection {
             session,
             server_channel_id: endpoint.channel_id,
             transport_key: self.transport_key,
+            max_fragment_plaintext_len: negotiated.max_fragment_plaintext_len(),
         })
     }
 

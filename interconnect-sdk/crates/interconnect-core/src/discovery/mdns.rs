@@ -69,8 +69,6 @@ pub struct LyraAdvertisementConfig {
     pub state_version: i16,
     pub kcp_port: u16,
     pub advertising_index: u8,
-    /// 本机驱动和策略允许声明 P2P 介质；默认不声明。
-    pub advertise_p2p: bool,
     /// 业务提供的已编码扩展 TLV；发现层无需识别载荷的业务结构。
     pub extensions: Vec<(u8, Vec<u8>)>,
 }
@@ -93,7 +91,6 @@ impl LyraAdvertisementConfig {
             state_version,
             kcp_port,
             advertising_index,
-            advertise_p2p: false,
             extensions: Vec::new(),
         };
         config.validate()?;
@@ -203,10 +200,15 @@ impl ContinuityAdvertiser {
         Ok(())
     }
 
-fn unregister(&mut self) {
+    fn unregister(&mut self) {
         if self.active {
-            let _ = self.daemon.unregister(&self.fullname);
-            let _ = self.daemon.shutdown();
+            // 等待后台 mDNS 线程实际刷出 TTL=0 的 Goodbye 报文后再关闭，避免进程退出时竞态丢失。
+            if let Ok(receiver) = self.daemon.unregister(&self.fullname) {
+                let _ = receiver.recv_timeout(std::time::Duration::from_millis(250));
+            }
+            if let Ok(receiver) = self.daemon.shutdown() {
+                let _ = receiver.recv_timeout(std::time::Duration::from_millis(250));
+            }
             self.active = false;
         }
     }
@@ -225,9 +227,19 @@ impl DiscoveredXiaomiDevice {
         self.account_hash == Some(expected)
     }
 
-    /// 仅手机和平板支持当前桌面端的后台互联会话；不限制设备发现和手动业务。
+    /// 返回该设备的规范类型分类。
+    pub fn device_kind(&self) -> crate::device_type::DeviceKind {
+        crate::device_type::DeviceKind::from_label(&self.device_type)
+    }
+
+    /// 返回桌面端面向该设备类型开放的业务能力集合。
+    pub fn capabilities(&self) -> crate::device_type::DeviceCapabilities {
+        self.device_kind().capabilities()
+    }
+
+    /// 小米手机、平板与电脑/Mac 支持当前桌面端的后台 WLAN 自动互联会话；不限制设备发现和手动业务。
     pub fn supports_automatic_session(&self) -> bool {
-        crate::device_type::supports_automatic_session_label(&self.device_type)
+        self.capabilities().automatic_session
     }
 
     /// 将 mDNS A/AAAA 地址与 AppData 携带的动态 KCP 端口组合为候选套接字地址；
@@ -301,9 +313,14 @@ impl DiscoveredXiaomiDevice {
     }
 }
 
-/// 当前后台互联会话支持的原生设备类型。
+/// 当前后台 WLAN 自动互联会话支持的原生设备类型（手机、平板与电脑/Mac）。
 pub fn supports_automatic_session_type(device_type: u32) -> bool {
     crate::device_type::supports_automatic_session_type(device_type)
+}
+
+/// 当前 BLE GATT 主动业务会话与轮询支持的原生设备类型（仅小米手机与小米平板）。
+pub fn supports_ble_automatic_session_type(device_type: u32) -> bool {
+    crate::device_type::supports_ble_automatic_session_type(device_type)
 }
 
 const LYRA_APP_DATA_FIXED_HEADER_LEN: usize = 16;
@@ -330,10 +347,9 @@ fn build_lyra_service_info(config: &LyraAdvertisementConfig, host: &dyn HostAdap
         bail!("system clock is invalid for Lyra advertising");
     }
     let timestamp = timestamp_ms.to_string();
-    // 不声明本平台无法加入的 Wi-Fi Direct（32），否则手机会先问 P2P 升级、
-    // 被拒后再等 ~15 秒超时才回落 WLAN（MiShare 起传慢的直接原因）。
-    let medium_type = (LYRA_MEDIUM_TYPE_WIFI_LAN | 2 | if config.advertise_p2p { 32 } else { 0 })
-        .to_string();
+    // mDNS TXT `MediumType` 必须为单个接口介质枚举（`256` = `wifi_lan1`），不可按位或拼接 `2`/`32`；
+    // 小米原生 `DiscoveryPlatformMdns` 用精确枚举表校验该字段，非法位掩码会被清零为未知介质。
+    let medium_type = LYRA_MEDIUM_TYPE_WIFI_LAN.to_string();
     let properties = [
         ("AppData", app_data_b64.as_str()),
         ("MediumType", medium_type.as_str()),
@@ -1011,23 +1027,33 @@ mod ble_advertisement_tests {
     }
 
     #[test]
-    fn ble_and_mdns_use_the_same_mobile_whitelist_and_unknown_type() {
-        for (kind, label, allowed) in [
-            (None, "xiaomi_unknown", false),
-            (Some(1), "xiaomi_phone", true),
-            (Some(2), "xiaomi_pad", true),
-            (Some(3), "xiaomi_tv", false),
-            (Some(4), "xiaomi_pc", false),
-            (Some(5), "xiaomi_sound", false),
-            (Some(19), "xiaomi_watch", false),
-            (Some(255), "xiaomi_type_255", false),
+    fn ble_and_mdns_use_consistent_automatic_session_whitelists() {
+        for (kind, label, wlan_allowed, ble_allowed) in [
+            (None, "xiaomi_unknown", false, false),
+            (Some(1), "xiaomi_phone", true, true),
+            (Some(2), "xiaomi_pad", true, true),
+            (Some(3), "xiaomi_tv", false, false),
+            (Some(4), "xiaomi_pc", true, false),
+            (Some(5), "xiaomi_sound", false, false),
+            (Some(11), "apple_iphone", false, false),
+            (Some(13), "apple_mac", true, false),
+            (Some(19), "xiaomi_watch", false, false),
+            (Some(21), "other_pc", true, false),
+            (Some(255), "xiaomi_type_255", false, false),
         ] {
             let mut adv = advertisement(vec![1, 2, 3, 4], Some("示例设备"));
             adv.device_type = kind;
             let device = DiscoveredXiaomiDevice::from_ble_advertisement(&adv).unwrap();
             assert_eq!(device.device_type, label);
-            assert_eq!(device.supports_automatic_session(), allowed);
-            assert_eq!(super::supports_automatic_session_type(u32::from(kind.unwrap_or(0))), allowed);
+            assert_eq!(device.supports_automatic_session(), wlan_allowed);
+            assert_eq!(
+                super::supports_automatic_session_type(u32::from(kind.unwrap_or(0))),
+                wlan_allowed
+            );
+            assert_eq!(
+                super::supports_ble_automatic_session_type(u32::from(kind.unwrap_or(0))),
+                ble_allowed
+            );
         }
     }
 
@@ -1107,5 +1133,75 @@ mod ble_advertisement_tests {
         assert_eq!(visible[0].ip_addresses, vec!["192.0.2.10".to_string()]);
         assert_eq!(visible[0].kcp_port, Some(52117));
         assert!(visible[0].observed_at_ms >= now_ms);
+    }
+
+    #[test]
+    fn lyra_mdns_service_publishes_single_wifi_lan1_medium_type() {
+        use crate::domain::{hardware::HardwareDescriptor, peer::ShortDeviceId};
+        use crate::host_api::{
+            HostAdapter, HostSnapshot, LocalCapabilities, LocalDeviceDescriptor,
+            LocalInterfaceInfo, LocalNetworkIdentity,
+        };
+        use std::net::Ipv4Addr;
+
+        struct LanHost;
+        impl HostAdapter for LanHost {
+            fn snapshot(&self) -> HostSnapshot {
+                HostSnapshot {
+                    revision: 1,
+                    identity_revision: 1,
+                    local_device: LocalDeviceDescriptor {
+                        device_id: "CAFEBABE".into(),
+                        device_name: "Demo-PC".into(),
+                        device_type: 4,
+                        local_ble_short_id: ShortDeviceId::from_hex("CAFEBABE").unwrap(),
+                        model_name: String::new(),
+                        capabilities: LocalCapabilities {
+                            business_services: Vec::new(),
+                            mdns_extensions: Vec::new(),
+                        },
+                    },
+                    account: None,
+                }
+            }
+            fn hardware_descriptor(&self) -> HardwareDescriptor {
+                ["fixture", "fixture", "fixture", "fixture"]
+                    .map(String::from)
+                    .into()
+            }
+            fn local_interfaces(&self) -> Vec<LocalInterfaceInfo> {
+                vec![LocalInterfaceInfo {
+                    name: "wlan-fixture".into(),
+                    address: Ipv4Addr::new(192, 168, 250, 10),
+                    netmask: Ipv4Addr::new(255, 255, 255, 0),
+                    running: true,
+                    point_to_point: false,
+                }]
+            }
+            fn local_network_identity(&self) -> LocalNetworkIdentity {
+                LocalNetworkIdentity::default()
+            }
+        }
+
+        let config = super::LyraAdvertisementConfig::new(
+            "demo-raw-device-id",
+            "Demo-PC",
+            super::LYRA_PC_DEVICE_TYPE,
+            [0x12, 0x34],
+            1234,
+            super::FIXED_INBOUND_KCP_PORT,
+            1,
+        )
+        .expect("valid LyraAdvertisementConfig");
+        let service = super::build_lyra_service_info(&config, &LanHost)
+            .expect("build Lyra mDNS ServiceInfo");
+
+        assert_eq!(
+            service.get_property_val_str("MediumType"),
+            Some("256"),
+            "mDNS TXT MediumType 必须为单个 wifi_lan1 枚举 256，不可拼接 2/32 位掩码"
+        );
+        assert!(service.get_property_val_str("AppData").is_some_and(|v| !v.is_empty()));
+        assert!(service.get_property_val_str("TS").is_some_and(|v| !v.is_empty()));
     }
 }

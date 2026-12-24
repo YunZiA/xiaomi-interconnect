@@ -88,11 +88,59 @@ pub(super) struct Upgrade {
     pub id: u32,
     pub short_id: String,
     pub name: String,
+    pub local_device_type: u32,
     pub uid: String,
     pub credential: Vec<u8>,
     pub keys: DirectionalD2dKeys,
     pub peer: Option<PeerIdentity>,
     pub request: LogiConnRequestFrame,
+}
+
+/// 由已认证 WLAN 子路由移交的 P2P 升级参数；在引擎追踪的工作线程上同步执行。
+pub(crate) struct WlanP2pUpgradeRun {
+    pub client: P2pClient,
+    pub config: WifiP2pConfig,
+    pub local_id: u8,
+    pub peer_id: u8,
+    pub id: u32,
+    pub short_id: String,
+    pub name: String,
+    pub local_device_type: u32,
+    pub uid: String,
+    pub credential: Vec<u8>,
+    pub keys: DirectionalD2dKeys,
+    pub peer: PeerIdentity,
+    pub request: LogiConnRequestFrame,
+}
+
+/// 同步执行由已认证 WLAN 会话移交的 Wi-Fi Direct 升级，复用统一 P2P 协议状态机与入组守卫。
+pub(crate) fn run_wlan_upgrade(run: WlanP2pUpgradeRun) -> anyhow::Result<()> {
+    run.client.stop.check()?;
+    let endpoint = server_endpoint(&run.config)?;
+    anyhow::ensure!(
+        run.client.policy.p2p_upgrade_allowed_for_service(true, false),
+        "Wi-Fi Direct 升级不可用"
+    );
+    Upgrade {
+        client: run.client,
+        config: run.config,
+        local_id: run.local_id,
+        peer_id: run.peer_id,
+        id: run.id,
+        short_id: run.short_id,
+        name: run.name,
+        local_device_type: if run.local_device_type == 0 {
+            crate::identity::cert_enrol::XIAOMI_DEVICE_TYPE_PC
+        } else {
+            run.local_device_type
+        },
+        uid: run.uid,
+        credential: run.credential,
+        keys: run.keys,
+        peer: Some(run.peer),
+        request: run.request,
+    }
+    .run(endpoint)
 }
 
 impl Upgrade {
@@ -133,7 +181,7 @@ impl Upgrade {
         session.send_message(&p2p::encode_physical_sync(&p2p::P2pPhysicalInfo {
             device_id: &self.short_id,
             device_name: &self.name,
-            device_type: 4,
+            device_type: if self.local_device_type == 0 { 4 } else { self.local_device_type },
             account_hash: &hash,
             wifi_capabilities: capabilities,
             timestamp_ms: unix_ms(),
@@ -186,6 +234,9 @@ impl Upgrade {
             self.client.stop.check()?;
             if !routes.has_primary() && !shared() {
                 break;
+            }
+            if routes.has_active_sockets() {
+                idle = Instant::now() + IDLE;
             }
             if !introduced && started.elapsed() >= Duration::from_millis(1500) {
                 routes.open_primary(session)?;

@@ -1061,4 +1061,35 @@ mod mock_ble {
         engine.stop().unwrap();
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn connect_rejects_local_identity_and_local_listener_without_blocking_peer_loopback() {
+        let authority = TestAuthority::new();
+        let (left_profile, left_identity) = authority.identity("fixture-account");
+        let (right_profile, right_identity) = authority.identity("fixture-account");
+        let left_short_id = ShortDeviceId::from_cert_did(&left_identity.did).unwrap();
+        let right_short_id = ShortDeviceId::from_cert_did(&right_identity.did).unwrap();
+        let root = std::env::temp_dir().join(format!("sdk-no-self-dial-{}", uuid::Uuid::new_v4()));
+        let (left, _, _) = create_engine(root.join("left"), left_profile, left_identity, "fixture-left", false);
+        let (right, _, _) = create_engine(root.join("right"), right_profile, right_identity, "fixture-right", false);
+        left.start().unwrap();
+        right.start().unwrap();
+        let left_port = left.snapshot().wlan_endpoint.unwrap().port();
+        let right_port = right.snapshot().wlan_endpoint.unwrap().port();
+        assert_ne!(left_port, right_port);
+
+        // 拨向本机监听地址或本机证书短 ID 必须被直接拒绝。
+        let self_ep = SocketAddr::from(([127, 0, 0, 1], left_port));
+        assert!(left.connect_verified_endpoint(right_short_id, self_ep).is_err());
+        let remote_ep = SocketAddr::from(([127, 0, 0, 1], right_port));
+        assert!(left.connect_verified_endpoint(left_short_id, remote_ep).is_err());
+
+        // 同机不同端口的两个独立引擎经 127.0.0.1 互连仍应成功。
+        let task = left.connect_verified_endpoint(right_short_id, remote_ep).unwrap();
+        assert_eq!(task.wait_ready(Duration::from_secs(15)).state, crate::sdk::ConnectionState::Ready);
+
+        left.stop().unwrap();
+        right.stop().unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

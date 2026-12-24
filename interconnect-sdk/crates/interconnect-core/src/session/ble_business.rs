@@ -4,7 +4,7 @@ use prost::Message;
 use std::{borrow::Cow, future::Future, sync::Arc, time::Duration};
 use crate::{
     ble_proto::{BleSessionManager, GattClient, GattFrameReassembler, retry_gatt_transport_error},
-    driver_api::{BleAddress, GattNotifications, ConnectionAdmission},
+    driver_api::{BleEndpoint, GattNotifications, ConnectionAdmission},
 };
 
 #[cfg(test)]
@@ -26,7 +26,7 @@ pub struct BleInteractiveRetryPolicy {
 /// 不在准入失败或对端主动断开业务时重新执行任务。
 pub async fn run_interactive_gatt_retry<T, Fut>(
     manager: &BleSessionManager,
-    address: BleAddress,
+    endpoint: BleEndpoint,
     admission: ConnectionAdmission<'_>,
     policy: BleInteractiveRetryPolicy,
     run: impl FnMut(Arc<GattClient>) -> Fut,
@@ -34,7 +34,8 @@ pub async fn run_interactive_gatt_retry<T, Fut>(
 where
     Fut: Future<Output = anyhow::Result<T>>,
 {
-    let (value, _lease) = run_interactive_gatt_retry_with_lease(manager, address, admission, policy, run).await?;
+    let (value, _lease) =
+        run_interactive_gatt_retry_with_lease(manager, endpoint, admission, policy, run).await?;
     Ok(value)
 }
 
@@ -49,7 +50,7 @@ pub struct InteractiveGattLease {
 /// 与普通交互重试具有相同的准入及失败规则，但成功时移交会话租约而非立即释放。
 pub async fn run_interactive_gatt_retry_with_lease<T, Fut>(
     manager: &BleSessionManager,
-    address: BleAddress,
+    endpoint: BleEndpoint,
     admission: ConnectionAdmission<'_>,
     policy: BleInteractiveRetryPolicy,
     mut run: impl FnMut(Arc<GattClient>) -> Fut,
@@ -58,10 +59,10 @@ where
     Fut: Future<Output = anyhow::Result<T>>,
 {
     let priority = manager.enter_interactive()?;
-    let device = manager.acquire(address).await?;
+    let device = manager.acquire_endpoint(&endpoint).await?;
     for attempt in 0..2 {
         anyhow::ensure!(admission(), "BLE {} endpoint admission expired", policy.operation);
-        let client = match manager.connect(address, admission).await {
+        let client = match manager.connect_endpoint(endpoint.clone(), admission).await {
             Ok(client) => Arc::new(client),
             Err(_) if attempt == 0 => {
                 tokio::time::sleep(policy.delay).await;
@@ -89,7 +90,7 @@ where
 /// 对不能重复执行的业务（例如已经提交确认的互传）只允许一次 GATT 会话尝试。
 pub async fn run_interactive_gatt_once<T, Fut>(
     manager: &BleSessionManager,
-    address: BleAddress,
+    endpoint: BleEndpoint,
     admission: ConnectionAdmission<'_>,
     operation: &'static str,
     run: impl FnOnce(GattClient) -> Fut,
@@ -98,9 +99,9 @@ where
     Fut: Future<Output = anyhow::Result<T>>,
 {
     let _priority = manager.enter_interactive()?;
-    let _device = manager.acquire(address).await?;
+    let _device = manager.acquire_endpoint(&endpoint).await?;
     anyhow::ensure!(admission(), "BLE {operation} endpoint admission expired");
-    let client = manager.connect(address, admission).await?;
+    let client = manager.connect_endpoint(endpoint, admission).await?;
     anyhow::ensure!(admission(), "BLE {operation} endpoint admission changed");
     run(client).await
 }
@@ -736,6 +737,7 @@ impl BlePayloadMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver_api::BleAddress;
 
     #[test]
     fn business_request_keeps_explicit_policy_and_fixed_wire_fields() {
@@ -954,14 +956,23 @@ mod tests {
         assert_eq!(client.pending_open_key(), Some(key));
         let route = (1, 2, 100);
         let request = message_center_request(true);
-        let manager = BleSessionManager::new(Arc::new(super::lifecycle_tests::FixtureConnector::default()));
-        let gatt = manager.connect(BleAddress([2, 0, 0, 0, 0, 1]), &|| true).await.unwrap();
+        use crate::driver_api::GattConnector;
+        let connector = Arc::new(super::lifecycle_tests::FixtureConnector::default());
+        let endpoint = connector
+            .endpoint_for_address(BleAddress([2, 0, 0, 0, 0, 1]))
+            .unwrap();
+        let manager = BleSessionManager::new(connector);
+        let gatt = manager.connect_endpoint(endpoint, &|| true).await.unwrap();
         manager.request_stop();
         assert!(client.open_authenticated(&gatt, route, &request).await.is_err());
         assert!(client.active_keys.is_none());
         assert_eq!(client.pending_open_key(), Some(key));
-        let manager = BleSessionManager::new(Arc::new(super::lifecycle_tests::FixtureConnector::default()));
-        let gatt = manager.connect(BleAddress([2, 0, 0, 0, 0, 1]), &|| true).await.unwrap();
+        let connector = Arc::new(super::lifecycle_tests::FixtureConnector::default());
+        let endpoint = connector
+            .endpoint_for_address(BleAddress([2, 0, 0, 0, 0, 1]))
+            .unwrap();
+        let manager = BleSessionManager::new(connector);
+        let gatt = manager.connect_endpoint(endpoint, &|| true).await.unwrap();
         client.open_authenticated(&gatt, route, &request).await.unwrap();
         assert!(client.pending_open_key().is_none());
         assert!(client.open_authenticated(&gatt, route, &request).await.is_err());

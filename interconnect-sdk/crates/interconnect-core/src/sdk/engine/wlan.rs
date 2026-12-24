@@ -4,11 +4,16 @@ use super::{authenticated::AuthenticatedGeneration, EngineInner, EngineState, Ho
 use crate::netbus::peer::ShortDeviceId;
 use crate::sdk::{AuthenticatedTrust, ChannelDirection, EngineEvent, MediumKind};
 use crate::{
+    channel_rpc::run_rpc_channel_with_poll,
     discovery::mdns::{bounded_advertisement_name, ContinuityAdvertiser, LyraAdvertisementConfig},
     driver_api::StopToken,
     identity::bootstrap::BootstrapPaths,
+    netbus::session_registry::SessionHandle,
+    sdk::{ChannelContext, CloseReason, ServiceChannelKind, ServiceRegistry},
+    service_contract::inline::InlineBusinessRegistry,
     session::{
         identity::IdentityStores,
+        p2p::{run_wlan_upgrade, server_endpoint, P2pClient, P2pServices, P2pSocket, WlanP2pUpgradeRun},
         protocol::current_lyra_state_version,
         wlan_auth::{accept_authenticated_for_services, connect_authenticated_for_peer_tracked, AuthenticatedWlan},
         wlan_rpc::WlanRpcSession,
@@ -68,7 +73,6 @@ impl WlanGeneration {
                 endpoint.port(),
                 advertising_index,
             )?;
-            config.advertise_p2p = inner.p2p.p2p_advertise_medium();
             config.extensions = snapshot.local_device.capabilities.mdns_extensions.clone();
             for specification in inner.registry.specifications() {
                 config.extensions.extend(
@@ -184,7 +188,6 @@ impl WlanGeneration {
             current_lyra_state_version()?, endpoint.port(),
             self.advertising_index.fetch_add(1, Ordering::Relaxed).wrapping_add(1),
         )?;
-        config.advertise_p2p = inner.p2p.p2p_advertise_medium();
         config.extensions = snapshot.local_device.capabilities.mdns_extensions.clone();
         for specification in inner.registry.specifications() {
             config.extensions.extend(specification.mdns_extensions.into_iter().map(|record| (record.tag, record.payload)));
@@ -264,9 +267,9 @@ impl EngineInner {
                                     });
                             if let Err(error) = result {
                                 if log_stop.is_stopped() {
-                                    tracing::debug!(%error, "WLAN 入站会话结束");
+                                    tracing::debug!(error = %format!("{error:#}"), "WLAN 入站会话结束");
                                 } else {
-                                    tracing::warn!(%error, "WLAN 入站会话结束");
+                                    tracing::warn!(error = %format!("{error:#}"), "WLAN 入站会话结束");
                                 }
                             }
                         })
@@ -330,7 +333,8 @@ impl EngineInner {
             &connection,
             wlan.auth.identity.clone(),
             BootstrapPaths::for_data_dir(&self.config.data_dir),
-        );
+        )
+        .with_p2p(self.p2p.clone(), self.host.clone());
         let mut ready_reported = false;
         let ready_deadline = Instant::now() + Duration::from_secs(20);
         let result = (|| -> Result<()> {
@@ -394,6 +398,109 @@ impl EngineInner {
                 for event in router.take_route_events() {
                     self.events.publish(event);
                 }
+                for upgrade in router.take_p2p_upgrades() {
+                    if let Err(error) = server_endpoint(&upgrade.config) {
+                        tracing::warn!(
+                            service = %upgrade.service_name,
+                            logi_conn_id = upgrade.logi_conn_id,
+                            %error,
+                            "WLAN RPC 收到的 P2P ServerAvailable 端点无效，跳过升级"
+                        );
+                        continue;
+                    }
+                    let inner = self.clone();
+                    let sessions = sessions.clone();
+                    let worker_stop = stop.clone();
+                    let peer = peer.clone();
+                    let account = wlan.auth.identity.uid.clone();
+                    let local_device_type = wlan.auth.identity.device_type;
+                    let short_id = local_info.device_id_short.clone();
+                    let local_name = local_info.device_name.clone();
+                    let credential = local_info
+                        .trusted_group
+                        .as_ref()
+                        .map(prost::Message::encode_to_vec)
+                        .unwrap_or_default();
+                    let service_name = upgrade.service_name.clone();
+                    let worker_service = service_name.clone();
+                    let wire_service = upgrade.wire_service.clone();
+                    let logi_conn_id = upgrade.logi_conn_id;
+                    if let Err(error) =
+                        self.spawn_worker(generation, "interconnect-wlan-p2p-upgrade", move || {
+                            // 单网卡切换至手机 P2P GO 期间，父级局域网 KCP 连接可能短暂断开；
+                            // 预先为已认证对端注册独立会话，确保数据通道准入与回调期间对端身份保持有效。
+                            let _direct_session = match sessions.register_direct_session(&peer) {
+                                Ok(guard) => guard,
+                                Err(error) => {
+                                    tracing::warn!(
+                                        service = %worker_service,
+                                        wire_service = %wire_service,
+                                        logi_conn_id,
+                                        %error,
+                                        "WLAN P2P 升级会话注册失败"
+                                    );
+                                    return;
+                                }
+                            };
+                            let services = Arc::new(EngineP2pServices {
+                                registry: inner.registry.clone(),
+                                sessions: sessions.clone(),
+                                stop: worker_stop.clone(),
+                                account: account.clone(),
+                            });
+                            let inline = InlineBusinessRegistry::for_generation(
+                                inner.registry.clone(),
+                                worker_stop.clone(),
+                                sessions.clone(),
+                            );
+                            let client = P2pClient::new(
+                                inner.p2p.clone(),
+                                worker_stop.clone(),
+                                services,
+                                inline,
+                            );
+                            let outcome = run_wlan_upgrade(WlanP2pUpgradeRun {
+                                client,
+                                config: upgrade.config,
+                                local_id: upgrade.local_id,
+                                peer_id: upgrade.peer_id,
+                                id: upgrade.logi_conn_id,
+                                short_id,
+                                name: local_name,
+                                local_device_type,
+                                uid: account,
+                                credential,
+                                keys: upgrade.keys,
+                                peer,
+                                request: upgrade.request,
+                            });
+                            if let Err(error) = outcome {
+                                if worker_stop.is_stopped() {
+                                    tracing::debug!(
+                                        service = %worker_service,
+                                        logi_conn_id,
+                                        error = %format!("{error:#}"),
+                                        "WLAN P2P 升级会话结束"
+                                    );
+                                } else {
+                                    tracing::warn!(
+                                        service = %worker_service,
+                                        logi_conn_id,
+                                        error = %format!("{error:#}"),
+                                        "WLAN P2P 升级会话失败"
+                                    );
+                                }
+                            }
+                        })
+                    {
+                        tracing::warn!(
+                            service = %service_name,
+                            logi_conn_id,
+                            %error,
+                            "启动 WLAN P2P 升级工作线程失败"
+                        );
+                    }
+                }
                 for negotiated in jobs {
                     let inner = self.clone();
                     let sessions = sessions.clone();
@@ -456,6 +563,15 @@ impl EngineInner {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
+            if message_center_root && stop.is_stopped() {
+                if let Ok(published) = wlan.auth.published.lock() {
+                    let local_info = published.1.clone();
+                    drop(published);
+                    if let Err(error) = router.notify_shutdown_offline(&mut connection, &local_info) {
+                        tracing::debug!(%error, "关闭 WLAN MessageCenter 时发送下线通知未完成");
+                    }
+                }
+            }
             Ok(())
         })();
         drop(router);
@@ -468,5 +584,98 @@ impl EngineInner {
             self.events.publish(EngineEvent::PeerDisconnected { peer });
         }
         result
+    }
+}
+
+/// 供已认证 WLAN 升级而来的 Wi-Fi Direct 会话同步服务注册表内的 Stream/RPC 处理器。
+struct EngineP2pServices {
+    registry: Arc<ServiceRegistry>,
+    sessions: SessionHandle,
+    stop: StopToken,
+    account: String,
+}
+
+impl P2pServices for EngineP2pServices {
+    fn accepts(&self, service: &str) -> bool {
+        self.sessions.is_active()
+            && self
+                .registry
+                .admitted_spec(service, AuthenticatedTrust::SameAccount, MediumKind::WifiP2p)
+                .is_ok()
+    }
+
+    fn serve_socket(&self, mut socket: P2pSocket) -> Result<()> {
+        ensure!(self.sessions.is_active(), "WLAN P2P 升级所属运行代次已结束");
+        let peer = socket
+            .peer
+            .ok_or_else(|| anyhow::anyhow!("WLAN P2P 数据通道缺少已认证对端"))?;
+        self.stop.check()?;
+        let route = self
+            .sessions
+            .routes
+            .register(&peer.short_id.to_string(), &socket.service_name);
+        let ctx = ChannelContext {
+            peer,
+            service_name: socket.service_name.clone(),
+            channel_id: socket.connection.server_channel_id,
+            medium: MediumKind::WifiP2p,
+            direction: ChannelDirection::Inbound,
+            trust: AuthenticatedTrust::SameAccount,
+            sender: route.sender(),
+        };
+        match self.registry.channel_kind(&socket.service_name) {
+            Some(ServiceChannelKind::Stream) => self
+                .registry
+                .serve_authenticated_stream_for_account(
+                    ctx,
+                    &mut socket.connection,
+                    &self.stop,
+                    socket.route_alive,
+                    Some(self.account.as_str()),
+                ),
+            Some(ServiceChannelKind::Rpc) => {
+                let mut rpc = self.registry.attach_authenticated_rpc(ctx)?;
+                let mut worker_poll = rpc.worker_poll();
+                let outcome = run_rpc_channel_with_poll(
+                    &mut socket.connection.session,
+                    &socket.connection.transport_key,
+                    None,
+                    socket.connection.max_fragment_plaintext_len,
+                    &route,
+                    rpc.idle_timeout(),
+                    false,
+                    || {
+                        !self.stop.is_stopped()
+                            && rpc.is_open()
+                            && socket.route_alive.load(Ordering::Acquire)
+                    },
+                    |payload| rpc.on_message(payload),
+                    |payload, submitted| rpc.on_send_result(payload, submitted),
+                    || worker_poll.as_mut().map_or_else(|| Ok(Vec::new()), |poll| poll()),
+                );
+                let reason = if self.stop.is_stopped() {
+                    CloseReason::GenerationStopped
+                } else if outcome.is_err() {
+                    CloseReason::TransportError
+                } else {
+                    CloseReason::LocalClosed
+                };
+                rpc.close(reason);
+                outcome
+            }
+            None => anyhow::bail!("WLAN P2P 数据通道目标服务未注册: {}", socket.service_name),
+        }
+    }
+
+    fn renew_on_keepalive(&self, _primary: &str) -> bool {
+        false
+    }
+
+    fn shared_link_active(
+        &self,
+        _peer: Option<&crate::domain::peer::PeerIdentity>,
+        _endpoint: SocketAddr,
+    ) -> bool {
+        false
     }
 }

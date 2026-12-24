@@ -15,7 +15,7 @@ use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
 use prost::Message;
 
 mod outbound;
-pub(super) use outbound::{OutboundQuick, QuickProgress, validate_expected_peer, local_credential};
+pub(super) use outbound::{OutboundQuick, PeerIdentityMismatchError, QuickProgress, validate_expected_peer, local_credential};
 
 /// 两个加密字段必须由同一条唯一的可信 D2D 记录解密和验证。
 /// 物理 DID 和线路选择器仅用于候选排序，不是认证证据。

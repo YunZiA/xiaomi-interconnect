@@ -250,6 +250,7 @@ impl P2pHandoff {
                 id,
                 short_id: local.short_id.into(),
                 name: local.name.into(),
+                local_device_type: crate::identity::cert_enrol::XIAOMI_DEVICE_TYPE_PC,
                 uid: local.account_uid.into(),
                 credential: local.credential.to_vec(),
                 keys: pending.keys,

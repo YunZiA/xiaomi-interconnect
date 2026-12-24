@@ -103,6 +103,7 @@ impl EngineInner {
                 &mut connection.session,
                 &connection.transport_key,
                 fallback_key.as_ref(),
+                connection.max_fragment_plaintext_len,
                 &route,
                 rpc.idle_timeout(),
                 allow_unwrapped_rpc,

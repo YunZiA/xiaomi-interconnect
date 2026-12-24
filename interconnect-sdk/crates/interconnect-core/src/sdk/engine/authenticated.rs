@@ -41,7 +41,7 @@ impl AuthenticatedGeneration {
         ensure!(ShortDeviceId::from_hex(&profile.device_id_short_hex()) == Some(snapshot.local_device.local_ble_short_id), "宿主 BLE 短标识与实例证书身份不一致");
         let stores = IdentityStores::load_for_generation(paths, &identity, stop.clone())?;
         let adv_key = *stores.adv_keys.local_key();
-        let mut info = build_local_trusted_device_info(inner.host.as_ref(), snapshot, &profile, &identity, &adv_key, &inner.p2p)?;
+        let mut info = build_local_trusted_device_info(inner.host.as_ref(), snapshot, &profile, &identity, &adv_key)?;
         // WLAN 未绑定前不能向 BLE 或其他介质声明可用的监听端口。
         info.kcp_port = 0;
         let device_name = info.device_name.clone();
@@ -50,7 +50,7 @@ impl AuthenticatedGeneration {
     }
 
     pub(super) fn build_info(&self, inner: &EngineInner, snapshot: &HostSnapshot, port: Option<u16>) -> Result<TrustedDeviceInfoFrame> {
-        let mut info = build_local_trusted_device_info(inner.host.as_ref(), snapshot, &self.profile, &self.identity, &self.adv_key, &inner.p2p)?;
+        let mut info = build_local_trusted_device_info(inner.host.as_ref(), snapshot, &self.profile, &self.identity, &self.adv_key)?;
         info.kcp_port = port.map_or(0, u32::from);
         Ok(info)
     }

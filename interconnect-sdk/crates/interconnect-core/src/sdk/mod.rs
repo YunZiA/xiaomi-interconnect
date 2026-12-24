@@ -32,7 +32,9 @@ pub mod topic {
 pub use topic::{TopicContext, TopicEnvelope, TopicHandler, TopicKey, TopicRegistry, TopicRouteContext, TopicSequencer};
 pub use crate::domain::topic::TopicAudience;
 pub use registry::{AdvExtensionRecord, ChannelProfile, MediumPolicy, RpcChannel, RpcChannelHandler, RpcWorkerPoll, ServiceRegistry, ServiceSpec, TrustPolicy, ServiceChannelKind, StreamChannelHandler, WlanChannelProfile};
-pub use crate::channel_rpc::{ChannelStreamLiveness, EncryptedChannelStream};
+pub use crate::channel_rpc::{
+    ChannelStreamLiveness, EncryptedChannelStream, OutboundStreamControlAction,
+};
 pub use crate::transport::p2p::{P2pPolicy, P2pPreference};
 pub use crate::netbus::session_registry::RoutePolicy;
 pub use crate::domain::failure::ChannelStreamCancelled;

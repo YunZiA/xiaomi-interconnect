@@ -267,18 +267,26 @@ pub struct ChannelSocketConnection {
     pub session: XiaomiKcpSession,
     pub server_channel_id: u32,
     pub transport_key: [u8; 32],
+    /// 协商后的加密分片最大明文长度（`min(peer_mtu, 0xff00) - 36`），默认 `CHANNEL_FRAGMENT_PLAINTEXT_LEN`。
+    pub max_fragment_plaintext_len: usize,
 }
 
 impl ChannelSocketJob {
     pub fn accept(self) -> anyhow::Result<ChannelSocketConnection> {
         let mut session = self.listener.accept(NEGOTIATION_TIMEOUT)?;
         let request = session.receive_message(NEGOTIATION_TIMEOUT)?;
-        parse_negotiation_request(&request, self.server_channel_id)?;
-        session.send_message(&build_negotiation_response(self.server_channel_id))?;
+        let negotiated = parse_negotiation_request_info(&request, self.server_channel_id)?;
+        if negotiated.version >= 1 {
+            session.send_message(&build_negotiation_response(self.server_channel_id))?;
+        } else {
+            // 对齐原生 ServerChannelListener::OnDataReceived：旧版客户端（version < 1）回显原请求帧。
+            session.send_message(&request)?;
+        }
         Ok(ChannelSocketConnection {
             session,
             server_channel_id: self.server_channel_id,
             transport_key: self.transport_key,
+            max_fragment_plaintext_len: negotiated.max_fragment_plaintext_len(),
         })
     }
 
@@ -313,13 +321,18 @@ impl ChannelSocketJob {
             }
         };
         let request = super::receive_negotiation_until(&mut session, deadline, stop, alive)?;
-        parse_negotiation_request(&request, self.server_channel_id)?;
+        let negotiated = parse_negotiation_request_info(&request, self.server_channel_id)?;
         super::check_negotiation_running(stop, alive)?;
-        session.send_message(&build_negotiation_response(self.server_channel_id))?;
+        if negotiated.version >= 1 {
+            session.send_message(&build_negotiation_response(self.server_channel_id))?;
+        } else {
+            session.send_message(&request)?;
+        }
         Ok(ChannelSocketConnection {
             session,
             server_channel_id: self.server_channel_id,
             transport_key: self.transport_key,
+            max_fragment_plaintext_len: negotiated.max_fragment_plaintext_len(),
         })
     }
 }
@@ -344,6 +357,7 @@ pub fn serve_rpc_socket_while(
     mut alive: impl FnMut() -> bool,
 ) -> anyhow::Result<()> {
     let cipher = new_channel_cipher(&connection.transport_key);
+    let max_fragment_plaintext_len = connection.max_fragment_plaintext_len;
     loop {
         if !alive() { return Ok(()); }
         let deadline = std::time::Instant::now() + BUSINESS_PACKET_TIMEOUT;
@@ -359,17 +373,23 @@ pub fn serve_rpc_socket_while(
             for outbound in poll.outbound {
                 if !alive() { return Ok(()); }
                 if let Ok(wrapped) = wrap_packet_bytes(&outbound) {
-                    let _ = send_encrypted_packet_with_cipher(
+                    let _ = send_encrypted_packet_with_cipher_and_mtu(
                         &mut connection.session,
                         &cipher,
                         &wrapped,
+                        max_fragment_plaintext_len,
                     );
                 }
             }
             for delivery in poll.deliveries {
                 if !alive() { return Ok(()); }
                 delivery.submit_with(|bytes| {
-                    send_encrypted_packet_with_cipher(&mut connection.session, &cipher, &wrap_packet_bytes(bytes)?)
+                    send_encrypted_packet_with_cipher_and_mtu(
+                        &mut connection.session,
+                        &cipher,
+                        &wrap_packet_bytes(bytes)?,
+                        max_fragment_plaintext_len,
+                    )
                 })?;
             }
             match receive_encrypted_business_packet_with_cipher_while(
@@ -408,10 +428,11 @@ pub fn serve_rpc_socket_while(
         for response in responses {
             if !alive() { return Ok(()); }
             match response {
-                ChannelResponse::Bytes(bytes) => send_encrypted_packet_with_cipher(
+                ChannelResponse::Bytes(bytes) => send_encrypted_packet_with_cipher_and_mtu(
                     &mut connection.session,
                     &cipher,
                     &wrap_packet_bytes(&bytes)?,
+                    max_fragment_plaintext_len,
                 )?,
                 ChannelResponse::File(file) => {
                     let metadata = wrap_packet_file_metadata(
@@ -419,7 +440,12 @@ pub fn serve_rpc_socket_while(
                         &file.mime_type,
                         &file.file_name,
                     )?;
-                    send_encrypted_packet_with_cipher(&mut connection.session, &cipher, &metadata)?;
+                    send_encrypted_packet_with_cipher_and_mtu(
+                        &mut connection.session,
+                        &cipher,
+                        &metadata,
+                        max_fragment_plaintext_len,
+                    )?;
                     let control = receive_encrypted_business_packet_with_cipher_while(
                         &mut connection.session,
                         &cipher,
@@ -427,13 +453,15 @@ pub fn serve_rpc_socket_while(
                         BUSINESS_PACKET_TIMEOUT,
                         &mut alive,
                     )?;
-                    EncryptedChannelStream::new(&mut connection.session, connection.transport_key).send_from_reader(
-                        &mut std::io::Cursor::new(file.data.as_ref()),
-                        file.data.len(),
-                        &control,
-                        CHANNEL_FILE_BLOCK_TIMEOUT,
-                        |_, _| alive(),
-                    )?;
+                    EncryptedChannelStream::new(&mut connection.session, connection.transport_key)
+                        .with_max_fragment_plaintext_len(max_fragment_plaintext_len)
+                        .send_from_reader(
+                            &mut std::io::Cursor::new(file.data.as_ref()),
+                            file.data.len(),
+                            &control,
+                            CHANNEL_FILE_BLOCK_TIMEOUT,
+                            |_, _| alive(),
+                        )?;
                 }
             }
         }

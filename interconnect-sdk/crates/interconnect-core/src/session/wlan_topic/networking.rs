@@ -9,8 +9,9 @@ use crate::{
     domain::metadata::PeerMetadata,
     wire::sync_frame::{
         build_adv_key_reply, build_adv_key_sync, build_device_info_reply, build_device_info_sync,
-        parse_adv_key_exchange, parse_change_notify, parse_device_info_exchange,
-        AdvKeyExchange, DeviceInfoExchange, ParsedChangeNotification, ADV_KEY_LEN,
+        build_device_offline_notify, parse_adv_key_exchange, parse_change_notify,
+        parse_device_info_exchange, AdvKeyExchange, DeviceInfoExchange, ParsedChangeNotification,
+        ADV_KEY_LEN,
     },
 };
 use std::time::{Duration, Instant};
@@ -70,6 +71,19 @@ impl Networking {
             self.requested_remote_key = true;
         }
         Ok(())
+    }
+
+    /// 仅在本地运行代次优雅停止且本会话已同步过本机设备信息时发送一次下线通知，
+    /// 让对端立即从 `DevRepo` 清除本设备，避免丢 mDNS Goodbye 导致残留。
+    pub(super) fn send_offline_notify(
+        &mut self,
+        auth: &mut AuthenticatedWlan,
+        local_info: &TrustedDeviceInfoFrame,
+    ) -> Result<()> {
+        if self.sent_info.is_none() || self.rejected {
+            return Ok(());
+        }
+        send(auth, &build_device_offline_notify(local_info)?)
     }
 
     pub(super) fn handle(

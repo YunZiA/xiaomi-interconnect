@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::driver_api::{
-    BleAddressKind, BleEndpoint, BleEndpointScope, BlePeerPolicy, BoxFuture,
+    BleAddress, BleAddressKind, BleEndpoint, BleEndpointScope, BlePeerPolicy, BoxFuture,
     GattConnection, GattConnector, GattLink, encode_ble_0x55aa_fragments,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -57,13 +57,14 @@ async fn interactive_retry_preserves_priority_and_does_not_repeat_refused_or_sin
     let connector = Arc::new(FixtureConnector::default());
     let manager = BleSessionManager::new(connector.clone());
     let address = BleAddress([2, 0, 0, 0, 0, 1]);
+    let endpoint = connector.endpoint_for_address(address).unwrap();
     let policy = BleInteractiveRetryPolicy {
         operation: "fixture",
         delay: Duration::ZERO,
         retry_timeout: true,
     };
     let calls = AtomicUsize::new(0);
-    let result = run_interactive_gatt_retry(&manager, address, &|| true, policy, |_| async {
+    let result = run_interactive_gatt_retry(&manager, endpoint.clone(), &|| true, policy, |_| async {
         assert!(manager.is_interactive_pending());
         if calls.fetch_add(1, Ordering::AcqRel) == 0 {
             anyhow::bail!("Not Connected");
@@ -75,12 +76,12 @@ async fn interactive_retry_preserves_priority_and_does_not_repeat_refused_or_sin
     assert_eq!(connector.opens.load(Ordering::Acquire), 2);
     assert!(!manager.is_interactive_pending());
 
-    let result: anyhow::Result<()> = run_interactive_gatt_retry(&manager, address, &|| true, policy, |_| async {
+    let result: anyhow::Result<()> = run_interactive_gatt_retry(&manager, endpoint.clone(), &|| true, policy, |_| async {
         Err(crate::gatt_wire::GattPeerDisconnected.into())
     }).await;
     assert!(result.is_err());
     assert_eq!(connector.opens.load(Ordering::Acquire), 3);
-    let result: anyhow::Result<()> = run_interactive_gatt_once(&manager, address, &|| true, "fixture", |_| async {
+    let result: anyhow::Result<()> = run_interactive_gatt_once(&manager, endpoint, &|| true, "fixture", |_| async {
         anyhow::bail!("Not Connected");
     }).await;
     assert!(result.is_err());
@@ -93,23 +94,150 @@ async fn interactive_handoff_retains_client_priority_and_device_lock_until_relea
     let connector = Arc::new(FixtureConnector::default());
     let manager = BleSessionManager::new(connector.clone());
     let address = BleAddress([2, 0, 0, 0, 0, 1]);
+    let endpoint = connector.endpoint_for_address(address).unwrap();
     let policy = BleInteractiveRetryPolicy {
         operation: "fixture-handoff",
         delay: Duration::ZERO,
         retry_timeout: false,
     };
-    let (client, lease) = run_interactive_gatt_retry_with_lease(&manager, address, &|| true, policy, |client| async move {
+    let (client, lease) = run_interactive_gatt_retry_with_lease(&manager, endpoint.clone(), &|| true, policy, |client| async move {
         Ok(Arc::downgrade(&client))
     }).await.unwrap();
     assert!(client.upgrade().is_some());
     assert!(manager.is_interactive_pending());
-    assert!(tokio::time::timeout(Duration::ZERO, manager.acquire(address)).await.is_err());
+    assert!(tokio::time::timeout(Duration::ZERO, manager.acquire_endpoint(&endpoint)).await.is_err());
     assert_eq!(connector.opens.load(Ordering::Acquire), 1);
 
     drop(lease);
     assert!(client.upgrade().is_none());
     assert!(!manager.is_interactive_pending());
-    assert!(tokio::time::timeout(Duration::ZERO, manager.acquire(address)).await.unwrap().is_ok());
+    assert!(tokio::time::timeout(Duration::ZERO, manager.acquire_endpoint(&endpoint)).await.unwrap().is_ok());
+}
+
+/// 模拟 macOS CoreBluetooth：不暴露六字节 MAC，仅通过签发域识别不透明端点。
+#[derive(Default)]
+struct OpaqueOnlyConnector {
+    scope: BleEndpointScope,
+    opens: AtomicUsize,
+}
+
+impl GattConnector for OpaqueOnlyConnector {
+    fn endpoint_for_address(&self, _address: BleAddress) -> Option<BleEndpoint> {
+        None
+    }
+
+    fn owns_endpoint(&self, endpoint: &BleEndpoint) -> bool {
+        self.scope.native_id(endpoint).is_some()
+    }
+
+    fn is_connected<'a>(&'a self, endpoint: &'a BleEndpoint) -> BoxFuture<'a, bool> {
+        Box::pin(async move { self.owns_endpoint(endpoint) })
+    }
+
+    fn open<'a>(
+        &'a self,
+        endpoint: BleEndpoint,
+        admission: ConnectionAdmission<'a>,
+        _: &'a dyn BlePeerPolicy,
+    ) -> BoxFuture<'a, anyhow::Result<GattConnection>> {
+        Box::pin(async move {
+            anyhow::ensure!(admission() && self.owns_endpoint(&endpoint), "模拟不透明端点准入失效");
+            self.opens.fetch_add(1, Ordering::AcqRel);
+            Ok(GattConnection {
+                endpoint,
+                profile_index: 0,
+                link: Box::new(FixtureLink),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn opaque_endpoint_without_address_supports_interactive_retry_lease_and_once() {
+    let connector = Arc::new(OpaqueOnlyConnector::default());
+    let manager = BleSessionManager::new(connector.clone());
+    assert!(connector
+        .endpoint_for_address(BleAddress([2, 0, 0, 0, 0, 1]))
+        .is_none());
+    let endpoint = connector
+        .scope
+        .issue(vec![0x11; 16], None, BleAddressKind::Unknown);
+    let policy = BleInteractiveRetryPolicy {
+        operation: "fixture-opaque",
+        delay: Duration::ZERO,
+        retry_timeout: true,
+    };
+
+    // 验证不透明端点在 CoreBluetooth 中文断链错误下可正常重试并建链。
+    let calls = AtomicUsize::new(0);
+    let value = run_interactive_gatt_retry(&manager, endpoint.clone(), &|| true, policy, |_| async {
+        assert!(manager.is_interactive_pending());
+        if calls.fetch_add(1, Ordering::AcqRel) == 0 {
+            anyhow::bail!("GATT 链路已失效");
+        }
+        Ok(42)
+    })
+    .await
+    .unwrap();
+    assert_eq!(value, 42);
+    assert_eq!(calls.load(Ordering::Acquire), 2);
+    assert_eq!(connector.opens.load(Ordering::Acquire), 2);
+    assert!(!manager.is_interactive_pending());
+
+    // 验证不透明端点的租约持有与释放语义。
+    let (weak_client, lease) = run_interactive_gatt_retry_with_lease(
+        &manager,
+        endpoint.clone(),
+        &|| true,
+        policy,
+        |client| async move { Ok(Arc::downgrade(&client)) },
+    )
+    .await
+    .unwrap();
+    assert!(weak_client.upgrade().is_some());
+    assert!(manager.is_interactive_pending());
+    assert!(
+        tokio::time::timeout(Duration::ZERO, manager.acquire_endpoint(&endpoint))
+            .await
+            .is_err()
+    );
+    assert_eq!(connector.opens.load(Ordering::Acquire), 3);
+
+    drop(lease);
+    assert!(weak_client.upgrade().is_none());
+    assert!(!manager.is_interactive_pending());
+    assert!(
+        tokio::time::timeout(Duration::ZERO, manager.acquire_endpoint(&endpoint))
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    // 验证单次交互建链与失败不重试语义。
+    let once_ok = run_interactive_gatt_once(
+        &manager,
+        endpoint.clone(),
+        &|| true,
+        "fixture-opaque-once",
+        |_| async { Ok("ok") },
+    )
+    .await
+    .unwrap();
+    assert_eq!(once_ok, "ok");
+    assert_eq!(connector.opens.load(Ordering::Acquire), 4);
+    assert!(!manager.is_interactive_pending());
+
+    let once_err: anyhow::Result<()> = run_interactive_gatt_once(
+        &manager,
+        endpoint,
+        &|| true,
+        "fixture-opaque-once-err",
+        |_| async { anyhow::bail!("外设已断开") },
+    )
+    .await;
+    assert!(once_err.is_err());
+    assert_eq!(connector.opens.load(Ordering::Acquire), 5);
+    assert!(!manager.is_interactive_pending());
 }
 
 #[tokio::test]

@@ -6,12 +6,14 @@
 //! 快速连接也将无法解密。
 //!
 //! 本文件按账号与本机设备隔离，在 Unix 上权限为 `0600`，且仅当每条可用记录均绑定至
-//! [`TrustedPeerStore`] 中已通过证书认证的条目时才被接受。本模块刻意不为含密钥类型
-//! 实现 `Debug`。
+//! [`TrustedPeerStore`] 中已通过证书认证的非本机条目时才被接受。进程内通过有界文件指纹
+//! 缓存共享已解码的紧凑记录切片，避免每次握手重复读盘、反序列化及椭圆曲线校验。
+//! 本模块刻意不为含密钥类型实现 `Debug`。
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{bail, Context};
@@ -19,13 +21,14 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::identity::{cert_enrol::DeviceIdentity, x509::VerifiedXiaomiPeer};
 use super::{
     d2d_cipher::{DirectionalD2dKeys, D2D_KEY_LEN},
     peer_store::TrustedPeerStore,
 };
+use crate::identity::{cert_enrol::DeviceIdentity, x509::VerifiedXiaomiPeer};
 
 const STORE_VERSION: u32 = 1;
+const MAX_CACHED_STORES: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum D2dKeyUpdate {
@@ -55,6 +58,108 @@ struct D2dKeyRecordFile {
     peer_key_index: u32,
     shared_session_key_b64: String,
     updated_at_ms: i64,
+}
+
+/// 已完成格式与密码学字段解码的紧凑内存记录，跨并发握手通过 `Arc<ParsedD2dStore>` 共享。
+#[derive(Clone, PartialEq, Eq)]
+struct ValidatedD2dRecord {
+    record_id: [u8; 32],
+    peer_uid: Arc<str>,
+    peer_did: Arc<str>,
+    peer_device_type: u32,
+    peer_ability: Option<u32>,
+    peer_public_key_sha256: [u8; 32],
+    local_key_index: u32,
+    peer_key_index: u32,
+    shared_session_key: [u8; D2D_KEY_LEN],
+    updated_at_ms: i64,
+}
+
+struct ParsedD2dStore {
+    version: u32,
+    account_uid: Arc<str>,
+    local_did: Arc<str>,
+    /// 按 `record_id` 升序排列，保证与磁盘 `BTreeMap` 的键顺序一致。
+    records: Vec<ValidatedD2dRecord>,
+}
+
+impl ParsedD2dStore {
+    fn empty(account_uid: &str, local_did: &str) -> Self {
+        Self {
+            version: STORE_VERSION,
+            account_uid: Arc::from(account_uid),
+            local_did: Arc::from(local_did),
+            records: Vec::new(),
+        }
+    }
+
+    fn to_file(&self) -> D2dKeyStoreFile {
+        let mut records = BTreeMap::new();
+        for rec in &self.records {
+            records.insert(
+                hex::encode(rec.record_id),
+                D2dKeyRecordFile {
+                    peer_uid: rec.peer_uid.to_string(),
+                    peer_did: rec.peer_did.to_string(),
+                    peer_device_type: rec.peer_device_type,
+                    peer_ability: rec.peer_ability,
+                    peer_public_key_sha256_b64: BASE64.encode(rec.peer_public_key_sha256),
+                    local_key_index: rec.local_key_index,
+                    peer_key_index: rec.peer_key_index,
+                    shared_session_key_b64: BASE64.encode(rec.shared_session_key),
+                    updated_at_ms: rec.updated_at_ms,
+                },
+            );
+        }
+        D2dKeyStoreFile {
+            version: self.version,
+            account_uid: self.account_uid.to_string(),
+            local_did: self.local_did.to_string(),
+            records,
+        }
+    }
+}
+
+/// 文件变更指纹；Unix 上覆盖原子 rename 换 inode 与原地覆写纳秒时间戳两种情况。
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    dev: u64,
+    ino: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+#[cfg(unix)]
+fn file_stamp(meta: &std::fs::Metadata) -> FileStamp {
+    use std::os::unix::fs::MetadataExt;
+    FileStamp {
+        len: meta.len(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+        mtime: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+    }
+}
+
+#[cfg(not(unix))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+#[cfg(not(unix))]
+fn file_stamp(meta: &std::fs::Metadata) -> FileStamp {
+    FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    }
 }
 
 /// 单个本地可用的密钥上下文（方向按本端视角定义）；刻意不实现 `Debug`。
@@ -88,12 +193,103 @@ impl StoredD2dKey {
     }
 }
 
-static D2D_STORE_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static D2D_STORE_IO_LOCK: Mutex<()> = Mutex::new(());
+/// 仅在持有 `D2D_STORE_IO_LOCK` 时读写，按路径缓存最新已校验的只读快照。
+static D2D_PARSED_CACHE: Mutex<Vec<(PathBuf, FileStamp, Arc<ParsedD2dStore>)>> =
+    Mutex::new(Vec::new());
+
+fn cache_get(path: &Path, stamp: FileStamp) -> Option<Arc<ParsedD2dStore>> {
+    let mut cache = D2D_PARSED_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let pos = cache.iter().position(|(p, _, _)| p == path)?;
+    if cache[pos].1 != stamp {
+        cache.remove(pos);
+        return None;
+    }
+    let entry = cache.remove(pos);
+    let store = Arc::clone(&entry.2);
+    cache.push(entry);
+    Some(store)
+}
+
+fn cache_put(path: &Path, stamp: FileStamp, store: Arc<ParsedD2dStore>) {
+    let mut cache = D2D_PARSED_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(pos) = cache.iter().position(|(p, _, _)| p == path) {
+        cache.remove(pos);
+    }
+    while cache.len() >= MAX_CACHED_STORES {
+        cache.remove(0);
+    }
+    cache.push((path.to_path_buf(), stamp, store));
+}
+
+fn cache_remove(path: &Path) {
+    let mut cache = D2D_PARSED_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.retain(|(p, _, _)| p != path);
+}
+
+fn intern_arc_str(pool: &mut HashMap<String, Arc<str>>, value: String) -> Arc<str> {
+    if let Some(existing) = pool.get(&value) {
+        return Arc::clone(existing);
+    }
+    let shared: Arc<str> = Arc::from(value.as_str());
+    pool.insert(value, Arc::clone(&shared));
+    shared
+}
+
+fn parse_validated_store(file: D2dKeyStoreFile) -> anyhow::Result<ParsedD2dStore> {
+    if file.version != STORE_VERSION {
+        bail!("unsupported Xiaomi D2D key store version {}", file.version);
+    }
+    let mut pool = HashMap::new();
+    let mut records = Vec::with_capacity(file.records.len());
+    for (record_id_hex, record) in file.records {
+        let validated = parse_validated_record(&record_id_hex, record, &mut pool)?;
+        records.push(validated);
+    }
+    records.sort_by_key(|r| r.record_id);
+    Ok(ParsedD2dStore {
+        version: file.version,
+        account_uid: Arc::from(file.account_uid.as_str()),
+        local_did: Arc::from(file.local_did.as_str()),
+        records,
+    })
+}
+
+fn load_cached_validated_locked(path: &Path) -> anyhow::Result<Option<Arc<ParsedD2dStore>>> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            cache_remove(path);
+            return Ok(None);
+        }
+        Err(error) => return Err(error).context("read Xiaomi D2D key store"),
+    };
+    let stamp = file_stamp(&meta);
+    if let Some(cached) = cache_get(path, stamp) {
+        return Ok(Some(cached));
+    }
+    let bytes = std::fs::read(path).context("read Xiaomi D2D key store")?;
+    let file: D2dKeyStoreFile =
+        serde_json::from_slice(&bytes).context("decode Xiaomi D2D key store")?;
+    protect_private_file(path)?;
+    let parsed = Arc::new(parse_validated_store(file)?);
+    let final_stamp = std::fs::metadata(path)
+        .map(|m| file_stamp(&m))
+        .unwrap_or(stamp);
+    cache_put(path, final_stamp, Arc::clone(&parsed));
+    Ok(Some(parsed))
+}
 
 /// 按账号隔离、原子持久化的 D2D 密钥存储。
 pub struct D2dKeyStore {
     path: PathBuf,
-    file: D2dKeyStoreFile,
+    store: Arc<ParsedD2dStore>,
 }
 
 impl D2dKeyStore {
@@ -102,6 +298,36 @@ impl D2dKeyStore {
         path: &Path,
         target_peer_key_index: u32,
     ) -> Vec<(u32, u32, DirectionalD2dKeys)> {
+        if let Ok(_guard) = crate::util::lock_policy::lock_required(&D2D_STORE_IO_LOCK, "D2D 密钥事务") {
+            match load_cached_validated_locked(path) {
+                Ok(Some(store)) => {
+                    let mut list: Vec<(bool, i64, u32, u32, [u8; D2D_KEY_LEN])> = store
+                        .records
+                        .iter()
+                        .map(|rec| {
+                            let exact = target_peer_key_index != 0
+                                && rec.peer_key_index == target_peer_key_index;
+                            (
+                                exact,
+                                rec.updated_at_ms,
+                                rec.local_key_index,
+                                rec.peer_key_index,
+                                rec.shared_session_key,
+                            )
+                        })
+                        .collect();
+                    list.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                    return list
+                        .into_iter()
+                        .map(|(_, _, l_idx, p_idx, sk)| {
+                            (l_idx, p_idx, DirectionalD2dKeys::from_shared_session_key(sk))
+                        })
+                        .collect();
+                }
+                Ok(None) => return Vec::new(),
+                Err(_) => {}
+            }
+        }
         let Ok(bytes) = std::fs::read(path) else {
             return Vec::new();
         };
@@ -132,18 +358,48 @@ impl D2dKeyStore {
     }
 
     /// 读取每个对端 DID 最新一条 D2D 密钥与 `peer_key_index`，供 BLE 入站解密使用。
-    pub fn load_all_newest_by_peer(
-        path: &Path,
-    ) -> std::collections::HashMap<String, ([u8; D2D_KEY_LEN], u32)> {
-        let mut map: std::collections::HashMap<String, ([u8; D2D_KEY_LEN], u32, i64)> =
-            std::collections::HashMap::new();
+    pub fn load_all_newest_by_peer(path: &Path) -> HashMap<String, ([u8; D2D_KEY_LEN], u32)> {
+        if let Ok(_guard) = crate::util::lock_policy::lock_required(&D2D_STORE_IO_LOCK, "D2D 密钥事务") {
+            match load_cached_validated_locked(path) {
+                Ok(Some(store)) => {
+                    let mut map: HashMap<String, ([u8; D2D_KEY_LEN], u32, i64)> = HashMap::new();
+                    for rec in &store.records {
+                        if rec.peer_did.as_ref() == store.local_did.as_ref() {
+                            continue;
+                        }
+                        let entry = (
+                            rec.shared_session_key,
+                            rec.peer_key_index,
+                            rec.updated_at_ms,
+                        );
+                        map.entry(rec.peer_did.to_string())
+                            .and_modify(|existing| {
+                                if rec.updated_at_ms > existing.2 {
+                                    *existing = entry;
+                                }
+                            })
+                            .or_insert(entry);
+                    }
+                    return map
+                        .into_iter()
+                        .map(|(k, (arr, pk_idx, _))| (k, (arr, pk_idx)))
+                        .collect();
+                }
+                Ok(None) => return HashMap::new(),
+                Err(_) => {}
+            }
+        }
+        let mut map: HashMap<String, ([u8; D2D_KEY_LEN], u32, i64)> = HashMap::new();
         let Ok(bytes) = std::fs::read(path) else {
-            return std::collections::HashMap::new();
+            return HashMap::new();
         };
         let Ok(file) = serde_json::from_slice::<D2dKeyStoreFile>(&bytes) else {
-            return std::collections::HashMap::new();
+            return HashMap::new();
         };
         for rec in file.records.values() {
+            if rec.peer_did == file.local_did {
+                continue;
+            }
             let Ok(sk) = BASE64.decode(&rec.shared_session_key_b64) else {
                 continue;
             };
@@ -166,8 +422,39 @@ impl D2dKeyStore {
 
     /// 读取指定对端 DID 最新一条 D2D 会话密钥及 `peer_key_index`。
     pub fn load_newest_for_peer(path: &Path, peer_did: &str) -> Option<([u8; D2D_KEY_LEN], u32)> {
+        if let Ok(_guard) = crate::util::lock_policy::lock_required(&D2D_STORE_IO_LOCK, "D2D 密钥事务") {
+            match load_cached_validated_locked(path) {
+                Ok(Some(store)) => {
+                    if peer_did == store.local_did.as_ref() {
+                        return None;
+                    }
+                    let mut newest: Option<([u8; D2D_KEY_LEN], u32, i64)> = None;
+                    for rec in &store.records {
+                        if rec.peer_did.as_ref() != peer_did {
+                            continue;
+                        }
+                        if newest
+                            .as_ref()
+                            .map_or(true, |(_, _, prev)| rec.updated_at_ms > *prev)
+                        {
+                            newest = Some((
+                                rec.shared_session_key,
+                                rec.peer_key_index,
+                                rec.updated_at_ms,
+                            ));
+                        }
+                    }
+                    return newest.map(|(k, idx, _)| (k, idx));
+                }
+                Ok(None) => return None,
+                Err(_) => {}
+            }
+        }
         let bytes = std::fs::read(path).ok()?;
         let file: D2dKeyStoreFile = serde_json::from_slice(&bytes).ok()?;
+        if peer_did == file.local_did {
+            return None;
+        }
         let mut newest: Option<([u8; D2D_KEY_LEN], u32, i64)> = None;
         for rec in file.records.values() {
             if rec.peer_did != peer_did {
@@ -200,16 +487,18 @@ impl D2dKeyStore {
         if peer_did.is_empty() || peer_key_index == 0 {
             return false;
         }
-        let Ok(_guard) = crate::util::lock_policy::lock_required(&D2D_STORE_IO_LOCK, "D2D 密钥事务") else { return false; };
-        let Ok(bytes) = std::fs::read(path) else {
+        let Ok(_guard) = crate::util::lock_policy::lock_required(&D2D_STORE_IO_LOCK, "D2D 密钥事务") else {
             return false;
         };
-        let Ok(mut file) = serde_json::from_slice::<D2dKeyStoreFile>(&bytes) else {
+        let Ok(Some(current)) = load_cached_validated_locked(path) else {
             return false;
         };
-        let mut template: Option<D2dKeyRecordFile> = None;
-        for rec in file.records.values() {
-            if rec.peer_did == peer_did
+        if peer_did == current.local_did.as_ref() {
+            return false;
+        }
+        let mut template: Option<ValidatedD2dRecord> = None;
+        for rec in &current.records {
+            if rec.peer_did.as_ref() == peer_did
                 && template
                     .as_ref()
                     .map_or(true, |prev| rec.updated_at_ms >= prev.updated_at_ms)
@@ -224,17 +513,29 @@ impl D2dKeyStore {
             rec.local_key_index = l_idx;
         }
         rec.peer_key_index = peer_key_index;
-        rec.shared_session_key_b64 = BASE64.encode(key);
+        rec.shared_session_key = key;
         rec.updated_at_ms = crate::util::clock::unix_ms_i64().max(1);
-        let id = record_id(peer_did, peer_key_index);
-        file.records.insert(id, rec);
+        rec.record_id = compute_record_id(peer_did, peer_key_index);
+
+        let mut records = current.records.clone();
+        match records.binary_search_by_key(&rec.record_id, |r| r.record_id) {
+            Ok(idx) => records[idx] = rec,
+            Err(idx) => records.insert(idx, rec),
+        }
         let store = Self {
             path: path.to_path_buf(),
-            file,
+            store: Arc::new(ParsedD2dStore {
+                version: current.version,
+                account_uid: Arc::clone(&current.account_uid),
+                local_did: Arc::clone(&current.local_did),
+                records,
+            }),
         };
         store.persist_locked().is_ok()
     }
-    /// 加载本机身份对应的密钥上下文；证书信任已移除或轮换的记录会在返回前被裁剪清理，使其不可用。
+
+    /// 加载本机身份对应的密钥上下文；本机自连记录以及证书信任已移除或轮换的记录
+    /// 会在返回前被裁剪清理并落盘，使其不可用。
     pub fn load(
         path: impl Into<PathBuf>,
         identity: &DeviceIdentity,
@@ -245,65 +546,63 @@ impl D2dKeyStore {
         Self::load_locked(path, &identity.uid, &identity.did, trusted_peers)
     }
 
-    /// 调用者持有存储事务锁，覆盖读取、信任裁剪及可能的落盘。
+    /// 调用者持有存储事务锁，覆盖缓存命中校验、信任裁剪及可能的落盘。
     fn load_locked(
         path: PathBuf,
         account_uid: &str,
         local_did: &str,
         trusted_peers: &TrustedPeerStore,
     ) -> anyhow::Result<Self> {
-        let mut file = match std::fs::read(&path) {
-            Ok(bytes) => {
-                let file: D2dKeyStoreFile =
-                    serde_json::from_slice(&bytes).context("decode Xiaomi D2D key store")?;
-                protect_private_file(&path)?;
-                file
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => D2dKeyStoreFile {
-                version: STORE_VERSION,
-                account_uid: account_uid.to_owned(),
-                local_did: local_did.to_owned(),
-                records: BTreeMap::new(),
-            },
-            Err(error) => return Err(error).context("read Xiaomi D2D key store"),
+        let store = load_cached_validated_locked(&path)?
+            .unwrap_or_else(|| Arc::new(ParsedD2dStore::empty(account_uid, local_did)));
+        validate_header_for_values(&store, account_uid, local_did)?;
+
+        let has_stale = store
+            .records
+            .iter()
+            .any(|record| !record_matches_trusted_peer(record, trusted_peers, local_did));
+        if !has_stale {
+            return Ok(Self { path, store });
+        }
+
+        let filtered: Vec<ValidatedD2dRecord> = store
+            .records
+            .iter()
+            .filter(|record| record_matches_trusted_peer(record, trusted_peers, local_did))
+            .cloned()
+            .collect();
+        let pruned_count = store.records.len().saturating_sub(filtered.len());
+        let pruned = Self {
+            path,
+            store: Arc::new(ParsedD2dStore {
+                version: store.version,
+                account_uid: Arc::clone(&store.account_uid),
+                local_did: Arc::clone(&store.local_did),
+                records: filtered,
+            }),
         };
-        validate_header_for_values(&file, account_uid, local_did)?;
-
-        let mut stale_ids = Vec::new();
-        for (record_id, record) in &file.records {
-            validate_record_shape(record_id, record)?;
-            if !record_matches_trusted_peer(record, trusted_peers)? {
-                stale_ids.push(record_id.clone());
-            }
-        }
-        for record_id in &stale_ids {
-            file.records.remove(record_id);
-        }
-
-        let store = Self { path, file };
-        if !stale_ids.is_empty() {
-            store
-                .persist_locked()
-                .context("prune stale Xiaomi D2D key records")?;
-        }
-        Ok(store)
+        pruned
+            .persist_locked()
+            .context("prune stale Xiaomi D2D key records")?;
+        tracing::warn!(pruned_count, "已自动清理失效或本机自连的 D2D 会话密钥记录");
+        Ok(pruned)
     }
 
-#[cfg(target_os = "linux")]
+    #[cfg(target_os = "linux")]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
     pub fn len(&self) -> usize {
-        self.file.records.len()
+        self.store.records.len()
     }
 
-#[cfg(target_os = "linux")]
+    #[cfg(target_os = "linux")]
     pub fn is_empty(&self) -> bool {
-        self.file.records.is_empty()
+        self.store.records.is_empty()
     }
 
-    /// 仅在证书背书的 DeviceAuth 完成且目标对端存在于 `trusted_peers` 中时才保存共享会话密钥。
+    /// 仅在证书背书的 DeviceAuth 完成且目标非本机设备、存在于 `trusted_peers` 中时才保存共享会话密钥。
     pub fn record_device_auth(
         &mut self,
         peer: &VerifiedXiaomiPeer,
@@ -315,8 +614,11 @@ impl D2dKeyStore {
         if local_key_index == 0 || peer_key_index == 0 {
             bail!("Xiaomi D2D key indices must not be zero");
         }
-        if !peer.subject.matches_account(&self.file.account_uid) {
+        if !peer.subject.matches_account(&self.store.account_uid) {
             bail!("authenticated Xiaomi D2D peer belongs to a different account");
+        }
+        if peer.subject.did == self.store.local_did.as_ref() {
+            bail!("refusing to store a Xiaomi D2D key for the local device");
         }
         let trusted = trusted_peers
             .get(&peer.subject.did)
@@ -330,41 +632,53 @@ impl D2dKeyStore {
             bail!("authenticated Xiaomi peer does not match trusted certificate state");
         }
 
-        // 每条握手持有自己的快照；提交前在同一事务门禁中重读最新记录，
+        // 每条握手持有自己的快照；提交前在同一事务门禁中刷新最新共享缓存，
         // 避免覆盖并发快速连接持久化的有效上下文。
         let _guard = crate::util::lock_policy::lock_required(&D2D_STORE_IO_LOCK, "D2D 密钥事务")?;
-        self.file = Self::load_locked(
+        let current = Self::load_locked(
             self.path.clone(),
-            &self.file.account_uid,
-            &self.file.local_did,
+            &self.store.account_uid,
+            &self.store.local_did,
             trusted_peers,
-        )?.file;
+        )?
+        .store;
         let now_ms = crate::util::clock::unix_ms_i64().max(1);
-        let record = D2dKeyRecordFile {
-            peer_uid: peer.subject.uid.clone(),
-            peer_did: peer.subject.did.clone(),
+        let record = ValidatedD2dRecord {
+            record_id: compute_record_id(&peer.subject.did, peer_key_index),
+            peer_uid: Arc::from(peer.subject.uid.as_str()),
+            peer_did: Arc::from(peer.subject.did.as_str()),
             peer_device_type: peer.subject.device_type,
             peer_ability: peer.subject.ability,
-            peer_public_key_sha256_b64: public_key_fingerprint(&peer.public_key),
+            peer_public_key_sha256: Sha256::digest(&peer.public_key).into(),
             local_key_index,
             peer_key_index,
-            shared_session_key_b64: BASE64.encode(shared_session_key),
+            shared_session_key,
             updated_at_ms: now_ms,
         };
-        let record_id = record_id(&record.peer_did, record.peer_key_index);
-        validate_record_shape(&record_id, &record)?;
 
-        let update = match self.file.records.get(&record_id) {
-            None => D2dKeyUpdate::Inserted,
-            Some(current) if current == &record => D2dKeyUpdate::Unchanged,
-            Some(_) => D2dKeyUpdate::Replaced,
+        let mut records = current.records.clone();
+        let update = match records.binary_search_by_key(&record.record_id, |r| r.record_id) {
+            Ok(idx) if records[idx] == record => {
+                self.store = current;
+                return Ok(D2dKeyUpdate::Unchanged);
+            }
+            Ok(idx) => {
+                records[idx] = record;
+                D2dKeyUpdate::Replaced
+            }
+            Err(idx) => {
+                records.insert(idx, record);
+                D2dKeyUpdate::Inserted
+            }
         };
-        if update == D2dKeyUpdate::Unchanged {
-            return Ok(update);
-        }
 
-        self.file.records.insert(record_id, record);
-        // 不得自动清理证书仍有效的 D2D 上下文。HyperOS 即便已签发许多更新的上下文，
+        self.store = Arc::new(ParsedD2dStore {
+            version: current.version,
+            account_uid: Arc::clone(&current.account_uid),
+            local_did: Arc::clone(&current.local_did),
+            records,
+        });
+        // 不得自动清理证书仍有效的远端 D2D 上下文。HyperOS 即便已签发许多更新的上下文，
         // 仍可能无限期继续复用较早的对端密钥；若移除旧记录，对端不会因远端忘记密钥而
         // 回退到 DeviceAuth，从而造成永久性的快速连接死锁。
         self.persist_locked()?;
@@ -374,14 +688,20 @@ impl D2dKeyStore {
     /// 返回仍与当前可信证书绑定的 D2D 记录。线上 `SyncInfo.device_key` 在已验证的
     /// HyperOS 行为中可能只是小型选择器，不等于 DeviceAuth 任一 u32 索引；
     /// 选择器和记录新旧仅用于排序，调用方仍须认证两个 AES-GCM 字段并拒绝多重匹配。
-    /// 读取时再次核对证书，避免内存中的旧 D2D 记录跨过证书轮换或信任撤销。
+    /// 读取时直接比对 `TrustedPeerStore` 预计算的指纹，避免重复椭圆曲线运算。
     pub fn inbound_authentication_candidates(
         &self,
         advertised_selector: u32,
         trusted_peers: &TrustedPeerStore,
     ) -> Vec<StoredD2dKey> {
-        let mut records: Vec<_> = self.file.records.iter().collect();
-        records.sort_by(|(id_a, a), (id_b, b)| {
+        let local_did = self.store.local_did.as_ref();
+        let mut records: Vec<&ValidatedD2dRecord> = self
+            .store
+            .records
+            .iter()
+            .filter(|record| record_matches_trusted_peer(record, trusted_peers, local_did))
+            .collect();
+        records.sort_by(|a, b| {
             let a_matches = advertised_selector != 0
                 && (a.peer_key_index == advertised_selector
                     || a.local_key_index == advertised_selector);
@@ -391,51 +711,57 @@ impl D2dKeyStore {
             (!a_matches)
                 .cmp(&(!b_matches))
                 .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
-                .then_with(|| id_a.cmp(id_b))
+                .then_with(|| a.record_id.cmp(&b.record_id))
         });
         records
             .into_iter()
-            .filter_map(|(_, record)| {
-                if !record_matches_trusted_peer(record, trusted_peers).ok()? {
-                    return None;
-                }
-                decode_stored_key(record).ok()
+            .map(|record| StoredD2dKey {
+                peer_did: record.peer_did.to_string(),
+                local_key_index: record.local_key_index,
+                peer_key_index: record.peer_key_index,
+                keys: DirectionalD2dKeys::from_shared_session_key(record.shared_session_key),
             })
             .collect()
     }
 
     fn persist_locked(&self) -> anyhow::Result<()> {
-        validate_header_for_values(&self.file, &self.file.account_uid, &self.file.local_did)?;
-        for (record_id, record) in &self.file.records {
-            validate_record_shape(record_id, record)?;
-        }
+        validate_header_for_values(&self.store, &self.store.account_uid, &self.store.local_did)?;
         if let Some(parent) = self.path.parent() {
             create_private_directory(parent)?;
         }
-        crate::util::atomic_file::write(&self.path, &serde_json::to_vec_pretty(&self.file)?)
+        let file = self.store.to_file();
+        crate::util::atomic_file::write(&self.path, &serde_json::to_vec_pretty(&file)?)
             .context("commit Xiaomi D2D key store")?;
+        match std::fs::metadata(&self.path) {
+            Ok(meta) => cache_put(&self.path, file_stamp(&meta), Arc::clone(&self.store)),
+            Err(_) => cache_remove(&self.path),
+        }
         Ok(())
     }
 }
 
 fn validate_header_for_values(
-    file: &D2dKeyStoreFile,
+    store: &ParsedD2dStore,
     account_uid: &str,
     local_did: &str,
 ) -> anyhow::Result<()> {
-    if file.version != STORE_VERSION {
-        bail!("unsupported Xiaomi D2D key store version {}", file.version);
+    if store.version != STORE_VERSION {
+        bail!("unsupported Xiaomi D2D key store version {}", store.version);
     }
-    if file.account_uid != account_uid {
+    if store.account_uid.as_ref() != account_uid {
         bail!("Xiaomi D2D key store belongs to a different account");
     }
-    if file.local_did != local_did {
+    if store.local_did.as_ref() != local_did {
         bail!("Xiaomi D2D key store belongs to a different local device");
     }
     Ok(())
 }
 
-fn validate_record_shape(record_id_value: &str, record: &D2dKeyRecordFile) -> anyhow::Result<()> {
+fn parse_validated_record(
+    record_id_hex: &str,
+    record: D2dKeyRecordFile,
+    pool: &mut HashMap<String, Arc<str>>,
+) -> anyhow::Result<ValidatedD2dRecord> {
     if record.peer_uid.is_empty() || record.peer_did.is_empty() || record.peer_device_type == 0 {
         bail!("Xiaomi D2D key record has an invalid peer identity");
     }
@@ -445,66 +771,63 @@ fn validate_record_shape(record_id_value: &str, record: &D2dKeyRecordFile) -> an
     if record.updated_at_ms <= 0 {
         bail!("Xiaomi D2D key record has an invalid update time");
     }
-    if record_id_value != record_id(&record.peer_did, record.peer_key_index) {
+    let expected_id = compute_record_id(&record.peer_did, record.peer_key_index);
+    if record_id_hex != hex::encode(expected_id) {
         bail!("Xiaomi D2D key store has a mismatched record id");
     }
-    let fingerprint = BASE64
+    let fingerprint_vec = BASE64
         .decode(&record.peer_public_key_sha256_b64)
         .context("decode Xiaomi D2D peer-key fingerprint")?;
-    if fingerprint.len() != 32 {
-        bail!("Xiaomi D2D peer-key fingerprint has invalid length");
-    }
-    let key = BASE64
+    let peer_public_key_sha256: [u8; 32] = fingerprint_vec
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Xiaomi D2D peer-key fingerprint has invalid length"))?;
+    let key_vec = BASE64
         .decode(&record.shared_session_key_b64)
         .context("decode Xiaomi D2D shared session key")?;
-    if key.len() != D2D_KEY_LEN {
-        bail!("Xiaomi D2D shared session key has invalid length");
-    }
-    Ok(())
-}
-
-fn record_matches_trusted_peer(
-    record: &D2dKeyRecordFile,
-    trusted_peers: &TrustedPeerStore,
-) -> anyhow::Result<bool> {
-    let Some(trusted) = trusted_peers.get(&record.peer_did) else {
-        return Ok(false);
-    };
-    if trusted.uid != record.peer_uid
-        || trusted.did != record.peer_did
-        || trusted.device_type != record.peer_device_type
-        || trusted.ability != record.peer_ability
-    {
-        return Ok(false);
-    }
-    Ok(public_key_fingerprint(&trusted.public_key_bytes()?) == record.peer_public_key_sha256_b64)
-}
-
-fn decode_stored_key(record: &D2dKeyRecordFile) -> anyhow::Result<StoredD2dKey> {
-    let bytes = BASE64
-        .decode(&record.shared_session_key_b64)
-        .context("decode Xiaomi D2D shared session key")?;
-    let session_key: [u8; D2D_KEY_LEN] = bytes
+    let shared_session_key: [u8; D2D_KEY_LEN] = key_vec
         .try_into()
         .map_err(|_| anyhow::anyhow!("Xiaomi D2D shared session key has invalid length"))?;
-    Ok(StoredD2dKey {
-        peer_did: record.peer_did.clone(),
+    Ok(ValidatedD2dRecord {
+        record_id: expected_id,
+        peer_uid: intern_arc_str(pool, record.peer_uid),
+        peer_did: intern_arc_str(pool, record.peer_did),
+        peer_device_type: record.peer_device_type,
+        peer_ability: record.peer_ability,
+        peer_public_key_sha256,
         local_key_index: record.local_key_index,
         peer_key_index: record.peer_key_index,
-        keys: DirectionalD2dKeys::from_shared_session_key(session_key),
+        shared_session_key,
+        updated_at_ms: record.updated_at_ms,
     })
 }
 
-fn record_id(peer_did: &str, peer_key_index: u32) -> String {
+fn record_matches_trusted_peer(
+    record: &ValidatedD2dRecord,
+    trusted_peers: &TrustedPeerStore,
+    local_did: &str,
+) -> bool {
+    if record.peer_did.as_ref() == local_did {
+        return false;
+    }
+    let Some(trusted) = trusted_peers.get(&record.peer_did) else {
+        return false;
+    };
+    if trusted.uid != record.peer_uid.as_ref()
+        || trusted.did != record.peer_did.as_ref()
+        || trusted.device_type != record.peer_device_type
+        || trusted.ability != record.peer_ability
+    {
+        return false;
+    }
+    trusted_peers.public_key_fingerprint(&record.peer_did) == Some(record.peer_public_key_sha256)
+}
+
+fn compute_record_id(peer_did: &str, peer_key_index: u32) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(peer_did.as_bytes());
     digest.update([0]);
     digest.update(peer_key_index.to_be_bytes());
-    hex::encode(digest.finalize())
-}
-
-fn public_key_fingerprint(public_key: &[u8]) -> String {
-    BASE64.encode(Sha256::digest(public_key))
+    digest.finalize().into()
 }
 
 fn create_private_directory(path: &Path) -> anyhow::Result<()> {
@@ -528,5 +851,146 @@ fn protect_private_file(path: &Path) -> anyhow::Result<()> {
             .context("protect Xiaomi D2D key store")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::{cert_enrol::local_test_identity::TestAuthority, x509::verify_xiaomi_leaf_at};
+
+    fn verified_peer(identity: &DeviceIdentity) -> VerifiedXiaomiPeer {
+        verify_xiaomi_leaf_at(
+            &identity.leaf_certificate_der().unwrap(),
+            &identity.level2_certificate_der().unwrap(),
+            crate::util::clock::unix_seconds(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn d2d_store_rejects_and_prunes_local_device_records() {
+        let authority = TestAuthority::new();
+        let (_, local) = authority.identity("fixture-account");
+        let (_, remote) = authority.identity("fixture-account");
+        let local_peer = verified_peer(&local);
+        let remote_peer = verified_peer(&remote);
+        let dir = std::env::temp_dir().join(format!("d2d-self-prune-{}", uuid::Uuid::new_v4()));
+        let trusted_path = dir.join("trusted-peers.json");
+        let d2d_path = dir.join("d2d-keys.json");
+
+        let mut trusted = TrustedPeerStore::load(&trusted_path, &local).unwrap();
+        trusted.record_account_pair(&remote_peer).unwrap();
+
+        let mut store = D2dKeyStore::load(&d2d_path, &local, &trusted).unwrap();
+        assert!(store
+            .record_device_auth(&local_peer, 11, 12, [1; 32], &trusted)
+            .is_err());
+        store
+            .record_device_auth(&remote_peer, 21, 22, [2; 32], &trusted)
+            .unwrap();
+        assert!(!D2dKeyStore::update_peer_key(&d2d_path, &local.did, [3; 32], 99, Some(98)));
+
+        // 向磁盘文件手工注入本机自连记录，重新加载必须裁净并保留合法远端记录。
+        let mut raw: D2dKeyStoreFile =
+            serde_json::from_slice(&std::fs::read(&d2d_path).unwrap()).unwrap();
+        let self_id = hex::encode(compute_record_id(&local.did, 77));
+        raw.records.insert(
+            self_id.clone(),
+            D2dKeyRecordFile {
+                peer_uid: local_peer.subject.uid.clone(),
+                peer_did: local_peer.subject.did.clone(),
+                peer_device_type: local_peer.subject.device_type,
+                peer_ability: local_peer.subject.ability,
+                peer_public_key_sha256_b64: BASE64.encode(Sha256::digest(local_peer.public_key)),
+                local_key_index: 66,
+                peer_key_index: 77,
+                shared_session_key_b64: BASE64.encode([9; 32]),
+                updated_at_ms: 1000,
+            },
+        );
+        crate::util::atomic_file::write(&d2d_path, &serde_json::to_vec_pretty(&raw).unwrap())
+            .unwrap();
+
+        let healed = D2dKeyStore::load(&d2d_path, &local, &trusted).unwrap();
+        assert_eq!(healed.len(), 1);
+        let on_disk: D2dKeyStoreFile =
+            serde_json::from_slice(&std::fs::read(&d2d_path).unwrap()).unwrap();
+        assert!(!on_disk.records.contains_key(&self_id));
+        assert_eq!(on_disk.records.len(), 1);
+        assert!(D2dKeyStore::load_newest_for_peer(&d2d_path, &local.did).is_none());
+        assert_eq!(
+            D2dKeyStore::load_newest_for_peer(&d2d_path, &remote.did),
+            Some(([2; 32], 22))
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn d2d_store_reuses_shared_cache_and_invalidates_on_write_and_external_replace() {
+        let authority = TestAuthority::new();
+        let (_, local) = authority.identity("fixture-account");
+        let (_, remote) = authority.identity("fixture-account");
+        let remote_peer = verified_peer(&remote);
+        let dir = std::env::temp_dir().join(format!("d2d-cache-reuse-{}", uuid::Uuid::new_v4()));
+        let trusted_path = dir.join("trusted-peers.json");
+        let d2d_path = dir.join("d2d-keys.json");
+
+        let mut trusted = TrustedPeerStore::load(&trusted_path, &local).unwrap();
+        trusted.record_account_pair(&remote_peer).unwrap();
+        let mut initial = D2dKeyStore::load(&d2d_path, &local, &trusted).unwrap();
+        initial
+            .record_device_auth(&remote_peer, 11, 22, [4; 32], &trusted)
+            .unwrap();
+
+        let first = D2dKeyStore::load(&d2d_path, &local, &trusted).unwrap();
+        let second = D2dKeyStore::load(&d2d_path, &local, &trusted).unwrap();
+        assert!(
+            Arc::ptr_eq(&first.store, &second.store),
+            "文件未变化时应复用同一份 Arc<ParsedD2dStore> 共享缓存"
+        );
+
+        assert!(D2dKeyStore::update_peer_key(
+            &d2d_path,
+            &remote.did,
+            [5; 32],
+            33,
+            Some(44)
+        ));
+        let after_update = D2dKeyStore::load(&d2d_path, &local, &trusted).unwrap();
+        assert!(!Arc::ptr_eq(&first.store, &after_update.store));
+        assert_eq!(after_update.len(), 2);
+
+        // 模拟外部进程直接覆写文件，指纹变化后应立即失效缓存并读取新记录。
+        let mut external: D2dKeyStoreFile =
+            serde_json::from_slice(&std::fs::read(&d2d_path).unwrap()).unwrap();
+        let extra_id = hex::encode(compute_record_id(&remote.did, 105));
+        external.records.insert(
+            extra_id,
+            D2dKeyRecordFile {
+                peer_uid: remote_peer.subject.uid.clone(),
+                peer_did: remote_peer.subject.did.clone(),
+                peer_device_type: remote_peer.subject.device_type,
+                peer_ability: remote_peer.subject.ability,
+                peer_public_key_sha256_b64: BASE64.encode(Sha256::digest(remote_peer.public_key)),
+                local_key_index: 104,
+                peer_key_index: 105,
+                shared_session_key_b64: BASE64.encode([6; 32]),
+                updated_at_ms: i64::MAX - 1,
+            },
+        );
+        crate::util::atomic_file::write(&d2d_path, &serde_json::to_vec_pretty(&external).unwrap())
+            .unwrap();
+
+        let after_external = D2dKeyStore::load(&d2d_path, &local, &trusted).unwrap();
+        assert!(!Arc::ptr_eq(&after_update.store, &after_external.store));
+        assert_eq!(after_external.len(), 3);
+        assert_eq!(
+            D2dKeyStore::load_newest_for_peer(&d2d_path, &remote.did),
+            Some(([6; 32], 105))
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 

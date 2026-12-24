@@ -1,0 +1,380 @@
+//! 已认证 WLAN 子路由的入站 Wi-Fi Direct 升级判定与同网 `52020` 快速回退。
+//!
+//! 按 `docs/xiaomi_continuity_wire_invariants.md §11` 核对完整线路名、介质和两端网络。
+//! 试探线路与已验证线路共用同网判定，未启用试探的电脑模式仍按平台能力升级 P2P。
+
+use crate::{
+    auth::d2d_cipher::DirectionalD2dKeys,
+    host_api::HostAdapter,
+    service_contract::WlanChannelProfile,
+    session::wlan_auth::AuthenticatedWlan,
+    transport::{
+        local_medium::{local_interfaces, LocalInterface},
+        p2p::{session_peer_on_lan, P2pPolicy, P2pPreference, P2P_MEDIUM_TYPE},
+    },
+    wire::{
+        ble_constants::netbus_medium,
+        netbus_frame::{
+            response_inner_frame, LogiConnInnerFrame, LogiConnRequestFrame, LogiConnResponseFrame,
+            LogiConnUpgradeFrame, WifiP2pConfig,
+        },
+        sync_frame::TrustedDeviceInfoFrame,
+    },
+};
+use std::net::{IpAddr, Ipv4Addr};
+
+/// 原生 `libmicontinuity.so` 错误码 `channel not support`：促使支持回退的对端立即改走 WLAN。
+pub(super) const CHANNEL_NOT_SUPPORTED: u32 = 52020;
+
+const LAN_MEDIA: u32 = netbus_medium::WIFI_LAN
+    | netbus_medium::WIFI_LAN_ALT1
+    | netbus_medium::WIFI_LAN_ALT2
+    | netbus_medium::ETHERNET;
+
+/// 已在已认证 WLAN 子路由完成 `ServerQuery` / `ServerAvailable` 协商、待交给 SDK P2P 升级工作者的任务。
+pub(crate) struct WlanP2pUpgrade {
+    pub service_name: String,
+    pub wire_service: String,
+    pub local_id: u8,
+    pub peer_id: u8,
+    pub logi_conn_id: u32,
+    pub keys: DirectionalD2dKeys,
+    pub request: LogiConnRequestFrame,
+    pub config: WifiP2pConfig,
+}
+
+/// 仅接受纯 `ServerAvailable` 升级帧，拒绝夹带其它控制语义的异常帧。
+pub(super) fn is_p2p_server_available(upgrade: &Option<LogiConnUpgradeFrame>) -> bool {
+    match upgrade {
+        Some(frame) => {
+            frame.server_available.is_some()
+                && frame.server_query.is_none()
+                && frame.client_introduction.is_none()
+                && frame.client_introduction_ack.is_none()
+        }
+        None => false,
+    }
+}
+
+/// 当策略允许同网回退且物理网卡掩码证实双方处于同一局域网时，构造 `52020` 拒绝帧。
+pub(super) fn try_lan_fallback_response(
+    wire_service: &str,
+    profile: &WlanChannelProfile,
+    request: &LogiConnRequestFrame,
+    local_info: &TrustedDeviceInfoFrame,
+    auth: &mut AuthenticatedWlan,
+    p2p: Option<&P2pPolicy>,
+    host: Option<&dyn HostAdapter>,
+) -> Option<LogiConnInnerFrame> {
+    if request.request_conn_type != P2P_MEDIUM_TYPE {
+        return None;
+    }
+    let preference = p2p.map_or(P2pPreference::Auto, P2pPolicy::p2p_preference);
+    let target_service = fallback_target(profile, wire_service, preference)?;
+    let local = auth.transport().local_addr().ok()?.ip();
+    let peer = auth.transport().peer_addr().ok()?.ip();
+    #[cfg(test)]
+    let (local, peer) = auth.test_lan_ips.unwrap_or((local, peer));
+    let host = host?;
+    let interfaces = local_interfaces(host.local_interfaces());
+    lan_fallback_response(
+        target_service,
+        wire_service,
+        request.request_conn_type,
+        local_info,
+        local,
+        peer,
+        &interfaces,
+        preference,
+    )
+}
+
+fn fallback_target<'a>(
+    profile: &'a WlanChannelProfile,
+    wire_service: &str,
+    preference: P2pPreference,
+) -> Option<&'a str> {
+    // SyncInfo 的完整线路名区分同一规范服务下的不同包，不能用注册表归一化后的别名。
+    profile
+        .lan_fallback_wire_service
+        .as_deref()
+        .filter(|name| *name == wire_service)
+        .or_else(|| {
+            profile
+                .lan_fallback_probe_wire_service
+                .as_deref()
+                .filter(|name| *name == wire_service && preference == P2pPreference::Auto)
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lan_fallback_response(
+    target_service: &str,
+    wire_service: &str,
+    requested_medium: u32,
+    device: &TrustedDeviceInfoFrame,
+    local: IpAddr,
+    peer: IpAddr,
+    interfaces: &[LocalInterface],
+    preference: P2pPreference,
+) -> Option<LogiConnInnerFrame> {
+    if wire_service != target_service
+        || requested_medium != P2P_MEDIUM_TYPE
+        || !(1..=u16::MAX as u32).contains(&device.kcp_port)
+        || preference == P2pPreference::Always
+    {
+        return None;
+    }
+    let (IpAddr::V4(local), IpAddr::V4(peer), Ok(advertised)) =
+        (local, peer, device.ip.parse::<Ipv4Addr>())
+    else {
+        return None;
+    };
+    // 同时核对控制连接地址与通告 KCP 地址；双网卡场景下它们可能属于不同的物理 LAN 接口。
+    if !interfaces
+        .iter()
+        .any(|iface| covers_peer(iface, local, peer))
+        || !interfaces
+            .iter()
+            .any(|iface| covers_peer(iface, advertised, peer))
+    {
+        return None;
+    }
+    Some(response_inner_frame(LogiConnResponseFrame {
+        status: CHANNEL_NOT_SUPPORTED,
+        private_data: Vec::new(),
+        field3_enabled: false,
+        tunnel_capacity: None,
+        description: String::new(),
+    }))
+}
+
+fn covers_peer(iface: &LocalInterface, local: Ipv4Addr, peer: Ipv4Addr) -> bool {
+    let mask = u32::from(iface.netmask);
+    iface.medium & LAN_MEDIA != 0
+        && iface.address == local
+        && mask != 0
+        && mask.leading_ones() == mask.count_ones()
+        && local != peer
+        && !peer.is_loopback()
+        && !peer.is_multicast()
+        && !peer.is_unspecified()
+        && !peer.is_broadcast()
+        && (u32::from(local) & mask) == (u32::from(peer) & mask)
+}
+
+/// 当服务声明允许 P2P 升级且本机驱动支持入组时，生成 `ServerQuery` 客户端能力应答。
+pub(super) fn decide_inbound_p2p_upgrade(
+    profile: &WlanChannelProfile,
+    p2p: Option<&P2pPolicy>,
+    request: &LogiConnRequestFrame,
+    upgrade: &Option<LogiConnUpgradeFrame>,
+    local_info: &TrustedDeviceInfoFrame,
+    auth: &mut AuthenticatedWlan,
+) -> Option<LogiConnUpgradeFrame> {
+    if !profile.allow_p2p_upgrade {
+        return None;
+    }
+    let p2p = p2p?;
+    let server_query = upgrade.as_ref().and_then(|u| u.server_query.as_ref());
+    let needs_p2p = request.request_conn_type == P2P_MEDIUM_TYPE || server_query.is_some();
+    if !needs_p2p {
+        return None;
+    }
+    let peer_on_lan = session_peer_on_lan(auth.transport());
+    p2p.p2p_query_response_for_service(true, true, server_query, &local_info.ip, peer_on_lan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::netbus_frame::logi_conn_inner_frame;
+
+    const NATIVE_MISHARE: &str = "com.miui.mishare.connectivity:miLyraShareTransfer";
+    const PCMANAGER_MISHARE: &str = "pcmanager:miLyraShareTransfer";
+
+    fn device(ip: &str) -> TrustedDeviceInfoFrame {
+        TrustedDeviceInfoFrame {
+            ip: ip.into(),
+            kcp_port: 52117,
+            ..Default::default()
+        }
+    }
+
+    fn iface(ip: &str, netmask: &str, medium: u32) -> LocalInterface {
+        LocalInterface {
+            name: "fixture".into(),
+            address: ip.parse().unwrap(),
+            netmask: netmask.parse().unwrap(),
+            medium,
+        }
+    }
+
+    #[test]
+    fn pcmanager_probe_is_opt_in_and_scoped_to_the_exact_lan_route() {
+        let mut profile = WlanChannelProfile {
+            lan_fallback_wire_service: Some(NATIVE_MISHARE.into()),
+            ..Default::default()
+        };
+        let interfaces = [iface(
+            "192.0.2.10",
+            "255.255.255.0",
+            netbus_medium::WIFI_LAN,
+        )];
+        let reply = |profile: &WlanChannelProfile, name: &str, medium, advertised, preference| {
+            lan_fallback_response(
+                fallback_target(profile, name, preference)?,
+                name,
+                medium,
+                &device(advertised),
+                "192.0.2.10".parse().unwrap(),
+                "192.0.2.20".parse().unwrap(),
+                &interfaces,
+                preference,
+            )
+        };
+        use P2pPreference::{Always, Auto, Never};
+        let local = "192.0.2.10";
+        let p2p = P2P_MEDIUM_TYPE;
+        assert!(reply(&profile, PCMANAGER_MISHARE, p2p, local, Auto).is_none());
+        profile.lan_fallback_probe_wire_service = Some(PCMANAGER_MISHARE.into());
+        for name in [PCMANAGER_MISHARE, NATIVE_MISHARE] {
+            let response = reply(&profile, name, p2p, local, Auto).unwrap();
+            assert!(response.upgrade.is_none());
+            assert!(
+                matches!(response.frame, Some(logi_conn_inner_frame::Frame::Response(r))
+                if r.status == 52020 && r.private_data.is_empty())
+            );
+        }
+        for name in [
+            "miLyraShareTransfer",
+            "fixture:miLyraShareTransfer",
+            "pcmanager:miShareBasic",
+        ] {
+            assert!(reply(&profile, name, p2p, local, Auto).is_none());
+        }
+        for medium in [0, 2, 128, 160] {
+            assert!(reply(&profile, PCMANAGER_MISHARE, medium, local, Auto).is_none());
+        }
+        for preference in [Always, Never] {
+            assert!(reply(&profile, PCMANAGER_MISHARE, p2p, local, preference).is_none());
+        }
+        assert!(reply(&profile, PCMANAGER_MISHARE, p2p, "198.51.100.10", Auto).is_none());
+    }
+
+    #[test]
+    fn dual_interface_lan_requests_immediate_52020_without_upgrade() {
+        let interfaces = [
+            iface("192.0.2.10", "255.255.255.0", netbus_medium::ETHERNET),
+            iface("192.0.2.30", "255.255.255.0", netbus_medium::WIFI_LAN),
+        ];
+        let resp = lan_fallback_response(
+            NATIVE_MISHARE,
+            NATIVE_MISHARE,
+            P2P_MEDIUM_TYPE,
+            &device("192.0.2.30"),
+            "192.0.2.10".parse().unwrap(),
+            "192.0.2.20".parse().unwrap(),
+            &interfaces,
+            P2pPreference::Auto,
+        )
+        .expect("同网原生互传应回复 52020");
+        assert!(resp.upgrade.is_none());
+        let Some(logi_conn_inner_frame::Frame::Response(frame)) = resp.frame else {
+            panic!("应返回 Response 帧");
+        };
+        assert_eq!(frame.status, CHANNEL_NOT_SUPPORTED);
+        assert!(!frame.field3_enabled);
+        assert!(frame.private_data.is_empty());
+    }
+
+    #[test]
+    fn pcmanager_cross_subnet_overlay_always_and_invalid_port_do_not_trigger_52020() {
+        let interfaces = [
+            iface("192.0.2.10", "255.255.255.0", netbus_medium::ETHERNET),
+            iface("198.51.100.10", "255.255.255.0", netbus_medium::WIFI_LAN),
+            iface("198.18.2.10", "255.255.255.0", netbus_medium::REMOTE),
+        ];
+
+        // 默认配置只对已验证的原生互传服务回退。
+        assert!(lan_fallback_response(
+            NATIVE_MISHARE,
+            "pcmanager:miLyraShareTransfer",
+            P2P_MEDIUM_TYPE,
+            &device("192.0.2.10"),
+            "192.0.2.10".parse().unwrap(),
+            "192.0.2.20".parse().unwrap(),
+            &interfaces,
+            P2pPreference::Auto,
+        )
+        .is_none());
+
+        // 通告地址跨子网时不回退。
+        assert!(lan_fallback_response(
+            NATIVE_MISHARE,
+            NATIVE_MISHARE,
+            P2P_MEDIUM_TYPE,
+            &device("198.51.100.10"),
+            "192.0.2.10".parse().unwrap(),
+            "192.0.2.20".parse().unwrap(),
+            &interfaces,
+            P2pPreference::Auto,
+        )
+        .is_none());
+
+        // 覆盖网络（REMOTE）不构成物理局域网证据。
+        assert!(lan_fallback_response(
+            NATIVE_MISHARE,
+            NATIVE_MISHARE,
+            P2P_MEDIUM_TYPE,
+            &device("198.18.2.10"),
+            "198.18.2.10".parse().unwrap(),
+            "198.18.2.20".parse().unwrap(),
+            &interfaces,
+            P2pPreference::Auto,
+        )
+        .is_none());
+
+        // MISHARE_P2P=always 强制 P2P 时不回退。
+        assert!(lan_fallback_response(
+            NATIVE_MISHARE,
+            NATIVE_MISHARE,
+            P2P_MEDIUM_TYPE,
+            &device("192.0.2.10"),
+            "192.0.2.10".parse().unwrap(),
+            "192.0.2.20".parse().unwrap(),
+            &interfaces,
+            P2pPreference::Always,
+        )
+        .is_none());
+
+        // 无效端口（0 / 超范围）或非连续掩码不回退。
+        for port in [0, 65536] {
+            let mut bad_dev = device("192.0.2.10");
+            bad_dev.kcp_port = port;
+            assert!(lan_fallback_response(
+                NATIVE_MISHARE,
+                NATIVE_MISHARE,
+                P2P_MEDIUM_TYPE,
+                &bad_dev,
+                "192.0.2.10".parse().unwrap(),
+                "192.0.2.20".parse().unwrap(),
+                &interfaces,
+                P2pPreference::Auto,
+            )
+            .is_none());
+        }
+        let non_contiguous = [iface("192.0.2.10", "255.0.255.0", netbus_medium::ETHERNET)];
+        assert!(lan_fallback_response(
+            NATIVE_MISHARE,
+            NATIVE_MISHARE,
+            P2P_MEDIUM_TYPE,
+            &device("192.0.2.10"),
+            "192.0.2.10".parse().unwrap(),
+            "192.0.2.20".parse().unwrap(),
+            &non_contiguous,
+            P2pPreference::Auto,
+        )
+        .is_none());
+    }
+}

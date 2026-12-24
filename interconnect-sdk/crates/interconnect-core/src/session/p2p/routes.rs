@@ -28,10 +28,18 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
 };
+
+struct ActiveSocketGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveSocketGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 struct Channel {
     server: ChannelRpcServer,
@@ -76,6 +84,7 @@ impl Route {
         endpoint: SocketAddr,
         kind: u8,
         mut server: ChannelRpcServer,
+        active_sockets: &Arc<AtomicUsize>,
     ) -> anyhow::Result<()> {
         if let Some(current) = self
             .channel
@@ -94,7 +103,10 @@ impl Route {
         });
         let stop = upgrade.client.stop.clone();
         let services = upgrade.client.services.clone();
+        let sockets = active_sockets.clone();
         server.start_socket_worker(Arc::new(move |job| {
+            sockets.fetch_add(1, Ordering::AcqRel);
+            let _guard = ActiveSocketGuard(sockets.clone());
             let connection = job.accept_until(endpoint.ip(), &stop, &route_alive)?;
             stop.check()?;
             anyhow::ensure!(
@@ -118,6 +130,7 @@ impl Route {
         upgrade: &Upgrade,
         endpoint: SocketAddr,
         bytes: &[u8],
+        active_sockets: &Arc<AtomicUsize>,
     ) -> anyhow::Result<()> {
         // 部分对端仅在引入后才发送 ChannelProtocol，首包私有数据可能是业务 JSON。
         if let Some(server) = ChannelRpcServer::from_optional_private_data(bytes)? {
@@ -127,6 +140,7 @@ impl Route {
                 endpoint,
                 TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
                 server,
+                active_sockets,
             )?;
         }
         Ok(())
@@ -137,6 +151,7 @@ pub(super) struct Routes<'a> {
     upgrade: &'a Upgrade,
     endpoint: SocketAddr,
     routes: HashMap<u32, Route>,
+    active_sockets: Arc<AtomicUsize>,
 }
 
 impl<'a> Routes<'a> {
@@ -151,6 +166,7 @@ impl<'a> Routes<'a> {
             upgrade,
             endpoint,
             routes: HashMap::from([(upgrade.id, primary)]),
+            active_sockets: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -158,8 +174,13 @@ impl<'a> Routes<'a> {
         self.routes.contains_key(&self.upgrade.id)
     }
 
+    pub fn has_active_sockets(&self) -> bool {
+        self.active_sockets.load(Ordering::Acquire) > 0
+    }
+
     pub fn open_primary(&mut self, session: &mut XiaomiKcpSession) -> anyhow::Result<()> {
         let upgrade = self.upgrade;
+        let active_sockets = &self.active_sockets;
         if let Some(route) = self
             .routes
             .get_mut(&upgrade.id)
@@ -170,6 +191,7 @@ impl<'a> Routes<'a> {
                 upgrade,
                 self.endpoint,
                 &upgrade.request.private_data,
+                active_sockets,
             )?;
         }
         Ok(())
@@ -291,7 +313,13 @@ impl<'a> Routes<'a> {
             channel: None,
         });
         route.remote = remote;
-        route.open_private(session, upgrade, self.endpoint, &request.private_data)?;
+        route.open_private(
+            session,
+            upgrade,
+            self.endpoint,
+            &request.private_data,
+            &self.active_sockets,
+        )?;
         Ok(true)
     }
 
@@ -324,7 +352,14 @@ impl<'a> Routes<'a> {
         }
         match ChannelRpcServer::from_channel_protocol_request(&clear) {
             Ok(Some(server)) => {
-                route.open(session, upgrade, self.endpoint, kind, server)?;
+                route.open(
+                    session,
+                    upgrade,
+                    self.endpoint,
+                    kind,
+                    server,
+                    &self.active_sockets,
+                )?;
                 return Ok(true);
             }
             Err(_) => return Ok(false),
@@ -397,6 +432,7 @@ mod tests {
             id: 77,
             short_id: "AABBCCDD".into(),
             name: "fixture".into(),
+            local_device_type: 4,
             uid: "fixture".into(),
             credential: vec![],
             keys: keys(),

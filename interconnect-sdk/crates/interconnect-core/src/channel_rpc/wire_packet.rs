@@ -74,30 +74,212 @@ pub fn parse_file_stream_success(control: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn parse_negotiation_request(bytes: &[u8], server_channel_id: u32) -> anyhow::Result<()> {
-    pub const PREFIX: &[u8] = &[
-        0x01, 0x01, 0xff, 0xff, 0, 0, 0, 0x2e, 0, 0, 0x01, 0, 0, 0, 0, 0, 0, 0x24, 0, 0x03, 0, 0,
-        0, 0, 0, 0x04,
-    ];
-    pub const SUFFIX: &[u8] = &[
-        0, 0x03, 0, 0x01, 0, 0, 0, 0x04, 0, 0, 0, 0x01, 0, 0x03, 0, 0x02, 0, 0, 0, 0x04, 0, 0,
-        0xff, 0,
-    ];
-    if bytes.len() != PREFIX.len() + 4 + SUFFIX.len()
-        || !bytes.starts_with(PREFIX)
-        || !bytes.ends_with(SUFFIX)
-    {
-        bail!("invalid Xiaomi Channel socket negotiation request");
+const MAX_NEGOTIATION_FRAME_LEN: usize = 4096;
+const TLV_TYPE_INT32: u16 = 0x0003;
+const TLV_TYPE_NODES: u16 = 0x0100;
+const TLV_TYPE_ONEOF_NODES: u16 = 0x0101;
+
+/// Socket 数据通道协商得到的有效参数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NegotiatedChannelSocket {
+    /// 协商后的单分片总长度上限（含 8 字节分片头、12 字节 Nonce 与 16 字节 GCM Tag），
+    /// 与原生 `micontinuity_sdk` 的 `min(peer_mtu, 0xff00)` 规则一致。
+    pub mtu: u16,
+    /// 响应使用的 `ChannelFrame` 根 choice（`4` 为 `ServerInfoFrame`，`0` 为旧版 `ClientInfoFrame` 回显）。
+    pub response_choice: u16,
+}
+
+impl NegotiatedChannelSocket {
+    /// 计算加密分片允许的最大明文字节数（`mtu - 36`）。
+    pub fn max_fragment_plaintext_len(self) -> usize {
+        usize::from(self.mtu).saturating_sub(CHANNEL_ENCRYPTED_OVERHEAD)
     }
-    let channel_id = u32::from_be_bytes(
-        bytes[PREFIX.len()..PREFIX.len() + 4]
-            .try_into()
-            .expect("four-byte channel id"),
-    );
-    if channel_id != server_channel_id {
-        bail!("Xiaomi Channel socket negotiation id mismatch");
+}
+
+/// 入站 Socket 数据通道协商请求解析结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NegotiatedChannelRequest {
+    /// 对端声明的通道协议版本（`tag 1`，缺省为 `0`）。
+    pub version: u32,
+    /// 协商后的单分片总长度上限（`min(client_mtu, 0xff00)`，对端未提供或为 `0` 时沿用 `0xff00`）。
+    pub mtu: u16,
+}
+
+impl NegotiatedChannelRequest {
+    /// 计算加密分片允许的最大明文字节数（`mtu - 36`）。
+    pub fn max_fragment_plaintext_len(self) -> usize {
+        usize::from(self.mtu).saturating_sub(CHANNEL_ENCRYPTED_OVERHEAD)
+    }
+}
+
+/// 输出最多前 64 字节的十六进制摘要，用于协商失败排障；协商帧不含设备标识或密钥。
+fn hex_preview(bytes: &[u8]) -> String {
+    let preview = hex::encode(&bytes[..bytes.len().min(64)]);
+    if bytes.len() > 64 {
+        format!("{preview}...")
+    } else {
+        preview
+    }
+}
+
+/// 校验 `ChannelFrame` 根 `ONEOF_NODES` 与内层 `NODES` 封装，返回 `(choice, 子 TLV 载荷)`。
+fn decode_channel_frame_root(bytes: &[u8]) -> anyhow::Result<(u16, &[u8])> {
+    if bytes.len() < 18 || bytes.len() > MAX_NEGOTIATION_FRAME_LEN {
+        bail!("unexpected length {}", bytes.len());
+    }
+    let root_type = u16::from_be_bytes([bytes[0], bytes[1]]);
+    let root_key = u16::from_be_bytes([bytes[2], bytes[3]]);
+    let root_len = usize::try_from(u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]))?;
+    if root_type != TLV_TYPE_ONEOF_NODES || root_key != 0xffff || root_len != bytes.len() - 8 {
+        bail!(
+            "invalid root ONEOF_NODES header (type=0x{root_type:04x}, key=0x{root_key:04x}, root_len={root_len})"
+        );
+    }
+    let choice = u16::from_be_bytes([bytes[8], bytes[9]]);
+    let node_type = u16::from_be_bytes([bytes[10], bytes[11]]);
+    let node_key = u16::from_be_bytes([bytes[12], bytes[13]]);
+    let node_len =
+        usize::try_from(u32::from_be_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]))?;
+    if node_type != TLV_TYPE_NODES || node_key != choice || node_len != bytes.len() - 18 {
+        bail!(
+            "invalid inner NODES header (choice={choice}, type=0x{node_type:04x}, key=0x{node_key:04x}, node_len={node_len})"
+        );
+    }
+    Ok((choice, &bytes[18..]))
+}
+
+/// 逐项遍历 `NODES` 容器内的子 TLV，严格校验长度与边界，允许任意顺序并跳过未知扩展字段。
+fn parse_tlv_children(
+    body: &[u8],
+    mut on_field: impl FnMut(u16, u16, &[u8]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut offset = 0usize;
+    while offset < body.len() {
+        let header = body
+            .get(offset..offset + 8)
+            .context("truncated Xiaomi Channel TLV child header")?;
+        let value_type = u16::from_be_bytes([header[0], header[1]]);
+        let key = u16::from_be_bytes([header[2], header[3]]);
+        let len = usize::try_from(u32::from_be_bytes([
+            header[4], header[5], header[6], header[7],
+        ]))?;
+        let start = offset + 8;
+        let end = start
+            .checked_add(len)
+            .context("Xiaomi Channel TLV child length overflow")?;
+        let value = body
+            .get(start..end)
+            .context("truncated Xiaomi Channel TLV child value")?;
+        on_field(value_type, key, value)?;
+        offset = end;
     }
     Ok(())
+}
+
+fn parse_tlv_int32_value(val: &[u8], field_name: &str) -> anyhow::Result<u32> {
+    if val.len() != 4 {
+        bail!("invalid INT32 length {} for {field_name}", val.len());
+    }
+    Ok(u32::from_be_bytes([val[0], val[1], val[2], val[3]]))
+}
+
+/// 按原生 `micontinuity_sdk` 规则计算有效 MTU：缺省或 `0` 沿用 `0xff00`，否则取 `min(raw, 0xff00)`。
+fn resolve_negotiated_mtu(peer_mtu: Option<u32>) -> anyhow::Result<u16> {
+    match peer_mtu {
+        None | Some(0) => Ok(DEFAULT_CHANNEL_MTU),
+        Some(raw) => {
+            let clamped = raw.min(u32::from(DEFAULT_CHANNEL_MTU)) as u16;
+            if usize::from(clamped) <= CHANNEL_ENCRYPTED_OVERHEAD {
+                bail!("invalid Xiaomi Channel negotiated MTU {raw}");
+            }
+            Ok(clamped)
+        }
+    }
+}
+
+/// 解析入站 `ClientInfoFrame`（`choice = 0`）协商请求并校验 `server_channel_id`。
+pub fn parse_negotiation_request_info(
+    bytes: &[u8],
+    server_channel_id: u32,
+) -> anyhow::Result<NegotiatedChannelRequest> {
+    let (choice, body) = decode_channel_frame_root(bytes).map_err(|err| {
+        anyhow::anyhow!(
+            "invalid Xiaomi Channel socket negotiation request: {err} (len={}, expected_id={server_channel_id}, hex={})",
+            bytes.len(),
+            hex_preview(bytes)
+        )
+    })?;
+    if choice != 0 {
+        bail!(
+            "invalid Xiaomi Channel socket negotiation request: unexpected choice={choice} (len={}, expected_id={server_channel_id}, hex={})",
+            bytes.len(),
+            hex_preview(bytes)
+        );
+    }
+    let mut channel_id: Option<u32> = None;
+    let mut version: Option<u32> = None;
+    let mut peer_mtu: Option<u32> = None;
+    parse_tlv_children(body, |value_type, key, val| {
+        match key {
+            0 => {
+                if value_type != TLV_TYPE_INT32 {
+                    bail!("unexpected TLV type 0x{value_type:04x} for channel_id");
+                }
+                if channel_id.is_some() {
+                    bail!("duplicate channel_id TLV");
+                }
+                channel_id = Some(parse_tlv_int32_value(val, "channel_id")?);
+            }
+            1 => {
+                if value_type != TLV_TYPE_INT32 {
+                    bail!("unexpected TLV type 0x{value_type:04x} for version");
+                }
+                if version.is_some() {
+                    bail!("duplicate version TLV");
+                }
+                version = Some(parse_tlv_int32_value(val, "version")?);
+            }
+            2 => {
+                if value_type != TLV_TYPE_INT32 {
+                    bail!("unexpected TLV type 0x{value_type:04x} for mtu");
+                }
+                if peer_mtu.is_some() {
+                    bail!("duplicate mtu TLV");
+                }
+                peer_mtu = Some(parse_tlv_int32_value(val, "mtu")?);
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+    .map_err(|err| {
+        anyhow::anyhow!(
+            "invalid Xiaomi Channel socket negotiation request: {err} (len={}, expected_id={server_channel_id}, hex={})",
+            bytes.len(),
+            hex_preview(bytes)
+        )
+    })?;
+    let Some(actual_id) = channel_id else {
+        bail!(
+            "invalid Xiaomi Channel socket negotiation request: missing channel_id (len={}, expected_id={server_channel_id}, hex={})",
+            bytes.len(),
+            hex_preview(bytes)
+        );
+    };
+    if actual_id != server_channel_id {
+        bail!(
+            "Xiaomi Channel socket negotiation id mismatch: expected {server_channel_id}, got {actual_id}"
+        );
+    }
+    let mtu = resolve_negotiated_mtu(peer_mtu)?;
+    Ok(NegotiatedChannelRequest {
+        version: version.unwrap_or(0),
+        mtu,
+    })
+}
+
+pub fn parse_negotiation_request(bytes: &[u8], server_channel_id: u32) -> anyhow::Result<()> {
+    parse_negotiation_request_info(bytes, server_channel_id).map(|_| ())
 }
 
 pub fn build_negotiation_request(server_channel_id: u32) -> Vec<u8> {
@@ -113,21 +295,163 @@ pub fn build_negotiation_request(server_channel_id: u32) -> Vec<u8> {
     result
 }
 
-pub fn build_negotiation_response(server_channel_id: u32) -> Vec<u8> {
+/// 构造指定 MTU 的 `ServerInfoFrame`（`choice = 4`）协商响应。
+pub fn build_negotiation_response_with_mtu(server_channel_id: u32, mtu: u16) -> Vec<u8> {
     let mut result = vec![
         0x01, 0x01, 0xff, 0xff, 0, 0, 0, 0x22, 0, 0x04, 0x01, 0, 0, 0x04, 0, 0, 0, 0x18, 0, 0x03,
         0, 0, 0, 0, 0, 0x04,
     ];
     result.extend_from_slice(&server_channel_id.to_be_bytes());
-    result.extend_from_slice(&[0, 0x03, 0, 0x01, 0, 0, 0, 0x04, 0, 0, 0xff, 0]);
+    append_tlv_u32(&mut result, 1, u32::from(mtu));
     result
 }
 
-pub fn parse_negotiation_response(bytes: &[u8], server_channel_id: u32) -> anyhow::Result<()> {
-    if bytes != build_negotiation_response(server_channel_id) {
-        bail!("invalid Xiaomi Channel socket negotiation response");
+pub fn build_negotiation_response(server_channel_id: u32) -> Vec<u8> {
+    build_negotiation_response_with_mtu(server_channel_id, DEFAULT_CHANNEL_MTU)
+}
+
+/// 解析出站协商响应，对齐原生 `ClientChannelListener::OnDataReceived`：
+/// 接受 `choice = 4`（`ServerInfoFrame`）与 `choice = 0`（旧版 `ClientInfoFrame` 回显），
+/// 严格校验 `channel_id` 与 TLV 结构，跳过未知扩展 tag，并计算有效协商 MTU。
+pub fn parse_negotiation_response_info(
+    bytes: &[u8],
+    server_channel_id: u32,
+) -> anyhow::Result<NegotiatedChannelSocket> {
+    let (choice, body) = decode_channel_frame_root(bytes).map_err(|err| {
+        anyhow::anyhow!(
+            "invalid Xiaomi Channel socket negotiation response: {err} (len={}, expected_id={server_channel_id}, hex={})",
+            bytes.len(),
+            hex_preview(bytes)
+        )
+    })?;
+    match choice {
+        4 => {
+            let mut channel_id: Option<u32> = None;
+            let mut peer_mtu: Option<u32> = None;
+            parse_tlv_children(body, |value_type, key, val| {
+                match key {
+                    0 => {
+                        if value_type != TLV_TYPE_INT32 {
+                            bail!("unexpected TLV type 0x{value_type:04x} for channel_id");
+                        }
+                        if channel_id.is_some() {
+                            bail!("duplicate channel_id TLV");
+                        }
+                        channel_id = Some(parse_tlv_int32_value(val, "channel_id")?);
+                    }
+                    1 => {
+                        if value_type != TLV_TYPE_INT32 {
+                            bail!("unexpected TLV type 0x{value_type:04x} for mtu");
+                        }
+                        if peer_mtu.is_some() {
+                            bail!("duplicate mtu TLV");
+                        }
+                        peer_mtu = Some(parse_tlv_int32_value(val, "mtu")?);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "invalid Xiaomi Channel socket negotiation response: {err} (choice=4, len={}, expected_id={server_channel_id}, hex={})",
+                    bytes.len(),
+                    hex_preview(bytes)
+                )
+            })?;
+            let Some(actual_id) = channel_id else {
+                bail!(
+                    "invalid Xiaomi Channel socket negotiation response: missing channel_id (choice=4, len={}, expected_id={server_channel_id}, hex={})",
+                    bytes.len(),
+                    hex_preview(bytes)
+                );
+            };
+            if actual_id != server_channel_id {
+                bail!(
+                    "Xiaomi Channel socket negotiation id mismatch: expected {server_channel_id}, got {actual_id}"
+                );
+            }
+            let mtu = resolve_negotiated_mtu(peer_mtu)?;
+            Ok(NegotiatedChannelSocket {
+                mtu,
+                response_choice: 4,
+            })
+        }
+        0 => {
+            let mut channel_id: Option<u32> = None;
+            let mut version: Option<u32> = None;
+            let mut peer_mtu: Option<u32> = None;
+            parse_tlv_children(body, |value_type, key, val| {
+                match key {
+                    0 => {
+                        if value_type != TLV_TYPE_INT32 {
+                            bail!("unexpected TLV type 0x{value_type:04x} for channel_id");
+                        }
+                        if channel_id.is_some() {
+                            bail!("duplicate channel_id TLV");
+                        }
+                        channel_id = Some(parse_tlv_int32_value(val, "channel_id")?);
+                    }
+                    1 => {
+                        if value_type != TLV_TYPE_INT32 {
+                            bail!("unexpected TLV type 0x{value_type:04x} for version");
+                        }
+                        if version.is_some() {
+                            bail!("duplicate version TLV");
+                        }
+                        version = Some(parse_tlv_int32_value(val, "version")?);
+                    }
+                    2 => {
+                        if value_type != TLV_TYPE_INT32 {
+                            bail!("unexpected TLV type 0x{value_type:04x} for mtu");
+                        }
+                        if peer_mtu.is_some() {
+                            bail!("duplicate mtu TLV");
+                        }
+                        peer_mtu = Some(parse_tlv_int32_value(val, "mtu")?);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "invalid Xiaomi Channel socket negotiation response: {err} (choice=0, len={}, expected_id={server_channel_id}, hex={})",
+                    bytes.len(),
+                    hex_preview(bytes)
+                )
+            })?;
+            let Some(actual_id) = channel_id else {
+                bail!(
+                    "invalid Xiaomi Channel socket negotiation response: missing channel_id (choice=0, len={}, expected_id={server_channel_id}, hex={})",
+                    bytes.len(),
+                    hex_preview(bytes)
+                );
+            };
+            if actual_id != server_channel_id {
+                bail!(
+                    "Xiaomi Channel socket negotiation id mismatch: expected {server_channel_id}, got {actual_id}"
+                );
+            }
+            let _ = version;
+            let mtu = resolve_negotiated_mtu(peer_mtu)?;
+            Ok(NegotiatedChannelSocket {
+                mtu,
+                response_choice: 0,
+            })
+        }
+        other => {
+            bail!(
+                "invalid Xiaomi Channel socket negotiation response: unexpected choice={other} (len={}, expected_id={server_channel_id}, hex={})",
+                bytes.len(),
+                hex_preview(bytes)
+            );
+        }
     }
-    Ok(())
+}
+
+pub fn parse_negotiation_response(bytes: &[u8], server_channel_id: u32) -> anyhow::Result<()> {
+    parse_negotiation_response_info(bytes, server_channel_id).map(|_| ())
 }
 
 pub fn wrap_packet_bytes(payload: &[u8]) -> anyhow::Result<Vec<u8>> {
@@ -760,12 +1084,36 @@ pub fn send_encrypted_packet_with_cipher(
     cipher: &Aes256Gcm,
     plaintext: &[u8],
 ) -> anyhow::Result<()> {
-    for fragment in
-        encode_encrypted_fragments_with_cipher(plaintext, cipher, CHANNEL_FRAGMENT_PLAINTEXT_LEN)?
-    {
+    send_encrypted_packet_with_cipher_and_mtu(
+        session,
+        cipher,
+        plaintext,
+        CHANNEL_FRAGMENT_PLAINTEXT_LEN,
+    )
+}
+
+/// 按协商后的单分片明文上限切分、加密并发送完整业务帧。
+pub fn send_encrypted_packet_with_cipher_and_mtu(
+    session: &mut XiaomiKcpSession,
+    cipher: &Aes256Gcm,
+    plaintext: &[u8],
+    max_plaintext_len: usize,
+) -> anyhow::Result<()> {
+    for fragment in encode_encrypted_fragments_with_cipher(plaintext, cipher, max_plaintext_len)? {
         session.send_message(&fragment)?;
     }
     Ok(())
+}
+
+/// 使用密钥按指定单分片明文上限加密发送业务帧。
+pub fn send_encrypted_packet_with_mtu(
+    session: &mut XiaomiKcpSession,
+    key: &[u8; 32],
+    plaintext: &[u8],
+    max_plaintext_len: usize,
+) -> anyhow::Result<()> {
+    let cipher = new_channel_cipher(key);
+    send_encrypted_packet_with_cipher_and_mtu(session, &cipher, plaintext, max_plaintext_len)
 }
 
 pub fn receive_encrypted_business_packet(

@@ -1,0 +1,16 @@
+[package]
+name = "interconnect-driver-macos"
+description = "小米互联 SDK 的 macOS 硬件驱动"
+version.workspace = true
+edition.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+interconnect-core = { path = "../interconnect-core" }
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid = { version = "1", features = ["v4"] }
+libc = "0.2"
+objc2 = "0.6"
+block2 = "0.6"
+dispatch2 = "0.3"

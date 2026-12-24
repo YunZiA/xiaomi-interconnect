@@ -148,6 +148,24 @@ pub struct InterconnectEngine {
     inner: Arc<EngineInner>,
 }
 
+fn is_local_wlan_endpoint(
+    endpoint: SocketAddr,
+    bound: Option<SocketAddr>,
+    interfaces: impl FnOnce() -> Vec<crate::sdk::host_adapter::LocalInterfaceInfo>,
+) -> bool {
+    let Some(bound) = bound else {
+        return false;
+    };
+    if bound.port() != endpoint.port() {
+        return false;
+    }
+    endpoint.ip().is_loopback()
+        || matches!(
+            endpoint.ip(),
+            std::net::IpAddr::V4(v4) if interfaces().iter().any(|iface| iface.address == v4)
+        )
+}
+
 impl InterconnectEngine {
     /// 使用空 `ServiceRegistry` 与默认 `RoutePolicy` 创建引擎实例，并校验目录、超时、队列和工作线程配置。
     pub fn new(
@@ -846,12 +864,18 @@ impl InterconnectEngine {
         let inner = self.inner.clone();
         self.inner
             .spawn_worker(generation, "interconnect-ble-connect", move || {
+                let stop = worker.0.stop_token();
+                let log_stop = stop.clone();
                 let result = inner.run_ble_central(
-                    generation, worker.0.stop_token(), sessions, authenticated, manager, endpoint, expected, &worker.0,
+                    generation, stop, sessions, authenticated, manager, endpoint, expected, &worker.0,
                 );
                 worker.0.finish(&result);
                 if let Err(error) = result {
-                    tracing::debug!(%error, "BLE 主动会话结束");
+                    if log_stop.is_stopped() {
+                        tracing::debug!(error = %format!("{error:#}"), "BLE 主动会话结束");
+                    } else {
+                        tracing::info!(error = %format!("{error:#}"), "BLE 主动会话结束");
+                    }
                 }
             }).map_err(SdkError::from)?;
         Ok(task)
@@ -878,6 +902,16 @@ impl InterconnectEngine {
                 .clone();
             (lifecycle.generation, wlan, run.stop.clone())
         };
+        sdk_require!(
+            !expected.is_some_and(|exp| ShortDeviceId::from_cert_did(&wlan.auth.identity.did) == Some(exp)),
+            InvalidArgument,
+            "不能主动连接本机身份"
+        );
+        sdk_require!(
+            !is_local_wlan_endpoint(endpoint, wlan.endpoint, || self.inner.host.local_interfaces()),
+            InvalidArgument,
+            "候选 WLAN 端点指向本机监听地址"
+        );
         let task = ConnectionTask::new(generation, MediumKind::Wlan, &stop);
         let worker = ConnectionWorker(task.clone());
         let inner = self.inner.clone();
@@ -893,9 +927,9 @@ impl InterconnectEngine {
                 worker.0.finish(&result);
                 if let Err(error) = result {
                     if log_stop.is_stopped() {
-                        tracing::debug!(%error, "WLAN 主动会话结束");
+                        tracing::debug!(error = %format!("{error:#}"), "WLAN 主动会话结束");
                     } else {
-                        tracing::warn!(%error, "WLAN 主动会话结束");
+                        tracing::warn!(error = %format!("{error:#}"), "WLAN 主动会话结束");
                     }
                 }
             }).map_err(SdkError::from)?;
@@ -1076,31 +1110,35 @@ impl InterconnectEngine {
     ///
     /// 与 [`Self::request_stop`] 的区别：
     /// - 引擎内部工作线程不得调用本方法（会直接返回错误，防止自等待死锁）；工作线程应改用 `request_stop()`。
+    /// - 在多线程 Tokio worker 线程上调用时，自动通过 `async_rt::run_blocking`（`block_in_place`）刷出本 worker 的 `lifo_slot`，
+    ///   避免 `Condvar` 阻塞等待饿死 `roles.stop()` 依赖的同运行时异步清理任务。
     /// - 等待超时后返回错误且状态保持为 `Stopping`；后续再次调用将继续观察同一清理过程，不会启动重复清理。
     pub fn stop(&self) -> SdkResult<()> {
-        self.request_stop();
-        let deadline = Instant::now() + self.inner.config.shutdown_timeout;
-        let mut lifecycle = self.inner.lifecycle.lock().unwrap();
-        sdk_require!(
-            !lifecycle.worker_ids.contains(&std::thread::current().id()),
-            InvalidState,
-            "引擎工作线程不能等待自身停止"
-        );
-        while lifecycle.state == EngineState::Stopping {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .ok_or_else(|| SdkError::new(SdkErrorCode::Timeout, "引擎关闭超时，资源仍在释放"))?;
-            let (next, timed) = self
-                .inner
-                .stopped
-                .wait_timeout(lifecycle, remaining)
-                .unwrap();
-            lifecycle = next;
-            if timed.timed_out() && lifecycle.state == EngineState::Stopping {
-                return Err(SdkError::new(SdkErrorCode::Timeout, "引擎关闭超时，资源仍在释放"));
+        crate::util::async_rt::run_blocking(|| {
+            self.request_stop();
+            let deadline = Instant::now() + self.inner.config.shutdown_timeout;
+            let mut lifecycle = self.inner.lifecycle.lock().unwrap();
+            sdk_require!(
+                !lifecycle.worker_ids.contains(&std::thread::current().id()),
+                InvalidState,
+                "引擎工作线程不能等待自身停止"
+            );
+            while lifecycle.state == EngineState::Stopping {
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or_else(|| SdkError::new(SdkErrorCode::Timeout, "引擎关闭超时，资源仍在释放"))?;
+                let (next, timed) = self
+                    .inner
+                    .stopped
+                    .wait_timeout(lifecycle, remaining)
+                    .unwrap();
+                lifecycle = next;
+                if timed.timed_out() && lifecycle.state == EngineState::Stopping {
+                    return Err(SdkError::new(SdkErrorCode::Timeout, "引擎关闭超时，资源仍在释放"));
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// 拉取最新 `HostSnapshot` 并校验版本单调性与字段变更一致性。

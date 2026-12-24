@@ -27,7 +27,7 @@ impl fmt::Debug for BlePeripheralId {
 }
 
 /// BLE 外设连接端点；可使用系统生成的不透明身份，而不一定暴露六字节地址。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BleEndpoint {
     pub peripheral_id: BlePeripheralId,
     pub address: Option<BleAddress>,

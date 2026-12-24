@@ -89,6 +89,13 @@ impl crate::domain::metadata::PeerMetadata {
         let wlan_endpoint = frame.ip.parse::<IpAddr>().ok().zip(u16::try_from(frame.kcp_port).ok())
             .filter(|(ip, port)| !ip.is_unspecified() && !ip.is_multicast() && *port != 0)
             .map(|(ip, port)| SocketAddr::new(ip, port));
+        let mirror_support_screen_from = frame.business_services.iter().any(|service| {
+            let bare = service.service_name.trim().rsplit(':').next().unwrap_or("");
+            let pkg = service.package_name.trim();
+            bare == "cast"
+                && (pkg.is_empty() || pkg == "com.xiaomi.mirror")
+                && service.service_data.get(3).is_some_and(|b| (b & 0x40) != 0)
+        });
         Self {
             advertised_device_id,
             device_name: sanitize(&frame.device_name),
@@ -109,6 +116,7 @@ impl crate::domain::metadata::PeerMetadata {
                     ..Default::default()
                 })
             }).collect(),
+            mirror_support_screen_from,
         }
     }
 }
@@ -300,6 +308,10 @@ pub struct TrustedDeviceInfoFrame {
     pub build_region: String,
     #[prost(string, tag = "20")]
     pub market_name: String,
+    /// 对端 `DevRepo` 中记录的「当前在线介质集合」（并非本机支持能力掩码）。
+    ///
+    /// 小米原生 `micontinuity_sdk` 在 `SyncDeviceInfo` / `ReplySyncDeviceInfo` 中恒发 `0`，
+    /// 由接收方按真实传输连接追加实际在线介质；仅 `ChangeNotify(change_type = 7)` 下线帧用于指定驱逐掩码。
     #[prost(uint32, tag = "21")]
     pub medium_types: u32,
     #[prost(message, repeated, tag = "22")]
@@ -548,7 +560,7 @@ pub enum DeviceInfoExchange {
 
 /// 构造小米 command-1 / sync-type-1 受信任设备通告。
 pub fn build_device_info_sync(device: TrustedDeviceInfoFrame) -> anyhow::Result<Vec<u8>> {
-    validate_outgoing_device_info(&device)?;
+    validate_outgoing_online_device_info(&device)?;
     let encoded = SyncNetworkingFrame {
         command: SyncCommand::SyncDeviceInfo as i32,
         unknown_2: 0,
@@ -599,8 +611,9 @@ struct DeviceChangeNotifyOuterWireFrame {
 pub fn build_device_offline_notify(device: &TrustedDeviceInfoFrame) -> anyhow::Result<Vec<u8>> {
     validate_outgoing_device_info(device)?;
     let mut dev = device.clone();
-    // 从调用方已构造的设备快照继承介质能力，不在编码层探测硬件。
-    dev.medium_types = 256 | 128 | 2 | (device.medium_types & 32);
+    // 本机设备快照的 `medium_types` 恒为 0；下线驱逐帧统一携带全量近场介质掩码（WLAN/P2P/BLE），
+    // 以兼容旧版 HyperOS 按报文掩码清理缓存（新版 `micontinuity_sdk` 会直接移除 `DevRepo` 已缓存的全部介质）。
+    dev.medium_types = 256 | 128 | 32 | 2;
     Ok(DeviceChangeNotifyOuterWireFrame {
         command: SyncCommand::ChangeNotify as i32,
         change_notify: Some(DeviceChangeNotifyInnerWireFrame {
@@ -622,7 +635,7 @@ pub fn build_device_info_reply(
         let value = device.as_ref().ok_or_else(|| {
             anyhow::anyhow!("successful trusted-device reply requires device info")
         })?;
-        validate_outgoing_device_info(value)?;
+        validate_outgoing_online_device_info(value)?;
     } else if device.is_some() {
         bail!("failed trusted-device reply must not contain device info");
     }
@@ -703,6 +716,22 @@ fn validate_outgoing_device_info(device: &TrustedDeviceInfoFrame) -> anyhow::Res
     validate_received_device_info(device)?;
     if device.adv_key.len() != ADV_KEY_LEN {
         bail!("Xiaomi trusted-device announcement requires a 32-byte AdvKey");
+    }
+    Ok(())
+}
+
+/// 校验出站 `SyncDeviceInfo` / `ReplySyncDeviceInfo` 载荷。
+///
+/// 对端 `FromPb` 会把非零 `medium_types` 直接 OR 进 `DevRepo` 的在线介质集合；
+/// 若本端写入未实际建链的 `BLE`（2）或 `WIFI_P2P`（32），WLAN 断开后对端无法清空
+/// `medium_types_`，导致本设备永久滞留为 `non_wlan` 幽灵在线态。
+fn validate_outgoing_online_device_info(device: &TrustedDeviceInfoFrame) -> anyhow::Result<()> {
+    validate_outgoing_device_info(device)?;
+    if device.medium_types != 0 {
+        bail!(
+            "Xiaomi trusted-device sync frame must set medium_types=0 (got {})",
+            device.medium_types
+        );
     }
     Ok(())
 }
@@ -902,6 +931,73 @@ fn exact_key(bytes: Vec<u8>) -> anyhow::Result<[u8; ADV_KEY_LEN]> {
     bytes
         .try_into()
         .map_err(|_| anyhow::anyhow!("Xiaomi advertising key has invalid length"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_local_device_info() -> TrustedDeviceInfoFrame {
+        TrustedDeviceInfoFrame {
+            device_name: "Demo-PC".to_owned(),
+            device_type: 4,
+            device_id: "CAFEBABE".to_owned(),
+            device_id_short: "DEADBEEF".to_owned(),
+            build_region: "cn".to_owned(),
+            adv_key: vec![0xAB; ADV_KEY_LEN],
+            medium_types: 0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sync_and_reply_reject_nonzero_medium_types() {
+        for bad_medium in [2, 32, 128, 128 | 2, 128 | 32 | 2] {
+            let mut frame = valid_local_device_info();
+            frame.medium_types = bad_medium;
+            assert!(
+                build_device_info_sync(frame.clone()).is_err(),
+                "build_device_info_sync 必须拒绝非零 medium_types={bad_medium}"
+            );
+            assert!(
+                build_device_info_reply(0, Some(frame)).is_err(),
+                "build_device_info_reply 必须拒绝非零 medium_types={bad_medium}"
+            );
+        }
+    }
+
+    #[test]
+    fn sync_and_reply_accept_zero_medium_types_and_round_trip() {
+        let frame = valid_local_device_info();
+        let sync_wire = build_device_info_sync(frame.clone()).expect("encode SyncDeviceInfo");
+        match parse_device_info_exchange(&sync_wire).expect("decode SyncDeviceInfo") {
+            DeviceInfoExchange::Request { device } => assert_eq!(device.medium_types, 0),
+            _ => panic!("expected DeviceInfoExchange::Request"),
+        }
+
+        let reply_wire = build_device_info_reply(0, Some(frame)).expect("encode ReplySyncDeviceInfo");
+        match parse_device_info_exchange(&reply_wire).expect("decode ReplySyncDeviceInfo") {
+            DeviceInfoExchange::Reply {
+                result: 0,
+                device: Some(device),
+            } => assert_eq!(device.medium_types, 0),
+            _ => panic!("expected DeviceInfoExchange::Reply"),
+        }
+    }
+
+    #[test]
+    fn offline_notify_encodes_change_type_7_with_full_eviction_mask() {
+        let frame = valid_local_device_info();
+        let wire = build_device_offline_notify(&frame).expect("encode offline notify");
+        let decoded = DeviceChangeNotifyOuterWireFrame::decode(wire.as_slice())
+            .expect("decode offline notify");
+        assert_eq!(decoded.command, SyncCommand::ChangeNotify as i32);
+        let notify = decoded.change_notify.expect("change_notify payload");
+        assert_eq!(notify.change_type, 7);
+        assert_eq!(notify.device_id, "DEADBEEF");
+        let dev = notify.dev.expect("inner device");
+        assert_eq!(dev.medium_types, 256 | 128 | 32 | 2);
+    }
 }
 
 

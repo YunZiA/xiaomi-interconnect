@@ -64,6 +64,20 @@ where
     }
 }
 
+/// 在同步或异步上下文中安全执行阻塞操作（如 `Condvar` 等待、线程 `join`）。
+///
+/// 若当前线程为多线程 Tokio worker，通过 `block_in_place` 先将本 worker 的 `lifo_slot`
+/// 与本地队列刷出至可窃取队列，避免阻塞等待期间饿死刚在同一 worker 上唤醒的异步任务；
+/// 普通 OS 线程或单线程运行时下直接就地执行，不触发 `block_in_place` panic。
+pub fn run_blocking<R>(f: impl FnOnce() -> R) -> R {
+    match Handle::try_current() {
+        Ok(current) if current.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 /// 在非 Tokio 同步线程中就地执行非 `'static` Future；若当前处于多线程 Tokio 上下文则走 `block_in_place`。
 ///
 /// 供持有局部借用（例如 `&Path`、`&str`、`&Adapter`）的同步桥接函数复用共享运行时。
@@ -113,5 +127,45 @@ mod tests {
             .unwrap();
         let value = rt.block_on(async { block_on(async { "nested-multi-ok" }) });
         assert_eq!(value, "nested-multi-ok");
+    }
+
+    #[test]
+    fn run_blocking_flushes_lifo_slot_on_multi_thread_runtime() {
+        assert_eq!(run_blocking(|| 7 * 6), 42);
+
+        let current_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert_eq!(current_rt.block_on(async { run_blocking(|| 99) }), 99);
+
+        let multi_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        multi_rt.block_on(async {
+            let (wake_tx, mut wake_rx) = tokio::sync::watch::channel(false);
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let task = tokio::spawn(async move {
+                let _ = entered_tx.send(());
+                let _ = wake_rx.wait_for(|&flag| flag).await;
+                let _ = done_tx.send("flushed");
+            });
+            entered_rx.await.unwrap();
+            tokio::task::yield_now().await;
+
+            // 在 worker 上唤醒等待任务（进入该 worker 的 lifo_slot），随后不 yield 直接阻塞等待，
+            // `run_blocking` 必须通过 `block_in_place` 刷出 `lifo_slot`，避免自死锁。
+            let result = tokio::spawn(async move {
+                wake_tx.send_replace(true);
+                run_blocking(|| done_rx.recv_timeout(std::time::Duration::from_secs(2)))
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.unwrap(), "flushed");
+            task.await.unwrap();
+        });
     }
 }

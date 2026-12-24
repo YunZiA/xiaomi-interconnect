@@ -1,4 +1,5 @@
 mod inbound_fallback;
+mod p2p_upgrade_tests;
 
 use super::*;
 use crate::{
@@ -2086,4 +2087,425 @@ fn outbound_subroute_preserves_unencrypted_52019_rejection_and_rejects_unencrypt
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(root);
     }
+}
+
+#[test]
+fn two_step_inbound_subroute_accepts_empty_field8_and_p2p_fallback_request() {
+    for pipelined in [false, true] {
+        let authority = TestAuthority::new();
+        let (server_profile, server_identity) = authority.identity("fixture-account");
+        let (client_profile, client_identity) = authority.identity("fixture-account");
+        let root = std::env::temp_dir().join(format!(
+            "sdk-rpc-two-step-{}-{}",
+            if pipelined { "pipe" } else { "seq" },
+            uuid::Uuid::new_v4()
+        ));
+        let server_directory = root.join("server");
+        let client_directory = root.join("client");
+        let listener = XiaomiKcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server_stop = StopToken::default();
+        let client_stop = StopToken::default();
+
+        let server = thread::spawn(move || {
+            let mut stores = IdentityStores::load_for_generation(
+                BootstrapPaths::for_data_dir(&server_directory),
+                &server_identity,
+                server_stop.clone(),
+            )
+            .unwrap();
+            let socket = listener.accept(Duration::from_secs(5)).unwrap();
+            let mut auth = accept_authenticated(
+                socket,
+                &server_identity,
+                &server_profile,
+                "测试服务端",
+                &mut stores,
+                &P2pPolicy::default(),
+                &server_stop,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let reg = registry(MediumPolicy::WlanOnly);
+            reg.set_wlan_profile(
+                SERVICE,
+                crate::sdk::WlanChannelProfile {
+                    allowed_wire_trust_levels: vec![0x10, 0x28, 0x30],
+                    default_wire_trust: 0x30,
+                    wire_timeout_ms: 15_000,
+                    further_confirm: false,
+                    compatible_socket_response: true,
+                    accept_p2p_upgrade_fallback: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut session = WlanRpcSession::new(&auth);
+            let job = poll_job(&mut session, &mut auth, &server_identity, &reg, Vec::new(), &server_stop);
+            assert_eq!(job.service_name, SERVICE);
+            assert_eq!(job.direction, ChannelDirection::Inbound);
+            assert_eq!(job.trust_level, 0x30);
+            let mut data = job.job.complete(&server_stop).unwrap();
+            let packet = receive_encrypted_business_packet_with_fallback(
+                &mut data.session,
+                &data.transport_key,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            assert_eq!(unwrap_packet_bytes(&packet).unwrap(), b"two-step-mishare");
+        });
+
+        let mut stores = IdentityStores::load_for_generation(
+            BootstrapPaths::for_data_dir(&client_directory),
+            &client_identity,
+            client_stop.clone(),
+        )
+        .unwrap();
+        let mut auth = connect_authenticated(
+            endpoint,
+            &client_identity,
+            &client_profile,
+            "测试客户端",
+            &mut stores,
+            &P2pPolicy::default(),
+            &client_stop,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let client = ChannelRpcClient::new();
+        let info = local_info(&client_identity);
+        let credential = info.trusted_group.unwrap().encode_to_vec();
+        let conn_id = if pipelined { 99102u32 } else { 99101u32 };
+        let client_local_id = 19u8;
+        let sync = crate::wire::netbus_frame::sync_info_inner_frame(LogiConnSyncInfoFrame {
+            timeout: 15_000,
+            trust_level: 0x30,
+            device_key: auth.key_indices().1,
+            service_name: SERVICE.into(),
+            uid_feature: Some(
+                crate::wire::netbus_frame::UidFeatureInfo::for_account_uid(&client_identity.uid)
+                    .unwrap(),
+            ),
+            encrypted_cred: auth.keys().seal_outbound(&credential).unwrap(),
+            field7_unknown: 0,
+            field8_unknown: Vec::new(),
+        });
+        let open = encode_protocol_miconnect_frame(client_local_id, 0, conn_id, &sync, None).unwrap();
+        send_packet(&mut auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &open).unwrap();
+
+        let mut req_inner = request_inner_frame(LogiConnRequestFrame {
+            further_confirm: false,
+            service_name: SERVICE.into(),
+            private_data: client.connection_private_data("fixture.pkg", 2, 2),
+            trust_level: 0x30,
+            timeout: 15_000,
+            request_conn_type: 32,
+            field7_enabled: true,
+            options: vec![0x01, 0x02],
+        });
+        req_inner.upgrade = Some(LogiConnUpgradeFrame {
+            frame_type: 2,
+            server_query: Some(crate::wire::netbus_frame::LogiConnServerQueryFrame {
+                can_be_client: true,
+                can_be_server: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        let mut server_local_id = None;
+        if pipelined {
+            let req_outer = encode_protocol_miconnect_frame(
+                client_local_id,
+                0,
+                conn_id,
+                &req_inner,
+                Some(auth.keys()),
+            )
+            .unwrap();
+            send_packet(&mut auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &req_outer).unwrap();
+        } else {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while server_local_id.is_none() {
+                for msg in auth.poll_messages().unwrap() {
+                    let pkt = decode_trans_packet(&msg).unwrap();
+                    if pkt.data_type != TRANS_DATA_TYPE_LOGICAL_PROTOCOL {
+                        continue;
+                    }
+                    for logical in decode_miconnect_frame(pkt.payload)
+                        .unwrap()
+                        .frame_v0
+                        .unwrap()
+                        .logi_conn_frames
+                    {
+                        let inner =
+                            decode_protocol_logical_frame(&logical, Some(auth.keys())).unwrap();
+                        if matches!(inner.frame, Some(Frame::SyncInfo(_))) {
+                            server_local_id = Some(logical.local_id as u8);
+                        }
+                    }
+                }
+                assert!(Instant::now() < deadline, "等待服务端两阶段 SyncInfo 应答超时");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let req_outer = encode_protocol_miconnect_frame(
+                client_local_id,
+                server_local_id.unwrap(),
+                conn_id,
+                &req_inner,
+                Some(auth.keys()),
+            )
+            .unwrap();
+            send_packet(&mut auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &req_outer).unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut accepted = false;
+        let mut port_payload = None;
+        while port_payload.is_none() {
+            for msg in auth.poll_messages().unwrap() {
+                let pkt = decode_trans_packet(&msg).unwrap();
+                match pkt.data_type {
+                    TRANS_DATA_TYPE_LOGICAL_PROTOCOL => {
+                        for logical in decode_miconnect_frame(pkt.payload)
+                            .unwrap()
+                            .frame_v0
+                            .unwrap()
+                            .logi_conn_frames
+                        {
+                            let inner =
+                                decode_protocol_logical_frame(&logical, Some(auth.keys())).unwrap();
+                            if matches!(inner.frame, Some(Frame::Response(ref resp)) if resp.status == 0)
+                            {
+                                accepted = true;
+                            }
+                        }
+                    }
+                    TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2 => {
+                        let (_, encrypted, body) = decode_phys_reuse_payload_v2(pkt.payload).unwrap();
+                        assert!(encrypted);
+                        port_payload = Some(auth.keys().open_inbound(body).unwrap());
+                    }
+                    _ => {}
+                }
+            }
+            assert!(Instant::now() < deadline, "等待两阶段入站数据端口超时");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(accepted, "应先收到加密 Response(status=0)");
+        let (mut sock, _) = client
+            .connect_compatible_socket(endpoint.ip(), &port_payload.unwrap(), || true)
+            .unwrap();
+        send_encrypted_packet(
+            &mut sock.session,
+            &sock.transport_key,
+            &wrap_packet_bytes(b"two-step-mishare").unwrap(),
+        )
+        .unwrap();
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn two_step_inbound_subroute_rejects_plaintext_request_wrong_service_and_tampered_cred() {
+    let authority = TestAuthority::new();
+    let (server_profile, server_identity) = authority.identity("fixture-account");
+    let (client_profile, client_identity) = authority.identity("fixture-account");
+    let root = std::env::temp_dir().join(format!("sdk-rpc-two-step-neg-{}", uuid::Uuid::new_v4()));
+    let server_directory = root.join("server");
+    let client_directory = root.join("client");
+    let listener = XiaomiKcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let server_stop = StopToken::default();
+    let client_stop = StopToken::default();
+
+    let client_uid = client_identity.uid.clone();
+    let server_identity_thread = server_identity.clone();
+    let server_stop_thread = server_stop.clone();
+    let server = thread::spawn(move || {
+        let mut stores = IdentityStores::load_for_generation(
+            BootstrapPaths::for_data_dir(&server_directory),
+            &server_identity_thread,
+            server_stop_thread.clone(),
+        )
+        .unwrap();
+        let socket = listener.accept(Duration::from_secs(5)).unwrap();
+        accept_authenticated(
+            socket,
+            &server_identity_thread,
+            &server_profile,
+            "测试服务端",
+            &mut stores,
+            &P2pPolicy::default(),
+            &server_stop_thread,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+    });
+
+    let mut stores = IdentityStores::load_for_generation(
+        BootstrapPaths::for_data_dir(&client_directory),
+        &client_identity,
+        client_stop.clone(),
+    )
+    .unwrap();
+    let client_auth = connect_authenticated(
+        endpoint,
+        &client_identity,
+        &client_profile,
+        "测试客户端",
+        &mut stores,
+        &P2pPolicy::default(),
+        &client_stop,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let mut server_auth = server.join().unwrap();
+    let reg = registry(MediumPolicy::WlanOnly);
+    let server_info = local_info(&server_identity);
+    let client_cred = local_info(&client_identity)
+        .trusted_group
+        .unwrap()
+        .encode_to_vec();
+    let mut session = WlanRpcSession::new(&server_auth);
+
+    // 负例 1：空 field8 且篡改 encrypted_cred 的 SyncInfo 必须被拒绝。
+    let mut tampered_cred = client_auth.keys().seal_outbound(&client_cred).unwrap();
+    tampered_cred[0] ^= 0xff;
+    let bad_sync = LogiConnSyncInfoFrame {
+        timeout: 10_000,
+        trust_level: 0x10,
+        device_key: server_auth.key_indices().0,
+        service_name: SERVICE.into(),
+        uid_feature: Some(
+            crate::wire::netbus_frame::UidFeatureInfo::for_account_uid(&client_uid).unwrap(),
+        ),
+        encrypted_cred: tampered_cred,
+        field7_unknown: 0,
+        field8_unknown: Vec::new(),
+    };
+    assert!(session
+        .accept_route(
+            &mut server_auth,
+            &server_identity.uid,
+            &server_info,
+            &reg,
+            21,
+            88001,
+            bad_sync,
+            &server_stop,
+        )
+        .is_err());
+
+    // 先建立一条合法两阶段 AwaitingRequest 路由，验证负例 2（明文 Request 必拒）。
+    let good_sync = LogiConnSyncInfoFrame {
+        timeout: 10_000,
+        trust_level: 0x10,
+        device_key: server_auth.key_indices().0,
+        service_name: SERVICE.into(),
+        uid_feature: Some(
+            crate::wire::netbus_frame::UidFeatureInfo::for_account_uid(&client_uid).unwrap(),
+        ),
+        encrypted_cred: client_auth.keys().seal_outbound(&client_cred).unwrap(),
+        field7_unknown: 0,
+        field8_unknown: Vec::new(),
+    };
+    assert!(session
+        .accept_route(
+            &mut server_auth,
+            &server_identity.uid,
+            &server_info,
+            &reg,
+            22,
+            88002,
+            good_sync.clone(),
+            &server_stop,
+        )
+        .unwrap()
+        .is_none());
+    let server_local_id = session.routes[&88002].local_id;
+    let client = ChannelRpcClient::new();
+    let plain_req = request_inner_frame(LogiConnRequestFrame {
+        further_confirm: false,
+        service_name: SERVICE.into(),
+        private_data: client.connection_private_data("fixture.pkg", 2, 2),
+        trust_level: 0x10,
+        timeout: 10_000,
+        request_conn_type: WIFI_LAN_MEDIUM_GROUP,
+        field7_enabled: true,
+        options: Vec::new(),
+    });
+    let plain_frame = decode_miconnect_frame(
+        &encode_protocol_miconnect_frame(22, server_local_id, 88002, &plain_req, None).unwrap(),
+    )
+    .unwrap()
+    .frame_v0
+    .unwrap()
+    .logi_conn_frames
+    .remove(0);
+    assert!(session
+        .handle_logical(
+            &mut server_auth,
+            &server_identity.uid,
+            &server_info,
+            &reg,
+            plain_frame,
+            &server_stop,
+        )
+        .is_err());
+
+    // 负例 3：AwaitingRequest 阶段收到指向其他服务的加密 Request 必须被拒绝。
+    assert!(session
+        .accept_route(
+            &mut server_auth,
+            &server_identity.uid,
+            &server_info,
+            &reg,
+            23,
+            88003,
+            good_sync,
+            &server_stop,
+        )
+        .unwrap()
+        .is_none());
+    let server_local_id = session.routes[&88003].local_id;
+    let wrong_svc_req = request_inner_frame(LogiConnRequestFrame {
+        further_confirm: false,
+        service_name: "fixture.pkg:other-service".into(),
+        private_data: client.connection_private_data("fixture.pkg", 2, 2),
+        trust_level: 0x10,
+        timeout: 10_000,
+        request_conn_type: WIFI_LAN_MEDIUM_GROUP,
+        field7_enabled: true,
+        options: Vec::new(),
+    });
+    let wrong_svc_frame = decode_miconnect_frame(
+        &encode_protocol_miconnect_frame(
+            23,
+            server_local_id,
+            88003,
+            &wrong_svc_req,
+            Some(client_auth.keys()),
+        )
+        .unwrap(),
+    )
+    .unwrap()
+    .frame_v0
+    .unwrap()
+    .logi_conn_frames
+    .remove(0);
+    assert!(session
+        .handle_logical(
+            &mut server_auth,
+            &server_identity.uid,
+            &server_info,
+            &reg,
+            wrong_svc_frame,
+            &server_stop,
+        )
+        .is_err());
+    let _ = std::fs::remove_dir_all(root);
 }

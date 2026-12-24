@@ -13,7 +13,9 @@ SDK_MANIFEST = pathlib.Path(__file__).resolve().parents[1] / "Cargo.toml"
 FORBIDDEN = {
     "bluer", "zbus", "rusqlite", "libsqlite3-sys", "arboard", "notify-rust",
     "tray-icon", "x11rb", "wayland-client", "libloading", "image",
-    "interconnect-driver-linux", "interconnect-driver-windows", "windows", "iana-time-zone",
+    "interconnect-driver-linux", "interconnect-driver-windows", "interconnect-driver-macos",
+    "windows", "objc2", "objc2-app-kit", "objc2-user-notifications", "cocoa",
+    "iana-time-zone",
     "x25519-dalek", "curve25519-dalek", "curve25519-dalek-derive",
 }
 FORBIDDEN_PREFIXES = ("gpui", "wgpu", "wayland-", "x11-")

@@ -13,7 +13,9 @@ pub fn retry_gatt_transport_error(error: &anyhow::Error, retry_timeout: bool) ->
     let message = format!("{error:#}");
     message.contains("Not Connected")
         || message.contains("Not connected")
-        || (retry_timeout && message.contains("timed out"))
+        || message.contains("GATT 链路已失效")
+        || message.contains("外设已断开")
+        || (retry_timeout && (message.contains("timed out") || message.contains("超时")))
 }
 
 #[cfg(test)]
@@ -29,6 +31,30 @@ mod peer_disconnect_tests {
             &anyhow::anyhow!("Not Connected"),
             false
         ));
+    }
+
+    #[test]
+    fn corebluetooth_chinese_disconnect_and_timeout_errors_follow_retry_policy() {
+        for disconnect_msg in ["GATT 链路已失效", "CoreBluetooth 外设已断开"] {
+            assert!(retry_gatt_transport_error(
+                &anyhow::anyhow!("{disconnect_msg}"),
+                false
+            ));
+            assert!(retry_gatt_transport_error(
+                &anyhow::anyhow!("{disconnect_msg}"),
+                true
+            ));
+            let wrapped = anyhow::Error::new(GattPeerDisconnected).context(disconnect_msg);
+            assert!(!retry_gatt_transport_error(&wrapped, false));
+            assert!(!retry_gatt_transport_error(&wrapped, true));
+        }
+
+        let timeout_err = anyhow::anyhow!("CoreBluetooth GATT 写入超时");
+        assert!(!retry_gatt_transport_error(&timeout_err, false));
+        assert!(retry_gatt_transport_error(&timeout_err, true));
+        let wrapped_timeout =
+            anyhow::Error::new(GattPeerDisconnected).context("CoreBluetooth GATT 写入超时");
+        assert!(!retry_gatt_transport_error(&wrapped_timeout, true));
     }
 }
 

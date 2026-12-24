@@ -34,4 +34,8 @@ case "$TARGET" in
         sdk_cargo check -p interconnect-driver-windows --all-targets
         sdk_cargo test -p interconnect-driver-windows
         ;;
+    *-apple-darwin)
+        sdk_cargo check -p interconnect-driver-macos --all-targets
+        sdk_cargo test -p interconnect-driver-macos
+        ;;
 esac
