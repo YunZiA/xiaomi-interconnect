@@ -100,3 +100,49 @@ jobs:
           ./scripts/package_release_win.sh
 
       # 同上：产物已在本机 dist/，dev 流水线不上传。
+
+  build-macos:
+    # 仅在手动触发 workflow_dispatch 时于 GitHub 托管 macos-latest（Apple Silicon）上运行，
+    # push 到 dev 等分支时自动跳过以节省私有仓 10 倍计费的 macOS 额度。
+    # 不依赖 workflow_dispatch.inputs，因为默认分支 main 的旧 workflow 尚未声明 inputs。
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - name: Ensure ripgrep (rg)
+        run: command -v rg || brew install ripgrep
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: 验证桌面应用、互联 SDK 与依赖边界 (macOS)
+        # x86_64-apple-darwin 仅执行依赖边界审计，避免在 macOS 托管运行器上重复编译一套 debug 依赖；
+        # 下一步 release 打包会完整编译 x86_64-apple-darwin。
+        run: |
+          bash scripts/verify.sh
+          python3 interconnect-sdk/scripts/check_dependencies.py --target x86_64-apple-darwin --app-manifest Cargo.toml
+
+      - name: Build macOS release packages (arm64 & x86_64)
+        run: |
+          chmod +x scripts/package_release_macos.sh
+          ./scripts/package_release_macos.sh --arch arm64
+          ./scripts/package_release_macos.sh --arch x86_64
+          VERSION=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -1)
+          for arch in arm64 x86_64; do
+            for ext in dmg dmg.sha256 zip zip.sha256; do
+              artifact="dist/xiaomi-interconnect-${VERSION}-macos-${arch}.${ext}"
+              test -f "$artifact" || { echo "::error::缺少 macOS 发布产物: ${artifact}"; exit 1; }
+            done
+          done
+
+      # 与 build-linux / build-windows 保持一致：dev 流水线跳过 upload-artifact，
+      # 避免触发账户 artifact 存储配额限制。

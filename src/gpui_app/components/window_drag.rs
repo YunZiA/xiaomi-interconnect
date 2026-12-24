@@ -2,9 +2,7 @@
 use crate::gpui_app::assets::sidebar_icon;
 #[cfg(not(target_os = "macos"))]
 use crate::gpui_app::components::tokens::RADIUS_CONTROL;
-use gpui::{Div, InteractiveElement, Stateful, div};
-#[cfg(not(target_os = "windows"))]
-use gpui::MouseButton;
+use gpui::{Div, InteractiveElement, MouseButton, Stateful, div};
 #[cfg(not(target_os = "macos"))]
 use gpui::{ParentElement, StatefulInteractiveElement, Styled, img, prelude::*, px};
 
