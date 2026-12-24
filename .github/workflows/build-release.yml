@@ -53,9 +53,19 @@ jobs:
           chmod +x scripts/package_release.sh
           ./scripts/package_release.sh
 
-      # 自托管 runner 的 dist/ 直接落本机，无需经 artifact 中转；
-      # 且账户 artifact 存储配额已满时上传必然失败，故 dev 流水线跳过上传。
-      # 如需手动取产物：runner 的 ~/actions-runner/_work/<repo>/<repo>/dist/。
+      # 保留 1 天且合并单包上传，避免重复上传撑爆账户 artifact 存储配额；
+      # AppImage 缺失时仍正常上传 tar.gz / deb / sha256。
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: dev-linux-dist
+          path: |
+            dist/*-linux-*.tar.gz
+            dist/*-linux-*.deb
+            dist/*-linux-*.AppImage
+            dist/*-linux-*.sha256
+          if-no-files-found: error
+          retention-days: 1
 
   build-windows:
     # 与 Linux 同机：通过 cargo-xwin 交叉编译 x86_64-pc-windows-msvc。
@@ -99,7 +109,16 @@ jobs:
           chmod +x scripts/package_release_win.sh
           ./scripts/package_release_win.sh
 
-      # 同上：产物已在本机 dist/，dev 流水线不上传。
+      # 与 build-linux 一致：保留 1 天单包上传，方便从 Actions 页面直接下载。
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: dev-windows-dist
+          path: |
+            dist/*-windows-*.zip
+            dist/*-windows-*.zip.sha256
+          if-no-files-found: error
+          retention-days: 1
 
   build-macos:
     # 仅在手动触发 workflow_dispatch 时于 GitHub 托管 macos-latest（Apple Silicon）上运行，
@@ -144,5 +163,19 @@ jobs:
             done
           done
 
-      # 与 build-linux / build-windows 保持一致：dev 流水线跳过 upload-artifact，
-      # 避免触发账户 artifact 存储配额限制。
+      # 保留 1 天单包上传，避免临时 macOS VM 销毁后无法下载构建产物。
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: dev-macos-dist
+          path: |
+            dist/*-macos-arm64.dmg
+            dist/*-macos-arm64.dmg.sha256
+            dist/*-macos-arm64.zip
+            dist/*-macos-arm64.zip.sha256
+            dist/*-macos-x86_64.dmg
+            dist/*-macos-x86_64.dmg.sha256
+            dist/*-macos-x86_64.zip
+            dist/*-macos-x86_64.zip.sha256
+          if-no-files-found: error
+          retention-days: 1
