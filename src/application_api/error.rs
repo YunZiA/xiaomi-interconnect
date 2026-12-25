@@ -48,7 +48,8 @@ impl AppError {
             "no_eligible_device"
             | "device_offline"
             | "cast_unavailable"
-            | "hotspot_route_unavailable" => Self::DeviceOffline,
+            | "hotspot_route_unavailable"
+            | "recent_apps_route_failed" => Self::DeviceOffline,
             "device_not_supported" => Self::UnsupportedDevice,
             "permission_denied" => Self::PermissionDenied,
             "cross_device_flow_disabled" | "mirror_relay_disabled" | "service_disabled" => {
@@ -307,5 +308,17 @@ mod tests {
             assert_eq!(wrapped.to_string(), expected_message);
             assert!(!wrapped.to_string().contains("private-raw-body"));
         }
+    }
+
+    #[test]
+    fn route_offline_codes_map_to_device_offline() {
+        assert_eq!(
+            AppError::from_code("recent_apps_route_failed"),
+            AppError::DeviceOffline
+        );
+        assert_eq!(
+            AppError::from_code("device_offline"),
+            AppError::DeviceOffline
+        );
     }
 }

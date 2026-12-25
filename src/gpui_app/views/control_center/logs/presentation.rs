@@ -72,6 +72,9 @@ impl Line {
         if let Some(code) = row.metrics.code {
             let _ = write!(title, " · {code:?}");
         }
+        if let Some(status) = row.metrics.status {
+            let _ = write!(title, " · status={status}");
+        }
         let mut full = format!("{} {detail}\n{title}", row.level.label());
         if !row.file.is_empty() || row.line != 0 {
             let _ = write!(full, "\n{}:{}", row.file, row.line);

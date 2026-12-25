@@ -59,6 +59,32 @@ fn static_catalog_drops_dynamic_payloads_and_keeps_operation_metadata() {
 }
 
 #[test]
+fn metrics_capture_numeric_protocol_status_and_stay_backward_compatible() {
+    let secret = "fixture-secret";
+    let rows = capture(|| {
+        tracing::warn!(
+            status = 52017u32,
+            code = "authentication_failed",
+            peer = secret,
+            "协议拒绝 {secret}"
+        );
+        tracing::info!(configuration = -2i32, "屏幕配置测试");
+    });
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].metrics.status, Some(52017));
+    assert_eq!(rows[0].metrics.code, Some(Reason::Authentication));
+    assert_eq!(rows[1].metrics.status, Some(-2));
+    assert!(!serde_json::to_string(&rows).unwrap().contains(secret));
+
+    // 旧版不含 status 字段的记录仍能通过 Record::checked 校验。
+    let mut legacy = serde_json::to_value(&rows[0]).unwrap();
+    legacy["metrics"].as_object_mut().unwrap().remove("status");
+    let checked = Record::checked(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert_eq!(checked.metrics.status, None);
+    assert_eq!(checked.metrics.code, Some(Reason::Authentication));
+}
+
+#[test]
 fn fallback_route_is_optional_for_older_rows_and_separate_from_failures() {
     let temp = tempfile::tempdir().unwrap();
     write_example(temp.path());

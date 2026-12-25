@@ -137,6 +137,7 @@ impl Default for SynergyService {
 
 impl SynergyService {
     pub fn new() -> Self {
+        #[cfg(target_os = "linux")]
         let device = match crate::platform::uinput::VirtualInputDevice::create(
             "Xiaomi Interconnect Synergy",
         ) {
@@ -149,6 +150,8 @@ impl SynergyService {
                 None
             }
         };
+        #[cfg(not(target_os = "linux"))]
+        let device = None;
         Self {
             input: std::sync::RwLock::new(device),
         }

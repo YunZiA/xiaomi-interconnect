@@ -83,6 +83,9 @@ impl Level {
 pub(crate) struct Metrics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) code: Option<super::Reason>,
+    /// 纯整数协议状态码或屏幕配置码（不含任何字符串或设备标识）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) status: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -104,9 +107,29 @@ impl Visit for Metrics {
     }
     fn record_u64(&mut self, field: &Field, value: u64) {
         match field.name() {
+            "status" | "wire_status" | "result" | "result_code" | "configuration" => {
+                self.status = i64::try_from(value).ok();
+            }
             "count" | "attempt" | "attempts" | "retries" => self.count = Some(value),
             "bytes" | "size_bytes" => self.bytes = Some(value),
             "elapsed_ms" | "duration_ms" => self.elapsed_ms = Some(value),
+            _ => self.record_debug(field, &value),
+        }
+    }
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        match field.name() {
+            "status" | "wire_status" | "result" | "result_code" | "configuration" => {
+                self.status = Some(value);
+            }
+            "count" | "attempt" | "attempts" | "retries" => {
+                self.count = u64::try_from(value).ok();
+            }
+            "bytes" | "size_bytes" => {
+                self.bytes = u64::try_from(value).ok();
+            }
+            "elapsed_ms" | "duration_ms" => {
+                self.elapsed_ms = u64::try_from(value).ok();
+            }
             _ => self.record_debug(field, &value),
         }
     }
