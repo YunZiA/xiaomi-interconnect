@@ -1,8 +1,10 @@
 //! macOS `CoreWLAN` 临时热点关联与原网络恢复实现。
 //!
-//! 手机 Wi-Fi Direct Group Owner 以标准 WPA2-PSK 接入点形式工作，并在 `192.168.49.1` 提供 DHCP。
-//! 优先通过 `CoreWLAN` 关联，不会将临时 `DIRECT-` 热点写入系统首选网络列表；仅在 `CoreWLAN`
-//! 返回错误时回退 `/usr/sbin/networksetup`，并在释放守卫时主动删除临时首选网络、断开热点并恢复原 Wi-Fi。
+//! 优先通过 `CoreWLAN` 关联手机 GO。命令行兜底可能写入首选网络，
+//! 因此关联前记录目标是否已保存，退出时只清理本次加入产生的临时条目。
+
+mod authorization;
+mod restore;
 
 use interconnect_core::driver_api::network::{
     macos_networksetup_join_args, macos_networksetup_output_error,
@@ -21,7 +23,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::process::{Command, Output, Stdio};
 use std::ptr;
 use std::time::{Duration, Instant};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 /// 从开始到拿到 P2P 网段地址的总预算，需短于手机侧约 15 秒的 P2P 等待上限。
 const JOIN_BUDGET: Duration = Duration::from_secs(14);
@@ -256,10 +258,17 @@ pub(super) fn local_wifi_info() -> Option<WifiInterfaceInfo> {
 enum CoreWlanAssociateOutcome {
     Connected,
     NotFound,
+    Cancelled,
     Error(String),
 }
 
-fn corewlan_associate_once(ssid: &str, pwd: &str, target_bssid: &str) -> CoreWlanAssociateOutcome {
+fn corewlan_associate_once(
+    ssid: &str,
+    pwd: &str,
+    target_bssid: &str,
+    active: &dyn Fn() -> bool,
+    attempted: &mut bool,
+) -> CoreWlanAssociateOutcome {
     autoreleasepool(|_| {
         let Some(iface) = corewlan_default_interface() else {
             return CoreWlanAssociateOutcome::Error("未检测到可用的 macOS Wi-Fi 接口".to_owned());
@@ -268,8 +277,10 @@ fn corewlan_associate_once(ssid: &str, pwd: &str, target_bssid: &str) -> CoreWla
             return CoreWlanAssociateOutcome::Error("P2P SSID 包含非法空字符".to_owned());
         };
         let mut scan_err: *mut AnyObject = ptr::null_mut();
-        let networks: *mut AnyObject =
-            unsafe { msg_send![iface, scanForNetworksWithName: ssid_ns, error: &mut scan_err] };
+        // CWInterface.h（macOS 10.13 起）允许定向探测时保留隐藏网络。只查询本次协商的组名。
+        let networks: *mut AnyObject = unsafe {
+            msg_send![iface, scanForNetworksWithName: ssid_ns, includeHidden: Bool::YES, error: &mut scan_err]
+        };
         if networks.is_null() {
             return if !scan_err.is_null() {
                 CoreWlanAssociateOutcome::Error(nserror_description(scan_err))
@@ -290,6 +301,11 @@ fn corewlan_associate_once(ssid: &str, pwd: &str, target_bssid: &str) -> CoreWla
             }
         };
         let mut assoc_err: *mut AnyObject = ptr::null_mut();
+        // 扫描是阻塞调用，用户可能在扫描期间取消传输或收回入组许可。
+        if !active() {
+            return CoreWlanAssociateOutcome::Cancelled;
+        }
+        *attempted = true;
         let ok: Bool = unsafe {
             msg_send![
                 iface,
@@ -343,9 +359,9 @@ fn pick_matching_network(networks: *mut AnyObject, target_bssid: &str) -> Option
 fn run_command_bounded(
     mut command: Command,
     timeout: Duration,
-    stop: Option<&StopToken>,
+    active: &dyn Fn() -> bool,
 ) -> anyhow::Result<Output> {
-    if stop.is_some_and(StopToken::is_stopped) {
+    if !active() {
         anyhow::bail!("macOS Wi-Fi 命令已取消");
     }
     let mut child = command
@@ -354,7 +370,7 @@ fn run_command_bounded(
         .spawn()?;
     let deadline = Instant::now() + timeout;
     loop {
-        if stop.is_some_and(StopToken::is_stopped) {
+        if !active() {
             let _ = child.kill();
             let _ = child.wait();
             anyhow::bail!("macOS Wi-Fi 命令已取消");
@@ -377,10 +393,10 @@ fn run_command_bounded(
     }
 }
 
-fn sleep_cancellable(duration: Duration, stop: &StopToken) -> bool {
+fn sleep_cancellable(duration: Duration, active: &dyn Fn() -> bool) -> bool {
     let deadline = Instant::now() + duration;
     while Instant::now() < deadline {
-        if stop.is_stopped() {
+        if !active() {
             return false;
         }
         let step = deadline
@@ -388,7 +404,7 @@ fn sleep_cancellable(duration: Duration, stop: &StopToken) -> bool {
             .min(Duration::from_millis(50));
         std::thread::sleep(step);
     }
-    !stop.is_stopped()
+    active()
 }
 
 fn looks_like_auth_error(message: &str) -> bool {
@@ -405,11 +421,12 @@ struct P2pMacosGuard {
     iface_name: String,
     joined_ssid: String,
     peer_ipv4: Option<Ipv4Addr>,
-    added_preferred_network: bool,
+    temporary_preference: bool,
     was_connected: bool,
-    #[allow(dead_code)]
     previous_ssid: Option<String>,
     association_attempted: bool,
+    associated: bool,
+    had_p2p_address: bool,
     // 必须放在最后一个字段，保证在网络恢复完成后才释放物理网卡租约。
     _session: P2pSessionToken,
 }
@@ -418,80 +435,28 @@ impl P2pJoinGuard for P2pMacosGuard {}
 
 impl Drop for P2pMacosGuard {
     fn drop(&mut self) {
-        if !self.association_attempted {
-            return;
-        }
-        if self.added_preferred_network {
-            let mut remove_cmd = Command::new("/usr/sbin/networksetup");
-            remove_cmd.args([
-                "-removepreferredwirelessnetwork",
-                &self.iface_name,
-                &self.joined_ssid,
-            ]);
-            let _ = run_command_bounded(remove_cmd, COMMAND_TIMEOUT, None);
-        }
-        autoreleasepool(|_| {
-            if let Some(iface) = corewlan_default_interface() {
-                let _: () = unsafe { msg_send![iface, disassociate] };
-            }
-        });
-        if !self.was_connected {
-            return;
-        }
-        let grace_deadline = Instant::now() + RESTORE_GRACE_BUDGET;
-        while Instant::now() < grace_deadline {
-            if has_non_p2p_ipv4(&self.iface_name, self.peer_ipv4) {
-                info!(
-                    interface = %self.iface_name,
-                    "macOS Wi-Fi 已在断开 P2P 热点后自动恢复原网络"
-                );
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(150));
-        }
-        // 触发 airportd 自动重连已保存的首选网络：若关闭射频成功，必须无条件重新打开。
-        autoreleasepool(|_| {
-            let Some(iface) = corewlan_default_interface() else {
-                return;
-            };
-            let mut off_err: *mut AnyObject = ptr::null_mut();
-            let off_ok: Bool = unsafe { msg_send![iface, setPower: Bool::NO, error: &mut off_err] };
-            if off_ok.as_bool() {
-                std::thread::sleep(Duration::from_millis(250));
-                let mut on_err: *mut AnyObject = ptr::null_mut();
-                let on_ok: Bool =
-                    unsafe { msg_send![iface, setPower: Bool::YES, error: &mut on_err] };
-                if on_ok.as_bool() {
-                    info!(
-                        interface = %self.iface_name,
-                        "已通过 CoreWLAN 触发 macOS Wi-Fi 自动回连原首选网络"
-                    );
-                } else {
-                    warn!(
-                        interface = %self.iface_name,
-                        error = %nserror_description(on_err),
-                        "重新开启 macOS Wi-Fi 射频失败"
-                    );
-                }
-            } else {
-                debug!(
-                    interface = %self.iface_name,
-                    error = %nserror_description(off_err),
-                    "跳过 CoreWLAN 射频重连触发"
-                );
-            }
-        });
+        self.restore();
     }
 }
 
-/// 按手机下发的 GO 参数关联临时热点并等待 `192.168.49.0/24` DHCP 租约。
-pub(super) fn join(cfg: &P2pJoinConfig, stop: &StopToken) -> anyhow::Result<P2pAssociation> {
+/// 按手机下发的 GO 参数关联临时热点并等待对应子网的 DHCP 租约。
+pub(super) fn join(
+    cfg: &P2pJoinConfig,
+    stop: &StopToken,
+    permitted: &dyn Fn() -> bool,
+) -> anyhow::Result<P2pAssociation> {
     stop.check()?;
+    let active = || !stop.is_stopped() && permitted();
+    let cancelled = || join_error(P2pJoinResult::Aborted, "入组已取消或许可已撤销");
+    if !active() {
+        return Err(cancelled());
+    }
     let ssid = cfg.ssid.trim().to_owned();
     if ssid.is_empty() {
         return Err(join_error(P2pJoinResult::ScanMiss, "P2P 入组参数未提供 SSID"));
     }
-    let pwd = cfg.pwd.trim().to_owned();
+    // 透传本轮协商得到的口令，首尾空格也可能属于口令本身。
+    let pwd = cfg.pwd.as_str();
     let session = P2pSessionToken::acquire().map_err(|err| {
         join_error(P2pJoinResult::Aborted, format!("{err:#}"))
     })?;
@@ -508,56 +473,71 @@ pub(super) fn join(cfg: &P2pJoinConfig, stop: &StopToken) -> anyhow::Result<P2pA
     let previous_ssid = crate::network::preferred_lan_ssid();
 
     info!(
-        %ssid,
         interface = %iface_name,
         channel = cfg.channel,
         band = cfg.band_type,
-        "Connecting macOS to phone's Wi-Fi Direct P2P Group Owner"
+        "开始关联手机临时热点"
     );
 
     let mut guard = P2pMacosGuard {
         iface_name: iface_name.clone(),
         joined_ssid: ssid.clone(),
         peer_ipv4: cfg.peer_ipv4,
-        added_preferred_network: false,
+        temporary_preference: false,
         was_connected,
         previous_ssid,
         association_attempted: false,
+        associated: false,
+        had_p2p_address: interface_ipv4s(&iface_name)
+            .into_iter()
+            .any(|ip| is_p2p_client_ipv4(ip, cfg.peer_ipv4)),
         _session: session,
     };
 
     let total_deadline = Instant::now() + JOIN_BUDGET;
     let connect_deadline = Instant::now() + CONNECT_BUDGET;
-    let mut connected = false;
     let mut saw_network = false;
     let mut last_error: Option<String> = None;
+    let mut checked_authorization = false;
     let mut tried_networksetup_fallback = false;
 
     while Instant::now() < connect_deadline.min(total_deadline) {
-        stop.check()?;
-        guard.association_attempted = true;
-        match corewlan_associate_once(&ssid, &pwd, cfg.mac_addr.trim()) {
+        if !active() {
+            return Err(cancelled());
+        }
+        match corewlan_associate_once(
+            &ssid, pwd, cfg.mac_addr.trim(), &active, &mut guard.association_attempted,
+        ) {
+            CoreWlanAssociateOutcome::Cancelled => return Err(cancelled()),
             CoreWlanAssociateOutcome::Connected => {
-                connected = true;
+                guard.associated = true;
                 break;
             }
             CoreWlanAssociateOutcome::NotFound => {
-                last_error = Some(format!("未扫描到手机 P2P 热点「{ssid}」"));
+                if !checked_authorization && active() {
+                    checked_authorization = true;
+                    authorization::request_for_scan();
+                }
+                last_error.get_or_insert_with(|| "未扫描到手机 P2P 热点".to_owned());
             }
             CoreWlanAssociateOutcome::Error(err) => {
                 saw_network = true;
-                last_error = Some(err.clone());
-                warn!(%ssid, error = %err, "CoreWLAN 关联手机 P2P 热点失败");
+                last_error = Some(err);
+                warn!("CoreWLAN 关联手机 P2P 热点失败");
                 if !tried_networksetup_fallback {
                     tried_networksetup_fallback = true;
+                    let temporary = restore::is_unsaved(&iface_name, &ssid, &active);
                     let remaining = connect_deadline
                         .min(total_deadline)
                         .saturating_duration_since(Instant::now());
                     if !remaining.is_zero() {
-                        guard.added_preferred_network = true;
+                        if !active() {
+                            return Err(cancelled());
+                        }
+                        guard.association_attempted = true;
                         let mut cmd = Command::new("/usr/sbin/networksetup");
-                        cmd.args(macos_networksetup_join_args(&iface_name, &ssid, &pwd));
-                        match run_command_bounded(cmd, remaining.min(Duration::from_secs(6)), Some(stop)) {
+                        cmd.args(macos_networksetup_join_args(&iface_name, &ssid, pwd));
+                        match run_command_bounded(cmd, remaining.min(Duration::from_secs(6)), &active) {
                             Ok(output) => {
                                 let stdout = String::from_utf8_lossy(&output.stdout);
                                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -568,12 +548,15 @@ pub(super) fn join(cfg: &P2pJoinConfig, stop: &StopToken) -> anyhow::Result<P2pA
                                 ) {
                                     last_error = Some(err_msg);
                                 } else {
-                                    connected = true;
+                                    guard.associated = true;
+                                    guard.temporary_preference = temporary;
                                     break;
                                 }
                             }
                             Err(fallback_err) => {
-                                stop.check()?;
+                                if !active() {
+                                    return Err(cancelled());
+                                }
                                 last_error = Some(fallback_err.to_string());
                             }
                         }
@@ -587,13 +570,13 @@ pub(super) fn join(cfg: &P2pJoinConfig, stop: &StopToken) -> anyhow::Result<P2pA
         if remaining <= Duration::from_millis(200) {
             break;
         }
-        if !sleep_cancellable(remaining.min(SCAN_RETRY_INTERVAL), stop) {
-            stop.check()?;
+        if !sleep_cancellable(remaining.min(SCAN_RETRY_INTERVAL), &active) {
+            return Err(cancelled());
         }
     }
 
-    if !connected {
-        let message = last_error.unwrap_or_else(|| format!("关联手机 P2P 热点「{ssid}」超时"));
+    if !guard.associated {
+        let message = last_error.unwrap_or_else(|| "关联手机 P2P 热点超时".to_owned());
         let result = if !saw_network {
             P2pJoinResult::ScanMiss
         } else if looks_like_auth_error(&message) {
@@ -604,11 +587,13 @@ pub(super) fn join(cfg: &P2pJoinConfig, stop: &StopToken) -> anyhow::Result<P2pA
         return Err(join_error(result, message));
     }
 
-    info!(%ssid, interface = %iface_name, "Associated with phone's Wi-Fi Direct P2P Group Owner");
+    info!(interface = %iface_name, "已关联手机临时热点");
 
     let dhcp_deadline = (Instant::now() + DHCP_BUDGET).min(total_deadline);
     loop {
-        stop.check()?;
+        if !active() {
+            return Err(cancelled());
+        }
         if let Some(ip) = interface_ipv4s(&iface_name)
             .into_iter()
             .find(|&ip| is_p2p_client_ipv4(ip, cfg.peer_ipv4))
@@ -623,11 +608,11 @@ pub(super) fn join(cfg: &P2pJoinConfig, stop: &StopToken) -> anyhow::Result<P2pA
         if remaining.is_zero() {
             return Err(join_error(
                 P2pJoinResult::NoDhcpLease,
-                format!("已关联手机 P2P 热点「{ssid}」，但未在超时内获得 P2P 网段 IPv4 地址"),
+                "已关联手机 P2P 热点，但未在超时内获得 P2P 网段 IPv4 地址",
             ));
         }
-        if !sleep_cancellable(remaining.min(DHCP_POLL_INTERVAL), stop) {
-            stop.check()?;
+        if !sleep_cancellable(remaining.min(DHCP_POLL_INTERVAL), &active) {
+            return Err(cancelled());
         }
     }
 }

@@ -308,7 +308,12 @@ fn two_engines_use_certificate_authentication_and_registered_rpc() {
         [127, 0, 0, 1],
         right.snapshot().wlan_endpoint.unwrap().port(),
     ));
-    left.connect_expected_endpoint(endpoint, Some(right_peer.short_id))
+    let local = SocketAddr::from(([127, 0, 0, 1], left.snapshot().wlan_endpoint.unwrap().port()));
+    assert_eq!(
+        left.connect_endpoint(local).err().unwrap().code(),
+        SdkErrorCode::InvalidArgument
+    );
+    left.connect_expected_endpoints([local, endpoint], Some(right_peer.short_id))
         .unwrap();
     assert_eq!(
         wait_wlan_ready(&left_events).cert_did,
@@ -621,6 +626,23 @@ fn simultaneous_inbound_and_outbound_authentication_does_not_hold_store_lock() {
     left.stop().unwrap();
     right.stop().unwrap();
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn discovered_wlan_candidates_skip_own_interfaces_but_keep_remote_on_same_port() {
+    let bound = Some(SocketAddr::from(([0, 0, 0, 0], 4242)));
+    let local = SocketAddr::from(([192, 0, 2, 1], 4242));
+    let phone = SocketAddr::from(([192, 0, 2, 2], 4242));
+    let interfaces = || vec![LocalInterfaceInfo {
+        name: "fixture".into(),
+        address: [192, 0, 2, 1].into(),
+        netmask: [255, 255, 255, 0].into(),
+        running: true,
+        point_to_point: false,
+    }];
+    assert_eq!(first_remote_wlan_endpoint([local, phone], bound, interfaces).unwrap(), phone);
+    assert_eq!(first_remote_wlan_endpoint([local], bound, interfaces).unwrap_err().code(), SdkErrorCode::InvalidArgument);
+    assert_eq!(first_remote_wlan_endpoint([], bound, interfaces).unwrap_err().code(), SdkErrorCode::NotFound);
 }
 
 struct ChangingHost(Mutex<HostSnapshot>);

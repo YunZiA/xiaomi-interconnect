@@ -246,6 +246,7 @@ fn open_mishare_confirm_window_in_app(
     prompt_id: Option<String>,
     in_process: bool,
     auto_accept: bool,
+    network_switch: bool,
     client: Option<AppClient>,
     cx: &mut App,
 ) {
@@ -255,7 +256,9 @@ fn open_mishare_confirm_window_in_app(
     let client_close = client.clone();
     let decision_sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(auto_accept));
     let decision_sent_close = std::sync::Arc::clone(&decision_sent);
-    let init_title = if auto_accept {
+    let init_title = if network_switch {
+        "异网互传"
+    } else if auto_accept {
         "正在接收"
     } else {
         "接收文件"
@@ -319,6 +322,7 @@ fn open_mishare_confirm_window_in_app(
                     win_handle,
                     in_process,
                     auto_accept,
+                    network_switch,
                     client,
                     cx,
                 )
@@ -354,6 +358,7 @@ pub fn run_mishare_confirm_window(
             None,
             false,
             false,
+            false,
             None,
             cx,
         );
@@ -368,6 +373,7 @@ fn run_mishare_confirm_ipc_window(
     file_size: u64,
     sender_name: String,
     auto_accept: bool,
+    network_switch: bool,
 ) {
     let ipc = match crate::ipc::IpcClient::connect_blocking(
         &data_dir,
@@ -402,7 +408,8 @@ fn run_mishare_confirm_ipc_window(
                 None,
                 Some(prompt_id),
                 false,
-                auto_accept,
+                auto_accept && !network_switch,
+                network_switch,
                 Some(client),
                 cx,
             );
@@ -430,7 +437,7 @@ fn run_mishare_confirm_ipc_window(
 /// 与旧位置参数（`--mishare-confirm <file> <size> <sender> <out_path>`）。
 pub(crate) fn run_mishare_confirm_from_args(args: &[String], data_dir: PathBuf) {
     let _ = fs::create_dir_all(&data_dir);
-    crate::host::logging::init_logging(&data_dir, "confirm.log");
+    let _logging = crate::host::logging::init_logging(&data_dir, crate::host::logging::Role::Confirm);
     theme::initialize_theme_preferences(&data_dir);
 
     let mut prompt_id: Option<String> = None;
@@ -438,6 +445,7 @@ pub(crate) fn run_mishare_confirm_from_args(args: &[String], data_dir: PathBuf) 
     let mut file_size: Option<u64> = None;
     let mut sender: Option<String> = None;
     let mut auto_accept = false;
+    let mut network_switch = false;
 
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -447,6 +455,7 @@ pub(crate) fn run_mishare_confirm_from_args(args: &[String], data_dir: PathBuf) 
             "--file-size" => file_size = iter.next().and_then(|s| s.parse::<u64>().ok()),
             "--sender" => sender = iter.next().cloned(),
             "--auto-accept" => auto_accept = true,
+            "--network-switch" => network_switch = true,
             "--data-dir" => {
                 let _ = iter.next();
             }
@@ -462,6 +471,7 @@ pub(crate) fn run_mishare_confirm_from_args(args: &[String], data_dir: PathBuf) 
             file_size.unwrap_or(0),
             sender.unwrap_or_else(|| "小米设备".to_string()),
             auto_accept,
+            network_switch,
         );
         return;
     }
@@ -511,7 +521,7 @@ pub(crate) fn run_ui_process(data_dir: PathBuf, dev_attach: bool) {
     UI_DEV_ATTACH_MODE.store(dev_attach_enabled, std::sync::atomic::Ordering::Release);
 
     let _ = fs::create_dir_all(&data_dir);
-    crate::host::logging::init_logging(&data_dir, "ui.log");
+    let logging = crate::host::logging::init_logging(&data_dir, crate::host::logging::Role::Ui);
     theme::initialize_theme_preferences(&data_dir);
 
     if dev_attach && !dev_attach_enabled {
@@ -531,6 +541,7 @@ pub(crate) fn run_ui_process(data_dir: PathBuf, dev_attach: bool) {
                     "错误：无法连接本地 IPC 后台（数据目录：{}）：{error}",
                     data_dir.display()
                 );
+                drop(logging);
                 std::process::exit(1);
             }
             return;

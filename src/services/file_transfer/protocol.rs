@@ -6,8 +6,9 @@ mod control;
 mod data;
 mod express;
 mod messages;
+pub(crate) mod wlan_express;
 
-pub(crate) use control::handle_mishare_control_frame_with_decision;
+pub(crate) use control::{handle_mishare_control_frame_with_decision, socket_confirmation_alive};
 pub use control::{
     DefaultTransferPolicy, MishareControlSession, TransferPolicy,
     try_handle_mishare_control_frame_for_peer,

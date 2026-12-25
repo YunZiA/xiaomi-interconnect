@@ -181,7 +181,7 @@ pub trait CategoryHandler: Send + Sync {
 /// 其他业务可通过 [`MessengerService::with_service_name`] 覆写。
 pub struct MessengerService {
     service_name: &'static str,
-    local_device_id: String,
+    local_device_id: std::sync::RwLock<String>,
     handlers: Mutex<HashMap<String, Arc<dyn CategoryHandler>>>,
     pending_requests: Mutex<HashMap<i32, String>>,
     outbound: Mutex<std::collections::VecDeque<Vec<u8>>>,
@@ -207,7 +207,7 @@ impl MessengerService {
     ) -> Self {
         Self {
             service_name,
-            local_device_id: local_device_id.into(),
+            local_device_id: std::sync::RwLock::new(local_device_id.into()),
             handlers: Mutex::new(HashMap::new()),
             pending_requests: Mutex::new(HashMap::new()),
             outbound: Default::default(),
@@ -215,16 +215,24 @@ impl MessengerService {
         }
     }
 
+    /// 保留分类处理器，清除旧身份下的请求和已编码的消息。
+    pub(crate) fn replace_local_id(&self, id: &str) {
+        self.pending_requests.lock().unwrap().clear();
+        self.outbound.lock().unwrap().clear();
+        self.outbound_by_peer.lock().unwrap().clear();
+        *self.local_device_id.write().unwrap() = id.to_owned();
+    }
+
     /// 将一条单向 `MESSAGE` 帧加入全局出站队列（对应 `sendMessage`）。
     pub fn send_message(&self, category: &str, content: &[u8]) -> Result<()> {
-        let packet = Packet::message(category, &self.local_device_id, content.to_vec());
+        let packet = Packet::message(category, &self.local_device_id.read().unwrap(), content.to_vec());
         packet.validate()?;
         self.outbound.lock().unwrap().push_back(packet.encode_to_vec());
         Ok(())
     }
 
     pub fn send_message_for(&self, peer: &str, category: &str, content: &[u8]) -> Result<()> {
-        let packet = Packet::message(category, &self.local_device_id, content.to_vec());
+        let packet = Packet::message(category, &self.local_device_id.read().unwrap(), content.to_vec());
         packet.validate()?;
         self.enqueue_for(peer, packet.encode_to_vec());
         Ok(())
@@ -315,7 +323,7 @@ impl MessengerService {
                             packet.seq_id,
                             &packet.category,
                             code,
-                            &self.local_device_id,
+                            &self.local_device_id.read().unwrap(),
                             body,
                         );
                         self.enqueue_for(peer_id, resp.encode_to_vec());

@@ -800,17 +800,21 @@ where
     W: Write,
     F: FnMut(usize, usize) -> bool,
 {
-    receive_file_stream_to_writer_with_timeout(session, key, packet_id, expected_len, writer, BUSINESS_PACKET_TIMEOUT, on_progress)
+    receive_file_stream_to_writer_with_timeout(
+        session, key, packet_id, expected_len, writer, BUSINESS_PACKET_TIMEOUT, on_progress, |_| Ok(()),
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn receive_file_stream_to_writer_with_timeout<W, F>(
     session: &mut XiaomiKcpSession,
     key: &[u8; 32],
     packet_id: u32,
     expected_len: usize,
-    writer: &mut W,
+    mut writer: W,
     idle_timeout: Duration,
     mut on_progress: F,
+    commit: impl FnOnce(W) -> anyhow::Result<()>,
 ) -> anyhow::Result<usize>
 where
     W: Write,
@@ -835,18 +839,7 @@ where
             if written_len != expected_len {
                 bail!("Xiaomi Channel file stream completed before all bytes arrived");
             }
-            writer
-                .flush()
-                .context("flush Xiaomi Channel received file stream")?;
-            if !on_progress(written_len, expected_len) {
-                return Err(ChannelStreamCancelled.into());
-            }
-            send_encrypted_packet_with_cipher(session, &cipher, &terminal_state)?;
-            if !session.wait_send_below_while(0, CHANNEL_FILE_BLOCK_TIMEOUT.min(idle_timeout), || on_progress(written_len, expected_len))? {
-                return Err(ChannelStreamCancelled.into());
-            }
-            let _ = on_progress(written_len, expected_len);
-            return Ok(written_len);
+            break;
         }
         let block = parse_file_stream_data(&frame)?;
         if block.packet_id != packet_id {
@@ -854,18 +847,7 @@ where
         }
         if block.data.is_empty() {
             if written_len == expected_len && block.offset == expected_len {
-                writer
-                    .flush()
-                    .context("flush Xiaomi Channel received file stream")?;
-                if !on_progress(written_len, expected_len) {
-                    return Err(ChannelStreamCancelled.into());
-                }
-                send_encrypted_packet_with_cipher(session, &cipher, &terminal_state)?;
-                if !session.wait_send_below_while(0, CHANNEL_FILE_BLOCK_TIMEOUT.min(idle_timeout), || on_progress(written_len, expected_len))? {
-                    return Err(ChannelStreamCancelled.into());
-                }
-                let _ = on_progress(written_len, expected_len);
-                return Ok(written_len);
+                break;
             }
             if written_len != 0 || (block.offset != 0 && block.offset != expected_len) {
                 bail!("invalid Xiaomi Channel empty file stream preamble");
@@ -891,6 +873,25 @@ where
         written_len = new_len;
         let _ = on_progress(written_len, expected_len);
     }
+    // 显式终态与同偏移空块都表示结束，二者必须经过相同的校验和提交步骤。
+    let stored = writer.flush().context("刷新接收文件失败").and_then(|()| {
+        if !on_progress(written_len, expected_len) {
+            return Err(ChannelStreamCancelled.into());
+        }
+        commit(writer)
+    });
+    if let Err(error) = stored {
+        let reject = wrap_file_stream_state(packet_id, 4, 0xffff);
+        let _ = send_encrypted_packet_with_cipher(session, &cipher, &reject);
+        let _ = session.wait_send_below_while(0, Duration::from_millis(500).min(idle_timeout), || true);
+        return Err(error);
+    }
+    send_encrypted_packet_with_cipher(session, &cipher, &terminal_state)?;
+    if !session.wait_send_below_while(0, CHANNEL_FILE_BLOCK_TIMEOUT.min(idle_timeout), || on_progress(written_len, expected_len))? {
+        return Err(ChannelStreamCancelled.into());
+    }
+    let _ = on_progress(written_len, expected_len);
+    Ok(written_len)
 }
 
 pub struct ReceivedFileBlock<'a> {

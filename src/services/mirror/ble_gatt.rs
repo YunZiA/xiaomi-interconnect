@@ -180,7 +180,7 @@ impl MirrorGattSession {
             identity.as_ref().map(|id| id.did.as_str()),
             fallback_short_id,
         );
-        let channel = ChannelRpcClient::new();
+        let channel = ChannelRpcClient::for_identity(identity.as_ref())?;
         let service_name = MIRROR_CAST_FULL_SERVICE_NAME.to_string();
         let p2p_query = p2p.build_p2p_upgrade_query_frame();
 
@@ -234,7 +234,7 @@ impl MirrorGattSession {
             link.take_private_data(),
             true,
             p2p.wifi_capabilities(Some(false)),
-        );
+        ).with_identity(identity.as_ref());
 
         let phys_update_packet = bootstrap.device_update_packet().ok().flatten();
         let phys_packet = bootstrap.sync_packet()?;

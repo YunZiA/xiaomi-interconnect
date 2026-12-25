@@ -1,6 +1,6 @@
 # 小米互联 (Xiaomi Interconnect) 核心模块技术实现文档集
 
-本文档集记录 Linux 与 Windows 平台的核心业务实现及历史真机验证。2026-12-11 的可靠性架构收口另见 [SDK 可靠性契约](../../interconnect-sdk/docs/reliability.md)；历史实测不代表本次改造后的手机与平台硬件回归已经完成。
+本文档集记录 Linux、Windows 与 macOS 平台的核心业务实现及历史真机验证。2026-12-11 的可靠性架构收口另见 [SDK 可靠性契约](../../interconnect-sdk/docs/reliability.md)。表内历史状态仅适用于各模块注明的平台与身份，MacBook 模式的验证边界见[模块 13](13_macbook_identity.md)。
 
 所有文档均基于当前仓库实际 Rust 源码编写，包含数据流时序、二进制与 Protobuf 报文布局、状态机转换规则、桌面宿主集成机制与调试验证指令。
 
@@ -22,6 +22,8 @@
 | **10** | [**互联 SDK 迁移与验收记录**](10_sdk_migration.md) | Core/驱动编译边界、Engine 原生模式、业务兼容适配与独立构建 | `interconnect-sdk/` / `InterconnectEngine` / `ServiceRegistry` | **同仓独立 Workspace，剩余兼容路径及真机回归待验收** |
 | **11** | [**运行时与 SDK 的资源所有权**](11_runtime_ownership.md) | 介质独立性、桌面状态、发布回执、专用路线与生命周期 | `Runtime` / `InterconnectEngine` / `P2pClient` | **桌面模拟驱动与本地回环已覆盖，待真机回归** |
 | **12** | [**应用接口与业务订阅**](12_application_api.md) | 强类型命令、分页读取、任务合并、投屏会话与兼容入口 | `AppClient` / `Domain` / `AppError` | **已接入 GPUI，跨端业务待真机回归** |
+| **13** | [**MacBook 身份与验收**](13_macbook_identity.md) | 身份隔离、签发授权、投屏反控、WLAN 互传与原网恢复 | `DeviceMode` / `miLyraShareTransfer` | **类型 14 同网投屏反控、同网及热点双向互传通过，类型 4 无热点蓝牙发送通过。类型 14 无热点 P2P 仍未通过** |
+| **14** | [**日志与诊断**](14_logging_and_diagnostics.md) | 异步落盘、跨进程追踪、等级和备份管理、脱敏导出 | `tracing` / `DiagnosticsApi` | **本地多进程及 GPUI 回归覆盖** |
 
 ---
 

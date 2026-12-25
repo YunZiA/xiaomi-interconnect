@@ -4,6 +4,8 @@
 
 ## 依赖和命令
 
+身份设置由 `SettingsApi` 提供 `set_device_mode`、`set_transfer_preferences`。偏好提交携带界面所见的身份，拒绝跨身份写入。普通切换只加载已有材料。首次独立签发用单独确认的 `enrol_new_macbook` 和账号代次。扫码使用 `device_join_code`、`is_join_code_current`，只返回图片和展示校验值。设备详情通过 `cloud_peer_options` 获取候选并按本轮范围关联或解绑。所有接口共用进程内与类型化 IPC 的运行时实现，JSON v1 不提供签发、二维码或云关联写入入口。
+
 `src/application_api/` 是应用内 Rust 模块。页面使用应用模型、`AppResult<T>` 和业务句柄。应用接口调用 Runtime 并将其 `CommandError` 转为 `AppError`。双方共享独立的 `src/application_events.rs` 事件契约，Runtime 不引用应用接口。Runtime 在装配服务时注入实例级回调，服务只发送变更信号。协议对象、媒体工作者和连接租约由后端持有。
 
 | 入口 | 契约 |
@@ -19,7 +21,7 @@
 | `hotspot()` | 按设备设置开关和查询状态 |
 | `cloud()` | 账号绑定的云会话，提供相册、笔记、待办、查找设备和快照缓存 |
 | `settings()` | 设置读取与写入，配置由 Runtime 串行提交 |
-| `diagnostics()` | 复用设备采样中的 BLE、P2P 信息，按当前展示版本构建诊断摘要 |
+| `diagnostics()` | 复用设备采样中的 BLE、P2P 信息生成脱敏摘要，在共享数据目录内读取日志、设置等级和备份份数、清理日志、导出[诊断包](14_logging_and_diagnostics.md) |
 | `system()` | 生命周期、托盘提示、本地路径和外部链接 |
 
 涉及协议、凭据库及文件操作的命令在共享执行器上运行。同步查询主要供本地状态读取，初始化之后的领域读取由 GPUI 后台执行器调度。云请求按用户和账号代次校验，完成后还需检查会话是否仍有效。登录请求在账号写锁内校验提交代次。

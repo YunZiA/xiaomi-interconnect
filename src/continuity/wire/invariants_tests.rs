@@ -14,8 +14,7 @@ use crate::continuity::wire::sync_frame::{
     parse_device_info_exchange, DeviceInfoExchange,
 };
 
-/// 规范 §2：`ChannelUserInfo.system_data` 必须保持 29 字节精确布局，
-/// 严禁把偏移 7（TLV 总长度 `0x15` = 21 字节）与偏移 14..=15（`device_type = 4`）混淆。
+/// 规范 §2 的电脑兼容样本。偏移 7 为 TLV 总长度 21，偏移 14..=15 为证书类型 4。
 #[test]
 fn golden_channel_user_info_system_data_wire_layout() {
     let client = ChannelRpcClient::new();
@@ -41,7 +40,7 @@ fn golden_channel_user_info_system_data_wire_layout() {
     assert_eq!(&sys[21..=28], &[0x06, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01]);
 }
 
-/// 规范 §2：MiShare 与 DistributedFile 必须声明 `platform_type = 2`，其余默认 `1`。
+/// 规范 §2 的电脑兼容通道使用平台 2。MacBook 的互传平台由业务注册表另行指定。
 #[test]
 fn golden_channel_user_info_platform_type_by_service() {
     let client = ChannelRpcClient::new();
@@ -114,7 +113,7 @@ fn golden_trusted_group_envelope_prevents_52019_field_misalignment() {
     assert!(!misparsed.reserved_credential.is_empty());
 }
 
-/// 规范 §1 & §5.1：`TrustedDeviceInfoFrame` 必须保持 `device_type = 4`、`build_region = "cn"`、
+/// 规范 §1 与 §5.1 的电脑兼容样本使用 `device_type = 4`、`build_region = "cn"`、
 /// 32 字节 `adv_key` 以及 8 位大写十六进制 `device_id` / `device_id_short`。
 #[test]
 fn golden_device_info_sync_preserves_pc_identity_invariants() {
@@ -161,7 +160,7 @@ fn golden_device_info_sync_preserves_pc_identity_invariants() {
     }
 }
 
-/// 规范 §1.1 & BLE 广播：`0x038F` Tag 5 携带 `device_type = 4`（`0x45`），`0xFCC0` 服务数据完整携带真实账号哈希。
+/// 规范 §1.1 的电脑样本中 `0x038F` Tag 5 携带类型 4（`0x45`），`0xFCC0` 携带显式传入的测试账号摘要。
 #[test]
 fn golden_ble_advertisement_carries_device_type_4_and_explicit_uid_hash() {
     let short_id = [0x12, 0x34, 0x56, 0x78];

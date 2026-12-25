@@ -1,5 +1,17 @@
 # 模块 04：设备发现、账号身份与安全认证 (`discovery_and_auth`)
 
+## 独立 MacBook 身份
+
+应用 `DeviceMode` 与宿主快照决定 mDNS、可信设备帧和业务声明。MacBook 使用设备类型 14、`os_type=5`、独立证书主体 14。WLAN 主被动、BLE 及 P2P 物理连接取当前认证身份，签发入口显式传入设备类型。认证算法沿用 `AccountPairType4`。连接前校验当前账号、设备档案、证书及快照代次。切换与回滚规则见[模块 13](13_macbook_identity.md)。
+
+平板兼容模式的 BLE 编码与可信声明使用 2，mDNS 和物理握手沿用证书类型 4。`0x038F` 的 Tag 5 对 13、14 使用扩展编码 `E5 <类型> 00 00`，编解码回归验证类型不会变成 16。现有 macOS 驱动仅发布服务 UUID 和可选本地名称，参见 [CoreBluetooth 广播实现](../../interconnect-sdk/crates/interconnect-driver-macos/src/ble/advertiser.rs)。编码测试不能证明系统发出了厂商数据。
+
+BLE 与 mDNS 观察独立过期。短标识一致且两侧账号摘要存在并匹配时才合并，优先使用当前 mDNS 的完整地址和端口。缺少账号摘要的广播不能刷新已知账号的蓝牙端点，旧 IP 不与新端口拼接。组合介质位图仅供本地展示，mDNS TXT 仍使用 256。发现摘要只用于候选筛选，连接后还要校验证书。自动发现、扫码及休眠唤醒仍需真机回归。
+
+自动连接按本次服务运行期间的设备发现标识和端点节流。同一端点 30 秒内不重复尝试。实时观察的地址或端口发生变化时，距上次尝试满 1 秒即可重试。缓存端点不能抢占近期的实时尝试。多地址候选跳过指向本机监听器的地址，继续选择其他 IPv4 端点。已有认证别名或可信短标识时仍须校验目标身份。
+
+## 既有平台记录
+
 > 文档状态：已跑通验证（生产可用）
 > 核心协议服务：`_lyra-mdns._udp.local.` / Passport `miconnect` / `AuthType4` / `AccountPairType4`
 > 涉及关键源码（底层已迁入 `interconnect-sdk/crates/interconnect-core/src/`，主仓 `src/continuity/` 保留过渡重导出）：

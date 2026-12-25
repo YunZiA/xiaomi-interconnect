@@ -1,6 +1,6 @@
 //! 对端屏幕配置、会话快照与回调契约。
 
-use super::media_auth::{answer_public_offer, SignaledMediaAuth};
+use super::media_auth::{answer_public_offer, PublicKeyEncoding, SignaledMediaAuth};
 use super::*;
 
 /// 手机针对单个 screen_id 上报的显示配置（P0.java / SinkView.java）。
@@ -275,6 +275,7 @@ impl MirrorCastPeerSession {
     pub(super) fn answer_channel_offer(
         &mut self,
         offer: p256::PublicKey,
+        encoding: PublicKeyEncoding,
         sender: &interconnect_core::sdk::ChannelSender,
     ) -> Result<bool> {
         if self.signaling_lease_key() != Some(sender.lease_id().key()) || !sender.is_open() {
@@ -315,7 +316,7 @@ impl MirrorCastPeerSession {
             return Ok(false);
         }
 
-        let (public_reply, key) = answer_public_offer(&offer)?;
+        let (public_reply, key) = answer_public_offer(&offer, encoding)?;
         let reply = MirrorCastMessage::SimpleEvent(ProtoSimpleEvent {
             session_id: 0,
             event: 23,

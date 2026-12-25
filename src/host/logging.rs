@@ -1,109 +1,196 @@
-//! 有界队列异步落盘与日志文件轮转。
-//!
-//! 按进程角色分离日志文件名（如 `app.log` / `ui.log` / `confirm.log` / `mirror.log`），
-//! 避免 Windows 下多进程竞争同一文件句柄导致轮转失败。
+//! 进程级日志入口。业务线程只提交已脱敏的结构化事件，文件与热配置均由写入线程处理。
+mod reader;
+mod record;
+mod storage;
+#[cfg(test)]
+pub(crate) mod tests;
+mod trace;
 
-use std::fs;
-use std::path::{Path, PathBuf};
+pub(crate) use reader::{export, recent, Report};
+pub(crate) use record::{Level, Record, Role};
+pub(crate) use storage::{clear, Settings};
+pub(crate) use trace::{FallbackRoute, Operation, Reason, Stage, Timer, Trace};
 
-/// 非阻塞日志写入器：业务线程只把格式化结果入队，独立线程负责落盘。
-///
-/// 文件写入被杀软/磁盘阻塞时只积压或丢弃日志（队列满丢新条目），
-/// 绝不冻结业务线程。
-struct LogWriter {
-    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use tracing_subscriber::{
+    layer::SubscriberExt, reload, util::SubscriberInitExt, EnvFilter, Registry,
+};
+
+const REFRESH: Duration = Duration::from_secs(1);
+const BATCH: usize = 128;
+
+#[derive(Default)]
+struct Health {
+    lost: AtomicU64,
+    stopping: AtomicBool,
 }
 
-impl std::io::Write for LogWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let _ = self.tx.try_send(buf.to_vec());
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+struct LogLayer {
+    role: Role,
+    tx: SyncSender<Option<Record>>,
+    health: Arc<Health>,
 }
 
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriter {
-    type Writer = LogWriter;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        LogWriter {
-            tx: self.tx.clone(),
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogLayer {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if !self.health.stopping.load(Ordering::Acquire)
+            && self
+                .tx
+                .try_send(Some(Record::event(self.role, event)))
+                .is_err()
+        {
+            self.health.lost.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
-/// 日志文件轮转阈值（32 MiB）；超过阈值即轮转为 `<file_name>.1`。
-const LOG_ROTATE_BYTES: u64 = 32 * 1024 * 1024;
-
-/// 轮转指定日志文件：先删旧备份再重命名（Windows 上重命名到已存在目标会失败）。
-fn rotate_log(log_path: &Path, backup_path: &Path) {
-    let _ = fs::remove_file(backup_path);
-    let _ = fs::rename(log_path, backup_path);
+/// 持有到当前进程角色退出。磁盘失去响应时最多等待三秒，不阻塞桌面退出。
+pub(crate) struct LogGuard {
+    tx: SyncSender<Option<Record>>,
+    health: Arc<Health>,
+    done: Receiver<()>,
 }
 
-/// 初始化当前进程的异步文件日志，写入 `<data_dir>/<file_name>` 并按 `<file_name>.1` 轮转。
-pub(crate) fn init_logging(data_dir: &Path, file_name: &str) {
-    let _ = fs::create_dir_all(data_dir);
-    let log_path: PathBuf = data_dir.join(file_name);
-    let backup_path: PathBuf = data_dir.join(format!("{file_name}.1"));
-
-    // 启动时超限先轮转：不把新进程继续拴在已经诱发写阻塞的巨文件上。
-    if fs::metadata(&log_path)
-        .map(|meta| meta.len() >= LOG_ROTATE_BYTES)
-        .unwrap_or(false)
-    {
-        rotate_log(&log_path, &backup_path);
+impl Drop for LogGuard {
+    fn drop(&mut self) {
+        self.health.stopping.store(true, Ordering::Release);
+        let _ = self.tx.try_send(None);
+        if self.done.recv_timeout(Duration::from_secs(3)).is_err() {
+            eprintln!("等待日志写入线程结束超时或线程异常退出");
+        }
     }
+}
 
-    let Ok(file) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-    else {
-        return;
-    };
+struct Worker {
+    dir: PathBuf,
+    role: Role,
+    settings: Settings,
+    filter: reload::Handle<EnvFilter, Registry>,
+    health: Arc<Health>,
+}
 
-    let mut written = fs::metadata(&log_path).map(|meta| meta.len()).unwrap_or(0);
-    // 2048 条 × 平均 ~200 字节 ≈ 400 KiB 缓冲；写盘卡住时超过即丢弃。
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2048);
-    let rotate_path = log_path.clone();
-    let rotate_backup = backup_path;
-    let writer = std::thread::Builder::new()
-        .name(format!("log-writer-{file_name}"))
-        .spawn(move || {
-            use std::io::Write as _;
-            let mut file = Some(file);
-            for buf in rx {
-                let Some(handle) = file.as_mut() else {
-                    break;
-                };
-                let _ = handle.write_all(&buf);
-                written += buf.len() as u64;
-                if written >= LOG_ROTATE_BYTES {
-                    // Windows 上重命名打开中的文件会失败，先关再转。
-                    drop(file.take());
-                    rotate_log(&rotate_path, &rotate_backup);
-                    file = fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&rotate_path)
-                        .ok();
-                    written = 0;
+impl Worker {
+    fn refresh(&mut self) {
+        match Settings::read(&self.dir) {
+            Ok(settings) if settings != self.settings => {
+                if self.filter.reload(settings.filter()).is_ok() {
+                    self.settings = settings;
+                } else {
+                    eprintln!("更新日志过滤器失败");
                 }
             }
-        });
-    if writer.is_err() {
-        return;
+            Err(e) => eprintln!("读取日志设置失败，沿用上次配置 ({:?})", e.kind()),
+            _ => {}
+        }
     }
 
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_ansi(false)
-        .with_writer(LogWriter { tx })
-        .try_init();
+    fn run(mut self, rx: Receiver<Option<Record>>) {
+        let mut next_refresh = Instant::now() + REFRESH;
+        let mut rows = Vec::with_capacity(BATCH + 1);
+        loop {
+            if Instant::now() >= next_refresh {
+                self.refresh();
+                next_refresh = Instant::now() + REFRESH;
+            }
+            let stopping = self.health.stopping.load(Ordering::Acquire);
+            let timeout = if stopping {
+                Duration::ZERO
+            } else {
+                next_refresh.saturating_duration_since(Instant::now())
+            };
+            let first = rx.recv_timeout(timeout);
+            let empty = first.is_err();
+            let closed = matches!(first, Err(mpsc::RecvTimeoutError::Disconnected));
+            rows.clear();
+            rows.extend(first.ok().flatten());
+            rows.extend(rx.try_iter().take(BATCH - 1).flatten());
+            let finish = closed || (stopping && empty && rows.is_empty());
+            let count = rows.len() as u64;
+            let lost = self.health.lost.swap(0, Ordering::Relaxed);
+            if lost > 0 {
+                rows.push(Record::loss(self.role, lost));
+            }
+            if !rows.is_empty() {
+                if let Err(e) =
+                    storage::append(&self.dir, self.role.file(), &rows, storage::LIMIT, false)
+                {
+                    self.health.lost.fetch_add(count + lost, Ordering::Relaxed);
+                    if lost == 0 || finish {
+                        eprintln!("日志写入失败，丢失 {} 条 ({:?})", count + lost, e.kind());
+                    }
+                }
+            }
+            if finish {
+                if let Err(error) = storage::sync_current(&self.dir, self.role) {
+                    eprintln!("退出时同步日志失败 ({:?})", error.kind());
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// 每个进程只安装一次订阅器。初始化失败时明确告警，允许业务继续启动。
+#[must_use]
+pub(crate) fn init_logging(dir: &Path, role: Role) -> Option<LogGuard> {
+    if matches!(role, Role::Confirm | Role::Mirror) {
+        Trace::receive_child();
+    }
+    let settings = Settings::read(dir).unwrap_or_else(|e| {
+        eprintln!("日志配置无效，使用默认值 ({:?})", e.kind());
+        Settings::default()
+    });
+    let (filter, handle) = reload::Layer::new(settings.filter());
+    let (tx, rx) = mpsc::sync_channel(2048);
+    let (done_tx, done) = mpsc::channel();
+    let health = Arc::<Health>::default();
+    let layer = LogLayer {
+        role,
+        tx: tx.clone(),
+        health: health.clone(),
+    };
+    let worker = Worker {
+        dir: dir.to_owned(),
+        role,
+        settings,
+        filter: handle,
+        health: health.clone(),
+    };
+    if std::thread::Builder::new()
+        .name(format!("log-writer-{}", role.file()))
+        .spawn(move || {
+            worker.run(rx);
+            let _ = done_tx.send(());
+        })
+        .is_err()
+    {
+        eprintln!("启动日志线程失败");
+        return None;
+    }
+    let guard = LogGuard { tx, health, done };
+    if tracing_subscriber::registry()
+        .with(filter)
+        .with(layer)
+        .try_init()
+        .is_err()
+    {
+        eprintln!("安装日志订阅器失败");
+        return None;
+    }
+    let previous = std::panic::take_hook();
+    let dir = dir.to_owned();
+    std::panic::set_hook(Box::new(move |info| {
+        storage::crash(&dir, role, info.location().map_or(0, |loc| loc.line()));
+        previous(info);
+    }));
+    tracing::info!("进程日志已启动");
+    Some(guard)
 }

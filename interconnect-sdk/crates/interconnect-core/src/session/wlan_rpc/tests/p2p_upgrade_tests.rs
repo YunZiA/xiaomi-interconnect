@@ -600,6 +600,7 @@ fn two_stage_pcmanager_mishare_upgrades_over_p2p_with_channel_user_info_and_nfc_
             InlineBusinessRegistry::new(Arc::new(registry)),
         );
         run_wlan_upgrade(WlanP2pUpgradeRun {
+            peer_on_lan: handoff.peer_on_lan,
             client: p2p_client,
             config: handoff.config,
             local_id: handoff.local_id,

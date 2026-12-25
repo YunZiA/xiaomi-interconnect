@@ -5,26 +5,17 @@ use super::FileTransferEngine;
 use crate::continuity::channel_rpc::*;
 use anyhow::Context;
 use prost::Message;
-use std::{collections::HashMap, io::Write, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use interconnect_core::driver_api::StopToken;
 use super::receive_gate::{ExpressReceiveGate, ExpressReceiveScope};
+mod manifest;
+mod negotiated;
+mod verified_file;
+#[cfg(test)]
+mod tests;
+use manifest::Manifest;
 
-fn socket_confirmation_alive(
-    stream: &mut EncryptedChannelStream<'_>,
-) -> bool {
-    stream.inspect_pending_control(|packet| {
-        // 取消控制通常为单分片；保留原队列供控制循环处理。
-        let Ok(payload) = unwrap_packet_bytes(packet) else { return true; };
-        use super::protocol::{MiShareFileSendProtocol, TlvExpressFrame, MISHARE_TAG_FILE_SEND_CANCEL, MISHARE_TAG_FILE_SEND_ERROR};
-        let inner = match TlvExpressFrame::decode(payload) {
-            Ok(TlvExpressFrame::Bytes(bytes)) if bytes.msg_type == 0 => bytes.data,
-            _ => payload.to_vec(),
-        };
-        !MiShareFileSendProtocol::decode(inner.as_slice()).is_ok_and(|proto| {
-            matches!(proto.tag, MISHARE_TAG_FILE_SEND_CANCEL | MISHARE_TAG_FILE_SEND_ERROR)
-        })
-    }).unwrap_or(false)
-}
+use super::protocol::socket_confirmation_alive;
 
 /// 对端中途取消发送时 TCP 同样会 EOF，因此「传输结束」必须用字节数判定：
 /// 只有收到声明长度才算收完，否则半个文件会被当成成功接收。
@@ -47,7 +38,7 @@ pub(crate) fn serve_mishare_socket(
         .with_max_fragment_plaintext_len(max_fragment_plaintext_len)
         .with_transport_liveness(stop, socket.route_alive);
     // 没有完整证书证明的历史独立互传入口只能人工确认。
-    serve_mishare_stream(stream, server_channel_id, transfer, None)
+    serve_mishare_stream(stream, server_channel_id, transfer, None, false)
 }
 
 pub(crate) fn serve_mishare_stream(
@@ -55,6 +46,7 @@ pub(crate) fn serve_mishare_stream(
     server_channel_id: u32,
     transfer: Arc<FileTransferEngine>,
     authenticated_account: Option<&str>,
+    allow_negotiated: bool,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(stream.is_open() && transfer.is_inbound_enabled(), "互传接收已关闭");
     let liveness = stream.liveness();
@@ -70,18 +62,19 @@ pub(crate) fn serve_mishare_stream(
     )));
     let receive_gate = Arc::new(ExpressReceiveGate::default());
 
+    let express = transfer.express_enabled.load(std::sync::atomic::Ordering::Acquire);
     let temp_file_path =
-        prepare_inbound_part_path(&transfer, &format!("express_{server_channel_id}"));
+        prepare_inbound_part_path(&transfer, &format!("express_{}", uuid::Uuid::new_v4()));
     let inbound_finalizer = Some(MishareInboundFinalizer {
         context: transfer.clone(),
         shared_meta: std::sync::Arc::clone(&shared_meta),
         received_bytes: std::sync::Arc::clone(&received_bytes),
-        temp_file_path: temp_file_path.clone(),
+        temp_file_path: express.then(|| temp_file_path.clone()),
         active: std::sync::atomic::AtomicBool::new(false),
     });
     // 先回收数据线程再清理临时文件（Windows 文件句柄不能在写入中 rename/delete）。
     let mut receive_scope = ExpressReceiveScope::new(receive_gate.clone());
-    let data_port = {
+    let data_port = if express {
         let tcp_listener = bind_express_tcp_listener()?;
         let data_port = tcp_listener.local_addr()?.port();
         tracing::info!(
@@ -107,16 +100,19 @@ pub(crate) fn serve_mishare_stream(
         )?;
         receive_scope.install_worker(worker);
         data_port
+    } else {
+        0
     };
 
     let mut rcv_end_sent = false;
     let mut handshake_sent = false;
+    let mut data = None;
     // 手机在本通道上用的是 TLV 包装（ExpressChannel）还是裸协议，取消帧要按同一形态回。
     let mut express_tlv_mode = false;
     let channel_connected_at = std::time::Instant::now();
     let mut saved_filename = String::from("mishare_received_file.bin");
     let mut pending_default_size: usize = 0;
-    let mut pending_mishare_files: HashMap<String, (String, usize)> = HashMap::new();
+    let mut manifest: Option<Manifest> = None;
     let mut control_session =
         crate::services::file_transfer::protocol::MishareControlSession::default();
     let mut session_user_decision: Option<bool> = None;
@@ -133,7 +129,13 @@ pub(crate) fn serve_mishare_stream(
             while std::time::Instant::now() < loop_deadline {
                 anyhow::ensure!(alive(), "互传逻辑通道已关闭");
                 anyhow::ensure!(transfer.is_inbound_enabled(), "互传接收已禁用");
-                if !handshake_sent && channel_connected_at.elapsed() >= Duration::from_millis(120) {
+                if allow_negotiated && !express && !handshake_sent && manifest.is_none()
+                    && channel_connected_at.elapsed() >= Duration::from_millis(320)
+                {
+                    data = Some(negotiated::DataReceiver::offer(&mut stream)?);
+                    handshake_sent = true;
+                }
+                if express && !handshake_sent && channel_connected_at.elapsed() >= Duration::from_millis(120) {
                     handshake_sent = true;
                     let handshake_frame = build_tlv_handshake_frame(data_port, &transport_key);
                     if let Ok(wrapped_handshake) = wrap_packet_bytes(&handshake_frame) {
@@ -256,13 +258,17 @@ pub(crate) fn serve_mishare_stream(
                     receive_gate.close();
                     rcv_end_sent = true;
                     let tid = cancel_tid;
-                    let stream_id = stream_id_store.load(std::sync::atomic::Ordering::SeqCst);
-                    let rcv_end = build_stream_rcv_end(stream_id, -1);
-                    if let Ok(wrapped_end) = wrap_packet_bytes(&rcv_end) {
-                        let _ = stream.send_control_packet(&wrapped_end);
+                    if express {
+                        let stream_id = stream_id_store.load(std::sync::atomic::Ordering::SeqCst);
+                        let rcv_end = build_stream_rcv_end(stream_id, -1);
+                        if let Ok(wrapped_end) = wrap_packet_bytes(&rcv_end) {
+                            let _ = stream.send_control_packet(&wrapped_end);
+                        }
                     }
+                    let wire_id = manifest.as_ref().filter(|_| !express)
+                        .map_or(tid.as_str(), |files| files.job_id.as_str());
                     let cancel_bytes =
-                        crate::services::file_transfer::protocol::encode_mishare_cancel_frame(&tid);
+                        crate::services::file_transfer::protocol::encode_mishare_cancel_frame(wire_id);
                     let payload = if express_tlv_mode {
                         wrap_tlv_tag2_frame(&cancel_bytes)
                     } else {
@@ -284,20 +290,7 @@ pub(crate) fn serve_mishare_stream(
                 let recv_poll_timeout = Duration::from_millis(50);
                 match stream.receive_packet(recv_poll_timeout) {
                     Ok(packet) => {
-                        if tracing::enabled!(tracing::Level::TRACE) {
-                            tracing::trace!(
-                                server_channel_id,
-                                packet_len = packet.len(),
-                                packet_hex = %hex::encode(&packet),
-                                "serve_socket_channel decrypted business packet"
-                            );
-                        } else {
-                            tracing::debug!(
-                                server_channel_id,
-                                packet_len = packet.len(),
-                                "serve_socket_channel decrypted business packet"
-                            );
-                        }
+                        tracing::debug!(server_channel_id, packet_len = packet.len(), "收到互传业务包");
                         req = Some(packet);
                         break;
                     }
@@ -315,10 +308,14 @@ pub(crate) fn serve_mishare_stream(
             }
             req.context("timed out waiting for business packet")?
         };
-        if request.starts_with(&[0x01, 0x01, 0xff, 0xff])
-            && request.len() < 128
-            && (request.len() < 22 || request[18..22] != [0, 5, 0, 0])
+        let parse_file = || parse_mishare_packet_file_metadata(&request, |tag| {
+            manifest.as_ref()?.declared_size(tag, express)
+        });
+        if request.len() < 128
+            && parse_file().is_err()
+            && matches!(super::protocol::TlvExpressFrame::decode(&request), Ok(super::protocol::TlvExpressFrame::Handshake(_)))
         {
+            if !express { continue; }
             if !handshake_sent {
                 tracing::info!(server_channel_id, "serve_socket_channel received TlvHandshake from phone! Replying with TlvHandshake...");
                 handshake_sent = true;
@@ -333,39 +330,21 @@ pub(crate) fn serve_mishare_stream(
         }
         let request_payload = match unwrap_packet_bytes(&request) {
             Ok(payload) => {
-                if tracing::enabled!(tracing::Level::TRACE) {
-                    tracing::trace!(
-                        server_channel_id,
-                        payload_len = payload.len(),
-                        payload_hex = %hex::encode(payload),
-                        "serve_socket_channel unwrapped payload"
-                    );
-                } else {
-                    tracing::debug!(
-                        server_channel_id,
-                        payload_len = payload.len(),
-                        "serve_socket_channel unwrapped payload"
-                    );
-                }
+                tracing::debug!(server_channel_id, payload_len = payload.len(), "已解包互传控制帧");
                 payload
             }
             Err(err) => {
-                match parse_mishare_packet_file_metadata(
-                    &request,
-                    (pending_default_size > 0).then_some(pending_default_size),
-                ) {
+                match parse_file() {
                     Ok(meta) => {
-                        let (file_name, expected_len) = pending_mishare_files
-                            .get(&meta.tag)
-                            .cloned()
-                            .unwrap_or_else(|| {
-                                let name = if !meta.file_name.is_empty() {
-                                    meta.file_name.clone()
-                                } else {
-                                    saved_filename.clone()
-                                };
-                                (name, meta.content_len)
-                            });
+                        let (file_name, expected_len, expected_hash) = if let Some(files) = &mut manifest {
+                            let file = files.take(&meta, express)?;
+                            (file.name, meta.content_len, file.hash)
+                        } else {
+                            // 无请求清单的兼容通道必须逐文件确认，不能借用上一文件的接收决定。
+                            session_user_decision = None;
+                            let name = if meta.file_name.is_empty() { saved_filename.clone() } else { meta.file_name.clone() };
+                            (name, meta.content_len, String::new())
+                        };
                         let accepted = match session_user_decision {
                             Some(d) => d,
                             None => {
@@ -382,8 +361,14 @@ pub(crate) fn serve_mishare_stream(
                             let _ = stream.send_control_packet(&wrap_file_stream_state(meta.packet_id, 4, 0xffff));
                             continue;
                         }
-                        let transfer_id =
-                            format!("inbound-ch-{server_channel_id}-{}", meta.packet_id);
+                        // 原生流不产生 Express EOF。切换到 KCP 后由本次流自行收尾，防止通道关闭时
+                        // Express 临时文件析构器将已完成的同一任务重新报告为失败。
+                        if let Some(finalizer) = inbound_finalizer.as_ref() { finalizer.finish(); }
+                        let transfer_id = if let Some(files) = &manifest {
+                            files.progress_id()
+                        } else {
+                            format!("inbound-{}", uuid::Uuid::new_v4())
+                        };
                         transfer.report_progress(
                             &transfer_id,
                             &file_name,
@@ -399,56 +384,10 @@ pub(crate) fn serve_mishare_stream(
                             tag = %meta.tag,
                             "Receiving MiShare Packet::FromFile stream over Continuity Channel"
                         );
-                        stream.send_control_packet(&wrap_file_stream_state(0, 2, 0xffff))?;
-                        let part_path = prepare_inbound_part_path(
-                            &transfer,
-                            &format!("kcp_{server_channel_id}_{}", meta.packet_id),
-                        );
-                        let part_file = std::fs::OpenOptions::new()
-                            .create(true)
-                            .write(true)
-                            .truncate(true)
-                            .open(&part_path)
-                            .context("open MiShare KCP inbound temporary file")?;
-                        let mut part_writer =
-                            std::io::BufWriter::with_capacity(1024 * 1024, part_file);
-                        let tid_prog = transfer_id.clone();
-                        let fname_prog = file_name.clone();
-                        let mut last_prog_at = std::time::Instant::now();
-                        let stream_res = stream.receive_to_writer(
-                            meta.packet_id,
-                            expected_len,
-                            &mut part_writer,
-                            |done, total| {
-                                if done == 0
-                                    || done >= total
-                                    || last_prog_at.elapsed() >= Duration::from_millis(50)
-                                {
-                                    last_prog_at = std::time::Instant::now();
-                                    transfer.report_progress(
-                                        &tid_prog,
-                                        &fname_prog,
-                                        done as i64,
-                                        total as i64,
-                                        false,
-                                    );
-                                }
-                                // 返回 false 让接收循环立刻中止，不再等到传完。
-                                alive() && transfer.is_inbound_enabled()
-                                    && !transfer.is_cancelled(&tid_prog)
-                            },
-                        );
-                        let flush_res = part_writer.flush();
-                        // 先释放临时文件句柄，确保在 Windows NTFS 上执行 rename 或清理时不发生共享冲突。
-                        drop(part_writer);
-                        if let Err(stream_err) =
-                            stream_res.and_then(|_| flush_res.map_err(Into::into))
-                        {
-                            let _ = std::fs::remove_file(&part_path);
-                            return Err(stream_err);
-                        }
-                        let (dest_path, final_sz) =
-                            finalize_inbound_part_file(&transfer, &part_path, &file_name)?;
+                        let dest_path = verified_file::receive(
+                            &mut stream, &transfer, &meta, &transfer_id, &file_name, &expected_hash,
+                        )?;
+                        let final_sz = expected_len as i64;
                         let _ =
                             crate::services::file_transfer::postprocess_received_file(&dest_path);
                         transfer.report_progress(
@@ -458,12 +397,13 @@ pub(crate) fn serve_mishare_stream(
                             expected_len as i64,
                             true,
                         );
+                        #[cfg(not(test))]
+                        crate::host::notify::mishare_received(&file_name, None, dest_path.clone());
                         tracing::info!(
                             target = %dest_path.display(),
                             bytes = final_sz,
                             "Saved received MiShare file from Continuity Channel to Downloads"
                         );
-                        crate::host::notify::mishare_received(&file_name, None, dest_path.clone());
                         continue;
                     }
                     Err(file_err) => {
@@ -480,6 +420,7 @@ pub(crate) fn serve_mishare_stream(
             && request_payload.len() >= 10
             && request_payload[8..10] == [0, 1]
         {
+            if !express { continue; }
             if !handshake_sent {
                 tracing::info!(
                     server_channel_id,
@@ -503,6 +444,15 @@ pub(crate) fn serve_mishare_stream(
             && request_payload.len() >= 10
             && request_payload[8..10] == [0, 3]
         {
+            if let Some(data) = &mut data {
+                anyhow::ensure!(session_user_decision == Some(true) && !receive_gate.closed(),
+                    "互传清单尚未获准");
+                let files = manifest.as_mut().context("互传流缺少清单")?;
+                data.receive(&mut stream, &transfer, files, request_payload)?;
+                if let Some(finalizer) = inbound_finalizer.as_ref() { finalizer.finish(); }
+                continue;
+            }
+            anyhow::ensure!(express, "当前身份仅允许原生文件流");
             let (stream_id, filename, task_id) = parse_tlv_stream_snd(request_payload);
             stream_id_store.store(stream_id, std::sync::atomic::Ordering::SeqCst);
             if !filename.is_empty() {
@@ -565,19 +515,23 @@ pub(crate) fn serve_mishare_stream(
         // 提取 FileSendRequest 中的文件元数据（支持裸协议或 TlvExpressFrame::Bytes 包装）。
         let is_express_tlv = request_payload.starts_with(&[0x01, 0x01, 0xff, 0xff]);
         express_tlv_mode = is_express_tlv;
+        let decoded = if is_express_tlv && data.is_some() {
+            Ok(super::protocol::TlvExpressFrame::decode_control(request_payload)?)
+        } else {
+            super::protocol::TlvExpressFrame::decode(request_payload)
+        };
         let raw_proto_slice =
-            if let Ok(crate::services::file_transfer::protocol::TlvExpressFrame::Bytes(tlv_b)) =
-                &crate::services::file_transfer::protocol::TlvExpressFrame::decode(request_payload)
-            {
+            if let Ok(super::protocol::TlvExpressFrame::Bytes(tlv_b)) = &decoded {
                 let _ = stream.pump_keepalive();
                 let Some(assembled) = control_session.accept_fragment(tlv_b) else {
                     continue;
                 };
                 assembled
             } else if is_express_tlv {
+                anyhow::ensure!(data.is_none(), "不支持的互传控制帧");
                 request_payload
                     .windows(3)
-                    .position(|w| w == &[0x08, 0x01, 0x12] || w == &[0x08, 0x07, 0x12])
+                    .position(|w| w == [0x08, 0x01, 0x12] || w == [0x08, 0x07, 0x12])
                     .map(|pos| request_payload[pos..].to_vec())
                     .unwrap_or_else(|| request_payload.to_vec())
             } else {
@@ -593,18 +547,18 @@ pub(crate) fn serve_mishare_stream(
                         &proto.body[..],
                     )
                 {
-                    let tid = if req.job_id.is_empty() {
-                        format!("inbound-{}", req.request_id)
-                    } else if req.job_id.starts_with("inbound-") {
-                        req.job_id.clone()
-                    } else {
-                        format!("inbound-{}", req.job_id)
-                    };
+                    if let Some(data) = &mut data {
+                        if !data.new_request(&req)? { continue; }
+                    }
+                    let files = Manifest::new(&req, express)?;
+                    let tid = files.progress_root.clone();
                     let sender_label = if req.device_name.trim().is_empty() {
                         "小米设备"
                     } else {
                         req.device_name.trim()
                     };
+                    manifest = Some(files);
+                    pending_default_size = 0;
                     for f in &req.file_info {
                         let sz = usize::try_from(f.size.max(0)).unwrap_or(0);
                         if !f.name.is_empty() {
@@ -613,19 +567,33 @@ pub(crate) fn serve_mishare_stream(
                         if sz > 0 {
                             pending_default_size = sz;
                         }
-                        pending_mishare_files.insert(f.id.clone(), (f.name.clone(), sz));
                     }
                     if let Ok(mut guard) = shared_meta.lock() {
                         *guard = (tid, saved_filename.clone(), pending_default_size);
                     }
+                    let (summary, total) = if req.file_info.len() > 1 {
+                        let total = req.file_info.iter().fold(0i64, |sum, f| sum.saturating_add(f.size.max(0)));
+                        (format!("{} 等 {} 个文件", req.file_info[0].name, req.file_info.len()), total)
+                    } else {
+                        (saved_filename.clone(), pending_default_size as i64)
+                    };
                     let accepted = !receive_gate.closed() && transfer.authorize_mishare_receive(
-                        &saved_filename, pending_default_size as i64, sender_label, authenticated_account,
+                        &summary, total, sender_label, authenticated_account,
                         || socket_confirmation_alive(&mut stream),
                     );
                     if !accepted { receive_gate.close(); }
                     session_user_decision = Some(accepted);
                 }
-            } else if proto.tag
+            } else if proto.tag == super::protocol::MISHARE_TAG_FILE_SEND_COMPLETE {
+                if data.is_some() {
+                    anyhow::ensure!(session_user_decision == Some(true) && manifest.is_some(),
+                        "尚未同意互传任务");
+                }
+                if let Some(files) = &manifest {
+                    files.check_complete(&super::protocol::MiShareFileSendComplete::decode(proto.body.as_slice())?, express)?;
+                }
+            }
+            if proto.tag
                 == crate::services::file_transfer::protocol::MISHARE_TAG_FILE_SEND_COMPLETE
                 && session_user_decision == Some(true)
                 && receive_gate.accepted()
@@ -712,15 +680,20 @@ pub(crate) fn serve_mishare_stream(
                 &transfer,
                 &raw_proto_slice,
                 authenticated_account,
-                session_user_decision,
+                session_user_decision.zip(manifest.as_ref().map(|files| files.progress_root.as_str())),
                 || socket_confirmation_alive(&mut stream),
             )
         {
             use super::protocol::{
                 MiShareFileSendProtocol, MiShareFileSendRequestResponse,
+                MISHARE_TAG_FILE_SEND_CANCEL_RESPONSE, MISHARE_TAG_FILE_SEND_ERROR_RESPONSE,
                 MISHARE_TAG_FILE_SEND_RESPONSE,
             };
+            let mut end_native = false;
             if let Ok(reply) = MiShareFileSendProtocol::decode(raw_resp.as_slice()) {
+                end_native = (!express && matches!(reply.tag,
+                    MISHARE_TAG_FILE_SEND_CANCEL_RESPONSE | MISHARE_TAG_FILE_SEND_ERROR_RESPONSE))
+                    || (data.is_some() && reply.tag == super::protocol::MISHARE_TAG_FILE_SEND_COMPLETE_RESPONSE);
                 if reply.tag == MISHARE_TAG_FILE_SEND_RESPONSE {
                     // 业务策略（如接收开关、磁盘上限）仍能拒绝已人工接受的请求。
                     let accepted = MiShareFileSendRequestResponse::decode(reply.body.as_slice())
@@ -742,6 +715,11 @@ pub(crate) fn serve_mishare_stream(
             };
             let wrapped_resp = wrap_packet_bytes(&resp_payload)?;
             stream.send_control_packet(&wrapped_resp)?;
+            if end_native {
+                // 终态应答发出后，本次接收许可随通道一同撤销。
+                let _ = stream.flush_packets(Duration::from_millis(500));
+                return Ok(());
+            }
             tracing::info!(
                 server_channel_id,
                 is_express_tlv,
@@ -757,19 +735,5 @@ pub(crate) fn serve_mishare_stream(
             "serve_socket_channel ignored unhandled MiShare packet"
         );
         continue;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::inbound_stream_complete;
-
-    #[test]
-    fn interrupted_stream_is_not_complete() {
-        assert!(inbound_stream_complete(4096, 4096));
-        assert!(inbound_stream_complete(4096, 5000));
-        assert!(inbound_stream_complete(0, 0));
-        assert!(!inbound_stream_complete(4096, 1024));
-        assert!(!inbound_stream_complete(701_939_162, 25_165_824));
     }
 }

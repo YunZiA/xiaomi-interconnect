@@ -4,6 +4,7 @@ use super::{
     AccountState, AppClient, AppError, AppResult,
 };
 use crate::ipc::protocol::{RpcRequest, RpcResponse};
+use crate::host::logging::{Operation, Trace};
 use crate::services::micloud::{self, XiaomiLoginCredential};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -260,11 +261,12 @@ impl QrLoginSessionInner {
             .take()
             .ok_or_else(|| AppError::Internal("qr_session_missing".into()))?;
         let device_id = self.device_id.clone();
-        Ok(crate::host::async_rt::spawn(async move {
+        let trace = Trace::background(Operation::Login);
+        Ok(crate::host::async_rt::spawn(trace.scope(async move {
             micloud::poll_qr_until_done(&qr_session, &device_id, cancel_rx)
                 .await
                 .map_err(AppError::from)
-        }))
+        })))
     }
 }
 
@@ -335,7 +337,8 @@ impl QrLoginSession {
 
             let device_id = inner.device_id.clone();
             let inner_for_task = Arc::clone(&inner);
-            let join = crate::host::async_rt::spawn(async move {
+            let trace = Trace::background(Operation::Login);
+            let join = crate::host::async_rt::spawn(trace.scope(async move {
                 let session = micloud::create_qr_session(&device_id)
                     .await
                     .map_err(AppError::from)?;
@@ -350,7 +353,7 @@ impl QrLoginSession {
                     return Err(AppError::Internal("qr_login_session".into()));
                 }
                 Ok(challenge)
-            });
+            }));
 
             let challenge = inner.await_cancellable(join).await?;
             inner.ensure_active()?;

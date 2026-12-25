@@ -282,8 +282,10 @@ ${ICON_NAME_PLIST}    <key>CFBundlePackageType</key>
     </array>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>小米互联需要使用蓝牙进行附近小米设备的发现、低功耗唤醒与安全配对握手。</string>
+    <key>NSLocationUsageDescription</key>
+    <string>允许小米互联识别手机的临时 Wi-Fi 网络，用于直连投屏和互传。应用不会读取你的位置坐标。</string>
     <key>NSLocationWhenInUseUsageDescription</key>
-    <string>小米互联需要位置权限以获取当前 Wi-Fi 网络状态，辅助局域网设备发现与直连传输。</string>
+    <string>允许小米互联识别手机的临时 Wi-Fi 网络，用于直连投屏和互传。应用不会读取你的位置坐标。</string>
 </dict>
 </plist>
 PLIST_EOF

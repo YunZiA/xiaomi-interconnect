@@ -166,7 +166,7 @@ impl KvStore {
 
 /// `DistDatabaseService`：增量 KV 同步服务端点。
 pub struct KvSyncService {
-    local_device_id: String,
+    local_device_id: std::sync::RwLock<String>,
     store: Arc<Mutex<KvStore>>,
     listener: Mutex<Option<Arc<dyn KvChangeListener>>>,
     session_ids: Mutex<HashSet<i64>>,
@@ -179,7 +179,7 @@ pub struct KvSyncService {
 impl KvSyncService {
     pub fn new(local_device_id: impl Into<String>) -> Self {
         Self {
-            local_device_id: local_device_id.into(),
+            local_device_id: std::sync::RwLock::new(local_device_id.into()),
             store: Arc::new(Mutex::new(KvStore::new())),
             listener: Mutex::new(None),
             session_ids: Mutex::new(HashSet::new()),
@@ -190,8 +190,16 @@ impl KvSyncService {
     }
 
     /// 本地写入归属的设备 ID（对应 `DeviceInfo.deviceId`）。
-    pub fn local_device_id(&self) -> &str {
-        &self.local_device_id
+    pub fn local_device_id(&self) -> String {
+        self.local_device_id.read().unwrap().clone()
+    }
+
+    /// 旧代次结束后同时撤销条目、水位和未确认的请求，避免向新账号推送历史内容。
+    pub(crate) fn replace_local_id(&self, id: &str) {
+        self.session_ids.lock().unwrap().clear();
+        self.outbound.lock().unwrap().clear();
+        *self.store.lock().unwrap() = KvStore::new();
+        *self.local_device_id.write().unwrap() = id.to_owned();
     }
 
     pub fn store(&self) -> Arc<Mutex<KvStore>> {
@@ -233,7 +241,7 @@ impl KvSyncService {
         self.store
             .lock()
             .unwrap()
-            .put(service_id, &self.local_device_id, key, value.clone(), version);
+            .put(service_id, &self.local_device_id(), key, value.clone(), version);
         if remote_device.trim().is_empty() { return; }
         self.push_entries(service_id, remote_device, vec![KvData {
             key: key.to_string(),
@@ -246,17 +254,18 @@ impl KvSyncService {
     /// 为已构造的 KV 条目入队 `PUSH_REQUEST`。
     fn push_entries(&self, service_id: &str, remote_device: &str, entries: Vec<KvData>) {
         let session_id = self.next_session_id();
+        let local = self.local_device_id();
         let (remote_max, seq, reset) = {
             let store = self.store.lock().unwrap();
             (
                 store.max_version(service_id, remote_device),
                 store.seq_num(remote_device),
-                store.reset_count(service_id, &self.local_device_id),
+                store.reset_count(service_id, &local),
             )
         };
         let sync = SyncData {
             service_id: service_id.to_string(),
-            device_id: self.local_device_id.clone(),
+            device_id: local,
             max_version: entries
                 .iter()
                 .map(|e| e.write_version)
@@ -287,7 +296,7 @@ impl KvSyncService {
         };
         let sync = SyncData {
             service_id: service_id.to_string(),
-            device_id: self.local_device_id.clone(),
+            device_id: self.local_device_id(),
             max_version,
             seq_num: seq,
             flag: data_flag::DEFAULT,
@@ -303,30 +312,31 @@ impl KvSyncService {
     }
 
     fn handle_pull_request(&self, peer_id: &str, session_id: i64, list: &[SyncData]) {
+        let local = self.local_device_id();
         // 构造 PULL_RESPONSE，返回比对端 max_version 更新的条目。
         let mut response_rows = Vec::new();
         let mut store = self.store.lock().unwrap();
         for req in list {
-            let local_max = store.max_version(&req.service_id, &self.local_device_id);
+            let local_max = store.max_version(&req.service_id, &local);
             let data = if req.max_version > local_max {
                 // 对端水位线超前于本端：触发重置计数递增并全量下发。
-                store.bump_reset_count(&req.service_id, &self.local_device_id);
-                store.all_entries(&req.service_id, &self.local_device_id)
+                store.bump_reset_count(&req.service_id, &local);
+                store.all_entries(&req.service_id, &local)
             } else {
                 store.entries_over_version(
                     &req.service_id,
-                    &self.local_device_id,
+                    &local,
                     req.max_version,
                 )
             };
             response_rows.push(SyncData {
                 service_id: req.service_id.clone(),
-                device_id: self.local_device_id.clone(),
+                device_id: local.clone(),
                 max_version: local_max,
-                seq_num: store.seq_num(&self.local_device_id),
+                seq_num: store.seq_num(&local),
                 flag: data_flag::DEFAULT,
                 kv_data: data,
-                reset_count: store.reset_count(&req.service_id, &self.local_device_id),
+                reset_count: store.reset_count(&req.service_id, &local),
                 remote_device_id: peer_id.to_string(),
                 remote_max_version: req.max_version,
             });
@@ -410,28 +420,29 @@ impl KvSyncService {
     }
 
     fn handle_pull_by_keys_request(&self, peer_id: &str, session_id: i64, list: &[SyncData]) {
+        let local = self.local_device_id();
         // 对应 `SyncDataController`：按请求键过滤本地条目，并以 `PULL_RESPONSE (2)` 返回。
         let mut response_rows = Vec::new();
         let Ok(store) = crate::host::lock_policy::lock_required(&self.store, "键值同步存储") else {
             return;
         };
         for req in list {
-            let local_max = store.max_version(&req.service_id, &self.local_device_id);
+            let local_max = store.max_version(&req.service_id, &local);
             let wanted: HashSet<&str> =
                 req.kv_data.iter().map(|k| k.key.as_str()).collect();
             let data = store
-                .all_entries(&req.service_id, &self.local_device_id)
+                .all_entries(&req.service_id, &local)
                 .into_iter()
                 .filter(|e| wanted.contains(e.key.as_str()))
                 .collect();
             response_rows.push(SyncData {
                 service_id: req.service_id.clone(),
-                device_id: self.local_device_id.clone(),
+                device_id: local.clone(),
                 max_version: local_max,
-                seq_num: store.seq_num(&self.local_device_id),
+                seq_num: store.seq_num(&local),
                 flag: data_flag::DEFAULT,
                 kv_data: data,
-                reset_count: store.reset_count(&req.service_id, &self.local_device_id),
+                reset_count: store.reset_count(&req.service_id, &local),
                 remote_device_id: peer_id.to_string(),
                 remote_max_version: req.max_version,
             });

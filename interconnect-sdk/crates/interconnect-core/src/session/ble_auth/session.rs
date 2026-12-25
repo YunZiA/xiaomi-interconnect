@@ -356,7 +356,7 @@ fn build_physical_response(identity: &DeviceIdentity, local_info: &TrustedDevice
             has_temp_device_id: true,
             temp_device_id: uid_hash,
             // 现有 BLE 物理同步使用 PC 兼容类型，而证书设备类型由真正的认证决定。
-            device_type: 4,
+            device_type: identity.device_type,
             device_name: local_info.device_name.clone(),
             wifi_capabilities: Some(WifiCapabilites { value: p2p.wifi_capabilities(Some(false)) }),
             ..Default::default()

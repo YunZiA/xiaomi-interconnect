@@ -3,10 +3,7 @@
 use crate::gpui_app::components::tokens::{FONT_BODY_LG, FONT_CAPTION};
 use std::path::PathBuf;
 
-use gpui::{
-    div, px, Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled,
-};
+use gpui::{div, prelude::*, px, Context};
 
 use super::{layout::card, ControlCenterModal};
 use crate::application_api::SystemApi;
@@ -16,21 +13,6 @@ use crate::gpui_app::components::{
 use crate::gpui_app::theme::ThemePalette;
 
 impl ControlCenterModal {
-    fn toggle_spoof_as_pad(&mut self, cx: &mut Context<Self>) {
-        let next = !self.snapshot(cx).spoof_as_pad;
-        self.update_setting(
-            |snapshot| snapshot.spoof_as_pad = next,
-            move |client| async move { client.settings().set_spoof_as_pad(next).await },
-            Some(if next {
-                "已切换为平板标识，正在同步至手机"
-            } else {
-                "已切换为电脑标识，正在同步至手机"
-            }),
-            "保存设备标识失败",
-            cx,
-        );
-    }
-
     pub(super) fn render_control_tab_interconnect(
         &self,
         palette: ThemePalette,
@@ -155,18 +137,10 @@ impl ControlCenterModal {
                     .child(ui_section_label("设备与接收", palette))
                     .child(
                         card(palette)
-                            .child(ui_switch_row_enabled(
-                                "ctrl-interconnect-spoof-pad-switch",
-                                "对外显示为平板",
-                                Some("开启后支持手机通知直推"),
-                                self.snapshot(cx).spoof_as_pad,
-                                flow_enabled,
-                                false,
-                                palette,
-                                cx.listener(|this, _, _, cx| {
-                                    this.toggle_spoof_as_pad(cx);
-                                }),
-                            ))
+                            .child(self.device_mode_row(palette, cx))
+                            .when(self.can_show_join_code(cx), |card| {
+                                card.child(self.join_code_row(palette, cx))
+                            })
                             .child(
                                 div()
                                     .w_full()
@@ -240,5 +214,6 @@ impl ControlCenterModal {
                             ),
                     ),
             )
+            .child(self.network_preferences(palette, cx))
     }
 }

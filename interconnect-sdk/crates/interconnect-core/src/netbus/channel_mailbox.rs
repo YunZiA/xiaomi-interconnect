@@ -39,11 +39,20 @@ impl Default for ChannelMailbox {
     }
 }
 
+/// RPC 可复用双向邮箱。流式处理器独占读写，入站流仍在等待请求时，反向拉取必须能独立开通。
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum RouteSlot {
+    Send,
+    InboundStream,
+}
+
+pub(super) type RouteKey = (String, String, RouteSlot);
+
 /// 只用于关联租约事件；不会延长邮箱数据生命周期。
 #[derive(Clone)]
 pub struct ChannelLeaseId(
     Weak<ChannelMailbox>,
-    Weak<Mutex<HashMap<(String, String), Mailbox>>>,
+    Weak<Mutex<HashMap<RouteKey, Mailbox>>>,
     ChannelLeaseKey,
 );
 
@@ -62,7 +71,7 @@ impl std::fmt::Debug for ChannelLeaseId {
 impl ChannelLeaseId {
     pub(super) fn new(
         mailbox: &Mailbox,
-        routes: &Arc<Mutex<HashMap<(String, String), Mailbox>>>,
+        routes: &Arc<Mutex<HashMap<RouteKey, Mailbox>>>,
     ) -> Self {
         Self(Arc::downgrade(mailbox), Arc::downgrade(routes), mailbox.key)
     }

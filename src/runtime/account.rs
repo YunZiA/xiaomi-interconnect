@@ -10,6 +10,7 @@ use crate::continuity::sdk::{host_adapter::HostAdapter, identity_provider::Ident
 use crate::runtime::sync_state::XIAOMI_ACCOUNT_SID;
 use anyhow::Context;
 use crate::host::lock_policy::lock_required;
+use crate::host::device_profile::DeviceMode;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -34,6 +35,10 @@ pub(super) struct AccountState {
 }
 
 impl AccountState {
+    pub(super) fn online_enrolment_enabled(&self) -> bool {
+        !self.skip_identity_bootstrap
+    }
+
     pub(super) fn new(
         config: &crate::host::config::AppConfig,
         db: Arc<crate::host::storage::Database>,
@@ -80,6 +85,24 @@ pub(super) fn credentials_match(left: &ServiceToken, right: &ServiceToken) -> bo
 }
 
 impl Runtime {
+    /// 账号级云服务共用凭据和缓存写入门禁，身份切换不重建小米账号。
+    pub(crate) fn cloud_client_for_generation(
+        self: &Arc<Self>, uid: &str, generation: u64,
+    ) -> Option<crate::services::micloud::MiCloudAccountClient> {
+        let credential = self.current_credential()?;
+        if self.is_closed() || credential.user_id != uid || self.account_session_generation() != generation {
+            return None;
+        }
+        let pass_token = credential.pass_token.filter(|token| !token.trim().is_empty())?;
+        let owner = Arc::downgrade(self);
+        let uid = uid.to_owned();
+        Some(crate::services::micloud::MiCloudAccountClient::new(
+            credential.user_id, pass_token, credential.c_user_id, self.config.data_dir.clone(),
+        ).with_cache_gate(Arc::new(move |write| {
+            owner.upgrade().is_some_and(|rt| rt.with_account_cache_write_for_generation(&uid, generation, write))
+        })))
+    }
+
     pub(crate) fn persist_refreshed_credential(
         self: &Arc<Self>,
         token: ServiceToken,
@@ -145,7 +168,9 @@ impl Runtime {
         let previous_user = lock_required(&app.account.credential, "账号授权凭据")?
             .as_ref()
             .map(|c| c.user_id.clone());
-        let cache_owner = app.account_cache_owner();
+        let cache_owner = crate::continuity::discovery::endpoint_cache::account_cache_owner(
+            &super::device_profile::identity_root(&self.config.data_dir, self.device_mode(), &token.user_id),
+        );
         if previous_user.as_deref() != Some(token.user_id.as_str()) {
             // 无论是首次登录（None -> Some）还是切换账号（Some(old) -> Some(new)），
             // 均递增会话代次，确保并发在途登录请求在提交事务中被原子拒绝。
@@ -155,12 +180,18 @@ impl Runtime {
         }
         if let Some(uid) = previous_user.as_ref().filter(|uid| *uid != &token.user_id) {
             crate::services::notify_trans::mipush_cloud::deactivate_account_session(&app.plugin_host.notify_trans.cloud);
-            self.stop_unified_service();
+            // 换号撤销旧会话，但保留服务启动意图；用户并发关闭服务仍可清除此标志。
+            {
+                let _lifecycle = lock_required(&self.transport.lifecycle, "互联服务生命周期")?;
+                self.stop_for_identity_change(true);
+            }
             self.clear_account_session(uid);
         } else if previous_user.is_none() && cache_owner.as_deref() != Some(token.user_id.as_str())
         {
             // 旧版本没有所有者标记时也不能把跨设备会话缓存直接交给新登录账号。
-            self.clear_account_session(cache_owner.as_deref().unwrap_or(""));
+            if self.device_mode() != DeviceMode::MacBook {
+                self.clear_account_session(cache_owner.as_deref().unwrap_or(""));
+            }
         }
 
         // 若切换为真正不同的账号凭据，旧账号名下的全部路由均随之失效；
@@ -176,6 +207,20 @@ impl Runtime {
         if let Err(error) = app.write_account_cache_owner(&token.user_id) {
             tracing::warn!(%error, "未能记录账号缓存所有者，下次登录将重新建立缓存");
         }
+        app.transport.client.mark_account_ready();
+        self.schedule_identity_bootstrap()?;
+        if self.device_mode() != DeviceMode::MacBook || self.sdk_host.identity_enrolled() {
+            self.activate_notification_session(&token.user_id);
+        }
+        if let Err(error) = self.ensure_realtime_service() {
+            tracing::warn!(error = %format!("{error:#}"), "身份引导期间 SDK 发现服务启动失败");
+        }
+        self.account_changed();
+        Ok(())
+    }
+
+    pub(super) fn activate_notification_session(&self, user_id: &str) {
+        let app = self;
         let credential_ref = Arc::downgrade(&app.account.credential);
         let credential_provider: crate::services::notify_trans::mipush_cloud::CloudCredentialProvider =
             Arc::new(move || {
@@ -197,21 +242,31 @@ impl Runtime {
             });
         crate::services::notify_trans::mipush_cloud::activate_account_session(
             &app.plugin_host.notify_trans.cloud,
-            &app.config.data_dir,
-            &token.user_id,
+            &app.identity_data_dir(),
+            user_id,
             &app.plugin_host.notify_trans,
             credential_provider,
         );
-        app.transport.client.mark_account_ready();
-        self.schedule_identity_bootstrap()?;
-        if let Err(error) = self.ensure_realtime_service() {
-            tracing::warn!(error = %format!("{error:#}"), "身份引导期间 SDK 发现服务启动失败");
-        }
-        self.account_changed();
-        Ok(())
     }
 
     pub(crate) fn schedule_identity_bootstrap(self: &Arc<Self>) -> anyhow::Result<()> {
+        // 独立身份仅允许恢复本地签发材料。缺证书时保留账号登录，禁止自动调用在线签发或电脑迁移。
+        if self.device_mode() == DeviceMode::MacBook {
+            let account = self.sdk_host.snapshot().account.context("当前没有账号授权上下文")?;
+            match self.existing_profile(DeviceMode::MacBook, &account.user_id) {
+                Ok(profile) => {
+                    self.bind_profile(&profile)?;
+                    *lock_required(&self.account.same_account_hash, "账号发现状态")? = Some(account.account_hash);
+                    self.transport.client.mark_identity_ready();
+                }
+                Err(error) => {
+                    self.replace_plugin_identity();
+                    self.transport.client.mark_identity_failed(error.to_string());
+                    self.set_last_error(error.to_string());
+                }
+            }
+            return Ok(());
+        }
         if self.account.skip_identity_bootstrap {
             return Ok(());
         }
@@ -224,7 +279,7 @@ impl Runtime {
             .client
             .mark_identity_bootstrapping(BootstrapStage::LoadingLocalIdentity);
 
-        let data_dir = self.config.data_dir.clone();
+        let data_dir = self.identity_data_dir();
         let device_name = snapshot.local_device.device_name;
         let hardware = self.sdk_host.hardware_descriptor();
         let owner = Arc::clone(self);
@@ -296,10 +351,12 @@ impl Runtime {
                         return;
                     }
                 }
-                let short_id = crate::continuity::identity::profile::LinuxDeviceProfile::load_or_create(
-                    &crate::continuity::identity::bootstrap::BootstrapPaths::for_data_dir(&self.config.data_dir).profile,
-                    &crate::continuity::identity::profile::HardwareDescriptor::from(crate::host::device_descriptor::hardware_identity_strings()),
+                let short_id = crate::continuity::identity::profile::LinuxDeviceProfile::load(
+                    &crate::continuity::identity::bootstrap::BootstrapPaths::for_data_dir(&self.identity_data_dir()).profile,
                 ).ok().and_then(|profile| crate::continuity::netbus::peer::ShortDeviceId::from_hex(&profile.device_id_short_hex()));
+                if let Some(id) = short_id {
+                    self.plugin_host.remote_file.set_local_device_id(id.to_string());
+                }
                 if let Err(error) = app.sdk_host.identity_ready(short_id) {
                     self.engine.request_stop();
                     self.set_last_error(error.to_string());
@@ -349,6 +406,7 @@ impl Runtime {
                 *app.last_error.lock().unwrap() = Some(reason);
             }
         }
+        self.changes.notify(crate::application_events::Domain::Settings);
         self.service_changed();
     }
 
@@ -458,18 +516,20 @@ impl Runtime {
     }
 
     fn account_cache_owner(&self) -> Option<String> {
-        crate::continuity::discovery::endpoint_cache::account_cache_owner(&self.config.data_dir)
+        crate::continuity::discovery::endpoint_cache::account_cache_owner(&self.identity_data_dir())
     }
 
-    fn write_account_cache_owner(&self, user_id: &str) -> anyhow::Result<()> {
+    pub(super) fn write_account_cache_owner(&self, user_id: &str) -> anyhow::Result<()> {
         crate::continuity::discovery::endpoint_cache::set_account_cache_owner(
-            &self.config.data_dir,
+            &self.identity_data_dir(),
             user_id,
         )
     }
 
     fn clear_account_session(&self, user_id: &str) {
-        crate::services::notify_trans::mipush_cloud::clear_account_session(&self.plugin_host.notify_trans.cloud, &self.config.data_dir);
+        self.replace_plugin_identity();
+        let root = super::device_profile::identity_root(&self.config.data_dir, self.device_mode(), user_id);
+        crate::services::notify_trans::mipush_cloud::clear_account_session(&self.plugin_host.notify_trans.cloud, &root);
         self.plugin_host.notify_trans.clear_account_peers();
         self.transport.ble_learned_d2d.lock().unwrap().clear();
         self.plugin_host.remote_file.clear_account_state();
@@ -477,9 +537,7 @@ impl Runtime {
             crate::services::micloud::clear_cached_cloud_tokens(&self.config.data_dir, user_id);
             crate::services::micloud::clear_cached_cloud_snapshot(&self.config.data_dir, user_id);
         }
-        crate::continuity::discovery::endpoint_cache::clear_account_endpoints(
-            &self.config.data_dir,
-        );
+        crate::continuity::discovery::endpoint_cache::clear_account_endpoints(&root);
     }
 
     /// 退出登录: 清除内存与数据库中的小米账号凭证。

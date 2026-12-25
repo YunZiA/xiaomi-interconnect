@@ -239,7 +239,7 @@ impl XiaomiBleAdvertisement {
                             idx += 1;
                         }
                     } else if len_code == 14 {
-                        if idx < payload.len() {
+                        if idx + 3 <= payload.len() {
                             parsed.device_type = Some(payload[idx]);
                         }
                         idx = (idx + 3).min(payload.len());
@@ -475,6 +475,20 @@ mod device_type_tests {
     }
 
     #[test]
+    fn manufacturer_device_type_round_trip_preserves_following_fields() {
+        for kind in [1, 2, 4, 12, 13, 14, 15, 16, 17, 21, 255] {
+            let bytes = XiaomiAdvPayloadBuilder::new(kind, [1, 2, 3, 4])
+                .with_uid_hash([5, 6]).with_device_name("示例").build();
+            let parsed = XiaomiBleAdvertisement::parse(Address::default(), None, &bytes).unwrap();
+            assert_eq!(parsed.device_type, Some(kind));
+            assert_eq!(parsed.uid_hash, Some([5, 6]));
+            if matches!(kind, 13 | 14) {
+                assert!(bytes.windows(4).any(|part| part == [0xe5, kind, 0, 0]));
+            }
+        }
+    }
+
+    #[test]
     fn legacy_preserves_explicit_and_missing_device_type() {
         let bytes = XiaomiAdvPayloadBuilder::new(2, [1, 2, 3, 4]).build();
         assert_eq!(XiaomiBleAdvertisement::parse(Address::default(), None, &bytes).unwrap().device_type, Some(2));
@@ -650,7 +664,7 @@ impl XiaomiAdvPayloadBuilder {
     /// - Tag 1 (Apps):    `[0x11]`
     /// - Tag 2 (Flags):   `[0x22]`
     /// - Tag 4 (IdHash):  `[0x44][4 字节 id_hash]`
-    /// - Tag 5 (DevType): `[device_type << 4 | 0x05]` 或 `[0xD5, device_type - 16]`
+    /// - Tag 5 (DevType)：短值、D5 偏移编码或 E5 三字节扩展编码。
     /// - Tag 9 (UidHash): `[0x29][2 字节 uid_hash]` （存在时）
     /// - Tag 7 (AppsData):`[len << 4 | 0x07][载荷字节]` 或 `[0x07, len][载荷字节]` （非空时）
     /// - Tag 3 (Name):    `[len << 4 | 0x03][name_utf8]` （存在且空间足够时）
@@ -672,11 +686,11 @@ impl XiaomiAdvPayloadBuilder {
         tlv_body.extend_from_slice(&self.id_hash);
 
         // 标签 5：设备类型。
-        if self.device_type < 16 && self.device_type != 13 && self.device_type != 14 {
-            tlv_body.push(((self.device_type << 4) & 0xF0) | 0x05);
-        } else {
-            tlv_body.push(0xD5);
-            tlv_body.push(self.device_type.saturating_sub(16));
+        // D、E 在解析器中是扩展标记，13/14 无法用 D5 的 16 偏移表示。
+        match self.device_type {
+            13 | 14 => tlv_body.extend_from_slice(&[0xe5, self.device_type, 0, 0]),
+            16.. => tlv_body.extend_from_slice(&[0xd5, self.device_type - 16]),
+            kind => tlv_body.push((kind << 4) | 0x05),
         }
 
         // 标签 9：账号 UID 哈希（2 字节）。

@@ -8,6 +8,7 @@
 
 use crate::runtime::sync_lock::MutexExt;
 use crate::runtime::Runtime;
+use crate::host::logging::{Operation, Reason, Stage, Timer, Trace};
 use crate::services::clipboard::topic_payload::INLINE_TEXT_LIMIT_BYTES;
 use interconnect_core::driver_api::BleEndpoint;
 use interconnect_core::sdk::{
@@ -29,6 +30,8 @@ const POST_SUBMIT_DRAIN: Duration = Duration::from_millis(600);
 const POLL_STEP: Duration = Duration::from_millis(50);
 
 struct PendingBlePush {
+    /// 复用同一连接时，后续剪贴板仍按各自的发布操作追踪。
+    trace: Trace,
     topic: TopicEnvelope,
     text_len: usize,
 }
@@ -176,8 +179,10 @@ impl Runtime {
         };
 
         let text_len = text.len();
+        let trace = Trace::background(Operation::Clipboard);
         for (id_upper, endpoint, expected) in candidates {
             let job = PendingBlePush {
+                trace,
                 topic: topic.clone(),
                 text_len,
             };
@@ -187,7 +192,7 @@ impl Runtime {
                 .enqueue_or_start(&id_upper, job)
             {
                 let runtime = Arc::clone(self);
-                crate::host::async_rt::spawn(async move {
+                crate::host::async_rt::spawn(trace.scope(async move {
                     push_clipboard_over_ephemeral_ble(
                         runtime,
                         endpoint,
@@ -196,7 +201,7 @@ impl Runtime {
                         initial_job,
                     )
                     .await;
-                });
+                }));
             }
         }
         true
@@ -210,9 +215,11 @@ async fn push_clipboard_over_ephemeral_ble(
     mut inflight_guard: InflightGuard,
     initial_job: PendingBlePush,
 ) {
+    let connect_timer = Timer::start(Stage::Connect);
     let task = match runtime.engine.connect_ble_endpoint(endpoint, expected) {
         Ok(task) => task,
         Err(error) => {
+            connect_timer.finish(Some(Reason::from_code(error.code().as_str()).unwrap_or(Reason::Unavailable)));
             tracing::info!(
                 code = error.code().as_str(),
                 %error,
@@ -229,6 +236,9 @@ async fn push_clipboard_over_ephemeral_ble(
             break snap.peer;
         }
         if snap.state.is_terminal() || Instant::now() >= connect_deadline {
+            let reason = snap.failure.as_ref().and_then(|f| Reason::from_code(f.code.as_str()))
+                .unwrap_or(if snap.state.is_terminal() { Reason::Unavailable } else { Reason::Timeout });
+            connect_timer.finish(Some(reason));
             tracing::info!(
                 state = ?snap.state,
                 failure = ?snap.failure.as_ref().map(|f| f.code.as_str()),
@@ -241,11 +251,13 @@ async fn push_clipboard_over_ephemeral_ble(
     };
 
     let Some(peer) = peer else {
+        connect_timer.finish(Some(Reason::Authentication));
         tracing::info!("BLE 按需剪贴板推送缺少已认证对端身份");
         let _ = task.close();
         return;
     };
 
+    connect_timer.finish(None);
     // 等待对端回复 TrustedDeviceInfoFrame，确保 destination_alias 已更新为手机期望的目标 ID。
     let metadata_deadline = Instant::now() + METADATA_WAIT_TIMEOUT;
     let mut metadata_ready = false;
@@ -272,20 +284,24 @@ async fn push_clipboard_over_ephemeral_ble(
         if task.snapshot().state.is_terminal() {
             break;
         }
-        let receipt = match runtime.engine.publish_topic_tracked(
+        let timer = job.trace.run(|| Timer::start(Stage::Ble));
+        let receipt = match job.trace.run(|| runtime.engine.publish_topic_tracked(
             peer.short_id,
             job.topic.key,
             job.topic.base_data,
             job.topic.extend_data,
-        ) {
+        )) {
             Ok(receipt) => receipt,
             Err(error) => {
-                tracing::info!(
+                job.trace.run(|| {
+                    timer.finish(Some(Reason::from_code(error.code().as_str()).unwrap_or(Reason::Unavailable)));
+                    tracing::info!(
                     code = error.code().as_str(),
                     %error,
                     metadata_ready,
                     "BLE 按需剪贴板推送入队失败"
-                );
+                    );
+                });
                 break;
             }
         };
@@ -302,12 +318,15 @@ async fn push_clipboard_over_ephemeral_ble(
             tokio::time::sleep(POLL_STEP).await;
         };
 
-        tracing::info!(
-            delivery_state = ?final_state,
-            metadata_ready,
-            text_len = job.text_len,
-            "BLE 按需剪贴板文本推送完成"
-        );
+        job.trace.run(|| {
+            timer.finish((final_state != DeliveryState::Submitted).then_some(Reason::Unconfirmed));
+            tracing::info!(
+                delivery_state = ?final_state,
+                metadata_ready,
+                text_len = job.text_len,
+                "BLE 按需剪贴板文本推送结束"
+            );
+        });
         if final_state != DeliveryState::Submitted {
             break;
         }
@@ -328,6 +347,7 @@ mod tests {
 
     fn fixture_job(text_len: usize) -> PendingBlePush {
         PendingBlePush {
+            trace: Trace::background(Operation::Clipboard),
             topic: TopicEnvelope {
                 key: TopicKey::Static(2),
                 sequence: 1,

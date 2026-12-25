@@ -11,6 +11,7 @@ mod inbound_tcp;
 mod outbound_express;
 mod outbound_kcp;
 mod outbound_native;
+mod outbound_negotiated;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -177,6 +178,8 @@ pub struct FileTransferEngine {
     pub(super) pc_thumbnails: std::sync::Mutex<HashMap<String, Vec<u8>>>,
     /// 是否允许接收外部 MiShare 入站连接（受跨设备流转总开关控制）。
     inbound_enabled: std::sync::atomic::AtomicBool,
+    /// 允许旧版 Express 兼容入口。关闭时仍可在已认证的 WLAN 通道内协商一次性数据连接。
+    pub(super) express_enabled: std::sync::atomic::AtomicBool,
 }
 
 impl FileTransferEngine {
@@ -262,7 +265,13 @@ impl FileTransferEngine {
             pc_tasks: std::sync::Mutex::new(super::pc_http::PcTaskRegistry::new()),
             pc_thumbnails: std::sync::Mutex::new(HashMap::new()),
             inbound_enabled: std::sync::atomic::AtomicBool::new(true),
+            express_enabled: std::sync::atomic::AtomicBool::new(true),
         }
+    }
+
+    /// 只控制兼容入口，保留认证后的 KCP 文件流。
+    pub(crate) fn set_express_enabled(&self, enabled: bool) {
+        self.express_enabled.store(enabled, std::sync::atomic::Ordering::Release);
     }
 
     /// 设置是否允许接收 MiShare 入站文件传输。
@@ -835,27 +844,27 @@ impl FileTransferEngine {
 
 /// 若目标路径已存在，则在文件名后追加递增序号生成唯一路径。
 pub fn unique_destination_path(target: &Path) -> PathBuf {
-    if !target.exists() {
-        return target.to_path_buf();
-    }
+    destination_candidates(target)
+        .find(|path| !path.exists())
+        .unwrap_or_else(|| target.to_path_buf())
+}
+
+/// 这里只负责命名。并发收件须在实际保存时检查是否重名，不能依赖预先查询的存在状态。
+pub(super) fn destination_candidates(target: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let stem = target
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("file");
     let ext = target.extension().and_then(|e| e.to_str()).unwrap_or("");
-    for idx in 1..10000 {
+    std::iter::once(target.to_path_buf()).chain((1..10000).map(move |idx| {
         let candidate_name = if ext.is_empty() {
             format!("{stem} ({idx})")
         } else {
             format!("{stem} ({idx}).{ext}")
         };
-        let candidate = parent.join(candidate_name);
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    target.to_path_buf()
+        parent.join(candidate_name)
+    }))
 }
 
 pub(super) fn infer_mime_type(path: &Path) -> &'static str {

@@ -15,6 +15,7 @@ struct OperationState {
 }
 
 pub(super) struct CastOperation {
+    pub(super) trace: crate::host::logging::Trace,
     observer: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(super) screen: std::sync::OnceLock<MirrorScreenKey>,
     pub(super) aspect_ratio: Mutex<Option<f32>>,
@@ -29,6 +30,7 @@ pub(super) struct CastOperation {
 impl CastOperation {
     pub(super) fn new(parent: &StopToken, observer: Option<Arc<dyn Fn() + Send + Sync>>) -> Arc<Self> {
         Arc::new(Self {
+            trace: crate::host::logging::Trace::background(crate::host::logging::Operation::Cast),
             observer,
             screen: Default::default(),
             aspect_ratio: Mutex::new(None),

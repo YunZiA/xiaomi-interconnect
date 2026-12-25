@@ -1,9 +1,10 @@
 //! 投屏数据通道的业务控制、心跳及生命周期。不参与物理会话认证或端口协商。
 
 use super::{protocol::MirrorCastChannelService, session::CastSession};
+use crate::host::device_profile::DeviceMode;
 use interconnect_core::sdk::{
     ChannelContext, ChannelDirection, ChannelProfile, CloseReason, MediumPolicy, RpcChannelHandler,
-    RpcWorkerPoll, ServiceRegistry, ServiceSpec, TrustPolicy,
+    RpcWorkerPoll, ServiceRegistry, ServiceSpec, TrustPolicy, WlanChannelProfile,
 };
 use std::{
     sync::Arc,
@@ -159,7 +160,7 @@ impl RpcChannelHandler for NativeMirrorChannel {
         let mut replies =
             match self
                 .service
-                .handle_authenticated_channel_payload(&peer, payload, &ctx.sender)
+                .handle_cast_rpc(ctx, payload)
             {
                 Ok(replies) => replies,
                 Err(error) => {
@@ -228,8 +229,44 @@ pub(crate) fn register_native(
     )
 }
 
+/// 按当前设备身份登记投屏的 WLAN 线路参数。
+///
+/// 小米电脑（类型 4）会先收到手机按 `WIFI_P2P` 发起的同网试探，必须在已认证的
+/// WLAN 会话中用 `52020` 明确要求手机重新申请 WLAN。MacBook（类型 14）始终保留
+/// WLAN 线路，不登记同网 P2P 回落或升级能力。
+pub(crate) fn configure_wlan_profile(
+    registry: &ServiceRegistry,
+    mode: DeviceMode,
+) -> anyhow::Result<()> {
+    let mut profile = WlanChannelProfile {
+        allowed_wire_trust_levels: vec![0x10, 0x30],
+        default_wire_trust: 0x30,
+        compatible_socket_response: true,
+        allow_unwrapped_rpc: true,
+        ..Default::default()
+    };
+    match mode {
+        DeviceMode::XiaomiPc => {
+            profile.accept_p2p_upgrade_fallback = true;
+            profile.allow_p2p_upgrade = true;
+            profile.lan_fallback_wire_service = Some(
+                super::protocol::MIRROR_CAST_FULL_SERVICE_NAME.to_owned(),
+            );
+        }
+        DeviceMode::MacBook => {}
+        // 平板沿用电脑证书但不是本轮目标。保留旧的线路兼容声明，实际 P2P 入组仍由宿主能力判定。
+        DeviceMode::XiaomiPad => {
+            profile.accept_p2p_upgrade_fallback = true;
+            profile.allow_p2p_upgrade = true;
+        }
+    }
+    registry.set_wlan_profile(super::protocol::MIRROR_CAST_FULL_SERVICE_NAME, profile)
+}
+
 #[cfg(test)]
 mod tests {
+    mod macbook;
+
     use super::*;
     use crate::services::mirror::protocol::{MirrorCastMessage, ProtoCommand};
     use interconnect_core::sdk::{

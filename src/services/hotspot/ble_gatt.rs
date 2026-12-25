@@ -276,7 +276,7 @@ impl HotspotGattSession {
             identity.as_ref().map(|id| id.did.as_str()),
             fallback_short_id,
         );
-        let channel = ChannelRpcClient::new();
+        let channel = ChannelRpcClient::for_identity(identity.as_ref())?;
         let mut proxy = BleProxyChannel::new(channel.user_security_key());
         let mut trust_idx = 0usize;
         let mut current_trust = BLE_HOTSPOT_TRUST_CANDIDATES[trust_idx];
@@ -325,6 +325,7 @@ impl HotspotGattSession {
             false,
             p2p.wifi_capabilities(Some(false)),
         )
+        .with_identity(identity.as_ref())
         .sync_packet()?;
         self.write_payload(&phys_packet).await?;
 

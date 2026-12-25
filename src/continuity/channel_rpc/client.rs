@@ -3,7 +3,10 @@
 use super::*;
 
 #[derive(Debug, Clone, Default)]
-pub struct ChannelRpcClient(interconnect_core::sdk::protocol::channel_rpc::ChannelRpcClient);
+pub struct ChannelRpcClient(
+    interconnect_core::sdk::protocol::channel_rpc::ChannelRpcClient,
+    Option<u16>,
+);
 
 impl std::ops::Deref for ChannelRpcClient {
     type Target = interconnect_core::sdk::protocol::channel_rpc::ChannelRpcClient;
@@ -77,7 +80,15 @@ pub fn persist_received_clipboard_file(
 
 impl ChannelRpcClient {
     pub fn new() -> Self {
-        Self(Default::default())
+        Self::default()
+    }
+
+    /// 只绑定设备类型，业务平台与代理类型仍由各通道约定。
+    pub(crate) fn for_identity(
+        identity: Option<&crate::continuity::identity::cert_enrol::DeviceIdentity>,
+    ) -> anyhow::Result<Self> {
+        let kind = identity.map(|value| u16::try_from(value.device_type)).transpose()?;
+        Ok(Self(Default::default(), kind))
     }
 
     /// 普通剪贴板通道沿用历史应用声明。
@@ -89,8 +100,11 @@ impl ChannelRpcClient {
         let app_id = app_id_or_svc.split(':').next().unwrap_or(app_id_or_svc);
         let pc_platform =
             app_id == "com.miui.mishare.connectivity" || app_id_or_svc.contains("DistributedFile");
-        self.0
-            .connection_private_data(app_id, if pc_platform { 2 } else { 1 }, 2)
+        let platform = if pc_platform { 2 } else { 1 };
+        match self.1 {
+            Some(kind) => self.0.connection_private_data_for_device(app_id, platform, 2, kind),
+            None => self.0.connection_private_data(app_id, platform, 2),
+        }
     }
 
     pub fn ble_connection_private_data_for_app(&self, app_id: &str) -> Vec<u8> {

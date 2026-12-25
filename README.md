@@ -1,16 +1,19 @@
 # 小米互联 (Xiaomi Interconnect) — 跨设备剪贴板与隔空互传服务
 
-在 Linux 与 Windows 上原生实现小米澎湃互联（`com.milink.service` / `com.xiaomi.mi_connect_service` / `com.miui.mishare.connectivity`）协议栈。
+在 Linux、Windows 与 macOS 上原生实现小米澎湃互联（`com.milink.service` / `com.xiaomi.mi_connect_service` / `com.miui.mishare.connectivity`）协议栈。
 
-**电脑作为同账号对等设备加入小米互联网络，无需手机安装第三方 App、无需开启 USB 调试（ADB），即可与小米手机/平板实现双向跨端剪贴板同步、小米互传（MiShare）、设备状态感知、响铃查找与手机通知流转。**
+**电脑作为同账号对等设备加入小米互联网络，无需手机安装第三方 App、无需开启 USB 调试（ADB），即可与小米手机/平板实现双向跨端剪贴板同步、小米互传（MiShare）、设备状态感知、响铃查找、手机通知流转与妙享投屏。**
 
-当前发布版本：`v0.1.10`，支持 Linux 与 Windows x64。
+当前发布版本：`v0.1.0`，支持 Linux x64、Windows x64 与 macOS（Apple Silicon `arm64` / Intel `x86_64`）。
+
+> **免责声明**：本项目为社区独立开发的跨平台协议互操作客户端，非小米官方产品，与小米集团无隶属或背书关系。请勿用于任何违反当地法律法规或服务条款的用途。
 
 ---
 
 ## 核心特性
 
 ### 1. 原生 GPUI 桌面客户端 (`xiaomi_interconnect`)
+- **多角色单二进制与零 GPU 常驻后台**：常驻后台守护进程（`--daemon`）不初始化 GPUI 与 GPU 图形上下文，仅维持互联运行时、本地 IPC 与系统托盘；主工作台（`--ui`）、入站接收确认窗（`--mishare-confirm`）与独立投屏窗（`--mirror-window`）按需作为独立子进程拉起，关闭窗口即彻底退出并释放图形内存。macOS 下仅主界面打开期间显示单个 Dock 图标，后台与辅助窗口保持 `Accessory`。
 - **高帧率现代桌面体验**：基于纯 Rust + GPUI 构建，支持跟随系统深浅色主题无缝切换、CSD 客户端无边框圆角阴影与 8 向窗口平滑缩放。
 - **中心对称窗口过渡**：未登录时以 `360×490` 紧凑登录窗居中呈现；登录成功后以窗口中心为原点平滑展开为 `980×680` 主工作台。
 - **安全登录与 2FA 二次验证**：支持凭据记住、密码明暗文切换、输入框自动屏蔽中文输入法/非 ASCII 字符干扰、二次验证直达验证码框、服务端 `data.wt` 冷却倒计时同步与在线一键重发。
@@ -29,8 +32,9 @@
   - **同局域网 Wi-Fi**：优先走 Wi-Fi KCP 高速通道（10~30+ MB/s）或 ExpressChannel TCP；
   - **脱机 / 跨网段**：自动协商 Wi-Fi P2P (Direct) 直连热点高速传输，或回退至 **BLE GATT 蓝牙代理通道**（采用 ATT `WriteOp::Request` 逐包硬件确认流控，两端传输进度 1:1 严格对齐）。
 - **多样化投送交互**：
-  - 支持拖拽文件至设备卡片、点击设备卡片选择文件发送（Linux / Windows）；
+  - 支持拖拽文件至设备卡片、点击设备卡片选择文件发送（Linux / Windows / macOS），macOS 内置 **Finder Sync 访达右键快捷发送扩展**；
   - 发送进度在「小米互传」视图内实时展示；未知或未授权设备接收需通过显式确认小窗（`--mishare-confirm`），默认策略严格拒收未确认的入站请求。
+- **MacBook 独立设备身份与安全网络策略**：支持在设置中申请并切换 MacBook 独立设备身份（类型 `14`），默认优先局域网、禁止自动切换 Wi-Fi；macOS 下同网及手机个人热点双向互传已实测通过（无热点 BLE 直连异网互传未通过，详见 [`docs/modules/13_macbook_identity.md`](docs/modules/13_macbook_identity.md)）。
 - **可交互桌面通知**：点击发送中/发送完成系统通知可唤起或置顶主窗口，并在「小米互传」视图查看实时传输任务；点击接收完成通知可一键打开接收文件所在文件夹。
 
 ### 4. 跨端通知流转 (`notifi_trans`)
@@ -42,8 +46,9 @@
   - 图标查询仅使用应用包名，绝不外发通知正文或用户身份凭据。
 - **体验优化**：自动抑制重复通知，桌面提醒支持一键复制验证码、复制全文。
 
-### 5. 设备互联、远程文件与云服务
-- **设备拓扑与在线能力**：实时展示同账号在线设备的连接媒介（`Wi-Fi + 蓝牙` / `蓝牙`）、Wi-Fi SSID、局域网 IP、机型渲染图及已就绪能力标签。
+### 5. 设备互联、投屏反控、远程文件与云服务
+- **设备拓扑与在线能力**：实时展示同账号在线设备的连接媒介（`Wi-Fi + 蓝牙` / `蓝牙`）、Wi-Fi SSID、局域网 IP、机型渲染图及已就绪能力标签；MacBook 模式下支持扫码组网二维码入口与手机个人热点联动恢复原网。
+- **妙享投屏与反向控制 (`mirror`)**：实现 Lyra `00070727` 广播、`miplayService` / `cast` 信令、WFD RTSP M1–M7、MPEG-2 TS 解复用、反向控制与独立 `wgpu` 硬件渲染窗口（`--mirror-window`）；MacBook 身份下同网投屏与触控反控已在 Xiaomi 17 真机实测通过，详见 [`docs/modules/06_screen_mirroring.md`](docs/modules/06_screen_mirroring.md) 与 [`docs/modules/13_macbook_identity.md`](docs/modules/13_macbook_identity.md)。
 - **屏幕状态与双向响铃 (`deviceprofile` / `ringfind`)**：屏幕亮灭状态经 NetBus `ChangeNotify` / 同步帧推送实时显示；`ringfind` 支持 KCP 与 BLE GATT 双通道向手机下发查找预警音。
 - **远程文件浏览 (`DistributedFile`)**：支持桌面端浏览、预览和下载手机相册、文档与分类文件。
 - **小米云服务集成 (`micloud`)**：支持同步查看云端相册、笔记、待办与查找设备位置地图。
@@ -54,26 +59,27 @@
 
 桌面应用和[互联 SDK](interconnect-sdk/README.md) 由同一 Git 仓库管理。应用位于 `src/`，通过 Cargo 路径依赖接入 `interconnect-sdk/` 下的独立 Workspace。[`scripts/check_arch.sh`](scripts/check_arch.sh) 和 SDK 依赖检查负责验证单向依赖。
 
-1. **桌面前端与入口层 (`src/gpui_app/` & `src/main.rs`)**：
-   - `LaunchMode::from_args` 解析 3 种启动角色：`MainWorkspace`（主界面 + 托盘）、`MiShareConfirm`（入站接收确认弹窗）、`Hidden`（静默自启；窗口最小化启动，关闭后隐藏到托盘）。
-   - 页面按业务订阅 Store，通过 [Application API](docs/modules/12_application_api.md) 的 `AppClient` 访问账号、设备、互传等能力。托盘与主窗口共享同一实例。
+1. **多角色单二进制、守护进程与前端层 (`src/main.rs`、`src/daemon/`、`src/ipc/`、`src/gpui_app/`)**：
+   - `ProcessRole` 在 `main()` 最早阶段分流 5 种启动角色：`LaunchOrActivate`（默认入口：唤醒已有后台或成为后台并拉起 `--ui`）、`DaemonOnly`（`--daemon` / `--hidden` 静默常驻后台与原生托盘，零 GPUI/GPU 依赖）、`Ui`（`--ui` 独立主界面子进程）、`MishareConfirm`（`--mishare-confirm` 入站接收确认弹窗）与 `MirrorWindow`（`--mirror-window` 独立投屏渲染窗口）。
+   - UI 子进程通过本地 IPC 与 [Application API](docs/modules/12_application_api.md) 的 `AppClient` 按业务域订阅 `Store`；关闭主窗口后 `--ui` 进程直接退出释放图形资源，常驻后台继续维持连接与托盘。
 2. **运行时装配与控制面 (`src/runtime/`)**：
-   - **单进程架构**：GUI 进程独占 `Arc<Runtime>`，集中实现 SDK 所需的 `HostAdapter`、`IdentityProvider`、`DriverFactory`、`ServiceRegistration` 与 `control_plane/`，负责生命周期管理与全局快照聚合。
+   - **守护进程独占运行时**：常驻后台进程独占 `Arc<Runtime>`，集中实现 SDK 所需的 `HostAdapter`、`IdentityProvider`、`DriverFactory`、`ServiceRegistration`（含电脑/平板与 MacBook 独立身份切换 `device_profile`）与 `control_plane/`，负责生命周期管理与全局快照聚合。
    - 入站与控制线程和业务通道经强类型总线交换事件与命令，`services/` 不反向查询全局 `Runtime` 单例。
 3. **互联业务服务层 (`src/services/`)**：
    - 15 个业务域平行解耦：`clipboard/`、`file_transfer/`、`mirror/`、`remote_file/`、`ringfind/`、`notify_trans/`、`micloud/` 等；各自持有自身的协议适配器与 `ble_gatt.rs`，通过 SDK `ServiceRegistry`、`TopicRegistry` 与流式/RPC 通道接入互联能力。
 4. **跨平台互联 SDK (`interconnect-sdk/crates/`)**：
    - **`interconnect-core`**：零 UI、零业务、零硬件库依赖的纯协议与会话内核，提供 `InterconnectEngine`、设备发现（mDNS）、证书与 D2D 认证、KCP / P2P 协商、Channel RPC / Stream、`MessageCenter` Topic 与 BLE/P2P 驱动契约（`driver_api`）。
-   - **`interconnect-driver-linux` / `interconnect-driver-windows`**：通过实现 `BleDriver`、`WifiP2pDriver`、`GattLink` 封装各自平台的 BlueZ D-Bus / NetworkManager 与 WinRT BLE / WLAN API 原生细节。
+   - **`interconnect-driver-linux` / `interconnect-driver-windows` / `interconnect-driver-macos`**：通过实现 `BleDriver`、`WifiP2pDriver`、`GattLink` 与网络状态接口，封装各自平台的 BlueZ D-Bus / NetworkManager、WinRT BLE / WLAN API 与 macOS CoreBluetooth / CoreWLAN 原生细节。
 5. **系统宿主与媒体平台层 (`src/host/` & `src/platform/`)**：
-   - `host/` 封装桌面剪贴板监听（arboard）、SQLite 历史库、凭据保管、系统通知、图标与机型图缓存（共享 `async_rt`/`atomic_file`/`clock` 直接复用 SDK 中立底座）；
-   - `platform/` 保留桌面端投屏所需的原生多媒体/虚拟输入后端（Linux PipeWire / VA-API / V4L2 / uinput）与网络接口桥接。
+   - `host/` 封装桌面剪贴板监听（arboard）、SQLite 历史库、三端系统凭据保管（Linux Secret Service / Windows DPAPI / macOS Keychain）、编译期静态目录脱敏日志与诊断导出（`host/logging/`）、系统通知、图标与机型图缓存（共享 `async_rt`/`atomic_file`/`clock` 直接复用 SDK 中立底座）；
+   - `platform/` 保留桌面端投屏所需的原生多媒体/虚拟输入后端（Linux PipeWire / VA-API / V4L2 / uinput、Windows Media Foundation、macOS VideoToolbox）与网络接口桥接。
 
 ```text
 ┌──────────────────────────────────────────┐          ┌──────────────────────────────┐
-│  GPUI Desktop UI / Tray (src/gpui_app)   │          │  小米手机 / 平板 (HyperOS)   │
-│    │ Store → Application API (AppClient) │          │                              │
-│    ▼                                     │          │  milink / mi_connect_service │
+│  GPUI UI (--ui / confirm / mirror)       │          │  小米手机 / 平板 (HyperOS)   │
+│    │ Store → AppClient ◄── IPC ──►       │          │                              │
+│  Daemon / Tray (src/daemon, src/ipc)     │          │  milink / mi_connect_service │
+│    ▼                                     │          │                              │
 │  Runtime 装配与服务层 (src/runtime,      │          │                              │
 │    src/services/*, src/host, src/platform│          │                              │
 ├──────────────────────────────────────────┤          │                              │
@@ -83,7 +89,7 @@
 │    ├─ netbus / channel_rpc / p2p / topic │          │  SharedChannel / RingFind    │
 │    └─ driver_api::{BleDriver,WifiP2p}    │◄─ BLE ──►│  notifi_trans (通知流转)     │
 ├──────────────────────────────────────────┤  (GATT)  │  BLE 0xFCC0 / 0xFDAA GATT    │
-│  interconnect-driver-{linux,windows}     │          │  Lyra Continuity Framework   │
+│ interconnect-driver-{linux,windows,macos}│          │  Lyra Continuity Framework   │
 └──────────────────────────────────────────┘          └──────────────────────────────┘
 ```
 
@@ -111,15 +117,23 @@ rustup default stable-x86_64-pc-windows-msvc
 # Build Tools for Visual Studio（含 Windows SDK）由 rustup 提示安装，无需额外系统库
 ```
 
+macOS（macOS 13.0+）：
+
+```bash
+# 安装 Xcode（或 Command Line Tools，含 swiftc / actool / codesign / hdiutil，用于编译 Finder Sync 访达扩展与组装 .app / .dmg）
+xcode-select --install
+rustup default stable
+```
+
 ### 2. 常用命令
 
 仓库根目录就是 crate 根目录，直接用 cargo，无中间层封装：
 
 | 命令 | 描述 |
 | :--- | :--- |
-| `cargo build --release` | 编译唯一可执行文件（GUI + 托盘 + 运行时 + 入站服务线程） |
-| `cargo run` | 编译并在前台启动客户端（Debug，日志最详细） |
-| `cargo run -- --hidden` | 以静默自启模式运行（窗口以最小化状态创建，关闭后隐藏到托盘） |
+| `cargo build --release` | 编译单二进制可执行文件（守护进程 + 托盘 + 按需 UI / 确认窗 / 投屏窗子进程） |
+| `cargo run` | 编译并启动客户端（Debug，默认日志等级为 INFO） |
+| `cargo run -- --daemon` | 以静默后台守护模式运行（兼容 `--hidden`；零 GPU 占用常驻托盘，不自动弹出主窗口） |
 | `cargo test --bin xiaomi_interconnect` | 运行桌面主仓全部内联测试与架构回归测试 |
 | `bash scripts/verify.sh` | 运行架构检查、公共依赖版本检查、应用测试和 SDK 独立验证 |
 | `./scripts/check_arch.sh` | 执行全仓架构防回退静态门禁检查 |
@@ -127,10 +141,20 @@ rustup default stable-x86_64-pc-windows-msvc
 | `cargo clean` | 清理编译产物 |
 | `./scripts/package_release.sh` | Linux 发布流水线 → `dist/`（tar.gz / deb / AppImage） |
 | `scripts/package_release.ps1` | Windows 发布流水线 → `dist/*.zip` |
+| `./scripts/package_release_macos.sh` | macOS 发布流水线 → `dist/`（`.app` / `.dmg` / `.zip`，支持 `--arch arm64 \| x86_64`） |
+| `./scripts/dev_ui.sh` / `./scripts/dev_install_macos.sh` | macOS 开发快捷调试 UI（免打包挂载已有后台）与原地更新 `/Applications` 应用包 |
 
 ### 3. 发布包类型与安装方式 (`dist/`)
 
-Linux 执行 `./scripts/package_release.sh`，Windows 执行 `powershell -ExecutionPolicy Bypass -File scripts/package_release.ps1`。
+Linux 执行 `./scripts/package_release.sh`，Windows 执行 `powershell -ExecutionPolicy Bypass -File scripts/package_release.ps1`，macOS 执行 `./scripts/package_release_macos.sh`（可选 `--arch arm64` 或 `--arch x86_64`）。
+
+macOS 生成 `dist/xiaomi-interconnect-<版本>-macos-<arm64|x86_64>.dmg` 与 `.zip`：
+
+- 打开 `.dmg` 将 `XiaomiInterconnect.app` 拖入「应用程序（`/Applications`）」即可运行（内置 Finder Sync 访达右键发送扩展）。
+- 社区未公证构建首次打开如遇 Gatekeeper 安全提示，可在「系统设置 → 隐私与安全性」中点击「仍要打开」，或执行：
+  ```bash
+  xattr -cr /Applications/XiaomiInterconnect.app
+  ```
 
 Windows 生成 `dist/xiaomi-interconnect-<版本>-windows-x64.zip`，解压即用（单个 `xiaomi_interconnect.exe`，图片资源已内嵌）。
 
@@ -161,9 +185,9 @@ Linux 在 `dist/` 目录下生成：
 
 ## 后台驻留与系统集成
 
-在 Linux 与 Windows 登录桌面上，小米互联遵循现代轻量驻留策略：
+在 Linux、Windows 与 macOS 登录桌面上，小米互联遵循多进程轻量驻留策略：
 
-1. **常驻托盘与后台服务**：主进程同时持有运行时与状态栏托盘（`tray-icon`），关闭主窗口只隐藏到托盘，运行时、剪贴板同步与设备连接继续工作；只有托盘“退出”或设置中的“停止并退出”才结束进程。登录自启以 `xiaomi_interconnect --hidden` 启动，窗口以最小化状态创建；关闭窗口后隐藏到托盘。多实例互斥在 Linux 由 `ui.sock` 保证、在 Windows 由会话内命名互斥体保证，后启动的实例只会唤醒已有窗口。
+1. **零 GPU 后台守护进程与按需界面**：后台守护进程（`--daemon`）常驻持有互联运行时与系统状态栏/菜单栏托盘，不初始化 GPUI 图形上下文；关闭主窗口时 `--ui` 子进程直接退出释放全部 GUI/GPU 内存，运行时、剪贴板同步与设备连接继续工作，只有托盘“退出”或设置中的“停止并退出”才结束后台进程。登录自启在 Linux / Windows 通过系统自启项、在 macOS 通过 `~/Library/LaunchAgents` 原生 plist 启动 `--daemon`；macOS 下仅主窗口打开时显示单个 Dock 图标。多实例互斥由后台单实例锁与本地 IPC 保证，后启动的实例只会唤醒已有窗口。
 2. **连接自动化**：自动检测网卡和蓝牙状态，完成设备发现、双向认证并保持保活；网络切换或断开时自动重连。
 3. **应用进程分组（Linux）**：在支持 systemd 用户会话的环境中，主进程自动注册 `app-com.xiaomi.interconnect-<PID>.scope`，系统监视器会把该进程与它的工作线程统一归入「小米互联」。
 
@@ -178,16 +202,18 @@ xiaomi-interconnect/
 │   ├── crates/
 │   │   ├── interconnect-core/          # 协议内核（wire/auth/identity/discovery/netbus/p2p/channel_rpc/sdk/driver_api）
 │   │   ├── interconnect-driver-linux/  # Linux 原生 BLE (BlueZ) 与 Wi-Fi P2P (NetworkManager) 驱动
-│   │   └── interconnect-driver-windows/# Windows 原生 BLE (WinRT) 与 Wi-Fi P2P (WLAN API) 驱动
+│   │   ├── interconnect-driver-windows/# Windows 原生 BLE (WinRT) 与 Wi-Fi P2P (WLAN API) 驱动
+│   │   └── interconnect-driver-macos/  # macOS 原生 BLE (CoreBluetooth) 与 CoreWLAN 网络/热点恢复驱动
 │   ├── docs/                           # SDK 架构与 BLE 驱动契约文档
 │   └── scripts/                        # verify.sh 与 check_dependencies.py
 ├── src/
-│   ├── main.rs                         # 唯一 bin target：GUI / 托盘 / 运行时装配
+│   ├── main.rs                         # 唯一 bin target：多角色入口分流（daemon / --ui / confirm / mirror）
 │   ├── paths.rs                        # 数据目录与平台路径解析
-│   ├── gpui_app/                       # ★ 1. 桌面前端层 (GPUI 原生界面与托盘)
-│   │   ├── mod.rs                      # LaunchMode 角色解析、单实例锁与 GPU 优化
+│   ├── daemon/                         # 常驻后台守护进程、单实例锁、三端原生托盘与子进程监管
+│   ├── ipc/                            # 本地跨进程通信服务端/客户端与订阅桥
+│   ├── gpui_app/                       # ★ 1. 桌面前端层 (独立 --ui / 确认窗 GPUI 子进程)
+│   │   ├── mod.rs                      # UI 子进程入口、构建一致性校验与 macOS Dock 策略
 │   │   ├── workspace.rs / workspace/   # 主工作台状态机、视图分发与快捷键
-│   │   ├── tray.rs                     # 系统状态栏托盘 (Linux SNI / Windows Win32) 与剪贴板桥
 │   │   ├── assets.rs                   # 图标解析、机型渲染图与头像缓存
 │   │   ├── theme.rs                    # 亮/暗色语义色板与主题令牌（唯一颜色数据源）
 │   │   ├── store/                      # 分业务订阅、账号云快照与交互反馈
@@ -226,15 +252,16 @@ xiaomi-interconnect/
 │   ├── host/                           # ★ 4. 桌面宿主适配层 (clipboard / storage / notify / credential_vault / cache)
 │   └── platform/                       # ★ 5. 桌面媒体与硬件适配 (audio_pipewire / video_vaapi / v4l2_camera / uinput / wifi_p2p 桥)
 ├── docs/
-│   ├── modules/                        # ★ 核心模块与架构重构技术文档（01–10 + 索引）
+│   ├── modules/                        # ★ 核心模块与架构重构技术文档（01–14 + 索引）
 │   ├── xiaomi_protocol.md              # 逆向协议规范与底层帧格式
 │   ├── xiaomi_continuity_wire_invariants.md # 字节级线路不变量规范
 │   ├── service_api.md                  # 进程内服务 API 契约
 │   └── ui_architecture_and_modal_invariants.md # GPUI 桌面端 UI 架构与模态弹窗规范
 ├── Cargo.toml / Cargo.lock             # 主应用清单与锁文件（通过 path 依赖 interconnect-sdk/）
-├── build.rs                            # 注入 build_id 与 git revision
-├── assets/                             # 源图片、桌面模板；assets/images 编译期内嵌到二进制
-├── scripts/                            # 打包脚本 (.sh / .ps1)、packaging/ Linux 安装与卸载脚本、check_arch.sh 门禁与图标渲染
+├── LICENSE                             # GNU AGPL-3.0-only 开源许可证
+├── build.rs                            # 注入 build_id、git revision 与编译期静态日志目录
+├── assets/                             # 源图片、桌面模板与 assets/macos/（macOS 图标与 Finder Sync 扩展）；assets/images 编译期内嵌到二进制
+├── scripts/                            # 三端打包脚本 (.sh / .ps1)、packaging/ Linux 安装卸载脚本、macOS 开发脚本、check_arch.sh 门禁与图标渲染
 └── README.md
 ```
 
@@ -253,16 +280,18 @@ xiaomi-interconnect/
 | **设备证书注册与同账号信任** | ✅ | CSR 证书签发、X.509 校验、AuthType4 → AccountPairType4 握手与 D2D 密钥落盘（详见 [模块 04 文档](docs/modules/04_discovery_and_auth.md)） |
 | **mDNS 与 BLE 双模发现** | ✅ | `_lyra-mdns._udp.local.` 局域网探测 + `0xFCC0` / `0xFDAA` 蓝牙低功耗广播（详见 [模块 04 文档](docs/modules/04_discovery_and_auth.md)） |
 | **双向剪贴板同步** | ✅ | WLAN `MessageCenter` 实时推送 + BLE GATT 加密拉取；支持文本、HTML、图片与文件（详见 [模块 01 文档](docs/modules/01_clipboard_sync.md)） |
-| **小米互传 (MiShare)** | ✅ | 局域网 KCP / Express TCP、Wi-Fi P2P 直连（Linux；Windows 后端已实现待 GO 实测）及 BLE GATT 通道（详见 [模块 02 文档](docs/modules/02_mishare_file_transfer.md)） |
+| **小米互传 (MiShare)** | ✅ | 局域网 KCP / Express TCP、Wi-Fi P2P 直连（Linux；Windows 后端已实现待 GO 实测）、BLE GATT 通道；macOS 同网与手机个人热点双向互传已实测（无热点 BLE 直连异网互传未通过，默认优先局域网、禁止自动切网，详见 [模块 02 文档](docs/modules/02_mishare_file_transfer.md) 与 [模块 13 文档](docs/modules/13_macbook_identity.md)） |
+| **MacBook 独立设备身份与网络保护** | ✅ | 独立类型 `14` 证书申请与档案隔离、默认不自动切网策略、扫码组网二维码与手机个人热点恢复原网（详见 [模块 13 文档](docs/modules/13_macbook_identity.md)） |
 | **屏幕状态同步与双向响铃** | ✅ | 屏幕亮灭状态经 NetBus 同步帧推送，`deviceprofile` 提供电量与充电状态；`ringfind` 双向响铃查找（详见 [模块 05 文档](docs/modules/05_device_status_and_ringfind.md)） |
 | **跨端通知流转 (`notifi_trans`)** | ✅ | 局域网 Topic 握手解密 + 小米云端 MiPush Slim XMPP 推送双通道；集成应用图标解析与桌面提醒（详见 [模块 03 文档](docs/modules/03_notification_relay.md)） |
+| **跨进程脱敏日志与诊断导出** | ✅ | 编译期静态文案目录、按追踪号跨进程检索与 `.json.gz` 脱敏诊断包导出（详见 [模块 14 文档](docs/modules/14_logging_and_diagnostics.md)） |
 | **远程文件与小米云服务** | ⚠️ | 远程文件双通道浏览（`DistributedFile`）及小米云相册/笔记/待办/查找；跨机型兼容性持续验证中 |
 | **本地历史与生命周期管理** | ✅ | SQLite 持久化存储、收藏置顶、保留周期设置与临时免记录模式 |
-### 暂不可用 / 仅协议桩（手机端宣告或独立窗口阶段）
+### 实验性能力 / 仅协议桩
 
 | 能力名称 | 对应协议 / 服务 | 当前状态 | 说明 |
 | :--- | :--- | :---: | :--- |
-| **妙享投屏** | `cast` (`miplayService` / `cast`) | ⚠️ | 已完成 Lyra `00070727` 广播、`miplayService` 信令、WFD RTSP M1–M7、MPEG-2 TS 解复用、反向控制与独立 `wgpu` 渲染窗口（详见 [模块 06 文档](docs/modules/06_screen_mirroring.md)） |
+| **妙享投屏** | `cast` (`miplayService` / `cast`) | ⚠️ | 已完成 Lyra `00070727` 广播、`miplayService` 信令、WFD RTSP M1–M7、MPEG-2 TS 解复用、反向控制与独立 `wgpu` 渲染窗口；MacBook 身份下同网投屏播放与反向触控已在真机实测通过，跨平台/多机型兼容与主工作台收口持续完善中（详见 [模块 06 文档](docs/modules/06_screen_mirroring.md) 与 [模块 13 文档](docs/modules/13_macbook_identity.md)） |
 | **应用接续** | `miHandoff` | ❌ | `services/handoff/` 仅含 Protobuf 消息结构与基础拦截，尚未接入真实系统接续 |
 | **键鼠共享** | `synergy` | ❌ | 仅包含 Android KeyEvent 与 `/dev/uinput` 映射雏形，未实现边缘穿越捕获 |
 | **跨端相机** | `cameraCommand` / `cameraPreviewService` | ❌ | 仅封装 `v4l2loopback` 节点写入，未实现相机控制握手与 H.264/RTP 视频流接收 |
@@ -273,11 +302,13 @@ xiaomi-interconnect/
 
 ## 调试、门禁与测试验证
 
+在「设置 → 诊断 → 运行日志」查看近期事件。点击「追踪」可按同一次操作筛选多个进程的记录。复现问题前可将「写入」调为 DEBUG，完成后切回「自动」。在诊断页点击「导出诊断包」并选择目录，即可获得脱敏的 `.json.gz` 文件。日志保留、脱敏范围与限制见[日志与诊断](docs/modules/14_logging_and_diagnostics.md)。
+
 ```bash
 # 编译发布二进制
 cargo build --release --bin xiaomi_interconnect
 
-# 前台运行，观察完整日志
+# 写入等级为「自动」时，进程启动后按 RUST_LOG 过滤文件日志
 RUST_LOG=info cargo run --bin xiaomi_interconnect
 
 # 同时验证应用与 SDK
@@ -295,3 +326,9 @@ bash scripts/verify.sh
 5. 在设备详情页点击「响铃查找」，确认手机发声；点击「停止响铃」结束。
 
 详细的协议逆向记录与帧规范请参考 [`docs/xiaomi_protocol.md`](docs/xiaomi_protocol.md)。
+
+---
+
+## 开源许可证
+
+本项目（含桌面客户端与 [`interconnect-sdk`](interconnect-sdk/README.md)）基于 [**GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)**](LICENSE) 开源发布。仓库内的交叉编译着色器补丁目录 `gpui_windows_patch/` 保留上游 GPUI 的 `Apache-2.0` 许可。

@@ -3,9 +3,12 @@
 pub mod about;
 pub mod account;
 pub mod diagnostics;
+mod device_profile;
+mod join_code;
 pub mod general;
 pub mod interconnect;
 mod layout;
+mod logs;
 #[cfg(all(test, debug_assertions))]
 mod layout_tests;
 
@@ -38,6 +41,8 @@ pub(crate) struct ControlCenterModal {
     device_name_saving: bool,
     pending_settings: VecDeque<SettingCommand>,
     setting_in_progress: bool,
+    join_code: join_code::JoinPanel,
+    logs: logs::LogPanel,
 }
 
 #[cfg(test)]
@@ -169,6 +174,9 @@ impl ControlCenterModal {
             if !matches!(domain, Domain::Account | Domain::Device | Domain::Settings) {
                 return;
             }
+            if matches!(domain, Domain::Account) || !this.can_show_join_code(cx) {
+                this.join_code.hide();
+            }
             let snapshot_name = this.snapshot(cx).device_name.clone();
             // 用户正在编辑时保留未提交的草稿；只同步仍等于上次已知值的输入框。
             if snapshot_name != this.last_synced_device_name
@@ -192,12 +200,16 @@ impl ControlCenterModal {
             device_name_saving: false,
             pending_settings: VecDeque::new(),
             setting_in_progress: false,
+            join_code: Default::default(),
+            logs: logs::LogPanel::new(cx),
         }
     }
     pub(crate) fn tab(&self) -> ControlTab {
         self.control_tab
     }
     pub(crate) fn select_tab(&mut self, tab: ControlTab, cx: &mut Context<Self>) {
+        self.join_code.hide();
+        self.logs.close();
         self.control_tab = tab;
         self.close_popovers(cx);
         self.clear_confirmation(cx);
@@ -205,6 +217,7 @@ impl ControlCenterModal {
         cx.notify();
     }
     fn close_control_modal(&mut self, cx: &mut Context<Self>) {
+        self.join_code.hide();
         cx.emit(PageEvent::CloseControl);
     }
     fn open_login_view(&mut self, cx: &mut Context<Self>) {
@@ -239,6 +252,11 @@ impl ControlCenterModal {
     }
 }
 impl WorkspacePage for ControlCenterModal {
+    fn on_deactivate(&mut self, cx: &mut Context<Self>) {
+        self.logs.close();
+        self.close_popovers(cx);
+        self.clear_confirmation(cx);
+    }
     fn has_open_popover(&self) -> bool {
         self.ttl_dropdown_open
     }
@@ -249,6 +267,10 @@ impl WorkspacePage for ControlCenterModal {
         }
     }
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.logs.open {
+            self.close_log_layer(window, cx);
+            return true;
+        }
         if self.has_open_popover() {
             self.close_popovers(cx);
             return true;

@@ -3,6 +3,8 @@ name = "interconnect-driver-linux"
 description = "小米互联 SDK 的 Linux 硬件驱动"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["bluer-backend"]

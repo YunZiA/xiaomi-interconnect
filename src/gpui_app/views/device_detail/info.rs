@@ -104,6 +104,19 @@ fn info_fields(device: &DeviceInfo, palette: ThemePalette) -> Stateful<Div> {
         .text_size(px(FONT_MD))
         .line_height(px(20.0))
         .child(field("设备名称", device.name.clone()))
+        .when_some(device.battery.filter(|_| device.connected() || device.battery_from_cloud), |info, level| {
+            let source = if device.battery_from_cloud { "云端上报" } else { "本地同步" };
+            let time = device.battery_updated_ms
+                .map(|ts| crate::gpui_app::views::micloud::format_timestamp_ms(ts as i64))
+                .unwrap_or_else(|| "时间未知".into());
+            let charging = match device.battery_charging {
+                Some(true) => " · 充电中",
+                Some(false) => " · 未充电",
+                None => "",
+            };
+            info.child(field("电量", format!("{level}%{charging}")))
+                .child(field("更新时间", format!("{source} · {time}")))
+        })
         .when_some(device.model_display_label(), |info, model| {
             info.child(field("设备型号", model))
         })

@@ -391,7 +391,7 @@ pub type AspectRatioCallback = Arc<dyn Fn(&str, f32) + Send + Sync>;
 
 /// 服务端 `com.milink.service:miplayService` 信令协调器（`MiPlayLyraServer`）。
 pub struct MiPlaySignalingService {
-    local_miplay_id: i32,
+    local_miplay_id: std::sync::atomic::AtomicU16,
     local_mac: String,
     require_pin_verify: bool,
     expected_pin: RwLock<Option<i32>>,
@@ -403,7 +403,7 @@ pub struct MiPlaySignalingService {
 impl MiPlaySignalingService {
     pub fn new(local_miplay_id: u16, local_mac: impl Into<String>) -> Self {
         Self {
-            local_miplay_id: i32::from(local_miplay_id),
+            local_miplay_id: local_miplay_id.into(),
             local_mac: local_mac.into(),
             require_pin_verify: false,
             expected_pin: RwLock::new(None),
@@ -414,7 +414,13 @@ impl MiPlaySignalingService {
     }
 
     pub fn local_miplay_id(&self) -> u16 {
-        self.local_miplay_id as u16
+        self.local_miplay_id.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// 切换本机身份时作废旧的投屏会话，后续信令回显新广播对应的设备号。
+    pub(crate) fn replace_local_id(&self, id: u16) {
+        self.clear_sessions();
+        self.local_miplay_id.store(id, std::sync::atomic::Ordering::Release);
     }
 
     pub fn set_display_ready_callback(&self, cb: DisplayReadyCallback) {
@@ -471,8 +477,9 @@ impl MiPlaySignalingService {
 
         // `MiPlayLyraClient.java:186` 会校验 `connectionDevice.getId() == transData.getDeviceId()`。
         // 手机通过 LyraAdvCommand 发现本机时使用的是 `local_miplay_id`；若直连自带其 ID，则回显对方 ID。
-        let reply_device_id = if self.local_miplay_id > 0 {
-            self.local_miplay_id
+        let id = self.local_miplay_id();
+        let reply_device_id = if id > 0 {
+            i32::from(id)
         } else {
             msg.device_id()
         };

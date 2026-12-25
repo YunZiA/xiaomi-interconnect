@@ -9,8 +9,9 @@
 | `interconnect-core` | 身份与认证、发现、会话生命周期、KCP、逻辑通道、RPC、加密流、MessageCenter Topic、BLE/P2P 协议及驱动契约 |
 | `interconnect-driver-linux` | Linux 原生 BLE、Wi-Fi P2P 及物理资源恢复 |
 | `interconnect-driver-windows` | Windows 原生 BLE、Wi-Fi P2P 及网络状态诊断 |
+| `interconnect-driver-macos` | macOS 原生 BLE（CoreBluetooth）、Wi-Fi 网络状态与个人热点切网恢复（CoreWLAN） |
 
-Core 不依赖桌面应用、硬件驱动 crate 和 UI。默认 feature 支持使用已部署证书的完整认证；需要在线证书申请、刷新凭据及 `client_sign` 的宿主可选择 `account-enrol`。没有相应硬件支持时，应用可以注入空驱动集合，运行无硬件网络协议及回环测试。macOS 暂只支持 Core 验证，不宣称存在 macOS 硬件驱动。
+Core 不依赖桌面应用、硬件驱动 crate 和 UI。默认 feature 支持使用已部署证书的完整认证；需要在线证书申请、刷新凭据及 `client_sign` 的宿主可选择 `account-enrol`。没有相应硬件支持时，应用可以注入空驱动集合，运行无硬件网络协议及回环测试。Linux、Windows 与 macOS 宿主可分别注入对应平台驱动 crate。
 
 ## 宿主接入
 

@@ -5,7 +5,7 @@ use crate::continuity::auth::{
     peer_store::TrustedPeerStore,
 };
 use crate::continuity::identity::{
-    bootstrap::{load_enrolled_identity, BootstrapPaths},
+    bootstrap::BootstrapPaths,
     cert_enrol::DeviceIdentity,
 };
 use crate::runtime::Runtime;
@@ -21,21 +21,21 @@ pub(super) fn current_identity(runtime: &Runtime) -> Option<DeviceIdentity> {
     {
         return None;
     }
-    let identity = load_enrolled_identity(&runtime.config.data_dir).ok()?;
+    let (identity, _) = runtime.ble_local_credentials()?;
     (identity.uid == token.user_id).then_some(identity)
 }
 
 pub(super) fn trusted_current_peer(runtime: &Runtime, did: &str) -> Option<AuthenticatedPeer> {
     let identity = current_identity(runtime)?;
     let trusted = TrustedPeerStore::load(
-        BootstrapPaths::for_data_dir(&runtime.config.data_dir).trusted_peers,
+        BootstrapPaths::for_data_dir(&runtime.identity_data_dir()).trusted_peers,
         &identity,
     ).ok()?;
     AuthenticatedPeer::from_credential(trusted.get(did)?.clone())
 }
 
 pub(super) fn stored_candidates(runtime: &Runtime, identity: &DeviceIdentity) -> Vec<KeyCandidate> {
-    let paths = BootstrapPaths::for_data_dir(&runtime.config.data_dir);
+    let paths = BootstrapPaths::for_data_dir(&runtime.identity_data_dir());
     let Ok(trusted) = TrustedPeerStore::load(&paths.trusted_peers, identity) else {
         return Vec::new();
     };
@@ -49,7 +49,7 @@ pub(super) fn authenticated_adv_keys(runtime: &Runtime) -> Vec<([u8; 32], Authen
     let Some(identity) = current_identity(runtime) else {
         return Vec::new();
     };
-    let paths = BootstrapPaths::for_data_dir(&runtime.config.data_dir);
+    let paths = BootstrapPaths::for_data_dir(&runtime.identity_data_dir());
     if !paths.adv_keys.is_file() { return Vec::new(); }
     let Ok(trusted) = TrustedPeerStore::load(&paths.trusted_peers, &identity) else {
         return Vec::new();

@@ -13,9 +13,9 @@ use interconnect_core::sdk::{
 use prost::Message;
 use std::{path::{Path, PathBuf}, sync::mpsc::{self, SyncSender}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
-pub(crate) const MISHARE_WLAN_SERVICE: &str = "com.miui.mishare.connectivity:miShareBasic";
+use super::super::channel_adapter::MISHARE_SERVICE_NAME;
 /// 发送 `FileSendComplete` 后等待对端返回 `FileSendCompleteResponse`（`tag = 8`）的默认超时。
-const COMPLETE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const COMPLETE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) struct NativeSend {
     peer: PeerIdentity,
@@ -46,7 +46,7 @@ impl FileTransferEngine {
     /// 等待 SDK 已认证逻辑路由交付数据流，不启动额外的 WLAN 物理会话。
     pub(crate) fn send_file_via_native_wlan(
         &self, routes: &EngineRoutes, peer: ShortDeviceId, path: &Path,
-        meta: FileTransferMetaRequest, local_name: &str,
+        meta: FileTransferMetaRequest, local_name: &str, target_service: &str,
     ) -> Result<TransferProgress> {
         let identity = routes.resolve_peer(&peer.to_string()).context("互传对端未认证")?;
         let transfer_id = meta.transfer_id.clone();
@@ -61,7 +61,7 @@ impl FileTransferEngine {
                 valid
             });
             ensure!(!pending.contains_key(&peer), "该设备已有正在协商的互传任务");
-            let lease = routes.open_stream_channel_with_trust(peer, MISHARE_WLAN_SERVICE, Some(0x30))?;
+            let lease = routes.open_stream_channel_with_trust(peer, target_service, Some(0x30))?;
             self.begin_outbound_progress(&meta);
             pending.insert(peer, NativeSend {
                 peer: identity, meta, path: path.to_owned(), local_name: local_name.to_owned(),
@@ -102,7 +102,7 @@ impl FileTransferEngine {
     }
 
     pub(crate) fn serve_native_mishare(&self, ctx: StreamContext, mut stream: EncryptedChannelStream<'_>) -> Result<()> {
-        ensure!(ctx.service_name == MISHARE_WLAN_SERVICE, "主动互传数据通道服务不匹配");
+        ensure!(ctx.service_name == MISHARE_SERVICE_NAME, "主动互传数据通道服务不匹配");
         let send = {
             let mut pending = self.native_sends.lock().unwrap_or_else(|e| e.into_inner());
             ensure!(pending.get(&ctx.peer.short_id).is_some_and(|send| {
@@ -111,13 +111,29 @@ impl FileTransferEngine {
             }), "主动互传通道没有匹配的发送任务");
             pending.remove(&ctx.peer.short_id).expect("发送任务已匹配")
         };
-        let result = self.send_file_on_stream(&send.meta, &send.path, &send.local_name, &mut stream, |_, _| {});
-        if result.is_err() && self.is_cancelled(&send.meta.transfer_id) && stream.is_open() {
+        let mut negotiated = false;
+        let result = (|| {
+            if !self.express_enabled.load(std::sync::atomic::Ordering::Acquire)
+                && ctx.medium == interconnect_core::sdk::MediumKind::Wlan
+            {
+                // 手机作为 Express 服务端先交付本次数据端口。原生 KCP 对端直接等待文件请求。
+                if let Some(offer) = super::outbound_negotiated::receive_offer(&mut stream, || {
+                    !self.is_cancelled(&send.meta.transfer_id)
+                })? {
+                    negotiated = true;
+                    return self.send_negotiated(&send.meta, &send.path, &send.local_name, &mut stream, offer);
+                }
+            }
+            self.send_file_on_stream(&send.meta, &send.path, &send.local_name, &mut stream, |_, _| {})
+        })();
+        if !negotiated && result.is_err() && self.is_cancelled(&send.meta.transfer_id) && stream.is_open() {
             if let Ok(cancel) = wrap_packet_bytes(&encode_mishare_cancel_frame(&send.meta.transfer_id)) {
                 let _ = stream.send_control_packet(&cancel);
                 let _ = stream.flush_packets(Duration::from_millis(500));
             }
         }
+        // 结果接收方可以立即重试，先释放本次数据流对服务的占用。
+        send.lease.close();
         let _ = send.result.send(result);
         Ok(())
     }
@@ -137,32 +153,36 @@ impl FileTransferEngine {
         )
     }
 
-    fn send_file_on_stream_with_complete_timeout(
-        &self, meta: &FileTransferMetaRequest, path: &Path, local_name: &str,
-        stream: &mut EncryptedChannelStream<'_>, complete_response_timeout: Duration,
-        mut on_progress: impl FnMut(i64, bool),
-    ) -> Result<TransferProgress> {
+    /// BLE 基础通道与 WLAN 数据通道共用请求正文，包名不随线路应用标识变化。
+    pub(crate) fn file_send_request(meta: &FileTransferMetaRequest, local_name: &str) -> Vec<u8> {
         let transfer_id = &meta.transfer_id;
-        let expected = usize::try_from(meta.file_size).context("互传文件长度超过平台范围")?;
-        ensure!(expected > 0 && expected as u64 <= interconnect_core::sdk::protocol::channel_rpc::MAX_STREAM_FILE_LEN,
-            "互传文件大小不符合加密流限制");
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
-        let file_id = "1".to_string();
-        let request = MiShareFileSendProtocol {
+        MiShareFileSendProtocol {
             tag: MISHARE_TAG_FILE_SEND_REQUEST, version: 1,
             body: MiShareFileSendRequest {
                 request_id: 1,
                 device_name: if local_name.is_empty() { crate::paths::default_device_name().to_owned() } else { local_name.to_owned() },
                 job_id: transfer_id.clone(),
                 file_info: vec![MiShareFileInfo {
-                    name: meta.file_name.clone(), size: meta.file_size, id: file_id.clone(),
+                    name: meta.file_name.clone(), size: meta.file_size, id: "1".into(),
                     hash: meta.sha256_hash.clone(), mime_type: meta.mime_type.clone(),
                     create_time: now, modify_time: now, is_support: true, ..Default::default()
                 }],
                 pkg_name: "com.miui.mishare.connectivity".into(),
                 version: 1, ..Default::default()
             }.encode_to_vec(),
-        }.encode_to_vec();
+        }.encode_to_vec()
+    }
+
+    fn send_file_on_stream_with_complete_timeout(
+        &self, meta: &FileTransferMetaRequest, path: &Path, local_name: &str,
+        stream: &mut EncryptedChannelStream<'_>, complete_response_timeout: Duration,
+        on_progress: impl FnMut(i64, bool),
+    ) -> Result<TransferProgress> {
+        let transfer_id = &meta.transfer_id;
+        ensure!(meta.file_size > 0 && meta.file_size as u64 <= interconnect_core::sdk::protocol::channel_rpc::MAX_STREAM_FILE_LEN,
+            "互传文件大小不符合加密流限制");
+        let request = Self::file_send_request(meta, local_name);
         let liveness = stream.liveness();
         let active = || !self.is_cancelled(transfer_id) && liveness.is_open();
         ensure!(active(), "互传发送已取消");
@@ -179,6 +199,9 @@ impl FileTransferEngine {
                 Err(error) => return Err(error),
             };
             let inner = unwrap_packet_bytes(&packet)?;
+            if matches!(TlvExpressFrame::decode(inner), Ok(TlvExpressFrame::Handshake(_))) {
+                continue;
+            }
             let proto = MiShareFileSendProtocol::decode(inner)?;
             if proto.tag == MISHARE_TAG_FILE_SEND_RESPONSE {
                 ensure!(Instant::now() < deadline && active(), "互传确认已超时或取消");
@@ -203,9 +226,25 @@ impl FileTransferEngine {
                 stream.send_control_packet(&wrap_packet_bytes(&reply)?)?;
             }
         };
+        self.send_accepted_file(meta, path, peer_task_id.as_deref(), stream, complete_response_timeout, on_progress)
+    }
+
+    /// 对端已在本次 WLAN 或 BLE 控制通道同意此文件。只发送元数据一次，仍须等待独立数据流许可。
+    pub(super) fn send_accepted_file(
+        &self, meta: &FileTransferMetaRequest, path: &Path, peer_task_id: Option<&str>,
+        stream: &mut EncryptedChannelStream<'_>, complete_response_timeout: Duration,
+        mut on_progress: impl FnMut(i64, bool),
+    ) -> Result<TransferProgress> {
+        let expected = usize::try_from(meta.file_size).context("互传文件长度超过平台范围")?;
+        ensure!(expected > 0 && expected as u64 <= interconnect_core::sdk::protocol::channel_rpc::MAX_STREAM_FILE_LEN,
+            "互传文件大小不符合加密流限制");
+        let transfer_id = &meta.transfer_id;
+        let liveness = stream.liveness();
+        let active = || !self.is_cancelled(transfer_id) && liveness.is_open();
+        let mut control = MishareControlSession::default();
         ensure!(active(), "互传发送已取消");
         self.set_transfer_phase(transfer_id, TransferPhase::Transferring);
-        stream.send_control_packet(&wrap_packet_file_metadata_with_tag(expected, &meta.mime_type, &meta.file_name, &file_id)?)?;
+        stream.send_control_packet(&wrap_packet_file_metadata_with_tag(expected, &meta.mime_type, &meta.file_name, "1")?)?;
         let permit_deadline = Instant::now() + Duration::from_secs(10);
         let permit = loop {
             ensure!(active(), "互传发送已取消");
@@ -220,6 +259,11 @@ impl FileTransferEngine {
                 break packet;
             }
             if let Ok(inner) = unwrap_packet_bytes(&packet) {
+                // 部分兼容端会在文件请求已通过后补发 Express 探测。它不代表文件流许可，
+                // 继续使用原截止时间等待严格的 type-2 帧，不能因此改走旁路或提前写入文件。
+                if matches!(TlvExpressFrame::decode(inner), Ok(TlvExpressFrame::Handshake(_))) {
+                    continue;
+                }
                 if let Ok(proto) = MiShareFileSendProtocol::decode(inner) {
                     if matches!(proto.tag, MISHARE_TAG_FILE_SEND_CANCEL | MISHARE_TAG_FILE_SEND_ERROR) {
                         if let Some(reply) = control.handle(self, inner, None, || active()) {
@@ -374,7 +418,7 @@ impl FileTransferEngine {
                 let response = MiShareFileSendProtocol::decode(inner)?;
                 if response.tag == MISHARE_TAG_FILE_SEND_COMPLETE_RESPONSE {
                     let confirmation = MiShareFileSendCompleteResponse::decode(response.body.as_slice())?;
-                    validate_mishare_complete_response(transfer_id, peer_task_id.as_deref(), &confirmation)?;
+                    validate_mishare_complete_response(transfer_id, peer_task_id, &confirmation)?;
                     break;
                 }
                 if matches!(response.tag, MISHARE_TAG_FILE_SEND_CANCEL | MISHARE_TAG_FILE_SEND_ERROR) {
@@ -559,7 +603,7 @@ mod tests {
             };
             stream.send_packet(&wrap_packet_bytes(&reply.encode_to_vec()).unwrap()).unwrap();
             let meta_pkt = stream.receive_packet(Duration::from_secs(2)).unwrap();
-            let metadata = crate::services::file_transfer::channel_wire::parse_mishare_packet_file_metadata(&meta_pkt, None).unwrap();
+            let metadata = crate::services::file_transfer::channel_wire::parse_mishare_packet_file_metadata(&meta_pkt, |_| None).unwrap();
             stream
                 .send_packet(&crate::continuity::channel_rpc::wrap_file_stream_state(metadata.packet_id, 2, 0xffff))
                 .unwrap();
@@ -625,7 +669,7 @@ mod tests {
             };
             stream.send_packet(&wrap_packet_bytes(&reply.encode_to_vec()).unwrap()).unwrap();
             let meta_pkt = stream.receive_packet(Duration::from_secs(2)).unwrap();
-            let metadata = crate::services::file_transfer::channel_wire::parse_mishare_packet_file_metadata(&meta_pkt, None).unwrap();
+            let metadata = crate::services::file_transfer::channel_wire::parse_mishare_packet_file_metadata(&meta_pkt, |_| None).unwrap();
             stream
                 .send_packet(&crate::continuity::channel_rpc::wrap_file_stream_state(metadata.packet_id, 2, 0xffff))
                 .unwrap();
@@ -703,7 +747,7 @@ mod tests {
             };
             stream.send_packet(&wrap_packet_bytes(&reply.encode_to_vec()).unwrap()).unwrap();
             let meta_pkt = stream.receive_packet(Duration::from_secs(2)).unwrap();
-            let metadata = crate::services::file_transfer::channel_wire::parse_mishare_packet_file_metadata(&meta_pkt, None).unwrap();
+            let metadata = crate::services::file_transfer::channel_wire::parse_mishare_packet_file_metadata(&meta_pkt, |_| None).unwrap();
             stream
                 .send_packet(&crate::continuity::channel_rpc::wrap_file_stream_state(metadata.packet_id, 2, 0xffff))
                 .unwrap();
@@ -774,7 +818,7 @@ mod tests {
             stream.send_packet(&wrap_packet_bytes(&reply.encode_to_vec()).unwrap()).unwrap();
             if accepted {
                 let packet = stream.receive_packet(Duration::from_secs(2)).unwrap();
-                let metadata = crate::services::file_transfer::channel_wire::parse_mishare_packet_file_metadata(&packet, None).unwrap();
+                let metadata = crate::services::file_transfer::channel_wire::parse_mishare_packet_file_metadata(&packet, |_| None).unwrap();
                 assert_eq!(metadata.content_len, fixture.len());
                 assert_eq!(metadata.file_name, "fixture.bin");
                 assert_eq!(metadata.tag, "1");

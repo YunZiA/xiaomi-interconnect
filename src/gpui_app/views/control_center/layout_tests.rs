@@ -26,6 +26,95 @@ fn click(id: &'static str, cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
+fn device_mode_selector_centers_on_title_and_status(cx: &mut TestAppContext) {
+    use crate::application_api::{DeviceMode, MacBookCredentials};
+
+    let backend = TestBackend::new();
+    let (view, cx) = cx.add_window_view(|_, cx| settings(backend.client.clone(), cx));
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
+    cx.run_until_parked();
+    click("ctrl-nav-interconnect", cx);
+
+    for (mode, credentials) in [
+        (DeviceMode::MacBook, MacBookCredentials::Ready),
+        (DeviceMode::XiaomiPc, MacBookCredentials::Invalid),
+        (DeviceMode::XiaomiPc, MacBookCredentials::Missing),
+        (DeviceMode::XiaomiPad, MacBookCredentials::Present),
+    ] {
+        view.update(cx, |view, cx| {
+            view.update_snapshot(Domain::Settings, cx, |snapshot| {
+                snapshot.device_profile.mode = mode;
+                snapshot.device_profile.macbook_credentials = credentials;
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let title = cx.debug_bounds("settings-device-mode-title").unwrap();
+        let summary = cx.debug_bounds("settings-device-mode-summary").unwrap();
+        let selector = cx.debug_bounds("settings-device-mode").unwrap();
+        assert_eq!(title.left(), summary.left());
+        assert!((px(0.)..=px(2.)).contains(&(summary.top() - title.bottom())));
+        assert!(
+            summary.right() < selector.left(),
+            "{mode:?} {summary:?} {selector:?}"
+        );
+        let center = (title.top() + summary.bottom()) / 2.;
+        assert!((selector.center().y - center).abs() <= px(1.), "{mode:?}");
+    }
+}
+
+#[gpui::test]
+fn first_click_only_requests_separate_enrolment_confirmation(cx: &mut TestAppContext) {
+    let backend = TestBackend::new();
+    let (view, cx) = cx.add_window_view(|_, cx| settings(backend.client.clone(), cx));
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).0);
+    view.update(cx, |view, cx| {
+        view.update_snapshot(Domain::Settings, cx, |snapshot| {
+            snapshot.device_profile.macbook_credentials = crate::application_api::MacBookCredentials::Missing;
+        });
+        view.select_tab(ControlTab::Interconnect, cx);
+    });
+    cx.run_until_parked();
+    click("settings-enrol-macbook", cx);
+    view.read_with(cx, |view, _| {
+        assert!(view.confirm.as_deref().is_some_and(|key| key.starts_with("macbook-enrol-")));
+        assert!(!view.setting_in_progress && view.pending_settings.is_empty());
+    });
+    click("ctrl-nav-account", cx);
+    assert!(view.read_with(cx, |view, _| view.confirm.as_deref().is_none()));
+}
+
+#[gpui::test]
+fn join_code_is_limited_to_the_ready_macbook_profile(cx: &mut TestAppContext) {
+    use crate::application_api::DeviceMode;
+    let backend = TestBackend::new();
+    let (view, cx) = cx.add_window_view(|_, cx| settings(backend.client.clone(), cx));
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).0);
+    cx.run_until_parked();
+    click("ctrl-nav-interconnect", cx);
+    assert!(cx.debug_bounds("settings-join-toggle").is_none());
+    view.update(cx, |view, cx| {
+        view.update_snapshot(Domain::Settings, cx, |snapshot| {
+            snapshot.device_profile.mode = DeviceMode::MacBook;
+            snapshot.device_profile.identity_ready = true;
+            snapshot.cross_device_flow_enabled = true;
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let button = cx.debug_bounds("settings-join-toggle").unwrap();
+    assert!(button.top() >= cx.debug_bounds("settings-device-mode").unwrap().bottom());
+    assert!(button.right() <= cx.debug_bounds("settings-panel").unwrap().right());
+    assert!(cx.debug_bounds("settings-join-image").is_none());
+    view.update(cx, |view, cx| {
+        view.update_snapshot(Domain::Account, cx, |snapshot| snapshot.logged_in = false);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-join-toggle").is_none());
+}
+
+#[gpui::test]
 fn settings_keep_actions_visible_and_clear_confirmation_when_switching(cx: &mut TestAppContext) {
     let backend = TestBackend::new();
     let (view, cx) = cx.add_window_view(|_, cx| settings(backend.client.clone(), cx));
@@ -75,6 +164,11 @@ fn settings_keep_actions_visible_and_clear_confirmation_when_switching(cx: &mut 
                 "{tab:?} {bounds:?} {panel:?}"
             );
             assert!(bounds.right() <= close.right(), "{tab:?}");
+            if tab == ControlTab::Interconnect {
+                let modes = cx.debug_bounds("settings-device-mode").unwrap();
+                assert!(modes.left() >= header.left() && modes.right() <= close.right());
+                assert!(modes.bottom() <= bounds.top());
+            }
             assert!(view.read_with(cx, |view, _| view.confirm.as_deref().is_none()));
             if tab == ControlTab::Account {
                 let profile = cx.debug_bounds("settings-profile").unwrap();

@@ -9,23 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
 
-fn is_local_wlan_endpoint(
-    endpoint: std::net::SocketAddr,
-    bound: Option<std::net::SocketAddr>,
-    interfaces: &[interconnect_core::sdk::host_adapter::LocalInterfaceInfo],
-) -> bool {
-    let Some(bound) = bound else {
-        return false;
-    };
-    if bound.port() != endpoint.port() {
-        return false;
-    }
-    endpoint.ip().is_loopback()
-        || matches!(
-            endpoint.ip(),
-            std::net::IpAddr::V4(v4) if interfaces.iter().any(|iface| iface.address == v4)
-        )
-}
+mod reconnect;
+use reconnect::{is_local_wlan_endpoint, RecentAttempts};
 
 impl Runtime {
     pub(super) fn inbound_service_is_running(
@@ -134,6 +119,13 @@ impl Runtime {
                 }
             }
         };
+        if self.device_mode() == crate::host::device_profile::DeviceMode::MacBook
+            && snapshot.wlan_endpoint.is_none()
+        {
+            stop.request_stop();
+            self.engine.stop()?;
+            anyhow::bail!("MacBook 身份缺少可用的 WLAN 监听端口");
+        }
         if let Some(error) = &snapshot.wlan_listener_error {
             self.set_last_error(format!("WLAN 监听不可用，其他介质保持运行：{error}"));
         }
@@ -195,6 +187,7 @@ impl Runtime {
     }
 
     fn clear_native_service_bindings(&self) {
+        self.plugin_host.deviceprofile.clear_peer_status();
         self.transport.ble_run_state.stop();
         self.clear_pending_screen_lock_events();
         self.clipboard.recent_xiaomi_events.lock().unwrap().clear();
@@ -251,10 +244,15 @@ impl Runtime {
     }
 
     /// 业务命令可使用当前发现别名，发送仍由 SDK 认证路由验证。
-    pub(super) fn resolve_sdk_peer(&self, target: &str) -> Option<ShortDeviceId> {
+    pub(crate) fn resolve_sdk_peer(&self, target: &str) -> Option<ShortDeviceId> {
+        self.resolve_sdk_identity(target).map(|peer| peer.short_id)
+    }
+
+    /// 发现别名只用于索引已认证路由。涉及持久关联时调用方还要校验完整证书 DID。
+    pub(super) fn resolve_sdk_identity(&self, target: &str) -> Option<interconnect_core::sdk::PeerIdentity> {
         let routes = self.engine.routing_handle()?;
         if let Some(peer) = routes.resolve_peer(target) {
-            return Some(peer.short_id);
+            return Some(peer);
         }
         let id = self
             .transport
@@ -263,9 +261,7 @@ impl Runtime {
             .unwrap()
             .get(&target.to_ascii_uppercase())
             .copied()?;
-        routes
-            .resolve_peer(&id.to_string())
-            .map(|peer| peer.short_id)
+        routes.resolve_peer(&id.to_string())
     }
 
     fn run_sdk_business(
@@ -288,10 +284,11 @@ impl Runtime {
         let mut route_activities = crate::continuity::session::route_activity::RouteActivityRegistry::default();
         crate::services::notify_trans::session_activity::register(&mut route_activities, self.plugin_host.notify_trans.clone());
         let mut activities = super::native_activity::NativeActivities::new(route_activities, routes.clone());
-        let mut attempts = HashMap::new();
+        let mut attempts = RecentAttempts::default();
         let mut pending_plans = HashMap::<String, Instant>::new();
         let mut observed_metadata = Vec::new();
         let mut next_cached_connection = Instant::now();
+        let mut next_cloud_battery = Instant::now();
         while !stop.is_stopped() {
             if let Ok(event) = sdk_events.recv_timeout(Duration::from_millis(100)) {
                 for event in std::iter::once(event).chain(sdk_events.try_iter().take(128)) {
@@ -334,6 +331,12 @@ impl Runtime {
                 self.handle_xiaomi_service_message(&stop, message);
             }
             self.sync_sdk_readiness(&snapshot);
+            if Instant::now() >= next_cloud_battery && !snapshot.message_center_peers.is_empty() {
+                next_cloud_battery = Instant::now() + Duration::from_secs(120);
+                let peers = snapshot.message_center_peers.iter()
+                    .map(|entry| entry.peer.short_id.to_string()).collect::<HashSet<_>>();
+                self.refresh_cloud_batteries(peers.into_iter().collect());
+            }
             self.reconcile_ringfind();
             self.reconcile_hotspot();
             self.auto_connect_sdk_peers(&snapshot, &mut attempts);
@@ -528,7 +531,7 @@ impl Runtime {
                 }
                 if let Some(account) = self.current_credential() {
                     let _ = crate::continuity::discovery::endpoint_cache::upsert_endpoint_entry(
-                        &self.config.data_dir,
+                        &self.identity_data_dir(),
                         Some(account.user_id.as_str()),
                         &id,
                         |obj| {
@@ -751,7 +754,7 @@ impl Runtime {
     fn auto_connect_sdk_peers(
         &self,
         snapshot: &interconnect_core::sdk::EngineSnapshot,
-        attempts: &mut HashMap<String, Instant>,
+        attempts: &mut RecentAttempts,
     ) {
         use interconnect_core::sdk::host_adapter::HostAdapter;
         if !snapshot.wlan_connect_ready {
@@ -763,11 +766,10 @@ impl Runtime {
         };
         let mut local_interfaces = None;
         let now = Instant::now();
-        attempts.retain(|_, at| now.duration_since(*at) < Duration::from_secs(30));
+        attempts.expire(now);
         for candidate in &snapshot.peers {
             if !candidate.supports_automatic_session()
                 || !candidate.matches_account_hash(account.account_hash)
-                || attempts.contains_key(&candidate.device_id)
                 || candidate
                     .device_id
                     .eq_ignore_ascii_case(&host.local_device.local_ble_short_id.to_string())
@@ -792,18 +794,16 @@ impl Runtime {
                     true
                 })
                 .collect();
-            if valid_addrs.is_empty() {
-                continue;
-            }
+            let Some(&endpoint) = valid_addrs.first() else { continue };
+            let alias = self.transport.sdk_peer_aliases.lock().unwrap()
+                .get(&candidate.device_id.to_ascii_uppercase()).copied();
             let ready = snapshot.message_center_peers.iter().any(|entry| {
                 entry.medium == MediumKind::Wlan
                     && (entry.peer.matches(&candidate.device_id)
-                        || entry.peer.endpoint.is_some_and(|addr| {
-                            valid_addrs.iter().any(|candidate| candidate.ip() == addr.ip())
-                        }))
+                        || alias == Some(entry.peer.short_id)
+                        || entry.peer.endpoint.is_some_and(|addr| valid_addrs.contains(&addr)))
             });
-            if !ready {
-                attempts.insert(candidate.device_id.clone(), now);
+            if !ready && attempts.begin(&candidate.device_id, endpoint, now) {
                 let expected = self.resolve_expected_cert_short_id(&candidate.device_id);
                 if let Err(error) = self
                     .engine
@@ -829,7 +829,7 @@ impl Runtime {
                 let account = self.current_credential()?;
                 let short_id = ShortDeviceId::from_hex(advertised_id)?;
                 let did = super::sync::devices::peer_did_for_short_id_in_account(
-                    &self.config.data_dir,
+                    &self.identity_data_dir(),
                     advertised_id,
                     &account.user_id,
                 )?;
@@ -841,29 +841,33 @@ impl Runtime {
     fn auto_connect_cached_sdk_peers(
         &self,
         snapshot: &interconnect_core::sdk::EngineSnapshot,
-        attempts: &mut HashMap<String, Instant>,
+        attempts: &mut RecentAttempts,
     ) {
         if !snapshot.wlan_connect_ready {
             return;
         }
         use interconnect_core::sdk::host_adapter::HostAdapter;
-        let local_short_id = self.sdk_host.snapshot().local_device.local_ble_short_id;
+        let host = self.sdk_host.snapshot();
+        let local_short_id = host.local_device.local_ble_short_id;
         let mut local_interfaces = None;
-        let Some(account) = self.current_credential() else {
+        let Some(account) = host.account.filter(|identity| {
+            self.current_credential().is_some_and(|token| token.user_id == identity.user_id)
+        }) else {
             return;
         };
+        let root = self.identity_data_dir();
         let Some(endpoints) = crate::continuity::discovery::endpoint_cache::load_account_endpoints(
-            &self.config.data_dir,
+            &root,
             Some(&account.user_id),
         ) else {
             return;
         };
         let paths = crate::continuity::identity::bootstrap::BootstrapPaths::for_data_dir(
-            &self.config.data_dir,
+            &root,
         );
         let now = Instant::now();
         for (id, _) in endpoints.iter().take(128) {
-            if attempts.contains_key(id)
+            if attempts.recent(id)
                 || id.eq_ignore_ascii_case(&local_short_id.to_string())
             {
                 continue;
@@ -889,13 +893,14 @@ impl Runtime {
                 .any(|entry| entry.medium == MediumKind::Wlan && entry.peer.short_id == peer)
                 || snapshot.peers.iter().any(|candidate| {
                     candidate.device_id.eq_ignore_ascii_case(id)
+                        && candidate.matches_account_hash(account.account_hash)
                         && !candidate.kcp_socket_addresses().is_empty()
                 })
             {
                 continue;
             }
             if let Some(endpoint) = super::sync::fallback_persisted_kcp_addr(
-                &self.config.data_dir,
+                &root,
                 id,
                 Some(&account.user_id),
             ) {
@@ -909,7 +914,9 @@ impl Runtime {
                         continue;
                     }
                 }
-                attempts.insert(id.clone(), now);
+                if !attempts.begin(id, endpoint, now) {
+                    continue;
+                }
                 if let Err(error) = self.engine.connect_verified_endpoint(peer, endpoint) {
                     tracing::debug!(code = error.code().as_str(), %error, "SDK 历史端点暂不可用");
                     if super::sdk_errors::pause_connection_batch(error.code()) { break; }

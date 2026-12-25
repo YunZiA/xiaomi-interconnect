@@ -47,10 +47,17 @@ pub(crate) struct CentralSharedState {
     inner: Mutex<CentralInner>,
 }
 
+/// 仅在等待 didConnect 的阶段区分无错误断开与明确的连接失败。
+pub(super) enum ConnectEvent {
+    Connected,
+    Interrupted,
+    Failed(String),
+}
+
 struct CentralInner<P = SendObj> {
     peripherals: HashMap<[u8; 16], CachedPeripheral<P>>,
     active_scan: Option<ActiveScan>,
-    connect_waiters: HashMap<[u8; 16], oneshot::Sender<std::result::Result<(), String>>>,
+    connect_waiters: HashMap<[u8; 16], oneshot::Sender<ConnectEvent>>,
     links: HashMap<[u8; 16], Arc<PeripheralLinkState>>,
 }
 
@@ -67,6 +74,24 @@ impl<P> CentralInner<P> {
     /// 判断外设是否正在连接或处于活跃 GATT 链路中；受保护条目绝不可被淘汰。
     fn is_protected(&self, uuid: &[u8; 16]) -> bool {
         self.links.contains_key(uuid) || self.connect_waiters.contains_key(uuid)
+    }
+
+    /// 同一外设交接时，上一轮取消的回调可能到达新一轮的建连窗口。
+    /// 此时尚未发现服务，交给等待者决定是否重连。已建链的断开始终终止通知流。
+    fn disconnected(
+        &mut self,
+        uuid: &[u8; 16],
+        error: Option<&str>,
+    ) -> Option<Arc<PeripheralLinkState>> {
+        if let Some(waiter) = self.connect_waiters.remove(uuid) {
+            if let Some(reason) = error {
+                let _ = waiter.send(ConnectEvent::Failed(reason.to_owned()));
+            } else {
+                let _ = waiter.send(ConnectEvent::Interrupted);
+                return None;
+            }
+        }
+        self.links.remove(uuid)
     }
 
     /// 清理超过空闲 TTL 且未受活跃链路/连接等待保护的缓存条目。
@@ -307,7 +332,7 @@ define_class!(
                 .connect_waiters
                 .remove(&uuid_bytes);
             if let Some(tx) = waiter {
-                let _ = tx.send(Ok(()));
+                let _ = tx.send(ConnectEvent::Connected);
             }
         }
 
@@ -334,7 +359,7 @@ define_class!(
                 .connect_waiters
                 .remove(&uuid_bytes);
             if let Some(tx) = waiter {
-                let _ = tx.send(Err(desc));
+                let _ = tx.send(ConnectEvent::Failed(desc));
             }
         }
 
@@ -352,27 +377,11 @@ define_class!(
             let Some(uuid_bytes) = (unsafe { nsuuid_to_bytes(identifier) }) else {
                 return;
             };
-            let reason = if error.is_null() {
-                "外设已断开连接".to_string()
-            } else {
-                unsafe { nserror_description(error) }
-            };
-            let (waiter, link) = {
-                let mut guard = self
-                    .ivars()
-                    .inner
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                (
-                    guard.connect_waiters.remove(&uuid_bytes),
-                    guard.links.remove(&uuid_bytes),
-                )
-            };
-            if let Some(tx) = waiter {
-                let _ = tx.send(Err(reason.clone()));
-            }
+            let reason = (!error.is_null()).then(|| unsafe { nserror_description(error) });
+            let link = self.ivars().inner.lock().unwrap_or_else(|e| e.into_inner())
+                .disconnected(&uuid_bytes, reason.as_deref());
             if let Some(link) = link {
-                link.on_disconnected(reason);
+                link.on_disconnected(reason.unwrap_or_else(|| "外设已断开连接".to_owned()));
             }
         }
     }
@@ -510,24 +519,29 @@ impl CentralContext {
     }
 
     /// 发起外设物理连接并返回连接结果通知通道。
-    pub(crate) fn connect_peripheral(
+    pub(super) fn connect_peripheral(
         &self,
         uuid_bytes: [u8; 16],
         peripheral: &SendObj,
-    ) -> oneshot::Receiver<std::result::Result<(), String>> {
+        link: Arc<PeripheralLinkState>,
+    ) -> oneshot::Receiver<ConnectEvent> {
         let (tx, rx) = oneshot::channel();
-        {
-            let mut guard = self
-                .shared
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(old) = guard.connect_waiters.insert(uuid_bytes, tx) {
-                let _ = old.send(Err("已被新的连接请求取代".to_string()));
-            }
-        }
         let peripheral = peripheral.clone();
+        let shared = self.shared.clone();
         self.exec_on_queue(move |manager| {
+            // 状态检查、登记等待者和提交连接与系统回调共用串行队列。
+            let state: isize = unsafe { msg_send![peripheral.as_ref(), state] };
+            shared.inner.lock().unwrap_or_else(|e| e.into_inner())
+                .links.insert(uuid_bytes, link);
+            if state == CB_PERIPHERAL_STATE_CONNECTED {
+                let _ = tx.send(ConnectEvent::Connected);
+                return;
+            }
+            let old = shared.inner.lock().unwrap_or_else(|e| e.into_inner())
+                .connect_waiters.insert(uuid_bytes, tx);
+            if let Some(old) = old {
+                let _ = old.send(ConnectEvent::Failed("已被新的连接请求取代".to_owned()));
+            }
             let nil: *const AnyObject = ptr::null();
             let _: () = unsafe {
                 msg_send![manager, connectPeripheral: peripheral.as_ref(), options: nil]
@@ -554,16 +568,6 @@ impl CentralContext {
             let _: () =
                 unsafe { msg_send![manager, cancelPeripheralConnection: peripheral.as_ref()] };
         });
-    }
-
-    /// 注册活跃 GATT 客户端链路状态以接收断开回调。
-    pub(crate) fn register_link(&self, uuid_bytes: [u8; 16], state: Arc<PeripheralLinkState>) {
-        self.shared
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .links
-            .insert(uuid_bytes, state);
     }
 
     /// 注销 GATT 客户端链路状态（仅当映射中仍是同一链路实例时移除）。
@@ -669,6 +673,27 @@ mod tests {
         let mut bytes = [0u8; 16];
         bytes[12..16].copy_from_slice(&index.to_be_bytes());
         bytes
+    }
+
+    #[test]
+    fn clean_disconnect_only_preserves_a_link_during_connect() {
+        let mut inner = CentralInner::<u32>::new();
+        let id = make_uuid(3);
+        let link = PeripheralLinkState::new();
+        inner.links.insert(id, link.clone());
+        let (tx, mut rx) = oneshot::channel();
+        inner.connect_waiters.insert(id, tx);
+        assert!(inner.disconnected(&id, None).is_none());
+        assert!(matches!(rx.try_recv(), Ok(ConnectEvent::Interrupted)));
+        assert!(Arc::ptr_eq(&inner.disconnected(&id, None).unwrap(), &link));
+        assert!(!inner.is_protected(&id));
+
+        inner.links.insert(id, link.clone());
+        let (tx, mut rx) = oneshot::channel();
+        inner.connect_waiters.insert(id, tx);
+        assert!(Arc::ptr_eq(&inner.disconnected(&id, Some("失败")).unwrap(), &link));
+        assert!(matches!(rx.try_recv(), Ok(ConnectEvent::Failed(_))));
+        assert!(!inner.is_protected(&id));
     }
 
     fn make_obs_with_mfg(company_id: u16) -> BleScanObservation {

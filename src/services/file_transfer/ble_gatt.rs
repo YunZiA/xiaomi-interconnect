@@ -32,6 +32,8 @@ use std::time::Duration;
 use tokio::time::sleep;
 use tracing::{debug, info, warn};
 
+mod basic;
+
 pub(crate) struct MiShareGattSession(GattClient);
 
 impl std::ops::Deref for MiShareGattSession {
@@ -110,11 +112,11 @@ impl MiShareGattSession {
         };
         use crate::services::file_transfer::protocol::{
             evaluate_mishare_send_request_response, validate_mishare_complete_response,
-            MiShareFileInfo, MiShareFileSendComplete, MiShareFileSendCompleteResponse,
-            MiShareFileSendProtocol, MiShareFileSendRequest, MiShareFileSendRequestResponse,
+            MiShareFileSendComplete, MiShareFileSendCompleteResponse,
+            MiShareFileSendProtocol, MiShareFileSendRequestResponse,
             MiShareSendRequestReply, MishareControlSession, MISHARE_TAG_FILE_SEND_CANCEL,
             MISHARE_TAG_FILE_SEND_COMPLETE, MISHARE_TAG_FILE_SEND_COMPLETE_RESPONSE,
-            MISHARE_TAG_FILE_SEND_ERROR, MISHARE_TAG_FILE_SEND_REQUEST,
+            MISHARE_TAG_FILE_SEND_ERROR,
             MISHARE_TAG_FILE_SEND_RESPONSE,
         };
 
@@ -136,7 +138,6 @@ impl MiShareGattSession {
         let file_name = meta.file_name.clone();
         let file_size = meta.file_size;
         let mime_type = meta.mime_type.clone();
-        let sha256_hash = meta.sha256_hash.clone();
 
         let mut notify_stream = self
             .subscribe_notifications()
@@ -150,21 +151,32 @@ impl MiShareGattSession {
         );
         let channel = ChannelRpcClient::new();
         let mut proxy = BleProxyChannel::new(channel.user_security_key());
-        let service_name = "com.miui.mishare.connectivity:miShareBasic".to_string();
-        // 策略禁用 Wi-Fi Direct 时保留 BLE 路由；请求介质 32 表示 P2P。
-        let p2p_upgrade = p2p.p2p_upgrade_allowed(false)
+        let service_name = super::channel_adapter::MISHARE_SERVICE_NAME.to_owned();
+        let mode = identity.as_ref()
+            .and_then(|id| crate::host::device_profile::DeviceMode::from_device_type(id.device_type))
+            .unwrap_or_default();
+        let wire = mode.mishare();
+        let native = mode == crate::host::device_profile::DeviceMode::MacBook;
+        let mut upgrade = super::ble_upgrade::Upgrade::new(mode);
+        let mut basic_route = basic::BasicRoute::default();
+        let private_data = channel.connection_private_data_for_device(
+            wire.app_id, wire.platform_type, 2, mode.certificate_type().try_into()?,
+        );
+        // MacBook 先打开 BLE Basic 通道，文件获准后再查询手机的临时网络。
+        let mut request_p2p = p2p.service_upgrade_allowed(&service_name, false) && p2p.p2p_upgrade_allowed(false);
+        anyhow::ensure!(!native || request_p2p, "异网直连不可用，请将手机和 Mac 连接到同一局域网");
+        let p2p_upgrade = (request_p2p && !native)
             .then(|| p2p.build_p2p_upgrade_query_frame());
         let request_frame = business_request(
             false,
             service_name.clone(),
-            channel.connection_private_data_for_app("com.miui.mishare.connectivity"),
+            private_data.clone(),
             0x30,
             15_000,
             if p2p_upgrade.is_some() { 32 } else { 2 },
         );
         let mut request_inner = request_inner_frame(request_frame);
         request_inner.upgrade = p2p_upgrade;
-        let request_inner_bytes = encode_logi_conn_inner_frame(&request_inner)?;
         let mc_request_inner =
             crate::continuity::netbus::ble_session::message_center_request(false);
         let open_mc_first = local_device_info.is_some();
@@ -192,7 +204,7 @@ impl MiShareGattSession {
             link.take_private_data(),
             false,
             p2p.wifi_capabilities(Some(false)),
-        ).sync_packet()?;
+        ).with_identity(identity.as_ref()).sync_packet()?;
         self.write_payload(&phys_packet).await?;
 
         let mut mc_peer_logical_id = 1_u8;
@@ -207,12 +219,10 @@ impl MiShareGattSession {
         let mut stream_acked_by_phone = false;
         let mut complete_sent = false;
         let file_id = "1".to_string();
-        let now_sec = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
         let channel_res: Result<String> = async {
             loop {
+                stop.check()?;
+                anyhow::ensure!(!cancel(), "互传发送已取消");
                 let wait_dur = link.wait_duration(|| if stream_acked_by_phone {
                     Duration::from_millis(2500)
                 } else if stream_finished_at.is_some() {
@@ -233,7 +243,7 @@ impl MiShareGattSession {
                             progress_cb(file_size, true);
                             return Ok("蓝牙".to_string());
                         }
-                        break;
+                        bail!("手机在互传完成前关闭了 BLE GATT 通知流");
                     }
                     BleBusinessFrame::Timeout => {
                         if link.on_timeout() {
@@ -272,19 +282,26 @@ impl MiShareGattSession {
                         if complete_sent {
                             bail!("互传数据已发送，但手机未确认业务完成");
                         }
-                        break;
+                        bail!("等待手机互传应答超时（{}）", upgrade.waiting_for());
                     }
                 };
                 let payload_mode = BlePayloadMode::Channel;
                 let payload = payload_mode.unwrap(&raw_payload);
 
-                let decoded_payload = payload_mode.connected_payload(payload, auth_state.active_keys.as_ref());
+                let (verified_route, decoded_payload) =
+                    payload_mode.connected_payload_with_route(payload, auth_state.active_keys.as_ref());
                 let channel_bytes = decoded_payload.as_ref();
 
                 if let Ok((PayloadModule::Networking, net_body)) =
                     decode_typed_module_payload(channel_bytes)
                 {
                     if let Ok(exchange) = parse_device_info_exchange(net_body) {
+                        if !mishare_route_requested && !native && verified_route == Some(1)
+                            && basic::use_ble_if_wifi_off(&mut request_inner, &exchange)
+                        {
+                            request_p2p = false;
+                            info!("手机已关闭 WLAN，互传使用蓝牙数据通道");
+                        }
                         match exchange {
                             DeviceInfoExchange::Request { device } => {
                                 info!(%self.endpoint, peer_name = %device.device_name, "MiShare GATT received phone TrustedDeviceInfoFrame request");
@@ -313,19 +330,26 @@ impl MiShareGattSession {
                             if let (Some(keys), Some((account_uid, cred))) =
                                 (auth_state.active_keys.as_ref(), local_cred)
                             {
-                                if let Ok(sync_info) = encrypted_sync_info(
-        15_000, 0x30, service_name.clone(), auth_state.peer_key_index, keys, account_uid, cred, &request_inner_bytes,
-    ) {
-        let sync_info = sync_info_inner_frame(sync_info);
-                                    if let Ok(packet) = encode_logical_packet(2, 0, logi_conn_id, &sync_info, None) {
-                                        let _ = self.write_payload(&packet).await;
-                                    }
-                                }
+                                let sync_info = encrypted_sync_info(
+                                    15_000, 0x30, service_name.clone(), auth_state.peer_key_index,
+                                    keys, account_uid, cred, &encode_logi_conn_inner_frame(&request_inner)?,
+                                )?;
+                                let sync_info = sync_info_inner_frame(sync_info);
+                                let packet = encode_logical_packet(2, 0, logi_conn_id, &sync_info, None)?;
+                                self.write_payload(&packet).await?;
+                            } else {
+                                bail!("缺少互传基础通道认证材料");
                             }
                         }
                     }
                 }
                 if let Ok(proto) = decode_channel_protocol(channel_bytes) {
+                    if native && !basic_route.accepts(
+                        &raw_payload, verified_route, &channel, &proto, proxy.channel_id() != 0,
+                    ) {
+                        warn!("忽略未匹配互传基础通道的代理帧");
+                        continue;
+                    }
                     if proto.protocol_type == CHANNEL_PROTOCOL_RESPONSE_CREATE_PROXY_CHANNEL
                         || proto.protocol_type == CHANNEL_PROTOCOL_RESPONSE_PEER_PORT
                     {
@@ -338,48 +362,17 @@ impl MiShareGattSession {
                         );
                         if cancel() { bail!("互传发送已取消"); }
                         ft_engine.set_transfer_phase(transfer_id, super::engine::TransferPhase::AwaitingAcceptance);
-                        let req_proto = MiShareFileSendProtocol {
-                            tag: MISHARE_TAG_FILE_SEND_REQUEST,
-                            body: MiShareFileSendRequest {
-                                request_id: 1,
-                                device_name: if local_device_name.is_empty() {
-                                    crate::paths::default_device_name().to_string()
-                                } else {
-                                    local_device_name.to_string()
-                                },
-                                job_id: transfer_id.to_string(),
-                                thumbnail: Vec::new(),
-                                file_info: vec![MiShareFileInfo {
-                                    name: file_name.clone(),
-                                    size: file_size,
-                                    id: file_id.clone(),
-                                    hash: sha256_hash.clone(),
-                                    mime_type: mime_type.clone(),
-                                    create_time: now_sec,
-                                    modify_time: now_sec,
-                                    thumb: Vec::new(),
-                                    is_support: true,
-                                    thumb_info: Vec::new(),
-                                }],
-                                action: String::new(),
-                                android_action: String::new(),
-                                extend_param: String::new(),
-                                text: String::new(),
-                                pkg_name: "com.miui.mishare.connectivity".to_string(),
-                                title: String::new(),
-                                sub_title: String::new(),
-                                param: String::new(),
-                                version: 1,
-                                action_v2: String::new(),
-                                link: String::new(),
+                        upgrade.sent_request()?;
+                        let req_proto = super::FileTransferEngine::file_send_request(&meta, local_device_name);
+                        if native {
+                            let keys = auth_state.active_keys.as_ref().context("互传基础通道尚未认证")?;
+                            for packet in proxy.authenticated_business_packets(peer_logical_id, &req_proto, keys)? {
+                                self.write_payload(&packet).await?;
                             }
-                            .encode_to_vec(),
-                            version: 1,
-                        }
-                        .encode_to_vec();
-                        for packet in proxy.business_packets(peer_logical_id, &req_proto)? {
-                            let tp = packet?;
-                            self.write_payload(&tp).await?;
+                        } else {
+                            for packet in proxy.business_packets(peer_logical_id, &req_proto)? {
+                                self.write_payload(&packet?).await?;
+                            }
                         }
                         continue;
                     } else if proto.protocol_type == CHANNEL_PROTOCOL_EXTERNAL_DATA
@@ -390,7 +383,7 @@ impl MiShareGattSession {
                             decode_proxy_channel_business_packet(raw_ext, proxy.key());
                         let business = decoded.as_deref().unwrap_or(raw_ext);
 
-                        if parse_file_stream_accept(business).is_ok() && !file_stream_sent {
+                        if file_meta_sent && !file_stream_sent && parse_file_stream_accept(business).is_ok() {
                             file_stream_sent = true;
                             info!(%self.endpoint, "Phone accepted MiShare Packet::FromFile! Streaming file chunks over GATT");
                             let outbound_file = std::fs::File::open(file_path)
@@ -432,7 +425,7 @@ impl MiShareGattSession {
                             stream_finished_at = Some(std::time::Instant::now());
                         }
 
-                        if parse_file_stream_success(business).is_ok() {
+                        if file_stream_sent && parse_file_stream_success(business).is_ok() {
                             stream_acked_by_phone = true;
                             if !complete_sent {
                                 complete_sent = true;
@@ -474,6 +467,16 @@ impl MiShareGattSession {
                                         } => {
                                             peer_task_id = accepted_task_id;
                                         }
+                                    }
+                                    if let Some(transfer) = upgrade.accepted(resp.request_id, logi_conn_id, peer_task_id.clone())? {
+                                        let keys = auth_state.active_keys.as_ref().context("互传基础通道尚未认证")?;
+                                        anyhow::ensure!(p2p.service_upgrade_allowed(&service_name, false)
+                                            && p2p.p2p_upgrade_allowed(false) && !cancel(),
+                                            "异网许可已撤销，请在同一局域网重试");
+                                        let credential = local_cred.context("缺少互传数据通道认证材料")?;
+                                        let packet = transfer.packet(p2p, keys, auth_state.peer_key_index, credential)?;
+                                        self.write_payload(&packet).await?;
+                                        continue;
                                     }
                                     if !file_meta_sent {
                                         file_meta_sent = true;
@@ -540,32 +543,50 @@ impl MiShareGattSession {
                             if logi.local_id != 0 && logi.remote_id != 0 {
                                 if is_mc_frame {
                                     mc_peer_logical_id = logi.local_id as u8;
-                                } else {
+                                } else if !native {
                                     peer_logical_id = logi.local_id as u8;
                                 }
                             }
                             if let Ok(inner) =
                                 decode_protocol_logical_frame(logi, auth_state.active_keys.as_ref())
                             {
+                                if let Some(keys) = auth_state.active_keys.as_ref() {
+                                    if let Some(packet) = upgrade.handle_negotiation(logi, &inner, p2p, keys)? {
+                                        self.write_payload(&packet).await?;
+                                        continue;
+                                    }
+                                }
                                 if let Some(ref upg) = inner.upgrade {
                                     if let Some(ref avail) = upg.server_available {
+                                        if !request_p2p || is_mc_frame
+                                            || !logi.encrypt || auth_state.active_keys.is_none()
+                                            || !p2p.service_upgrade_allowed(&service_name, false)
+                                        {
+                                            bail!("未授权的互传直连请求，请在同一局域网下重试");
+                                        }
                                         if let Some(ref srv_cfg) = avail.server_config {
                                             if let Some(ref p2p_cfg) = srv_cfg.wifi_p2p_config {
+                                                let approval = upgrade.take_offer(logi, logi_conn_id)?;
+                                                use crate::host::logging::{FallbackRoute, Reason, Stage, Timer};
+                                                let timer = Timer::start(Stage::P2p);
                                                 let result = ft_engine.send_file_via_p2p_kcp_with_progress(
-                                                    p2p_cfg, file_path, transfer_id, local_device_name,
+                                                    p2p_cfg, file_path, &meta, approval, local_device_name,
                                                     fallback_short_id, auth_state.active_keys.as_ref(),
                                                     auth_state.completed_key().map(|_| auth_state.peer_key_index).or(peer_key_index),
                                                     local_cred, identity.as_ref(),
                                                     local_device_info, p2p, stop, cancel, &mut progress_cb,
                                                 );
+                                                timer.finish(result.is_err().then_some(Reason::Unavailable));
                                                 match result {
                                                     Ok(_) => {
                                                         progress_cb(file_size, true);
                                                         return Ok("Wi-Fi 直连".to_string());
                                                     }
                                                     Err(error) if cancel() || stop.is_stopped()
+                                                        || mode == crate::host::device_profile::DeviceMode::MacBook
                                                         || error.is::<super::engine::MishareBusinessPhaseError>() => return Err(error),
                                                     Err(error) => {
+                                                        Timer::fallback(FallbackRoute::P2pToBle, Reason::Unavailable);
                                                         warn!(%error, "互传 P2P 尚未进入业务阶段，继续 BLE 传输");
                                                     }
                                                 }
@@ -585,7 +606,11 @@ impl MiShareGattSession {
                                                     resp.status
                                                 );
                                             }
-                                            let _ = auth_state.acknowledge(self, (2, peer_logical_id, logi_conn_id), None).await;
+                                            if native {
+                                                peer_logical_id = basic_route.confirm(logi, logi_conn_id)?;
+                                                info!("互传基础通道已认证，等待代理开通");
+                                            }
+                                            auth_state.acknowledge(self, (basic::LOCAL, peer_logical_id, logi_conn_id), None).await?;
                                         }
                                     }
                                     Some(frame @ (logi_conn_inner_frame::Frame::AuthHandshake(_) | logi_conn_inner_frame::Frame::SyncInfo(_))) => {
@@ -599,7 +624,7 @@ impl MiShareGattSession {
                                             } else {
                                                 request_inner_frame(business_request(
                                                     true, service_name.clone(),
-                                                    channel.connection_private_data_for_app("com.miui.mishare.connectivity"),
+                                                    private_data.clone(),
                                                     0x30, 15_000, 2,
                                                 ))
                                             };
@@ -609,8 +634,8 @@ impl MiShareGattSession {
                                     Some(logi_conn_inner_frame::Frame::Disconnect(disc)) => {
                                         if logi.logi_conn_id == logi_conn_id {
                                             bail!(
-                                                "目标设备关闭了蓝牙隔空互传通道 (code={})，请确保目标手机与电脑处于同一局域网或点亮手机屏幕开启发现",
-                                                disc.reason
+                                                "手机在{}阶段关闭了蓝牙互传通道 (status={})",
+                                                upgrade.waiting_for(), disc.status
                                             );
                                         }
                                     }
@@ -620,7 +645,6 @@ impl MiShareGattSession {
                         }
                 }
             }
-            bail!("MiShare BLE GATT channel closed before transfer completed")
         }
         .await;
         channel_res.context("MiShare transfer over BLE GATT failed")

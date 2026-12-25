@@ -7,6 +7,7 @@
 //! - 维护规范化对端 ID 与 UI 设备 ID 的别名映射，并生成系统 Wi-Fi 自动连接动作。
 
 use super::{HotspotDeviceState, HotspotMessage, HotspotPhase, HotspotService, HotspotWifiState};
+use crate::host::logging::{Operation, Trace};
 use interconnect_core::sdk::{ChannelLeaseId, ChannelLeaseKey, DeliveryReceipt, DeliveryState};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +24,7 @@ pub(crate) const WLAN_TRUST_CANDIDATES: [u32; 3] = [0x30, 0x28, 0x10];
 /// 单次热点控制操作的唯一令牌。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HotspotToken {
+    pub(crate) trace: Trace,
     /// 认证对端短 ID（若尚未解析到认证对端，则与 `target` 相同），统一大写。
     pub(crate) peer: String,
     /// UI 与设备列表使用的目标设备 ID，统一大写。
@@ -51,6 +53,7 @@ pub(crate) enum HotspotAction {
     },
     /// 收到手机 `OpenSuccess` 后触发本机自动连接热点 Wi-Fi。
     AutoConnectWifi {
+        trace: Trace,
         target: String,
         token_id: u64,
         ssid: String,
@@ -137,6 +140,7 @@ impl HotspotRemoteBook {
         }
         self.peer_to_target.insert(peer.clone(), target.clone());
         let token = HotspotToken {
+            trace: Trace::background(Operation::Hotspot),
             peer: peer.clone(),
             target: target.clone(),
             id: self.sequence,
@@ -194,6 +198,7 @@ impl HotspotRemoteBook {
         let need_remote_close = was_active || prev_submitted;
         self.peer_to_target.insert(peer.clone(), target.clone());
         let token = HotspotToken {
+            trace: Trace::background(Operation::Hotspot),
             peer,
             target: target.clone(),
             id: self.sequence,
@@ -301,6 +306,7 @@ impl HotspotRemoteBook {
                 target_key.to_owned(),
                 OperationEntry {
                     token: HotspotToken {
+                        trace: Trace::background(Operation::Hotspot),
                         peer: target_key.to_owned(),
                         target: target_key.to_owned(),
                         id,
@@ -323,6 +329,7 @@ impl HotspotRemoteBook {
         };
         if !ssid.trim().is_empty() {
             self.pending_wifi.push_back(HotspotAction::AutoConnectWifi {
+                trace: self.operations.get(target_key)?.token.trace,
                 target: target_key.to_owned(),
                 token_id,
                 ssid,
@@ -798,6 +805,7 @@ mod tests {
                 ssid,
                 password,
                 encrypt_type,
+                ..
             }] => {
                 assert_eq!(target, "UI_ALIAS_1");
                 assert_eq!(ssid, "ExamplePhoneAP");

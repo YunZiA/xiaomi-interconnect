@@ -96,6 +96,15 @@ pub trait WifiP2pDriver: Send + Sync + 'static {
     /// 按给定参数加入对端 GO 组；在 `stop` 触发时须尽快中止并返回错误。
     fn join_group(&self, config: &P2pJoinConfig, stop: StopToken)
         -> anyhow::Result<P2pAssociation>;
+
+    /// 准入可在扫描或重试期间撤回。支持分步关联的驱动须在每次实际变更网络前复查。
+    fn join_group_while(
+        &self, config: &P2pJoinConfig, stop: StopToken, active: &dyn Fn() -> bool,
+    ) -> anyhow::Result<P2pAssociation> {
+        stop.check()?;
+        anyhow::ensure!(active(), "Wi-Fi 入组许可已撤销");
+        self.join_group(config, stop)
+    }
 }
 
 /// 无无线网卡或未装配驱动时使用，保持 WLAN 等其他介质仍可用。

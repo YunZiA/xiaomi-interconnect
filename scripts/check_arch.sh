@@ -209,6 +209,11 @@ check_absent \
     'Arc<([^>]*::)?Adapter>|\bble_adapter\(\)|\bhas_ble_adapter\(' \
     src/runtime/ src/services/
 
+check_absent \
+    "BLE 剪贴板同步不得驱逐手机上的整机记录，下线通知由 SDK 在停止时发送" \
+    '\bbuild_device_offline_notify\b|\.claim_eviction\s*\(' \
+    src/runtime/sync/ble_inbound/ src/services/clipboard/ --glob '*.rs'
+
 # Gate 3: 持久化端点/密钥与默认数据目录单源约束
 check_absent \
     "ble-wlan-endpoints.json 只能出现在 endpoint_cache.rs" \

@@ -4,6 +4,25 @@ use super::express::{TlvBytes, TlvExpressFrame};
 use super::messages::*;
 use crate::services::file_transfer::FileTransferEngine;
 use prost::Message;
+use crate::continuity::channel_rpc::{EncryptedChannelStream, unwrap_packet_bytes};
+
+/// 等待审批或操作 TCP 时推进加密控制流。单分片的取消和错误要立即中止数据操作，
+/// 不消费排队的帧，以免提前取走下一条流许可或任务完成通知。
+pub(crate) fn socket_confirmation_alive(stream: &mut EncryptedChannelStream<'_>) -> bool {
+    stream.inspect_pending_control(|packet| {
+        let Ok(payload) = unwrap_packet_bytes(packet) else { return true; };
+        let message = match TlvExpressFrame::decode(payload) {
+            Ok(TlvExpressFrame::Bytes(bytes)) if bytes.msg_type == 0 => {
+                MiShareFileSendProtocol::decode(bytes.data.as_slice())
+            }
+            Ok(_) => return true,
+            Err(_) => MiShareFileSendProtocol::decode(payload),
+        };
+        !message.is_ok_and(|proto| {
+            matches!(proto.tag, MISHARE_TAG_FILE_SEND_CANCEL | MISHARE_TAG_FILE_SEND_ERROR)
+        })
+    }).unwrap_or(false)
+}
 
 /// 入站 `FileSendRequest`（`tag = 1`）的裁决结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +148,19 @@ impl FileTransferEngine {
     }
 }
 
+impl MiShareFileSendRequest {
+    /// 兼容通道沿用旧任务键，便于控制帧与独立数据通道找到同一条记录。
+    pub(in crate::services::file_transfer) fn legacy_progress_id(&self) -> String {
+        if self.job_id.is_empty() {
+            format!("inbound-{}", self.request_id)
+        } else if self.job_id.starts_with("inbound-") {
+            self.job_id.clone()
+        } else {
+            format!("inbound-{}", self.job_id)
+        }
+    }
+}
+
 /// 单条 Express 控制通道的分片缓冲；不同连接不得共享未完成的消息。
 #[derive(Default)]
 pub struct MishareControlSession {
@@ -194,12 +226,12 @@ pub fn try_handle_mishare_control_frame_for_peer(
     MishareControlSession::default().handle(context, plaintext, authenticated_account, alive)
 }
 
-/// Socket-Proxy 已重组控制帧，并在保活期间取得本次人工确认；复用该结果而非再次弹窗。
+/// Socket-Proxy 已在保活期间取得本次接收决定。随决定传入本地进度标识，回复仍回显对端任务号。
 pub(crate) fn handle_mishare_control_frame_with_decision(
     context: &FileTransferEngine,
     plaintext: &[u8],
     authenticated_account: Option<&str>,
-    decision: Option<bool>,
+    decision: Option<(bool, &str)>,
     mut alive: impl FnMut() -> bool,
 ) -> Option<Vec<u8>> {
     try_handle_raw_mishare_protocol(
@@ -261,7 +293,7 @@ mod control_reassembly_tests {
             &engine,
             &frame.encode_to_vec(),
             None,
-            Some(false),
+            Some((false, "fixture-progress")),
             || true,
         )
         .unwrap();
@@ -335,7 +367,7 @@ fn try_handle_raw_mishare_protocol(
     context: &FileTransferEngine,
     plaintext: &[u8],
     authenticated_account: Option<&str>,
-    decision: Option<bool>,
+    decision: Option<(bool, &str)>,
     alive: &mut dyn FnMut() -> bool,
 ) -> Option<Vec<u8>> {
     let proto = MiShareFileSendProtocol::decode(plaintext).ok()?;
@@ -366,7 +398,7 @@ fn try_handle_raw_mishare_protocol(
             let user_accepted = if !context.is_inbound_enabled() || !alive() {
                 false
             } else {
-                decision.unwrap_or_else(|| {
+                decision.map(|(accepted, _)| accepted).unwrap_or_else(|| {
                     context.authorize_mishare_receive(
                         &file_name,
                         file_size,
@@ -386,13 +418,7 @@ fn try_handle_raw_mishare_protocol(
                 1
             };
             if reject_reason == 0 {
-                let tid = if task_id.is_empty() {
-                    format!("inbound-{req_id}")
-                } else if task_id.starts_with("inbound-") {
-                    task_id.clone()
-                } else {
-                    format!("inbound-{task_id}")
-                };
+                let tid = decision.map(|(_, id)| id.to_owned()).unwrap_or_else(|| req.legacy_progress_id());
                 for f in &req.file_info {
                     let fname = if f.name.is_empty() {
                         file_name.as_str()

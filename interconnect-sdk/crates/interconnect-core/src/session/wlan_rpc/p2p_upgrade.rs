@@ -33,6 +33,7 @@ const LAN_MEDIA: u32 = netbus_medium::WIFI_LAN
 
 /// 已在已认证 WLAN 子路由完成 `ServerQuery` / `ServerAvailable` 协商、待交给 SDK P2P 升级工作者的任务。
 pub(crate) struct WlanP2pUpgrade {
+    pub peer_on_lan: bool,
     pub service_name: String,
     pub wire_service: String,
     pub local_id: u8,
@@ -182,6 +183,9 @@ pub(super) fn decide_inbound_p2p_upgrade(
         return None;
     }
     let peer_on_lan = session_peer_on_lan(auth.transport());
+    if !p2p.service_upgrade_allowed(&request.service_name, peer_on_lan) {
+        return None;
+    }
     p2p.p2p_query_response_for_service(true, true, server_query, &local_info.ip, peer_on_lan)
 }
 

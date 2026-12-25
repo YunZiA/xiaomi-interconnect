@@ -1,5 +1,15 @@
 # 模块 05：设备状态感知与双向响铃查找 (`device_status_and_ringfind`)
 
+## MacBook 云端补充
+
+设备详情中先明确选择同账号的查找设备。当前认证库按完整证书 DID 匹配，短标识有歧义、账号不符、云目标重复或代次变化时拒绝。关联以证书 DID 摘要索引，云设备只能关联一个本地对端。改绑和解绑清理旧云端读数。
+
+设备在线与机型来自已认证会话。有效的本地 `deviceprofile` 电量在 120 秒内优先，超时后可用更新的云读数补充。已关联的在线对端定期读取 `/find/v3/device/status`，使用 `syncMode=0`，不发定位命令。充电字段或上报时间缺失时保留未知，不能借用位置时间。尚未确认 Networking 的 `PropBatteryGear` 能表示百分比。
+
+MacBook 主动响铃及停止分别检查目标组件能力。经 `/find/v2/device/command/send` 发送后，用新消息标识、组件和预期状态匹配回执，最多六轮。缺失、陈旧或冲突的回执均不能确认成功。结果未知时可以尝试停止。Mac 4.0.5 静态字段提供了解析线索，当前 Web 接口是否返回相同字段待测。依赖网络与手机查找设备服务，离线及反向响铃尚未验证。
+
+## 电脑兼容模式及历史记录
+
 > 文档状态：Linux 双向响铃已跑通；Windows BLE 已收到手机 RingFind 回复；KCP 实际链路仍需设备端验证。
 > 核心协议服务：`shared_channel` 业务 `deviceprofile` / `ringfind`（Android 侧包名 `com.milink.deviceprofile` / `com.miui.circulate.ringfind.sc`）
 > 涉及关键源码：

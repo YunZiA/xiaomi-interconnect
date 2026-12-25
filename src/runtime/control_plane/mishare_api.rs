@@ -250,12 +250,22 @@ impl Runtime {
                 }
             }
             "mishare.cancel" => {
-                let task_id = request
+                let Some(task_id) = request
                     .params
                     .get("task_id")
                     .or_else(|| request.params.get("transfer_id"))
                     .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
+                    .filter(|id| !id.trim().is_empty())
+                else {
+                    return Some(service_api_failure("invalid_params", "缺少互传任务编号"));
+                };
+                let Some(task) = self.file_transfer.get_progress(task_id) else {
+                    return Some(service_api_failure("transfer_not_found", "未找到互传任务"));
+                };
+                if task.phase.is_terminal() && !self.file_transfer.is_cancelled(task_id) {
+                    return Some(service_api_failure("transfer_finished", "互传任务已结束"));
+                }
+                // 保留 v1 返回的参考包长度。实际线路编号和封装由占有认证通道的工作线程决定。
                 let request_id = request
                     .params
                     .get("request_id")
@@ -274,7 +284,7 @@ impl Runtime {
                         version: 1,
                     }
                     .encode_to_vec();
-                service_api_success(serde_json::json!({
+                super::command_response(self.cancel_mishare_transfer(task_id), |_| serde_json::json!({
                     "status": "cancelled",
                     "task_id": task_id,
                     "packet_len": cancel_pkt.len(),
@@ -283,5 +293,35 @@ impl Runtime {
             _ => return None,
         };
         Some(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_changes_only_the_matching_live_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::open(dir.path()).unwrap();
+        for id in ["fixture-sending", "fixture-finished"] {
+            runtime.file_transfer.report_external_progress(
+                id, "fixture.txt", 3, 3, id == "fixture-finished",
+            );
+        }
+        let cancel = |params| runtime.dispatch_service_api_typed(&ServiceApiRequest {
+            version: crate::service_api::VERSION, method: "mishare.cancel".into(), params,
+        });
+        assert!(!cancel(serde_json::json!({})).ok);
+        assert!(!cancel(serde_json::json!({"task_id":"unknown"})).ok);
+        assert!(!cancel(serde_json::json!({"task_id":"fixture-finished"})).ok);
+        assert!(!runtime.file_transfer.is_cancelled("fixture-finished"));
+        assert!(!runtime.file_transfer.is_cancelled("fixture-sending"));
+        let result = cancel(serde_json::json!({"transfer_id":"fixture-sending"})).result.unwrap();
+        assert_eq!(result["status"], "cancelled");
+        assert!(runtime.file_transfer.is_cancelled("fixture-sending"));
+        assert!(runtime.file_transfer.get_progress("fixture-sending").unwrap().failed);
+        assert!(cancel(serde_json::json!({"task_id":"fixture-sending"})).ok);
+        runtime.shutdown_daemon_runtime();
     }
 }

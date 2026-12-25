@@ -21,6 +21,7 @@ use std::{collections::HashSet, net::{IpAddr, SocketAddr}};
 pub fn make_physical_request(
     device_name: &str,
     physical_device_id: &str,
+    device_type: u32,
     account_uid: &str,
     private_data: &[u8],
     peer_on_lan: Option<bool>,
@@ -41,7 +42,7 @@ pub fn make_physical_request(
             device_id: physical_device_id.to_owned(),
             has_temp_device_id: !uid_hash_hex.is_empty(),
             temp_device_id: uid_hash_hex,
-            device_type: 4,
+            device_type,
             device_name: device_name.to_owned(),
             field7_unknown: 0,
             field8_unknown: String::new(),
@@ -68,10 +69,10 @@ pub fn make_physical_request(
 
 /// 完整主动 WLAN 物理同步帧。首次证书引导与加密快速引导共用同一物理协议。
 pub fn encode_wlan_sync_request(
-    device_name: &str, physical_device_id: &str, account_uid: &str, private_data: &[u8],
+    device_name: &str, physical_device_id: &str, identity: &DeviceIdentity, private_data: &[u8],
     peer_on_lan: Option<bool>, p2p: &crate::transport::p2p::P2pPolicy,
 ) -> anyhow::Result<Vec<u8>> {
-    let request = make_physical_request(device_name, physical_device_id, account_uid, private_data, peer_on_lan, p2p)?;
+    let request = make_physical_request(device_name, physical_device_id, identity.device_type, &identity.uid, private_data, peer_on_lan, p2p)?;
     let outer = build_miconnect_physical_sync_request(random_nonzero_u32(), request)?;
     encode_trans_packet(TRANS_DATA_TYPE_PHYSICAL_PROTOCOL, &outer)
 }
@@ -136,9 +137,9 @@ mod tests {
     #[test]
     fn physical_info_only_lists_p2p_medium_when_supported() {
         let policy = crate::transport::p2p::P2pPolicy::default();
-        let request = make_physical_request("示例设备", "DEV12345", "", b"", Some(true), &policy)
+        let request = make_physical_request("示例设备", "DEV12345", 14, "", b"", Some(true), &policy)
             .expect("request");
-        assert!(request.device_info.is_some());
+        assert_eq!(request.device_info.unwrap().device_type, 14);
         let declares_p2p = request
             .network_infos
             .iter()
@@ -158,7 +159,7 @@ mod tests {
     #[test]
     fn lan_peer_retains_p2p_capabilities_when_supported() {
         let policy = crate::transport::p2p::P2pPolicy::default();
-        let request = make_physical_request("示例设备", "DEV12345", "", b"", Some(true), &policy)
+        let request = make_physical_request("示例设备", "DEV12345", 4, "", b"", Some(true), &policy)
             .expect("request");
         let caps = request
             .device_info

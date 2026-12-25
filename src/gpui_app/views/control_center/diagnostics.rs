@@ -1,4 +1,4 @@
-//! `诊断`分页：按无线电分组只读展示蓝牙与 Wi-Fi Direct 的能力及运行时状态。
+//! 诊断页的无线电状态。保留本机展示细节，复制与打包统一使用安全摘要。
 
 use crate::gpui_app::components::tokens::{FONT_BODY_LG, FONT_BODY_SM, FONT_CAPTION};
 use gpui::{
@@ -16,7 +16,7 @@ use crate::gpui_app::theme::ThemePalette;
 /// 全部位于「蓝牙 (BLE)」段落内，Wi-Fi / Wi-Fi Direct 相关条目位于「局域网与 Wi-Fi
 /// Direct」段落内。每个段落标题右侧提供独立「复制」，页面顶部提供「复制全部」。
 ///
-/// 设备与无线电状态共用同一轮采样，复制文本和当前展示的状态保持一致。
+/// 设备与无线电状态共用同一轮采样，复制时省略地址、网络名称及原始错误。
 impl ControlCenterModal {
     pub(super) fn copy_all_button(
         &self,
@@ -51,17 +51,8 @@ impl ControlCenterModal {
         let ble = &snapshot.ble;
         let p2p = &snapshot.p2p;
 
-        let ble_line = {
-            let mut text = ble.diagnostic_line();
-            for device in &ble.observed {
-                text.push_str(&format!(
-                    "\nble.device={} ble.address={}",
-                    device.device_id, device.address
-                ));
-            }
-            text
-        };
-        let p2p_line = p2p.diagnostic_line();
+        let ble_line = self.client.diagnostics().ble_summary(ble);
+        let p2p_line = self.client.diagnostics().p2p_summary(p2p);
 
         let (radio, radio_color): (String, Hsla) = match ble.radio_on {
             Some(true) => ("已开启".to_owned(), ok_col),
@@ -340,6 +331,9 @@ impl ControlCenterModal {
                     )
                     .child(
                         card(palette)
+                            .child(card_header("设备身份", "本机协议和传输策略", palette))
+                            .children(super::device_profile::diagnostic_rows(snapshot.device_profile)
+                                .into_iter().map(|(key, value)| row(palette, key, value, val_col, false)))
                             .child(card_header(
                                 "Wi-Fi Direct (P2P)",
                                 "由手机建组，本机加入",

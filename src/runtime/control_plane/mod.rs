@@ -358,7 +358,7 @@ impl Runtime {
                     .unwrap_or("");
                 let local_device = self.plugin_host.kv_sync.local_device_id();
                 let device = if requested.is_empty() {
-                    local_device
+                    local_device.as_str()
                 } else {
                     requested
                 };
@@ -374,7 +374,7 @@ impl Runtime {
                 // 本地写入按本机设备 ID 分域，远端条目按对端设备 ID 分域；请求分域无记录时回退查询本机分域。
                 let entry = store
                     .get(service_id, device, key)
-                    .or_else(|| store.get(service_id, local_device, key));
+                    .or_else(|| store.get(service_id, &local_device, key));
                 match entry {
                     Some(entry) => service_api_success(serde_json::json!({
                         "value": String::from_utf8_lossy(&entry.value),
@@ -494,7 +494,7 @@ impl Runtime {
             })),
             "runtime.info" => service_api_success(serde_json::json!({
                 "device_name": self.device_name(),
-                "device_id": self.config.device_id,
+                "device_id": self.local_application_id(),
                 "channel_port": self.config.sync_port,
             })),
             "identity.state" => {

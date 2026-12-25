@@ -708,9 +708,12 @@ impl MiPlayCastSink {
             streaming: streaming.clone(),
         };
 
+        let trace = operation.map(|op| op.trace).unwrap_or_else(|| {
+            crate::host::logging::Trace::background(crate::host::logging::Operation::Mirror)
+        });
         std::thread::Builder::new()
             .name(format!("xiaomi-miplay-rtsp-{ip_str}"))
-            .spawn(move || {
+            .spawn(move || trace.run(|| {
                 let _guard = guard;
                 run_rtsp_sink_loop(
                     stream,
@@ -732,7 +735,7 @@ impl MiPlayCastSink {
                     window_context,
                     _guard.ticket.as_ref(),
                 );
-            })
+            }))
             .map_err(|e| CastError::Sink(format!("failed to spawn RTSP sink worker: {e}")))?;
 
         Ok(())

@@ -97,7 +97,7 @@ fn parse_launch_args(args: &[String]) -> ParsedArgs {
                     continue;
                 }
             }
-            "--auto-accept" => {
+            "--auto-accept" | "--network-switch" => {
                 idx += 1;
                 continue;
             }

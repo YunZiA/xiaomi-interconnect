@@ -171,6 +171,21 @@ impl std::fmt::Display for AppError {
             Self::Cancelled => "操作已取消",
             Self::InvalidInput => "请检查输入内容或所选设备",
             Self::FileAlreadyExists => "目标已存在，请换一个名称",
+            Self::Internal(code) if code == "macbook_enrolment_failed" => {
+                "无法完成申请，请检查账号、网络和独立档案状态。已有证书不会被覆盖"
+            }
+            Self::Internal(code) if code == "join_code_unavailable" => {
+                "请确认 MacBook 身份已就绪、跨设备流转已开启，并连接局域网"
+            }
+            Self::Internal(code) if code == "macbook_switch_failed" => {
+                "请检查当前账号的 MacBook 独立档案、证书和 WLAN 监听状态。未申请新证书"
+            }
+            Self::Internal(code) if code == "identity_switch_failed" => {
+                "请检查当前账号的电脑档案、证书和互联服务状态"
+            }
+            Self::Internal(code) if code == "cloud_peer_unavailable" => {
+                "请确认已通过同账号认证、手机已开启查找设备，且云设备未关联其他设备"
+            }
             Self::Internal(code) if code == "remote_file_rename_failed" => {
                 "请确认手机文件服务已连接，且原文件存在、目标名称可用"
             }

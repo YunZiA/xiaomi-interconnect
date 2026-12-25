@@ -13,7 +13,7 @@ use crate::application_api::{
     HistoryRead, HotspotState, LoginAction, LoginOutcome, MiShareTransferView, MirrorNavigation,
     MirrorSnapshot, NotificationState, QrImageFormat, QrWaitOutcome, RelayState,
     RemoteDeviceFileState, RemoteFileCategory, RemoteFileEntry, RingState, SessionId,
-    SettingsState, Update,
+    SettingsState, Update, DeviceMode, TransferPreferences, CloudPeerOptions,
 };
 use crate::application_events::Domain;
 use crate::services::micloud::{CloudAlbumView, CloudNoteFolderView, CloudTransferTaskView};
@@ -52,6 +52,9 @@ pub(crate) enum WireMessage {
     /// 客户端发起的强类型 RPC 请求。
     Request {
         id: u64,
+        /// 老客户端缺省，由接收端生成。仅供日志关联，不能参与路由或授权。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trace: Option<crate::host::logging::Trace>,
         op: RpcRequest,
     },
     /// 服务端针对指定请求编号返回的强类型结果。
@@ -161,6 +164,10 @@ pub(crate) enum RpcRequest {
 
     // 设备领域
     DeviceRefresh,
+    DeviceCloudPeers {
+        target: String,
+        change: Option<(String, Option<String>)>,
+    },
     DeviceSnapshot,
 
     // 剪贴板领域
@@ -370,6 +377,17 @@ pub(crate) enum RpcRequest {
 
     // 设置领域
     SettingsSnapshot,
+    SettingsDeviceJoinCode,
+    /// 与身份切换分开的显式授权，只适用于发起确认时的账号代次。
+    SettingsEnrolNewMacbook { account_generation: u64 },
+    SettingsCheckJoinCode { scope: [u8; 32] },
+    SettingsSetDeviceMode {
+        mode: DeviceMode,
+    },
+    SettingsSetTransferPreferences {
+        mode: DeviceMode,
+        preferences: TransferPreferences,
+    },
     SettingsSetBool {
         key: BoolSettingKey,
         value: bool,
@@ -396,6 +414,7 @@ pub(crate) enum RpcRequest {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum RpcResponse {
     Unit,
+    DeviceJoinCode(crate::application_api::DeviceJoinCode),
     Bool(bool),
     Text(String),
     Path(PathBuf),
@@ -430,6 +449,7 @@ pub(crate) enum RpcResponse {
         remember: bool,
     },
     DeviceState(DeviceState),
+    CloudPeerOptions(CloudPeerOptions),
     ClipboardState(ClipboardState),
     AcceptedTransfers {
         ids: Vec<String>,

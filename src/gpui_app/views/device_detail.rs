@@ -112,6 +112,8 @@ impl InterconnectView {
                 cx,
             ))
             .children(windows)
+            .when(snapshot.device_profile.mode == crate::application_api::DeviceMode::MacBook && device.supports_ringfind(),
+                |body| body.child(self.cloud_peer_card(device, palette, cx)))
             .when_some(hotspot, |body, hs| {
                 body.child(detail.hotspot_status(hs, cx))
             })

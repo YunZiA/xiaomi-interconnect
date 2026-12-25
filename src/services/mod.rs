@@ -27,6 +27,7 @@ pub mod handoff;
 pub mod hotspot;
 pub mod kv_sync;
 pub mod remote_file;
+pub(crate) mod trust_service;
 pub(crate) mod rpc_adapters;
 
 /// 各业务能力位掩码（按固定位分配，用于对外宣告与会话能力聚合）。

@@ -38,7 +38,8 @@ pub(crate) enum ScreenControl {
 
 /// `com.xiaomi.mirror:cast` 业务通道服务处理器（对应 `p194y3/AbstractC1055j.java` 与 `CommonMessageHandler.java`）。
 pub struct MirrorCastChannelService {
-    local_device_id: String,
+    local_device_id: RwLock<String>,
+    macbook_sink: AtomicBool,
     local_device_name: RwLock<String>,
     default_sink_width: u32,
     default_sink_height: u32,
@@ -63,7 +64,8 @@ pub struct MirrorCastChannelService {
 impl MirrorCastChannelService {
     pub fn new(local_device_id: impl Into<String>, local_device_name: impl Into<String>) -> Self {
         Self {
-            local_device_id: local_device_id.into(),
+            local_device_id: RwLock::new(local_device_id.into()),
+            macbook_sink: AtomicBool::new(false),
             local_device_name: RwLock::new(local_device_name.into()),
             default_sink_width: 1920,
             default_sink_height: 1080,
@@ -82,6 +84,18 @@ impl MirrorCastChannelService {
             on_screen_resize: Mutex::new(None),
             on_screen_closed: Mutex::new(None),
         }
+    }
+
+    /// 仅在旧代次结束后更换对外标识，投屏协议的接收端角色保持不变。
+    pub(crate) fn replace_local_identity(&self, id: &str, macbook: bool) {
+        self.clear_sessions();
+        self.peer_ips.write().unwrap().clear();
+        self.recent_apps_peer_services.write().unwrap().clear();
+        self.recent_apps_aliases.write().unwrap().clear();
+        self.outbound.lock().unwrap().clear();
+        self.outbound_by_peer.lock().unwrap().clear();
+        *self.local_device_id.write().unwrap() = id.to_owned();
+        self.macbook_sink.store(macbook, Ordering::Release);
     }
 
     /// 热更新本地设备名称（供设置页改名后同步到投屏握手）。

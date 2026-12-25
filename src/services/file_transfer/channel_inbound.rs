@@ -321,12 +321,23 @@ pub(crate) fn prepare_inbound_part_path(context: &FileTransferEngine, tag_suffix
     }
 }
 
+/// 线路文件名只能是一个文件名分量，目录由本机选择。两类分隔符在所有宿主上均拒绝。
+pub(super) fn validate_inbound_name(name: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !name.trim().is_empty() && !name.contains(['/', '\\', '\0'])
+            && Path::new(name).file_name() == Some(std::ffi::OsStr::new(name)),
+        "互传文件名无效"
+    );
+    Ok(())
+}
+
 /// 将已刷盘关闭的 `.part` 临时文件提交到目标目录（优先零拷贝 `rename`，跨挂载点时回退为 `copy` + 删除）。
 pub(crate) fn finalize_inbound_part_file_into_dir(
     part_path: &Path,
     downloads_dir: &Path,
     file_name: &str,
 ) -> anyhow::Result<(PathBuf, i64)> {
+    validate_inbound_name(file_name)?;
     std::fs::create_dir_all(downloads_dir).context("create MiShare downloads directory")?;
     let target = crate::services::file_transfer::engine::unique_destination_path(
         &downloads_dir.join(file_name),
@@ -355,7 +366,8 @@ pub(crate) struct MishareInboundFinalizer {
     pub(crate) context: std::sync::Arc<FileTransferEngine>,
     pub(crate) shared_meta: std::sync::Arc<std::sync::Mutex<(String, String, usize)>>,
     pub(crate) received_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    pub(crate) temp_file_path: PathBuf,
+    /// 只有兼容 TCP 通道使用外置临时文件，原生流自行管理下载目录中的文件。
+    pub(crate) temp_file_path: Option<PathBuf>,
     pub(crate) active: std::sync::atomic::AtomicBool,
 }
 
@@ -384,9 +396,12 @@ impl Drop for MishareInboundFinalizer {
         let received = self
             .received_bytes
             .load(std::sync::atomic::Ordering::SeqCst);
-        let _ = std::fs::remove_file(&self.temp_file_path);
+        if let Some(path) = &self.temp_file_path {
+            let _ = std::fs::remove_file(path);
+        }
         if tid.is_empty()
             || self.context.is_cancelled(&tid)
+            || self.context.get_progress(&tid).is_some_and(|p| p.phase.is_terminal())
         {
             return;
         }

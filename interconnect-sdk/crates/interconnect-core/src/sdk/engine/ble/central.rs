@@ -3,7 +3,6 @@
 use super::{EngineInner, AuthenticatedGeneration, BleSessionManager, SessionHandle, StopToken, Arc, Duration};
 use crate::{
     driver_api::BleEndpoint,
-    identity::bootstrap::BootstrapPaths,
     netbus::peer::ShortDeviceId,
     sdk::{EngineEvent, MediumKind},
     session::{ble_central::connect_authenticated_ble_tracked, identity::IdentityStores},
@@ -27,7 +26,7 @@ impl EngineInner {
             && self.host_snapshot.lock().is_ok_and(|host| host.identity_revision == identity_revision);
         ensure!(current(), "BLE 运行代次已结束");
         // 认证网络等待期间不锁住共享存储；独立快照内部的持久化提交由 StopToken 串行化。
-        let mut stores = IdentityStores::load_for_generation(BootstrapPaths::for_data_dir(&self.config.data_dir), &authenticated.identity, stop.clone())?;
+        let mut stores = IdentityStores::load_for_generation(authenticated.paths.clone(), &authenticated.identity, stop.clone())?;
         let local_info = lock_required(&authenticated.published, "运行代次身份属性")?.1.clone();
         let mut connection = crate::util::async_rt::block_on_borrowed(connect_authenticated_ble_tracked(
             &manager, endpoint, &authenticated.identity, &local_info, &mut stores, &self.p2p, &stop, expected, Duration::from_secs(20),

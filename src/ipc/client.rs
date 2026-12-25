@@ -16,6 +16,8 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::application_api::{AppError, AppResult, Update};
 use crate::application_events::{Changes, Domain};
+use crate::host::logging::{Stage, Trace};
+use super::observation::RequestTimer;
 use crate::runtime::runtime_build_id;
 
 use super::framing::{read_frame, write_frame};
@@ -254,6 +256,7 @@ impl IpcClientInner {
 
 /// 跨进程守护进程客户端。
 pub(crate) struct IpcClient {
+    session_id: u128,
     /// 本地镜像的领域变更总线，收到服务端推送时直接触发对应订阅。
     pub(crate) changes: Arc<Changes>,
     inner: Arc<IpcClientInner>,
@@ -292,9 +295,15 @@ impl IpcClient {
 
     /// 发起异步强类型 RPC 请求。
     pub(crate) async fn request_async(&self, op: RpcRequest) -> AppResult<RpcResponse> {
+        let trace = op.trace(self.session_id);
+        let timer = RequestTimer::start(trace, Stage::Client);
+        timer.finish(trace.scope(self.await_response(op, trace)).await)
+    }
+
+    async fn await_response(&self, op: RpcRequest, trace: Trace) -> AppResult<RpcResponse> {
         let request_hint = RequestCacheHint::from_request(&op);
         let (tx, rx) = oneshot::channel();
-        let id = self.register_and_send(op, PendingResponder::Async(tx))?;
+        let id = self.register_and_send(op, trace, PendingResponder::Async(tx))?;
         match rx.await {
             Ok(result) => {
                 if let Ok(ref resp) = result {
@@ -317,14 +326,27 @@ impl IpcClient {
             return;
         }
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
-        let _ = self.writer_tx.send(WireMessage::Request { id, op });
+        let trace = op.trace(self.session_id);
+        trace.run(|| {
+            if self.writer_tx.send(WireMessage::Request { id, op, trace: Some(trace) }).is_ok() {
+                tracing::info!("单向请求已入队");
+            } else {
+                tracing::warn!("单向请求入队失败");
+            }
+        });
     }
 
     /// 发起同步阻塞强类型 RPC 请求（30 秒超时，不调用 `block_on`）。
     pub(crate) fn request_blocking(&self, op: RpcRequest) -> AppResult<RpcResponse> {
+        let trace = op.trace(self.session_id);
+        let timer = RequestTimer::start(trace, Stage::Client);
+        timer.finish(trace.run(|| self.blocking_response(op, trace)))
+    }
+
+    fn blocking_response(&self, op: RpcRequest, trace: Trace) -> AppResult<RpcResponse> {
         let request_hint = RequestCacheHint::from_request(&op);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let id = self.register_and_send(op, PendingResponder::Blocking(tx))?;
+        let id = self.register_and_send(op, trace, PendingResponder::Blocking(tx))?;
         match rx.recv_timeout(BLOCKING_REQUEST_TIMEOUT) {
             Ok(result) => {
                 if let Ok(ref resp) = result {
@@ -427,6 +449,7 @@ impl IpcClient {
     fn register_and_send(
         &self,
         op: RpcRequest,
+        trace: Trace,
         responder: PendingResponder,
     ) -> AppResult<u64> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
@@ -444,7 +467,7 @@ impl IpcClient {
 
         if self
             .writer_tx
-            .send(WireMessage::Request { id, op })
+            .send(WireMessage::Request { id, op, trace: Some(trace) })
             .is_err()
         {
             self.inner.remove_pending(id);
@@ -591,6 +614,7 @@ async fn connect_on_shared_rt(data_dir: PathBuf, role: ClientRole) -> io::Result
     });
 
     Ok(Arc::new(IpcClient {
+        session_id: uuid::Uuid::new_v4().as_u128(),
         changes,
         inner,
         writer_tx,

@@ -8,6 +8,7 @@ use interconnect_core::sdk::RoutePolicy;
 use crate::continuity::networking::registry::{LocalCapabilities, PropertyRegistry};
 use crate::services::aiot_action::{AiotActionService, CastSessionBridge};
 use crate::services::deviceprofile::DeviceProfileService;
+use crate::host::device_profile::DeviceMode;
 use crate::services::handoff::service::HandoffService;
 use crate::services::hotspot::HotspotService;
 use crate::services::kv_sync::KvSyncService;
@@ -121,6 +122,7 @@ impl PluginHost {
             NotifyTransService::new(),
             &data_dir,
             Arc::new(crate::runtime::service_bus::RuntimeServiceBus::default()),
+            DeviceMode::XiaomiPc,
         )
     }
 
@@ -131,12 +133,30 @@ impl PluginHost {
         data_dir: &std::path::Path,
         service_bus: Arc<crate::runtime::service_bus::RuntimeServiceBus>,
     ) -> Arc<Self> {
+        Self::with_data_dir_for_mode(
+            local_device_id,
+            local_device_name,
+            data_dir,
+            service_bus,
+            DeviceMode::XiaomiPc,
+        )
+    }
+
+    /// 按设备身份装配业务服务。MiTrustService 仅属于类型 4，MacBook 不登记该线路。
+    pub fn with_data_dir_for_mode(
+        local_device_id: impl Into<String>,
+        local_device_name: impl Into<String>,
+        data_dir: &std::path::Path,
+        service_bus: Arc<crate::runtime::service_bus::RuntimeServiceBus>,
+        mode: DeviceMode,
+    ) -> Arc<Self> {
         Self::with_notification_service(
             local_device_id,
             local_device_name,
             NotifyTransService::with_history_path(data_dir.join("notification_history.json")),
             data_dir,
             service_bus,
+            mode,
         )
     }
 
@@ -146,6 +166,7 @@ impl PluginHost {
         notify_trans: NotifyTransService,
         data_dir: &std::path::Path,
         service_bus: Arc<crate::runtime::service_bus::RuntimeServiceBus>,
+        mode: DeviceMode,
     ) -> Arc<Self> {
         let local_device_id = local_device_id.into();
         let local_device_name = local_device_name.into();
@@ -318,14 +339,14 @@ impl PluginHost {
         }).expect("MiPlay 信令线路配置有效");
         crate::services::mirror::channel_adapter::register_native(&registry, cast.clone(), mirror_cast.clone())
             .expect("投屏服务注册应唯一");
-        registry.set_wlan_profile("com.xiaomi.mirror:cast", interconnect_core::sdk::WlanChannelProfile {
-            allowed_wire_trust_levels: vec![0x10, 0x30],
-            default_wire_trust: 0x30,
-            compatible_socket_response: true,
-            allow_unwrapped_rpc: true,
-            accept_p2p_upgrade_fallback: true,
-            ..Default::default()
-        }).expect("投屏通道线路配置有效");
+        crate::services::mirror::channel_adapter::configure_wlan_profile(
+            &registry,
+            mode,
+        ).expect("投屏通道线路配置有效");
+        if mode == DeviceMode::XiaomiPc {
+            crate::services::trust_service::register(&registry)
+                .expect("MiTrustService 兼容线路注册应唯一");
+        }
         crate::services::mirror::recent_apps::register_native(&registry, mirror_cast.clone())
             .expect("最近应用服务注册应唯一");
         registry.set_wlan_profile("com.xiaomi.mirror:RecentApps", interconnect_core::sdk::WlanChannelProfile {
@@ -918,6 +939,14 @@ mod tests {
             down: true,
             command_type: kind,
         })
+    }
+
+    #[test]
+    fn desktop_cast_does_not_advertise_android_device_attestation() {
+        let host = PluginHost::new("fixture-local");
+        assert!(host.registry.contains("com.xiaomi.mirror:cast"));
+        assert!(host.registry.contains("com.xiaomi.trustservice:mitrustservice"));
+        assert!(host.registry.contains("mitrustservice"));
     }
 
     #[test]

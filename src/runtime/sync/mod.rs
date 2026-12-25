@@ -66,6 +66,9 @@ pub(super) struct TransportState {
     pub(super) ble_hotspot_sessions: Mutex<HashMap<String, Arc<crate::services::hotspot::remote_state::BleHotspotAttempt>>>,
     /// 各设备在途的自动连接热点 Wi-Fi 后台任务取消标志。
     pub(super) hotspot_wifi_tasks: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// 仅在用户选择“连接 Wi-Fi”后保存原网络，关闭对应热点或停止服务时消费。
+    #[cfg(target_os = "macos")]
+    pub(super) hotspot_return: Mutex<Option<hotspot::HotspotReturn>>,
     pub(super) xiaomi_inbound: Mutex<Option<XiaomiInboundService>>,
     pub(super) service_start_count: AtomicU64,
     pub(super) service_requested: AtomicBool,
@@ -134,13 +137,26 @@ impl Runtime {
         if self.is_closed() {
             anyhow::bail!("runtime is closed");
         }
+        if self.device_mode() == crate::host::device_profile::DeviceMode::MacBook
+            && !self.sdk_host.identity_enrolled()
+        {
+            // 保留启动意图，等待账号对应的独立身份就绪，期间不能发布临时短标识。
+            return Ok(());
+        }
         self.start_xiaomi_inbound_service().context("启动 SDK 发现与会话代次")?;
         let stop = self.engine.stop_token().context("互传监听所属 SDK 代次已结束")?;
         self.file_transfer.set_inbound_enabled(self.cross_device_flow_enabled());
+        if self.device_mode() == crate::host::device_profile::DeviceMode::MacBook {
+            // 独立身份只接受经过认证的业务路由，不开放电脑兼容模式的 Express TCP 入口。
+            return Ok(());
+        }
+        #[cfg(not(test))]
         let bind_addr = std::net::SocketAddr::from((
             [0, 0, 0, 0],
             crate::services::file_transfer::protocol::DEFAULT_FILE_TRANSFER_PORT,
         ));
+        #[cfg(test)]
+        let bind_addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
         if let Err(error) = self.transport.mishare_tcp_listener.lock().unwrap_or_else(|e| e.into_inner())
             .start(self.file_transfer.clone(), bind_addr, stop)
         {

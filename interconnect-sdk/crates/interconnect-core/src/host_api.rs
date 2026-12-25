@@ -62,6 +62,10 @@ pub struct LocalNetworkIdentity {
 pub trait HostAdapter: Send + Sync + 'static {
     /// 返回当前一致的宿主快照；须保证同一返回值内字段与版本号匹配。
     fn snapshot(&self) -> HostSnapshot;
+    /// 对应可信设备帧的系统类型。仅按传入快照推导，缺少系统声明时沿用 0。
+    fn local_os_type(&self, _device: &LocalDeviceDescriptor) -> i32 {
+        0
+    }
     /// 返回用于本地设备画像与证书绑定的硬件描述符。
     fn hardware_descriptor(&self) -> HardwareDescriptor;
     /// 枚举当前可用的本地非回环 IPv4 网卡信息。
@@ -75,6 +79,16 @@ pub trait HostAdapter: Send + Sync + 'static {
     }
     /// 返回当前本机蓝牙 MAC、Wi-Fi MAC、IP 与 SSID 等线路同步属性。
     fn local_network_identity(&self) -> LocalNetworkIdentity;
+
+    /// 无阻塞的业务升级判定。协商与实际入组前均检查，宿主禁令优先于介质偏好。
+    fn allow_p2p_upgrade(&self, _service: &str, _peer_on_lan: bool) -> bool {
+        true
+    }
+
+    /// 仅在工作线程即将入组时调用。需确认的宿主必须在取消、超时或未获同意时拒绝。
+    fn authorize_p2p_join(&self, _service: &str, _active: &dyn Fn() -> bool) -> bool {
+        true
+    }
 
     /// 在 Core 验证完整证书身份后，宿主可进一步限制允许连接的对端；返回 `false` 将拒绝会话建立。
     fn allow_peer_connect(&self, _peer: &PeerIdentity) -> bool {

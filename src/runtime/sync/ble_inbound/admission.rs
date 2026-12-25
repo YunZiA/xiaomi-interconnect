@@ -305,7 +305,7 @@ impl BleAdmission {
             expected_hash,
             Instant::now(),
             || {
-                peer_did_for_short_id_in_account(&runtime.config.data_dir, &resolved_id, &uid)
+                peer_did_for_short_id_in_account(&runtime.identity_data_dir(), &resolved_id, &uid)
                     .is_some()
             },
         )?;

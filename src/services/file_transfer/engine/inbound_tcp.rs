@@ -228,10 +228,10 @@ impl FileTransferEngine {
                         version: hs.version,
                         protocol_version: hs.protocol_version.max(1),
                         enc_mode: hs.enc_mode,
-                        channel_id: hs.channel_id,
-                        service_name: hs.service_name,
-                        flag5: 1,
-                        flag6: 0,
+                        port_or_channel: hs.port_or_channel,
+                        service_or_key: hs.service_or_key,
+                        connection_count: 1,
+                        use_primary: 0,
                     });
                     write_express_socket_frame(stream, &reply, session_key).await?;
                 }
@@ -333,7 +333,7 @@ impl FileTransferEngine {
                             file_name: safe_name,
                             total_bytes: snd.content_length.max(0),
                             received_bytes: 0,
-                            expected_sha256: snd.sha256,
+                            expected_sha256: snd.file_tag,
                             part_path,
                             final_path,
                             file,

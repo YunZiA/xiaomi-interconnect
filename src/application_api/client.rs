@@ -146,7 +146,7 @@ impl AppClient {
         self.active_runtime()?;
         let client = self.clone();
         crate::host::async_rt::shared_runtime()
-            .spawn_blocking(move || work(client.active_runtime()?))
+            .spawn_blocking(crate::host::logging::Trace::inherit(move || work(client.active_runtime()?)))
             .await
             .map_err(|error| {
                 tracing::error!(cancelled = error.is_cancelled(), "应用任务未正常返回");

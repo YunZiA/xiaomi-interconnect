@@ -1,5 +1,8 @@
 use std::process::Command;
 
+#[path = "build/log_catalog.rs"]
+mod log_catalog;
+
 #[cfg(target_os = "windows")]
 fn embed_windows_resources() {
     let mut resource = winresource::WindowsResource::new();
@@ -18,11 +21,11 @@ fn embed_windows_resources() {}
 
 fn main() {
     embed_windows_resources();
+    log_catalog::generate();
 
     println!("cargo:rerun-if-env-changed=CLIPBOARD_SYNC_BUILD_ID");
     println!("cargo:rerun-if-changed=.git/HEAD");
-    // New or removed files under assets/images must retrigger rust-embed's
-    // generated file list, not just changes to files already embedded.
+    // 新增或移除资源时也要触发 rust-embed 重新生成文件列表。
     println!("cargo:rerun-if-changed=assets/images");
 
     let configured = std::env::var("CLIPBOARD_SYNC_BUILD_ID")

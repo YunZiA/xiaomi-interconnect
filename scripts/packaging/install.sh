@@ -202,14 +202,13 @@ fi
 configure_firewall
 
 if "$start_after_install"; then
-  # Detach from an installer terminal (and from GUI archive managers) so the
-  # service survives after this script exits.  Verify the executable path,
-  # because an older source-tree instance may still own the GTK application ID.
+  # 退出安装器后保持服务运行。标准流不能截断结构化日志或写入未经脱敏的终端内容。
+  # 旧实例可能仍持有应用标识，启动后还要核对可执行文件路径。
   mkdir -p "$DATA_HOME/clipboard-sync"
   if command -v setsid >/dev/null 2>&1; then
-    setsid -f "$exec_path" --hidden </dev/null >"$DATA_HOME/clipboard-sync/app.log" 2>&1
+    setsid -f "$exec_path" --hidden </dev/null >/dev/null 2>&1
   else
-    nohup "$exec_path" --hidden </dev/null >"$DATA_HOME/clipboard-sync/app.log" 2>&1 &
+    nohup "$exec_path" --hidden </dev/null >/dev/null 2>&1 &
   fi
 
   running=false

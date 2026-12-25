@@ -13,14 +13,14 @@ use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-use super::{account::ServiceToken, cert_enrol::DeviceIdentity};
+use super::{account::ServiceToken, cert_enrol::DeviceIdentity, profile::LinuxDeviceProfile};
 #[cfg(feature = "account-enrol")]
 use super::{
     account::refresh_token,
     bootstrap_epoch::BootstrapTicket,
     cert_enrol::{IdmCertClient, XIAOMI_DEVICE_TYPE_PC},
     idm_http::{is_refreshable_auth_error, PassportAuth},
-    profile::{LinuxDeviceProfile, HardwareDescriptor},
+    profile::HardwareDescriptor,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +62,21 @@ impl BootstrapPaths {
             directory,
         }
     }
+
+    /// 仅加载已有资料并核对证书链、有效期、账号、类型和档案。缺失或不匹配时禁止静默迁移或申请。
+    pub fn load_bound_identity(
+        &self,
+        uid: &str,
+        certificate_type: u32,
+    ) -> anyhow::Result<(LinuxDeviceProfile, DeviceIdentity)> {
+        let profile = LinuxDeviceProfile::load(&self.profile)?;
+        let identity = DeviceIdentity::load(&self.identity).context("读取设备身份")?;
+        anyhow::ensure!(identity.uid == uid, "设备身份与当前账号不匹配");
+        anyhow::ensure!(identity.device_type == certificate_type, "设备证书类型不匹配");
+        anyhow::ensure!(identity.did == profile.device_id_hash_base64(), "设备证书与档案不匹配");
+        identity.verified_enrolled_material()?;
+        Ok((profile, identity))
+    }
 }
 
 /// 为本地 Linux 参与方执行小米 IDM 证书申请引导。
@@ -75,6 +90,24 @@ pub async fn bootstrap_account<F>(
     device_name: &str,
     descriptor: &HardwareDescriptor,
     ticket: &BootstrapTicket,
+    progress: F,
+) -> anyhow::Result<BootstrapResult>
+where
+    F: FnMut(BootstrapStage),
+{
+    bootstrap_account_for_device(token, data_dir, device_name, descriptor,
+        XIAOMI_DEVICE_TYPE_PC, ticket, progress).await
+}
+
+/// 在线引导入口。宿主须已取得签发授权，并为不同证书类型指定互不重叠的实例目录。
+#[cfg(feature = "account-enrol")]
+pub async fn bootstrap_account_for_device<F>(
+    token: &ServiceToken,
+    data_dir: &Path,
+    device_name: &str,
+    descriptor: &HardwareDescriptor,
+    certificate_type: u32,
+    ticket: &BootstrapTicket,
     mut progress: F,
 ) -> anyhow::Result<BootstrapResult>
 where
@@ -82,6 +115,7 @@ where
 {
     validate_token(token)?;
     validate_device_name(device_name)?;
+    anyhow::ensure!(certificate_type != 0, "缺少证书设备类型");
 
     let paths = BootstrapPaths::for_data_dir(data_dir);
     progress(BootstrapStage::LoadingLocalIdentity);
@@ -91,7 +125,7 @@ where
         let profile = LinuxDeviceProfile::load_or_create(&paths.profile, descriptor)
             .context("prepare Linux Xiaomi device profile")?;
         let certificate_did = profile.device_id_hash_base64();
-        load_or_create_account_identity(&paths.identity, &token.user_id, &certificate_did)
+        load_or_create_account_identity(&paths.identity, &token.user_id, &certificate_did, certificate_type)
             .context("prepare Xiaomi certificate identity")
     })?;
     let mut active_token = token.clone();
@@ -159,13 +193,19 @@ fn load_or_create_account_identity(
     path: &Path,
     uid: &str,
     did: &str,
+    certificate_type: u32,
 ) -> anyhow::Result<DeviceIdentity> {
     match std::fs::metadata(path) {
         Ok(_) => {
             let mut identity = DeviceIdentity::load_for_subject_migration(path)?;
+            anyhow::ensure!(identity.device_type == certificate_type, "拒绝覆盖其他类型的设备身份");
+            if certificate_type != XIAOMI_DEVICE_TYPE_PC {
+                anyhow::ensure!(identity.uid == uid && identity.did == did, "拒绝覆盖其他账号或档案的独立身份");
+                anyhow::ensure!(!identity.is_enrolled(), "已签发的独立身份只允许通过只读入口加载");
+                return Ok(identity);
+            }
             if identity.uid == uid
                 && identity.did == did
-                && identity.device_type == XIAOMI_DEVICE_TYPE_PC
             {
                 if identity.migrate_certificate_subject()? {
                     identity
@@ -181,7 +221,7 @@ fn load_or_create_account_identity(
         Err(error) => return Err(error).context("inspect Xiaomi identity file"),
     }
 
-    let identity = DeviceIdentity::generate_pc(uid, did)?;
+    let identity = DeviceIdentity::generate(uid, did, certificate_type)?;
     identity
         .save(path)
         .context("persist Xiaomi device private key")?;

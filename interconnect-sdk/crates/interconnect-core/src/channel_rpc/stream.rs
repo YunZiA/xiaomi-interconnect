@@ -141,6 +141,12 @@ impl<'a> EncryptedChannelStream<'a> {
         ChannelStreamLiveness(self.admission.clone())
     }
 
+    /// 返回本次数据流实际连接的本机与对端 IP。协商附属数据连接时只允许复用这一对地址，
+    /// 不能用发现缓存或业务报文中的地址替代。地址本身不提供身份认证。
+    pub fn connected_ips(&self) -> anyhow::Result<(std::net::IpAddr, std::net::IpAddr)> {
+        Ok((self.session.local_addr()?.ip(), self.session.peer_addr()?.ip()))
+    }
+
     /// 某些历史业务在同次协商中另建 TCP 数据连接，必须复用本 Channel 传输密钥。
     /// 此值不是身份凭据，也不能作为其他逻辑通道的准入凭据。
     pub fn compatibility_data_key(&self) -> [u8; 32] {
@@ -447,18 +453,18 @@ impl<'a> EncryptedChannelStream<'a> {
                 remaining,
                 || progress(offset, expected_len),
             )?;
-            if parse_file_stream_success(&packet).is_ok() {
-                break;
+            peer_completed = parse_file_stream_success(&packet).is_ok();
+            if !peer_completed {
+                handle_inbound_control_packet(
+                    self.session,
+                    &cipher,
+                    max_frag_len,
+                    &packet,
+                    &reject_frame,
+                    &mut on_control,
+                    &mut || progress(offset, expected_len),
+                )?;
             }
-            handle_inbound_control_packet(
-                self.session,
-                &cipher,
-                max_frag_len,
-                &packet,
-                &reject_frame,
-                &mut on_control,
-                &mut || progress(offset, expected_len),
-            )?;
         }
         let elapsed = started_at.elapsed();
         let elapsed_secs = elapsed.as_secs_f64().max(1e-6);
@@ -487,7 +493,20 @@ impl<'a> EncryptedChannelStream<'a> {
         packet_id: u32,
         expected_len: usize,
         writer: &mut impl Write,
+        progress: impl FnMut(usize, usize) -> bool,
+    ) -> anyhow::Result<usize> {
+        self.receive_to_writer_with_commit(packet_id, expected_len, writer, progress, |_| Ok(()))
+    }
+
+    /// 完整接收、刷新并再次检查取消后，将写入器交给业务提交一次。提交成功后才能发送流成功帧。
+    /// 提交失败会尝试通知对端中止。提交后线路仍可能断开，此时调用方须保留已保存的文件。
+    pub fn receive_to_writer_with_commit<W: Write>(
+        &mut self,
+        packet_id: u32,
+        expected_len: usize,
+        writer: W,
         mut progress: impl FnMut(usize, usize) -> bool,
+        commit: impl FnOnce(W) -> anyhow::Result<()>,
     ) -> anyhow::Result<usize> {
         let admission = self.admission.as_ref();
         let idle_timeout = admission.map_or(BUSINESS_PACKET_TIMEOUT, |guard| {
@@ -501,6 +520,7 @@ impl<'a> EncryptedChannelStream<'a> {
             writer,
             idle_timeout,
             |done, total| admission.is_none_or(StreamAdmission::is_open) && progress(done, total),
+            commit,
         )
     }
 }
@@ -807,6 +827,35 @@ mod tests {
             .unwrap();
         assert_eq!(written, payload.len());
         assert_eq!(worker.join().unwrap(), payload);
+    }
+
+    #[test]
+    fn failed_receive_commit_returns_abort_instead_of_success() {
+        let client = ChannelRpcClient::new();
+        let mut server = ChannelRpcServer::from_connection_private_data(
+            &client.connection_private_data("fixture.stream", 1, 2),
+        ).unwrap();
+        let open = server.open_response().unwrap();
+        let job = server.take_socket_job().unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut connection = job.accept().unwrap();
+            let mut receiver = EncryptedChannelStream::new(&mut connection.session, connection.transport_key);
+            let error = receiver.receive_to_writer_with_commit(
+                0, 3, Vec::new(), |_, _| true, |bytes| {
+                    assert_eq!(bytes, b"abc");
+                    anyhow::bail!("模拟保存失败")
+                },
+            ).unwrap_err();
+            assert_eq!(error.to_string(), "模拟保存失败");
+        });
+        let mut connection = client.connect_socket("127.0.0.1".parse().unwrap(), &open).unwrap();
+        let mut sender = EncryptedChannelStream::new(&mut connection.session, connection.transport_key);
+        let error = sender.send_from_reader(
+            &mut b"abc".as_slice(), 3, &wrap_file_stream_state(0, 2, 0xffff),
+            Duration::from_secs(3), |_, _| true,
+        ).unwrap_err();
+        assert!(error.to_string().contains("state=4"), "{error:#}");
+        worker.join().unwrap();
     }
 
     #[test]

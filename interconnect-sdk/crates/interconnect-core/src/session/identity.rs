@@ -404,6 +404,7 @@ pub fn build_local_trusted_device_info(
     Ok(TrustedDeviceInfoFrame {
         device_name,
         device_type: local_device.device_type as i32,
+        os_type: host.local_os_type(local_device),
         device_id: profile.device_id_short_hex(),
         device_id_short: profile.device_id_short_hex(),
         br_mac: network.bluetooth_mac.clone(),

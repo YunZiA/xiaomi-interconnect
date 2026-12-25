@@ -193,7 +193,7 @@ impl FileTransferEngine {
                 content_length: file_size,
                 header: header_json.into_bytes(),
                 filename: file_name.clone(),
-                sha256: meta.sha256_hash.clone(),
+                file_tag: meta.sha256_hash.clone(),
             }),
             session_key,
         )

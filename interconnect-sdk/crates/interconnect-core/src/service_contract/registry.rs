@@ -257,7 +257,7 @@ impl ServiceRegistry {
                 "WLAN 同网回退试探必须指定当前服务的完整线路名"
             );
         }
-        ensure!(matches!(profile.platform_type, 1 | 2) && profile.proxy_conn_type == 2,
+        ensure!(matches!(profile.platform_type, 1 | 2 | 5) && profile.proxy_conn_type == 2,
             "不支持的 WLAN Socket 协商参数");
         ensure!(matches!(profile.wire_timeout_ms, 10_000 | 15_000 | 20_000), "不支持的 WLAN 线路协商时限");
         ensure!(!profile.outbound_open_timeout.is_zero() && profile.outbound_open_timeout <= Duration::from_secs(30), "WLAN 出站开通等待时限必须在 0 至 30 秒之间且不为零");

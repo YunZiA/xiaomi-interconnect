@@ -6,6 +6,12 @@ use std::sync::{Arc, Mutex};
 pub struct BootstrapEpoch(Mutex<u64>);
 
 impl BootstrapEpoch {
+    /// 绑定当前授权代次，不撤销同时运行的其他类型身份引导。
+    pub fn current_ticket(self: &Arc<Self>) -> BootstrapTicket {
+        let generation = *self.0.lock().unwrap_or_else(|err| err.into_inner());
+        BootstrapTicket { epoch: self.clone(), generation }
+    }
+
     pub fn begin(self: &Arc<Self>) -> BootstrapTicket {
         let generation = self.invalidate();
         BootstrapTicket { epoch: self.clone(), generation }

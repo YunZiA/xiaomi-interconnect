@@ -1,4 +1,7 @@
-//! macOS 平台原生网络接口观察，不解释 NetBus 介质或上层业务。
+//! macOS 平台原生网络接口观察与用户发起的 Wi-Fi 关联，不解释 NetBus 介质或上层业务。
+
+mod return_path;
+pub use return_path::WifiReturnPath;
 
 use anyhow::{bail, Context};
 use interconnect_core::driver_api::network::{
@@ -197,7 +200,11 @@ fn corewlan_wifi_interface_name() -> Option<String> {
 
 /// 通过 CoreWLAN 扫描指定 SSID 并尝试关联。
 /// 返回 `Ok(true)` 表示已关联成功，`Ok(false)` 表示未扫描到该 SSID，`Err` 表示 CoreWLAN 返回错误。
-fn corewlan_try_associate(ssid: &str, password: &str) -> Result<bool, String> {
+fn corewlan_try_associate(
+    ssid: &str,
+    password: &str,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<bool, String> {
     autoreleasepool(|_| {
         let Some(cls) = AnyClass::get(c"CWWiFiClient") else {
             return Err("CoreWLAN 不可用".to_owned());
@@ -237,6 +244,9 @@ fn corewlan_try_associate(ssid: &str, password: &str) -> Result<bool, String> {
             }
         };
         let mut assoc_err: *mut AnyObject = ptr::null_mut();
+        if is_cancelled() {
+            return Err("连接热点 Wi-Fi 已取消".into());
+        }
         // 安全性：CoreWLAN associateToNetwork:password:error: 返回 ObjC BOOL（objc2::runtime::Bool）。
         let ok: Bool = unsafe {
             msg_send![
@@ -345,7 +355,7 @@ pub fn connect_wifi_network(
         if is_cancelled() {
             bail!("连接热点 Wi-Fi 已取消");
         }
-        match corewlan_try_associate(ssid, &request.password) {
+        match corewlan_try_associate(ssid, &request.password, is_cancelled) {
             Ok(true) => return Ok(()),
             Ok(false) => {
                 last_error = Some(format!("未扫描到热点 Wi-Fi「{ssid}」"));

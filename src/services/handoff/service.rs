@@ -85,7 +85,7 @@ pub struct HandoffTask {
 
 /// `miHandoff` 服务：接续任务执行与结果回传。
 pub struct HandoffService {
-    local_device_id: String,
+    local_device_id: std::sync::RwLock<String>,
     executor: Arc<dyn HandoffExecutor>,
     tasks: Mutex<HashMap<(String, i32), HandoffTask>>,
     outbound: Mutex<HashMap<String, VecDeque<MessengerPacket>>>,
@@ -99,18 +99,25 @@ impl HandoffService {
 
     pub fn with_executor(local_device_id: impl Into<String>, executor: Arc<dyn HandoffExecutor>) -> Self {
         Self {
-            local_device_id: local_device_id.into(),
+            local_device_id: std::sync::RwLock::new(local_device_id.into()),
             executor,
             tasks: Mutex::new(HashMap::new()),
             outbound: Default::default(),
         }
     }
 
+    /// 旧身份发起的接续任务和回包不得进入新会话。
+    pub(crate) fn replace_local_id(&self, id: &str) {
+        self.tasks.lock().unwrap().clear();
+        self.outbound.lock().unwrap().clear();
+        *self.local_device_id.write().unwrap() = id.to_owned();
+    }
+
     /// 将包装在 `CrossDeviceData.Packet`（`MESSAGE` 类型）中的出站 `MessagePacket` 入队。
     fn enqueue(&self, peer: &str, packet: MessagePacket) {
         let env = MessengerPacket::message(
             HANDOFF_MESSENGER_CATEGORY,
-            &self.local_device_id,
+            &self.local_device_id.read().unwrap(),
             packet.encode_to_vec(),
         );
         self.enqueue_envelope(peer, env);
@@ -255,7 +262,7 @@ impl HandoffService {
             seq_id,
             HANDOFF_MESSENGER_CATEGORY,
             result_code::NOT_SUPPORT,
-            &self.local_device_id,
+            &self.local_device_id.read().unwrap(),
             LinkInfoResponse::default().encode_to_vec(),
         ));
         Ok(())
@@ -279,7 +286,7 @@ impl HandoffService {
             seq_id,
             HANDOFF_MESSENGER_CATEGORY,
             result_code::NOT_SUPPORT,
-            &self.local_device_id,
+            &self.local_device_id.read().unwrap(),
             StateDataResponse::default().encode_to_vec(),
         ));
         Ok(())

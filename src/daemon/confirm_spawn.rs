@@ -93,6 +93,9 @@ fn spawn_confirm_window(
     };
 
     let mut cmd = Command::new(exe);
+    let trace = crate::host::logging::Trace::background(crate::host::logging::Operation::Confirm);
+    trace.pass_to(&mut cmd);
+    trace.run(|| tracing::info!("准备互传确认窗口"));
     cmd.arg("--mishare-confirm")
         .arg("--prompt-id")
         .arg(&prompt_id)
@@ -102,7 +105,9 @@ fn spawn_confirm_window(
         .arg(prompt.file_size.to_string())
         .arg("--sender")
         .arg(&prompt.sender_name);
-    if auto_accept {
+    if prompt.network_switch {
+        cmd.arg("--network-switch");
+    } else if auto_accept {
         cmd.arg("--auto-accept");
     }
     if let Some(dir) = custom_data_dir {

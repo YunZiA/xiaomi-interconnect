@@ -1,6 +1,22 @@
 //! 应用对外公布的业务线路标识与能力配置，SDK 不解释这些业务载荷。
 
 use interconnect_core::sdk::BusinessServiceInfo;
+use crate::host::config::AppConfig;
+use crate::host::device_profile::DeviceMode;
+
+mod macbook;
+
+pub(super) fn business_services(config: &AppConfig) -> Vec<BusinessServiceInfo> {
+    let services = linux_pc_business_services_for(
+        config.cross_device_flow_enabled && config.notification_relay_enabled,
+        config.cross_device_flow_enabled && config.mirror_relay_enabled,
+        config.device_mode == DeviceMode::XiaomiPc,
+    );
+    match config.device_mode {
+        DeviceMode::MacBook => macbook::services(services, config.clipboard_sync_enabled),
+        DeviceMode::XiaomiPc | DeviceMode::XiaomiPad => services,
+    }
+}
 
 /// 保留现有桌面业务的 Lyra 扩展线路值；空记录与载荷记录成对出现。
 pub(super) fn legacy_mdns_extensions() -> Vec<(u8, Vec<u8>)> {
@@ -15,6 +31,7 @@ pub(super) fn legacy_mdns_extensions() -> Vec<(u8, Vec<u8>)> {
 pub fn linux_pc_business_services_for(
     notification_relay_enabled: bool,
     mirror_relay_enabled: bool,
+    xiaomi_pc_identity: bool,
 ) -> Vec<BusinessServiceInfo> {
     let mut services = vec![
         BusinessServiceInfo {
@@ -215,6 +232,15 @@ pub fn linux_pc_business_services_for(
             },
         ]);
     }
+    if xiaomi_pc_identity {
+        services.push(BusinessServiceInfo {
+            service_name: "mitrustservice".to_owned(),
+            package_name: "com.xiaomi.trustservice".to_owned(),
+            service_data: vec![0xfe, 0x02, 0xfe, 0x0b],
+            flag: 0,
+            customized_app_name: String::new(),
+        });
+    }
     services
 }
 
@@ -224,7 +250,7 @@ mod switch_filter_tests {
 
     #[test]
     fn business_services_respect_notification_and_mirror_switches() {
-        let all = linux_pc_business_services_for(true, true);
+        let all = linux_pc_business_services_for(true, true, true);
         assert!(!all.iter().any(|service| service.service_name == "synergy"));
         assert!(!all.iter().any(|service| service.service_name == "miHandoff"));
         assert!(!all.iter().any(|service| service.service_name == "aiAction"));
@@ -238,18 +264,26 @@ mod switch_filter_tests {
             s.service_name == "LyraAccountApService"
                 && s.package_name == "com.xiaomi.hyperConnect"
         }));
+        assert!(all.iter().any(|s| {
+            s.service_name == "mitrustservice"
+                && s.package_name == "com.xiaomi.trustservice"
+                && s.service_data == [0xfe, 0x02, 0xfe, 0x0b]
+        }));
 
-        let no_mirror = linux_pc_business_services_for(true, false);
+        let no_mirror = linux_pc_business_services_for(true, false, true);
         assert!(!no_mirror.iter().any(|s| s.service_name == "cast"));
         assert!(!no_mirror.iter().any(|s| s.service_name == "miplayService"));
         assert!(!no_mirror.iter().any(|s| s.service_name == "miHandoff"));
         assert!(no_mirror.iter().any(|s| s.service_name == "CrossFileShare"));
         assert!(no_mirror.iter().any(|s| s.service_name == "notifi_trans"));
 
-        let no_notify = linux_pc_business_services_for(false, true);
+        let no_notify = linux_pc_business_services_for(false, true, true);
         assert!(!no_notify.iter().any(|s| s.service_name == "notifi_trans"));
         assert!(!no_notify.iter().any(|s| s.service_name == "NotificationTrans"));
         assert!(no_notify.iter().any(|s| s.service_name == "cast"));
         assert!(no_notify.iter().any(|s| s.service_name == "shared_channel"));
+
+        let macbook = linux_pc_business_services_for(true, true, false);
+        assert!(!macbook.iter().any(|s| s.service_name == "mitrustservice"));
     }
 }

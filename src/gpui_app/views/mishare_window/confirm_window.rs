@@ -38,6 +38,7 @@ pub struct MiShareConfirmWindow {
     client: Option<AppClient>,
     window_handle: gpui::AnyWindowHandle,
     in_process: bool,
+    network_switch: bool,
     file_name: String,
     file_size: u64,
     size_label: String,
@@ -69,6 +70,7 @@ impl MiShareConfirmWindow {
         window_handle: gpui::AnyWindowHandle,
         in_process: bool,
         auto_accept: bool,
+        network_switch: bool,
         client: Option<AppClient>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -87,6 +89,7 @@ impl MiShareConfirmWindow {
             client,
             window_handle,
             in_process,
+            network_switch,
             file_name,
             file_size,
             size_label,
@@ -193,7 +196,7 @@ impl MiShareConfirmWindow {
                     .await
                     .unwrap_or(false);
                 let _ = this.update(cx, |this, cx| {
-                    if !decided {
+                    if !decided || this.network_switch {
                         this.close_window_or_quit(cx);
                         return;
                     }
@@ -208,6 +211,10 @@ impl MiShareConfirmWindow {
                 });
             })
             .detach();
+            return;
+        }
+        if self.network_switch {
+            self.close_window_or_quit(cx);
             return;
         }
         let total = self.file_size.max(1);
@@ -396,13 +403,19 @@ impl Render for MiShareConfirmWindow {
             }),
         );
         let icon_path = file_type_icon_path(&[PathBuf::from(&self.file_name)]);
-        let sender_line = format!("{} · {}", self.sender_name, self.size_label);
+        let sender_line = if self.network_switch {
+            "上网可能中断，结束后将尝试恢复原网络".into()
+        } else {
+            format!("{} · {}", self.sender_name, self.size_label)
+        };
+        let headline = if self.network_switch { "允许临时切换 Wi-Fi？" } else { &self.file_name };
         let title_str = match &self.phase {
+            ConfirmPhase::Confirming if self.network_switch => "异网互传",
             ConfirmPhase::Confirming => "接收文件",
             ConfirmPhase::Receiving { .. } => "正在接收",
             ConfirmPhase::Completed { .. } => "接收完成",
         };
-        window.set_window_title(&format!("{title_str} · {}", self.file_name));
+        window.set_window_title(&format!("{title_str} · {headline}"));
 
         let sub_content = match &self.phase {
             ConfirmPhase::Confirming | ConfirmPhase::Completed { .. } => div()
@@ -467,7 +480,7 @@ impl Render for MiShareConfirmWindow {
                         .child(
                             ui_button(
                                 "mishare-confirm-accept",
-                                "接受",
+                                if self.network_switch { "仅允许这一次" } else { "接受" },
                                 ButtonVariant::Primary,
                                 ButtonSize::Md,
                                 palette,
@@ -635,7 +648,7 @@ impl Render for MiShareConfirmWindow {
                                     .text_size(px(FONT_BODY_LG))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(palette.text_primary)
-                                    .child(self.file_name.clone()),
+                                    .child(headline.to_owned()),
                             )
                             .child(sub_content),
                     ),

@@ -22,11 +22,12 @@ use std::{path::Path, time::Duration};
 impl FileTransferEngine {
     /// 业务阶段的错误带有 MishareBusinessPhaseError，禁止切回 BLE 后再次请求手机确认。
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn send_file_via_p2p_kcp_with_progress(
+    pub(in crate::services::file_transfer) fn send_file_via_p2p_kcp_with_progress(
         &self,
         config: &WifiP2pConfig,
         file_path: &Path,
-        transfer_id: &str,
+        meta: &super::protocol::FileTransferMetaRequest,
+        approval: Option<super::super::ble_upgrade::Approval>,
         local_device_name: &str,
         fallback_short_id: [u8; 4],
         keys: Option<&DirectionalD2dKeys>,
@@ -41,28 +42,40 @@ impl FileTransferEngine {
     ) -> Result<TransferProgress> {
         stop.check()?;
         let endpoint = server_endpoint(config)?;
-        let meta = Self::prepare_outbound_meta(file_path, transfer_id)?;
+        let transfer_id = &meta.transfer_id;
         ensure!(meta.file_size > 0, "互传不支持空文件");
-        self.begin_outbound_progress(&meta);
-        let channel = ChannelRpcClient::new();
-        let dial = P2pDial {
-            opening: P2pOpening::New { networking },
-            request: business_request(
+        self.begin_outbound_progress(meta);
+        let identity = identity.context("互传直连缺少本机认证身份")?;
+        let mode = crate::host::device_profile::DeviceMode::from_device_type(identity.device_type)
+            .context("未知互传设备身份")?;
+        ensure!(mode != crate::host::device_profile::DeviceMode::MacBook || approval.is_some(),
+            "异网直连之前需要手机确认接收");
+        let wire = mode.mishare();
+        let (channel, request, opening) = if let Some(approved) = &approval {
+            (approved.channel.clone(), approved.request.clone(), approved.opening())
+        } else {
+            let channel = ChannelRpcClient::new();
+            let request = business_request(
                 false,
-                "com.miui.mishare.connectivity:miShareBasic".into(),
-                channel.connection_private_data("com.miui.mishare.connectivity", 2, 2),
+                wire.target.into(),
+                channel.connection_private_data_for_device(wire.app_id, wire.platform_type, 2, identity.device_type.try_into()?),
                 0x30,
                 15_000,
                 128,
-            ),
+            );
+            (channel, request, P2pOpening::New { networking })
+        };
+        let dial = P2pDial {
+            opening,
+            request,
             channel: &channel,
-            identity,
+            identity: Some(identity),
             credential,
             keys,
             peer_key_index,
             fallback_short_id,
             device_name: crate::paths::device_name_or_default(local_device_name),
-            device_type: 4,
+            device_type: identity.device_type,
         };
         let mut connection = dial.connect(
             policy,
@@ -79,13 +92,15 @@ impl FileTransferEngine {
             |_| Ok(()),
         )?;
         let mut stream = connection.stream();
-        let result = self.send_file_on_stream(
-            &meta,
-            file_path,
-            local_device_name,
-            &mut stream,
-            &mut on_progress,
-        );
+        let result = match approval {
+            Some(approval) => self.send_accepted_file(
+                meta, file_path, approval.peer_task_id.as_deref(), &mut stream,
+                super::outbound_native::COMPLETE_RESPONSE_TIMEOUT, &mut on_progress,
+            ),
+            None => self.send_file_on_stream(
+                meta, file_path, local_device_name, &mut stream, &mut on_progress,
+            ),
+        };
         if result.is_err() && self.is_cancelled(transfer_id) {
             if let Ok(cancel) =
                 wrap_packet_bytes(&super::protocol::encode_mishare_cancel_frame(transfer_id))

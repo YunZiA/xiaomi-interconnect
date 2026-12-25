@@ -8,8 +8,13 @@ mod cloud;
 pub(crate) mod compat;
 mod device;
 mod diagnostics;
+pub(crate) use crate::host::logging::{
+    Level as LogLevel, Record as LogRecord, Report as LogReport, Role as LogRole,
+    Settings as LogSettings, Stage as LogStage,
+};
 mod error;
 pub(crate) use crate::application_events as events;
+pub(crate) use crate::host::device_profile::{DeviceJoinCode, DeviceMode, DeviceProfileState, MacBookCredentials, TransferPreferences};
 mod hotspot;
 pub(crate) mod map_tiles;
 mod mirror;
@@ -64,6 +69,7 @@ pub(crate) use self::account::{QrLoginTestDriver, QrTestWaitDecision};
 #[allow(unused_imports)]
 pub(crate) use self::account::QrTestCredential;
 pub(crate) use self::client::{AppClient, SystemApi, TransferApi};
+pub(crate) use crate::services::deviceprofile::cloud::CloudPeerOptions;
 pub(crate) use self::cloud::{CloudSession, FindCommand};
 pub(crate) use self::error::{AppError, AppResult};
 #[allow(unused_imports)]

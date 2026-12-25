@@ -1,4 +1,5 @@
 use super::{client::SettingsApi, AppClient, AppResult, SettingsState};
+use super::{AppError, DeviceJoinCode, DeviceMode, TransferPreferences};
 use crate::ipc::protocol::{BoolSettingKey, RpcRequest, RpcResponse};
 use std::path::PathBuf;
 
@@ -36,6 +37,7 @@ impl SettingsApi<'_> {
             return match ipc.request_blocking(RpcRequest::SettingsSnapshot) {
                 Ok(RpcResponse::SettingsState(state)) => state,
                 _ => SettingsState {
+                    device_profile: Default::default(),
                     device_name: crate::paths::platform_name().into(),
                     notifications_enabled: true,
                     tray_flash_enabled: true,
@@ -57,6 +59,7 @@ impl SettingsApi<'_> {
             .expect("SettingsApi::snapshot 进程内路径缺少 Runtime");
         let name = rt.device_name();
         SettingsState {
+            device_profile: rt.device_profile_state(),
             device_name: if name.is_empty() {
                 crate::paths::platform_name().into()
             } else {
@@ -91,6 +94,76 @@ impl SettingsApi<'_> {
         set_history_persistence => (HistoryPersistence, set_clipboard_history_persistence),
         set_autostart => (Autostart, set_autostart_enabled),
         set_clipboard_sync_enabled => (ClipboardSync, set_clipboard_sync_enabled),
+    }
+
+    /// 必须由用户单独确认。没有凭据时选中身份、保存偏好或展示二维码都不会调用此操作。
+    pub(crate) async fn enrol_new_macbook(&self, account_generation: u64) -> AppResult<()> {
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc.request_async(RpcRequest::SettingsEnrolNewMacbook { account_generation }).await? {
+                RpcResponse::Unit => Ok(()),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
+        let runtime = self.0.active_runtime()?.clone();
+        crate::host::async_rt::spawn(async move {
+            runtime.enrol_new_macbook(account_generation).await
+        }).await.map_err(|_| AppError::Cancelled)?
+            .map_err(|_| AppError::Internal("macbook_enrolment_failed".into()))
+    }
+
+    pub(crate) async fn device_join_code(&self) -> AppResult<DeviceJoinCode> {
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc.request_async(RpcRequest::SettingsDeviceJoinCode).await? {
+                RpcResponse::DeviceJoinCode(code) => Ok(code),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
+        self.0.run(|rt| rt.device_join_code()
+            .map_err(|_| AppError::Internal("join_code_unavailable".into()))).await
+    }
+
+    pub(crate) async fn is_join_code_current(&self, scope: [u8; 32]) -> AppResult<bool> {
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc.request_async(RpcRequest::SettingsCheckJoinCode { scope }).await? {
+                RpcResponse::Bool(current) => Ok(current),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
+        self.0.run(move |rt| Ok(rt.is_join_code_current(scope))).await
+    }
+
+    /// 仅切换已有凭据，失败时保留原身份。
+    pub(crate) async fn set_device_mode(&self, mode: DeviceMode) -> AppResult<()> {
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc.request_async(RpcRequest::SettingsSetDeviceMode { mode }).await? {
+                RpcResponse::Unit => Ok(()),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
+        self.0.run(move |rt| {
+            rt.set_device_mode(mode).map_err(|_| {
+                let state = rt.device_profile_state();
+                if state.macbook_credentials == super::MacBookCredentials::SignedOut {
+                    AppError::NotLoggedIn
+                } else if mode == DeviceMode::MacBook {
+                    AppError::Internal("macbook_switch_failed".into())
+                } else {
+                    AppError::Internal("identity_switch_failed".into())
+                }
+            })
+        }).await
+    }
+
+    pub(crate) async fn set_transfer_preferences(
+        &self, mode: DeviceMode, preferences: TransferPreferences,
+    ) -> AppResult<()> {
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc.request_async(RpcRequest::SettingsSetTransferPreferences { mode, preferences }).await? {
+                RpcResponse::Unit => Ok(()),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
+        self.0.run(move |rt| Ok(rt.set_transfer_preferences(mode, preferences)?)).await
     }
 
     pub(crate) async fn set_history_ttl(&self, value: i32) -> AppResult<()> {

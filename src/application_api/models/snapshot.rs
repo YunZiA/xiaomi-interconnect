@@ -2,7 +2,7 @@
 
 use super::*;
 
-use crate::application_api::events::Domain;
+use crate::application_api::{events::Domain, DeviceProfileState};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -121,6 +121,7 @@ states! {
     }
     Relay(RelayState) { notification_relay: Vec<ClientStatus>, }
     Settings(SettingsState) {
+        device_profile: DeviceProfileState,
         device_name: String, notifications_enabled: bool, tray_flash_enabled: bool,
         cross_device_flow_enabled: bool, notification_relay_enabled: bool, mirror_relay_enabled: bool,
         spoof_as_pad: bool, history_persistence_enabled: bool, history_ttl_seconds: i32,
@@ -174,6 +175,7 @@ impl Default for AppSnapshot {
             mirror_relay_enabled: true,
             history_persistence_enabled: true,
             spoof_as_pad: false,
+            device_profile: DeviceProfileState::default(),
             history_ttl_seconds: crate::host::config::DEFAULT_TTL_SECONDS as i32,
             autostart_enabled: false,
             clipboard_sync_enabled: true,

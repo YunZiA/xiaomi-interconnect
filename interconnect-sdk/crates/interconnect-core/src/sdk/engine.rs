@@ -148,22 +148,24 @@ pub struct InterconnectEngine {
     inner: Arc<EngineInner>,
 }
 
-fn is_local_wlan_endpoint(
-    endpoint: SocketAddr,
+/// 广播可能含本机地址，跳过自连项后继续检查其余端点。仅在端口重合时读取一次接口快照。
+fn first_remote_wlan_endpoint(
+    endpoints: impl IntoIterator<Item = SocketAddr>,
     bound: Option<SocketAddr>,
     interfaces: impl FnOnce() -> Vec<crate::sdk::host_adapter::LocalInterfaceInfo>,
-) -> bool {
-    let Some(bound) = bound else {
-        return false;
-    };
-    if bound.port() != endpoint.port() {
-        return false;
-    }
-    endpoint.ip().is_loopback()
-        || matches!(
-            endpoint.ip(),
-            std::net::IpAddr::V4(v4) if interfaces().iter().any(|iface| iface.address == v4)
-        )
+) -> SdkResult<SocketAddr> {
+    let mut endpoints = endpoints.into_iter().peekable();
+    sdk_require!(endpoints.peek().is_some(), NotFound, "没有发现该对端的 WLAN 端点");
+    let local = std::cell::LazyCell::new(interfaces);
+    endpoints
+        .find(|endpoint| {
+            if bound.is_none_or(|addr| addr.port() != endpoint.port()) {
+                return true;
+            }
+            !endpoint.ip().is_loopback()
+                && !matches!(endpoint.ip(), std::net::IpAddr::V4(v4) if local.iter().any(|iface| iface.address == v4))
+        })
+        .ok_or_else(|| SdkError::new(SdkErrorCode::InvalidArgument, "候选 WLAN 端点指向本机监听地址"))
 }
 
 impl InterconnectEngine {
@@ -214,7 +216,7 @@ impl InterconnectEngine {
             .wifi_p2p
             .clone()
             .unwrap_or_else(|| Arc::new(NoWifiP2pDriver));
-        let p2p = Arc::new(P2pPolicy::new(p2p_driver, config.network.p2p_preference));
+        let p2p = Arc::new(P2pPolicy::new(p2p_driver, config.network.p2p_preference).with_host(host.clone()));
         let host_snapshot = host.snapshot();
         let route_policy = Arc::new((*route_policy).clone().with_limits(config.queue_limits));
         Ok(Self {
@@ -750,7 +752,7 @@ impl InterconnectEngine {
 
     /// 主动建立认证的 WLAN 连接；返回独立任务，事件仅作为状态变更通知。
     pub fn connect_endpoint(&self, endpoint: SocketAddr) -> SdkResult<ConnectionTask> {
-        self.connect_expected_endpoint(endpoint, None)
+        self.connect_expected_endpoints([endpoint], None)
     }
 
     /// 选择当前发现实例中的端点。账号哈希仅作发现初筛，随后仍执行证书认证。
@@ -764,17 +766,15 @@ impl InterconnectEngine {
             .snapshot()
             .account
             .ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "本机账号未就绪"))?;
-        let endpoint = discovery
+        let endpoints = discovery
             .get_discovered()
             .into_iter()
             .filter(|candidate| {
                 ShortDeviceId::from_legacy(&candidate.device_id) == Some(peer)
                     && candidate.matches_account_hash(account.account_hash)
             })
-            .flat_map(|candidate| candidate.kcp_socket_addresses())
-            .next()
-            .ok_or_else(|| SdkError::new(SdkErrorCode::NotFound, "没有发现该对端的 WLAN 端点"))?;
-        self.connect_expected_endpoint(endpoint, Some(peer))
+            .flat_map(|candidate| candidate.kcp_socket_addresses());
+        self.connect_expected_endpoints(endpoints, Some(peer))
     }
 
     /// 初次发现时设备广播标识未被证书认证。仅用它选择候选地址，最终路由以实际验证的证书为准。
@@ -786,16 +786,21 @@ impl InterconnectEngine {
     pub fn connect_discovered_peer_with_pin(&self, advertised_id: &str, expected: Option<ShortDeviceId>) -> SdkResult<ConnectionTask> {
         let discovery = self.discovery().ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "发现服务未运行"))?;
         let account = self.inner.host_snapshot.lock().unwrap().account.clone().ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "本机账号未就绪"))?;
-        let endpoint = discovery.get_discovered().into_iter().filter(|candidate| {
-            crate::netbus::peer::same_discovery_id(&candidate.device_id, advertised_id) && candidate.matches_account_hash(account.account_hash)
-        }).flat_map(|candidate| candidate.kcp_socket_addresses()).find(|addr| addr.is_ipv4()).ok_or_else(|| SdkError::new(SdkErrorCode::NotFound, "没有发现该对端的 WLAN 端点"))?;
-        self.connect_expected_endpoint(endpoint, expected)
+        let endpoints = discovery
+            .get_discovered()
+            .into_iter()
+            .filter(|candidate| {
+                crate::netbus::peer::same_discovery_id(&candidate.device_id, advertised_id)
+                    && candidate.matches_account_hash(account.account_hash)
+            })
+            .flat_map(|candidate| candidate.kcp_socket_addresses());
+        self.connect_expected_endpoints(endpoints, expected)
     }
 
     /// 已知可信对端的缓存端点仅用于拨号，认证时仍要求证书匹配所提供的短 ID。
     pub fn connect_verified_endpoint(&self, peer: ShortDeviceId, endpoint: SocketAddr) -> SdkResult<ConnectionTask> {
         sdk_require!(endpoint.is_ipv4() && endpoint.port() != 0, InvalidArgument, "无效 WLAN 候选端点");
-        self.connect_expected_endpoint(endpoint, Some(peer))
+        self.connect_expected_endpoints([endpoint], Some(peer))
     }
 
     /// 返回当前账号发现过滤通过且尚未过期的原生 BLE 端点。认证必须随后由协议完成。
@@ -881,9 +886,9 @@ impl InterconnectEngine {
         Ok(task)
     }
 
-    fn connect_expected_endpoint(
+    fn connect_expected_endpoints(
         &self,
-        endpoint: SocketAddr,
+        endpoints: impl IntoIterator<Item = SocketAddr>,
         expected: Option<ShortDeviceId>,
     ) -> SdkResult<ConnectionTask> {
         let (generation, wlan, stop) = {
@@ -907,11 +912,7 @@ impl InterconnectEngine {
             InvalidArgument,
             "不能主动连接本机身份"
         );
-        sdk_require!(
-            !is_local_wlan_endpoint(endpoint, wlan.endpoint, || self.inner.host.local_interfaces()),
-            InvalidArgument,
-            "候选 WLAN 端点指向本机监听地址"
-        );
+        let endpoint = first_remote_wlan_endpoint(endpoints, wlan.endpoint, || self.inner.host.local_interfaces())?;
         let task = ConnectionTask::new(generation, MediumKind::Wlan, &stop);
         let worker = ConnectionWorker(task.clone());
         let inner = self.inner.clone();

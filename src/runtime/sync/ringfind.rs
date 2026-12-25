@@ -3,6 +3,7 @@
 use super::ble_credentials::BleBusinessCredentials;
 use crate::continuity::identity::bootstrap::BootstrapPaths;
 use crate::runtime::Runtime;
+use crate::host::logging::{FallbackRoute, Reason, Stage, Timer};
 use interconnect_core::sdk::protocol::session::identity::IdentityStores;
 use crate::services::ringfind::remote_state::{BleRingAttempt, RemoteRingPhase, RingToken};
 use std::sync::Arc;
@@ -31,6 +32,10 @@ impl Runtime {
         let ring = self.plugin_host.ringfind.impl_handle();
         let peer = self.resolve_sdk_peer(target_device_id);
         let token = ring.begin_remote(&dev_id_upper, &peer.map(|id| id.to_string()).unwrap_or_else(|| dev_id_upper.clone()), start);
+        if self.device_mode() == crate::host::device_profile::DeviceMode::MacBook {
+            self.send_cloud_ring(dev_id_upper, token, start);
+            return;
+        }
         if !start {
             let active_ble = self.transport.ble_ringfind_sessions.lock().unwrap()
                 .get(&dev_id_upper).cloned();
@@ -74,6 +79,7 @@ impl Runtime {
             return;
         }
         if kcp_route_available {
+            token.trace.run(|| Timer::fallback(FallbackRoute::WlanToBle, Reason::Unavailable));
             tracing::warn!(
                 %dev_id_upper,
                 "RingFind WLAN command not queued; trying BLE"
@@ -86,7 +92,10 @@ impl Runtime {
     pub(in crate::runtime) fn reconcile_ringfind(self: &Arc<Self>) {
         let (fallbacks, changed) = self.plugin_host.ringfind.impl_handle().reconcile_remote();
         for (token, target, start) in fallbacks {
-            self.send_xiaomi_ringfind_ble(&target, start, token);
+            token.trace.run(|| {
+                Timer::fallback(FallbackRoute::WlanToBle, Reason::Unavailable);
+                self.send_xiaomi_ringfind_ble(&target, start, token);
+            });
         }
         if changed { self.changes.notify(crate::application_events::Domain::Ring); }
     }
@@ -126,9 +135,11 @@ impl Runtime {
             }
             let worker_attempt = attempt.clone();
             let thread_dev_id = dev_id_upper.clone();
+            let trace = token.trace;
             let spawned = std::thread::Builder::new()
                 .name("xiaomi-ble-ringfind".into())
-                .spawn(move || {
+                .spawn(move || trace.run(|| {
+                    let timer = Timer::start(Stage::Ble);
                     let dev_id_upper = thread_dev_id;
                     let _session_guard = start.then(|| BleRingfindSessionGuard {
                         runtime: Arc::clone(&runtime),
@@ -136,7 +147,7 @@ impl Runtime {
                         attempt: worker_attempt.clone(),
                     });
                     tracing::info!(%endpoint, %dev_id_upper, start, "Starting BLE GATT RingFind command");
-                    let data_dir = runtime.config.data_dir.clone();
+                    let data_dir = runtime.identity_data_dir();
                     let peer_did = runtime.current_credential().and_then(|account|
                         super::devices::peer_did_for_short_id_in_account(&data_dir, &dev_id_upper, &account.user_id));
                     let BleBusinessCredentials { d2d_keys, peer_key_index, identity, local_cred, local_device_info } =
@@ -174,7 +185,11 @@ impl Runtime {
                         )
                         .await
                     });
-                    if stop.is_stopped() || runtime.account_session_generation() != account_generation { return; }
+                    if stop.is_stopped() || runtime.account_session_generation() != account_generation {
+                        timer.finish(Some(Reason::Cancelled));
+                        return;
+                    }
+                    timer.finish(res.is_err().then_some(Reason::Unavailable));
                     worker_attempt.finish(res.as_ref().err().map(|error| format!("蓝牙响铃失败：{error}")));
                     match res {
                         Ok(learned_auth) => {
@@ -203,7 +218,7 @@ impl Runtime {
                             tracing::warn!(%endpoint, %dev_id_upper, ?err, "BLE GATT RingFind command failed");
                         }
                     }
-                });
+                }));
             if let Err(err) = spawned {
                 tracing::warn!(%dev_id_upper, ?err, "无法创建 BLE 响铃后台线程");
                 let mut sessions = self.transport.ble_ringfind_sessions.lock().unwrap();

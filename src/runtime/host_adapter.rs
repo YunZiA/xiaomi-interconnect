@@ -6,6 +6,8 @@ use crate::continuity::{
     sdk::host_adapter::*,
 };
 use crate::host::config::AppConfig;
+use crate::host::device_profile::DeviceMode;
+use crate::services::file_transfer::FileTransferEngine;
 use crate::host::lock_policy::lock_required;
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
@@ -18,20 +20,33 @@ pub(super) struct ApplicationHostAdapter {
     enrolled: std::sync::atomic::AtomicBool,
     bluetooth_identity: crate::bluetooth::local_identity::LocalBluetoothIdentity,
     wifi: Arc<dyn WifiP2pDriver>,
+    transfer: Option<(Arc<super::configuration::Configuration>, std::sync::Weak<FileTransferEngine>)>,
+}
+
+fn is_file_transfer(service: &str) -> bool {
+    use crate::continuity::netbus::service::{supported_logical_service, SupportedLogicalService::*};
+    matches!(supported_logical_service(service), Some(MiShare | CrossFileShare))
+}
+
+fn pc_short_id(config: &AppConfig, lyra_id: Option<&str>) -> ShortDeviceId {
+    lyra_id.and_then(ShortDeviceId::from_hex).unwrap_or_else(|| {
+        let digest = Sha256::digest(lyra_id.unwrap_or(&config.device_id).as_bytes());
+        ShortDeviceId::from_bytes([digest[0], digest[1], digest[2], digest[3]])
+    })
 }
 
 fn local_descriptor(config: &AppConfig, short_id: ShortDeviceId) -> LocalDeviceDescriptor {
     LocalDeviceDescriptor {
         device_id: config.device_id.clone(),
         device_name: config.device_name.clone(),
-        device_type: if config.spoof_as_pad { 2 } else { 4 },
+        device_type: config.device_mode.device_type(),
         local_ble_short_id: short_id,
-        model_name: crate::paths::default_device_name().into(),
+        model_name: match config.device_mode {
+            DeviceMode::MacBook => "MacBook",
+            _ => crate::paths::default_device_name(),
+        }.into(),
         capabilities: LocalCapabilities {
-            business_services: super::service_registration::linux_pc_business_services_for(
-                config.cross_device_flow_enabled && config.notification_relay_enabled,
-                config.cross_device_flow_enabled && config.mirror_relay_enabled,
-            ),
+            business_services: super::service_registration::business_services(config),
             mdns_extensions: super::service_registration::legacy_mdns_extensions(),
         },
     }
@@ -39,11 +54,11 @@ fn local_descriptor(config: &AppConfig, short_id: ShortDeviceId) -> LocalDeviceD
 
 impl ApplicationHostAdapter {
     pub(super) fn new(config: &AppConfig, lyra_id: Option<&str>, wifi: Arc<dyn WifiP2pDriver>) -> Self {
-        let short_id = lyra_id.and_then(ShortDeviceId::from_hex).unwrap_or_else(|| {
-            let digest = Sha256::digest(lyra_id.unwrap_or(&config.device_id).as_bytes());
-            ShortDeviceId::from_bytes([digest[0], digest[1], digest[2], digest[3]])
-        });
-        let initial = HostSnapshot { revision: 1, identity_revision: 1, local_device: local_descriptor(config, short_id), account: None };
+        let mut local_device = local_descriptor(config, pc_short_id(config, lyra_id));
+        if config.device_mode == DeviceMode::MacBook {
+            Self::unbind_macbook(&mut local_device);
+        }
+        let initial = HostSnapshot { revision: 1, identity_revision: 1, local_device, account: None };
         let mut quarantined = initial.clone();
         quarantined.revision = u64::MAX;
         quarantined.identity_revision = u64::MAX;
@@ -55,12 +70,35 @@ impl ApplicationHostAdapter {
             quarantined,
             bluetooth_identity: Default::default(),
             wifi,
+            transfer: None,
         }
+    }
+
+    pub(super) fn with_transfer(
+        mut self,
+        settings: Arc<super::configuration::Configuration>,
+        transfer: &Arc<FileTransferEngine>,
+    ) -> Self {
+        self.transfer = Some((settings, Arc::downgrade(transfer)));
+        self
     }
 
     pub(super) fn update_config(&self, config: &AppConfig) -> anyhow::Result<()> {
         let mut state = lock_required(&self.state, "宿主身份快照")?;
-        let next = local_descriptor(config, state.local_device.local_ble_short_id);
+        let mut next = local_descriptor(config, state.local_device.local_ble_short_id);
+        if config.device_mode == DeviceMode::MacBook {
+            if next.device_type == state.local_device.device_type {
+                next.device_id.clone_from(&state.local_device.device_id);
+            } else {
+                Self::unbind_macbook(&mut next);
+            }
+        } else if state.local_device.device_type == DeviceMode::MacBook.device_type() {
+            // 退出账号后切回电脑时没有证书绑定步骤，仍须恢复电脑原来的发现标识。
+            use crate::continuity::identity::{bootstrap::BootstrapPaths, profile::LinuxDeviceProfile};
+            let paths = BootstrapPaths::for_data_dir(&config.data_dir);
+            let id = LinuxDeviceProfile::load(&paths.profile).ok().map(|p| p.device_id_short_hex());
+            next.local_ble_short_id = pc_short_id(config, id.as_deref());
+        }
         if next == state.local_device {
             return Ok(());
         }
@@ -74,16 +112,38 @@ impl ApplicationHostAdapter {
         Ok(())
     }
 
+    /// 无绑定时只使用当前进程的临时标识，禁止沿用电脑或其他账号的身份。
+    fn unbind_macbook(device: &mut LocalDeviceDescriptor) {
+        device.device_id = uuid::Uuid::new_v4().to_string();
+        device.local_ble_short_id = ShortDeviceId::from_bytes(rand::random());
+    }
+
     /// 账号授权上下文更换后，旧快照中的认证代次立即失效。
     pub(super) fn replace_account(&self, user_id: Option<&str>) -> anyhow::Result<()> {
         self.enrolled.store(false, std::sync::atomic::Ordering::Release);
         let mut state = lock_required(&self.state, "宿主身份快照")?;
+        if state.local_device.device_type == DeviceMode::MacBook.device_type() {
+            Self::unbind_macbook(&mut state.local_device);
+        }
         state.account = user_id.map(|uid| AccountIdentity {
             user_id: uid.to_owned(),
             account_hash: account_hash_for_uid(uid),
         });
         state.revision += 1;
         state.identity_revision += 1;
+        Ok(())
+    }
+
+    pub(super) fn bind_profile(&self, profile: &crate::continuity::identity::profile::LinuxDeviceProfile) -> anyhow::Result<()> {
+        let mut state = lock_required(&self.state, "宿主身份快照")?;
+        if state.local_device.device_type == DeviceMode::MacBook.device_type() {
+            state.local_device.device_id = profile.did().to_owned();
+        }
+        state.local_device.local_ble_short_id = ShortDeviceId::from_hex(&profile.device_id_short_hex())
+            .ok_or_else(|| anyhow::anyhow!("设备档案缺少有效短标识"))?;
+        state.revision += 1;
+        state.identity_revision += 1;
+        self.enrolled.store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -103,6 +163,59 @@ impl ApplicationHostAdapter {
 }
 
 impl HostAdapter for ApplicationHostAdapter {
+    fn allow_p2p_upgrade(&self, service: &str, peer_on_lan: bool) -> bool {
+        use crate::services::mirror::protocol::{
+            MIRROR_CAR_CAST_SERVICE_ID, MIRROR_CAST_FULL_SERVICE_NAME, MIRROR_CAST_PACKAGE,
+            MIRROR_CAST_SERVICE_ID,
+        };
+        if matches!(
+            service.rsplit(':').next(),
+            Some(MIRROR_CAST_SERVICE_ID | MIRROR_CAR_CAST_SERVICE_ID)
+        ) {
+            // 妙享 18.06.01 的 RemoteDevicePC 即使同网也请求介质 32，RemoteDeviceMac 使用 128。
+            // 手机要求直连不代表用户同意离开已认证的局域网。协商和实际入组都要拦截。
+            let local = self.snapshot().local_device;
+            return !peer_on_lan
+                && service == MIRROR_CAST_FULL_SERVICE_NAME
+                && local.device_type == DeviceMode::XiaomiPc.device_type()
+                && local.capabilities.business_services.iter().any(|entry| {
+                    entry.package_name == MIRROR_CAST_PACKAGE
+                        && entry.service_name == MIRROR_CAST_SERVICE_ID
+                });
+        }
+        if !is_file_transfer(service) {
+            return true;
+        }
+        let Some((settings, _)) = &self.transfer else { return false };
+        let Ok(config) = settings.read() else { return false };
+        let preferences = config.transfer_settings.get(config.device_mode);
+        config.cross_device_flow_enabled && preferences.permits_p2p()
+            && !(peer_on_lan && preferences.prefer_lan)
+            && self.snapshot().local_device.device_type == config.device_mode.device_type()
+    }
+
+    fn authorize_p2p_join(&self, service: &str, active: &dyn Fn() -> bool) -> bool {
+        if !is_file_transfer(service) {
+            return active();
+        }
+        let Some((settings, transfer)) = &self.transfer else { return false };
+        let revision = self.snapshot().identity_revision;
+        let needs_prompt = {
+            let Ok(config) = settings.read() else { return false };
+            config.device_mode == DeviceMode::MacBook
+                || config.transfer_settings.explicit(config.device_mode).is_some()
+        };
+        let current = || active() && self.snapshot().identity_revision == revision;
+        if !needs_prompt {
+            return current();
+        }
+        transfer.upgrade().is_some_and(|engine| engine.confirm_network_switch(current))
+    }
+
+    fn local_os_type(&self, device: &LocalDeviceDescriptor) -> i32 {
+        DeviceMode::from_device_type(device.device_type).map_or(0, DeviceMode::os_type)
+    }
+
     fn snapshot(&self) -> HostSnapshot {
         match self.state.lock() {
             Ok(state) => state.clone(),
@@ -155,7 +268,7 @@ mod tests {
         config.mirror_relay_enabled = !config.mirror_relay_enabled;
         a.update_config(&config).unwrap();
         assert_eq!(a.snapshot().identity_revision, initial.identity_revision);
-        config.spoof_as_pad = !config.spoof_as_pad;
+        config.device_mode = DeviceMode::XiaomiPad;
         a.update_config(&config).unwrap();
         assert!(a.snapshot().identity_revision > initial.identity_revision);
         a.replace_account(Some("fixture-account-a")).unwrap();

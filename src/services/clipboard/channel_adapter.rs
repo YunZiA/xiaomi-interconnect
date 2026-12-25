@@ -204,10 +204,13 @@ impl ClipboardChannelAdapter {
                 client.fetch_all_files_from_stream(&mut stream, file.sequence_id, &file.file_name, &file.mime_type, active).map(ClipboardFetchResult::Files)
             }
         };
-        (fetch.completion)(result.and_then(|result| {
+        let result = result.and_then(|result| {
             anyhow::ensure!(active(), "剪贴板拉取代次已结束");
             Ok(result)
-        }));
+        });
+        // 完成回调可能立即触发下一条拉取，须在通知前释放对端和服务独占的租约。
+        fetch.lease.close();
+        (fetch.completion)(result);
         Ok(())
     }
 }

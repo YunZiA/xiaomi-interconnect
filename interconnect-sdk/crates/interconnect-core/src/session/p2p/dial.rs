@@ -2,8 +2,8 @@
 
 use super::P2pDataChannel;
 use crate::transport::p2p::{
-    client_introduction, connect_control_session, connect_to_phone_p2p_group, encode_physical_open,
-    encode_physical_sync, P2pPhysicalInfo, P2pPolicy,
+    client_introduction, connect_control_session, encode_physical_open,
+    encode_physical_sync, P2pPhysicalInfo, P2pPolicy, P2P_MEDIUM_TYPE,
 };
 use crate::{
     auth::d2d_cipher::DirectionalD2dKeys,
@@ -18,7 +18,10 @@ use crate::{
         encode_networking_packet, optional_encrypted_sync_info, resolve_local_short_id,
         BleAuthentication,
     },
-    session::shared_routes::master_message_center_request,
+    session::{
+        constants::{WIFI_LAN1_MEDIUM_TYPE, WIFI_LAN_MEDIUM_GROUP},
+        shared_routes::master_message_center_request,
+    },
     util::clock::unix_ms,
     wire::{
         kcp::XiaomiKcpSession,
@@ -181,13 +184,23 @@ impl P2pDial<'_> {
         };
         match self.opening {
             P2pOpening::New { networking } => {
+                // 业务已在 BLE 明确协商直连时，物理帧和新建的根、子路由都使用介质 32。
+                // 旧独立根请求沿用 256 / 128，即使底层已连接临时网络。
+                let (medium, group) = if self.request.request_conn_type == P2P_MEDIUM_TYPE {
+                    (P2P_MEDIUM_TYPE, P2P_MEDIUM_TYPE)
+                } else {
+                    (WIFI_LAN1_MEDIUM_TYPE, WIFI_LAN_MEDIUM_GROUP)
+                };
                 let id = NetBusSessionEngine::new_ble_connection_id();
                 let root = networking.map(|_| Route {
                     local: 1,
                     remote: 1,
                     id,
                     used_auth: false,
-                    request: master_message_center_request(),
+                    request: LogiConnRequestFrame {
+                        request_conn_type: group,
+                        ..master_message_center_request()
+                    },
                 });
                 let service = Route {
                     local: if root.is_some() { 2 } else { 1 },
@@ -211,13 +224,12 @@ impl P2pDial<'_> {
                 } else {
                     encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &private)?
                 });
-                // 旧独立根路由沿用物理介质 256 和 WLAN 介质组 128，即使底层已切至直连网卡。
                 Ok(ControlOpening {
                     root,
                     service,
                     introduction: None,
                     first_packet,
-                    physical: encode_physical_open(&info, 256, 128, private)?,
+                    physical: encode_physical_open(&info, medium, group, private)?,
                     first_response_timeout: Duration::from_millis(2500),
                     port_timeout: Duration::from_secs(12),
                     data_timeout: Duration::from_secs(10),
@@ -273,8 +285,10 @@ impl P2pDial<'_> {
             stop.check()?;
             check()
         };
-        check()?;
+        stop.check()?;
         ensure!(endpoint.port() != 0, "P2P KCP 端口为零");
+        ensure!(self.device_type != 0 && self.identity.is_none_or(|id| id.device_type == self.device_type),
+            "直连设备类型缺失或与认证身份不匹配");
         if let P2pOpening::Resume { local, remote, id } = self.opening {
             ensure!(
                 local != 0 && remote != 0 && id != 0,
@@ -282,7 +296,7 @@ impl P2pDial<'_> {
             );
         }
         ensure!(policy.p2p_upgrade_allowed(false), "Wi-Fi Direct 升级不可用");
-        let association = connect_to_phone_p2p_group(policy.driver(), config, stop.clone())?;
+        let association = policy.join_for_service(&self.request.service_name, false, config, stop, &check)?;
         check()?;
         let mut auth =
             BleAuthentication::new(self.identity.cloned(), self.keys, self.peer_key_index);

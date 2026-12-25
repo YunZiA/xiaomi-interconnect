@@ -149,6 +149,24 @@ impl Runtime {
                     }
                 }
             }
+            "config.device_profile.get" => service_api_success(serde_json::json!(self.device_profile_state())),
+            "config.device_mode.set" | "config.transfer_preferences.set" => {
+                let Ok(mode) = serde_json::from_value(request.params["mode"].clone()) else {
+                    return Some(service_api_failure("invalid_params", "请指定支持的设备身份"));
+                };
+                let result = if request.method == "config.device_mode.set" {
+                    self.set_device_mode(mode)
+                } else {
+                    let Ok(preferences) = serde_json::from_value(request.params["preferences"].clone()) else {
+                        return Some(service_api_failure("invalid_params", "请提供完整的文件传输偏好"));
+                    };
+                    self.set_transfer_preferences(mode, preferences)
+                };
+                match result {
+                    Ok(()) => service_api_success(serde_json::json!(self.device_profile_state())),
+                    Err(error) => service_api_failure("device_profile_failed", error.to_string()),
+                }
+            }
             "config.spoof_as_pad.set" => {
                 let Some(enabled) = request
                     .params

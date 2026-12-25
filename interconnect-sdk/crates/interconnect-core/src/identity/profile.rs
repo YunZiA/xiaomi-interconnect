@@ -55,24 +55,27 @@ impl LinuxDeviceProfile {
         })
     }
 
+    /// 只读检查档案。切换身份或恢复会话时缺失档案不能生成不同的 DID。
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let bytes = std::fs::read(path).context("读取设备档案")?;
+        let profile: Self = serde_json::from_slice(&bytes).context("解析设备档案")?;
+        profile.validate()?;
+        Ok(profile)
+    }
+
     /// 加载已有档案或首次创建；由调用方指定存储路径以便置于应用私有数据目录中。
     pub fn load_or_create(
         path: &Path,
         descriptor: &HardwareDescriptor,
     ) -> anyhow::Result<Self> {
-        match std::fs::read(path) {
-            Ok(bytes) => {
-                let profile: Self =
-                    serde_json::from_slice(&bytes).context("parse Linux Xiaomi device profile")?;
-                profile.validate()?;
-                Ok(profile)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        match Self::load(path) {
+            Ok(profile) => Ok(profile),
+            Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {
                 let profile = Self::create(descriptor)?;
                 profile.save(path)?;
                 Ok(profile)
             }
-            Err(error) => Err(error).context("read Linux Xiaomi device profile"),
+            Err(error) => Err(error),
         }
     }
 

@@ -7,7 +7,6 @@ use crate::{
     channel_rpc::run_rpc_channel_with_poll,
     discovery::mdns::{bounded_advertisement_name, ContinuityAdvertiser, LyraAdvertisementConfig},
     driver_api::StopToken,
-    identity::bootstrap::BootstrapPaths,
     netbus::session_registry::SessionHandle,
     sdk::{ChannelContext, CloseReason, ServiceChannelKind, ServiceRegistry},
     service_contract::inline::InlineBusinessRegistry,
@@ -114,7 +113,7 @@ impl WlanGeneration {
     ) -> Result<AuthenticatedWlan> {
         stop.check()?;
         // 网络握手不持有共享身份锁，否则双向同时连接会互相阻塞。
-        let paths = BootstrapPaths::for_data_dir(&inner.config.data_dir);
+        let paths = self.auth.paths.clone();
         let mut stores = IdentityStores::load_for_generation(paths, &self.auth.identity, stop.clone())?;
         let device_name = lock_required(&self.auth.published, "运行代次身份属性")?.0.clone();
         let result = accept_authenticated_for_services(
@@ -142,7 +141,7 @@ impl WlanGeneration {
         task: &crate::sdk::ConnectionTask,
     ) -> Result<AuthenticatedWlan> {
         stop.check()?;
-        let paths = BootstrapPaths::for_data_dir(&inner.config.data_dir);
+        let paths = self.auth.paths.clone();
         let mut stores = IdentityStores::load_for_generation(paths, &self.auth.identity, stop.clone())?;
         let device_name = lock_required(&self.auth.published, "运行代次身份属性")?.0.clone();
         let result = connect_authenticated_for_peer_tracked(
@@ -332,7 +331,7 @@ impl EngineInner {
         let mut router = WlanRpcSession::with_auth_context(
             &connection,
             wlan.auth.identity.clone(),
-            BootstrapPaths::for_data_dir(&self.config.data_dir),
+            wlan.auth.paths.clone(),
         )
         .with_p2p(self.p2p.clone(), self.host.clone());
         let mut ready_reported = false;
@@ -460,6 +459,7 @@ impl EngineInner {
                                 inline,
                             );
                             let outcome = run_wlan_upgrade(WlanP2pUpgradeRun {
+                                peer_on_lan: upgrade.peer_on_lan,
                                 client,
                                 config: upgrade.config,
                                 local_id: upgrade.local_id,
@@ -521,9 +521,15 @@ impl EngineInner {
                             let (connection, fallback_key) = negotiated.job.complete_with_fallback(&job_stop)?;
                             job_stop.check()?;
                             let route = pending.take().unwrap_or_else(|| {
-                                sessions
-                                    .routes
-                                    .register(&peer.short_id.to_string(), &negotiated.service_name)
+                                let id = peer.short_id.to_string();
+                                let service = &negotiated.service_name;
+                                if negotiated.direction == ChannelDirection::Inbound
+                                    && inner.registry.channel_kind(service) == Some(ServiceChannelKind::Stream)
+                                {
+                                    sessions.routes.register_inbound_stream(&id, service)
+                                } else {
+                                    sessions.routes.register(&id, service)
+                                }
                             });
                             inner.attach_negotiated_connection(
                                 connection,
@@ -610,10 +616,13 @@ impl P2pServices for EngineP2pServices {
             .peer
             .ok_or_else(|| anyhow::anyhow!("WLAN P2P 数据通道缺少已认证对端"))?;
         self.stop.check()?;
-        let route = self
-            .sessions
-            .routes
-            .register(&peer.short_id.to_string(), &socket.service_name);
+        let routes = &self.sessions.routes;
+        let id = peer.short_id.to_string();
+        let route = if self.registry.channel_kind(&socket.service_name) == Some(ServiceChannelKind::Stream) {
+            routes.register_inbound_stream(&id, &socket.service_name)
+        } else {
+            routes.register(&id, &socket.service_name)
+        };
         let ctx = ChannelContext {
             peer,
             service_name: socket.service_name.clone(),

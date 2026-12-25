@@ -12,7 +12,22 @@ impl Drop for DisplayChanged<'_> {
 impl MirrorCastChannelService {
     /// 处理 mirror:cast 通道中连续的一帧或多帧 MessageConvert。
     pub fn handle_channel_payload(&self, peer_id: &str, payload: &[u8]) -> Result<Vec<Vec<u8>>> {
-        self.handle_payload_with_sender(peer_id, payload, None)
+        self.handle_payload_with_sender(peer_id, payload, None, false)
+    }
+
+    /// 只有 SDK 认证的同账号 WLAN 通道可以使用 Mac 专用显示参数。
+    pub(crate) fn handle_cast_rpc(
+        &self,
+        ctx: &interconnect_core::sdk::ChannelContext,
+        payload: &[u8],
+    ) -> Result<Vec<Vec<u8>>> {
+        use interconnect_core::sdk::{AuthenticatedTrust, MediumKind};
+        let mac_display = self.macbook_sink.load(Ordering::Acquire)
+            && ctx.medium == MediumKind::Wlan
+            && ctx.trust == AuthenticatedTrust::SameAccount;
+        self.handle_payload_with_sender(
+            &ctx.peer.short_id.to_string(), payload, Some(&ctx.sender), mac_display,
+        )
     }
 
     /// 仅认证 RPC 入口提供具体租约；兼容的无租约入口不能关联未标识会话的鉴权材料。
@@ -22,7 +37,7 @@ impl MirrorCastChannelService {
         payload: &[u8],
         sender: &interconnect_core::sdk::ChannelSender,
     ) -> Result<Vec<Vec<u8>>> {
-        self.handle_payload_with_sender(peer_id, payload, Some(sender))
+        self.handle_payload_with_sender(peer_id, payload, Some(sender), false)
     }
 
     fn handle_payload_with_sender(
@@ -30,11 +45,12 @@ impl MirrorCastChannelService {
         peer_id: &str,
         payload: &[u8],
         sender: Option<&interconnect_core::sdk::ChannelSender>,
+        mac_display: bool,
     ) -> Result<Vec<Vec<u8>>> {
         let messages = MirrorCastMessage::decode_all(payload)?;
         let mut replies = Vec::new();
         for msg in messages {
-            let mut msg_replies = self.handle_message_with_sender(peer_id, msg, sender)?;
+            let mut msg_replies = self.handle_message_with_sender(peer_id, msg, sender, mac_display)?;
             replies.append(&mut msg_replies);
         }
         Ok(replies)
@@ -83,7 +99,7 @@ impl MirrorCastChannelService {
     }
 
     pub fn handle_message(&self, peer_id: &str, msg: MirrorCastMessage) -> Result<Vec<Vec<u8>>> {
-        self.handle_message_with_sender(peer_id, msg, None)
+        self.handle_message_with_sender(peer_id, msg, None, false)
     }
 
     fn handle_message_with_sender(
@@ -91,6 +107,7 @@ impl MirrorCastChannelService {
         peer_id: &str,
         msg: MirrorCastMessage,
         sender: Option<&interconnect_core::sdk::ChannelSender>,
+        mac_display: bool,
     ) -> Result<Vec<Vec<u8>>> {
         // 消息解析更新屏幕状态后再通知等待者，避免检查与睡眠之间漏掉鉴权配置。
         let _display_change = DisplayChanged(self);
@@ -161,7 +178,7 @@ impl MirrorCastChannelService {
                 let trust_query = MirrorCastMessage::Trust(ProtoTrust::query_phone_auth_status());
                 let local_name = self.current_local_device_name();
                 let reply_hs = MirrorCastMessage::Handshake(ProtoHandshake::default_pc_sink(
-                    &self.local_device_id,
+                    &self.local_device_id.read().unwrap(),
                     &local_name,
                 ));
                 let sync_info =
@@ -592,7 +609,7 @@ impl MirrorCastChannelService {
                             MirrorCastMessage::Trust(ProtoTrust::query_phone_auth_status());
                         let local_name = self.current_local_device_name();
                         let reply_hs = MirrorCastMessage::Handshake(
-                            ProtoHandshake::default_pc_sink(&self.local_device_id, &local_name),
+                            ProtoHandshake::default_pc_sink(&self.local_device_id.read().unwrap(), &local_name),
                         );
                         let sync_info =
                             MirrorCastMessage::ScreenAction(ProtoScreenAction::sync_screen_info(
@@ -640,7 +657,7 @@ impl MirrorCastChannelService {
                         ))
                         .encode(),
                     );
-                } else if let Some(signal) = ev.media_auth_signal() {
+                } else if let Some(signal) = ev.media_auth_signal(mac_display) {
                     info!(
                         peer = trace::anonymous(peer_id),
                         event = ev.event,
@@ -668,17 +685,30 @@ impl MirrorCastChannelService {
                                 entry.record_session_auth(ev.session_id, key);
                             }
                         }
-                        media_auth::MediaAuthSignal::PublicKey(key) => {
+                        media_auth::MediaAuthSignal::PublicKey(key, encoding) => {
                             // 当前已知的公钥协商来自未分配屏幕标识的 mirrorCallKey，且须走认证租约。
                             if let Some(sender) =
                                 sender.filter(|_| ev.event == 23 && ev.session_id == 0)
                             {
-                                if entry.answer_channel_offer(key, sender)? {
+                                if entry.answer_channel_offer(key, encoding, sender)? {
                                     info!("投屏 P-256 公钥应答已入原信令租约，等待提交");
                                 }
                             }
                         }
                     }
+                } else if let Some(diagnostic) = ev.media_auth_diagnostics() {
+                    debug!(
+                        peer = trace::anonymous(peer_id),
+                        event = ev.event,
+                        session_id = ev.session_id,
+                        value_kind = diagnostic.value_kind,
+                        payload_len = diagnostic.payload_len,
+                        field_names = %diagnostic.field_names,
+                        key_bytes_len = ?diagnostic.key_bytes_len,
+                        key_bytes_signed = ?diagnostic.key_bytes_signed,
+                        parse_result = diagnostic.parse_result,
+                        "投屏鉴权信令未解析"
+                    );
                 } else if ev.event == 32 {
                     if let Some(proto_simple_event::Value::VBool(phone_sound_on)) = ev.value {
                         let route_to_sink = !phone_sound_on;

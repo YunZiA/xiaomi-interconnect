@@ -34,7 +34,7 @@ use crate::continuity::wire::netbus_frame::{
 };
 use crate::continuity::wire::sync_frame::{
     build_adv_key_sync, build_device_info_reply, build_device_info_sync,
-    build_device_offline_notify, parse_adv_key_exchange, parse_device_info_exchange,
+    parse_adv_key_exchange, parse_device_info_exchange,
     AdvKeyExchange, DeviceInfoExchange, TrustedDeviceInfoFrame,
 };
 use crate::continuity::wire::trans_packet::encode_trans_packet;
@@ -141,7 +141,8 @@ pub(crate) struct ClipboardPullRequest<'a> {
     pub(crate) credentials: ClipboardPullCredentials,
     pub(crate) adv_keys: &'a [([u8; 32], String)],
     pub(crate) local_device_info: Option<TrustedDeviceInfoFrame>,
-    pub(crate) sync_device_info: bool,
+    /// 只约束本机主动发起的设备信息同步，等待 GATT 时 WLAN 可能已恢复。
+    pub(crate) sync_device_info: &'a (dyn Fn() -> bool + Send + Sync),
 }
 
 /// BLE GATT 剪贴板拉取成功结果，包含正文、可选业务序列号、学习到的 D2D 密钥、对端设备信息、认证身份与实际连接端点。
@@ -191,7 +192,6 @@ fn clipboard_wait_timeout(
 
 /// 所属运行代次的准入、抢占及学习结果出口；每次尝试重新借用而不转移所有权。
 pub(crate) struct ClipboardPullHooks<'a> {
-    pub(crate) claim_identity_eviction: &'a (dyn Fn() -> bool + Send + Sync),
     pub(crate) learned_adv_key: &'a mut Option<[u8; 32]>,
     pub(crate) background: Option<&'a mut BackgroundTicket>,
     pub(crate) can_connect: &'a (dyn Fn() -> bool + Send + Sync),
@@ -272,6 +272,7 @@ impl ClipboardGattSession {
         local_cred: Option<&(String, Vec<u8>)>,
         local_device_id: &str,
         local_device_name: Option<&str>,
+        identity: Option<&DeviceIdentity>,
         wifi_capabilities: u32,
     ) -> Result<()> {
         info!(%self.endpoint, "Preparing Quick-Connect PHYS_CONN_SYNC_DEVICE_INFO over GATT");
@@ -287,7 +288,7 @@ impl ClipboardGattSession {
             conn_private_data,
             false,
             wifi_capabilities,
-        ).sync_packet()?;
+        ).with_identity(identity).sync_packet()?;
         self.write_clipboard_packet(&phys_packet, "write initial physical handshake")
             .await?;
         debug!(%self.endpoint, "Quick-connect handshake sent successfully");
@@ -309,7 +310,6 @@ impl ClipboardGattSession {
         Option<(String, String)>,
     )> {
         let ClipboardPullHooks {
-            claim_identity_eviction,
             learned_adv_key,
             mut background,
             can_connect,
@@ -349,7 +349,7 @@ impl ClipboardGattSession {
             identity.as_ref().map(|id| id.did.as_str()),
             fallback_short_id,
         );
-        let initial_channel = ChannelRpcClient::new();
+        let initial_channel = ChannelRpcClient::for_identity(identity.as_ref())?;
         let mut auth_state = BleAuthentication::new(identity.clone(), d2d_keys, peer_key_index);
         let initial_req_frame = business_request(
             false,
@@ -369,6 +369,7 @@ impl ClipboardGattSession {
             local_cred,
             &local_short_id,
             local_device_info.map(|d| d.device_name.as_str()),
+            identity.as_ref(),
             topics.p2p.as_ref().map_or(crate::continuity::wire::netbus_frame::WIFI_CAPABILITIES_BASE,
                 |client| client.policy().wifi_capabilities(Some(false))),
         )
@@ -380,9 +381,7 @@ impl ClipboardGattSession {
         let mut peer_logical_id = 1_u8;
         let mut mc_peer_logical_id: u8 = 0;
         let mut mc_route_requested = false;
-        // 最近一次 00150323 请求的发起时刻；超过 3 s 无回复时允许补发一次。
-        let mut mc_route_sent_at: Option<std::time::Instant> = None;
-        // 00150323 路由已被手机接受后不再补发（回复可能只是慢，不是被忽略）。
+        // 00150323 路由已被手机接受后不再补发。
         let mut mc_route_accepted = false;
         let mut mc_topic_authenticated = false;
         // 静默窗口后同连接重发逻辑握手的次数上限（1 次）；握手为无响应写，可能空中丢失。
@@ -467,9 +466,10 @@ impl ClipboardGattSession {
                             }
                             continue;
                         }
-                        if sync_device_info
+                        if sync_device_info()
                             && local_device_info.is_some()
                             && learned_peer_device_info.is_none()
+                            && !mc_route_accepted
                             && !mc_route_requested
                         {
                             if let (Some(keys), Some(cred)) = (auth_state.active_keys.as_ref(), local_cred)
@@ -481,7 +481,6 @@ impl ClipboardGattSession {
                                     logi_conn_id_mc,
                                 ) {
                                     mc_route_requested = true;
-                                    mc_route_sent_at = Some(std::time::Instant::now());
                                     info!(%self.endpoint, key_idx = auth_state.peer_key_index, "Opening 00150323 SyncInfo route after quiet window");
                                     let _ = self.write_payload(&packet).await;
                                     continue;
@@ -876,7 +875,7 @@ impl ClipboardGattSession {
 
                         // 代理通道已打开并发送业务请求后，留出 80ms 间隔再开启 00150323 路由同步设备信息，
                         // 避免与代理请求或逻辑握手应答在同一 GATT 特征上分片交错。
-                        if sync_device_info
+                        if sync_device_info()
                             && local_device_info.is_some()
                             && learned_peer_device_info.is_none()
                             && !mc_route_accepted
@@ -892,7 +891,6 @@ impl ClipboardGattSession {
                                     logi_conn_id_mc,
                                 ) {
                                     mc_route_requested = true;
-                                    mc_route_sent_at = Some(std::time::Instant::now());
                                     info!(%self.endpoint, key_idx = auth_state.peer_key_index, "Opening 00150323 SyncInfo route over BLE GATT for TrustedDeviceInfoFrame exchange");
                                     let _ = self.write_payload(&packet).await;
                                 }
@@ -1019,6 +1017,7 @@ impl ClipboardGattSession {
                                     if !can_connect() || topics.stop.is_stopped() { continue; }
                                     let local = interconnect_core::sdk::protocol::p2p::P2pLocal {
                                         short_id: &local_short_id,
+                                        device_type: identity.as_ref().context("升级缺少本机证书身份")?.device_type,
                                         name: local_device_info.map(|d| d.device_name.as_str())
                                             .unwrap_or_else(|| crate::paths::default_device_name()),
                                         ip: local_device_info.map_or("", |d| d.ip.as_str()),
@@ -1036,38 +1035,20 @@ impl ClipboardGattSession {
                                     Some(logi_conn_inner_frame::Frame::Response(resp)) => {
                                         if logi.remote_id == 2 {
                                             mc_peer_logical_id = logi.local_id as u8;
-                                            info!(%self.endpoint, status = resp.status, mc_peer_logical_id, "Received LogiConnResponse for 00150323! Acknowledging and sending TrustedDeviceInfoFrame");
+                                            info!(%self.endpoint, status = resp.status, mc_peer_logical_id, "收到 00150323 设备信息路由应答");
                                             mc_route_accepted = true;
                                             mc_topic_authenticated = resp.status == 0 && logi.encrypt
                                                 && logi.logi_conn_id == logi_conn_id_mc && logi.local_id == u32::from(mc_peer_logical_id)
                                                 && mc_peer_logical_id != 0;
                                             // 剪贴板需要在设备资料前单独发送广播密钥。
                                             let _ = auth_state.acknowledge(self, (2, mc_peer_logical_id, logi_conn_id_mc), None).await;
-                                            if resp.status == 0 {
+                                            // 仍要确认已打开的路由，但不等待已取消的主动请求。
+                                            if !mc_topic_authenticated || !can_connect() || !sync_device_info() {
+                                                mc_route_requested = false;
+                                            } else if mc_route_requested {
                                                 if let (Some(dev_info), Some(keys)) =
                                                     (local_device_info, auth_state.active_keys.as_ref())
                                                 {
-                                                    if claim_identity_eviction() {
-                                                        if let Ok(off_body) = build_device_offline_notify(dev_info) {
-                                                            if let Ok(mod_payload) = encode_typed_module_payload(
-                                                                PayloadModule::Networking,
-                                                                &off_body,
-                                                            ) {
-                                                                if let Ok(connected) = encode_connected_module_payload_v2(
-                                                                    mc_peer_logical_id,
-                                                                    &mod_payload,
-                                                                    keys,
-                                                                ) {
-                                                                    if let Ok(tp) = encode_trans_packet(
-                                                                        TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
-                                                                        &connected,
-                                                                    ) {
-                                                                        let _ = self.write_payload(&tp).await;
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
                                                     if let Ok(req_body) = build_device_info_sync(dev_info.clone()) {
                                                         if let Ok(tp) = crate::continuity::netbus::ble_session::encode_networking_packet(mc_peer_logical_id, &req_body, keys) {
                                                             let _ = self.write_payload(&tp).await;
@@ -1430,7 +1411,6 @@ impl ClipboardGattSession {
             endpoint,
             request,
             ClipboardPullHooks {
-                claim_identity_eviction: &|| false,
                 learned_adv_key: &mut ignored_adv_key,
                 background,
                 can_connect,
@@ -1497,7 +1477,7 @@ impl ClipboardGattSession {
             );
         }
         *learned_session_key = Some((sk, auth_state.peer_key_index));
-        let channel = ChannelRpcClient::new();
+        let channel = ChannelRpcClient::for_identity(request.credentials.identity.as_ref())?;
         proxy.replace_request_key(channel.user_security_key());
         let request_frame = business_request(
             true,
@@ -1520,7 +1500,6 @@ impl ClipboardGattSession {
         hooks: ClipboardPullHooks<'_>,
     ) -> Result<ClipboardPullResult> {
         let ClipboardPullHooks {
-            claim_identity_eviction,
             learned_adv_key,
             mut background,
             can_connect,
@@ -1607,7 +1586,6 @@ impl ClipboardGattSession {
                     &adapter,
                     &request,
                     ClipboardPullHooks {
-                        claim_identity_eviction,
                         learned_adv_key: &mut *learned_adv_key,
                         background: background.as_deref_mut(),
                         can_connect,

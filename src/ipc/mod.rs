@@ -4,6 +4,7 @@
 
 pub(crate) mod client;
 pub(crate) mod framing;
+mod observation;
 pub(crate) mod protocol;
 pub(crate) mod server;
 pub(crate) mod transport;

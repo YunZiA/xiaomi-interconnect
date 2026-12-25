@@ -26,7 +26,7 @@ impl MiShareListener {
         Ok(())
     }
 
-    pub(super) fn stop(&mut self) {
+    pub(in crate::runtime) fn stop(&mut self) {
         if let Some(task) = self.0.take() {
             task.stop.request_stop();
             // 确保返回时监听 Socket 已释放，后续服务代次可立即重新绑定。

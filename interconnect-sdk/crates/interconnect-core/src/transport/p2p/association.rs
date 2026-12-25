@@ -5,15 +5,40 @@ use crate::driver_api::{
     StopToken,
 };
 
+impl super::P2pPolicy {
+    /// 主动、被动升级的唯一入组入口。确认仅对当次请求有效，返回后重新验证取消与偏好。
+    pub(crate) fn join_for_service(
+        &self,
+        service: &str,
+        peer_on_lan: bool,
+        cfg: &crate::wire::netbus_frame::WifiP2pConfig,
+        stop: &StopToken,
+        check: impl Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<P2pAssociation> {
+        let allowed = || self.p2p_upgrade_allowed_for_service(true, peer_on_lan)
+            && self.service_upgrade_allowed(service, peer_on_lan);
+        let active = || stop.check().is_ok() && check().is_ok() && allowed();
+        stop.check()?;
+        anyhow::ensure!(allowed(), "当前策略禁止 Wi-Fi 直连，请连接同一局域网");
+        anyhow::ensure!(self.authorize_join(service, &active), "未允许临时切换 Wi-Fi");
+        stop.check()?;
+        check()?;
+        anyhow::ensure!(allowed(), "Wi-Fi 直连许可已撤销");
+        connect_to_phone_p2p_group(self.driver(), cfg, stop.clone(), &active)
+    }
+}
+
 /// 将互联协议中的入组配置转换为平台网络参数，不把 KCP 或逻辑路由句柄传入平台。
-pub fn connect_to_phone_p2p_group(
+fn connect_to_phone_p2p_group(
     driver: &dyn WifiP2pDriver,
     cfg: &crate::wire::netbus_frame::WifiP2pConfig,
     stop: StopToken,
+    active: &dyn Fn() -> bool,
 ) -> anyhow::Result<P2pAssociation> {
     stop.check()?;
-    let joined = driver.join_group(&platform_join_config(cfg), stop.clone())?;
+    let joined = driver.join_group_while(&platform_join_config(cfg), stop.clone(), active)?;
     stop.check()?;
+    anyhow::ensure!(active(), "入组期间已取消或撤销许可");
     Ok(joined)
 }
 
@@ -41,11 +66,12 @@ pub(super) mod tests {
     };
     use crate::wire::netbus_frame::{KcpConfig, WifiP2pConfig};
     use std::sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     };
 
     pub(crate) struct FakeDriver {
+        pub(crate) joins: AtomicUsize,
         pub(crate) restored: Arc<AtomicBool>,
         pub(crate) stop_after_join: bool,
     }
@@ -68,6 +94,7 @@ pub(super) mod tests {
             None
         }
         fn join_group(&self, _: &P2pJoinConfig, stop: StopToken) -> anyhow::Result<P2pAssociation> {
+            self.joins.fetch_add(1, Ordering::Release);
             if self.stop_after_join {
                 stop.request_stop();
             }
@@ -83,13 +110,15 @@ pub(super) mod tests {
     fn stop_between_association_and_kcp_drops_guard_before_returning() {
         let restored = Arc::new(AtomicBool::new(false));
         let driver = FakeDriver {
+            joins: AtomicUsize::new(0),
             restored: restored.clone(),
             stop_after_join: true,
         };
         assert!(connect_to_phone_p2p_group(
             &driver,
             &WifiP2pConfig::default(),
-            StopToken::default()
+            StopToken::default(),
+            &|| true,
         )
         .is_err());
         assert!(restored.load(Ordering::Acquire));
@@ -99,17 +128,93 @@ pub(super) mod tests {
     fn successful_association_preserves_interface_and_guard_lifetime() {
         let restored = Arc::new(AtomicBool::new(false));
         let driver = FakeDriver {
+            joins: AtomicUsize::new(0),
             restored: restored.clone(),
             stop_after_join: false,
         };
         let association =
-            connect_to_phone_p2p_group(&driver, &WifiP2pConfig::default(), StopToken::default())
+            connect_to_phone_p2p_group(&driver, &WifiP2pConfig::default(), StopToken::default(), &|| true)
                 .unwrap();
         assert_eq!(association.local_addr.to_string(), "192.0.2.2");
         assert_eq!(association.interface.0, "fixture-iface");
         assert!(!restored.load(Ordering::Acquire));
         drop(association);
         assert!(restored.load(Ordering::Acquire));
+    }
+
+    #[derive(Default)]
+    struct SwitchHost {
+        allowed: AtomicBool,
+        confirmed: AtomicBool,
+        revoke_on_confirmation: AtomicBool,
+        prompts: AtomicUsize,
+    }
+
+    impl crate::host_api::HostAdapter for SwitchHost {
+        fn snapshot(&self) -> crate::host_api::HostSnapshot {
+            unreachable!()
+        }
+        fn hardware_descriptor(&self) -> crate::domain::hardware::HardwareDescriptor {
+            unreachable!()
+        }
+        fn local_interfaces(&self) -> Vec<crate::host_api::LocalInterfaceInfo> {
+            Vec::new()
+        }
+        fn local_network_identity(&self) -> crate::host_api::LocalNetworkIdentity {
+            Default::default()
+        }
+        fn allow_p2p_upgrade(&self, service: &str, peer_on_lan: bool) -> bool {
+            service == "fixture" && !peer_on_lan && self.allowed.load(Ordering::Acquire)
+        }
+        fn authorize_p2p_join(&self, _: &str, active: &dyn Fn() -> bool) -> bool {
+            self.prompts.fetch_add(1, Ordering::Release);
+            if !active() {
+                return false;
+            }
+            if self.revoke_on_confirmation.load(Ordering::Acquire) {
+                self.allowed.store(false, Ordering::Release);
+            }
+            self.confirmed.load(Ordering::Acquire)
+        }
+    }
+
+    #[test]
+    fn host_veto_and_revocation_prevent_even_forced_driver_calls() {
+        use crate::transport::p2p::{P2pPolicy, P2pPreference};
+        let driver = Arc::new(FakeDriver {
+            joins: AtomicUsize::new(0),
+            restored: Default::default(),
+            stop_after_join: false,
+        });
+        let host = Arc::new(SwitchHost::default());
+        let policy = P2pPolicy::new(driver.clone(), P2pPreference::Always).with_host(host.clone());
+        let stop = StopToken::default();
+        let cfg = WifiP2pConfig::default();
+        let join = |lan| policy.join_for_service("fixture", lan, &cfg, &stop, || Ok(()));
+        assert!(join(false).is_err());
+        host.allowed.store(true, Ordering::Release);
+        assert!(join(true).is_err());
+        assert_eq!(host.prompts.load(Ordering::Acquire), 0);
+        assert!(join(false).is_err());
+        host.confirmed.store(true, Ordering::Release);
+        host.revoke_on_confirmation.store(true, Ordering::Release);
+        assert!(join(false).is_err());
+        assert_eq!(host.prompts.load(Ordering::Acquire), 2);
+        host.revoke_on_confirmation.store(false, Ordering::Release);
+        host.allowed.store(true, Ordering::Release);
+        let checks = AtomicUsize::new(0);
+        assert!(policy.join_for_service("fixture", false, &cfg, &stop, || {
+            anyhow::ensure!(checks.fetch_add(1, Ordering::Relaxed) == 0, "任务已取消");
+            Ok(())
+        }).is_err());
+        assert_eq!(driver.joins.load(Ordering::Acquire), 0);
+        let joined = join(false).unwrap();
+        assert!(!driver.restored.load(Ordering::Acquire));
+        drop(joined);
+        assert!(driver.restored.load(Ordering::Acquire));
+        stop.request_stop();
+        assert!(join(false).is_err());
+        assert_eq!(driver.joins.load(Ordering::Acquire), 1);
     }
 
     #[test]

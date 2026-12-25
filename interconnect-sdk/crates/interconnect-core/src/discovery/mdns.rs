@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use crate::host_api::HostAdapter;
 
+mod observations;
+
 pub const LYRA_SERVICE: &str = "_lyra-mdns._udp.local.";
 
 /// 小米在 SRV 记录中固定广播 5353，而将实际的动态 KCP 监听端口放在 AppData `wifi_lan1` TLV 中。
@@ -114,7 +116,7 @@ impl LyraAdvertisementConfig {
         if identity.did != profile.device_id_hash_base64() {
             bail!("Linux Xiaomi profile does not match enrolled certificate DID");
         }
-        let device_type = identity.device_type as u8;
+        let device_type = u8::try_from(identity.device_type).context("证书类型超出发现字段范围")?;
         Self::new(
             profile.did(),
             device_name,
@@ -262,7 +264,9 @@ impl DiscoveredXiaomiDevice {
     }
 
     pub fn has_ble(&self) -> bool {
-        self.protocol == DiscoveryProtocol::XiaomiBle || self.medium_type == Some(2)
+        use crate::wire::ble_constants::medium_type::BLE;
+        self.protocol == DiscoveryProtocol::XiaomiBle
+            || self.medium_type.is_some_and(|medium| medium == BLE || medium == LYRA_MEDIUM_TYPE_WIFI_LAN | BLE)
     }
 
     pub fn from_ble_advertisement(
@@ -442,7 +446,7 @@ fn push_lyra_tlv(output: &mut Vec<u8>, tag: u8, value: &[u8]) -> anyhow::Result<
 /// 实测布局：
 /// - byte 0：格式版本（`0x02`）
 /// - byte 2：小米设备类型（`0x01` 手机、`0x04` PC）
-/// - bytes 3..7：完整 DID 的 SHA-256 前四字节
+/// - bytes 3..7：原始 DeviceId 的 SHA-256 前四字节
 /// - bytes 16..：重复的 `[tag:u8][length:u8][value...]` 记录
 /// - tag `0x0A`，value `[0x01, port_be16]`：`wifi_lan1` KCP 端点
 /// - tag `0x02`：UTF-8 显示名称
@@ -531,16 +535,24 @@ impl ContinuityDiscovery {
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
-        // 名称可以重名，不能据此继承其他设备的账号、类型或 WLAN 端点。
+        // 保留独立 BLE 记录。mDNS 下线后仍可发现蓝牙，蓝牙续期也不会延长旧 WLAN 端点。
         if let Some(existing) = map.values_mut().find(|d| {
-            super::endpoint_cache::same_device_id(&d.device_id, &device.device_id)
+            d.protocol == DiscoveryProtocol::XiaomiBle
+                && super::endpoint_cache::same_device_id(&d.device_id, &device.device_id)
         }) {
+            if existing.account_hash != device.account_hash {
+                // 部分广播不含账号摘要，不能用它清空或续期已知账号的端点。
+                if device.account_hash.is_none()
+                    && device.observed_at_ms.saturating_sub(existing.observed_at_ms) <= BLE_DISCOVERY_RETENTION_MS
+                {
+                    return;
+                }
+                *existing = device;
+                return;
+            }
             existing.observed_at_ms = device.observed_at_ms;
-            if existing.protocol == DiscoveryProtocol::XiaomiBle {
+            if device.device_type != "xiaomi_unknown" {
                 existing.device_type = device.device_type.clone();
-                existing.account_hash = device.account_hash;
-            } else if existing.account_hash.is_none() && device.account_hash.is_some() {
-                existing.account_hash = device.account_hash;
             }
             if existing.has_wlan() {
                 existing.medium_type = Some(256 | 2);
@@ -567,7 +579,7 @@ impl ContinuityDiscovery {
                 existing.market_name = device.market_name;
             }
         } else {
-            tracing::info!(device_id = %device.device_id, name = %device.device_name, "Registered newly discovered BLE Xiaomi device");
+            tracing::debug!("发现新的 BLE 设备");
             map.insert(key, device);
         }
     }
@@ -585,7 +597,11 @@ impl ContinuityDiscovery {
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
-        if let Some(existing) = map.values_mut().find(|d| super::endpoint_cache::same_device_id(&d.device_id, device_id)) {
+        if let Some(existing) = map.values_mut().find(|d| {
+            d.protocol == DiscoveryProtocol::XiaomiBle
+                && super::endpoint_cache::same_device_id(&d.device_id, device_id)
+                && (d.account_hash.is_none() || d.account_hash == account_hash)
+        }) {
             existing.observed_at_ms = now_ms;
             if existing.account_hash.is_none() && account_hash.is_some() {
                 existing.account_hash = account_hash;
@@ -619,11 +635,13 @@ impl ContinuityDiscovery {
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
-        if let Some(existing) = map.values_mut().find(|d| super::endpoint_cache::same_device_id(&d.device_id, device_id)) {
+        if let Some(existing) = map.values_mut().find(|d| {
+            d.protocol == DiscoveryProtocol::XiaomiBle
+                && super::endpoint_cache::same_device_id(&d.device_id, device_id)
+        }) {
             existing.observed_at_ms = now_ms;
-            if !existing.ip_addresses.iter().any(|existing_ip| existing_ip == ip) {
-                existing.ip_addresses.push(ip.to_string());
-            }
+            // GATT 返回单个端点。网络改变后，旧地址不能搭配本次返回的新端口。
+            existing.ip_addresses = vec![ip.to_string()];
             existing.kcp_port = Some(kcp_port);
             existing.kcp_endpoint_source = Some("ble_00150323".to_string());
             existing.medium_type = Some(256 | 2);
@@ -634,13 +652,7 @@ impl ContinuityDiscovery {
             {
                 existing.device_name = device_name.to_string();
             }
-            tracing::info!(
-                device_id = %existing.device_id,
-                name = %existing.device_name,
-                %ip,
-                kcp_port,
-                "Updated discovered Xiaomi device with WLAN KCP endpoint from BLE 00150323"
-            );
+            tracing::debug!("已更新 BLE 00150323 提供的 WLAN 端点");
             // 同网段校验已通过：对端就在本机局域网内，不需要 Wi-Fi Direct。
             self.p2p_policy.note_lan_peer_visible();
         }
@@ -654,7 +666,9 @@ impl ContinuityDiscovery {
             return;
         }
         for existing in map.values_mut() {
-            if super::endpoint_cache::same_device_id(&existing.device_id, device_id) {
+            if existing.protocol == DiscoveryProtocol::XiaomiBle
+                && super::endpoint_cache::same_device_id(&existing.device_id, device_id)
+            {
                 existing.ip_addresses.clear();
                 existing.kcp_port = None;
                 existing.kcp_endpoint_source = None;
@@ -747,12 +761,7 @@ impl ContinuityDiscovery {
                             continue;
                         };
                         let key = device.service_fullname.clone();
-                        tracing::debug!(
-                            "Lyra discovery: observed instance={} address_count={} medium={:?}",
-                            device.device_id,
-                            device.ip_addresses.len(),
-                            device.medium_type,
-                        );
+                        tracing::debug!(addresses = device.ip_addresses.len(), "收到 Lyra mDNS 记录");
                         discovered.lock().unwrap().insert(key, device);
                     }
                     ServiceEvent::ServiceRemoved(_, fullname) => {
@@ -776,7 +785,7 @@ impl ContinuityDiscovery {
                 || d.observed_at_ms <= 0
                 || now_ms.saturating_sub(d.observed_at_ms) <= BLE_DISCOVERY_RETENTION_MS
         });
-        map.values().cloned().collect()
+        observations::merge(map.values().cloned())
     }
 
     pub fn get_xiaomi_candidates(&self) -> Vec<DiscoveredXiaomiDevice> {
@@ -1037,6 +1046,7 @@ mod ble_advertisement_tests {
             (Some(5), "xiaomi_sound", false, false),
             (Some(11), "apple_iphone", false, false),
             (Some(13), "apple_mac", true, false),
+            (Some(14), "apple_mac", true, false),
             (Some(19), "xiaomi_watch", false, false),
             (Some(21), "other_pc", true, false),
             (Some(255), "xiaomi_type_255", false, false),
@@ -1057,8 +1067,7 @@ mod ble_advertisement_tests {
         }
     }
 
-    #[test]
-    fn update_device_wlan_endpoint_refreshes_observed_timestamp_beyond_eviction_window() {
+    fn passive_discovery() -> super::ContinuityDiscovery {
         use crate::domain::{hardware::HardwareDescriptor, peer::ShortDeviceId};
         use crate::host_api::{
             HostAdapter, HostSnapshot, LocalCapabilities, LocalDeviceDescriptor,
@@ -1099,10 +1108,116 @@ mod ble_advertisement_tests {
             }
         }
 
-        let discovery = super::ContinuityDiscovery::passive(
+        super::ContinuityDiscovery::passive(
             Arc::new(crate::transport::p2p::P2pPolicy::default()),
             Arc::new(EmptyHost),
-        );
+        )
+    }
+
+    #[test]
+    fn same_account_ble_and_mdns_merge_in_either_order_and_expire_independently() {
+        let mut advert = advertisement(vec![1, 2, 3, 4], Some("示例手机"));
+        advert.uid_hash = Some([1, 2]);
+        let ble = DiscoveredXiaomiDevice::from_ble_advertisement(&advert).unwrap();
+        let mut wlan = ble.clone();
+        wlan.protocol = super::DiscoveryProtocol::XiaomiLyraMdns;
+        wlan.medium_type = Some(256);
+        wlan.service_fullname = "fixture._lyra-mdns._udp.local.".into();
+        wlan.ip_addresses = vec!["192.0.2.1".into()];
+        wlan.kcp_port = Some(43210);
+        for ble_first in [false, true] {
+            let discovery = passive_discovery();
+            let resolve = |device: DiscoveredXiaomiDevice| {
+                discovery.discovered.lock().unwrap().insert(device.service_fullname.clone(), device);
+            };
+            if ble_first {
+                discovery.record_ble_device(ble.clone());
+                resolve(wlan.clone());
+            } else {
+                resolve(wlan.clone());
+                discovery.record_ble_device(ble.clone());
+            }
+            discovery.update_device_wlan_endpoint(&ble.device_id, "", "192.0.2.2", 43211);
+            let devices = discovery.get_discovered();
+            assert_eq!(devices.len(), 1);
+            assert!(devices[0].has_ble() && devices[0].has_wlan());
+            assert_eq!(devices[0].ip_addresses, wlan.ip_addresses);
+            assert_eq!(devices[0].kcp_port, wlan.kcp_port);
+            discovery.clear_device_wlan_endpoint(&ble.device_id);
+            discovery.discovered.lock().unwrap().remove(&wlan.service_fullname);
+            let remaining = discovery.get_discovered();
+            assert_eq!(remaining.len(), 1);
+            assert!(remaining[0].has_ble() && !remaining[0].has_wlan());
+            resolve(wlan.clone());
+            assert!(discovery.get_discovered()[0].has_wlan());
+            let mut foreign = ble.clone();
+            foreign.account_hash = Some([3, 4]);
+            discovery.record_ble_device(foreign);
+            let visible = discovery.get_discovered();
+            assert_eq!(visible.len(), 2);
+            assert!(!visible.iter().any(|d| d.has_ble() && d.has_wlan()));
+            let mut stale = ble.clone();
+            stale.observed_at_ms = 1;
+            discovery.record_ble_device(stale);
+            let remaining = discovery.get_discovered();
+            assert_eq!(remaining.len(), 1);
+            assert!(!remaining[0].has_ble() && remaining[0].has_wlan());
+        }
+    }
+
+    #[test]
+    fn incomplete_ble_reports_cannot_refresh_an_account_or_reuse_an_old_address() {
+        let discovery = passive_discovery();
+        let mut advert = advertisement(vec![1, 2, 3, 4], Some("示例手机"));
+        advert.uid_hash = Some([1, 2]);
+        let ble = DiscoveredXiaomiDevice::from_ble_advertisement(&advert).unwrap();
+        discovery.record_ble_device(ble.clone());
+        discovery.update_device_wlan_endpoint(&ble.device_id, "", "192.0.2.1", 43210);
+        discovery.update_device_wlan_endpoint(&ble.device_id, "", "192.0.2.2", 43211);
+        let mut unknown = ble.clone();
+        unknown.account_hash = None;
+        unknown.observed_at_ms += 1_000;
+        discovery.record_ble_device(unknown.clone());
+        let visible = discovery.get_discovered();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].account_hash, ble.account_hash);
+        assert!(visible[0].observed_at_ms < unknown.observed_at_ms);
+        assert_eq!(visible[0].ip_addresses, ["192.0.2.2"]);
+        assert_eq!(visible[0].kcp_port, Some(43211));
+        unknown.observed_at_ms += super::BLE_DISCOVERY_RETENTION_MS;
+        discovery.record_ble_device(unknown);
+        let remaining = discovery.get_discovered();
+        assert_eq!(remaining[0].account_hash, None);
+        assert!(remaining[0].ip_addresses.is_empty() && remaining[0].kcp_port.is_none());
+    }
+
+    #[test]
+    fn newest_mdns_endpoint_wins_even_when_ble_observation_is_newer() {
+        let advert = advertisement(vec![1, 2, 3, 4], None);
+        let mut ble = DiscoveredXiaomiDevice::from_ble_advertisement(&advert).unwrap();
+        let mut old = ble.clone();
+        old.protocol = super::DiscoveryProtocol::XiaomiLyraMdns;
+        old.medium_type = Some(256);
+        old.observed_at_ms -= 2;
+        old.ip_addresses = vec!["192.0.2.1".into()];
+        old.kcp_port = Some(43210);
+        assert_eq!(super::observations::merge([old.clone(), ble.clone()].into_iter()).len(), 2);
+        ble.account_hash = Some([1, 2]);
+        old.account_hash = ble.account_hash;
+        let mut new = old.clone();
+        new.ip_addresses = vec!["192.0.2.2".into()];
+        new.kcp_port = Some(43211);
+        new.observed_at_ms += 1;
+        let devices = super::observations::merge([old, ble, new.clone()].into_iter());
+        assert_eq!(devices.len(), 1);
+        assert!(devices[0].has_ble() && devices[0].has_wlan());
+        assert_eq!(devices[0].ip_addresses, new.ip_addresses);
+        assert_eq!(devices[0].kcp_port, new.kcp_port);
+    }
+
+    #[test]
+    fn update_device_wlan_endpoint_refreshes_observed_timestamp_beyond_eviction_window() {
+        let discovery = passive_discovery();
         let mut stale_updated =
             DiscoveredXiaomiDevice::from_ble_advertisement(&advertisement(
                 vec![0xF1, 0xF2, 0xF3, 0xF4],

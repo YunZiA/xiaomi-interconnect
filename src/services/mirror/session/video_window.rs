@@ -119,6 +119,9 @@ impl SubprocessMirrorWindowHandle {
         };
         let exe = std::env::current_exe().ok()?;
         let mut cmd = Command::new(exe);
+        let trace = crate::host::logging::Trace::background(crate::host::logging::Operation::Mirror);
+        trace.pass_to(&mut cmd);
+        trace.run(|| tracing::info!("准备投屏渲染窗口"));
         cmd.arg("--mirror-window")
             .arg("--endpoint")
             .arg(server.endpoint());

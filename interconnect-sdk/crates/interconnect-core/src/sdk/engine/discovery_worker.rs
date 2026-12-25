@@ -57,7 +57,7 @@ impl EngineInner {
         ble_endpoints: Arc<BleEndpointCache>,
         generation: u64,
     ) {
-        let mut observed = HashMap::<String, DiscoveredXiaomiDevice>::new();
+        let mut observed = HashMap::<String, Vec<DiscoveredXiaomiDevice>>::new();
         while !stop.is_stopped() {
             let mut first = super::recv_or_tick(ble.as_mut().map(|(_, receiver)| receiver), &stop, Duration::from_millis(100));
             if stop.is_stopped() { break; }
@@ -92,21 +92,24 @@ impl EngineInner {
                     self.ble_extensions.observe(generation, advertisement);
                 }
             }
-            let mut current = HashMap::new();
+            // 事件仅携带短标识。同一短标识下的多条账号记录应整体比较，避免每轮重复更新。
+            let mut current = HashMap::<String, Vec<DiscoveredXiaomiDevice>>::new();
             for mut device in discovery.get_discovered() {
-                let key = device.device_id.clone();
+                let Some(key) = crate::domain::peer::discovery_key(&device.device_id) else { continue };
                 // 仅重复观察刷新时间不构成设备属性变更。
                 device.observed_at_ms = 0;
-                match observed.get(&key) {
+                current.entry(key).or_default().push(device);
+            }
+            for (key, devices) in &current {
+                match observed.get(key) {
                     None => self.events.publish(EngineEvent::PeerDiscovered {
                         device_id: key.clone(),
                     }),
-                    Some(old) if old != &device => self.events.publish(EngineEvent::PeerUpdated {
+                    Some(old) if old != devices => self.events.publish(EngineEvent::PeerUpdated {
                         device_id: key.clone(),
                     }),
                     _ => {}
                 }
-                current.insert(key, device);
             }
             for lost in observed
                 .keys()

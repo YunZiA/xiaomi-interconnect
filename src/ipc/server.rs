@@ -530,12 +530,15 @@ async fn handle_connection(
             }
             frame = read_frame::<_, WireMessage>(&mut reader) => {
                 match frame {
-                    Ok(Some(WireMessage::Request { id, op })) => {
+                    Ok(Some(WireMessage::Request { id, op, trace })) => {
+                        use crate::host::logging::Stage;
+                        let trace = op.received_trace(trace, conn_id as u128);
                         let req_state = Arc::clone(&state);
                         let req_tx = tx.clone();
                         let req_sessions = Arc::clone(&login_sessions);
                         let req_qr_sessions = Arc::clone(&qr_sessions);
-                        tokio::spawn(async move {
+                        tokio::spawn(trace.scope(async move {
+                            let timer = super::observation::RequestTimer::start(trace, Stage::Server);
                             let result = dispatch_request(
                                 req_state,
                                 req_sessions,
@@ -544,8 +547,9 @@ async fn handle_connection(
                                 op,
                             )
                             .await;
+                            let result = timer.finish(result);
                             let _ = req_tx.send(WireMessage::Response { id, result });
-                        });
+                        }));
                     }
                     Ok(Some(_)) => {
                         tracing::debug!("IPC 服务端忽略客户端发送的非 Request 帧");
@@ -677,7 +681,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> AppResult<T> + Send + 'static,
 {
-    tokio::task::spawn_blocking(work)
+    tokio::task::spawn_blocking(crate::host::logging::Trace::inherit(work))
         .await
         .map_err(|err| {
             if err.is_cancelled() {
@@ -850,6 +854,10 @@ async fn dispatch_request(
         RpcRequest::DeviceRefresh => {
             client.device().refresh().await?;
             Ok(RpcResponse::Unit)
+        }
+        RpcRequest::DeviceCloudPeers { target, change } => {
+            let options = client.device().cloud_peer_options(target, change).await?;
+            Ok(RpcResponse::CloudPeerOptions(options))
         }
         RpcRequest::DeviceSnapshot => {
             let snapshot = run_blocking_rpc(move || Ok(client.device().snapshot())).await?;
@@ -1238,6 +1246,24 @@ async fn dispatch_request(
         RpcRequest::SettingsSnapshot => {
             let snapshot = run_blocking_rpc(move || Ok(client.settings().snapshot())).await?;
             Ok(RpcResponse::SettingsState(snapshot))
+        }
+        RpcRequest::SettingsEnrolNewMacbook { account_generation } => {
+            client.settings().enrol_new_macbook(account_generation).await?;
+            Ok(RpcResponse::Unit)
+        }
+        RpcRequest::SettingsDeviceJoinCode => {
+            Ok(RpcResponse::DeviceJoinCode(client.settings().device_join_code().await?))
+        }
+        RpcRequest::SettingsCheckJoinCode { scope } => {
+            Ok(RpcResponse::Bool(client.settings().is_join_code_current(scope).await?))
+        }
+        RpcRequest::SettingsSetDeviceMode { mode } => {
+            client.settings().set_device_mode(mode).await?;
+            Ok(RpcResponse::Unit)
+        }
+        RpcRequest::SettingsSetTransferPreferences { mode, preferences } => {
+            client.settings().set_transfer_preferences(mode, preferences).await?;
+            Ok(RpcResponse::Unit)
         }
         RpcRequest::SettingsSetBool { key, value } => {
             let settings = client.settings();

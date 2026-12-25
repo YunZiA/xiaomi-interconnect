@@ -8,7 +8,9 @@
 
 ## 1. 设备身份与 `device_type` 不变量
 
-### 1.1 `device_type` 必须恒为 `4`（`PC`），绝不能是 `21`（`OTHER_PC`）
+### 1.1 小米电脑身份固定为 `4`（`PC`），不能改成 `21`（`OTHER_PC`）
+
+下表限定电脑兼容路径。平板兼容将 BLE 编码和可信声明改为 2，mDNS 和物理帧沿用证书类型 4。独立 MacBook 的证书、物理帧、可信声明及通道设备类型均为 14，可信信息 `os_type=5`。只有互传使用对应平台 5。MacBook 的静态参考、离线回环和待验项目见[模块 13](modules/13_macbook_identity.md)，不沿用下表的电脑真机结论。
 
 | 字段 / 位置 | 必须取值 | 手机侧强制者 | 使用 `21`（`0x15`）的后果 |
 |---|---|---|---|
@@ -67,7 +69,7 @@ Offset  Hex Bytes                 Meaning
 27..=28 0x01, 0x01                Value
 ```
 
-- 总切片长度 = `8`（头）+ `21`（`0x15` 主体）= `29` 字节。
+- 总切片长度 = `8`（头）+ `21`（`0x15` 主体）= `29` 字节。上表是电脑样本。MacBook 仅将偏移 14、15 的设备类型写为大端 `00 0E`，保留长度与其他字段。
 - 把字节 `[7]` 从 `0x15` 改成任何其他值都会破坏 `ChannelServerHandler::HandleServerConnect`（`libmicontinuity.so`）里的 `SystemData` 解析，导致 `Xiaomi 17` 静默丢弃该代理通道上后续所有 `EXTERNAL_DATA` 包。
 
 > **实现差异 / 抓包与代码不一致（字节 13）**
@@ -303,6 +305,8 @@ IPv4 通配监听器应通过 `IP_PKTINFO` 取得报文联系的本机地址，
 手机通告端口变化应立即生效，无需清除账号凭据或等待缓存过期。
 
 ## 11. 已认证的系统分享优先使用现有局域网
+
+本节的同网试探仅适用于兼容配置。MacBook 互传直接请求 WLAN 128，不依赖 `52020` 或 Express 回退。任何身份显式禁止互传切网时，宿主策略优先于 `MISHARE_P2P=always`，包括物理根请求、子路由、BLE 和实际驱动入组。
 
 HyperOS 4 互传组件的 `J1.q$a$a.onChannelCreateFailed` 支持在 P2P 失败后重试 WLAN。
 默认仅对完整服务名 `com.miui.mishare.connectivity:miLyraShareTransfer` 的 medium 32 请求，

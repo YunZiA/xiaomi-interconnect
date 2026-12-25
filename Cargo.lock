@@ -5811,6 +5811,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quick-error"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9034,7 +9040,7 @@ checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
 
 [[package]]
 name = "xiaomi_interconnect"
-version = "0.1.10"
+version = "0.1.0"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -9070,7 +9076,9 @@ dependencies = [
  "objc2-user-notifications",
  "p256",
  "pollster 0.4.0",
+ "proc-macro2",
  "prost",
+ "qrcode",
  "rand 0.10.3",
  "raw-window-handle",
  "reqwest",
@@ -9084,6 +9092,7 @@ dependencies = [
  "sha1",
  "sha2 0.11.1",
  "socket2",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

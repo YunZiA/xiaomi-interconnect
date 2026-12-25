@@ -9,6 +9,10 @@ pub struct DeviceInfo {
     pub name: String,
     /// 最近一次设备档案上报的百分比，缺失或超出 0–100 时为 None。
     pub battery: Option<u8>,
+    pub battery_charging: Option<bool>,
+    /// 毫秒时间戳。云端缺失上报时间时保持未知。
+    pub battery_updated_ms: Option<u64>,
+    pub battery_from_cloud: bool,
     pub device_type: String,
     pub model_name: String,
     pub market_name: String,
@@ -57,6 +61,9 @@ impl DeviceInfo {
             id,
             name,
             battery: None,
+            battery_charging: None,
+            battery_updated_ms: None,
+            battery_from_cloud: false,
             device_type,
             model_name,
             market_name,

@@ -81,6 +81,7 @@ pub(crate) struct UiDeviceProfileSnapshot {
     pub battery: Option<u8>,
     pub charging_state: Option<u8>,
     pub charging: bool,
+    pub from_cloud: bool,
     pub update_time: Option<u64>,
 }
 
@@ -161,6 +162,7 @@ pub(crate) struct UiFullSnapshot {
     pub history_persistence_enabled: bool,
     pub history_ttl_seconds: i64,
     pub spoof_as_pad: bool,
+    pub device_profile: crate::host::device_profile::DeviceProfileState,
     pub notifications_enabled: bool,
     pub tray_flash_enabled: bool,
     pub clipboard_sync_enabled: bool,
@@ -253,7 +255,7 @@ impl Runtime {
         let credential = self.current_credential();
         let device_snapshots = discovered_device_snapshots(
             &devices,
-            &self.config.data_dir,
+            &self.identity_data_dir(),
             credential.as_ref().map(|token| token.user_id.as_str()),
             &self.device_images,
         );
@@ -357,6 +359,7 @@ impl Runtime {
             .into_iter()
             .map(|info| UiDeviceProfileSnapshot {
                 charging: info.is_charging(),
+                from_cloud: info.from_cloud,
                 device_id: info.dev_id,
                 battery: info.battery,
                 charging_state: info.charging_state,
@@ -380,7 +383,7 @@ impl Runtime {
             clipboard_apply_outcomes: self.clipboard_apply_outcomes(),
             clipboard_publications: self.clipboard.outbound.snapshots(),
             local_device_name: self.device_name(),
-            local_device_id: self.config.device_id.clone(),
+            local_device_id: self.local_application_id(),
             history,
             transfers,
             notifications,
@@ -401,6 +404,7 @@ impl Runtime {
             history_persistence_enabled: self.history_persistence_enabled(),
             history_ttl_seconds: i64::from(self.get_history_ttl_seconds()),
             spoof_as_pad: self.spoof_as_pad(),
+            device_profile: self.device_profile_state(),
             notifications_enabled: self.notifications_enabled(),
             tray_flash_enabled: self.tray_flash_enabled(),
             clipboard_sync_enabled: self.clipboard_sync_enabled(),

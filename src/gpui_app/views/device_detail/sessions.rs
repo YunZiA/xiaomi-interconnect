@@ -245,12 +245,12 @@ impl DeviceDetail<'_> {
             })
             .when(hs.is_active(), |card| {
                 if hs.is_wifi_connecting() {
-                    card.child("正在自动连接热点 Wi-Fi…")
+                    card.child("正在连接热点 Wi-Fi…")
                 } else if hs.is_wifi_connected() {
                     card.child(
                         div()
                             .text_color(palette.connected)
-                            .child("已自动连接热点 Wi-Fi"),
+                            .child("已连接热点 Wi-Fi"),
                     )
                 } else if hs.is_wifi_failed() {
                     let reason = hs
@@ -260,7 +260,7 @@ impl DeviceDetail<'_> {
                     card.child(
                         div()
                             .text_color(palette.danger)
-                            .child(format!("自动连接 Wi-Fi 失败：{reason}")),
+                            .child(format!("连接 Wi-Fi 失败：{reason}")),
                     )
                 } else {
                     card

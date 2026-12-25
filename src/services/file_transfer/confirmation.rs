@@ -28,6 +28,8 @@ impl ConfirmationReply {
 }
 
 pub(crate) struct ReceivePrompt {
+    /// 网络授权仅对一次入组有效，不能被同账号文件接收策略代答。
+    pub(crate) network_switch: bool,
     pub(crate) file_name: String,
     pub(crate) file_size: u64,
     pub(crate) sender_name: String,
@@ -59,6 +61,7 @@ fn prompt(
     reply: Option<ConfirmationReply>,
 ) -> ReceivePrompt {
     ReceivePrompt {
+        network_switch: false,
         file_name: file_name.to_string(),
         file_size: file_size.max(0) as u64,
         sender_name: if sender_name.trim().is_empty() {
@@ -111,6 +114,19 @@ fn confirm(
 }
 
 impl super::FileTransferEngine {
+    /// 业务取消、禁用或撤销许可立即结束等待，迟到的应答不能授权下一次入组。
+    pub(crate) fn confirm_network_switch(&self, active: impl Fn() -> bool) -> bool {
+        let Some(handler) = self.confirmation.handler.read().ok().and_then(|h| h.clone()) else {
+            return false;
+        };
+        let present = |mut request: ReceivePrompt| {
+            request.network_switch = true;
+            handler(request);
+        };
+        confirm(Some(&present), "", 0, "", Duration::from_secs(28),
+            || self.is_inbound_enabled() && active())
+    }
+
     pub(crate) fn install_confirmation_handler(&self, handler: Arc<Handler>) {
         match crate::host::lock_policy::write_required(&self.confirmation.handler, "互传确认处理器") {
             Ok(mut slot) => *slot = Some(handler),

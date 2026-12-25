@@ -108,9 +108,9 @@ impl CloudSession {
         }
         let session = self.clone();
         let writer_epoch = self.client.cloud_writer_epoch;
-        crate::host::async_rt::shared_runtime().spawn_blocking(move || {
+        crate::host::async_rt::shared_runtime().spawn_blocking(crate::host::logging::Trace::inherit(move || {
             session.save_snapshot_with_order(snapshot, writer_epoch, write_seq);
-        });
+        }));
     }
 
     /// 按 `(writer_epoch, write_seq)` 严格单调提交云快照缓存，由守护进程 `Runtime` 统一裁决落盘。
@@ -141,24 +141,7 @@ impl CloudSession {
         if cred.user_id != self.uid || self.generation != rt.account_session_generation() {
             return Err(AppError::Cancelled);
         }
-        let token = cred
-            .pass_token
-            .filter(|s| !s.trim().is_empty())
-            .ok_or(AppError::NotLoggedIn)?;
-        let owner = Arc::downgrade(rt);
-        let uid = self.uid.clone();
-        let generation = self.generation;
-        Ok(MiCloudAccountClient::new(
-            cred.user_id,
-            token,
-            cred.c_user_id,
-            rt.config.data_dir.clone(),
-        )
-        .with_cache_gate(Arc::new(move |write| {
-            owner.upgrade().is_some_and(|rt| {
-                rt.with_account_cache_write_for_generation(&uid, generation, write)
-            })
-        })))
+        rt.cloud_client_for_generation(&self.uid, self.generation).ok_or(AppError::NotLoggedIn)
     }
 
     /// 异步调用通过共享 Tokio 执行器运行，完成时再校验账号。
@@ -168,7 +151,8 @@ impl CloudSession {
         F: FnOnce(MiCloudAccountClient) -> Fut,
         Fut: Future<Output = anyhow::Result<T>> + Send + 'static,
     {
-        let result = crate::host::async_rt::spawn(f(self.authenticated()?))
+        let trace = crate::host::logging::Trace::background(crate::host::logging::Operation::Cloud);
+        let result = crate::host::async_rt::spawn(trace.scope(f(self.authenticated()?)))
             .await
             .map_err(|_| AppError::Internal("cloud_worker".into()))?;
         if !self.is_current() {
@@ -214,15 +198,18 @@ impl CloudSession {
                 _ => Err(AppClient::unexpected_ipc_response()),
             };
         }
-        let cmd = match command {
-            FindCommand::Ring => micloud::FIND_CMD_RING,
-            FindCommand::StopRing => micloud::FIND_CMD_STOP_RING,
+        let (component, cmd) = match command {
+            FindCommand::Ring => (device.default_component_id, micloud::FIND_CMD_RING),
+            FindCommand::StopRing => (
+                device.stop_ring_component_id.unwrap_or(device.default_component_id),
+                micloud::FIND_CMD_STOP_RING,
+            ),
         };
         self.run(|mc| async move {
             mc.send_find_device_command(
                 &device.user_id,
                 &device.fid,
-                device.default_component_id,
+                component,
                 cmd,
             )
             .await

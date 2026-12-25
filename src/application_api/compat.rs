@@ -127,8 +127,15 @@ async fn serve_connection(
             return;
         };
         let request = line.to_string();
-        let response =
-            tokio::task::spawn_blocking(move || runtime.dispatch_daemon_request(&request)).await;
+        let response = tokio::task::spawn_blocking(move || {
+            use crate::host::logging::{Operation, Reason, Stage, Timer, Trace};
+            Trace::background(Operation::System).run(|| {
+                let timer = Timer::start(Stage::Server);
+                let response = runtime.dispatch_daemon_request(&request);
+                timer.finish(response.error.as_ref().map(|e| Reason::from_code(e.code).unwrap_or(Reason::Internal)));
+                response
+            })
+        }).await;
         if let Ok(mut response) = response {
             if let Some(result) = &mut response.result {
                 redact_credentials(result);

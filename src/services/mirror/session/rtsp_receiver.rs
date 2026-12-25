@@ -73,6 +73,39 @@ fn bind_even_udp_socket_pair() -> Option<(UdpSocket, Option<UdpSocket>, u16)> {
     None
 }
 
+/// 手机确认 PLAY 后还要等本地输出就绪。失败时保留媒体凭据，由接收循环统一通知手机销毁该屏幕。
+fn apply_media_phase(
+    phase: RtspPhase,
+    ticket: Option<&MediaTicket>,
+    stop: &AtomicBool,
+    ensure_output: impl FnOnce() -> bool,
+) -> bool {
+    let cancelled = || stop.load(Ordering::Acquire) || ticket.is_some_and(|t| !t.is_current());
+    if cancelled() {
+        return false;
+    }
+    if phase == RtspPhase::Teardown {
+        stop.store(true, Ordering::Release);
+        return false;
+    }
+    if phase == RtspPhase::Playing {
+        let ready = ensure_output();
+        // 子进程完成握手前，用户可能已停止投屏或切换了端点。
+        if cancelled() {
+            return false;
+        }
+        if !ready {
+            warn!("投屏渲染窗口未能启动，结束本次投屏");
+            stop.store(true, Ordering::Release);
+            return false;
+        }
+    }
+    if let Some(ticket) = ticket {
+        ticket.report_rtsp(phase);
+    }
+    true
+}
+
 fn feed_video_frame_to_player(
     context: &Arc<MirrorSessionContext>,
     codec: VideoCodec,
@@ -83,7 +116,7 @@ fn feed_video_frame_to_player(
     video_player: &mut Option<VideoWindowProcess>,
     stop_flag: &Arc<AtomicBool>,
 ) {
-    if !video_window_enabled || annex_b.is_empty() {
+    if !video_window_enabled || annex_b.is_empty() || stop_flag.load(Ordering::Acquire) {
         return;
     }
     if video_player.as_ref().is_some_and(|p| p.codec() != codec) {
@@ -97,12 +130,14 @@ fn feed_video_frame_to_player(
             context.clone(),
         );
     }
-    if let Some(player) = video_player.as_mut() {
-        if !player.write_video_frame(annex_b, is_keyframe) {
-            info!(%source_ip, "Mirror video window closed by user; stopping RTSP stream for device");
-            stop_flag.store(true, Ordering::Release);
-            // 统一由接收循环退出路径按媒体代次关闭对应屏幕。
-        }
+    let Some(player) = video_player.as_mut() else {
+        warn!("投屏视频帧没有可用的渲染窗口，结束本次投屏");
+        stop_flag.store(true, Ordering::Release);
+        return;
+    };
+    if !player.write_video_frame(annex_b, is_keyframe) {
+        info!("投屏窗口已关闭，停止接收当前视频流");
+        stop_flag.store(true, Ordering::Release);
     }
 }
 
@@ -334,7 +369,7 @@ pub(super) fn run_rtsp_sink_loop(
                 enable_tcp_quickack(&stream);
                 bytes_received.fetch_add(n as u64, Ordering::Relaxed);
                 deframer.push_bytes(&read_buf[..n]);
-                loop {
+                while !stop_flag.load(Ordering::Acquire) {
                     match deframer.next_frame() {
                         Ok(Some(RtspStreamFrame::Message(msg))) => {
                             info!(
@@ -344,13 +379,6 @@ pub(super) fn run_rtsp_sink_loop(
                             );
                             match rtsp.handle_message(&msg) {
                                 Ok(replies) => {
-                                    *rtsp_phase.write().unwrap() = Some(rtsp.phase());
-                                    played |= rtsp.phase() == RtspPhase::Playing;
-                                    if rtsp.phase() != RtspPhase::Teardown {
-                                        if let Some(ticket) = media_ticket {
-                                            ticket.report_rtsp(rtsp.phase());
-                                        }
-                                    }
                                     let mut stats_params = rtsp.negotiated().clone();
                                     // 统计快照不持有实际解密所需的密钥或 IV。
                                     stats_params.aes_key = None;
@@ -401,7 +429,12 @@ pub(super) fn run_rtsp_sink_loop(
                                                 .set_read_timeout(Some(Duration::from_millis(2)));
                                             playing_fast_timeout_set = true;
                                         }
-                                        if video_window_enabled && video_player.is_none() {
+                                    }
+                                    if !apply_media_phase(rtsp.phase(), media_ticket, &stop_flag, || {
+                                        if !video_window_enabled {
+                                            return true;
+                                        }
+                                        if video_player.is_none() {
                                             video_player = VideoWindowProcess::spawn_annex_b(
                                                 &source_ip,
                                                 rtsp.negotiated().video_codec,
@@ -409,11 +442,12 @@ pub(super) fn run_rtsp_sink_loop(
                                                 context.clone(),
                                             );
                                         }
-                                    }
-                                    if rtsp.phase() == RtspPhase::Teardown {
-                                        stop_flag.store(true, Ordering::Release);
+                                        video_player.as_ref().is_some_and(VideoWindowProcess::is_alive)
+                                    }) {
                                         break;
                                     }
+                                    *rtsp_phase.write().unwrap() = Some(rtsp.phase());
+                                    played |= rtsp.phase() == RtspPhase::Playing;
                                 }
                                 Err(err) => {
                                     warn!(?err, phase = ?rtsp.phase(), status = ?msg.status_code(), has_signaled_auth,
@@ -485,4 +519,45 @@ pub(super) fn run_rtsp_sink_loop(
         &context, &source_ip, &stop_flag,
     );
     info!(%source_ip, "MiPlay WFD RTSP sink worker stopped");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use interconnect_core::driver_api::StopToken;
+
+    #[test]
+    fn window_failure_keeps_ticket_for_remote_cleanup_without_reporting_playback() {
+        let operation = CastOperation::new(&StopToken::default(), None);
+        let ticket = operation.attach_media("fixture-display").unwrap();
+        let stop = AtomicBool::new(false);
+        assert!(!apply_media_phase(RtspPhase::Playing, Some(&ticket), &stop, || false));
+        assert!(stop.load(Ordering::Acquire));
+        assert_eq!(ticket.phase(), CastSessionState::Negotiating);
+        assert!(ticket.finish_with(|| {}));
+        assert_eq!(ticket.phase(), CastSessionState::Terminated);
+    }
+
+    #[test]
+    fn only_current_media_can_start_playback_after_window_handshake() {
+        let operation = CastOperation::new(&StopToken::default(), None);
+        let old = operation.attach_media("fixture-old").unwrap();
+        let stop = AtomicBool::new(false);
+        let mut replacement = None;
+        assert!(!apply_media_phase(RtspPhase::Playing, Some(&old), &stop, || {
+            replacement = operation.attach_media("fixture-new");
+            true
+        }));
+        assert!(!old.finish_with(|| panic!("旧窗口不能关闭新屏幕")));
+        let current = replacement.unwrap();
+        assert!(apply_media_phase(RtspPhase::Playing, Some(&current), &stop, || {
+            assert_eq!(current.phase(), CastSessionState::Negotiating);
+            true
+        }));
+        assert_eq!(current.phase(), CastSessionState::Streaming);
+        assert!(!apply_media_phase(RtspPhase::Teardown, Some(&current), &stop, || {
+            panic!("结束投屏时不应创建窗口")
+        }));
+        assert!(current.finish_with(|| {}));
+    }
 }

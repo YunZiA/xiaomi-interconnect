@@ -32,6 +32,10 @@ impl TestBackend {
             .clone()
     }
 
+    pub(crate) fn seed_diagnostic_logs(&self) {
+        crate::host::logging::tests::write_example(&self.directory);
+    }
+
     pub(crate) fn with_histories(persistent: bool) -> Self {
         let directory = std::env::temp_dir().join(format!("app-test-{}", uuid::Uuid::new_v4()));
         let mut config = crate::host::config::AppConfig::load_readonly(&directory);

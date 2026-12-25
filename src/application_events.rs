@@ -1,6 +1,7 @@
 //! Runtime 与应用接口共享的变更契约。每个业务有独立的版本和订阅游标。
 //! 通知仅表示缓存失效，订阅者可合并中间更新后再读取权威值。
 
+pub(crate) mod commands;
 use std::collections::HashMap;
 use tokio::sync::watch;
 

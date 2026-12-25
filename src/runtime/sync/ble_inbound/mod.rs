@@ -13,8 +13,6 @@ use self::adv_state::{
 };
 #[cfg(test)]
 use self::adv_state::{PullOutcome, PullSlot};
-#[cfg(test)]
-use self::pull::{device_info_sync_interval, peer_wlan_state_from_entry, PeerWlanState};
 use self::pull::{
     periodic_pull_interval, spawn_advertised_clipboard_pull, spawn_ble_clipboard_pull,
 };
@@ -1106,72 +1104,5 @@ mod tests {
         assert!(remember_polled_clipboard(&mut last, "other", None, "A"));
         assert!(remember_polled_clipboard(&mut last, "phone", None, "B"));
         assert!(remember_polled_clipboard(&mut last, "phone", None, "A"));
-    }
-
-    #[test]
-    fn device_info_sync_interval_follows_link_state() {
-        use std::time::Duration;
-        // 已有 WLAN 会话：链路健康，60 s 兜底。
-        assert_eq!(
-            device_info_sync_interval(true, PeerWlanState::Unknown),
-            Duration::from_secs(60)
-        );
-        // 端点显示在网但无会话：快速重确认。
-        assert_eq!(
-            device_info_sync_interval(false, PeerWlanState::OnWlan),
-            Duration::from_secs(15)
-        );
-        // 手机自己报告不在 Wi-Fi：仍按降级周期确认，避免错过快速重连 Wi-Fi。
-        assert_eq!(
-            device_info_sync_interval(false, PeerWlanState::OffWlan),
-            Duration::from_secs(30)
-        );
-        // 无有效认知：尽快问一次。
-        assert_eq!(
-            device_info_sync_interval(false, PeerWlanState::Unknown),
-            Duration::from_secs(10)
-        );
-    }
-
-    #[test]
-    fn peer_wlan_state_falls_back_to_unknown_when_record_expires() {
-        let on_wlan = serde_json::json!({
-            "device_id": "A1B2C3D4",
-            "ip": "192.0.2.10",
-            "kcp_port": 37180,
-            "updated_at_ms": 999_999_000_i64,
-        });
-        let off_wlan = serde_json::json!({
-            "device_id": "A1B2C3D4",
-            "ip": "",
-            "kcp_port": 0,
-            "updated_at_ms": 999_999_000_i64,
-        });
-        let now = 1_000_000_000_i64; // 记录写入后 1 秒
-        assert_eq!(
-            peer_wlan_state_from_entry(on_wlan.as_object(), now),
-            PeerWlanState::OnWlan
-        );
-        assert_eq!(
-            peer_wlan_state_from_entry(off_wlan.as_object(), now),
-            PeerWlanState::OffWlan
-        );
-        // 记录新鲜度超过 PEER_WLAN_MEMORY（5 分钟）后视为过期。
-        assert_eq!(
-            peer_wlan_state_from_entry(on_wlan.as_object(), now + 301_000),
-            PeerWlanState::Unknown
-        );
-        // 无记录 / 缺字段。
-        assert_eq!(
-            peer_wlan_state_from_entry(None, now),
-            PeerWlanState::Unknown
-        );
-        assert_eq!(
-            peer_wlan_state_from_entry(
-                serde_json::json!({"device_id": "A1B2C3D4"}).as_object(),
-                now
-            ),
-            PeerWlanState::Unknown
-        );
     }
 }

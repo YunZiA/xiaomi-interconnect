@@ -46,7 +46,7 @@ Base64/JSON 二次编解码。
 | `remote_file.rename` | 等待挂载或 SMB 返回 | `{"device_id":"fixture-peer","src_path":"/sdcard/示例.txt","dst_path":"/sdcard/新名称.txt"}` | 成功返回 `{"ok":true}`。仅允许同一设备内的文件或目录重命名和移动。确认目标重名时返回 `remote_file_already_exists`，其他失败返回 `remote_file_rename_failed` |
 | `mishare.prepare_send` | 2s | `{"path":"/abs/file"}` | 出站元数据（`transfer_id`、`file_name`、`file_size`、`mime_type`、`sha256_hash`、`total_chunks`、`chunk_size`） |
 | `mishare.send` | 立即返回 | `{"path":"/abs/file","paths":["/abs/a",...],"target":"device_id_or_name"}` | `{"status":"accepted","transfer_id":"...","transfer_ids":["...",...],"file_name":"...","file_size":N,"target":"...","transport":"initiating","ble_only_hint":false}` |
-| `mishare.cancel` | 2s | `{"task_id":"..."}`（或 `transfer_id`） | `{"status":"cancelled","task_id":"...","packet_len":N}` |
+| `mishare.cancel` | 2s | `{"task_id":"..."}`（或 `transfer_id`，使用本地进度编号） | `{"status":"cancelled","task_id":"...","packet_len":N}`，停止本地任务，工作线程按实际协议通知对端。长度为 v1 参考包长度。任务不存在或已结束时返回错误。 |
 | `mishare.status` | 2s | `{}` | `{"enabled":true,"service":"com.xiaomi.mirror:CrossFileShare","active_transfers":[...],"download_dir":"..."}` |
 | `mishare.transfers` | 2s | `{}` | 传输记录组成的**裸 JSON 数组** |
 | `ringfind.start` | 2s | `{"device_id":"...","device_name":"...","user_name":"..."}` | `{"status":<响铃状态>}` |
@@ -57,6 +57,9 @@ Base64/JSON 二次编解码。
 | `notify_trans.clear` | 2s | `{}` | `{"cleared":true}` |
 | `plugin.capabilities` | 2s | `{}` | 网卡、地址、属性、支持的业务服务及当前 BLE 角色状态（`ble`） |
 | `config.device_name.set` | 2s | `{"device_name":str}` | `{"device_name":str}`；首尾空白会去除，名称须为 1–64 个 UTF-8 字节且不含控制字符；写入配置后更新运行中的 BLE 广播，入站 Lyra 广播线程最多每 30 秒读取一次新名称，不会主动断开现有设备连接。 |
+| `config.device_profile.get` | 即时 | `{}` | 返回当前 `mode`、`identity_ready`、`macbook_credentials`、`preferences` 与 `confirm_network_switch`。 |
+| `config.device_mode.set` | 等待服务切换 | `{"mode":"macbook"}` | 可选 `xiaomi_pc`、`macbook`、`xiaomi_pad`。只读取已有证书，不申请。预检失败保留当前服务，启动失败尝试回滚。成功返回身份状态。 |
+| `config.transfer_preferences.set` | 等待配置落盘 | `{"mode":"macbook","preferences":{"prefer_lan":true,"prevent_wifi_switch":true,"allow_cross_network":false}}` | 仅更新当前身份，必须给出三个布尔值。禁止切网优先。失败返回 `invalid_params` 或 `device_profile_failed`。 |
 | `mirror.status` | 2s | `{}` | 投屏会话状态、协议、本机 `miplay_id`、当前活跃投屏设备列表（`active_devices`）、按设备索引的 RTSP/MPEG-TS 统计（`device_streams` / `stream_stats`）与信令会话列表。`mirror_cast_sessions[].file_server.status` 为 `unobserved`（未收到认证握手）、`not_advertised`（未声明端口）、`invalid_port`（端口越界）或 `advertised`（同时返回 `file_server.port`）。端口声明不能证明远程目录已授权。 |
 | `mirror.cast` | 2s | `{"device_key":"<ip[:port]>","device_id":"..."}` | 启动指定设备的 WFD RTSP Sink 连接手机 `WifiDisplaySource`（默认端口 `7236`）并接收 MPEG-2 TS 流（支持多设备并发） |
 | `mirror.open_screen` | 2s | `{"device_id":"...","ip":"...","session_id":0,"screen_id":0}` | 发送 `ProtoScreenAction(OPEN_SCREEN)` 控制消息并在提供 IP 时拉起 RTSP 会话（不影响其他已投屏设备） |

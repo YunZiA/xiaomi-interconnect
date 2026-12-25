@@ -34,6 +34,9 @@ mod clipboard_source;
 mod clipboard_delivery;
 mod clipboard_publication;
 mod configuration;
+mod cloud_peer;
+mod device_profile;
+mod join_code;
 pub(crate) mod clipboard_store;
 pub(crate) use self::clipboard_store as clipboard;
 pub(crate) mod control_plane;
@@ -88,11 +91,11 @@ pub(crate) struct Runtime {
     p2p_client: Mutex<Option<interconnect_core::sdk::protocol::p2p::P2pClient>>,
     p2p_driver: Arc<crate::platform::wifi_p2p::PlatformWifiP2pDriver>,
     p2p_policy: Arc<interconnect_core::sdk::P2pPolicy>,
+    pcmanager_lan_probe: bool,
     engine: Arc<interconnect_core::sdk::InterconnectEngine>,
     settings: Arc<configuration::Configuration>,
     sdk_host: Arc<host_adapter::ApplicationHostAdapter>,
     identity_provider: Arc<identity_provider::ApplicationIdentityProvider>,
-    local_lyra_device_id: Option<String>,
     account: AccountState,
     history: HistoryState,
     clipboard: ClipboardState,
@@ -163,19 +166,23 @@ impl Runtime {
             clear_ephemeral_clipboard_content(&config.data_dir)?;
         }
         db.clean_expired(config.ttl_seconds)?;
-        let local_lyra_device_id = LinuxDeviceProfile::load_or_create(
-            &BootstrapPaths::for_data_dir(&config.data_dir).profile,
-            &HardwareDescriptor::from(crate::host::device_descriptor::hardware_identity_strings()),
-        )
-        .ok()
-        .map(|profile| profile.device_id_short_hex());
+        let local_lyra_device_id = if config.device_mode == crate::host::device_profile::DeviceMode::MacBook {
+            None
+        } else {
+            LinuxDeviceProfile::load_or_create(
+                &BootstrapPaths::for_data_dir(&config.data_dir).profile,
+                &HardwareDescriptor::from(crate::host::device_descriptor::hardware_identity_strings()),
+            ).ok().map(|profile| profile.device_id_short_hex())
+        };
         let runtime = Self::from_parts_inner(
             config,
             db,
             local_lyra_device_id,
             test_isolation,
         )?;
-        runtime.spawn_adapter_info_refresher();
+        if !test_isolation {
+            runtime.spawn_adapter_info_refresher();
+        }
         Ok(runtime)
     }
 
@@ -245,20 +252,28 @@ impl Runtime {
         ));
         let service_bus = Arc::new(service_bus::RuntimeServiceBus::default());
         // 每个 Runtime 仅挂载一次插件业务服务并发布宿主实例，供同步会话分发器直接调用。
-        let plugin_host = crate::runtime::plugins::PluginHost::with_data_dir(
+        let plugin_host = crate::runtime::plugins::PluginHost::with_data_dir_for_mode(
             config.device_id.clone(),
             config.device_name.clone(),
             &config.data_dir,
             service_bus.clone(),
+            config.device_mode,
         );
         let pcmanager_lan_probe = !test_isolation
-            && !config.spoof_as_pad
             && engine_config.network.p2p_preference == interconnect_core::sdk::P2pPreference::Auto
             && std::env::var("MISHARE_PCMANAGER_LAN_PROBE").as_deref() == Ok("1");
         crate::services::file_transfer::channel_adapter::register(
             &plugin_host.registry,
             file_transfer.clone(),
+            false,
+        )?;
+        crate::services::file_transfer::channel_adapter::configure(
+            &plugin_host.registry, config.device_mode, config.transfer_settings.get(config.device_mode),
             pcmanager_lan_probe,
+        )?;
+        crate::services::mirror::channel_adapter::configure_wlan_profile(
+            &plugin_host.registry,
+            config.device_mode,
         )?;
         if let Some(ref lyra_id) = local_lyra_device_id {
             if !lyra_id.trim().is_empty() {
@@ -269,6 +284,7 @@ impl Runtime {
         let notification_relay_enabled = config.notification_relay_enabled;
         let mirror_relay_enabled = config.mirror_relay_enabled;
         file_transfer.set_inbound_enabled(cross_device_flow_enabled);
+        file_transfer.set_express_enabled(config.device_mode != crate::host::device_profile::DeviceMode::MacBook);
         plugin_host.registry.set_enabled("miShareBasic", cross_device_flow_enabled)?;
         plugin_host.registry.set_enabled("CrossFileShare", cross_device_flow_enabled)?;
         plugin_host
@@ -284,7 +300,7 @@ impl Runtime {
             &config,
             local_lyra_device_id.as_deref(),
             p2p_driver.clone(),
-        ));
+        ).with_transfer(settings.clone(), &file_transfer));
         let credential = Arc::new(Mutex::new(None));
         let identity_provider = Arc::new(identity_provider::ApplicationIdentityProvider {
             data_dir: config.data_dir.clone(),
@@ -301,7 +317,7 @@ impl Runtime {
         )?);
         if let Some(factory) = ble_factory {
             engine.register_ble_driver_factory(factory)?;
-        } else {
+        } else if !test_isolation {
             crate::runtime::driver_factory::register_ble_extensions(&engine, p2p_driver.clone(), sdk_host.clone())?;
         }
         plugin_host.bind_native_engine(&engine);
@@ -349,7 +365,7 @@ impl Runtime {
             settings: settings.clone(),
             sdk_host,
             identity_provider,
-            local_lyra_device_id,
+            pcmanager_lan_probe,
             file_transfer,
             mishare_send_lock: Mutex::new(()),
             last_error: Mutex::new(None),
@@ -387,6 +403,8 @@ impl Runtime {
                 ble_ringfind_sessions: Mutex::new(std::collections::HashMap::new()),
                 ble_hotspot_sessions: Mutex::new(std::collections::HashMap::new()),
                 hotspot_wifi_tasks: Mutex::new(std::collections::HashMap::new()),
+                #[cfg(target_os = "macos")]
+                hotspot_return: Mutex::new(None),
                 xiaomi_inbound: Mutex::new(None),
                 service_start_count: AtomicU64::new(0),
                 service_requested: AtomicBool::new(false),
@@ -396,6 +414,9 @@ impl Runtime {
                 ble_long_text_refusals: AtomicU64::new(0),
             },
         });
+        if config.device_mode == crate::host::device_profile::DeviceMode::MacBook {
+            runtime.replace_plugin_identity();
+        }
         runtime.register_native_clipboard()?;
         runtime.plugin_host.notify_trans.set_notification_sink(Arc::new(plugins::DesktopNotificationSink(Arc::downgrade(&runtime))));
         Ok(runtime)
@@ -623,15 +644,16 @@ impl Runtime {
     }
 
     pub(crate) fn spoof_as_pad(&self) -> bool {
-        self.settings.read().is_ok_and(|config| config.spoof_as_pad)
+        self.device_mode() == crate::host::device_profile::DeviceMode::XiaomiPad
     }
 
     pub(crate) fn set_spoof_as_pad(self: &Arc<Self>, enabled: bool) -> anyhow::Result<()> {
-        self.update_config(|config| config.spoof_as_pad = enabled)?;
-        self.ensure_realtime_service()?;
-        self.refresh_ble_device_advertisement();
-        self.request_ble_refresh();
-        Ok(())
+        use crate::host::device_profile::DeviceMode;
+        // 旧界面只认识平板开关。回写已关闭状态时不能把 MacBook 意外切回电脑。
+        if !enabled && !self.spoof_as_pad() {
+            return Ok(());
+        }
+        self.set_device_mode(if enabled { DeviceMode::XiaomiPad } else { DeviceMode::XiaomiPc })
     }
 
     pub(crate) fn shutdown_daemon_runtime(self: &Arc<Self>) {

@@ -2,7 +2,6 @@
 
 use crate::runtime::Runtime;
 use crate::continuity::discovery::endpoint_cache::{device_id_key, same_device_id, load_account_endpoints, automatic_cached_type};
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -17,71 +16,11 @@ pub(crate) fn filter_visible_discovered_devices(
         return Vec::new();
     };
     let local_id = local_device_id.and_then(device_id_key);
-    let mut unique =
-        BTreeMap::<String, crate::continuity::discovery::mdns::DiscoveredXiaomiDevice>::new();
-
-    for device in devices {
-        if !device.matches_account_hash(expected_account_hash) {
-            continue;
-        }
-        let Some(device_id) = device_id_key(&device.device_id) else { continue; };
-        if local_id.as_ref() == Some(&device_id) {
-            continue;
-        }
-        if let Some(existing) = unique.get_mut(&device_id) {
-                let mut addresses = BTreeSet::new();
-                addresses.extend(existing.ip_addresses.iter().cloned());
-                addresses.extend(device.ip_addresses.iter().cloned());
-                existing.ip_addresses = addresses.into_iter().collect();
-                existing.observed_at_ms = existing.observed_at_ms.max(device.observed_at_ms);
-                if existing.model_name.is_empty() && !device.model_name.is_empty() {
-                    existing.model_name = device.model_name.clone();
-                }
-                if existing.market_name.is_empty() && !device.market_name.is_empty() {
-                    existing.market_name = device.market_name.clone();
-                }
-
-                // 同一设备的 mDNS 元数据可以补全 BLE 发现，但不得改写身份。
-                if existing.protocol == crate::continuity::discovery::mdns::DiscoveryProtocol::XiaomiBle
-                    && device.protocol != crate::continuity::discovery::mdns::DiscoveryProtocol::XiaomiBle
-                {
-                    if !device.device_name.is_empty() && device.name_source != "instance" {
-                        existing.device_name = device.device_name;
-                        existing.name_source = device.name_source;
-                    }
-                    if device.device_type != "xiaomi_unknown" {
-                        existing.device_type = device.device_type;
-                    }
-                    existing.hostname = device.hostname;
-                    existing.discovery_port = device.discovery_port;
-                    existing.kcp_port = device.kcp_port.or(existing.kcp_port);
-                    if device.kcp_endpoint_source.is_some() {
-                        existing.kcp_endpoint_source = device.kcp_endpoint_source;
-                    }
-                    existing.protocol = device.protocol;
-                    existing.transport = "wlan + ble".to_string();
-                    existing.medium_type = Some(256 | 2);
-                } else if device.protocol
-                    == crate::continuity::discovery::mdns::DiscoveryProtocol::XiaomiBle
-                    && existing.has_wlan()
-                {
-                    if (existing.device_type.is_empty() || existing.device_type == "xiaomi_unknown")
-                        && device.device_type != "xiaomi_unknown"
-                    {
-                        existing.device_type = device.device_type;
-                    }
-                    if existing.kcp_port.is_none() {
-                        existing.kcp_port = device.kcp_port;
-                        existing.kcp_endpoint_source = device.kcp_endpoint_source;
-                    }
-                    existing.transport = "wlan + ble".to_string();
-                    existing.medium_type = Some(256 | 2);
-                }
-        } else {
-            unique.insert(device_id, device);
-        }
-    }
-    unique.into_values().collect()
+    // SDK 对活跃的 mDNS、BLE 记录按标识和账号合并，应用只过滤账号及本机。
+    devices.into_iter().filter(|device| {
+        device.matches_account_hash(expected_account_hash)
+            && device_id_key(&device.device_id).is_some_and(|id| Some(&id) != local_id.as_ref())
+    }).collect()
 }
 
 /// 显式目标优先按 ID 定位，兼容旧的名称/IP 输入，但不允许歧义匹配。
@@ -315,7 +254,7 @@ impl Runtime {
             .as_millis() as i64;
         let account_uid = self.current_credential().map(|cred| cred.user_id);
         let _ = crate::continuity::discovery::endpoint_cache::upsert_endpoint_entry(
-            &self.config.data_dir,
+            &self.identity_data_dir(),
             account_uid.as_deref(),
             &id_upper,
             |obj| {
@@ -380,6 +319,9 @@ impl Runtime {
             return Vec::new();
         }
         let account_generation = self.account_session_generation();
+        use interconnect_core::sdk::host_adapter::HostAdapter;
+        let snapshot = self.sdk_host.snapshot();
+        let local_id = snapshot.local_device.local_ble_short_id.to_string();
         let devices = self
             .transport
             .discovery
@@ -395,7 +337,7 @@ impl Runtime {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let devices = filter_visible_discovered_devices(
             devices,
-            self.local_lyra_device_id.as_deref(),
+            Some(&local_id),
             same_account_hash,
         );
         let Some(account) = self.current_credential().filter(|_| same_account_hash.is_some()) else {
@@ -408,17 +350,19 @@ impl Runtime {
             .unwrap()
             .clone();
         let ble_authenticated = self.authenticated_ble_device_ids();
-        let persisted_meta = load_account_endpoints(&self.config.data_dir, Some(&account.user_id)).unwrap_or_default();
+        let persisted_meta = load_account_endpoints(&self.identity_data_dir(), Some(&account.user_id)).unwrap_or_default();
         let devices = connection::assemble_visible_devices(
             devices,
-            self.local_lyra_device_id.as_deref(),
+            Some(&local_id),
             same_account_hash,
             &persisted_meta,
             &connected,
             &ble_authenticated,
             is_same_lan_subnet,
         );
-        if self.account_session_generation() == account_generation { devices } else { Vec::new() }
+        if self.account_session_generation() == account_generation
+            && self.sdk_host.snapshot().identity_revision == snapshot.identity_revision
+        { devices } else { Vec::new() }
     }
 
     /// 面向后台连接与未指定目标的业务，和完整的可见设备列表分开。

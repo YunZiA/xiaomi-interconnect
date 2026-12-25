@@ -64,6 +64,7 @@ use anyhow::{bail, ensure, Context, Result};
 use prost::Message;
 use std::{
     collections::HashMap,
+    io::Write,
     net::IpAddr,
     sync::{atomic::{AtomicBool, Ordering}, Arc},
     time::{Duration, Instant},
@@ -448,7 +449,7 @@ impl WlanRpcSession {
             let mut pending = Some(request);
             if let Err(error) = self.begin_route(auth, account_uid, local_info, registry, &mut pending, stop) {
                 self.route_failed(auth, service, trust, None, error.to_string(), lease_id);
-                tracing::warn!("WLAN RPC 出站子路由未开通: {error:#}");
+                tracing::warn!("WLAN RPC 出站子路由未开通: {}", format!("{error:#}"));
             }
         }
         let mut jobs = Vec::new();
@@ -487,13 +488,18 @@ impl WlanRpcSession {
                         match self.handle_logical(auth, account_uid, local_info, registry, logical, stop) {
                             Ok(Some(job)) => jobs.push(job),
                             Ok(None) => {}
-                            Err(error) => tracing::warn!(
-                                logi_conn_id,
-                                local_id,
-                                remote_id,
-                                encrypted,
-                                "WLAN RPC 路由协商被拒绝: {error:#}"
-                            ),
+                            Err(error) => {
+                                let detail = format!("{error:#}");
+                                append_wlan_debug_detail("route", &detail);
+                                tracing::warn!(
+                                    "WLAN RPC 路由协商被拒绝 (logi_conn_id={}, local_id={}, remote_id={}, encrypted={}): {}",
+                                    logi_conn_id,
+                                    local_id,
+                                    remote_id,
+                                    encrypted,
+                                    detail
+                                );
+                            }
                         }
                     }
                 }
@@ -511,7 +517,15 @@ impl WlanRpcSession {
                     match self.handle_payload(auth, packet.data_type, packet.payload) {
                         Ok(Some(job)) => jobs.push(job),
                         Ok(None) => {}
-                        Err(error) => tracing::warn!(data_type = packet.data_type, "WLAN RPC 端口协商被拒绝: {error:#}"),
+                        Err(error) => {
+                            let detail = format!("{error:#}");
+                            append_wlan_debug_detail("payload", &detail);
+                            tracing::warn!(
+                                "WLAN RPC 端口协商被拒绝 (data_type={}): {}",
+                                packet.data_type,
+                                detail
+                            );
+                        }
                     }
                 }
                 _ => {}
@@ -576,7 +590,14 @@ impl WlanRpcSession {
         let request = LogiConnRequestFrame {
             further_confirm: profile.further_confirm,
             service_name: pending_ref.service_name.clone(),
-            private_data: client.connection_private_data(app_id, profile.platform_type, profile.proxy_conn_type),
+            private_data: client.connection_private_data_for_device(
+                app_id, profile.platform_type, profile.proxy_conn_type,
+                // 兼容身份可以单独调整可信设备分类，线路系统数据仍与认证类型一致。
+                match &self.auth_ctx {
+                    Some(ctx) => u16::try_from(ctx.identity.device_type),
+                    None => u16::try_from(local_info.device_type),
+                }.context("通道设备类型超出线路宽度")?,
+            ),
             trust_level,
             timeout: profile.wire_timeout_ms,
             request_conn_type: WIFI_LAN_MEDIUM_GROUP,
@@ -736,6 +757,7 @@ impl WlanRpcSession {
                     "WLAN RPC 收到独立加密 P2P ServerAvailable，交接至 Wi-Fi Direct 升级"
                 );
                 self.pending_p2p_upgrades.push(WlanP2pUpgrade {
+                    peer_on_lan: crate::transport::p2p::session_peer_on_lan(auth.transport()),
                     service_name: route.service.clone(),
                     wire_service: route.wire_service.clone(),
                     local_id: route.local_id,
@@ -948,6 +970,7 @@ impl WlanRpcSession {
                         "WLAN RPC 在 ResponseAck 中收到加密 P2P ServerAvailable，交接至 Wi-Fi Direct 升级"
                     );
                     p2p_handoff = Some(WlanP2pUpgrade {
+                        peer_on_lan: crate::transport::p2p::session_peer_on_lan(auth.transport()),
                         service_name: route.service.clone(),
                         wire_service: route.wire_service.clone(),
                         local_id: route.local_id,
@@ -1573,6 +1596,17 @@ fn handle_physical(auth: &mut AuthenticatedWlan, payload: &[u8]) -> Result<()> {
         _ => {}
     }
     Ok(())
+}
+
+fn append_wlan_debug_detail(kind: &str, detail: &str) {
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/private/tmp/wlan-debug.log")
+    else {
+        return;
+    };
+    let _ = writeln!(file, "{kind}: {detail}");
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 //! 远端响铃操作与本机音频状态完全独立。线路响应不含请求 ID，因此复用同一租约的同方法响应可能无法关联。
 
 use super::packet::{method, ring_state};
+use crate::host::logging::{Operation, Trace};
 use interconnect_core::sdk::{ChannelLeaseId, ChannelLeaseKey, DeliveryReceipt, DeliveryState};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, time::{Duration, Instant}};
@@ -8,6 +9,7 @@ use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RingToken {
+    pub(crate) trace: Trace,
     pub(crate) peer: String,
     pub(crate) id: u64,
 }
@@ -38,6 +40,7 @@ impl RemoteRingSnapshot {
 }
 
 struct Entry {
+    trace: Trace,
     snapshot: RemoteRingSnapshot,
     deadline: Instant,
     receipt: Option<DeliveryReceipt>,
@@ -58,7 +61,7 @@ impl RemoteRingBook {
         let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
         let target = crate::continuity::netbus::peer::canonical_peer_key(target);
         self.sequence = self.sequence.wrapping_add(1).max(1);
-        let token = RingToken { peer: peer.clone(), id: self.sequence };
+        let token = RingToken { trace: Trace::background(Operation::Ring), peer: peer.clone(), id: self.sequence };
         let old_key = self.entries.iter().find(|(_, entry)| entry.snapshot.target == target)
             .map(|(key, _)| key.clone()).unwrap_or_else(|| peer.clone());
         let history = self.entries.remove(&old_key).map(|mut old| {
@@ -67,6 +70,7 @@ impl RemoteRingBook {
             old.history
         }).unwrap_or_default();
         self.entries.insert(peer, Entry {
+            trace: token.trace,
             snapshot: RemoteRingSnapshot { target, operation_id: token.id, start, phase: RemoteRingPhase::Connecting },
             deadline: now + Duration::from_secs(45),
             receipt: None, lease: None, claim_recorded: false, ambiguous: false, history,
@@ -142,7 +146,7 @@ impl RemoteRingBook {
     pub(super) fn token_for_peer(&self, peer: &str) -> Option<RingToken> {
         let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
         let entry = self.entries.get(&peer)?;
-        Some(RingToken { peer, id: entry.snapshot.operation_id })
+        Some(RingToken { trace: entry.trace, peer, id: entry.snapshot.operation_id })
     }
 
     /// 唯一回退条件是同一请求确认未发送，不依赖通道事件。
@@ -163,7 +167,7 @@ impl RemoteRingBook {
                             entry.lease = None;
                             entry.claim_recorded = false;
                             entry.ambiguous = false;
-                            fallback.push((RingToken { peer: peer.clone(), id: entry.snapshot.operation_id }, entry.snapshot.target.clone(), entry.snapshot.start));
+                            fallback.push((RingToken { trace: entry.trace, peer: peer.clone(), id: entry.snapshot.operation_id }, entry.snapshot.target.clone(), entry.snapshot.start));
                             changed = true;
                         }
                     }

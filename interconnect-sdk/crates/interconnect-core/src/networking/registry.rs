@@ -82,6 +82,16 @@ impl PropertyRegistry {
         self.values.lock().unwrap().clone()
     }
 
+    /// 切换身份时原子更新系统及机型字段，避免读取到新系统和上一身份的机型。
+    pub fn set_system_profile(&self, os_type: i64, market: &str, model: &str) {
+        use PropertyType as P;
+        let mut values = self.values.lock().unwrap();
+        values.insert(P::PropOstype, PropertyValue::Int(os_type));
+        values.insert(P::PropMarketName, PropertyValue::String(market.into()));
+        values.insert(P::PropModelName, PropertyValue::String(model.into()));
+        values.insert(P::PropMarketAndModelName, PropertyValue::String(format!("{market}{model}")));
+    }
+
     /// 热更新本机设备名称属性。
     pub fn set_device_name(&self, name: &str) {
         let mut values = self.values.lock().unwrap();

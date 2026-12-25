@@ -235,7 +235,7 @@ impl RingfindGattSession {
             identity.as_ref().map(|id| id.did.as_str()),
             fallback_short_id,
         );
-        let channel = ChannelRpcClient::new();
+        let channel = ChannelRpcClient::for_identity(identity.as_ref())?;
         let mut proxy = BleProxyChannel::new(channel.user_security_key());
         let service_name = "com.milink.service:shared_channel".to_string();
         let request_frame = business_request(
@@ -276,7 +276,7 @@ impl RingfindGattSession {
             link.take_private_data(),
             false,
             p2p.wifi_capabilities(Some(false)),
-        ).sync_packet()?;
+        ).with_identity(identity.as_ref()).sync_packet()?;
         self.write_payload(&phys_packet).await?;
 
         let mut learned_auth: Option<RingfindLearnedAuth> = None;

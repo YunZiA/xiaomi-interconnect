@@ -1,5 +1,7 @@
 //! MiShare 批量发送任务准备与后台执行；外部控制面和 GPUI 共用相同入口。
 use super::{CommandError, CommandResult, Runtime};
+use crate::host::logging::{Operation, Reason, Stage, Timer, Trace};
+use interconnect_core::sdk::host_adapter::HostAdapter;
 use std::{path::PathBuf, sync::Arc};
 
 pub(crate) struct MishareSendBatch {
@@ -19,6 +21,9 @@ impl Runtime {
         target: &str,
     ) -> CommandResult<MishareSendBatch> {
         self.require_cross_device_flow()?;
+        // 计算文件摘要和等待前一批任务都可能跨越一次身份切换。
+        let account_generation = self.account_session_generation();
+        let revision = self.sdk_host.snapshot().identity_revision;
         if paths.is_empty() {
             return Err(CommandError::new(
                 "invalid_params",
@@ -73,6 +78,11 @@ impl Runtime {
             .as_ref()
             .map(|d| d.device_id.clone())
             .unwrap_or_else(|| target.to_owned());
+        if self.account_session_generation() != account_generation
+            || self.sdk_host.snapshot().identity_revision != revision
+        {
+            return Err(CommandError::new("cancelled", "设备身份已切换，请重新选择接收设备"));
+        }
         // 先把记录登记上：传输在建立连接前就被取消或失败时，列表里也要能看到。
         for (path, meta) in &tasks {
             self.file_transfer.begin_outbound_progress(meta);
@@ -90,20 +100,27 @@ impl Runtime {
             .collect();
         let display = target_display.clone();
         let owner = Arc::clone(self);
-        let account_generation = self.account_session_generation();
         let ft = Arc::clone(&self.file_transfer);
+        let trace = Trace::background(Operation::SendFiles);
         let spawned = std::thread::Builder::new()
             .name("mishare-send-batch".into())
-            .spawn(move || {
+            .spawn(move || trace.run(|| {
                 let _serial = owner.mishare_send_lock.lock().unwrap();
                 for (path_buf, meta) in tasks {
                     let tid = meta.transfer_id.clone();
+                    let timer = Timer::start(Stage::BatchItem);
+                    tracing::info!(%tid, "开始处理互传文件");
                     let fname = meta.file_name.clone();
                     if ft.is_cancelled(&tid) {
+                        timer.finish(Some(Reason::Cancelled));
                         continue;
                     }
-                    if !owner.cross_device_flow_enabled() || owner.account_session_generation() != account_generation {
+                    if !owner.cross_device_flow_enabled()
+                        || owner.account_session_generation() != account_generation
+                        || owner.sdk_host.snapshot().identity_revision != revision
+                    {
                         ft.request_cancel(&tid);
+                        timer.finish(Some(Reason::Cancelled));
                         continue;
                     }
                     let size_str = crate::services::file_transfer::engine::format_bytes_human(meta.file_size);
@@ -111,11 +128,16 @@ impl Runtime {
                     crate::host::notify::mishare_sending(&fname, &size_with_hint, (!display.is_empty()).then_some(display.as_str()), Some(&path_buf));
                     match owner.send_mishare_to_device(&path_buf, &meta, &tgt) {
                 Ok((target_name, transport)) => {
-                    if ft.is_cancelled(&tid) || owner.account_session_generation() != account_generation { continue; }
-                    if !ft.get_progress(&tid).is_some_and(|p| p.phase == crate::services::file_transfer::engine::TransferPhase::Completed) {
-                        ft.mark_outcome_unknown(&tid, "传输已退出，但尚未获得业务完成确认");
+                    if ft.is_cancelled(&tid) || owner.account_session_generation() != account_generation {
+                        timer.finish(Some(Reason::Cancelled));
                         continue;
                     }
+                    if !ft.get_progress(&tid).is_some_and(|p| p.phase == crate::services::file_transfer::engine::TransferPhase::Completed) {
+                        ft.mark_outcome_unknown(&tid, "传输已退出，但尚未获得业务完成确认");
+                        timer.finish(Some(Reason::Unconfirmed));
+                        continue;
+                    }
+                    timer.finish(None);
                     tracing::info!(%tid, %target_name, %transport, "MiShare background transfer completed");
                     crate::host::notify::mishare_sent(
                         &fname,
@@ -125,8 +147,10 @@ impl Runtime {
                 }
                 Err(err) => {
                     if ft.is_cancelled(&tid) {
+                        timer.finish(Some(Reason::Cancelled));
                         tracing::info!(%tid, "MiShare transfer cancelled by user");
                     } else {
+                        timer.finish(Some(Reason::Unavailable));
                         tracing::warn!(%tid, ?err, "MiShare background transfer failed");
                         owner.set_last_error(format!("隔空互传发送失败: {err}"));
                         if ft.get_progress(&tid).is_some_and(|p| matches!(p.phase,
@@ -141,7 +165,7 @@ impl Runtime {
                 }
                     }
                 }
-            });
+            }));
         if let Err(error) = spawned {
             for id in &transfer_ids {
                 self.file_transfer

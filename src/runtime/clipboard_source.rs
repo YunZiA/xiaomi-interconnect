@@ -4,7 +4,7 @@ use super::Runtime;
 use crate::continuity::discovery::mdns::DiscoveredXiaomiDevice;
 use crate::host::storage::ClipboardRecord;
 use serde_json::{Map, Value};
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub(super) fn needs_device_name(device_id: &str, name: &str) -> bool {
@@ -31,18 +31,18 @@ fn matching_device_name<'a>(
         .find(|name| !name.is_empty() && *name != "Xiaomi Device" && !name.starts_with("Xiaomi Device ("))
 }
 
-pub(super) struct ClipboardDeviceNames<'a> {
+pub(super) struct ClipboardDeviceNames {
     devices: Vec<DiscoveredXiaomiDevice>,
-    data_dir: &'a Path,
+    data_dir: PathBuf,
     account_uid: Option<String>,
     saved: Option<Map<String, Value>>,
 }
 
-impl<'a> ClipboardDeviceNames<'a> {
-    pub(super) fn new(runtime: &'a Arc<Runtime>) -> Self {
+impl ClipboardDeviceNames {
+    pub(super) fn new(runtime: &Arc<Runtime>) -> Self {
         Self {
             devices: runtime.current_visible_discovered_devices(),
-            data_dir: &runtime.config.data_dir,
+            data_dir: runtime.identity_data_dir(),
             account_uid: runtime.current_credential().map(|token| token.user_id),
             saved: None,
         }
@@ -59,7 +59,7 @@ impl<'a> ClipboardDeviceNames<'a> {
             return Some(name);
         }
         let saved = self.saved.get_or_insert_with(|| {
-            crate::continuity::discovery::endpoint_cache::load_account_endpoints(self.data_dir, self.account_uid.as_deref()).unwrap_or_default()
+            crate::continuity::discovery::endpoint_cache::load_account_endpoints(&self.data_dir, self.account_uid.as_deref()).unwrap_or_default()
         });
         matching_device_name(
             device_id,
@@ -164,7 +164,7 @@ mod tests {
         }).as_object().unwrap().clone();
         let mut names = ClipboardDeviceNames {
             devices: Vec::new(),
-            data_dir: Path::new(""),
+            data_dir: std::path::PathBuf::new(),
             account_uid: Some("fixture-account".into()),
             saved: Some(saved),
         };

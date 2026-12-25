@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 pub(super) struct AuthenticatedGeneration {
     pub(super) identity: DeviceIdentity,
     pub(super) profile: LinuxDeviceProfile,
+    pub(super) paths: BootstrapPaths,
     adv_key: [u8; 32],
     pub(super) published: Mutex<(String, TrustedDeviceInfoFrame)>,
     pub(super) stores: Mutex<IdentityStores>,
@@ -35,18 +36,19 @@ impl AuthenticatedGeneration {
         ensure!(account.account_hash == crate::identity::profile::account_hash_for_uid(&account.user_id), "宿主账号哈希与当前账号不一致");
         let Some(identity) = inner.identity.available_enrolled_identity(account)? else { return Ok(None); };
         ensure!(identity.uid == account.user_id, "身份供应者返回了其他账号的证书");
-        let paths = BootstrapPaths::for_data_dir(&inner.config.data_dir);
-        let profile = LinuxDeviceProfile::load_or_create(&paths.profile, &inner.host.hardware_descriptor())?;
+        let root = inner.identity.identity_data_dir(&inner.config.data_dir, snapshot)?;
+        let paths = BootstrapPaths::for_data_dir(&root);
+        let profile = LinuxDeviceProfile::load(&paths.profile)?;
         ensure!(identity.did == profile.device_id_hash_base64(), "本机身份与实例数据目录不一致");
         ensure!(ShortDeviceId::from_hex(&profile.device_id_short_hex()) == Some(snapshot.local_device.local_ble_short_id), "宿主 BLE 短标识与实例证书身份不一致");
-        let stores = IdentityStores::load_for_generation(paths, &identity, stop.clone())?;
+        let stores = IdentityStores::load_for_generation(paths.clone(), &identity, stop.clone())?;
         let adv_key = *stores.adv_keys.local_key();
         let mut info = build_local_trusted_device_info(inner.host.as_ref(), snapshot, &profile, &identity, &adv_key)?;
         // WLAN 未绑定前不能向 BLE 或其他介质声明可用的监听端口。
         info.kcp_port = 0;
         let device_name = info.device_name.clone();
         stop.check()?;
-        Ok(Some(Arc::new(Self { identity, profile, adv_key, published: Mutex::new((device_name, info)), stores: Mutex::new(stores) })))
+        Ok(Some(Arc::new(Self { identity, profile, paths, adv_key, published: Mutex::new((device_name, info)), stores: Mutex::new(stores) })))
     }
 
     pub(super) fn build_info(&self, inner: &EngineInner, snapshot: &HostSnapshot, port: Option<u16>) -> Result<TrustedDeviceInfoFrame> {

@@ -273,7 +273,7 @@ fn run_window_event_writer_loop(
 
 /// 独立 `--mirror-window` 子进程入口：在独立进程中承载硬件解码与 wgpu 渲染，退出时彻底释放 GPU 驱动内存。
 pub fn run_mirror_window_process(endpoint: &str, data_dir: &Path) {
-    crate::host::logging::init_logging(data_dir, "mirror.log");
+    let _logging = crate::host::logging::init_logging(data_dir, crate::host::logging::Role::Mirror);
 
     let Ok(token) = std::env::var(MIRROR_TOKEN_ENV) else {
         tracing::error!("--mirror-window 缺少环境变量 {MIRROR_TOKEN_ENV}");

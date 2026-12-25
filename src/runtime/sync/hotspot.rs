@@ -1,8 +1,9 @@
 //! 显式绑定到 [`Runtime`] 的一键手机个人热点（`LyraAccountApService`）双路编排（WLAN KCP + BLE GATT）
-//! 与本机自动连接热点 Wi-Fi 调度。
+//! 与本机手动或自动连接热点 Wi-Fi 的调度。
 
 use super::ble_credentials::BleBusinessCredentials;
 use crate::application_events::Domain;
+use crate::host::logging::{FallbackRoute, Reason, Stage, Timer, Trace};
 use crate::continuity::identity::bootstrap::BootstrapPaths;
 use crate::runtime::{CommandError, CommandResult, Runtime};
 use crate::services::hotspot::remote_state::{
@@ -14,6 +15,11 @@ use interconnect_core::sdk::protocol::session::identity::IdentityStores;
 use interconnect_core::sdk::MediumKind;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+#[cfg(target_os = "macos")]
+mod restore;
+#[cfg(target_os = "macos")]
+pub(in crate::runtime) use restore::HotspotReturn;
 
 struct BleHotspotSessionGuard {
     runtime: Arc<Runtime>,
@@ -79,6 +85,8 @@ impl Runtime {
         for flag in flags {
             flag.store(true, Ordering::Release);
         }
+        #[cfg(target_os = "macos")]
+        self.transport.hotspot_return.lock().unwrap().take();
     }
 
     fn try_queue_hotspot_wlan(
@@ -173,6 +181,9 @@ impl Runtime {
         }
 
         if ble_route_available {
+            if kcp_route_available {
+                token.trace.run(|| Timer::fallback(FallbackRoute::WlanToBle, Reason::Unavailable));
+            }
             return self
                 .spawn_hotspot_ble(&dev_id_upper, true, payload, token)
                 .map(|_| 1)
@@ -201,6 +212,8 @@ impl Runtime {
             .unwrap_or_else(|| dev_id_upper.clone());
         let (token, payload, need_remote_close) =
             self.plugin_host.hotspot.begin_close(&dev_id_upper, &peer_key);
+        #[cfg(target_os = "macos")]
+        self.prepare_hotspot_return(&token);
 
         let active_ble = self
             .transport
@@ -236,8 +249,13 @@ impl Runtime {
         let ble_route_available = self.admitted_ble_route_endpoint(&dev_id_upper).is_some()
             && self.ble_central().is_some()
             && self.engine.stop_token().is_some();
-        if ble_route_available && self.spawn_hotspot_ble(&dev_id_upper, false, payload, token.clone()).is_ok() {
-            return Ok(1);
+        if ble_route_available {
+            if kcp_route_available {
+                token.trace.run(|| Timer::fallback(FallbackRoute::WlanToBle, Reason::Unavailable));
+            }
+            if self.spawn_hotspot_ble(&dev_id_upper, false, payload, token.clone()).is_ok() {
+                return Ok(1);
+            }
         }
 
         // 无可用远端链路时直接收口本地状态，避免界面永久停留在 Closing。
@@ -245,9 +263,18 @@ impl Runtime {
         Ok(0)
     }
 
-    /// 定期对账热点交付凭据、信任等级降级、BLE 回退以及收到 `OpenSuccess` 后的自动连网动作。
+    /// MacBook 只请求手机开启热点，保留返回的连接参数供用户点击“连接 Wi-Fi”。
+    pub(in crate::runtime) fn automatic_hotspot_actions(&self) -> (Vec<HotspotAction>, bool) {
+        let (mut actions, changed) = self.plugin_host.hotspot.reconcile();
+        if !actions.is_empty() && self.device_mode() == crate::host::device_profile::DeviceMode::MacBook {
+            actions.retain(|action| !matches!(action, HotspotAction::AutoConnectWifi { .. }));
+        }
+        (actions, changed)
+    }
+
+    /// 定期对账热点交付凭据、信任等级降级、BLE 回退以及收到 `OpenSuccess` 后的连网动作。
     pub(in crate::runtime) fn reconcile_hotspot(self: &Arc<Self>) {
-        let (actions, changed) = self.plugin_host.hotspot.reconcile();
+        let (actions, changed) = self.automatic_hotspot_actions();
         for action in actions {
             match action {
                 HotspotAction::RetryWlan {
@@ -257,8 +284,9 @@ impl Runtime {
                     payload,
                     trust,
                 } => {
-                    tracing::info!(%target, trust, "WLAN 热点路由信任等级降级重试");
+                    token.trace.run(|| tracing::info!(%target, trust, "WLAN 热点路由信任等级降级重试"));
                     if !self.try_queue_hotspot_wlan(&target, payload.clone(), trust, &token) {
+                        token.trace.run(|| Timer::fallback(FallbackRoute::WlanToBle, Reason::Unavailable));
                         if let Err(err) = self.spawn_hotspot_ble(&target, true, payload, token.clone()) {
                             let (status, detail) =
                                 self.plugin_host.hotspot.last_route_failure(&token);
@@ -279,7 +307,10 @@ impl Runtime {
                     open,
                     payload,
                 } => {
-                    tracing::info!(%target, open, "WLAN 热点未投递或被拒绝，自动回退 BLE GATT");
+                    token.trace.run(|| {
+                        Timer::fallback(FallbackRoute::WlanToBle, Reason::Unavailable);
+                        tracing::info!(%target, open, "WLAN 热点未投递或被拒绝，自动回退 BLE GATT");
+                    });
                     if let Err(err) = self.spawn_hotspot_ble(&target, open, payload, token.clone()) {
                         if open {
                             let (status, detail) =
@@ -298,22 +329,25 @@ impl Runtime {
                     }
                 }
                 HotspotAction::AutoConnectWifi {
+                    trace,
                     target,
                     token_id,
                     ssid,
                     password,
                     encrypt_type,
                 } => {
-                    self.spawn_hotspot_wifi_connect(
+                    trace.run(|| self.spawn_hotspot_wifi_connect(
                         target,
                         token_id,
                         ssid,
                         password,
                         encrypt_type,
-                    );
+                    ));
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        self.reconcile_hotspot_return();
         if changed {
             self.changes.notify(Domain::Hotspot);
         }
@@ -358,9 +392,11 @@ impl Runtime {
             .plugin_host
             .hotspot
             .resolve_peer_service(&token.peer, &dev_id_upper);
+        let trace = token.trace;
         let spawned = std::thread::Builder::new()
             .name("xiaomi-ble-hotspot".into())
-            .spawn(move || {
+            .spawn(move || trace.run(|| {
+                let timer = Timer::start(Stage::Ble);
                 let dev_id_upper = thread_dev_id;
                 let _session_guard = is_open.then(|| BleHotspotSessionGuard {
                     runtime: Arc::clone(&runtime),
@@ -374,7 +410,7 @@ impl Runtime {
                     service = %initial_service,
                     "启动 BLE GATT 手机热点控制任务"
                 );
-                let data_dir = runtime.config.data_dir.clone();
+                let data_dir = runtime.identity_data_dir();
                 let peer_did = runtime.current_credential().and_then(|account| {
                     super::devices::peer_did_for_short_id_in_account(
                         &data_dir,
@@ -423,8 +459,10 @@ impl Runtime {
                     .await
                 });
                 if stop.is_stopped() || runtime.account_session_generation() != account_generation {
+                    timer.finish(Some(Reason::Cancelled));
                     return;
                 }
+                timer.finish(res.is_err().then_some(Reason::Unavailable));
                 worker_attempt.finish(res.as_ref().err().map(|e| e.to_string()));
                 match res {
                     Ok(learned_auth) => {
@@ -477,7 +515,7 @@ impl Runtime {
                         tracing::warn!(%endpoint, %dev_id_upper, ?err, "BLE GATT 手机热点任务失败");
                     }
                 }
-            });
+            }));
         if let Err(err) = spawned {
             let mut sessions = self.transport.ble_hotspot_sessions.lock().unwrap();
             if sessions
@@ -553,7 +591,7 @@ impl Runtime {
         let worker_dev_id = dev_id_upper.clone();
         let spawned = std::thread::Builder::new()
             .name("xiaomi-hotspot-wifi".into())
-            .spawn(move || {
+            .spawn(Trace::inherit(move || {
                 let _guard = HotspotWifiTaskGuard {
                     runtime: Arc::clone(&runtime),
                     device_id_upper: worker_dev_id.clone(),
@@ -569,31 +607,43 @@ impl Runtime {
                             .hotspot
                             .is_wifi_connect_still_valid(&worker_dev_id, token_id)
                 };
-                tracing::info!(dev_id_upper = %worker_dev_id, ssid = %request.ssid, "开始自动连接手机个人热点 Wi-Fi");
+                #[cfg(target_os = "macos")]
+                let previous = crate::platform::net_interfaces::WifiReturnPath::capture(&request.ssid);
+                tracing::info!("开始连接手机个人热点 Wi-Fi");
+                let timer = Timer::start(Stage::Connect);
                 let result = crate::platform::net_interfaces::connect_wifi_network(
                     &request,
                     &is_cancelled,
                 );
                 if is_cancelled() {
+                    timer.finish(Some(Reason::Cancelled));
                     return;
                 }
+                timer.finish(result.is_err().then_some(Reason::Unavailable));
                 match result {
                     Ok(()) => {
-                        tracing::info!(dev_id_upper = %worker_dev_id, ssid = %request.ssid, "自动连接手机个人热点 Wi-Fi 成功");
+                        #[cfg(target_os = "macos")]
+                        if let Some(path) = previous {
+                            let mut slot = runtime.transport.hotspot_return.lock().unwrap();
+                            if !is_cancelled() {
+                                *slot = Some(HotspotReturn::new(worker_dev_id.clone(), path));
+                            }
+                        }
+                        tracing::info!("已连接手机个人热点 Wi-Fi");
                         runtime
                             .plugin_host
                             .hotspot
                             .mark_wifi_connected(&worker_dev_id, token_id, &request.ssid);
                     }
                     Err(err) => {
-                        tracing::warn!(dev_id_upper = %worker_dev_id, ssid = %request.ssid, %err, "自动连接手机个人热点 Wi-Fi 失败");
+                        tracing::warn!("连接手机个人热点 Wi-Fi 失败");
                         runtime
                             .plugin_host
                             .hotspot
                             .mark_wifi_failed(&worker_dev_id, token_id, err.to_string());
                     }
                 }
-            });
+            }));
         if let Err(err) = spawned {
             let mut tasks = self.transport.hotspot_wifi_tasks.lock().unwrap();
             if tasks

@@ -1,11 +1,11 @@
-//! BLE 剪贴板广播拉取、周期兜底拉取与设备信息同步门控。
+//! BLE 剪贴板广播拉取和周期兜底拉取。
 
 use super::admission::{clipboard_source_device_type, BleAdmission};
 use super::adv_state::{
     remember_polled_clipboard, AdvertisementStates, PollWake, PolledClipboardRecord, PullOutcome,
     PullSlot,
 };
-use super::identity_refresh::DeviceInfoRefresh;
+use super::identity_refresh::{cached_peer_wlan_state, device_info_sync_gate, DeviceInfoRefresh};
 use crate::continuity::sdk::host_adapter::HostAdapter;
 use crate::services::clipboard::ble_priority::{ClipboardPriority, UrgentClipboardGuard};
 use crate::services::clipboard::ble_gatt::{ClipboardGattSession, ClipboardPullCredentials, ClipboardPullHooks, ClipboardPullRequest, ClipboardPullResult};
@@ -161,9 +161,10 @@ pub(super) fn spawn_advertised_clipboard_pull(
         );
         let local = runtime.ble_local_credentials();
         let identity = local.as_ref().map(|(identity, _)| identity);
-        let d2d_map = load_d2d_keys(&runtime.config.data_dir);
+        let data_dir = runtime.identity_data_dir();
+        let d2d_map = load_d2d_keys(&data_dir);
         let peer_did = identity.and_then(|id| {
-            peer_did_for_short_id_in_account(&runtime.config.data_dir, &pull.device_id, &id.uid)
+            peer_did_for_short_id_in_account(&data_dir, &pull.device_id, &id.uid)
         });
         let (d2d_keys, peer_key_index) = match peer_did
             .as_deref()
@@ -185,7 +186,7 @@ pub(super) fn spawn_advertised_clipboard_pull(
             adapter,
             pull.target_endpoint.clone(),
             ClipboardPullRequest {
-                data_dir: &runtime.config.data_dir,
+                data_dir: &data_dir,
                 fallback_short_id: runtime.local_ble_short_id(),
                 topics: &topics,
                 sequence_id: pull.sequence_id,
@@ -198,7 +199,7 @@ pub(super) fn spawn_advertised_clipboard_pull(
                 },
                 adv_keys: &keys,
                 local_device_info: None,
-                sync_device_info: false,
+                sync_device_info: &|| false,
             },
             background.as_mut(),
             &can_connect,
@@ -300,105 +301,6 @@ pub(super) fn spawn_advertised_clipboard_pull(
             _ => {}
         }
     });
-}
-
-/// 手机 WLAN 端点的最新认知，来自 `endpoint_cache` 的单条记录。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum PeerWlanState {
-    /// 无记录，或记录已超过 [`PEER_WLAN_MEMORY`]（视为过期，不可信）。
-    Unknown,
-    /// 最近一次信息交换报告手机在 Wi-Fi（ip/port 有效且同网段）。
-    OnWlan,
-    /// 最近一次信息交换报告手机不在 Wi-Fi（端点被清空）。
-    OffWlan,
-}
-
-/// 端点记录在这段时间内仍视为"手机自己刚汇报过的状态"；超过后回退为 [`PeerWlanState::Unknown`]。
-/// 取值需大于降级拉取周期（30 s），否则每次拉取都会把记录判为过期。
-const PEER_WLAN_MEMORY: Duration = Duration::from_secs(300);
-
-/// 从端点文件的单条记录推导手机 WLAN 状态。`entry` 为 `None` 表示无记录。
-pub(super) fn peer_wlan_state_from_entry(
-    entry: Option<&serde_json::Map<String, serde_json::Value>>,
-    now_ms: i64,
-) -> PeerWlanState {
-    let Some(entry) = entry else {
-        return PeerWlanState::Unknown;
-    };
-    let updated_at = entry
-        .get("updated_at_ms")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-    if updated_at <= 0 || now_ms.saturating_sub(updated_at) > PEER_WLAN_MEMORY.as_millis() as i64 {
-        return PeerWlanState::Unknown;
-    }
-    let has_endpoint = !entry
-        .get("ip")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .is_empty()
-        && entry.get("kcp_port").and_then(|v| v.as_u64()).unwrap_or(0) > 0;
-    if has_endpoint {
-        PeerWlanState::OnWlan
-    } else {
-        PeerWlanState::OffWlan
-    }
-}
-
-/// 距上次成功的信息交换多久之后，本次拉取应再次索要 `00150323` 设备信息。
-///
-/// 目标：手机刚连上 Wi-Fi 时尽快重学到新端点，而不是套用统一的 60 s 闸门。
-/// - 已有 WLAN 会话：链路已通，60 s 兜底刷新即可；
-/// - 端点显示手机在网但无会话：15 s 后即重确认（覆盖"端点对但 KCP 没连上"）；
-/// - 端点显示手机不在网：30 s，与降级拉取周期一致（手机可能随时重开 Wi-Fi，
-///   成本是每次 GATT 会话内多一次 00150323 往返，约 4 s）；
-/// - 无有效认知（从未同步/记录过期）：10 s，尽快问一次。
-pub(super) fn device_info_sync_interval(
-    has_wlan_session: bool,
-    peer_wlan: PeerWlanState,
-) -> Duration {
-    match (has_wlan_session, peer_wlan) {
-        (true, _) => Duration::from_secs(60),
-        (false, PeerWlanState::OnWlan) => Duration::from_secs(15),
-        (false, PeerWlanState::OffWlan) => Duration::from_secs(30),
-        (false, PeerWlanState::Unknown) => Duration::from_secs(10),
-    }
-}
-
-/// 判定本次拉取是否需要附带 `00150323` 设备信息交换。
-///
-/// `last_sync_at` 为 `None` 表示从未成功同步过。端点文件读取失败按无记录处理，
-/// 与 [`peer_wlan_state_from_entry`] 的 `Unknown` 分支一致。
-pub(super) fn needs_device_info_sync(
-    last_sync_at: Option<Instant>,
-    runtime: &Runtime,
-    device_id: &str,
-    data_dir: &std::path::Path,
-) -> bool {
-    let id_upper = device_id.trim().to_ascii_uppercase();
-    let has_wlan_session = runtime
-        .transport
-        .connected_xiaomi_devices
-        .lock()
-        .unwrap()
-        .contains(&id_upper);
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64;
-    let account = runtime.current_credential();
-    let peer_wlan = crate::continuity::discovery::endpoint_cache::load_account_endpoints(
-        data_dir,
-        account.as_ref().map(|token| token.user_id.as_str()),
-    )
-    .and_then(|map| {
-        map.get(&id_upper)
-            .and_then(|v| v.as_object())
-            .map(|entry| peer_wlan_state_from_entry(Some(entry), now_ms))
-    })
-    .unwrap_or(PeerWlanState::Unknown);
-    let interval = device_info_sync_interval(has_wlan_session, peer_wlan);
-    last_sync_at.map_or(true, |last| last.elapsed() > interval)
 }
 
 /// 设备当前是否已建立 WLAN（KCP/MessageCenter）会话。
@@ -531,7 +433,7 @@ pub(super) fn spawn_ble_clipboard_pull(
         if !can_connect() {
             return;
         }
-        let data_dir = runtime.config.data_dir.clone();
+        let data_dir = runtime.identity_data_dir();
         let local = runtime.ble_local_credentials();
         let identity = local.as_ref().map(|(identity, _)| identity);
         let peer_did = identity
@@ -545,17 +447,10 @@ pub(super) fn spawn_ble_clipboard_pull(
             use prost::Message as _;
             Some((id.uid.clone(), info.trusted_group.as_ref()?.encode_to_vec()))
         });
-        let (pending_eviction, last_sync_at) =
-            last_device_info_sync.observe(&device_id, identity_revision);
-        let need_device_info_sync = force_info_sync || pending_eviction || needs_device_info_sync(
-            last_sync_at, &runtime, &device_id, &data_dir,
-        );
-        let claim_eviction = || {
-            can_connect() && last_device_info_sync.claim_eviction(&device_id, identity_revision)
-        };
+        let last_sync_at = last_device_info_sync.observe(&device_id, identity_revision);
         let local_device_info = local.as_ref().map(|(_, info)| info.clone());
         let keys = cached_keys.lock().await.clone();
-        tracing::info!(%target_endpoint, need_device_info_sync, "Pulling current Xiaomi clipboard over BLE GATT");
+        tracing::info!(%target_endpoint, force_info_sync, "通过 BLE GATT 拉取当前剪贴板");
         let mut learned_adv_key: Option<[u8; 32]> = None;
         let d2d_keys = d2d.map(|(key, _)| crate::continuity::auth::d2d_cipher::DirectionalD2dKeys::from_shared_session_key(key));
         let topics = ble_topic_services(&runtime, stop.clone(), identity, peer_did.as_deref(), d2d_keys.as_ref());
@@ -563,7 +458,7 @@ pub(super) fn spawn_ble_clipboard_pull(
             Arc::clone(&adapter),
             target_endpoint.clone(),
             ClipboardPullRequest {
-                data_dir: &runtime.config.data_dir,
+                data_dir: &data_dir,
                 fallback_short_id: runtime.local_ble_short_id(),
                 topics: &topics,
                 sequence_id: 0,
@@ -576,10 +471,14 @@ pub(super) fn spawn_ble_clipboard_pull(
                 },
                 adv_keys: &keys,
                 local_device_info,
-                sync_device_info: need_device_info_sync,
+                sync_device_info: &device_info_sync_gate(
+                    force_info_sync,
+                    || has_wlan_session(&runtime, &device_id),
+                    last_sync_at.map(|last| last.elapsed()),
+                    || cached_peer_wlan_state(&runtime, &device_id, &data_dir),
+                ),
             },
             ClipboardPullHooks {
-                claim_identity_eviction: &claim_eviction,
                 learned_adv_key: &mut learned_adv_key,
                 background: Some(&mut ticket),
                 can_connect: &can_connect,

@@ -22,7 +22,8 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+mod connect;
+
 const GATT_OP_TIMEOUT: Duration = Duration::from_secs(10);
 const MIN_ATT_PAYLOAD: usize = 20;
 
@@ -626,7 +627,6 @@ pub(crate) async fn open_gatt_link(
         SendObj::new(unsafe { Retained::cast_unchecked(delegate) })
     });
 
-    central.register_link(uuid_bytes, state.clone());
     {
         let p = peripheral.clone();
         let d = delegate_obj.clone();
@@ -639,21 +639,11 @@ pub(crate) async fn open_gatt_link(
     let mut guard =
         PendingConnectGuard::new(central.clone(), uuid_bytes, peripheral.clone(), state.clone());
 
-    // 1. 发起物理连接
-    if !central.is_peripheral_connected(&uuid_bytes) {
-        let rx = central.connect_peripheral(uuid_bytes, &peripheral);
-        match wait_with_admission(rx, CONNECT_TIMEOUT, admission).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                bail!("CoreBluetooth 连接外设失败: {err}");
-            }
-            Err(err) => {
-                return Err(err);
-            }
-        }
-    }
+    connect::establish(admission, || {
+        central.connect_peripheral(uuid_bytes, &peripheral, state.clone())
+    }).await?;
 
-    if !admission() {
+    if state.is_invalidated() || !admission() {
         bail!("BLE 连接后准入已撤销");
     }
 

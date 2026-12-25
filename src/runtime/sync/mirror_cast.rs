@@ -40,6 +40,20 @@ use std::{
 const MIRROR_DATA_STARTUP_TIMEOUT: Duration = Duration::from_secs(25);
 const MIRROR_DATA_MAX_DURATION: Duration = Duration::from_secs(3600);
 
+/// 当前发现地址能在活动接口上直达时，仅尝试同网投屏。历史缓存地址不能单独作此判断。
+fn on_active_lan(
+    addresses: &[String],
+    interfaces: &[interconnect_core::driver_api::network::LocalInterfaceInfo],
+) -> bool {
+    addresses.iter().filter_map(|ip| ip.parse::<std::net::Ipv4Addr>().ok()).any(|ip| {
+        !ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local()
+            && interfaces.iter().any(|iface| {
+                iface.running && !iface.point_to_point && !iface.netmask.is_unspecified()
+                    && iface.address != ip && (iface.address & iface.netmask) == (ip & iface.netmask)
+            })
+    })
+}
+
 /// 重新协商时排除本次操作中已经失败的局域网地址。
 pub(crate) fn next_ble_lan_policy(
     failed_lan_addrs: &[SocketAddr],
@@ -129,20 +143,26 @@ impl Runtime {
         targets.extend(matched_device.ip_addresses.iter().map(String::as_str));
         let operation = self.plugin_host.cast.begin_operation(&targets, &stop);
         let worker_operation = operation.clone();
+        use crate::host::logging::{Operation, Reason, Stage, Timer, Trace};
+        let trace = Trace::background(Operation::Cast);
         let runtime = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("xiaomi-mirror-initiator".into())
-            .spawn(move || {
+            .spawn(move || trace.run(|| {
+                let timer = Timer::start(Stage::Connect);
                 if let Err(err) =
                     runtime.start_mirror_via_continuity_kcp(matched_device, &worker_operation)
                 {
+                    timer.finish(Some(if worker_operation.is_stopped() { Reason::Cancelled } else { Reason::Unavailable }));
                     tracing::warn!(%target, ?err, "投屏线路开通失败");
                     if !worker_operation.is_stopped() {
                         runtime.plugin_host.cast.finish_operation(&worker_operation);
                         runtime.set_last_error(format!("投屏连接失败：{err}"));
                     }
+                } else {
+                    timer.finish(None);
                 }
-            })
+            }))
             .is_ok();
         if !spawned {
             self.plugin_host.cast.finish_operation(&operation);
@@ -156,7 +176,7 @@ impl Runtime {
         stop: &Arc<StopToken>,
     ) -> anyhow::Result<()> {
         self.check_native_mirror_run(stop)?;
-        let data_dir = self.config.data_dir.clone();
+        let data_dir = self.identity_data_dir();
         let dev_id_upper = matched_device.device_id.trim().to_ascii_uppercase();
         let peer_did = self.current_credential().and_then(|account| {
             super::devices::peer_did_for_short_id_in_account(
@@ -175,7 +195,11 @@ impl Runtime {
         } = self.prepare_ble_credentials(Some(&dev_id_upper), peer_did.as_deref());
         let mut failed_lan_addrs = Vec::new();
         let mut lan_err = None;
-        let mut force_p2p = self.p2p_policy.p2p_preference() == P2pPreference::Always;
+        let same_lan = on_active_lan(
+            &matched_device.ip_addresses,
+            &crate::platform::net_interfaces::ipv4_interfaces()?,
+        );
+        let force_p2p = !same_lan && self.p2p_policy.p2p_preference() == P2pPreference::Always;
         if !force_p2p {
             let lan_addr = matched_device
                 .kcp_socket_addresses()
@@ -194,6 +218,9 @@ impl Runtime {
                 Ok(peer) => return self.open_native_mirror_cast(&peer, stop),
                 Err(err) => {
                     self.check_native_mirror_run(stop)?;
+                    if same_lan {
+                        return Err(err).context("同网投屏连接失败，已保留当前 Wi-Fi");
+                    }
                     if let Some(lan_addr) = lan_addr {
                         failed_lan_addrs.push(lan_addr);
                     }
@@ -215,8 +242,12 @@ impl Runtime {
                 matched_device.device_id
             );
         };
+        if lan_err.is_some() {
+            use crate::host::logging::{FallbackRoute, Reason, Timer};
+            Timer::fallback(FallbackRoute::WlanToBle, Reason::Unavailable);
+        }
         let account_generation = self.account_session_generation();
-        loop {
+        {
             self.check_native_mirror_run(stop)?;
             let lan_policy = next_ble_lan_policy(&failed_lan_addrs, force_p2p);
             let local_dev_name = self.device_name();
@@ -256,23 +287,14 @@ impl Runtime {
             match negotiated {
                 MirrorBleNegotiatedEndpoint::Lan { kcp_addr, .. } => {
                     drop(ble_handoff);
-                    match self.wait_native_mirror_peer(
+                    let peer = self.wait_native_mirror_peer(
                         &matched_device,
                         pin,
                         Some(kcp_addr),
                         true,
                         stop,
-                    ) {
-                        Ok(peer) => return self.open_native_mirror_cast(&peer, stop),
-                        Err(err) => {
-                            self.check_native_mirror_run(stop)?;
-                            if force_p2p {
-                                return Err(err);
-                            }
-                            failed_lan_addrs.push(kcp_addr);
-                            force_p2p = true;
-                        }
-                    }
+                    ).context("手机已报告同网地址，未切换到 Wi-Fi 直连")?;
+                    self.open_native_mirror_cast(&peer, stop)
                 }
                 MirrorBleNegotiatedEndpoint::P2p {
                     p2p_config,
@@ -305,7 +327,7 @@ impl Runtime {
                         peer_key_index,
                         fallback_short_id: self.local_ble_short_id(),
                         device_name: &local.device_name,
-                        device_type: local.device_type,
+                        device_type: identity.as_ref().map_or(local.device_type, |id| id.device_type),
                     };
                     let channel = dial.connect(
                         &self.p2p_policy,
@@ -333,7 +355,7 @@ impl Runtime {
                         stop,
                     )?;
                     self.plugin_host.cast.finish_operation(stop);
-                    return Ok(());
+                    Ok(())
                 }
             }
         }
@@ -481,6 +503,27 @@ impl Drop for MirrorDataLease<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_lan_address_disables_direct_fallback_even_with_other_candidates() {
+        let mut iface = interconnect_core::driver_api::network::LocalInterfaceInfo {
+            name: "fixture".into(),
+            address: "192.0.2.6".parse().unwrap(),
+            netmask: "255.255.255.248".parse().unwrap(),
+            running: true,
+            point_to_point: false,
+        };
+        let addresses = ["192.0.2.10".into(), "192.0.2.1".into()];
+        let local = |iface: &_| on_active_lan(&addresses, std::slice::from_ref(iface));
+        assert!(local(&iface));
+        assert!(!on_active_lan(&addresses[..1], std::slice::from_ref(&iface)));
+        assert!(!on_active_lan(&[], std::slice::from_ref(&iface)));
+        iface.running = false;
+        assert!(!local(&iface));
+        iface.running = true;
+        iface.point_to_point = true;
+        assert!(!local(&iface));
+    }
     #[test]
     fn old_operation_cleanup_cannot_stop_restarted_cast() {
         let cast = crate::services::mirror::session::CastSession::new();

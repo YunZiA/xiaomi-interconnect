@@ -370,7 +370,7 @@ impl MirrorCastChannelService {
             frames.push(MirrorCastMessage::Trust(ProtoTrust::query_phone_auth_status()).encode());
             frames.push(
                 MirrorCastMessage::Handshake(ProtoHandshake::default_pc_sink(
-                    &self.local_device_id,
+                    &self.local_device_id.read().unwrap(),
                     &self.current_local_device_name(),
                 ))
                 .encode(),

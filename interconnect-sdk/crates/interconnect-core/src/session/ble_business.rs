@@ -336,6 +336,28 @@ impl BleProxyChannel {
         Ok(packets.into_iter().map(move |packet| encode_proxy_payload_packet(peer_id, &packet)))
     }
 
+    /// 在已认证的 D2D 逻辑线路上发送代理分片，每个完整 Channel 包单独加密。
+    pub fn authenticated_business_packets(
+        &self,
+        peer_id: u8,
+        payload: &[u8],
+        keys: &DirectionalD2dKeys,
+    ) -> anyhow::Result<Vec<Vec<u8>>> {
+        use crate::wire::{
+            logical_channel::encode_connected_payload_v2,
+            netbus_frame::TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
+            trans_packet::encode_trans_packet,
+        };
+        anyhow::ensure!(self.channel_id != 0 && peer_id != 0, "未就绪的 BLE 代理通道");
+        crate::channel_rpc::encode_proxy_channel_business_packets(self.channel_id, &self.active_key, payload)?
+            .into_iter()
+            .map(|packet| {
+                let encrypted = encode_connected_payload_v2(peer_id, &packet, keys)?;
+                encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, &encrypted)
+            })
+            .collect()
+    }
+
     /// 同上，但负载为已经封装好的文件流 TLV 帧。
     pub fn raw_packets(&self, peer_id: u8, payload: &[u8]) -> anyhow::Result<impl Iterator<Item = anyhow::Result<Vec<u8>>>> {
         anyhow::ensure!(self.channel_id != 0, "BLE 代理通道尚未开通");
@@ -582,6 +604,14 @@ impl BlePhysicalBootstrap {
         Self { request: physical_sync_request(device_id, device_name, uid_hash_hex, private_data, include_p2p, wifi_capabilities), uid_feature }
     }
 
+    /// 认证业务的物理同步和后续更新使用同一证书设备类型。旧无证书入口保留电脑声明。
+    pub fn with_identity(mut self, identity: Option<&DeviceIdentity>) -> Self {
+        if let (Some(info), Some(identity)) = (&mut self.request.device_info, identity) {
+            info.device_type = identity.device_type;
+        }
+        self
+    }
+
     pub fn sync_packet(self) -> anyhow::Result<Vec<u8>> {
         use crate::wire::{netbus_frame::{build_miconnect_physical_sync_request, TRANS_DATA_TYPE_PHYSICAL_PROTOCOL}, trans_packet::encode_trans_packet};
         let frame = build_miconnect_physical_sync_request(1, self.request)?;
@@ -630,7 +660,7 @@ pub fn physical_sync_request(
             device_id,
             has_temp_device_id: !uid_hash_hex.is_empty(),
             temp_device_id: uid_hash_hex,
-            device_type: 4,
+            device_type: crate::identity::cert_enrol::XIAOMI_DEVICE_TYPE_PC,
             device_name: device_name.to_owned(),
             field7_unknown: 0,
             field8_unknown: String::new(),
@@ -715,8 +745,18 @@ impl BlePayloadMode {
         payload: &'a [u8],
         keys: Option<&DirectionalD2dKeys>,
     ) -> Cow<'a, [u8]> {
+        self.connected_payload_with_route(payload, keys).1
+    }
+
+    /// 仅当 D2D 解密且认证成功时返回逻辑目的地址。明文兼容包和无法解包的数据仍可供
+    /// 其他协议分派，但目的地址为 None，不能据此推进需要认证的业务。
+    pub fn connected_payload_with_route<'a>(
+        self,
+        payload: &'a [u8],
+        keys: Option<&DirectionalD2dKeys>,
+    ) -> (Option<u8>, Cow<'a, [u8]>) {
         if let Ok((_dest, false, user_data)) = decode_phys_reuse_payload_v2(payload) {
-            return Cow::Borrowed(user_data);
+            return (None, Cow::Borrowed(user_data));
         }
         if let Some(keys) = keys {
             let decoded = decode_connected_raw_payload_v2(payload, keys).or_else(|err| {
@@ -726,11 +766,11 @@ impl BlePayloadMode {
                     Err(err)
                 }
             });
-            if let Ok((_dest, plaintext)) = decoded {
-                return Cow::Owned(plaintext);
+            if let Ok((dest, plaintext)) = decoded {
+                return (Some(dest), Cow::Owned(plaintext));
             }
         }
-        Cow::Borrowed(payload)
+        (None, Cow::Borrowed(payload))
     }
 }
 
@@ -768,6 +808,49 @@ mod tests {
         let route = &routes[0];
         assert_eq!((route.local_id, route.remote_id, route.logi_conn_id), (2, 3, 1234));
         assert_eq!(decode_protocol_logical_frame(route, None).unwrap(), inner);
+    }
+
+    #[test]
+    fn authenticated_proxy_packets_bind_the_logical_destination_and_client_channel() {
+        use crate::channel_rpc::{
+            decode_channel_protocol, ChannelRpcClient, DecodedChannelProtocol,
+            ResponseOfCreateProxyChannel, CHANNEL_PROTOCOL_RESPONSE_CREATE_PROXY_CHANNEL,
+        };
+        let client = ChannelRpcClient::new();
+        let mut old = client.clone();
+        old.client_channel_id += 1;
+        let reply = ResponseOfCreateProxyChannel {
+            client_channel_id: client.client_channel_id(),
+            server_channel_id: client.client_channel_id(),
+            status: 0,
+            user_security_key: vec![3; 32],
+        }.encode_to_vec();
+        let open = DecodedChannelProtocol {
+            protocol_type: CHANNEL_PROTOCOL_RESPONSE_CREATE_PROXY_CHANNEL,
+            payload: &reply,
+        };
+        assert!(client.matches_proxy_destination(&open));
+        assert!(!old.matches_proxy_destination(&open));
+        let mut proxy = BleProxyChannel::new(client.user_security_key());
+        proxy.accept_response(open.protocol_type, open.payload).unwrap();
+        let keys = DirectionalD2dKeys::from_shared_session_key([7; 32]);
+        let packets = proxy.authenticated_business_packets(2, &[1; 1400], &keys).unwrap();
+        assert_eq!(packets.len(), 2);
+        for packet in packets {
+            let transport = decode_trans_packet(&packet).unwrap();
+            let mode = BlePayloadMode::Channel;
+            let (dest, decrypted) = mode.connected_payload_with_route(transport.payload, Some(&keys));
+            assert_eq!(dest, Some(2));
+            let frame = decode_channel_protocol(&decrypted).unwrap();
+            assert!(client.matches_proxy_destination(&frame));
+            assert!(!old.matches_proxy_destination(&frame));
+            let mut damaged = transport.payload.to_vec();
+            *damaged.last_mut().unwrap() ^= 1;
+            assert_eq!(mode.connected_payload_with_route(&damaged, Some(&keys)).0, None);
+            let plain = encode_proxy_payload_packet(2, &decrypted).unwrap();
+            let payload = decode_trans_packet(&plain).unwrap().payload;
+            assert_eq!(mode.connected_payload_with_route(payload, Some(&keys)).0, None);
+        }
     }
 
     #[test]

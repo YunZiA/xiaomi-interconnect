@@ -1,8 +1,10 @@
 [package]
 name = "xiaomi_interconnect"
-version = "0.1.10"
+version = "0.1.0"
 edition = "2021"
 description = "Xiaomi Interconnect (Continuity & MiShare) native runtime and GPUI desktop client for Linux, Windows, and macOS"
+license = "AGPL-3.0-only"
+repository = "https://github.com/YunZiA/xiaomi-interconnect"
 
 [features]
 default = ["linux-bluer"]
@@ -18,6 +20,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"
 
 # 图片解码/编码：剪贴板图片、应用图标、机型渲染图
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff"] }
+qrcode = { version = "0.14.1", default-features = false }
 
 # 数据库
 rusqlite = { version = "0.41", features = ["bundled"] }  # SQLite 历史与状态持久化
@@ -41,6 +44,7 @@ serde_json = "1"  # JSON 配置与云 API
 
 # 工具
 uuid = { version = "1", features = ["v4"] }  # 设备/临时文件 ID
+tempfile = "3"  # 互传在下载目录创建独占临时文件，提交时禁止覆盖同名文件
 chrono = { version = "0.4", features = ["serde"] }  # 时间戳与本地时间格式化
 anyhow = "1"  # 错误上下文
 hex = "0.4"  # 十六进制字段与哈希
@@ -113,6 +117,9 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = ["st
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 auto-launch = "0.6"  # 开机自启（macOS 使用原生 LaunchAgents plist）
+
+[build-dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] } # 从日志调用点提取静态文案，不格式化用户数据
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 winresource = "0.1"

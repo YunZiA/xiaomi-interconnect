@@ -460,7 +460,7 @@ async fn connect_attempt(manager: &BleSessionManager, endpoint: BleEndpoint, ide
     let logical_opening = encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &initial)?;
     let local_short_id = ShortDeviceId::from_cert_did(&identity.did).context("本机证书缺少短 ID")?;
     let bootstrap = BlePhysicalBootstrap::new(local_short_id.to_string(), &local_info.device_name, Some(&identity.uid),
-        initial, false, p2p.wifi_capabilities(Some(false)));
+        initial, false, p2p.wifi_capabilities(Some(false))).with_identity(Some(identity));
     transport.send(&bootstrap.sync_packet()?, stop, interactive, remaining()).await?;
     let phys_sent_at = Instant::now();
     let mut physical_confirmed = false;

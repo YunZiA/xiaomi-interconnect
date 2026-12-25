@@ -78,9 +78,10 @@ pub(super) fn request(service: &str, data: Vec<u8>) -> LogiConnRequestFrame {
     business_request(false, service.into(), data, 0x30, 15_000, 128)
 }
 
-fn policy(restored: Arc<AtomicBool>) -> P2pPolicy {
+pub(super) fn policy(restored: Arc<AtomicBool>) -> P2pPolicy {
     P2pPolicy::new(
         Arc::new(FakeDriver {
+            joins: Default::default(),
             restored,
             stop_after_join: false,
         }),
@@ -120,7 +121,8 @@ fn dial<'a>(
 
 fn accept_physical(
     listener: XiaomiKcpListener,
-    resume: bool,
+    direct: bool,
+    device_type: u32,
     result_code: u32,
 ) -> XiaomiKcpSession {
     let mut session = listener.accept(WAIT).unwrap();
@@ -137,8 +139,9 @@ fn accept_physical(
     };
     assert_eq!(
         (request.local_medium_type, request.request_medium_group),
-        if resume { (32, 32) } else { (256, 128) }
+        if direct { (32, 32) } else { (256, 128) }
     );
+    assert_eq!(request.device_info.unwrap().device_type, device_type);
     let reply = build_miconnect_physical_sync_response(
         1,
         PhysConnSyncDeviceInfoResponseFrame {
@@ -187,6 +190,7 @@ fn exchange_networking(
     root: &LogiConnFrame,
     inner: LogiConnInnerFrame,
     private: &[u8],
+    medium: u32,
 ) -> u8 {
     use crate::{
         session::ble_business::encode_networking_packet,
@@ -203,6 +207,10 @@ fn exchange_networking(
         crate::session::constants::MESSAGE_CENTER_SYNC_SERVICE
     );
     assert_eq!(root.local_id, 1);
+    let Some(Frame::Request(request)) = super::handoff::embedded_request(&sync, &keys()).unwrap().frame else {
+        panic!("缺少根线路业务请求");
+    };
+    assert_eq!(request.request_conn_type, medium);
     control
         .send_message(
             &encode_logical_transport_packet(
@@ -236,18 +244,28 @@ fn exchange_networking(
         panic!("缺少业务请求")
     };
     assert_eq!(request.private_data, private);
+    assert_eq!(request.request_conn_type, medium);
+    assert_eq!((request.trust_level, request.timeout), (48, 15_000));
     child.local_id as u8
 }
 
-fn round_trip(resume: bool, networking: bool) {
+fn round_trip(resume: bool, networking: bool, device_type: u32) {
     use logi_conn_inner_frame::Frame;
     let listener = XiaomiKcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let endpoint = listener.local_addr().unwrap();
     let channel = ChannelRpcClient::new();
     let session_keys = keys();
-    let info = device_info();
+    let mut info = device_info();
+    info.device_type = device_type.try_into().unwrap();
     let credential = ("fixture-account".into(), vec![1, 2, 3]);
     let mut dial = dial(&channel, &session_keys, resume);
+    let direct = resume || device_type == 14;
+    dial.device_type = device_type;
+    if device_type == 14 {
+        dial.request.request_conn_type = 32;
+        dial.request.private_data = channel.connection_private_data_for_device("fixture.mac", 5, 2, 14);
+    }
+    let medium = dial.request.request_conn_type;
     if networking {
         dial.opening = P2pOpening::New {
             networking: Some(&info),
@@ -257,10 +275,10 @@ fn round_trip(resume: bool, networking: bool) {
     }
     let private = dial.request.private_data.clone();
     let worker = std::thread::spawn(move || {
-        let mut control = accept_physical(listener, resume, 0);
+        let mut control = accept_physical(listener, direct, device_type, 0);
         let (frame, inner) = logical(&mut control);
         let destination = if networking {
-            exchange_networking(&mut control, &frame, inner, &private)
+            exchange_networking(&mut control, &frame, inner, &private, medium)
         } else if resume {
             assert_eq!(
                 (frame.local_id, frame.remote_id, frame.logi_conn_id),
@@ -320,17 +338,22 @@ fn round_trip(resume: bool, networking: bool) {
 
 #[test]
 fn standalone_route_negotiates_a_fresh_channel_and_holds_lease() {
-    round_trip(false, false);
+    round_trip(false, false, 4);
 }
 
 #[test]
 fn networking_precedes_the_encrypted_business_subroute() {
-    round_trip(false, true);
+    round_trip(false, true, 4);
+}
+
+#[test]
+fn explicit_direct_networking_keeps_the_same_medium_and_macbook_identity() {
+    round_trip(false, true, 14);
 }
 
 #[test]
 fn resumed_route_reuses_ble_addresses_and_sends_both_introductions() {
-    round_trip(true, false);
+    round_trip(true, false, 4);
 }
 
 #[test]
@@ -338,7 +361,7 @@ fn physical_rejection_restores_association_before_returning() {
     let listener = XiaomiKcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let endpoint = listener.local_addr().unwrap();
     let worker =
-        std::thread::spawn(move || accept_physical(listener, false, 42).wait_send_drained(WAIT));
+        std::thread::spawn(move || accept_physical(listener, false, 4, 42).wait_send_drained(WAIT));
     let restored = Arc::new(AtomicBool::new(false));
     let error = dial(&ChannelRpcClient::new(), &keys(), false)
         .connect(
@@ -357,23 +380,53 @@ fn physical_rejection_restores_association_before_returning() {
 }
 
 #[test]
+fn invalid_device_type_stops_before_network_association() {
+    let driver = Arc::new(FakeDriver {
+        joins: Default::default(),
+        restored: Default::default(),
+        stop_after_join: false,
+    });
+    let policy = P2pPolicy::new(driver.clone(), P2pPreference::Always);
+    let channel = ChannelRpcClient::new();
+    let session_keys = keys();
+    let mut dial = dial(&channel, &session_keys, false);
+    let (_, identity) = crate::identity::cert_enrol::local_test_identity::TestAuthority::new()
+        .identity_with_device_type("fixture-account", 14);
+    dial.identity = Some(&identity);
+    for kind in [0, 4] {
+        dial.device_type = kind;
+        let result = dial.connect(
+            &policy, &WifiP2pConfig::default(), "127.0.0.1:1".parse().unwrap(),
+            &StopToken::default(), || Ok(()), |_| Ok(()),
+        );
+        assert!(result.is_err());
+        assert_eq!(driver.joins.load(Ordering::Acquire), 0);
+    }
+}
+
+#[test]
 fn cancellation_after_join_releases_network_without_dialing() {
     let restored = Arc::new(AtomicBool::new(false));
-    let checks = std::cell::Cell::new(0);
+    // 许可可在扫描、重试等阶段多次复查，按模拟驱动的真实入组事件触发取消。
+    let driver = Arc::new(FakeDriver {
+        joins: Default::default(),
+        restored: restored.clone(),
+        stop_after_join: false,
+    });
+    let policy = P2pPolicy::new(driver.clone(), P2pPreference::Always);
     let endpoint: SocketAddr = "127.0.0.1:1".parse().unwrap();
     let result = dial(&ChannelRpcClient::new(), &keys(), false).connect(
-        &policy(restored.clone()),
+        &policy,
         &WifiP2pConfig::default(),
         endpoint,
         &StopToken::default(),
         || {
-            checks.set(checks.get() + 1);
-            anyhow::ensure!(checks.get() == 1, "取消");
+            anyhow::ensure!(driver.joins.load(Ordering::Acquire) == 0, "取消");
             Ok(())
         },
         |_| Ok(()),
     );
     assert!(result.is_err());
-    assert_eq!(checks.get(), 2);
+    assert_eq!(driver.joins.load(Ordering::Acquire), 1);
     assert!(restored.load(Ordering::Acquire));
 }

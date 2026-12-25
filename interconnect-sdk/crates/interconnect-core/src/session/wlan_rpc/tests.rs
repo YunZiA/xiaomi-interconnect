@@ -298,9 +298,18 @@ fn validate_sync_rejects_zero_selector_wrong_account_and_tampered_cred() {
 
 #[test]
 fn hyperos_reciprocal_sync_with_alternate_key_selector_and_trust_level_succeeds() {
+    reciprocal_sync_roundtrip(false);
+}
+
+#[test]
+fn typed_wlan_route_preserves_certificate_kind_and_separate_application_fields() {
+    reciprocal_sync_roundtrip(true);
+}
+
+fn reciprocal_sync_roundtrip(typed: bool) {
     let authority = TestAuthority::new();
-    let (server_profile, server_identity) = authority.identity("fixture-account");
-    let (client_profile, client_identity) = authority.identity("fixture-account");
+    let (server_profile, server_identity) = authority.identity_with_device_type("fixture-account", if typed { 1 } else { 4 });
+    let (client_profile, client_identity) = authority.identity_with_device_type("fixture-account", if typed { 14 } else { 4 });
     let root = std::env::temp_dir().join(format!("sdk-hyperos-sync-{}", uuid::Uuid::new_v4()));
     let server_directory = root.join("server");
     let client_directory = root.join("client");
@@ -346,6 +355,19 @@ fn hyperos_reciprocal_sync_with_alternate_key_selector_and_trust_level_succeeds(
                             let conn_id = logical.logi_conn_id;
                             let clear = auth.keys().open_inbound(&sync.field8_unknown).unwrap();
                             let (req, _) = decode_request(&clear).unwrap();
+                            if typed {
+                                let info = crate::channel_rpc::ChannelUserInfo::decode(req.private_data.as_slice()).unwrap();
+                                assert_eq!(sync.service_name, SERVICE);
+                                assert_eq!((sync.trust_level, sync.timeout), (48, 15_000));
+                                assert_eq!(req.service_name, SERVICE);
+                                assert_eq!((req.request_conn_type, req.trust_level, req.timeout), (128, 48, 15_000));
+                                assert!(!req.further_confirm);
+                                assert_eq!(info.app_id, "fixture.desktop");
+                                assert_eq!(info.platform_type, 5);
+                                assert_eq!(info.system_data.len(), 29);
+                                assert_eq!(&info.system_data[4..8], &21u32.to_be_bytes());
+                                assert_eq!(&info.system_data[14..16], &14u16.to_be_bytes());
+                            }
                             let rpc_server = ChannelRpcServer::from_connection_private_data(&req.private_data).unwrap();
                             let server_local_id = 9u8;
                             // 模拟真实 HyperOS：remote_id=0、device_key=对端索引、trust_level=0x10、非证书凭据
@@ -402,16 +424,28 @@ fn hyperos_reciprocal_sync_with_alternate_key_selector_and_trust_level_succeeds(
     let routes = PluginRoutes::new(Arc::new(RoutePolicy::default()));
     let sender = routes.register(&peer.short_id.to_string(), SERVICE);
     sender.sender().send(b"fixture ringfind".to_vec()).unwrap();
-    let mut session = WlanRpcSession::new(&auth);
+    let registry = roundtrip_registry(0x30, true, !typed);
+    let mut session = if typed {
+        let mut profile = registry.wlan_profile(SERVICE).unwrap();
+        profile.app_id = Some("fixture.desktop".into());
+        profile.platform_type = 5;
+        profile.default_wire_trust = 48;
+        registry.set_wlan_profile(SERVICE, profile).unwrap();
+        WlanRpcSession::with_auth_context(
+            &auth, client_identity.clone(), BootstrapPaths::for_data_dir(&client_directory),
+        )
+    } else {
+        WlanRpcSession::new(&auth)
+    };
     let job = poll_job(
         &mut session,
         &mut auth,
         &client_identity,
-        &roundtrip_registry(0x30, true, true),
+        &registry,
         vec![PendingPluginChannel {
             service_name: SERVICE.into(),
             sender,
-            wire_trust: Some(0x30),
+            wire_trust: (!typed).then_some(0x30),
         }],
         &client_stop,
     );

@@ -1002,20 +1002,54 @@ impl ProtoSimpleEvent {
     /// 对应 `SimpleEvent.java` 与 `HyperConnectSDK` `LiveScreenBaseViewController.handleDuo_Screen_ProtoSimpleEvent` (`0x8d5ed4..0x8d6b18`)：
     /// 支持定长密钥字节对及显式字符串字段；其他信令封装不作为媒体密钥使用。
     pub fn extract_mirror_call_key(&self) -> Option<super::MiPlayCallKey> {
-        match self.media_auth_signal()? {
+        match self.media_auth_signal(false)? {
             super::media_auth::MediaAuthSignal::Direct(key) => Some(key),
-            super::media_auth::MediaAuthSignal::PublicKey(_) => None,
+            super::media_auth::MediaAuthSignal::PublicKey(_, _) => None,
         }
     }
 
-    pub(super) fn media_auth_signal(&self) -> Option<super::media_auth::MediaAuthSignal> {
+    pub(super) fn media_auth_signal(&self, mac_display: bool) -> Option<super::media_auth::MediaAuthSignal> {
         if !matches!(self.event, 0 | 21 | 22 | 23) {
             return None;
         }
         let Some(proto_simple_event::Value::VStr(json_str)) = &self.value else {
             return None;
         };
-        super::media_auth::MediaAuthSignal::parse(json_str)
+        super::media_auth::MediaAuthSignal::parse_for_display(
+            json_str, mac_display && self.event == 23 && self.session_id == 0,
+        )
+    }
+
+    /// 返回投屏鉴权信令的脱敏结构，供诊断记录使用，绝不包含密钥内容。
+    pub(super) fn media_auth_diagnostics(&self) -> Option<super::media_auth::MediaAuthDiagnostics> {
+        if !matches!(self.event, 0 | 21 | 22 | 23) {
+            return None;
+        }
+        match &self.value {
+            Some(proto_simple_event::Value::VStr(json_str)) => {
+                Some(super::media_auth::MediaAuthSignal::diagnostics(json_str))
+            }
+            Some(proto_simple_event::Value::VUint32(_)) => Some(super::media_auth::MediaAuthDiagnostics {
+                value_kind: "uint32",
+                parse_result: "non_string_value",
+                ..Default::default()
+            }),
+            Some(proto_simple_event::Value::VUint64(_)) => Some(super::media_auth::MediaAuthDiagnostics {
+                value_kind: "uint64",
+                parse_result: "non_string_value",
+                ..Default::default()
+            }),
+            Some(proto_simple_event::Value::VBool(_)) => Some(super::media_auth::MediaAuthDiagnostics {
+                value_kind: "bool",
+                parse_result: "non_string_value",
+                ..Default::default()
+            }),
+            None => Some(super::media_auth::MediaAuthDiagnostics {
+                value_kind: "missing",
+                parse_result: "missing_value",
+                ..Default::default()
+            }),
+        }
     }
 }
 

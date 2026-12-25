@@ -7,6 +7,7 @@ pub(crate) use interconnect_core::sdk::util::{async_rt, atomic_file, clock, fram
 pub(crate) mod desktop_session;
 pub use self::local_clipboard as clipboard;
 pub mod config;
+pub mod device_profile;
 pub mod credential_vault;
 #[cfg(target_os = "linux")]
 pub mod desktop_scope;

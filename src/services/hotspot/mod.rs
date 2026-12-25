@@ -482,6 +482,19 @@ impl HotspotService {
         self.devices.read().unwrap().get(&target).cloned()
     }
 
+    /// 仅返回用户已发起关联的这轮操作和本机连接状态，不向互传暴露热点凭据。
+    /// 关闭、重新开启或关联失败后，旧任务不能继续等待这台手机。
+    pub(crate) fn wifi_session(&self, device_id: &str) -> Option<(u64, HotspotWifiState)> {
+        let remote = self.remote.lock().unwrap();
+        let target = remote.resolve_target_key(device_id);
+        let token = remote.current_token_id(&target)?;
+        let devices = self.devices.read().unwrap();
+        let device = devices.get(&target)?;
+        (device.phase == HotspotPhase::Active
+            && matches!(device.wifi_state, HotspotWifiState::Connecting | HotspotWifiState::Connected))
+            .then_some((token, device.wifi_state))
+    }
+
     pub fn all_device_states(&self) -> Vec<HotspotDeviceState> {
         let mut states: Vec<_> = self.devices.read().unwrap().values().cloned().collect();
         states.sort_by(|a, b| a.device_id.cmp(&b.device_id));
@@ -658,6 +671,9 @@ impl HotspotService {
     pub(crate) fn mark_close_finished(&self, token: &HotspotToken) {
         let updated = {
             let mut remote = self.remote.lock().unwrap();
+            if remote.current_token_id(&token.target) != Some(token.id) {
+                return;
+            }
             let _ = remote.mark_terminal(token);
             if let Some(entry) = self.devices.write().unwrap().get_mut(&token.target) {
                 if matches!(entry.phase, HotspotPhase::Closing | HotspotPhase::Opening) {
@@ -673,6 +689,16 @@ impl HotspotService {
         if updated {
             self.changed();
         }
+    }
+
+    /// 旧关闭操作迟到或用户已重新请求开启时，不能再用旧的网络信息回连。
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn closed_for_return(&self, token: &HotspotToken) -> bool {
+        let remote = self.remote.lock().unwrap();
+        remote.current_token_id(&token.target) == Some(token.id)
+            && !remote.is_current(token)
+            && self.devices.read().unwrap().get(&token.target)
+                .is_some_and(|device| device.phase == HotspotPhase::Idle)
     }
 
     pub(crate) fn current_active_wifi_target(

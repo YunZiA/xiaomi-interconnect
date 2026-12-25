@@ -79,7 +79,7 @@ pub(super) fn wait_for_request(
         if pending.is_empty() {
             pending.extend(session.poll_messages()?);
         }
-        while let Some(message) = pending.pop_front() {
+        if let Some(message) = pending.pop_front() {
             let packet = decode_trans_packet(&message)?;
             ensure!(packet.data_type == TRANS_DATA_TYPE_LOGICAL_PROTOCOL, "直接业务根确认前收到非逻辑数据");
             let frames = decode_miconnect_frame(packet.payload)?.frame_v0.context("直接业务根缺少逻辑外层")?.logi_conn_frames;
@@ -288,7 +288,7 @@ mod tests {
                 };
                 let mut session = XiaomiKcpSession::connect(endpoint).unwrap();
                 session.send_message(&encode_wlan_sync_request("测试客户端", &client_profile.device_id_short_hex(),
-                    &client_identity.uid, &initial, Some(true), &P2pPolicy::default()).unwrap()).unwrap();
+                    &client_identity, &initial, Some(true), &P2pPolicy::default()).unwrap()).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(5);
                 let mut sent_request = quick;
                 let mut saw_reciprocal = false;

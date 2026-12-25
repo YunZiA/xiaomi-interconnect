@@ -39,6 +39,15 @@ impl ChannelRpcClient {
         platform_type: u32,
         proxy_conn_type: u32,
     ) -> Vec<u8> {
+        self.connection_private_data_for_device(app_id, platform_type, proxy_conn_type,
+            crate::identity::cert_enrol::XIAOMI_DEVICE_TYPE_PC as u16)
+    }
+
+    /// 仅替换系统数据中设备类型的两字节大端值，偏移 7 仍为载荷长度。
+    pub fn connection_private_data_for_device(
+        &self, app_id: &str, platform_type: u32, proxy_conn_type: u32, device_type: u16,
+    ) -> Vec<u8> {
+        let [high, low] = device_type.to_be_bytes();
         let request = RequestOfPeerPort {
             client_channel_id: self.client_channel_id,
             field2_unknown: 0,
@@ -59,7 +68,7 @@ impl ChannelRpcClient {
             sys_data_rtm: vec![0x08, 0x01],
             system_data: vec![
                 0x01, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x15, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x04, 0x00, 0x00, 0xff, 0x00, 0x00, 0x06, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+                high, low, 0x00, 0x00, 0xff, 0x00, 0x00, 0x06, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
                 0x01,
             ],
             ver: 1,
@@ -95,6 +104,22 @@ impl ChannelRpcClient {
 
     pub fn client_channel_id(&self) -> u32 {
         self.client_channel_id
+    }
+
+    /// 严格关联当前代理通道的开通应答和外部数据。缺失的 ID 无法区分重开的通道。
+    pub fn matches_proxy_destination(&self, frame: &DecodedChannelProtocol<'_>) -> bool {
+        let destination = match frame.protocol_type {
+            CHANNEL_PROTOCOL_RESPONSE_CREATE_PROXY_CHANNEL => {
+                ResponseOfCreateProxyChannel::decode(frame.payload).ok().map(|r| r.client_channel_id)
+            }
+            CHANNEL_PROTOCOL_RESPONSE_PEER_PORT => {
+                ResponseOfPeerPort::decode(frame.payload).ok().map(|r| r.client_channel_id)
+            }
+            CHANNEL_PROTOCOL_EXTERNAL_DATA => frame.payload.get(..4)
+                .and_then(|bytes| bytes.try_into().ok()).map(u32::from_be_bytes),
+            _ => None,
+        };
+        destination == Some(self.client_channel_id)
     }
 
     /// 根据已认证逻辑路由提供的端口响应接入 KCP 数据通道，并完成通道握手。

@@ -11,16 +11,18 @@ pub(crate) struct ReceivedMiShareFileMetadata {
     pub(crate) tag: String,
 }
 
-/// 解析互传的 `Packet::FromFile`（`T1.l` / `Packet.fromFileStream`）；长度 -1 时由请求提供，
-/// MIME 可为空且字段 3 为任务标签。
+/// 解析互传的 `Packet::FromFile`（`T1.l` / `Packet.fromFileStream`）。长度为 -1 或 0 时，
+/// 由调用方按字段 3 的文件标签查找已确认的长度，不能借用同批其他文件的大小。
 pub(crate) fn parse_mishare_packet_file_metadata(
     bytes: &[u8],
-    fallback_len: Option<usize>,
+    fallback_len: impl FnOnce(&str) -> Option<usize>,
 ) -> anyhow::Result<ReceivedMiShareFileMetadata> {
     let fields = decode_file_packet_fields(bytes, 255)?;
+    let tag = String::from_utf8(fields.tag.to_vec())
+        .context("Xiaomi MiShare file tag is not UTF-8")?;
     let raw_content_len = fields.raw_content_len;
     let content_len = if raw_content_len == u64::MAX || raw_content_len == 0 {
-        fallback_len.unwrap_or(0)
+        fallback_len(&tag).context("互传文件未声明可用长度")?
     } else {
         usize::try_from(raw_content_len)?
     };
@@ -32,8 +34,6 @@ pub(crate) fn parse_mishare_packet_file_metadata(
         .context("Xiaomi MiShare file content type is not UTF-8")?;
     let file_name = String::from_utf8(fields.file_name.to_vec())
         .context("Xiaomi MiShare file name is not UTF-8")?;
-    let tag = String::from_utf8(fields.tag.to_vec())
-        .context("Xiaomi MiShare file tag is not UTF-8")?;
     Ok(ReceivedMiShareFileMetadata {
         packet_id: fields.packet_id,
         content_len,

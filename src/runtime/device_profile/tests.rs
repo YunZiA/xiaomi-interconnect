@@ -1,0 +1,428 @@
+//! 使用隔离的临时档案、内存凭据库和回环传输，禁止真实签发、广播和平台入组。
+
+use super::*;
+use crate::continuity::{
+    identity::{account::ServiceToken, cert_enrol::local_test_identity::TestAuthority},
+    sdk::identity_provider::IdentityProvider,
+};
+use crate::host::{config::AppConfig, storage::Database};
+use interconnect_core::sdk::EngineConfig;
+
+const ACCOUNT: &str = "fixture-account";
+
+mod wlan;
+mod services;
+
+struct Fixture {
+    root: PathBuf,
+    authority: TestAuthority,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!("fixture-profile-{}", uuid::Uuid::new_v4()));
+        let mut config = AppConfig::load_readonly(&root);
+        config.mishare_save_dir = Some(root.join("downloads").to_string_lossy().into_owned());
+        config.save().unwrap();
+        Self { root, authority: TestAuthority::new() }
+    }
+
+    fn prepare(&self, mode: DeviceMode, account: &str, kind: u32) -> LinuxDeviceProfile {
+        let paths = BootstrapPaths::for_data_dir(&identity_root(&self.root, mode, account));
+        let (profile, identity) = self.authority.identity_with_device_type(account, kind);
+        profile.save(&paths.profile).unwrap();
+        identity.save(&paths.identity).unwrap();
+        profile
+    }
+
+    fn open(&self) -> Arc<Runtime> {
+        let config = AppConfig::load_readonly(&self.root);
+        let db = Arc::new(Database::open(&config.db_path()).unwrap());
+        let mut engine = EngineConfig::new(self.root.clone());
+        engine.network.discovery_enabled = false;
+        engine.network.bind_port = 0;
+        let runtime = Runtime::from_parts_with_engine(config, db, None, engine, None).unwrap();
+        runtime.install_credential(token(ACCOUNT), false).unwrap();
+        if runtime.device_mode() == DeviceMode::XiaomiPc {
+            let profile = runtime.existing_profile(DeviceMode::XiaomiPc, ACCOUNT).unwrap();
+            runtime.bind_profile(&profile).unwrap();
+            runtime.transport.client.mark_identity_ready();
+        }
+        runtime
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn token(uid: &str) -> ServiceToken {
+    ServiceToken {
+        sid: crate::runtime::sync_state::XIAOMI_ACCOUNT_SID.into(),
+        user_id: uid.into(),
+        service_token: "fixture-token".into(),
+        c_user_id: "fixture-encrypted-user".into(),
+        ssecurity: "fixture-session".into(),
+        pass_token: None,
+        user_name: None,
+    }
+}
+
+#[test]
+fn json_control_plane_rejects_unknown_modes_and_stale_preferences_without_exposing_credentials() {
+    use serde_json::json;
+    let fixture = Fixture::new();
+    fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
+    let mac = fixture.prepare(DeviceMode::MacBook, ACCOUNT, 14);
+    let runtime = fixture.open();
+    let call = |method: &str, params| runtime.dispatch_daemon_request(&json!({
+        "version": crate::service_api::VERSION, "method": method, "params": params
+    }).to_string());
+    for value in [json!(21), json!("other_pc"), json!("unknown")] {
+        let error = call("config.device_mode.set", json!({"mode": value})).error.unwrap();
+        assert_eq!(error.code, "invalid_params");
+    }
+    let response = call("config.device_mode.set", json!({"mode":"macbook"}));
+    let state = response.result.unwrap();
+    assert_eq!(state["mode"], "macbook");
+    assert_eq!(state["macbook_credentials"], "ready");
+    assert_eq!(state["preferences"]["prevent_wifi_switch"], true);
+    assert!(!state.to_string().contains(ACCOUNT));
+    assert!(!state.to_string().contains(mac.did()));
+    assert!(call("config.spoof_as_pad.set", json!({"enabled": false})).ok);
+    let update = "config.transfer_preferences.set";
+    assert!(!call(update, json!({"mode":"macbook", "preferences":{"prefer_lan":false}})).ok);
+    assert!(!call(update, json!({"mode":"xiaomi_pc", "preferences":state["preferences"]})).ok);
+    assert_eq!(call("config.device_profile.get", json!({})).result.unwrap(), state);
+    assert!(call(update, json!({"mode":"macbook", "preferences":{
+        "prefer_lan":true, "prevent_wifi_switch":false, "allow_cross_network":true
+    }})).ok);
+    assert!(runtime.transfer_preferences().permits_p2p());
+    assert!(call("config.device_mode.set", json!({"mode":"xiaomi_pc"})).ok);
+    runtime.shutdown_daemon_runtime();
+}
+
+#[test]
+fn invalid_credentials_never_change_running_identity_or_write_a_certificate() {
+    let fixture = Fixture::new();
+    fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
+    let runtime = fixture.open();
+    runtime.start_unified_service().unwrap();
+    let before = runtime.sdk_host.snapshot();
+    let stop = runtime.engine.stop_token().unwrap();
+    let mac = identity_root(&fixture.root, DeviceMode::MacBook, ACCOUNT);
+    assert_eq!(runtime.device_profile_state().macbook_credentials, MacBookCredentials::Missing);
+    assert!(runtime.set_device_mode(DeviceMode::MacBook).is_err());
+    assert!(!mac.exists());
+    fixture.prepare(DeviceMode::MacBook, ACCOUNT, 4);
+    let paths = BootstrapPaths::for_data_dir(&mac);
+    let wrong = std::fs::read(&paths.identity).unwrap();
+    assert!(runtime.set_device_mode(DeviceMode::MacBook).is_err());
+    assert_eq!(std::fs::read(&paths.identity).unwrap(), wrong);
+    let (profile, other) = fixture.authority.identity_with_device_type("fixture-other", 14);
+    profile.save(&paths.profile).unwrap();
+    other.save(&paths.identity).unwrap();
+    assert!(runtime.set_device_mode(DeviceMode::MacBook).is_err());
+    fixture.prepare(DeviceMode::MacBook, ACCOUNT, 14);
+    profile.save(&paths.profile).unwrap();
+    assert!(runtime.set_device_mode(DeviceMode::MacBook).is_err());
+    assert_eq!(runtime.sdk_host.snapshot().identity_revision, before.identity_revision);
+    assert_eq!(runtime.device_mode(), DeviceMode::XiaomiPc);
+    assert!(!stop.is_stopped());
+    runtime.shutdown_daemon_runtime();
+}
+
+#[test]
+fn separate_enrolment_is_exclusive_and_never_overwrites_existing_material() {
+    use super::enrolment::Preparation;
+    let fixture = Fixture::new();
+    fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
+    let pc = BootstrapPaths::for_data_dir(&fixture.root);
+    let pc_bytes = std::fs::read(&pc.identity).unwrap();
+    let runtime = fixture.open();
+    runtime.start_unified_service().unwrap();
+    let stop = runtime.engine.stop_token().unwrap();
+    let generation = runtime.account_session_generation();
+    assert!(Preparation::begin(&runtime, "other", generation).is_err());
+    assert!(Preparation::begin(&runtime, ACCOUNT, generation + 1).is_err());
+    let attempt = Preparation::begin(&runtime, ACCOUNT, generation).unwrap();
+    assert!(Preparation::begin(&runtime, ACCOUNT, generation).is_err());
+    let active = BootstrapPaths::for_data_dir(&identity_root(&fixture.root, DeviceMode::MacBook, ACCOUNT));
+    let pending = BootstrapPaths::for_data_dir(&attempt.pending);
+    let (profile, identity) = fixture.authority.identity_with_device_type(ACCOUNT, 14);
+    profile.save(&pending.profile).unwrap();
+    identity.save(&pending.identity).unwrap();
+    let expected = std::fs::read(&pending.identity).unwrap();
+    assert!(attempt.publish(&runtime, ACCOUNT, Some(token("fixture-other"))).is_err());
+    assert_eq!(runtime.current_credential().unwrap().user_id, ACCOUNT);
+    assert!(!active.identity.exists() && !active.profile.exists());
+    runtime.account.bootstrap_epoch.invalidate();
+    assert!(attempt.publish(&runtime, ACCOUNT, None).is_err());
+    assert!(!active.identity.exists() && !active.profile.exists());
+    drop(attempt);
+    // 模拟签发后被中断，显式重试应直接校验并发布已有的测试链。
+    let owner = runtime.clone();
+    crate::host::async_rt::block_on(async move { owner.enrol_new_macbook(generation).await }).unwrap();
+    assert!(Preparation::begin(&runtime, ACCOUNT, generation).is_err());
+    assert_eq!(std::fs::read(&active.identity).unwrap(), expected);
+    assert_eq!(std::fs::read(&pc.identity).unwrap(), pc_bytes);
+    assert_eq!(runtime.device_mode(), DeviceMode::XiaomiPc);
+    assert!(!stop.is_stopped());
+    runtime.set_device_mode(DeviceMode::MacBook).unwrap();
+    assert_eq!(runtime.local_application_id(), profile.did());
+    runtime.shutdown_daemon_runtime();
+}
+
+#[test]
+fn pending_macbook_result_binds_only_the_current_account_and_resumes_requested_service() {
+    use super::enrolment::Preparation;
+    let fixture = Fixture::new();
+    let mut config = AppConfig::load_readonly(&fixture.root);
+    config.device_mode = DeviceMode::MacBook;
+    config.save().unwrap();
+    let runtime = fixture.open();
+    runtime.start_unified_service().unwrap();
+    assert!(runtime.engine.stop_token().is_none());
+    assert_eq!(runtime.device_profile_state().macbook_credentials, MacBookCredentials::Missing);
+    let first_generation = runtime.account_session_generation();
+    let attempt = Preparation::begin(&runtime, ACCOUNT, first_generation).unwrap();
+    let pending = BootstrapPaths::for_data_dir(&attempt.pending);
+    let (profile, identity) = fixture.authority.identity_with_device_type(ACCOUNT, 14);
+    profile.save(&pending.profile).unwrap();
+    identity.save(&pending.identity).unwrap();
+    runtime.install_credential(token("fixture-other"), false).unwrap();
+    assert!(attempt.publish(&runtime, ACCOUNT, None).is_err());
+    drop(attempt);
+    runtime.install_credential(token(ACCOUNT), false).unwrap();
+    assert!(runtime.engine.stop_token().is_none());
+    assert!(Preparation::begin(&runtime, ACCOUNT, first_generation).is_err());
+    let current_generation = runtime.account_session_generation();
+    let owner = runtime.clone();
+    crate::host::async_rt::block_on(async move { owner.enrol_new_macbook(current_generation).await }).unwrap();
+    assert_eq!(runtime.device_profile_state().macbook_credentials, MacBookCredentials::Ready);
+    assert_eq!(runtime.local_application_id(), profile.did());
+    let revision = runtime.sdk_host.snapshot().identity_revision;
+    let (bound, _) = runtime.engine.local_authenticated_identity(revision).unwrap();
+    assert_eq!(bound.did, identity.did);
+    assert!(!BootstrapPaths::for_data_dir(&fixture.root).identity.exists());
+    runtime.shutdown_daemon_runtime();
+}
+
+#[test]
+fn failed_mac_generation_restores_pc_listener_and_saved_choice() {
+    let fixture = Fixture::new();
+    let pc = fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
+    fixture.prepare(DeviceMode::MacBook, ACCOUNT, 14);
+    let runtime = fixture.open();
+    runtime.start_unified_service().unwrap();
+    let original = runtime.sdk_host.snapshot().local_device;
+    let stop = runtime.engine.stop_token().unwrap();
+    let mac = identity_root(&fixture.root, DeviceMode::MacBook, ACCOUNT);
+    let paths = BootstrapPaths::for_data_dir(&mac);
+    std::fs::write(&paths.adv_keys, b"{invalid").unwrap();
+    let error = runtime.set_device_mode(DeviceMode::MacBook).unwrap_err();
+    assert!(error.to_string().contains("已恢复原身份"));
+    assert!(stop.is_stopped());
+    assert_eq!(AppConfig::load_readonly(&fixture.root).device_mode, DeviceMode::XiaomiPc);
+    assert_eq!(runtime.device_mode(), DeviceMode::XiaomiPc);
+    let host = runtime.sdk_host.snapshot();
+    assert_eq!(host.local_device.device_id, original.device_id);
+    assert_eq!(host.local_device.local_ble_short_id, original.local_ble_short_id);
+    assert!(runtime.engine.snapshot().wlan_endpoint.is_some());
+    let (identity, info) = runtime.engine.local_authenticated_identity(host.identity_revision).unwrap();
+    assert_eq!((identity.device_type, info.device_type), (4, 4));
+    assert_eq!(identity.did, pc.device_id_hash_base64());
+    assert_eq!(std::fs::read(&paths.adv_keys).unwrap(), b"{invalid");
+    runtime.shutdown_daemon_runtime();
+}
+
+#[test]
+fn transfer_switch_requires_separate_confirmation_and_honors_revocation() {
+    use crate::services::file_transfer::confirmation::SameAccountReceivePolicy;
+    use std::sync::atomic::AtomicUsize;
+    let fixture = Fixture::new();
+    fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
+    fixture.prepare(DeviceMode::MacBook, ACCOUNT, 14);
+    let runtime = fixture.open();
+    runtime.start_unified_service().unwrap();
+    let host = &runtime.sdk_host;
+    let transfer = "com.xiaomi.hyperConnect:miLyraShareTransfer";
+    assert!(host.allow_p2p_upgrade(transfer, true));
+    runtime.set_device_mode(DeviceMode::MacBook).unwrap();
+    for alias in [
+        transfer, "com.miui.mishare.connectivity:miShareBasic",
+        "com.xiaomi.mirror:CrossFileShare", "pcmanager:miLyraShareTransfer",
+        "miShareBasic", "miLyraShare", "miOneHopShareAdvance", "ExpressChannel", "00270525",
+        "Transfer", "Share",
+    ] {
+        assert!(!host.allow_p2p_upgrade(alias, true));
+        assert!(!host.allow_p2p_upgrade(alias, false));
+    }
+    let hotspot = "com.xiaomi.hyperConnect:LyraAccountApService";
+    assert!(host.allow_p2p_upgrade(hotspot, true));
+    assert!(host.authorize_p2p_join(hotspot, &|| true));
+    let mut preferences = TransferPreferences::defaults(DeviceMode::MacBook);
+    preferences.allow_cross_network = true;
+    runtime.set_transfer_preferences(DeviceMode::MacBook, preferences).unwrap();
+    assert!(!host.allow_p2p_upgrade(transfer, false));
+    preferences.prevent_wifi_switch = false;
+    runtime.set_transfer_preferences(DeviceMode::MacBook, preferences).unwrap();
+    let active = || host.allow_p2p_upgrade(transfer, false);
+    assert!(active());
+    assert!(!host.allow_p2p_upgrade(transfer, true));
+    runtime.file_transfer.install_same_account_receive_policy(Arc::new(|_| SameAccountReceivePolicy::Accept));
+    let count = Arc::new(AtomicUsize::new(0));
+    let prompts = count.clone();
+    let weak = Arc::downgrade(&runtime);
+    runtime.file_transfer.install_confirmation_handler(Arc::new(move |prompt| {
+        assert!(prompt.network_switch);
+        let n = prompts.fetch_add(1, Ordering::SeqCst);
+        if n == 2 {
+            weak.upgrade().unwrap().set_transfer_preferences(
+                DeviceMode::MacBook, TransferPreferences::defaults(DeviceMode::MacBook),
+            ).unwrap();
+        }
+        assert!(prompt.reply.unwrap().decide(n > 0));
+    }));
+    assert!(!host.authorize_p2p_join(transfer, &active));
+    assert!(host.authorize_p2p_join(transfer, &active));
+    assert!(!host.authorize_p2p_join(transfer, &active));
+    assert!(!active());
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    runtime.shutdown_daemon_runtime();
+}
+
+#[test]
+fn join_code_only_contains_live_discovery_fields_and_expires_with_its_generation() {
+    use std::net::Ipv4Addr;
+    let fixture = Fixture::new();
+    fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
+    let mac = fixture.prepare(DeviceMode::MacBook, ACCOUNT, 14);
+    let runtime = fixture.open();
+    let lan = Ipv4Addr::new(10, 254, 253, 252);
+    assert!(runtime.join_advertisement(lan).is_err());
+    runtime.set_device_mode(DeviceMode::MacBook).unwrap();
+    assert!(runtime.join_advertisement(lan).is_err());
+    runtime.start_unified_service().unwrap();
+    assert!(runtime.join_advertisement(Ipv4Addr::LOCALHOST).is_err());
+    assert!(runtime.join_advertisement(Ipv4Addr::UNSPECIFIED).is_err());
+    let ad = runtime.join_advertisement(lan).unwrap();
+    let port = runtime.engine.snapshot().wlan_endpoint.unwrap().port();
+    assert!(ad.payload.contains(&format!("?deviceId={}&UID=", mac.device_id_short_hex())));
+    assert!(ad.payload.ends_with(&format!(
+        r#"&address=[{{"t":"ip","ip":"{lan}","port":{port}}}]&deviceType=14&as=1"#
+    )));
+    for private in [ACCOUNT, mac.did(), &mac.device_id_hash_base64()] {
+        assert!(!ad.payload.contains(private));
+    }
+    let png = image::load_from_memory(&ad.png().unwrap()).unwrap().into_luma8();
+    assert_eq!(png.width(), png.height());
+    assert!(png.width() >= 200 && png.pixels().any(|p| p[0] == 0));
+    assert!(png.rows().take(24).all(|mut row| row.all(|p| p[0] == 255)));
+    let other = runtime.join_advertisement(Ipv4Addr::new(10, 254, 253, 251)).unwrap();
+    assert_ne!(ad.scope, other.scope);
+    runtime.stop_unified_service();
+    assert!(runtime.join_advertisement(lan).is_err());
+    runtime.start_unified_service().unwrap();
+    assert_ne!(ad.scope, runtime.join_advertisement(lan).unwrap().scope);
+    runtime.set_device_mode(DeviceMode::XiaomiPc).unwrap();
+    assert!(runtime.join_advertisement(lan).is_err());
+    runtime.shutdown_daemon_runtime();
+}
+
+#[test]
+fn switching_restarting_and_switching_back_preserves_stores_and_account() {
+    let fixture = Fixture::new();
+    let pc = fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
+    let mac = fixture.prepare(DeviceMode::MacBook, ACCOUNT, 14);
+    let pc_paths = BootstrapPaths::for_data_dir(&fixture.root);
+    let mac_root = identity_root(&fixture.root, DeviceMode::MacBook, ACCOUNT);
+    let mac_paths = BootstrapPaths::for_data_dir(&mac_root);
+    let original = std::fs::read(&pc_paths.identity).unwrap();
+    let separate = std::fs::read(&mac_paths.identity).unwrap();
+    let runtime = fixture.open();
+    runtime.start_unified_service().unwrap();
+    let account_generation = runtime.account_session_generation();
+    let pc_business_id = runtime.local_application_id();
+    runtime.plugin_host.kv_sync.put_and_push("fixture", "fixture-peer", "key", vec![1]);
+    runtime.plugin_host.mirror_cast.set_peer_ip("fixture-peer", "192.0.2.1");
+    let stop = runtime.engine.stop_token().unwrap();
+    let downloads = runtime.file_transfer.download_dir();
+    runtime.set_device_mode(DeviceMode::MacBook).unwrap();
+    assert!(stop.is_stopped());
+    assert_eq!(runtime.identity_data_dir(), mac_root);
+    assert_eq!(runtime.account_session_generation(), account_generation);
+    assert_eq!(runtime.file_transfer.download_dir(), downloads);
+    assert_eq!(runtime.plugin_host.remote_file.local_device_id(), mac.device_id_short_hex());
+    let host = runtime.sdk_host.snapshot();
+    assert_eq!(host.local_device.device_id, mac.did());
+    assert_eq!(runtime.plugin_host.kv_sync.local_device_id(), mac.did());
+    assert!(runtime.plugin_host.kv_sync.drain_outbound_for("fixture-peer").is_empty());
+    assert_eq!(runtime.plugin_host.mirror_cast.peer_ip("fixture-peer"), None);
+    assert_eq!(runtime.plugin_host.miplay_signaling.local_miplay_id(),
+        crate::services::mirror::lyra_adv::crc16_miplay_id(mac.did()));
+    use crate::continuity::networking::{property::PropertyType, PropertyValue};
+    assert!(matches!(runtime.plugin_host.properties.snapshot()[&PropertyType::PropOstype], PropertyValue::Int(5)));
+    let (identity, info) = runtime.engine.local_authenticated_identity(host.identity_revision).unwrap();
+    assert_eq!(identity.device_type, 14);
+    assert_eq!(info.device_type, 14);
+    assert_eq!(info.os_type, 5);
+    assert_ne!(std::fs::read(&pc_paths.adv_keys).unwrap(), std::fs::read(&mac_paths.adv_keys).unwrap());
+    assert_eq!(runtime.device_profile_state().macbook_credentials, MacBookCredentials::Ready);
+    assert!(runtime.identity_provider.enrollment_credential(&host.account.unwrap()).is_err());
+    assert!(runtime.set_transfer_preferences(DeviceMode::XiaomiPc,
+        TransferPreferences::defaults(DeviceMode::XiaomiPc)).is_err());
+    runtime.shutdown_daemon_runtime();
+    drop(runtime);
+    let runtime = fixture.open();
+    assert_eq!(runtime.device_mode(), DeviceMode::MacBook);
+    assert!(runtime.sdk_host.identity_enrolled());
+    runtime.start_unified_service().unwrap();
+    runtime.set_device_mode(DeviceMode::XiaomiPad).unwrap();
+    assert_eq!(runtime.identity_data_dir(), fixture.root);
+    assert_eq!(runtime.plugin_host.kv_sync.local_device_id(), pc_business_id);
+    assert!(matches!(runtime.plugin_host.properties.snapshot()[&PropertyType::PropOstype], PropertyValue::Int(3)));
+    assert_eq!(runtime.plugin_host.remote_file.local_device_id(), pc.device_id_short_hex());
+    let revision = runtime.sdk_host.snapshot().identity_revision;
+    let (identity, info) = runtime.engine.local_authenticated_identity(revision).unwrap();
+    assert_eq!(identity.device_type, 4);
+    assert_eq!(info.device_type, 2);
+    runtime.set_device_mode(DeviceMode::XiaomiPc).unwrap();
+    let revision = runtime.sdk_host.snapshot().identity_revision;
+    let (_, info) = runtime.engine.local_authenticated_identity(revision).unwrap();
+    assert_eq!((info.device_type, info.os_type), (4, 0));
+    assert_eq!(std::fs::read(&pc_paths.identity).unwrap(), original);
+    assert_eq!(std::fs::read(&mac_paths.identity).unwrap(), separate);
+    runtime.shutdown_daemon_runtime();
+}
+
+#[test]
+fn mac_account_without_material_never_reuses_previous_authenticated_generation() {
+    let fixture = Fixture::new();
+    let pc = fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
+    let mac = fixture.prepare(DeviceMode::MacBook, ACCOUNT, 14);
+    let runtime = fixture.open();
+    runtime.set_device_mode(DeviceMode::MacBook).unwrap();
+    runtime.start_unified_service().unwrap();
+    let before = runtime.engine.stop_token().unwrap();
+    let original = runtime.identity_data_dir();
+    runtime.install_credential(token("fixture-other"), false).unwrap();
+    assert!(before.is_stopped());
+    assert_ne!(original, runtime.identity_data_dir());
+    assert_ne!(runtime.plugin_host.kv_sync.local_device_id(), mac.did());
+    assert_ne!(runtime.plugin_host.kv_sync.local_device_id(), runtime.config.device_id);
+    assert_eq!(runtime.plugin_host.kv_sync.local_device_id(), runtime.local_application_id());
+    assert!(!runtime.sdk_host.identity_enrolled());
+    assert!(runtime.engine.stop_token().is_none());
+    assert!(!BootstrapPaths::for_data_dir(&runtime.identity_data_dir()).identity.exists());
+    runtime.install_credential(token(ACCOUNT), false).unwrap();
+    assert_eq!(original, runtime.identity_data_dir());
+    assert!(runtime.engine.stop_token().is_some());
+    assert_eq!(runtime.logout(), 0);
+    runtime.set_device_mode(DeviceMode::XiaomiPc).unwrap();
+    assert_eq!(runtime.plugin_host.remote_file.local_device_id(), pc.device_id_short_hex());
+    assert!(!runtime.sdk_host.identity_enrolled());
+    runtime.shutdown_daemon_runtime();
+}

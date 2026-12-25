@@ -16,6 +16,7 @@ use gpui::{
 };
 
 mod actions;
+mod cloud_peer;
 #[path = "device_detail.rs"]
 mod device_detail;
 mod device_hub;
@@ -33,6 +34,7 @@ pub(crate) struct InterconnectView {
     actions_collapsed: bool,
     recent_apps_sync: recent_apps::RecentAppsSync,
     device_refresh_in_flight: bool,
+    cloud_peer: cloud_peer::Selection,
 }
 impl_page_services!(InterconnectView);
 impl InterconnectView {
@@ -41,6 +43,9 @@ impl InterconnectView {
         services.observe_domains(&[Clipboard, Ring, Mirror, Hotspot], cx);
         cx.subscribe(&services.runtime, |this, _, domain, cx| {
             if matches!(domain, Account | Device | Settings) {
+                if *domain == Account || this.snapshot(cx).device_profile.mode != crate::application_api::DeviceMode::MacBook {
+                    this.cloud_peer.reset();
+                }
                 this.sync_recent_apps_if_ready(cx);
                 cx.notify();
             }
@@ -56,6 +61,7 @@ impl InterconnectView {
             actions_collapsed: false,
             recent_apps_sync: Default::default(),
             device_refresh_in_flight: false,
+            cloud_peer: Default::default(),
         }
     }
     pub(crate) fn show_detail(&mut self, id: String, cx: &mut Context<Self>) {
@@ -69,6 +75,7 @@ impl InterconnectView {
                 cx,
             );
         }
+        self.cloud_peer.reset();
         self.detail = Some(id);
         self.recent_apps_expanded = false;
         self.sync_recent_apps_if_ready(cx);
@@ -77,6 +84,7 @@ impl InterconnectView {
         cx.notify();
     }
     pub(crate) fn close_detail(&mut self, cx: &mut Context<Self>) {
+        self.cloud_peer.reset();
         self.detail = None;
         self.recent_apps_sync.leave();
         self.recent_apps_expanded = false;

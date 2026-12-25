@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use super::device_profile::{DeviceMode, TransferPreferences, TransferSettings};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -25,10 +26,10 @@ pub struct AppConfig {
     /// 投屏与应用流转分项开关：控制是否对外宣告投屏能力及允许本机与手机之间的屏幕镜像/应用流转。
     #[serde(default = "default_mirror_relay_enabled")]
     pub mirror_relay_enabled: bool,
-    /// 是否在 `TrustedDeviceInfoFrame` 中向手机上报为平板（`device_type = 2`），
-    /// 关闭时上报为标准电脑（`device_type = 4`）。
     #[serde(default)]
-    pub spoof_as_pad: bool,
+    pub device_mode: DeviceMode,
+    #[serde(default)]
+    pub transfer_settings: TransferSettings,
     /// 跨端剪贴板同步开关（收口至单一 `AppConfig` 持久化）。
     #[serde(default = "default_clipboard_sync_enabled")]
     pub clipboard_sync_enabled: bool,
@@ -84,15 +85,37 @@ fn default_clipboard_sync_enabled() -> bool {
 
 const MAX_DEVICE_NAME_BYTES: usize = 64;
 
+#[derive(Default)]
+struct Migration {
+    save: bool,
+    // 只删除已成功导入的旧文件，单独迁移设备身份绝不能清除未读取的配置。
+    imported: Vec<&'static str>,
+}
+
 impl AppConfig {
-    fn parse_readonly(data_dir: &std::path::Path) -> (Self, bool, bool) {
+    fn parse_readonly(data_dir: &std::path::Path) -> (Self, Migration) {
         let config_path = data_dir.join("config.json");
         if let Ok(data) = std::fs::read_to_string(&config_path) {
-            if let Ok(raw_val) = serde_json::from_str::<serde_json::Value>(&data) {
+            if let Ok(mut raw_val) = serde_json::from_str::<serde_json::Value>(&data) {
+                // 未知身份或损坏的偏好不能导致整个配置被丢弃、重生成设备 ID。
+                if raw_val.get("device_mode").is_some_and(|v| serde_json::from_value::<DeviceMode>(v.clone()).is_err()) {
+                    raw_val["device_mode"] = serde_json::json!(DeviceMode::default());
+                    raw_val["cross_device_flow_enabled"] = false.into();
+                }
+                if raw_val.get("transfer_settings").is_some_and(|v| !v.is_object()) {
+                    let safe = TransferPreferences::defaults(DeviceMode::MacBook);
+                    raw_val["transfer_settings"] = serde_json::json!({"pc":safe, "macbook":safe, "pad":safe});
+                }
                 if let Ok(mut config) = serde_json::from_value::<AppConfig>(raw_val.clone()) {
                     // 调用方指定的私有数据目录为权威目录，避免陈旧配置重定向凭据路径。
                     config.data_dir = data_dir.to_path_buf();
-                    let mut migrated = false;
+                    let mut migration = Migration::default();
+                    if raw_val.get("device_mode").is_none() && raw_val.get("spoof_as_pad").is_some() {
+                        if raw_val["spoof_as_pad"] == true {
+                            config.device_mode = DeviceMode::XiaomiPad;
+                        }
+                        migration.save = true;
+                    }
                     if raw_val.get("clipboard_sync_enabled").is_none() {
                         if let Ok(raw) =
                             std::fs::read_to_string(data_dir.join("clipboard_sync_enabled.txt"))
@@ -100,7 +123,7 @@ impl AppConfig {
                             let t = raw.trim();
                             config.clipboard_sync_enabled =
                                 !(t == "0" || t.eq_ignore_ascii_case("false"));
-                            migrated = true;
+                            migration.imported.push("clipboard_sync_enabled.txt");
                         }
                     }
                     if raw_val.get("mishare_save_dir").is_none() {
@@ -110,11 +133,12 @@ impl AppConfig {
                             let t = raw.trim();
                             if !t.is_empty() {
                                 config.mishare_save_dir = Some(t.to_owned());
-                                migrated = true;
+                                migration.imported.push("mishare_save_dir.txt");
                             }
                         }
                     }
-                    return (config, true, migrated);
+                    migration.save |= !migration.imported.is_empty();
+                    return (config, migration);
                 }
             }
         }
@@ -142,12 +166,13 @@ impl AppConfig {
             cross_device_flow_enabled: true,
             notification_relay_enabled: true,
             mirror_relay_enabled: true,
-            spoof_as_pad: false,
+            device_mode: DeviceMode::default(),
+            transfer_settings: TransferSettings::default(),
             clipboard_sync_enabled,
             mishare_save_dir,
             data_dir: data_dir.to_path_buf(),
         };
-        (config, false, false)
+        (config, Migration { save: true, ..Default::default() })
     }
 
     /// 只读加载配置（不创建目录也不写盘），供只读辅助组件与单元测试使用。
@@ -157,11 +182,10 @@ impl AppConfig {
 
     pub fn load_or_default(data_dir: PathBuf) -> Self {
         protect_directory(&data_dir);
-        let (config, existed_valid, migrated) = Self::parse_readonly(&data_dir);
-        if !existed_valid || migrated {
-            if config.save().is_ok() && migrated {
-                let _ = std::fs::remove_file(data_dir.join("clipboard_sync_enabled.txt"));
-                let _ = std::fs::remove_file(data_dir.join("mishare_save_dir.txt"));
+        let (config, migration) = Self::parse_readonly(&data_dir);
+        if migration.save && config.save().is_ok() {
+            for name in migration.imported {
+                let _ = std::fs::remove_file(data_dir.join(name));
             }
         }
         config
@@ -190,14 +214,12 @@ impl AppConfig {
                 .and_then(|v| v.as_str())
                 .map(str::to_owned)
                 .unwrap_or_else(|| self.device_name.clone()),
-            trusted_device_type: if field("spoof_as_pad")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(self.spoof_as_pad)
-            {
-                2
-            } else {
-                4
-            },
+            trusted_device_type: field("device_mode")
+                .and_then(|value| serde_json::from_value::<DeviceMode>(value.clone()).ok())
+                .or_else(|| field("spoof_as_pad")?.as_bool().map(|pad| {
+                    if pad { DeviceMode::XiaomiPad } else { DeviceMode::XiaomiPc }
+                }))
+                .unwrap_or(self.device_mode).device_type() as i32,
             notification_relay_enabled: field("notification_relay_enabled")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(self.notification_relay_enabled),
@@ -270,7 +292,44 @@ pub(crate) fn resolve_configured_download_dir(custom: Option<String>) -> PathBuf
 
 #[cfg(test)]
 mod tests {
-    use super::AppConfig;
+    use super::{AppConfig, DeviceMode, TransferPreferences};
+
+    #[test]
+    fn migration_preserves_unrelated_settings_and_legacy_files() {
+        let root = std::env::temp_dir().join(format!("fixture-mode-{}", uuid::Uuid::new_v4()));
+        let mut config = AppConfig::load_or_default(root.clone());
+        config.mishare_save_dir = Some("fixture-downloads".into());
+        let path = root.join("config.json");
+        let mut json = serde_json::to_value(&config).unwrap();
+        json.as_object_mut().unwrap().remove("device_mode");
+        json["spoof_as_pad"] = true.into();
+        std::fs::write(&path, json.to_string()).unwrap();
+        let legacy = root.join("mishare_save_dir.txt");
+        std::fs::write(&legacy, "fixture-ignore").unwrap();
+        assert_eq!(AppConfig::load_readonly(&root).device_mode, DeviceMode::XiaomiPad);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), json.to_string());
+        let mut migrated = AppConfig::load_or_default(root.clone());
+        assert_eq!(migrated.device_id, config.device_id);
+        assert_eq!(migrated.current_settings().trusted_device_type, 2);
+        assert_eq!(migrated.mishare_save_dir, config.mishare_save_dir);
+        assert!(legacy.exists());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("spoof_as_pad"));
+        migrated.device_mode = DeviceMode::MacBook;
+        migrated.transfer_settings.set(DeviceMode::XiaomiPc, TransferPreferences::defaults(DeviceMode::XiaomiPc));
+        migrated.save().unwrap();
+        assert_eq!(config.current_settings().trusted_device_type, 14);
+        let loaded = AppConfig::load_readonly(&root);
+        assert!(loaded.transfer_settings.get(DeviceMode::XiaomiPc).permits_p2p());
+        assert!(!loaded.transfer_settings.get(DeviceMode::MacBook).permits_p2p());
+        json["device_mode"] = "macbook".into();
+        json["transfer_settings"]["macbook"] = serde_json::json!({"allow_cross_network": true});
+        std::fs::write(&path, json.to_string()).unwrap();
+        let damaged = AppConfig::load_readonly(&root);
+        assert_eq!(damaged.device_id, config.device_id);
+        assert_eq!(damaged.device_mode, DeviceMode::MacBook);
+        assert!(!damaged.transfer_settings.get(damaged.device_mode).permits_p2p());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn validates_local_device_name_boundaries() {

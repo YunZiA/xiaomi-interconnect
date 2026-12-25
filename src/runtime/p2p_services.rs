@@ -34,7 +34,7 @@ impl SocketBusinessDispatch for GenerationDispatch {
         let guard = self
             .sessions
             .routes
-            .register(&peer.short_id.to_string(), &socket.service_name);
+            .register_inbound_stream(&peer.short_id.to_string(), &socket.service_name);
         self.host.registry.serve_authenticated_stream_for_account(
             ChannelContext {
                 peer,

@@ -24,6 +24,7 @@ use std::{
 /// 仅借用当前 BLE 认证代次的本机资料。凭据是已编码的 TrustedGroupInfoFrame。
 pub struct P2pLocal<'a> {
     pub short_id: &'a str,
+    pub device_type: u32,
     pub name: &'a str,
     pub ip: &'a str,
     pub account_uid: &'a str,
@@ -125,6 +126,10 @@ impl P2pHandoff {
     ) -> anyhow::Result<P2pNegotiation> {
         self.client.stop.check()?;
         let id = frame.logi_conn_id;
+        if local.device_type == 0 {
+            self.pending.remove(&id);
+            anyhow::bail!("蓝牙升级缺少本机认证设备类型");
+        }
         anyhow::ensure!(
             id != 0
                 && self.local_id != 0
@@ -202,7 +207,8 @@ impl P2pHandoff {
                 .and_then(|value| value.server_query.as_ref());
             let mut response = accepted_response();
             response.upgrade = self.client.policy.p2p_query_response(
-                request.request_conn_type == P2P_MEDIUM_TYPE || query.is_some(),
+                (request.request_conn_type == P2P_MEDIUM_TYPE || query.is_some())
+                    && self.client.policy.service_upgrade_allowed(&request.service_name, false),
                 query,
                 local.ip,
                 false,
@@ -214,6 +220,10 @@ impl P2pHandoff {
                 &response,
                 Some(keys),
             )?);
+            // 拒绝过升级或仅接受了普通业务请求时，迟到的 ServerAvailable 不能创建入组任务。
+            if response.upgrade.is_none() {
+                return Ok(result);
+            }
             // 首个请求可尚未分配对端地址，临时回复地址 1 不参与后续匹配。
             self.pending.insert(
                 id,
@@ -235,7 +245,8 @@ impl P2pHandoff {
                 "P2P 对端逻辑地址已改变"
             );
             anyhow::ensure!(
-                self.client.services.accepts(&pending.request.service_name),
+                self.client.services.accepts(&pending.request.service_name)
+                    && self.client.policy.service_upgrade_allowed(&pending.request.service_name, false),
                 "P2P 服务已停用"
             );
             let config = available
@@ -250,7 +261,7 @@ impl P2pHandoff {
                 id,
                 short_id: local.short_id.into(),
                 name: local.name.into(),
-                local_device_type: crate::identity::cert_enrol::XIAOMI_DEVICE_TYPE_PC,
+                local_device_type: local.device_type,
                 uid: local.account_uid.into(),
                 credential: local.credential.to_vec(),
                 keys: pending.keys,
@@ -264,7 +275,7 @@ impl P2pHandoff {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{client, frame, keys, request};
+    use super::super::tests::{client, frame, keys, policy, request};
     use super::*;
     use crate::wire::netbus_frame::{
         disconnect_inner_frame, request_inner_frame, upgrade_inner_frame,
@@ -275,6 +286,7 @@ mod tests {
     fn local() -> P2pLocal<'static> {
         P2pLocal {
             short_id: "AABBCCDD",
+            device_type: 14,
             name: "fixture",
             ip: "192.0.2.2",
             account_uid: "fixture",
@@ -310,8 +322,10 @@ mod tests {
     }
 
     fn begin(handoff: &mut P2pHandoff, remote: u8) {
-        let inner =
-            request_inner_frame(request("fixture.primary", br#"{"fixture":true}"#.to_vec()));
+        handoff.client.policy = std::sync::Arc::new(policy(Default::default()));
+        let mut req = request("fixture.primary", br#"{"fixture":true}"#.to_vec());
+        req.request_conn_type = P2P_MEDIUM_TYPE;
+        let inner = request_inner_frame(req);
         let pending = handoff
             .negotiate(&frame(remote, 0, 77, inner), &keys(), None, local())
             .unwrap();
@@ -321,16 +335,17 @@ mod tests {
 
     #[test]
     fn handoff_is_per_gatt_and_consumed_even_if_the_worker_cannot_start() {
-        let client = client();
-        let mut first = client.handoff(3);
-        let mut other = client.handoff(3);
+        let mut first = client().handoff(3);
+        let mut other = client().handoff(3);
         begin(&mut first, 0);
         assert!(other.negotiate(&offer(), &keys(), None, local()).is_err());
         begin(&mut other, 8);
         let ready = first.negotiate(&offer(), &keys(), None, local()).unwrap();
         let upgrade = ready.upgrade.as_ref().unwrap();
         assert_eq!(upgrade.peer_id, 8);
+        assert_eq!(upgrade.local_device_type, 14);
         assert_eq!(upgrade.request.private_data, br#"{"fixture":true}"#);
+        first.client.stop.request_stop();
         assert!(ready.start().is_err());
         assert!(first.negotiate(&offer(), &keys(), None, local()).is_err());
         assert!(other
@@ -338,6 +353,28 @@ mod tests {
             .unwrap()
             .upgrade
             .is_some());
+    }
+
+    #[test]
+    fn missing_local_identity_invalidates_the_pending_offer() {
+        let mut handoff = client().handoff(3);
+        begin(&mut handoff, 8);
+        let missing = P2pLocal { device_type: 0, ..local() };
+        assert!(handoff.negotiate(&offer(), &keys(), None, missing).is_err());
+        assert!(handoff.negotiate(&offer(), &keys(), None, local()).is_err());
+    }
+
+    #[test]
+    fn declined_or_unrequested_upgrade_cannot_accept_late_offer() {
+        for medium in [128, P2P_MEDIUM_TYPE] {
+            let mut handoff = client().handoff(3);
+            let mut req = request("fixture.primary", Vec::new());
+            req.request_conn_type = medium;
+            let inner = request_inner_frame(req);
+            handoff.negotiate(&frame(8, 0, 77, inner), &keys(), None, local()).unwrap();
+            assert!(handoff.pending.is_empty());
+            assert!(handoff.negotiate(&offer(), &keys(), None, local()).is_err());
+        }
     }
 
     #[test]

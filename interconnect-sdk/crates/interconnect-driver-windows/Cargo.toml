@@ -3,6 +3,8 @@ name = "interconnect-driver-windows"
 description = "小米互联 SDK 的 Windows 硬件驱动"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 interconnect-core = { path = "../interconnect-core" }

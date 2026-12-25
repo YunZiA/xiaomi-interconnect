@@ -76,6 +76,35 @@ impl Drop for IpcTestHarness {
     }
 }
 
+mod diagnostics;
+
+#[tokio::test]
+async fn device_profile_ipc_keeps_network_consent_scoped_and_never_enrols_on_switch() {
+    use crate::application_api::{DeviceMode, MacBookCredentials, TransferPreferences};
+    let harness = IpcTestHarness::start().await;
+    let settings = harness.client.settings();
+    let initial = settings.snapshot().device_profile;
+    assert_eq!(initial.mode, DeviceMode::XiaomiPc);
+    assert_eq!(initial.macbook_credentials, MacBookCredentials::SignedOut);
+    assert!(settings.set_device_mode(DeviceMode::MacBook).await.is_err());
+    assert!(settings.device_join_code().await.is_err());
+    assert!(!settings.is_join_code_current([0; 32]).await.unwrap());
+    assert!(harness.client.device().cloud_peer_options("fixture".into(), None).await.is_err());
+    assert!(!harness.dir.join("identities").exists());
+    let protected = TransferPreferences::defaults(DeviceMode::MacBook);
+    settings.set_transfer_preferences(initial.mode, protected).await.unwrap();
+    settings.set_device_mode(DeviceMode::XiaomiPad).await.unwrap();
+    let pad = settings.snapshot();
+    assert!(pad.spoof_as_pad && pad.device_profile.preferences.permits_p2p());
+    assert!(settings.set_transfer_preferences(initial.mode, initial.preferences).await.is_err());
+    settings.set_spoof_as_pad(false).await.unwrap();
+    let restored = settings.snapshot().device_profile;
+    assert_eq!(restored.mode, initial.mode);
+    assert_eq!(restored.preferences, protected);
+    assert!(restored.confirm_network_switch);
+    assert!(!harness.dir.join("identities").exists());
+}
+
 #[tokio::test]
 async fn full_13_domains_roundtrip_over_real_local_ipc() {
     let harness = IpcTestHarness::start().await;
@@ -649,6 +678,7 @@ async fn qr_login_disconnect_from_ui_window_close_aborts_daemon_poll() {
         &mut writer,
         &WireMessage::Request {
             id: 1,
+            trace: None,
             op: RpcRequest::AccountQrLoginStart {
                 session_id: 99,
                 generation,
@@ -672,6 +702,7 @@ async fn qr_login_disconnect_from_ui_window_close_aborts_daemon_poll() {
         &mut writer,
         &WireMessage::Request {
             id: 2,
+            trace: None,
             op: RpcRequest::AccountQrLoginWait {
                 session_id: 99,
                 generation,

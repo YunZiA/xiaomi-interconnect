@@ -3,6 +3,8 @@ name = "interconnect-core"
 description = "跨平台小米互联协议内核"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = []

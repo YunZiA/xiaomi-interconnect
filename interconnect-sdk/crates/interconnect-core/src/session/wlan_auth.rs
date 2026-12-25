@@ -208,7 +208,7 @@ fn connect_with_bootstrap(
         None => state.initial_private_data(&identity.uid)?,
     };
     let request = encode_wlan_sync_request(
-        device_name, &profile.device_id_short_hex(), &identity.uid, &initial,
+        device_name, &profile.device_id_short_hex(), identity, &initial,
         Some(addr_is_lan(endpoint)), p2p,
     )?;
     let mut session = XiaomiKcpSession::connect(endpoint)?;
@@ -512,7 +512,8 @@ fn accept_authenticated_inner(
                         "已认证 Request 与根线路 SyncInfo 不匹配");
                     let upgrade_reply = registry
                         .and_then(|reg| reg.wlan_profile(&request.service_name))
-                        .filter(|profile| profile.allow_p2p_upgrade)
+                        .filter(|profile| profile.allow_p2p_upgrade
+                            && p2p.service_upgrade_allowed(&request.service_name, peer_on_lan))
                         .and_then(|_| {
                             let query = root_upgrade.as_ref().and_then(|u| u.server_query.as_ref());
                             let needs_p2p = request.request_conn_type == crate::transport::p2p::P2P_MEDIUM_TYPE

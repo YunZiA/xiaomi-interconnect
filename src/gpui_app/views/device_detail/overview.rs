@@ -100,7 +100,7 @@ impl DeviceDetail<'_> {
         let connected = device.connected();
         let wifi = connected && device.has_wlan();
         let bluetooth = connected && device.has_ble();
-        let battery = device.battery.filter(|v| connected && *v <= 100);
+        let battery = device.battery.filter(|v| (connected || device.battery_from_cloud) && *v <= 100);
         let label = if connected { "已连接" } else { "未连接" };
         let mut summary = if wifi || bluetooth {
             format!("已连接 · {}", device.channel_label())
@@ -109,6 +109,13 @@ impl DeviceDetail<'_> {
         };
         if let Some(level) = battery {
             summary.push_str(&format!(" · 电量 {level}%"));
+            if let Some(charging) = device.battery_charging {
+                summary.push_str(if charging { " · 充电中" } else { " · 未充电" });
+            }
+            summary.push_str(if device.battery_from_cloud { " · 云端上报" } else { " · 本地同步" });
+            if let Some(time) = device.battery_updated_ms {
+                summary.push_str(&format!(" · {}", crate::gpui_app::views::micloud::format_timestamp_ms(time as i64)));
+            }
         }
         div()
             .id("dev-detail-status")
@@ -142,6 +149,8 @@ impl DeviceDetail<'_> {
             })
             .when(!wifi && !bluetooth, |row| row.child(label))
             .when_some(battery, |row, level| row.child(self.battery(level).ml_1()))
+            .when(battery.is_some() && device.battery_charging == Some(true), |row| row.child("充电中"))
+            .when(battery.is_some() && device.battery_from_cloud, |row| row.child("云端"))
     }
 
     fn battery(&self, level: u8) -> Div {

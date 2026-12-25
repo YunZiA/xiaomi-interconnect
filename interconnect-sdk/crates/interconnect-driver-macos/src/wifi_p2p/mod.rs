@@ -40,14 +40,30 @@ impl WifiP2pDriver for MacosWifiP2pDriver {
     }
 
     fn join_group(&self, cfg: &P2pJoinConfig, stop: StopToken) -> anyhow::Result<P2pAssociation> {
+        self.join_group_while(cfg, stop, &|| true)
+    }
+
+    fn join_group_while(
+        &self, cfg: &P2pJoinConfig, stop: StopToken, active: &dyn Fn() -> bool,
+    ) -> anyhow::Result<P2pAssociation> {
+        anyhow::ensure!(active(), "入组许可已撤销");
         self.diagnostics
-            .join_recorded(cfg, stop, |cfg, stop| native::join(cfg, stop))
+            .join_recorded(cfg, stop, |cfg, stop| native::join(cfg, stop, active))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revoked_join_never_touches_the_network_or_records_an_attempt() {
+        let driver = MacosWifiP2pDriver::default();
+        assert!(driver.join_group_while(
+            &P2pJoinConfig::default(), StopToken::default(), &|| false,
+        ).is_err());
+        assert_eq!(driver.join_stats(), (0, 0));
+    }
 
     #[test]
     fn physical_interface_lease_is_exclusive_and_released() {

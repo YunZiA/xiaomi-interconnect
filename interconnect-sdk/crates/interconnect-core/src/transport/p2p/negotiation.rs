@@ -32,6 +32,7 @@ impl P2pPreference {
 /// 实例持有的 P2P 能力及协商策略，不访问应用环境或原生平台 API。
 pub struct P2pPolicy {
     driver: Arc<dyn WifiP2pDriver>,
+    host: Option<Arc<dyn crate::host_api::HostAdapter>>,
     preference: P2pPreference,
     observed_lan: Mutex<Option<Instant>>,
     created: Instant,
@@ -48,11 +49,26 @@ impl P2pPolicy {
     pub fn new(driver: Arc<dyn WifiP2pDriver>, preference: P2pPreference) -> Self {
         Self {
             driver,
+            host: None,
             preference,
             observed_lan: Mutex::new(None),
             created: Instant::now(),
             last_advertised: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn with_host(mut self, host: Arc<dyn crate::host_api::HostAdapter>) -> Self {
+        self.host = Some(host);
+        self
+    }
+
+    /// 只检查当前宿主业务策略，平台能力仍由介质协商判定。
+    pub fn service_upgrade_allowed(&self, service: &str, peer_on_lan: bool) -> bool {
+        self.host.as_ref().is_none_or(|host| host.allow_p2p_upgrade(service, peer_on_lan))
+    }
+
+    pub(super) fn authorize_join(&self, service: &str, active: &dyn Fn() -> bool) -> bool {
+        self.host.as_ref().is_none_or(|host| host.authorize_p2p_join(service, active))
     }
 
     pub fn p2p_preference(&self) -> P2pPreference {

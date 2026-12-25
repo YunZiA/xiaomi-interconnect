@@ -21,6 +21,12 @@ pub struct CloudFindDeviceView {
     pub online: bool,
     pub battery_level: Option<i32>,
     pub battery_charging: bool,
+    /// 设备上报电量的时间戳（毫秒），缺失时不采用位置更新时间替代。
+    #[serde(default)]
+    pub battery_update_time: Option<i64>,
+    /// 旧缓存不记录充电字段是否缺失，无法确认时界面不应显示“未充电”。
+    #[serde(default)]
+    pub charging_known: bool,
     pub address: String,
     pub area: String,
     pub latitude: Option<f64>,
@@ -32,6 +38,22 @@ pub struct CloudFindDeviceView {
     pub can_locate: bool,
     pub can_lost_mode: bool,
     pub default_component_id: i32,
+    /// 仅用于本次状态查询。缓存不允许为新的响铃请求提供执行回执。
+    #[serde(skip)]
+    pub ring_receipts: Vec<FindRingReceipt>,
+    /// 其他组件在线不能证明响铃组件在线。状态查询后重新选择，不复用缓存。
+    #[serde(skip)]
+    pub ring_component_online: bool,
+    #[serde(default)]
+    pub stop_ring_component_id: Option<i32>,
+}
+
+/// 保留可与本次云命令精确关联的状态。布尔值仅在明确有剩余时长或收到明确停止状态时有效。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FindRingReceipt {
+    pub message_id: String,
+    pub component_id: i32,
+    pub ringing: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

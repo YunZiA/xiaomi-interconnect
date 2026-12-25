@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::netbus::peer::{canonical_peer_key, PeerIdentity, ShortDeviceId};
-use super::channel_mailbox::{ChannelMailbox, Mailbox};
+use super::channel_mailbox::{ChannelMailbox, Mailbox, RouteKey, RouteSlot};
 use crate::delivery::{ClaimedDelivery, DeliveryReceipt, PendingDelivery};
 use crate::domain::channel::{ChannelSnapshot, ChannelState, CloseReason};
 use std::time::Duration;
@@ -74,7 +74,6 @@ impl RoutePolicy {
     }
 }
 
-type RouteKey = (String, String);
 pub use super::channel_mailbox::ChannelLeaseId;
 
 pub use crate::domain::failure::ChannelSendError;
@@ -214,7 +213,16 @@ impl PluginRoutes {
     }
 
     pub fn register(&self, peer: &str, service: &str) -> PluginRouteGuard {
-        let key = (canonical_peer_key(peer), self.policy.key(service));
+        self.register_in(peer, service, RouteSlot::Send)
+    }
+
+    /// 入站数据流不能承接 RPC 邮箱消息，也不能替换同一服务正在协商的出站流。
+    pub fn register_inbound_stream(&self, peer: &str, service: &str) -> PluginRouteGuard {
+        self.register_in(peer, service, RouteSlot::InboundStream)
+    }
+
+    fn register_in(&self, peer: &str, service: &str, slot: RouteSlot) -> PluginRouteGuard {
+        let key = (canonical_peer_key(peer), self.policy.key(service), slot);
         let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         let mailbox = Arc::new(ChannelMailbox::default());
         if let Some(previous) = self
@@ -234,18 +242,20 @@ impl PluginRoutes {
         }
     }
 
-    pub fn active(&self) -> Vec<RouteKey> {
+    pub fn active(&self) -> Vec<(String, String)> {
         self.routes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .keys()
-            .cloned()
+            .map(|(peer, service, _)| (peer.clone(), service.clone()))
+            .collect::<HashSet<_>>()
+            .into_iter()
             .collect()
     }
 
     /// 查询当前通道的受限发送句柄；应用在锁外读取业务队列。
     pub fn sender_for(&self, peer: &str, service: &str) -> Option<ChannelSender> {
-        let key = (canonical_peer_key(peer), self.policy.key(service));
+        let key = (canonical_peer_key(peer), self.policy.key(service), RouteSlot::Send);
         let routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         if !self.is_active() {
             return None;
@@ -270,7 +280,9 @@ impl PluginRoutes {
         let routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         let matching: Vec<_> = routes
             .iter()
-            .filter(|((_, name), mailbox)| *name == key && !mailbox.snapshot().state.is_terminal())
+            .filter(|((_, name, slot), mailbox)| {
+                *slot == RouteSlot::Send && *name == key && !mailbox.snapshot().state.is_terminal()
+            })
             .map(|(_, mailbox)| mailbox)
             .collect();
         if !self.is_active() || matching.is_empty() {
@@ -391,7 +403,7 @@ impl SessionHandle {
             .routes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|(_, name), mailbox| {
+            .retain(|(_, name, _), mailbox| {
                 if name != &key { return true; }
                 mailbox.close(CloseReason::ServiceDisabled);
                 false
@@ -587,7 +599,7 @@ impl SessionHandle {
         if !self.is_active() {
             return Err(ChannelSendError::Closed(bytes));
         }
-        let key = (peer.to_string(), self.routes.policy.key(service));
+        let key = (peer.to_string(), self.routes.policy.key(service), RouteSlot::Send);
         let mut routes = self.routes.routes.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(mailbox) = routes.get(&key) {
             let receipt = mailbox.push(self.routes.policy.limits, bytes)?;
@@ -641,7 +653,7 @@ impl SessionHandle {
     ) -> anyhow::Result<ChannelSender> {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         anyhow::ensure!(self.is_active(), RouteRequestError::Inactive);
-        let key = (peer.to_string(), self.routes.policy.key(service));
+        let key = (peer.to_string(), self.routes.policy.key(service), RouteSlot::Send);
         anyhow::ensure!(
             self.routes.policy.auto_open.contains(&key.1),
             RouteRequestError::ServiceUnavailable
@@ -863,7 +875,7 @@ impl Drop for SessionRegistration {
                     .routes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .retain(|(key, _), mailbox| {
+                    .retain(|(key, _, _), mailbox| {
                         if key != &peer { return true; }
                         mailbox.close(CloseReason::PeerClosed);
                         false
@@ -946,6 +958,29 @@ impl Drop for PluginRouteGuard {
 mod tests {
     use super::*;
     use crate::sdk::{DeliveryFailure, DeliveryState};
+
+    #[test]
+    fn inbound_stream_never_replaces_an_outbound_lease_or_receives_queued_rpc() {
+        let sessions = SessionHandle::new(Arc::new(RoutePolicy::default()));
+        let routes = &sessions.routes;
+        let inbound = routes.register_inbound_stream("FIXTURE_PEER", "fixture-stream");
+        assert!(routes.sender_for("FIXTURE_PEER", "fixture-stream").is_none());
+        assert!(routes.broadcast_payload("fixture-stream", vec![1]).is_err());
+        let outbound = routes.register("FIXTURE_PEER", "fixture-stream");
+        assert!(inbound.sender().is_open() && outbound.sender().is_open());
+        assert_eq!(routes.active().len(), 1);
+        let next = routes.register_inbound_stream("FIXTURE_PEER", "fixture-stream");
+        assert!(!inbound.sender().is_open());
+        drop(inbound);
+        assert!(next.sender().is_open() && outbound.sender().is_open());
+        drop(outbound);
+        assert!(next.sender().is_open());
+        let another = routes.register("FIXTURE_PEER", "fixture-stream");
+        sessions.close_service("fixture-stream");
+        assert!(!next.sender().is_open() && !another.sender().is_open());
+        drop(next);
+        assert!(routes.active().is_empty());
+    }
 
     #[test]
     fn request_receipts_survive_replacement_and_distinguish_worker_outcome() {
@@ -1107,7 +1142,7 @@ mod tests {
             base_data: vec![],
             extend_data: vec![5],
         };
-        let mut initializing = handle.register_initializing_wlan(&peer).unwrap();
+        let initializing = handle.register_initializing_wlan(&peer).unwrap();
         // 认证身份可以查询，但在没有已就绪根线路时不能接受新的业务开通任务。
         assert_eq!(handle.peer_identity(peer.short_id), Some(peer.clone()));
         assert!(handle.send_or_open(peer.short_id, "fixture-service", vec![1]).is_err());

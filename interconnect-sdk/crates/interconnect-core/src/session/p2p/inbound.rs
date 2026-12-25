@@ -98,6 +98,7 @@ pub(super) struct Upgrade {
 
 /// 由已认证 WLAN 子路由移交的 P2P 升级参数；在引擎追踪的工作线程上同步执行。
 pub(crate) struct WlanP2pUpgradeRun {
+    pub peer_on_lan: bool,
     pub client: P2pClient,
     pub config: WifiP2pConfig,
     pub local_id: u8,
@@ -118,7 +119,7 @@ pub(crate) fn run_wlan_upgrade(run: WlanP2pUpgradeRun) -> anyhow::Result<()> {
     run.client.stop.check()?;
     let endpoint = server_endpoint(&run.config)?;
     anyhow::ensure!(
-        run.client.policy.p2p_upgrade_allowed_for_service(true, false),
+        run.client.policy.p2p_upgrade_allowed_for_service(true, run.peer_on_lan),
         "Wi-Fi Direct 升级不可用"
     );
     Upgrade {
@@ -129,18 +130,14 @@ pub(crate) fn run_wlan_upgrade(run: WlanP2pUpgradeRun) -> anyhow::Result<()> {
         id: run.id,
         short_id: run.short_id,
         name: run.name,
-        local_device_type: if run.local_device_type == 0 {
-            crate::identity::cert_enrol::XIAOMI_DEVICE_TYPE_PC
-        } else {
-            run.local_device_type
-        },
+        local_device_type: run.local_device_type,
         uid: run.uid,
         credential: run.credential,
         keys: run.keys,
         peer: Some(run.peer),
         request: run.request,
     }
-    .run(endpoint)
+    .run(endpoint, run.peer_on_lan)
 }
 
 impl Upgrade {
@@ -155,7 +152,7 @@ impl Upgrade {
         std::thread::Builder::new()
             .name(format!("xiaomi-p2p-upg-{id}"))
             .spawn(move || {
-                if let Err(error) = self.run(endpoint) {
+                if let Err(error) = self.run(endpoint, false) {
                     tracing::warn!(id, %error, "Wi-Fi Direct 升级会话终止");
                 }
             })
@@ -163,11 +160,13 @@ impl Upgrade {
         Ok(())
     }
 
-    fn run(self, endpoint: SocketAddr) -> anyhow::Result<()> {
+    fn run(self, endpoint: SocketAddr, peer_on_lan: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(self.local_device_type != 0, "直连缺少本机认证设备类型");
         let policy = &self.client.policy;
         let stop = &self.client.stop;
-        let association =
-            p2p::connect_to_phone_p2p_group(policy.driver(), &self.config, stop.clone())?;
+        let association = policy.join_for_service(
+            &self.request.service_name, peer_on_lan, &self.config, stop, || Ok(()),
+        )?;
         let mut session =
             p2p::connect_control_session(endpoint, 20, Duration::from_millis(250), || {
                 stop.check()
@@ -181,7 +180,7 @@ impl Upgrade {
         session.send_message(&p2p::encode_physical_sync(&p2p::P2pPhysicalInfo {
             device_id: &self.short_id,
             device_name: &self.name,
-            device_type: if self.local_device_type == 0 { 4 } else { self.local_device_type },
+            device_type: self.local_device_type,
             account_hash: &hash,
             wifi_capabilities: capabilities,
             timestamp_ms: unix_ms(),

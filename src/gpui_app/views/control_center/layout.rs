@@ -48,6 +48,7 @@ impl ControlCenterModal {
             ControlTab::Interconnect => self
                 .render_control_tab_interconnect(palette, cx)
                 .into_any_element(),
+            ControlTab::Diagnostics if self.logs.open => self.render_logs(palette, cx).into_any_element(),
             ControlTab::Diagnostics => self
                 .render_control_tab_diagnostics(palette, cx)
                 .into_any_element(),
@@ -64,14 +65,14 @@ impl ControlCenterModal {
             .items_center()
             .gap_3()
             .child(
-                heading(self.control_tab.title(), palette)
+                heading(if self.logs.open { "运行日志" } else { self.control_tab.title() }, palette)
                     // 只给标题留出分组标签和卡片的内边距，关闭按钮仍与卡片右缘对齐。
                     .ml_4()
                     .flex_1()
                     .debug_selector(|| "settings-title".into()),
             )
             .when(self.control_tab == ControlTab::Diagnostics, |row| {
-                row.child(self.copy_all_button(palette, cx))
+                row.child(self.logs_header(palette, cx))
             })
             .child(
                 ui_icon_button(

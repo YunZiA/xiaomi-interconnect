@@ -20,16 +20,31 @@ const TLV_TAG_STREAM_RCV_BEGIN: i16 = 4;
 const TLV_TAG_STREAM_RCV_END: i16 = 5;
 const TLV_TAG_STREAMLET: i16 = 0x0100;
 
-/// `TlvExpressFrame::TlvHandshake`（`tag = 1`，`0x10bcec`）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 握手（标签 1）。独立兼容端与 WLAN 协商共用编码，标签 3、4 依通道解释。
+#[derive(Clone, PartialEq, Eq)]
 pub struct TlvHandshake {
     pub version: i32,
     pub protocol_version: i32,
     pub enc_mode: i32,
-    pub channel_id: i32,
-    pub service_name: Vec<u8>,
-    pub flag5: i8,
-    pub flag6: i8,
+    /// WLAN 发送端只接受对端本次提供的非特权 TCP 端口。
+    pub port_or_channel: i32,
+    /// 兼容入口的服务名，或经认证通道交付的一次性数据密钥。
+    pub service_or_key: Vec<u8>,
+    pub connection_count: i8,
+    pub use_primary: i8,
+}
+
+impl std::fmt::Debug for TlvHandshake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 同一字段在协商数据通道时承载会话材料，不能在错误和跟踪中输出。
+        f.debug_struct("TlvHandshake")
+            .field("version", &self.version)
+            .field("protocol_version", &self.protocol_version)
+            .field("enc_mode", &self.enc_mode)
+            .field("connection_count", &self.connection_count)
+            .field("use_primary", &self.use_primary)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for TlvHandshake {
@@ -38,10 +53,10 @@ impl Default for TlvHandshake {
             version: 0,
             protocol_version: 1,
             enc_mode: 0,
-            channel_id: 0,
-            service_name: b"com.miui.mishare.connectivity.ExpressChannel".to_vec(),
-            flag5: 1,
-            flag6: 0,
+            port_or_channel: 0,
+            service_or_key: b"com.miui.mishare.connectivity.ExpressChannel".to_vec(),
+            connection_count: 1,
+            use_primary: 0,
         }
     }
 }
@@ -62,7 +77,8 @@ pub struct TlvStreamSnd {
     pub content_length: i64,
     pub header: Vec<u8>,
     pub filename: String,
-    pub sha256: String,
+    /// 小米互传 5.5.1 的 WLAN 流携带清单中的文件 ID，旧独立 TCP 入口携带 SHA-256。
+    pub file_tag: String,
 }
 
 /// `TlvExpressFrame::TlvStreamRcvBegin`（`tag = 4`，`0x10b504`）。
@@ -87,6 +103,7 @@ pub struct TlvStreamlet {
     pub data: Vec<u8>,
     pub stream_id: i32,
     pub offset: i64,
+    /// 独立 TCP 入口的结束标记。WLAN 数据流改为本分片正文长度，0 表示结束。
     pub state: i32,
 }
 
@@ -208,6 +225,16 @@ fn parse_i8_payload(slice: &[u8]) -> Result<i8> {
 }
 
 impl TlvExpressFrame {
+    /// WLAN 协商只接受完整且无歧义的控制帧。旧入口的宽松解析会补缺省值，
+    /// 不能把缺失的许可字段、重复字段或尾随内容当作一次有效授权。
+    pub(crate) fn decode_control(bytes: &[u8]) -> Result<Self> {
+        let frame = Self::decode(bytes)?;
+        if frame.encode() != bytes {
+            bail!("互传控制帧的字段或长度不规范");
+        }
+        Ok(frame)
+    }
+
     /// 序列化为与 `libmiexpress-jni.so` 一致的 `TlvExpressFrame` 线格式字节。
     pub fn encode(&self) -> Vec<u8> {
         let mut branch_children = Vec::new();
@@ -216,10 +243,10 @@ impl TlvExpressFrame {
                 write_tlv_i32(&mut branch_children, 0, h.version);
                 write_tlv_i32(&mut branch_children, 1, h.protocol_version);
                 write_tlv_i32(&mut branch_children, 2, h.enc_mode);
-                write_tlv_i32(&mut branch_children, 3, h.channel_id);
-                write_tlv_bytes(&mut branch_children, 4, &h.service_name);
-                write_tlv_i8(&mut branch_children, 5, h.flag5);
-                write_tlv_i8(&mut branch_children, 6, h.flag6);
+                write_tlv_i32(&mut branch_children, 3, h.port_or_channel);
+                write_tlv_bytes(&mut branch_children, 4, &h.service_or_key);
+                write_tlv_i8(&mut branch_children, 5, h.connection_count);
+                write_tlv_i8(&mut branch_children, 6, h.use_primary);
                 TLV_TAG_HANDSHAKE
             }
             Self::Bytes(b) => {
@@ -234,7 +261,7 @@ impl TlvExpressFrame {
                 write_tlv_i64(&mut branch_children, 2, s.content_length);
                 write_tlv_bytes(&mut branch_children, 3, &s.header);
                 write_tlv_bytes(&mut branch_children, 4, s.filename.as_bytes());
-                write_tlv_bytes(&mut branch_children, 5, s.sha256.as_bytes());
+                write_tlv_bytes(&mut branch_children, 5, s.file_tag.as_bytes());
                 TLV_TAG_STREAM_SND
             }
             Self::StreamRcvBegin(r) => {
@@ -300,10 +327,10 @@ impl TlvExpressFrame {
                         0 => h.version = parse_i32_payload(val)?,
                         1 => h.protocol_version = parse_i32_payload(val)?,
                         2 => h.enc_mode = parse_i32_payload(val)?,
-                        3 => h.channel_id = parse_i32_payload(val)?,
-                        4 => h.service_name = val.to_vec(),
-                        5 => h.flag5 = parse_i8_payload(val)?,
-                        6 => h.flag6 = parse_i8_payload(val)?,
+                        3 => h.port_or_channel = parse_i32_payload(val)?,
+                        4 => h.service_or_key = val.to_vec(),
+                        5 => h.connection_count = parse_i8_payload(val)?,
+                        6 => h.use_primary = parse_i8_payload(val)?,
                         _ => {}
                     }
                 }
@@ -333,7 +360,7 @@ impl TlvExpressFrame {
                     content_length: -1,
                     header: Vec::new(),
                     filename: String::new(),
-                    sha256: String::new(),
+                    file_tag: String::new(),
                 };
                 while sub.remaining() > 0 {
                     let (_t, tag, val) = sub.read_header()?;
@@ -343,7 +370,7 @@ impl TlvExpressFrame {
                         2 => s.content_length = parse_i64_payload(val)?,
                         3 => s.header = val.to_vec(),
                         4 => s.filename = String::from_utf8_lossy(val).into_owned(),
-                        5 => s.sha256 = String::from_utf8_lossy(val).into_owned(),
+                        5 => s.file_tag = String::from_utf8_lossy(val).into_owned(),
                         _ => {}
                     }
                 }

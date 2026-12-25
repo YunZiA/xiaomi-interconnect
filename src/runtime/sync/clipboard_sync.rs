@@ -2,6 +2,7 @@
 
 
 use crate::runtime::Runtime;
+use crate::host::logging::{Operation, Reason, Stage, Timer, Trace};
 use crate::services::clipboard::publication::ClipboardFilePublication;
 use crate::services::clipboard::topic_payload::TopicMessage;
 use super::inferred_clipboard_file_mime;
@@ -41,9 +42,14 @@ impl Runtime {
             self.set_last_error("Clipboard text is not a valid Xiaomi universalClipboard payload");
             return Err(-1);
         }
-        let result = self.clipboard.outbound.text(text, |revision| self.clipboard_publication_allowed(revision));
-        let primary_ok = self.finish_clipboard_publication(result);
-        let ble_dispatched = self.dispatch_ble_only_clipboard_text(text);
+        let (primary_ok, ble_dispatched) = Trace::background(Operation::Clipboard).run(|| {
+            let timer = Timer::start(Stage::Publish);
+            let result = self.clipboard.outbound.text(text, |revision| self.clipboard_publication_allowed(revision));
+            let primary = self.finish_clipboard_publication(result);
+            let ble = self.dispatch_ble_only_clipboard_text(text);
+            timer.finish((!primary && !ble).then_some(Reason::Unavailable));
+            (primary, ble)
+        });
         if primary_ok || ble_dispatched {
             *self.last_error.lock().unwrap() = None;
             self.changes.notify(crate::application_events::Domain::Device);
@@ -116,11 +122,11 @@ impl Runtime {
             mime_code = crate::services::clipboard::topic_payload::MimeCode::OctetStream;
         }
         let mime_type = mime_code.to_mime_str();
-        let result = self.clipboard.outbound.files(vec![ClipboardFilePublication {
+        let accepted = self.publish_clipboard_files(vec![ClipboardFilePublication {
             path: canonical.clone(), file_name: file_name.to_string(), mime_type: mime_type.to_string(),
-        }], Some((file_name, mime_code)), |revision| self.clipboard_publication_allowed(revision));
+        }], Some((file_name, mime_code)));
 
-        if self.finish_clipboard_publication(result) {
+        if accepted {
             *self.last_error.lock().unwrap() = None;
             self.changes.notify(crate::application_events::Domain::Device);
             return Ok(());
@@ -204,9 +210,7 @@ impl Runtime {
             });
         }
 
-        let result = self.clipboard.outbound.files(items, None, |revision| self.clipboard_publication_allowed(revision));
-
-        if self.finish_clipboard_publication(result) {
+        if self.publish_clipboard_files(items, None) {
             *self.last_error.lock().unwrap() = None;
             self.changes.notify(crate::application_events::Domain::Device);
             return Ok(());
@@ -214,6 +218,17 @@ impl Runtime {
 
         self.set_last_error("Xiaomi realtime service is unavailable");
         Err(-2)
+    }
+
+    /// 发布成功只表示至少有一个传输入口接收任务。
+    fn publish_clipboard_files(&self, items: Vec<ClipboardFilePublication>, single: Option<(&str, crate::services::clipboard::topic_payload::MimeCode)>) -> bool {
+        Trace::background(Operation::Clipboard).run(|| {
+            let timer = Timer::start(Stage::Publish);
+            let result = self.clipboard.outbound.files(items, single, |revision| self.clipboard_publication_allowed(revision));
+            let accepted = self.finish_clipboard_publication(result);
+            timer.finish((!accepted).then_some(Reason::Unavailable));
+            accepted
+        })
     }
 
 }

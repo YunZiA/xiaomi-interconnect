@@ -20,6 +20,10 @@ pub(super) fn register_ble_extensions(
 ) -> anyhow::Result<()> {
     engine.register_ble_driver_factory(Arc::new(PlatformBleDriverFactory))?;
     engine.register_ble_peripheral_factory(Arc::new(move || {
+        // 旧 GATT 扩展只公布电脑兼容的 Express 监听端口；Mac 保留 SDK 的认证 GATT 服务。
+        if host.snapshot().local_device.device_type == crate::host::device_profile::DeviceMode::MacBook.device_type() {
+            return Vec::new();
+        }
         let wifi = wifi.clone();
         let host = host.clone();
         crate::services::file_transfer::ble_peripheral::peripheral_services(

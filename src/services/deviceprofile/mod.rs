@@ -34,6 +34,8 @@ pub struct RemoteDeviceInfo {
     pub battery: Option<u8>,
     pub charging_state: Option<u8>,
     pub update_time: Option<u64>,
+    /// 云端只是上次上报的状态，不能据此推断本地在线或已连接。
+    pub from_cloud: bool,
 }
 
 impl RemoteDeviceInfo {
@@ -148,6 +150,7 @@ pub type BatteryProvider = Arc<dyn Fn() -> Option<(u8, u8)> + Send + Sync>;
 #[derive(Default)]
 struct DeviceProfileState {
     remote: HashMap<String, RemoteDeviceInfo>,
+    cloud: HashMap<String, RemoteDeviceInfo>,
     initial_sync_done: bool,
 }
 
@@ -182,11 +185,12 @@ impl DeviceProfileService {
 
     /// 查询指定对端的缓存设备信息（对应 `DeviceProfileManager.getRemoteDeviceInfo(devId)`）。
     pub fn remote_device_info(&self, device_id: &str) -> Option<RemoteDeviceInfo> {
-        self.state().remote.get(device_id).cloned()
+        self.remote_devices().into_iter().find(|info| info.dev_id.eq_ignore_ascii_case(device_id))
     }
 
     pub fn remote_devices(&self) -> Vec<RemoteDeviceInfo> {
-        self.state().remote.values().cloned().collect()
+        let state = self.state();
+        merge::combine(&state.remote, &state.cloud, unix_millis())
     }
 
     pub fn initial_sync_done(&self) -> bool {
@@ -231,12 +235,12 @@ impl DeviceProfileService {
                 }
                 let mut state = self.state();
                 let entry = state.remote
-                    .entry(device_id.to_owned())
+                    .entry(device_id.to_ascii_uppercase())
                     .or_insert_with(|| RemoteDeviceInfo {
                         dev_id: device_id.to_owned(),
                         ..Default::default()
                     });
-                if battery.is_some() {
+                if battery.is_some_and(|level| level <= 100) {
                     entry.battery = battery;
                     entry.charging_state = charging_state;
                     entry.update_time = Some(unix_millis());
@@ -247,6 +251,9 @@ impl DeviceProfileService {
         }
     }
 }
+
+mod merge;
+pub(crate) mod cloud;
 
 fn unix_millis() -> u64 {
     std::time::SystemTime::now()
