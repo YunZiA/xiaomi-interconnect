@@ -12,11 +12,23 @@ use super::{
 use crate::continuity::netbus::peer::canonical_peer_key;
 use crate::continuity::session::route_orchestration::RouteOpenAction;
 use crate::continuity::session::shared_routes::{
-    SHARED_SAME_ACCOUNT_TRUST_LEVEL, SHARED_TRUST_SHARED_LEVEL,
+    SHARED_SAME_ACCOUNT_TRUST_LEVEL, SHARED_TRUST_SAME_GROUP_LEVEL, SHARED_TRUST_SHARED_LEVEL,
 };
 
+/// 手机端通道校验发现服务未注册时返回的状态码（`channel invalid service`）。
+pub(crate) const STATUS_CHANNEL_INVALID_SERVICE: u32 = 52017;
 /// 手机端通道校验发现 `trust_level` 不匹配时返回的状态码。
 pub(crate) const STATUS_CHANNEL_MISMATCH_TRUST_LEVEL: u32 = 52019;
+/// 手机端通道校验发现不支持该通道类型时返回的状态码（`channel not support`）。
+pub(crate) const STATUS_CHANNEL_NOT_SUPPORTED: u32 = 52020;
+
+/// 判断对端断开/拒绝状态码是否属于确定性不支持错误（继续冷启动重试无意义）。
+pub(crate) const fn is_permanent_unsupported_wire_status(status: Option<u32>) -> bool {
+    matches!(
+        status,
+        Some(STATUS_CHANNEL_INVALID_SERVICE | STATUS_CHANNEL_NOT_SUPPORTED)
+    )
+}
 
 use std::sync::Arc;
 
@@ -65,8 +77,8 @@ pub(crate) struct RemoteFileRouteOrchestrator {
     pending: Vec<ScheduledRouteAction>,
     control_retries_left: u8,
     data_retries_left: u8,
-    control_trust_fallback_used: bool,
-    data_trust_fallback_used: bool,
+    control_trust_step: u8,
+    data_trust_step: u8,
     data_requested: bool,
     last_reported_error: Option<String>,
 }
@@ -101,8 +113,8 @@ impl RemoteFileRouteOrchestrator {
         self.pending.clear();
         self.control_retries_left = 2;
         self.data_retries_left = 1;
-        self.control_trust_fallback_used = false;
-        self.data_trust_fallback_used = false;
+        self.control_trust_step = 0;
+        self.data_trust_step = 0;
         self.data_requested = false;
         self.last_reported_error = None;
         self.pending.push(ScheduledRouteAction {
@@ -160,27 +172,35 @@ impl RemoteFileRouteOrchestrator {
             self.pending.retain(|action| !is_distributed_file_data_service(&action.action.service_name));
         }
 
-        // 52019 表示对端期待 TRUST_SHARED (0x28)，立即切换一次信任级别重试。
-        if status == Some(STATUS_CHANNEL_MISMATCH_TRUST_LEVEL)
-            && trust_level == SHARED_SAME_ACCOUNT_TRUST_LEVEL
-        {
-            let fallback_flag = if is_control {
-                &mut self.control_trust_fallback_used
+        // 52019 表示对端期待更高信任级别，按 0x10 -> 0x28 -> 0x30 有界阶梯切换，不消耗冷启动重试次数。
+        if status == Some(STATUS_CHANNEL_MISMATCH_TRUST_LEVEL) {
+            let trust_step = if is_control {
+                &mut self.control_trust_step
             } else {
-                &mut self.data_trust_fallback_used
+                &mut self.data_trust_step
             };
-            if !*fallback_flag {
-                *fallback_flag = true;
+            let next_trust = if trust_level == SHARED_SAME_ACCOUNT_TRUST_LEVEL && *trust_step < 1 {
+                *trust_step = 1;
+                Some(SHARED_TRUST_SHARED_LEVEL)
+            } else if trust_level == SHARED_TRUST_SHARED_LEVEL && *trust_step < 2 {
+                *trust_step = 2;
+                Some(SHARED_TRUST_SAME_GROUP_LEVEL)
+            } else {
+                None
+            };
+            if let Some(next_trust) = next_trust {
                 let service = if is_control {
                     DISTRIBUTED_FILE_FULL_SERVICE_NAME
                 } else {
                     DISTRIBUTED_FILE_DATA_SERVICE_NAME
                 };
-                let action = open_action(service, device_id.clone(), SHARED_TRUST_SHARED_LEVEL);
+                let action = open_action(service, device_id.clone(), next_trust);
                 tracing::info!(
                     %device_id,
                     svc = %service_name,
-                    "手机返回 status=52019 (trust_level mismatch)，自动切换 TRUST_SHARED (0x28) 重试"
+                    status = STATUS_CHANNEL_MISMATCH_TRUST_LEVEL,
+                    next_trust,
+                    "手机返回 status=52019 (trust_level mismatch)，自动阶梯切换信任级别重试"
                 );
                 self.pending.push(ScheduledRouteAction {
                     due_at: now,
@@ -188,6 +208,26 @@ impl RemoteFileRouteOrchestrator {
                 });
                 return;
             }
+        }
+
+        if is_permanent_unsupported_wire_status(status) {
+            let code = status.unwrap_or_default();
+            let detail = match reason.trim() {
+                "" => format!("手机端不支持或未开启 {service_name} 通道 (status={code})"),
+                msg => format!("手机端不支持或未开启 {service_name} 通道 (status={code}, {msg})"),
+            };
+            tracing::warn!(
+                %device_id,
+                svc = %service_name,
+                status = code,
+                %reason,
+                "手机端明确不支持远程文件通道，跳过冷启动重试"
+            );
+            self.last_reported_error = Some(detail.clone());
+            if let Some(service) = &self.service {
+                service.record_channel_failure(&device_id, detail, true);
+            }
+            return;
         }
 
         if is_control && self.control_retries_left > 0 {
@@ -232,10 +272,20 @@ impl RemoteFileRouteOrchestrator {
             (None, "") => format!("{service_name} 通道建立失败"),
             (None, msg) => format!("{service_name} 通道建立失败 ({msg})"),
         };
-        tracing::warn!(%device_id, svc = %service_name, ?status, %reason, "远程文件通道重试耗尽");
+        if let Some(code) = status {
+            tracing::warn!(
+                %device_id,
+                svc = %service_name,
+                status = code,
+                %reason,
+                "远程文件通道重试耗尽"
+            );
+        } else {
+            tracing::warn!(%device_id, svc = %service_name, %reason, "远程文件通道重试耗尽");
+        }
         self.last_reported_error = Some(detail.clone());
         if let Some(service) = &self.service {
-            service.record_channel_error(&device_id, detail.clone());
+            service.record_channel_failure(&device_id, detail, false);
         }
     }
 
@@ -526,5 +576,79 @@ mod tests {
         assert!(last_error(&first).is_some_and(|error| error.contains("terminal")));
         assert!(last_error(&second).is_some_and(|error| error.contains("different instance")));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unsupported_status_52017_and_52020_fail_immediately_without_cold_start_retries() {
+        for status in [STATUS_CHANNEL_INVALID_SERVICE, STATUS_CHANNEL_NOT_SUPPORTED] {
+            let root = std::env::temp_dir()
+                .join(format!("route-unsupported-{status}-{}", uuid::Uuid::new_v4()));
+            let service = Arc::new(RemoteFileService::new("fixture-local", &root));
+            let mut orch = RemoteFileRouteOrchestrator::with_service(service.clone());
+            let now = Instant::now();
+            orch.request_connect_at("AABBCCDD", now);
+            let _ = orch.take_due_actions(now);
+            orch.on_route_failed_at(
+                DISTRIBUTED_FILE_FULL_SERVICE_NAME,
+                "AABBCCDD",
+                SHARED_SAME_ACCOUNT_TRUST_LEVEL,
+                Some(status),
+                "channel invalid service",
+                now,
+            );
+            assert!(orch.has_terminal_error());
+            assert!(orch.take_due_actions(now + Duration::from_secs(10)).is_empty());
+            let state = service
+                .device_states()
+                .into_iter()
+                .find(|s| s.device_id == "AABBCCDD")
+                .unwrap();
+            assert!(state.channel_unsupported);
+            assert!(state.last_error.as_deref().is_some_and(|e| e.contains(&status.to_string())));
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn trust_mismatch_52019_steps_from_0x10_to_0x28_then_0x30() {
+        let mut orch = RemoteFileRouteOrchestrator::default();
+        let now = Instant::now();
+        orch.request_connect_at("AABBCCDD", now);
+        let _ = orch.take_due_actions(now);
+
+        orch.on_route_failed_at(
+            DISTRIBUTED_FILE_FULL_SERVICE_NAME,
+            "AABBCCDD",
+            SHARED_SAME_ACCOUNT_TRUST_LEVEL,
+            Some(STATUS_CHANNEL_MISMATCH_TRUST_LEVEL),
+            "trust mismatch",
+            now,
+        );
+        assert_eq!(
+            orch.take_due_actions(now),
+            vec![open_action(
+                DISTRIBUTED_FILE_FULL_SERVICE_NAME,
+                "AABBCCDD".to_string(),
+                SHARED_TRUST_SHARED_LEVEL,
+            )]
+        );
+
+        orch.on_route_failed_at(
+            DISTRIBUTED_FILE_FULL_SERVICE_NAME,
+            "AABBCCDD",
+            SHARED_TRUST_SHARED_LEVEL,
+            Some(STATUS_CHANNEL_MISMATCH_TRUST_LEVEL),
+            "trust mismatch again",
+            now,
+        );
+        assert_eq!(
+            orch.take_due_actions(now),
+            vec![open_action(
+                DISTRIBUTED_FILE_FULL_SERVICE_NAME,
+                "AABBCCDD".to_string(),
+                SHARED_TRUST_SAME_GROUP_LEVEL,
+            )]
+        );
+        assert_eq!(orch.control_retries_left, 2);
     }
 }

@@ -12,10 +12,7 @@ const ACTIVE_CHANNEL_LIFETIME: Duration = Duration::from_secs(600);
 pub(super) fn wlan_profile() -> WlanChannelProfile {
     WlanChannelProfile {
         platform_type: 2,
-        allowed_wire_trust_levels: vec![0x10, 0x28],
-        compatible_socket_response: true,
-        allow_unwrapped_rpc: true,
-        ..Default::default()
+        ..crate::services::auxiliary_wlan_profile(0x10, true)
     }
 }
 

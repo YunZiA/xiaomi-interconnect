@@ -287,6 +287,7 @@ impl RemoteFileService {
         if state.samba_info.is_none() && state.auth_status != "authorized" {
             state.auth_status = "connecting".to_string();
         }
+        state.channel_unsupported = false;
         state.last_error = None;
         state.updated_at_ms = unix_ms_i64();
     }
@@ -336,6 +337,16 @@ impl RemoteFileService {
 
     /// 记录远程文件通道建立或 RPC 交互失败的具体原因，供状态卡和重试提示展示。
     pub fn record_channel_error(&self, raw_device_id: &str, message: impl Into<String>) {
+        self.record_channel_failure(raw_device_id, message, false);
+    }
+
+    /// 记录远程文件通道失败并标记对端是否明确不支持该通道（如 52017 / 52020）。
+    pub(crate) fn record_channel_failure(
+        &self,
+        raw_device_id: &str,
+        message: impl Into<String>,
+        unsupported: bool,
+    ) {
         let norm_id = canonical_peer_key(raw_device_id);
         if norm_id.is_empty() {
             return;
@@ -348,6 +359,7 @@ impl RemoteFileService {
                 device_id: norm_id,
                 ..Default::default()
             });
+        state.channel_unsupported = unsupported;
         state.last_error = Some(msg);
         if state.auth_status == "connecting" {
             state.auth_status = "error".to_string();

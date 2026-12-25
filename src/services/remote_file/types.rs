@@ -201,6 +201,9 @@ pub struct RemoteDeviceFileState {
     pub local_mount_path: Option<String>,
     /// 仅授权目录查询成功可置为 true。未验证为 None，明确拒绝为 false。
     pub mirror_65538_supported: Option<bool>,
+    /// 对端返回 52017/52020 等确定性不支持错误码时置为 true，避免重新进入页面时反复自动重连。
+    #[serde(default)]
+    pub channel_unsupported: bool,
     pub indexed_file_count: usize,
     pub last_error: Option<String>,
     pub updated_at_ms: i64,
@@ -219,9 +222,28 @@ impl Default for RemoteDeviceFileState {
             samba_info: None,
             local_mount_path: None,
             mirror_65538_supported: None,
+            channel_unsupported: false,
             indexed_file_count: 0,
             last_error: None,
             updated_at_ms: 0,
+        }
+    }
+}
+
+/// 临时连接失败后重新进入远程文件页面允许自动恢复的冷却时间（毫秒）。
+pub const AUTO_RECONNECT_ERROR_COOLDOWN_MS: i64 = 30_000;
+
+impl RemoteDeviceFileState {
+    /// 判断设备在进入远程文件视图时是否应自动触发后台建连：
+    /// 已就绪、连接中或对端已明确返回永久不支持错误码时不自动重连；临时失败在冷却窗口后允许自愈。
+    pub fn should_auto_connect(&self, now_ms: i64) -> bool {
+        if self.samba_info.is_some() || self.channel_unsupported {
+            return false;
+        }
+        match self.auth_status.as_str() {
+            "idle" => true,
+            "error" => now_ms.saturating_sub(self.updated_at_ms) >= AUTO_RECONNECT_ERROR_COOLDOWN_MS,
+            _ => false,
         }
     }
 }

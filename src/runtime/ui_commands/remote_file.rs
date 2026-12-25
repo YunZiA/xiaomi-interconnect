@@ -34,6 +34,7 @@ impl Runtime {
                 .remote_file
                 .register_peer(&d.device_id, &d.device_name, ip);
         }
+        let now_ms = crate::host::clock::unix_ms_i64();
         let mut devices = self.plugin_host.remote_file.device_states();
         devices.retain(|state| visible_id(&state.device_id));
         let lan_target = eligible.iter().find(|d| {
@@ -42,14 +43,13 @@ impl Runtime {
                     crate::continuity::discovery::endpoint_cache::same_device_id(
                         &d.device_id,
                         &state.device_id,
-                    ) && state.samba_info.is_none()
-                        && state.auth_status == "idle"
+                    ) && state.should_auto_connect(now_ms)
                 })
         });
         let selected = lan_target.or_else(|| {
             devices
                 .iter()
-                .all(|state| state.samba_info.is_none() && state.auth_status == "idle")
+                .all(|state| state.should_auto_connect(now_ms))
                 .then(|| crate::runtime::sync::default_automatic_device(&eligible))
                 .flatten()
         });
@@ -131,7 +131,9 @@ impl Runtime {
     ) -> CommandResult<(String, Vec<RemoteFileEntry>)> {
         let (device_id, supports_automatic_session) =
             self.register_visible_remote_file_target(raw_dev_id, "没有可读取的当前账号设备")?;
+        let now_ms = crate::host::clock::unix_ms_i64();
         if supports_automatic_session
+            && self.has_remote_file_wlan_route(&device_id)
             && self
                 .plugin_host
                 .remote_file
@@ -143,7 +145,7 @@ impl Runtime {
                         &device_id,
                     )
                 })
-                .is_none_or(|s| s.samba_info.is_none() && s.auth_status == "idle")
+                .is_none_or(|s| s.should_auto_connect(now_ms))
         {
             self.plugin_host
                 .remote_file
@@ -237,6 +239,34 @@ impl Runtime {
             .map_err(|error| CommandError::new("remote_file_upload_failed", error.to_string()))
     }
 
+    /// 判断远程文件目标当前是否具备可用的局域网连接线索（已登记有效 IP 或已有常规 WLAN 认证会话）。
+    fn has_remote_file_wlan_route(&self, resolved_id: &str) -> bool {
+        let has_peer_ip = self
+            .plugin_host
+            .remote_file
+            .device_states()
+            .iter()
+            .any(|state| {
+                crate::continuity::discovery::endpoint_cache::same_device_id(
+                    &state.device_id,
+                    resolved_id,
+                ) && !state.peer_ip.trim().is_empty()
+            });
+        if has_peer_ip {
+            return true;
+        }
+        let resolved_peer = self.resolve_sdk_peer(resolved_id);
+        self.engine
+            .snapshot()
+            .message_center_peers
+            .into_iter()
+            .any(|entry| {
+                entry.medium == interconnect_core::sdk::MediumKind::Wlan
+                    && (entry.peer.matches(resolved_id)
+                        || resolved_peer == Some(entry.peer.short_id))
+            })
+    }
+
     pub(crate) fn remote_file_mount_open(
         self: &Arc<Self>,
         device_id: &str,
@@ -245,6 +275,12 @@ impl Runtime {
         let (resolved_id, _) =
             self.register_visible_remote_file_target(device_id, "没有可挂载的当前账号设备")?;
         if !self.plugin_host.remote_file.has_active_smb(&resolved_id) {
+            if !self.has_remote_file_wlan_route(&resolved_id) {
+                return Err(CommandError::new(
+                    "device_offline",
+                    "当前未建立与手机的局域网连接，无法挂载手机存储",
+                ));
+            }
             let _ = self
                 .plugin_host
                 .remote_file
@@ -253,7 +289,14 @@ impl Runtime {
         self.plugin_host
             .remote_file
             .mount_and_open_in_system_file_manager(&resolved_id)
-            .map_err(|error| CommandError::new("remote_file_mount_failed", error.to_string()))
+            .map_err(|error| {
+                let code = if self.has_remote_file_wlan_route(&resolved_id) {
+                    "remote_file_mount_failed"
+                } else {
+                    "device_offline"
+                };
+                CommandError::new(code, error.to_string())
+            })
     }
 
     pub(crate) fn remote_file_writeback(
@@ -269,5 +312,58 @@ impl Runtime {
                     .map_err(std::io::Error::other)
             })
             .map_err(|error| CommandError::new("remote_file_writeback_failed", error.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::continuity::discovery::mdns::DiscoveredXiaomiDevice;
+    use interconnect_core::sdk::ble::{build_fcc0_service_data, XiaomiBleAdvertisement};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn ble_only_remote_file_mount_fails_immediately_with_device_offline() {
+        let root =
+            std::env::temp_dir().join(format!("remote-mount-offline-{}", uuid::Uuid::new_v4()));
+        let runtime = Runtime::open_for_test(&root).unwrap();
+        let short_id = [0x12, 0x34, 0x56, 0x78];
+        let mut data = build_fcc0_service_data(short_id, [0xAA, 0xBB], "示例手机", &[]);
+        data[2] = 1;
+        let advert = XiaomiBleAdvertisement::parse_fcc0(Default::default(), None, &data).unwrap();
+        let candidate = DiscoveredXiaomiDevice::from_ble_advertisement(&advert).unwrap();
+        runtime
+            .plugin_host
+            .remote_file
+            .register_peer(&candidate.device_id, &candidate.device_name, "");
+
+        let started = Instant::now();
+        assert!(!runtime.has_remote_file_wlan_route(&candidate.device_id));
+        assert!(started.elapsed() < Duration::from_millis(200));
+
+        runtime.shutdown_daemon_runtime();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn auto_connect_recovers_after_error_cooldown_but_skips_unsupported_channel() {
+        use crate::services::remote_file::AUTO_RECONNECT_ERROR_COOLDOWN_MS;
+
+        let mut state = RemoteDeviceFileState {
+            device_id: "AABBCCDD".into(),
+            auth_status: "idle".into(),
+            updated_at_ms: 1_000_000,
+            ..Default::default()
+        };
+        assert!(state.should_auto_connect(1_000_000));
+
+        // 临时失败在冷却窗口内不自动重连，超过冷却窗口后允许恢复。
+        state.auth_status = "error".into();
+        assert!(!state.should_auto_connect(1_000_000 + AUTO_RECONNECT_ERROR_COOLDOWN_MS - 1));
+        assert!(state.should_auto_connect(1_000_000 + AUTO_RECONNECT_ERROR_COOLDOWN_MS));
+
+        // 对端明确不支持时即使超过冷却窗口也不再自动重连。
+        state.channel_unsupported = true;
+        assert!(!state.should_auto_connect(1_000_000 + AUTO_RECONNECT_ERROR_COOLDOWN_MS * 10));
     }
 }

@@ -93,7 +93,11 @@ fn devices(states: Vec<service::RemoteDeviceFileState>) -> Vec<RemoteDeviceFileS
                     available_size: i.available_size,
                 })
                 .collect(),
-            last_error: s.last_error.map(|_| "远程文件连接失败，请重新连接".into()),
+            last_error: if s.channel_unsupported {
+                Some("手机当前不支持远程文件通道".into())
+            } else {
+                s.last_error.map(|_| "远程文件连接失败，请重新连接".into())
+            },
         })
         .collect()
 }
