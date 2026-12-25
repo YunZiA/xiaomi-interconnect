@@ -78,7 +78,8 @@ pub(super) fn device_info_sync_gate(
         && since_sync.is_none_or(|elapsed| {
             let interval = match cached_state() {
                 PeerWlanState::OnWlan => Duration::from_secs(15),
-                PeerWlanState::OffWlan => Duration::from_secs(30),
+                // 已确认对端无局域网 IP 时拉长后台 00150323 同步间隔，减少非同网从设备的重复握手开销。
+                PeerWlanState::OffWlan => Duration::from_secs(90),
                 PeerWlanState::Unknown => Duration::from_secs(10),
             };
             elapsed > interval
@@ -117,7 +118,7 @@ mod tests {
     fn missing_wlan_preserves_endpoint_retry_intervals() {
         for (state, seconds) in [
             (PeerWlanState::OnWlan, 15),
-            (PeerWlanState::OffWlan, 30),
+            (PeerWlanState::OffWlan, 90),
             (PeerWlanState::Unknown, 10),
         ] {
             let due = |forced, age| {

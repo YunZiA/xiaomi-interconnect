@@ -97,7 +97,7 @@ impl Link {
             .filter(|size| *size >= 20)
             .unwrap_or(20);
 
-        info!(
+        debug!(
             %addr,
             profile_index,
             max_write,

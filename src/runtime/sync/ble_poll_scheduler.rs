@@ -15,21 +15,80 @@ pub(super) const PERIODIC_PULL_INTERVAL_DEGRADED: Duration = Duration::from_secs
 pub(super) const PERIODIC_PULL_INTERVAL_BLE_ONLY: Duration = Duration::from_secs(6);
 
 /// 按链路状态、本机 BLE 扩展广播能力及连续失败次数计算周期拉取间隔。
+#[cfg(test)]
 pub(super) fn resolve_periodic_pull_interval(
     has_wlan_session: bool,
     extended_advertising: bool,
     consecutive_failures: u8,
 ) -> Duration {
+    resolve_periodic_pull_interval_with_idle(
+        has_wlan_session,
+        extended_advertising,
+        consecutive_failures,
+        0,
+    )
+}
+
+/// 按链路状态、扩展广播能力、连续失败次数与连续空轮询次数计算周期拉取间隔。
+///
+/// 已有 WLAN 会话或本机支持 BLE 5.0 扩展广播时，剪贴板变更可由 WLAN/广播实时推送，
+/// 连续空轮询按阶梯退避以降低射频占用；纯蓝牙且无扩展广播路径保持 6 s 敏捷周期不因空轮询退避。
+pub(super) fn resolve_periodic_pull_interval_with_idle(
+    has_wlan_session: bool,
+    extended_advertising: bool,
+    consecutive_failures: u8,
+    idle_empty_polls: u8,
+) -> Duration {
     if has_wlan_session {
-        return PERIODIC_PULL_INTERVAL_HEALTHY;
+        return match idle_empty_polls {
+            0 => PERIODIC_PULL_INTERVAL_HEALTHY,
+            1 => Duration::from_secs(90),
+            _ => Duration::from_secs(180),
+        };
     }
     if extended_advertising {
-        return PERIODIC_PULL_INTERVAL_DEGRADED;
+        return match idle_empty_polls {
+            0 => PERIODIC_PULL_INTERVAL_DEGRADED,
+            1 => Duration::from_secs(60),
+            _ => Duration::from_secs(120),
+        };
     }
     match consecutive_failures {
         0 => PERIODIC_PULL_INTERVAL_BLE_ONLY,
         1 => Duration::from_secs(15),
         _ => PERIODIC_PULL_INTERVAL_DEGRADED,
+    }
+}
+
+/// 按设备跟踪连续空剪贴板轮询次数；收到新广播、拉到正文或手动刷新时立即清零。
+#[derive(Default)]
+pub(super) struct IdlePollTracker(std::sync::Mutex<HashMap<String, u8>>);
+
+impl IdlePollTracker {
+    fn key(device_id: &str) -> String {
+        device_id.trim().to_ascii_uppercase()
+    }
+
+    pub(super) fn count(&self, device_id: &str) -> u8 {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&Self::key(device_id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(super) fn record_empty(&self, device_id: &str) {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(Self::key(device_id)).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    pub(super) fn reset(&self, device_id: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&Self::key(device_id));
     }
 }
 
@@ -86,14 +145,16 @@ impl LatestPullScheduler {
         signature: Vec<u8>,
         now: Instant,
         periodic: Duration,
-    ) {
+    ) -> bool {
         let previous = self.started.get(device_id);
+        let signature_changed =
+            !signature.is_empty() && previous.map(|(last, _)| last.as_slice()) != Some(signature.as_slice());
         if !should_queue_latest(previous, &signature, now, periodic) {
             if let Some(pull) = self.pending.get_mut(device_id) {
                 pull.endpoint = endpoint;
                 pull.device_name = device_name.to_string();
             }
-            return;
+            return false;
         }
         let signature = if signature.is_empty() {
             self.pending
@@ -112,6 +173,7 @@ impl LatestPullScheduler {
                 signature,
             },
         );
+        signature_changed
     }
 
     pub(super) fn queue_periodic(
@@ -416,5 +478,53 @@ mod tests {
             PERIODIC_PULL_INTERVAL_HEALTHY
         )
         .is_empty());
+    }
+
+    #[test]
+    fn idle_empty_polls_progressively_back_off_only_when_wlan_or_extended_adv_is_present() {
+        // 已有 WLAN 会话：45s -> 90s -> 180s。
+        assert_eq!(
+            resolve_periodic_pull_interval_with_idle(true, true, 0, 0),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            resolve_periodic_pull_interval_with_idle(true, true, 0, 1),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            resolve_periodic_pull_interval_with_idle(true, true, 0, 2),
+            Duration::from_secs(180)
+        );
+
+        // 无 WLAN 但支持扩展广播：30s -> 60s -> 120s。
+        assert_eq!(
+            resolve_periodic_pull_interval_with_idle(false, true, 0, 0),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            resolve_periodic_pull_interval_with_idle(false, true, 0, 1),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            resolve_periodic_pull_interval_with_idle(false, true, 0, 3),
+            Duration::from_secs(120)
+        );
+
+        // 纯蓝牙且不支持扩展广播：空轮询不退避，始终保持 6s。
+        for empty in [0, 1, 2, 10] {
+            assert_eq!(
+                resolve_periodic_pull_interval_with_idle(false, false, 0, empty),
+                PERIODIC_PULL_INTERVAL_BLE_ONLY
+            );
+        }
+
+        // IdlePollTracker 大小写不敏感且支持复位。
+        let tracker = IdlePollTracker::default();
+        assert_eq!(tracker.count("aabbccdd"), 0);
+        tracker.record_empty("aabbccdd");
+        tracker.record_empty("AABBCCDD");
+        assert_eq!(tracker.count("AABBCCDD"), 2);
+        tracker.reset("aabbccdd");
+        assert_eq!(tracker.count("AABBCCDD"), 0);
     }
 }

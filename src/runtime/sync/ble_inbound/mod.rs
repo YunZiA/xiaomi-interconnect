@@ -16,7 +16,7 @@ use self::adv_state::{PullOutcome, PullSlot};
 use self::pull::{
     periodic_pull_interval, spawn_advertised_clipboard_pull, spawn_ble_clipboard_pull,
 };
-use super::ble_poll_scheduler::LatestPullScheduler;
+use super::ble_poll_scheduler::{IdlePollTracker, LatestPullScheduler};
 #[cfg(test)]
 use super::ble_poll_scheduler::{latest_pull_due, should_queue_latest};
 use crate::services::clipboard::ble_priority::{ClipboardPriority, UrgentClipboardGuard};
@@ -258,6 +258,7 @@ impl Runtime {
                         Arc::new(tokio::sync::Mutex::new(HashMap::new()));
                     let consecutive_ble_failures: Arc<std::sync::Mutex<HashMap<String, u8>>> =
                         Arc::new(std::sync::Mutex::new(HashMap::new()));
+                    let idle_ble_polls = Arc::new(IdlePollTracker::default());
                     let last_device_info_sync = Arc::new(identity_refresh::DeviceInfoRefresh::default());
                     let mut pull_tick = tokio::time::interval(std::time::Duration::from_secs(1));
                     pull_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -445,6 +446,7 @@ impl Runtime {
                                                 None,
                                                 std::time::Instant::now(),
                                             ) {
+                                                idle_ble_polls.reset(&device.device_id);
                                                 pending_urgent.remove(&device.device_id.to_ascii_uppercase());
                                                 if let Ok(mut last) = last_polled_text.lock() {
                                                     remember_polled_clipboard(
@@ -500,6 +502,7 @@ impl Runtime {
                                                 false
                                             };
                                             if changed && admission.can_connect(&runtime, &device.device_id, &endpoint) {
+                                                idle_ble_polls.reset(&device.device_id);
                                                 pending_urgent.insert(device.device_id.to_ascii_uppercase(), priority.enter());
                                             }
                                             spawn_advertised_clipboard_pull(
@@ -569,14 +572,21 @@ impl Runtime {
                                                 }
                                                 candidate_endpoint
                                             };
-                                            latest_pulls.observe(
+                                            if latest_pulls.observe(
                                                 &device.device_id,
                                                 pull_endpoint,
                                                 &device.device_name,
                                                 signature,
                                                 now,
-                                                periodic_pull_interval(&runtime, &device.device_id, &consecutive_ble_failures),
-                                            );
+                                                periodic_pull_interval(
+                                                    &runtime,
+                                                    &device.device_id,
+                                                    &consecutive_ble_failures,
+                                                    &idle_ble_polls,
+                                                ),
+                                            ) {
+                                                idle_ble_polls.reset(&device.device_id);
+                                            }
                                         }
                                     }
                                 }
@@ -612,6 +622,7 @@ impl Runtime {
                                     Some(pull), std::time::Instant::now(),
                                 ));
                                 if changed {
+                                    idle_ble_polls.reset(&device_id);
                                     pending_urgent.insert(device_id.to_ascii_uppercase(), priority.enter());
                                 }
                                 spawn_advertised_clipboard_pull(
@@ -665,6 +676,7 @@ impl Runtime {
                                     }
                                     let key = device_id.to_ascii_uppercase();
                                     forced_info_sync.insert(key.clone());
+                                    idle_ble_polls.reset(&key);
                                     // 已在途的拉取不受影响；清空同步时间仅影响下一次门控判定。
                                     last_device_info_sync.clear_last_sync(&key);
                                     // 忘记上次拉取时间并重排待办，强制拉取立即到期，
@@ -717,6 +729,7 @@ impl Runtime {
                                             removed_any |= authenticated.remove(&upper);
                                             removed_any |= clipboard.remove(&upper);
                                             failures.remove(&upper);
+                                            idle_ble_polls.reset(&upper);
                                             latest_pulls.forget_device(&id);
                                         }
                                         drop(failures);
@@ -763,7 +776,12 @@ impl Runtime {
                                     );
                                 }
                                 for (device_id, (endpoint, name)) in peers {
-                                    let periodic = periodic_pull_interval(&runtime, &device_id, &consecutive_ble_failures);
+                                    let periodic = periodic_pull_interval(
+                                        &runtime,
+                                        &device_id,
+                                        &consecutive_ble_failures,
+                                        &idle_ble_polls,
+                                    );
                                     latest_pulls.queue_periodic(
                                         device_id,
                                         endpoint,
@@ -772,9 +790,14 @@ impl Runtime {
                                         periodic,
                                     );
                                 }
-                                for device_id in
-                                    latest_pulls.due(now, |id| periodic_pull_interval(&runtime, id, &consecutive_ble_failures))
-                                {
+                                for device_id in latest_pulls.due(now, |id| {
+                                    periodic_pull_interval(
+                                        &runtime,
+                                        id,
+                                        &consecutive_ble_failures,
+                                        &idle_ble_polls,
+                                    )
+                                }) {
                                     let Some(pull) = latest_pulls.pending(&device_id) else {
                                         continue;
                                     };
@@ -798,6 +821,7 @@ impl Runtime {
                                         Arc::clone(&advertisement_states),
                                         Arc::clone(&learned_d2d_keys),
                                         Arc::clone(&consecutive_ble_failures),
+                                        Arc::clone(&idle_ble_polls),
                                         Arc::clone(&last_device_info_sync),
                                         forced_info_sync.contains(&device_id.to_ascii_uppercase()),
                                         poll_retry_tx.clone(),

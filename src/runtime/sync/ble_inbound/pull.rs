@@ -9,7 +9,7 @@ use super::identity_refresh::{cached_peer_wlan_state, device_info_sync_gate, Dev
 use crate::continuity::sdk::host_adapter::HostAdapter;
 use crate::services::clipboard::ble_priority::{ClipboardPriority, UrgentClipboardGuard};
 use crate::services::clipboard::ble_gatt::{ClipboardGattSession, ClipboardPullCredentials, ClipboardPullHooks, ClipboardPullRequest, ClipboardPullResult};
-use crate::runtime::sync::ble_poll_scheduler::{InterruptedLatestPull, LatestPull};
+use crate::runtime::sync::ble_poll_scheduler::{IdlePollTracker, InterruptedLatestPull, LatestPull};
 use crate::runtime::sync::devices::peer_did_for_short_id_in_account;
 use crate::runtime::sync::{is_same_lan_subnet, load_peer_d2d_key};
 use crate::runtime::{Runtime, XiaomiInboundClipboardEvent};
@@ -314,11 +314,12 @@ pub(super) fn has_wlan_session(runtime: &Runtime, device_id: &str) -> bool {
 }
 
 /// 周期兜底拉取间隔：无 WLAN 会话且本机不支持 BLE 5.0 扩展广播（如 macOS）时缩短周期，
-/// 并在连续失败时自动退避。
+/// 已有 WLAN 会话或支持扩展广播且连续空轮询时按阶梯退避，并在连续失败时自动退避。
 pub(super) fn periodic_pull_interval(
     runtime: &Runtime,
     device_id: &str,
     consecutive_failures: &std::sync::Mutex<HashMap<String, u8>>,
+    idle_polls: &IdlePollTracker,
 ) -> Duration {
     let has_wlan = has_wlan_session(runtime, device_id);
     let (status, _) = runtime.transport.ble_roles.snapshot();
@@ -335,10 +336,12 @@ pub(super) fn periodic_pull_interval(
         .get(&device_id.trim().to_ascii_uppercase())
         .copied()
         .unwrap_or(0);
-    crate::runtime::sync::ble_poll_scheduler::resolve_periodic_pull_interval(
+    let idle_empty = idle_polls.count(device_id);
+    crate::runtime::sync::ble_poll_scheduler::resolve_periodic_pull_interval_with_idle(
         has_wlan,
         extended_advertising,
         failures,
+        idle_empty,
     )
 }
 
@@ -368,6 +371,7 @@ pub(super) fn spawn_ble_clipboard_pull(
     states: Arc<std::sync::Mutex<AdvertisementStates>>,
     learned_d2d: Arc<tokio::sync::Mutex<HashMap<String, ([u8; 32], u32)>>>,
     consecutive_failures: Arc<std::sync::Mutex<HashMap<String, u8>>>,
+    idle_polls: Arc<IdlePollTracker>,
     last_device_info_sync: Arc<DeviceInfoRefresh>,
     force_info_sync: bool,
     poll_retry_tx: tokio::sync::mpsc::UnboundedSender<PollWake>,
@@ -450,7 +454,11 @@ pub(super) fn spawn_ble_clipboard_pull(
         let last_sync_at = last_device_info_sync.observe(&device_id, identity_revision);
         let local_device_info = local.as_ref().map(|(_, info)| info.clone());
         let keys = cached_keys.lock().await.clone();
-        tracing::info!(%target_endpoint, force_info_sync, "通过 BLE GATT 拉取当前剪贴板");
+        if force_info_sync {
+            tracing::info!(%target_endpoint, force_info_sync, "通过 BLE GATT 拉取当前剪贴板");
+        } else {
+            tracing::debug!(%target_endpoint, force_info_sync, "通过 BLE GATT 拉取当前剪贴板");
+        }
         let mut learned_adv_key: Option<[u8; 32]> = None;
         let d2d_keys = d2d.map(|(key, _)| crate::continuity::auth::d2d_cipher::DirectionalD2dKeys::from_shared_session_key(key));
         let topics = ble_topic_services(&runtime, stop.clone(), identity, peer_did.as_deref(), d2d_keys.as_ref());
@@ -909,6 +917,7 @@ pub(super) fn spawn_ble_clipboard_pull(
         };
         match result {
             Ok((text, polled_seq)) if !text.is_empty() => {
+                idle_polls.reset(&device_id);
                 if !runtime.clipboard_sync_enabled() {
                     return;
                 }
@@ -948,7 +957,10 @@ pub(super) fn spawn_ble_clipboard_pull(
                     });
                 }
             }
-            Ok(_) => tracing::info!(%target_endpoint, "BLE GATT clipboard pull returned no text"),
+            Ok(_) => {
+                idle_polls.record_empty(&device_id);
+                tracing::debug!(%target_endpoint, "BLE GATT clipboard pull returned no text");
+            }
             Err(error) => tracing::info!(%target_endpoint, ?error, "BLE GATT clipboard pull failed"),
         }
     });

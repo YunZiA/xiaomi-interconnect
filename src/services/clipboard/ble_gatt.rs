@@ -275,7 +275,7 @@ impl ClipboardGattSession {
         identity: Option<&DeviceIdentity>,
         wifi_capabilities: u32,
     ) -> Result<()> {
-        info!(%self.endpoint, "Preparing Quick-Connect PHYS_CONN_SYNC_DEVICE_INFO over GATT");
+        debug!(%self.endpoint, "Preparing Quick-Connect PHYS_CONN_SYNC_DEVICE_INFO over GATT");
         let device_id = local_device_id.to_string();
         let device_name = local_device_name
             .filter(|s| !s.is_empty())
@@ -530,7 +530,7 @@ impl ClipboardGattSession {
                     if let Ok(exchange) = parse_device_info_exchange(net_body) {
                         match exchange {
                             DeviceInfoExchange::Request { device } => {
-                                info!(
+                                debug!(
                                     %self.endpoint,
                                     peer_ip = %device.ip,
                                     peer_kcp_port = device.kcp_port,
@@ -610,7 +610,7 @@ impl ClipboardGattSession {
                                 }
                             }
                             DeviceInfoExchange::Reply { result: 0, device: Some(device) } => {
-                                info!(
+                                debug!(
                                     %self.endpoint,
                                     peer_ip = %device.ip,
                                     peer_ssid = %device.ssid,
@@ -676,7 +676,7 @@ impl ClipboardGattSession {
                                     got_clipboard_text = None;
                                     got_clipboard_seq = None;
                                     awaiting_thumbnail_response = true;
-                                    info!(%self.endpoint, server_channel_id = proxy.channel_id(),
+                                    debug!(%self.endpoint, server_channel_id = proxy.channel_id(),
                                         "Re-requesting RequestThumbnailInfo after 00150323 auth");
                                     self.send_clipboard_business_request(
                                         &proxy,
@@ -857,7 +857,7 @@ impl ClipboardGattSession {
                             );
                         } else {
                             awaiting_thumbnail_response = true;
-                            info!(%self.endpoint, server_channel_id, "Proxy opened; requesting thumbnail metadata");
+                            debug!(%self.endpoint, server_channel_id, "Proxy opened; requesting thumbnail metadata");
                         }
                         let business_request = direct_text_request.map_or_else(
                             || encode_request_thumbnail_info(0),
@@ -891,7 +891,7 @@ impl ClipboardGattSession {
                                     logi_conn_id_mc,
                                 ) {
                                     mc_route_requested = true;
-                                    info!(%self.endpoint, key_idx = auth_state.peer_key_index, "Opening 00150323 SyncInfo route over BLE GATT for TrustedDeviceInfoFrame exchange");
+                                    debug!(%self.endpoint, key_idx = auth_state.peer_key_index, "Opening 00150323 SyncInfo route over BLE GATT for TrustedDeviceInfoFrame exchange");
                                     let _ = self.write_payload(&packet).await;
                                 }
                             }
@@ -958,7 +958,7 @@ impl ClipboardGattSession {
                         if let Some(status) = decode_clipboard_response_status(business_data) {
                             if status != 0 {
                                 awaiting_thumbnail_response = false;
-                                info!(%self.endpoint, status, "Phone reports no clipboard record");
+                                debug!(%self.endpoint, status, "Phone reports no clipboard record");
                                 pending_text_request = None;
                                 if (!mc_route_requested || learned_peer_device_info.is_some())
                                     && !waiting_notif_key
@@ -1035,7 +1035,7 @@ impl ClipboardGattSession {
                                     Some(logi_conn_inner_frame::Frame::Response(resp)) => {
                                         if logi.remote_id == 2 {
                                             mc_peer_logical_id = logi.local_id as u8;
-                                            info!(%self.endpoint, status = resp.status, mc_peer_logical_id, "收到 00150323 设备信息路由应答");
+                                            debug!(%self.endpoint, status = resp.status, mc_peer_logical_id, "收到 00150323 设备信息路由应答");
                                             mc_route_accepted = true;
                                             mc_topic_authenticated = resp.status == 0 && logi.encrypt
                                                 && logi.logi_conn_id == logi_conn_id_mc && logi.local_id == u32::from(mc_peer_logical_id)
@@ -1057,13 +1057,13 @@ impl ClipboardGattSession {
                                                 }
                                             }
                                         } else {
-                                            info!(%self.endpoint, status = resp.status, "Received LogiConnResponse from phone");
+                                            debug!(%self.endpoint, status = resp.status, "Received LogiConnResponse from phone");
                                             if resp.status != 0 {
                                                 bail!("phone rejected clipboard logical channel (status={})", resp.status);
                                             }
                                             let packet = auth_state.ack_packet((1, peer_logical_id, logi_conn_id))?;
                                             self.write_clipboard_packet(&packet, "acknowledge clipboard logical connection").await?;
-                                            info!(%self.endpoint, "LogiConnResponse acknowledged, awaiting ResponseOfPeerPort");
+                                            debug!(%self.endpoint, "LogiConnResponse acknowledged, awaiting ResponseOfPeerPort");
                                         }
                                     }
                                     Some(frame @ (logi_conn_inner_frame::Frame::AuthHandshake(_) | logi_conn_inner_frame::Frame::SyncInfo(_))) => {
