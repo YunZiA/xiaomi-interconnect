@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
+use base64::Engine;
 use reqwest::header::{COOKIE, HeaderMap, LOCATION, SET_COOKIE, USER_AGENT};
 use serde_json::Value;
+use sha1::{Digest, Sha1};
 
 use crate::continuity::identity::account::client_sign;
 
@@ -700,6 +702,38 @@ pub(super) fn is_trusted_xiaomi_sts_host(host: &str) -> bool {
         .any(|domain| h == *domain || h.ends_with(&format!(".{domain}")))
 }
 
+/// 将设备标识规范化为 `pc_<alnum_dash_underscore>`，避免重复 `pc_` 前缀并在为空时回退默认值。
+pub(super) fn normalize_passport_device_id(device_id: &str) -> String {
+    let sanitized: String = device_id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let mut rest = sanitized.as_str();
+    while rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("pc_") {
+        rest = &rest[3..];
+    }
+    if rest.is_empty() {
+        "pc_desktop".to_owned()
+    } else {
+        format!("pc_{rest}")
+    }
+}
+
+/// 计算 Passport `uDevId` Cookie：`BASE64(SHA1(format!("{user_id}{normalized_device_id}")))`。
+pub(super) fn compute_u_dev_id(user_id: &str, normalized_device_id: &str) -> String {
+    let digest = Sha1::digest(format!("{user_id}{normalized_device_id}").as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(digest)
+}
+
+#[cfg(test)]
+pub(crate) fn insert_test_cloud_sid_token(data_dir: &Path, token: CloudSidToken) {
+    let key = (data_dir.to_path_buf(), token.user_id.clone(), token.sid.clone());
+    if let Ok(mut guard) = CLOUD_SID_CACHE.lock() {
+        guard.insert(key, token);
+    }
+}
+
 pub fn clear_cached_cloud_tokens(data_dir: &Path, user_id: &str) {
     if let Ok(mut guard) = CLOUD_SID_CACHE.lock() {
         guard.retain(|(dir, uid, _), _| dir != data_dir || uid != user_id);
@@ -790,9 +824,15 @@ pub async fn exchange_pass_token_for_sid_async(
         .build()
         .context("创建小米云鉴权客户端失败")?;
 
+    let raw_device_id = crate::host::config::AppConfig::load_readonly(data_dir).device_id;
+    let norm_device_id = normalize_passport_device_id(&raw_device_id);
+    let u_dev_id = compute_u_dev_id(user_id.trim(), &norm_device_id);
+
     let mut cookie_parts = vec![
         format!("passToken={}", pass_token.trim()),
         format!("userId={}", user_id.trim()),
+        format!("deviceId={norm_device_id}"),
+        format!("uDevId={u_dev_id}"),
         "uLocale=zh_CN".to_owned(),
         "pass_ua=pc".to_owned(),
     ];

@@ -8,17 +8,16 @@ use std::future::Future;
 use std::io::Cursor;
 use std::time::{Duration, Instant};
 
-use base64::Engine;
 use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, COOKIE, HeaderMap, LOCATION, USER_AGENT};
 use serde_json::Value;
-use sha1::{Digest, Sha1};
 use tokio::sync::watch;
 
 use crate::continuity::identity::account::client_sign;
 
 use super::passport::{
-    PassportLoginError, XiaomiLoginCredential, absorb_set_cookies, format_cookie_header,
-    has_non_empty_url, is_trusted_xiaomi_sts_host, json_code_string, parse_passport_json,
+    PassportLoginError, XiaomiLoginCredential, absorb_set_cookies, compute_u_dev_id,
+    format_cookie_header, has_non_empty_url, is_trusted_xiaomi_sts_host, json_code_string,
+    normalize_passport_device_id as normalize_device_id, parse_passport_json,
 };
 
 const PASSPORT_ORIGIN: &str = "https://account.xiaomi.com";
@@ -245,30 +244,6 @@ fn build_qr_client() -> Result<reqwest::Client, PassportLoginError> {
             tracing::warn!("创建扫码登录 HTTP 客户端失败");
             PassportLoginError::NetworkUnavailable
         })
-}
-
-/// 将设备标识规范化为 `pc_<alnum_dash_underscore>`，避免重复 `pc_` 前缀并在为空时回退默认值。
-fn normalize_device_id(device_id: &str) -> String {
-    let sanitized: String = device_id
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    let mut rest = sanitized.as_str();
-    while rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("pc_") {
-        rest = &rest[3..];
-    }
-    if rest.is_empty() {
-        "pc_desktop".to_owned()
-    } else {
-        format!("pc_{rest}")
-    }
-}
-
-/// 计算 Passport `uDevId` Cookie：`BASE64(SHA1(format!("{user_id}{normalized_device_id}")))`。
-fn compute_u_dev_id(user_id: &str, normalized_device_id: &str) -> String {
-    let digest = Sha1::digest(format!("{user_id}{normalized_device_id}").as_bytes());
-    base64::engine::general_purpose::STANDARD.encode(digest)
 }
 
 /// 精确提取 JSON 字符串或整型字段，保留 64 位正负整数完整精度。

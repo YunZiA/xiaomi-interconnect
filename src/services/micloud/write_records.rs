@@ -102,7 +102,8 @@ pub(super) fn build_todo_update(
         "待办记录版本已变化，请先同步"
     );
     let content_json = record.get_mut("contentJson").context("待办缺少 contentJson")?;
-    let entity = if content_json.get("entity").is_some() {
+    let is_nested = content_json.get("entity").is_some();
+    let entity = if is_nested {
         content_json.get_mut("entity").unwrap()
     } else {
         content_json
@@ -132,6 +133,20 @@ pub(super) fn build_todo_update(
         fields.insert("markFinishTime".into(), json!(if is_finish { now } else { 0 }));
     }
     fields.insert("lastModifiedTime".into(), json!(now));
+
+    // 待办接口收发非对称：同步返回为 `contentJson.entity` 嵌套形态，
+    // 提交 update 时必须将 `entity` 与同级 `assets` 扁平展开在 `contentJson` 下，否则触发 code=10008。
+    if is_nested {
+        if let Some(outer) = record.get_mut("contentJson").and_then(Value::as_object_mut) {
+            if let Some(Value::Object(mut flat)) = outer.remove("entity") {
+                for (k, v) in std::mem::take(outer) {
+                    flat.entry(k).or_insert(v);
+                }
+                flat.entry("assets".to_string()).or_insert_with(|| json!([]));
+                *outer = flat;
+            }
+        }
+    }
     Ok(record)
 }
 
@@ -180,25 +195,38 @@ mod tests {
     fn todo_updates_only_edited_fields() {
         let original = json!({
             "id": 123, "eTag": "mock-etag", "type": "entity",
-            "contentJson": {"entity": {
-                "content": "{\"title\":\"旧标题\",\"subTodoEntities\":[{\"title\":\"子任务\"}]}",
-                "plainText": "旧标题", "remindRepeatType": 2, "folderId": 5,
-                "colorLabel": 3, "assets": ["mock-asset"], "isFinish": 0
-            }}
+            "contentJson": {
+                "entity": {
+                    "content": "{\"title\":\"旧标题\",\"subTodoEntities\":[{\"title\":\"子任务\"}]}",
+                    "plainText": "旧标题", "remindRepeatType": 2, "folderId": 5,
+                    "colorLabel": 3, "isFinish": 0
+                },
+                "assets": ["mock-asset"]
+            }
         });
         let item = parse_todo_record(&original).unwrap();
         let finished = build_todo_update(&item, &item.title, true, 100).unwrap();
-        let entity = &finished["contentJson"]["entity"];
-        assert_eq!(entity["content"], original["contentJson"]["entity"]["content"]);
-        assert_eq!(entity["remindRepeatType"], 2);
-        assert_eq!(entity["markFinishTime"], 100);
+        let content_json = &finished["contentJson"];
+        assert!(content_json.get("entity").is_none());
+        assert_eq!(content_json["content"], original["contentJson"]["entity"]["content"]);
+        assert_eq!(content_json["remindRepeatType"], 2);
+        assert_eq!(content_json["markFinishTime"], 100);
+        assert_eq!(content_json["assets"], json!(["mock-asset"]));
+        let merged_finish = record_with_server_metadata(finished, &json!({"eTag": "mock-etag-2"}));
+        let parsed_finish = parse_todo_record(&merged_finish).unwrap();
+        assert!(parsed_finish.is_finish);
+        assert_eq!(parsed_finish.e_tag, "mock-etag-2");
+
         let renamed = build_todo_update(&item, "新标题", false, 100).unwrap();
-        let entity = &renamed["contentJson"]["entity"];
-        assert_eq!(entity["folderId"], 5);
-        assert_eq!(entity["colorLabel"], 3);
-        assert_eq!(entity["assets"], json!(["mock-asset"]));
-        let content: Value = serde_json::from_str(entity["content"].as_str().unwrap()).unwrap();
+        let content_json = &renamed["contentJson"];
+        assert!(content_json.get("entity").is_none());
+        assert_eq!(content_json["folderId"], 5);
+        assert_eq!(content_json["colorLabel"], 3);
+        assert_eq!(content_json["assets"], json!(["mock-asset"]));
+        let content: Value = serde_json::from_str(content_json["content"].as_str().unwrap()).unwrap();
         assert_eq!(content["title"], "新标题");
         assert_eq!(content["subTodoEntities"], json!([{"title":"子任务"}]));
+        let parsed_rename = parse_todo_record(&renamed).unwrap();
+        assert_eq!(parsed_rename.title, "新标题");
     }
 }

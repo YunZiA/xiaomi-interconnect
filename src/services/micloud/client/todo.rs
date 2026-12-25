@@ -4,6 +4,13 @@ use super::*;
 
 impl MiCloudAccountClient {
     pub async fn list_todos(&self) -> anyhow::Result<Vec<CloudTodoView>> {
+        self.list_todos_from_host(HOST_NOTE).await
+    }
+
+    pub(super) async fn list_todos_from_host(
+        &self,
+        host: &str,
+    ) -> anyhow::Result<Vec<CloudTodoView>> {
         let mut todos_by_id = BTreeMap::<String, CloudTodoView>::new();
         let mut sync_token: Option<String> = None;
         for _page in 0..20 {
@@ -13,7 +20,7 @@ impl MiCloudAccountClient {
                 params.insert("syncToken".to_string(), tok.clone());
             }
             let data = self
-                .micloud_request("GET", HOST_NOTE, "/mic/todo/pc/v1/user/records", &params)
+                .micloud_request("GET", host, "/mic/todo/pc/v1/user/records", &params)
                 .await?;
             if let Some(records) = data.get("records").and_then(Value::as_array) {
                 for rec in records {
@@ -38,14 +45,7 @@ impl MiCloudAccountClient {
                 .get("hasMore")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let next_tok = data
-                .get("syncToken")
-                .and_then(|v| {
-                    v.as_str()
-                        .map(str::to_owned)
-                        .or_else(|| v.as_i64().map(|n| n.to_string()))
-                })
-                .filter(|s| !s.is_empty());
+            let next_tok = extract_todo_sync_token(data.get("syncToken"));
             if !has_more || next_tok.is_none() || next_tok == sync_token {
                 break;
             }
@@ -106,6 +106,20 @@ impl MiCloudAccountClient {
             .micloud_request("POST", HOST_NOTE, &path, &params)
             .await?;
         Ok(())
+    }
+}
+
+/// 提取云待办翻页游标 `syncToken`：服务端常返回 `{"obj":"..."}` 对象，
+/// 翻页时必须将整个对象序列化为紧凑 JSON 字符串回传，否则会触发 `code=10008`。
+pub(super) fn extract_todo_sync_token(val: Option<&Value>) -> Option<String> {
+    match val? {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Value::Number(n) => Some(n.to_string()),
+        Value::Object(map) if !map.is_empty() => serde_json::to_string(val?).ok(),
+        _ => None,
     }
 }
 
@@ -195,9 +209,9 @@ fn build_todo_record_json(
             "inputType": 0,
             "expireTime": 0,
             "hideType": 0,
-            "folderId": 1,
+            "folderId": 0,
             "colorLabel": 0,
-            "source": "pc",
+            "source": 0,
             "localStatus": 0,
             "serverStatus": 0,
             "audioFileField": "",

@@ -71,18 +71,21 @@ impl MiCloudAccountClient {
             quota_res,
             std::mem::take(&mut previous.quota),
             "云空间配额",
+            1,
             &mut errors,
         );
         let find_devices = keep_previous_on_error(
             find_res,
             std::mem::take(&mut previous.find_devices),
             "查找设备",
+            2,
             &mut errors,
         );
         let todos = keep_previous_on_error(
             todo_res,
             std::mem::take(&mut previous.todos),
             "待办",
+            3,
             &mut errors,
         );
         let (note_folders, notes) = keep_previous_on_error(
@@ -92,12 +95,14 @@ impl MiCloudAccountClient {
                 std::mem::take(&mut previous.notes),
             ),
             "笔记",
+            4,
             &mut errors,
         );
         let deleted_notes = keep_previous_on_error(
             del_note_res,
             std::mem::take(&mut previous.deleted_notes),
             "已删除笔记",
+            5,
             &mut errors,
         );
         let (albums, mut medias) = keep_previous_on_error(
@@ -107,12 +112,14 @@ impl MiCloudAccountClient {
                 std::mem::take(&mut previous.medias),
             ),
             "相册",
+            6,
             &mut errors,
         );
         let mut deleted_medias = keep_previous_on_error(
             del_gallery_res,
             std::mem::take(&mut previous.deleted_medias),
             "已删除相册",
+            7,
             &mut errors,
         );
         if errors.len() == 7 {
@@ -149,16 +156,25 @@ impl MiCloudAccountClient {
     }
 }
 
+/// 单模块同步失败时保留旧快照，并向脱敏日志记录稳定的错误分类码与模块序号（`1..=7`）。
 pub(super) fn keep_previous_on_error<T>(
     result: anyhow::Result<T>,
     previous: T,
     module: &str,
+    module_ordinal: u64,
     errors: &mut Vec<String>,
 ) -> T {
     match result {
         Ok(value) => value,
         Err(error) => {
-            tracing::warn!(%error, module, "云服务模块同步失败，保留已有快照");
+            let reason_code = request::classify_cloud_error(&error).as_log_code();
+            tracing::warn!(
+                code = reason_code,
+                count = module_ordinal,
+                %error,
+                module,
+                "云服务模块同步失败，保留已有快照"
+            );
             errors.push(module.to_owned());
             previous
         }

@@ -100,15 +100,20 @@ use write_records::{
 };
 
 #[cfg(test)]
+use crypto::{decode_micloud_response_json, micloud_prepare_params_with_extra_query};
+#[cfg(test)]
 use find::parse_find_device_item;
 #[cfg(test)]
 use notes::parse_note_entry;
 #[cfg(test)]
-use request::{checked_cloud_redirect, signed_get_url};
+use request::{
+    checked_cloud_redirect, classify_cloud_error, signed_get_url, tag_cloud_error,
+    tagged_cloud_error, CloudSyncReason,
+};
 #[cfg(test)]
 use snapshot::keep_previous_on_error;
 #[cfg(test)]
-use todo::parse_todo_record;
+use todo::{extract_todo_sync_token, parse_todo_record};
 
 #[cfg(test)]
 mod tests {
@@ -141,12 +146,380 @@ mod tests {
             Err(anyhow::anyhow!("mock failure")),
             previous,
             "笔记",
+            4,
             &mut errors,
         );
         assert_eq!(kept, vec!["mock-note"]);
         assert_eq!(errors, vec!["笔记"]);
-        let empty = keep_previous_on_error(Ok(Vec::<&str>::new()), kept, "笔记", &mut errors);
+        let empty = keep_previous_on_error(Ok(Vec::<&str>::new()), kept, "笔记", 4, &mut errors);
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn hex_length_framed_responses_deframe_and_decrypt_cleanly() {
+        let ssecurity = base64::engine::general_purpose::STANDARD.encode(b"1234567890abcdef");
+        let payload = json!({
+            "code": 0,
+            "data": {
+                "entries": [{"id": "1001", "subject": "单帧与多帧测试"}],
+                "lastPage": true
+            }
+        })
+        .to_string();
+        let b64 = micloud_encrypt_param(&payload, &ssecurity).expect("encrypt payload");
+
+        // 1. 单帧十六进制长度分帧（类似 98\r\n<base64>\r\n）
+        let single_framed = format!("{:x}\r\n{b64}\r\n", b64.len());
+        assert_eq!(deframe_micloud_body(&single_framed), b64);
+        let decoded_single =
+            decode_micloud_response_json(200, &single_framed, &ssecurity).expect("single frame");
+        assert_eq!(decoded_single["code"], 0);
+        assert_eq!(
+            decoded_single["data"]["entries"][0]["subject"],
+            "单帧与多帧测试"
+        );
+
+        // 2. 多帧拼接 + 0 终止块（类似 3f37\r\n...\r\n10000\r\n...\r\n0\r\n）
+        let split = b64.len() / 2;
+        let part1 = &b64[..split];
+        let part2 = &b64[split..];
+        let multi_framed = format!(
+            "{:x}\r\n{part1}\r\n{:x}\r\n{part2}\r\n0\r\n",
+            part1.len(),
+            part2.len()
+        );
+        assert_eq!(deframe_micloud_body(&multi_framed), b64);
+        assert_eq!(
+            micloud_decrypt_response(&multi_framed, &ssecurity).expect("multi frame decrypt"),
+            payload
+        );
+        let decoded_multi =
+            decode_micloud_response_json(200, &multi_framed, &ssecurity).expect("multi frame json");
+        assert_eq!(decoded_multi["code"], 0);
+
+        // 3. @json: 明文前缀与未分帧单行 Base64（即使前缀恰为十六进制字符也不得误判）
+        let at_json = format!("@json:{payload}");
+        let decoded_at = decode_micloud_response_json(200, &at_json, &ssecurity).expect("@json");
+        assert_eq!(decoded_at["code"], 0);
+        let plain_hex_like = "deadbeef";
+        assert_eq!(deframe_micloud_body(plain_hex_like), plain_hex_like);
+
+        // 4. 损坏密文必须显式报错且归类为 InvalidState，不得静默吞错
+        let bad = decode_micloud_response_json(200, "10\r\nnot-valid-base64\r\n", &ssecurity)
+            .map_err(|err| tag_cloud_error(CloudSyncReason::InvalidState, err));
+        assert!(bad.is_err());
+        assert_eq!(
+            classify_cloud_error(&bad.unwrap_err()),
+            CloudSyncReason::InvalidState
+        );
+    }
+
+    #[test]
+    fn micloud_request_omits_toxic_e2ee_header_and_handles_hex_framing_and_80005() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let ssecurity = base64::engine::general_purpose::STANDARD.encode(b"1234567890abcdef");
+        let root = std::env::temp_dir().join(format!("micloud-mock-{}", Uuid::new_v4()));
+        crate::services::micloud::passport::insert_test_cloud_sid_token(
+            &root,
+            crate::services::micloud::passport::CloudSidToken {
+                sid: SID_MICLOUD.into(),
+                user_id: "fixture-uid-01".into(),
+                c_user_id: "fixture-cuid-01".into(),
+                service_token: "fixture-svc-token".into(),
+                ssecurity: ssecurity.clone(),
+                expires_at_ms: u64::MAX / 2,
+            },
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback");
+            let addr = listener.local_addr().expect("local addr");
+            let ssec_srv = ssecurity.clone();
+
+            let server = tokio::spawn(async move {
+                let mut seen = Vec::<(String, Option<String>, Option<String>)>::new();
+                for idx in 0..3 {
+                    let (mut stream, _) = listener.accept().await.expect("accept");
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.expect("read req");
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let mut lines = req.lines();
+                    let first_line = lines.next().unwrap_or_default().to_string();
+                    let mut x_e2ee = None;
+                    let mut x_e2ee_status = None;
+                    for line in lines {
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("x-e2ee") {
+                                x_e2ee = Some(v.trim().to_string());
+                            } else if k.eq_ignore_ascii_case("x-e2ee-status") {
+                                x_e2ee_status = Some(v.trim().to_string());
+                            }
+                        }
+                    }
+
+                    // 校验 GET 查询签名
+                    let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let parsed = reqwest::Url::parse(&format!("http://127.0.0.1{target}"))
+                        .expect("parse target");
+                    let mut got_sig = String::new();
+                    let mut verify_map = BTreeMap::new();
+                    for (k, v) in parsed.query_pairs() {
+                        if k == "signature" {
+                            got_sig = v.into_owned();
+                        } else {
+                            verify_map.insert(k.into_owned(), v.into_owned());
+                        }
+                    }
+                    let expected_sig =
+                        micloud_gen_signature("GET", parsed.path(), &verify_map, &ssec_srv);
+                    assert_eq!(got_sig, expected_sig, "signature mismatch on req #{idx}");
+
+                    seen.push((parsed.path().to_string(), x_e2ee.clone(), x_e2ee_status.clone()));
+
+                    // 模拟真实小米云网关：一旦携带 X-E2EE，立即返回“服务维护中,请等待”
+                    let resp_json = if x_e2ee.is_some() {
+                        json!({"code": -1, "reason": "服务维护中,请等待"})
+                    } else if parsed.path() == "/mic/note/pc/v3.1/user/full" {
+                        json!({"code": 0, "data": {"entries": [{"id": "42"}], "lastPage": true}})
+                    } else if parsed.path() == "/mic/gallery/pc/v3/user/full"
+                        && x_e2ee_status.as_deref() != Some("true")
+                    {
+                        json!({"code": 80005, "description": "E2EE_STATE_MISMATCH"})
+                    } else {
+                        json!({"code": 0, "data": {"content": [{"id": "88"}], "lastPage": true}})
+                    };
+
+                    let enc_b64 = micloud_encrypt_param(&resp_json.to_string(), &ssec_srv)
+                        .expect("encrypt resp");
+                    let mid = enc_b64.len() / 2;
+                    let framed = format!(
+                        "{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n",
+                        mid,
+                        &enc_b64[..mid],
+                        enc_b64.len() - mid,
+                        &enc_b64[mid..]
+                    );
+                    let http_resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        framed.len(),
+                        framed
+                    );
+                    stream.write_all(http_resp.as_bytes()).await.expect("write resp");
+                }
+                seen
+            });
+
+            let client = MiCloudAccountClient::new(
+                "fixture-uid-01".into(),
+                "fixture-pass-token".into(),
+                "fixture-cuid-01".into(),
+                root.clone(),
+            );
+            let base = format!("http://{addr}");
+
+            // 1. 常规同步请求：不带 X-E2EE 和 X-E2EE-STATUS，多帧响应正常解包
+            let note_params = BTreeMap::from([
+                ("syncTag".into(), "0".into()),
+                ("limit".into(), "50".into()),
+            ]);
+            let note_data = client
+                .micloud_request("GET", &base, "/mic/note/pc/v3.1/user/full", &note_params)
+                .await
+                .expect("note sync succeeds without X-E2EE");
+            assert_eq!(note_data["entries"][0]["id"], "42");
+            assert!(!client.e2ee_enabled.load(std::sync::atomic::Ordering::Acquire));
+
+            // 2. 遇 80005 时自动翻转 e2ee_enabled 仅补发 X-E2EE-STATUS: true（仍不带 X-E2EE）
+            let gal_params = BTreeMap::from([("limit".into(), "50".into())]);
+            let gal_data = client
+                .micloud_request("GET", &base, "/mic/gallery/pc/v3/user/full", &gal_params)
+                .await
+                .expect("gallery sync recovers after 80005");
+            assert_eq!(gal_data["content"][0]["id"], "88");
+            assert!(client.e2ee_enabled.load(std::sync::atomic::Ordering::Acquire));
+
+            let seen = server.await.expect("server join");
+            assert_eq!(seen.len(), 3);
+            assert!(seen.iter().all(|(_, e2ee, _)| e2ee.is_none()));
+            assert_eq!(seen[0].2, None);
+            assert_eq!(seen[1].2, None);
+            assert_eq!(seen[2].2.as_deref(), Some("true"));
+        });
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn redirected_get_includes_extra_query_in_signature_and_todo_sync_token_serializes_object() {
+        use crate::host::logging::Reason;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. 308 跳转保留额外查询参数（region=cn）时，signature 必须覆盖全量查询参数
+        let ssecurity = base64::engine::general_purpose::STANDARD.encode(b"1234567890abcdef");
+        let redirected = reqwest::Url::parse(
+            "https://cnbj2-noteapi.micloud.xiaomi.net/mic/note/pc/v3.1/user/full?region=cn&limit=old&signature=old",
+        )
+        .unwrap();
+        let params = BTreeMap::from([("limit".into(), "50".into())]);
+        let extra = BTreeMap::from([("region".into(), "cn".into())]);
+        let signed = micloud_prepare_params_with_extra_query(
+            "GET",
+            redirected.path(),
+            &params,
+            &extra,
+            &ssecurity,
+        )
+        .unwrap();
+        let final_url = signed_get_url(redirected.clone(), &signed);
+        let mut wire_params = BTreeMap::new();
+        let mut wire_sig = String::new();
+        for (k, v) in final_url.query_pairs() {
+            if k == "signature" {
+                wire_sig = v.into_owned();
+            } else {
+                wire_params.insert(k.into_owned(), v.into_owned());
+            }
+        }
+        assert_eq!(
+            wire_sig,
+            micloud_gen_signature("GET", final_url.path(), &wire_params, &ssecurity)
+        );
+
+        // 2. Todo syncToken 对象序列化与跨页拉取
+        let obj_token = json!({"obj": "CwABAAAA_fixture"});
+        assert_eq!(
+            extract_todo_sync_token(Some(&obj_token)).as_deref(),
+            Some(r#"{"obj":"CwABAAAA_fixture"}"#)
+        );
+        assert_eq!(extract_todo_sync_token(Some(&json!({}))), None);
+
+        let root = std::env::temp_dir().join(format!("micloud-todo-{}", Uuid::new_v4()));
+        crate::services::micloud::passport::insert_test_cloud_sid_token(
+            &root,
+            crate::services::micloud::passport::CloudSidToken {
+                sid: SID_MICLOUD.into(),
+                user_id: "fixture-uid-02".into(),
+                c_user_id: "fixture-cuid-02".into(),
+                service_token: "fixture-svc-token-2".into(),
+                ssecurity: ssecurity.clone(),
+                expires_at_ms: u64::MAX / 2,
+            },
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback");
+            let addr = listener.local_addr().expect("local addr");
+            let ssec_srv = ssecurity.clone();
+            let server = tokio::spawn(async move {
+                let mut page2_token = None;
+                for page in 0..2 {
+                    let (mut stream, _) = listener.accept().await.expect("accept");
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.expect("read");
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let parsed = reqwest::Url::parse(&format!("http://127.0.0.1{target}")).unwrap();
+                    if page == 1 {
+                        let enc_tok = parsed
+                            .query_pairs()
+                            .find(|(k, _)| k == "syncToken")
+                            .map(|(_, v)| v.into_owned())
+                            .expect("page 2 syncToken");
+                        page2_token = Some(
+                            micloud_decrypt_response(&enc_tok, &ssec_srv).expect("dec syncToken"),
+                        );
+                    }
+                    let resp_json = if page == 0 {
+                        json!({
+                            "code": 0,
+                            "data": {
+                                "hasMore": true,
+                                "syncToken": {"obj": "CwABAAAA_fixture"},
+                                "records": [{
+                                    "id": "101", "eTag": "e1", "status": "normal",
+                                    "contentJson": {"entity": {"id": 1, "content": "第一页待办", "plainText": "第一页待办", "isFinish": 0}}
+                                }]
+                            }
+                        })
+                    } else {
+                        json!({
+                            "code": 0,
+                            "data": {
+                                "hasMore": false,
+                                "syncToken": {"obj": "CwABAAAA_fixture_end"},
+                                "records": [{
+                                    "id": "102", "eTag": "e2", "status": "normal",
+                                    "contentJson": {"entity": {"id": 2, "content": "第二页待办", "plainText": "第二页待办", "isFinish": 0}}
+                                }]
+                            }
+                        })
+                    };
+                    let enc = micloud_encrypt_param(&resp_json.to_string(), &ssec_srv).unwrap();
+                    let framed = format!("{:x}\r\n{enc}\r\n", enc.len());
+                    let http_resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        framed.len(),
+                        framed
+                    );
+                    stream.write_all(http_resp.as_bytes()).await.unwrap();
+                }
+                page2_token
+            });
+
+            let client = MiCloudAccountClient::new(
+                "fixture-uid-02".into(),
+                "fixture-pass-token".into(),
+                "fixture-cuid-02".into(),
+                root.clone(),
+            );
+            let todos = client
+                .list_todos_from_host(&format!("http://{addr}"))
+                .await
+                .expect("two-page todos");
+            assert_eq!(todos.len(), 2);
+            assert_eq!(
+                server.await.unwrap().as_deref(),
+                Some(r#"{"obj":"CwABAAAA_fixture"}"#)
+            );
+        });
+        let _ = fs::remove_dir_all(root);
+
+        // 3. 错误分类与脱敏日志 Reason::from_code 严格对齐
+        let err_unavail = tagged_cloud_error(CloudSyncReason::Unavailable, "维护中");
+        assert_eq!(
+            Reason::from_code(classify_cloud_error(&err_unavail).as_log_code()),
+            Some(Reason::Unavailable)
+        );
+        let err_auth = tagged_cloud_error(CloudSyncReason::Authentication, "凭证失效");
+        assert_eq!(
+            Reason::from_code(classify_cloud_error(&err_auth).as_log_code()),
+            Some(Reason::Authentication)
+        );
+        let err_unsup = tagged_cloud_error(CloudSyncReason::Unsupported, "E2EE");
+        assert_eq!(
+            Reason::from_code(classify_cloud_error(&err_unsup).as_log_code()),
+            Some(Reason::Unsupported)
+        );
     }
 
     #[test]
