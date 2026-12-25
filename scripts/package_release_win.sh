@@ -15,6 +15,16 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
 TARGET_TRIPLE="x86_64-pc-windows-msvc"
+
+if [ -d "$HOME/.local/bin" ]; then
+    export PATH="$HOME/.local/bin:$PATH"
+fi
+
+RC_TOOL="${RC_PATH:-llvm-rc}"
+if ! command -v "$RC_TOOL" >/dev/null 2>&1; then
+    echo "缺少 Windows 资源编译器: $RC_TOOL（请安装 llvm-rc 或设置 RC_PATH，否则产出 exe 将无图标）" >&2
+    exit 1
+fi
 NO_ZIP=0
 for arg in "$@"; do
     case "$arg" in
@@ -40,6 +50,7 @@ CLIPBOARD_SYNC_BUILD_ID="$BUILD_ID" \
     cargo xwin build --release --bin xiaomi_interconnect --target "$TARGET_TRIPLE" --manifest-path "$ROOT_DIR/Cargo.toml"
 
 [ -f "$EXE_PATH" ] || { echo "缺少构建产物: $EXE_PATH" >&2; exit 1; }
+python3 "$ROOT_DIR/scripts/check_pe_icon.py" "$EXE_PATH"
 
 RELEASE_DIR="$DIST_DIR/$RELEASE_NAME"
 rm -rf "$RELEASE_DIR"

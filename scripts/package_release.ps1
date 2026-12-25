@@ -94,6 +94,28 @@ foreach ($file in $Required) {
     }
 }
 
+# 校验 Windows 可执行文件已嵌入应用图标与版本资源，防止打包出无图标产物。
+$PythonCmd = Get-Command python -ErrorAction SilentlyContinue
+if (-not $PythonCmd) {
+    $PythonCmd = Get-Command python3 -ErrorAction SilentlyContinue
+}
+if ($PythonCmd) {
+    & $PythonCmd.Source (Join-Path $RootDir 'scripts/check_pe_icon.py') $Required[0]
+    if ($LASTEXITCODE -ne 0) {
+        throw "PE 图标资源校验失败：$($Required[0])"
+    }
+} else {
+    $bytes = [System.IO.File]::ReadAllBytes($Required[0])
+    $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+    $magic = [BitConverter]::ToUInt16($bytes, $peOffset + 24)
+    $dataDirsOffset = if ($magic -eq 0x20B) { $peOffset + 24 + 112 } else { $peOffset + 24 + 96 }
+    $rsrcRva = [BitConverter]::ToUInt32($bytes, $dataDirsOffset + 16)
+    $rsrcSize = [BitConverter]::ToUInt32($bytes, $dataDirsOffset + 20)
+    if ($rsrcRva -eq 0 -or $rsrcSize -eq 0) {
+        throw "PE 未嵌入任何资源表（图标缺失）：$($Required[0])"
+    }
+}
+
 if (Test-Path -LiteralPath $ReleaseDir) {
     Remove-Item -LiteralPath $ReleaseDir -Recurse -Force
 }

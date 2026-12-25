@@ -66,6 +66,96 @@ pub(crate) fn install_activate_ui_handler(handler: std::sync::Arc<dyn Fn() + Sen
     let _ = ACTIVATE_UI_HANDLER.set(handler);
 }
 
+/// 在 Windows 便携版运行时为 `com.xiaomi.interconnect` 登记通知显示名与应用图标路径，
+/// 避免未通过安装器创建开始菜单快捷方式时系统通知栏缺少应用图标。
+pub(crate) fn ensure_platform_notification_identity(data_dir: &std::path::Path) {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = data_dir;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Err(err) = register_windows_aumid_identity(data_dir) {
+            tracing::debug!(%err, "注册 Windows 通知应用身份失败，继续运行");
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn register_windows_aumid_identity(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+        RegCreateKeyExW, RegSetValueExW,
+    };
+    use windows::core::PCWSTR;
+
+    const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/images/app_icon.png");
+    const AUMID_SUBKEY: &str = r"Software\Classes\AppUserModelId\com.xiaomi.interconnect";
+
+    let cache_dir = data_dir.join("Cache");
+    std::fs::create_dir_all(&cache_dir)?;
+    let icon_path = cache_dir.join("app-icon.png");
+    let needs_write = match std::fs::read(&icon_path) {
+        Ok(existing) => existing != APP_ICON_PNG,
+        Err(_) => true,
+    };
+    if needs_write {
+        std::fs::write(&icon_path, APP_ICON_PNG)?;
+    }
+
+    fn to_wide_nul(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn set_reg_sz(key: HKEY, name: &str, value: &str) -> windows::core::Result<()> {
+        let wide_name = to_wide_nul(name);
+        let wide_value = to_wide_nul(value);
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                wide_value.as_ptr() as *const u8,
+                wide_value.len() * std::mem::size_of::<u16>(),
+            )
+        };
+        unsafe {
+            RegSetValueExW(
+                key,
+                PCWSTR(wide_name.as_ptr()),
+                Some(0),
+                REG_SZ,
+                Some(bytes),
+            )
+            .ok()
+        }
+    }
+
+    let subkey = to_wide_nul(AUMID_SUBKEY);
+    let mut hkey = HKEY::default();
+    unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+        .ok()?;
+    }
+
+    let icon_uri = icon_path.to_string_lossy();
+    let res_name = set_reg_sz(hkey, "DisplayName", "小米互联");
+    let res_icon = set_reg_sz(hkey, "IconUri", &icon_uri);
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    res_name?;
+    res_icon?;
+    Ok(())
+}
+
 /// 优先调用宿主注入的界面激活回调；已安装回调时返回 `true`。
 pub(super) fn trigger_activate_ui() -> bool {
     if let Some(handler) = ACTIVATE_UI_HANDLER.get() {

@@ -155,9 +155,10 @@ pub(super) fn run_platform_wgpu_window(
     use windows::core::PCWSTR;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, RegisterClassW,
-        SetWindowLongPtrW, ShowWindow, TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, MSG,
-        PM_REMOVE, SW_SHOW, WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        CreateWindowExW, DestroyWindow, DispatchMessageW, LoadImageW, PeekMessageW,
+        RegisterClassW, SetWindowLongPtrW, ShowWindow, TranslateMessage, CW_USEDEFAULT,
+        GWLP_USERDATA, HICON, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MSG, PM_REMOVE, SW_SHOW,
+        WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     };
 
     unsafe {
@@ -169,9 +170,22 @@ pub(super) fn run_platform_wgpu_window(
             }
         };
 
+        // 从当前可执行文件内嵌资源序号 1 加载应用图标；携带 LR_SHARED 以便 Win32 自动派生小图标。
+        let app_icon = LoadImageW(
+            Some(hinstance.into()),
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            0,
+            0,
+            LR_DEFAULTSIZE | LR_SHARED,
+        )
+        .map(|handle| HICON(handle.0))
+        .unwrap_or_default();
+
         let class_name: Vec<u16> = "XiaomiMirrorWgpuWindow\0".encode_utf16().collect();
         let wc = WNDCLASSW {
             lpfnWndProc: Some(mirror_wnd_proc),
+            hIcon: app_icon,
             hInstance: hinstance.into(),
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()

@@ -11,8 +11,12 @@ use tray_icon::{
 #[cfg(any(target_os = "macos", test))]
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../../assets/images/tray_icon.png");
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(not(target_os = "macos"), test))]
 const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/images/app_icon.png");
+
+/// 非 macOS 托盘目标边长（64×64，满足 16 像素对齐，兼顾高 DPI 清晰度并避免 Win32 GDI 粗糙缩放 375×375 原图）。
+#[cfg(any(not(target_os = "macos"), test))]
+const NON_MACOS_TRAY_ICON_PX: u32 = 64;
 
 /// 三次高亮与常态交替。只在下一次图标切换时安排唤醒，恢复常态后停止计时。
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -341,6 +345,28 @@ pub(crate) fn tint_tray_icon_rgba(base: &[u8], width: u32, height: u32, rgb: [u8
     out
 }
 
+/// 将应用主图标高质量缩放到标准托盘尺寸，并生成常态与闪烁态 RGBA 位图。
+#[cfg(any(not(target_os = "macos"), test))]
+pub(crate) fn layout_non_macos_tray_rgba(
+    img: &image::DynamicImage,
+    target_px: u32,
+) -> (Vec<u8>, Vec<u8>, u32, u32) {
+    let rgba = if target_px > 0 && (img.width() != target_px || img.height() != target_px) {
+        image::imageops::resize(
+            &img.to_rgba8(),
+            target_px,
+            target_px,
+            image::imageops::FilterType::Lanczos3,
+        )
+    } else {
+        img.to_rgba8()
+    };
+    let (w, h) = rgba.dimensions();
+    let normal_raw = rgba.into_raw();
+    let flash_raw = render_flash_icon_rgba(&normal_raw, w, h);
+    (normal_raw, flash_raw, w, h)
+}
+
 fn load_tray_icons() -> Result<(Icon, Icon)> {
     #[cfg(target_os = "macos")]
     let (normal_raw, flash_raw, w, h) = {
@@ -358,11 +384,7 @@ fn load_tray_icons() -> Result<(Icon, Icon)> {
     #[cfg(not(target_os = "macos"))]
     let (normal_raw, flash_raw, w, h) = {
         let img = image::load_from_memory(APP_ICON_PNG)?;
-        let rgba = img.into_rgba8();
-        let (w, h) = rgba.dimensions();
-        let raw = rgba.into_raw();
-        let flash_raw = render_flash_icon_rgba(&raw, w, h);
-        (raw, flash_raw, w, h)
+        layout_non_macos_tray_rgba(&img, NON_MACOS_TRAY_ICON_PX)
     };
     let normal = Icon::from_rgba(normal_raw, w, h)?;
     let flash = Icon::from_rgba(flash_raw, w, h)?;
@@ -604,5 +626,97 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         assert!(MENU_ON_LEFT_CLICK);
+    }
+
+    #[test]
+    fn non_macos_tray_icon_resizes_to_aligned_64px_and_applies_flash_badge() {
+        let img = image::load_from_memory(APP_ICON_PNG).expect("valid app_icon.png");
+        let (normal, flash, w, h) = layout_non_macos_tray_rgba(&img, NON_MACOS_TRAY_ICON_PX);
+        assert_eq!((w, h), (64, 64));
+        assert_eq!(w % 16, 0);
+        assert_eq!(normal.len(), (w * h * 4) as usize);
+        assert_eq!(flash.len(), normal.len());
+        assert_ne!(normal, flash);
+
+        // 圆角图标四角应保持透明，中心区域应不透明。
+        for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+            let idx = ((y * w + x) * 4) as usize;
+            assert_eq!(normal[idx + 3], 0, "corner ({x}, {y}) should be transparent");
+        }
+        let center_idx = (((h / 2) * w + (w / 2)) * 4) as usize;
+        assert_eq!(normal[center_idx + 3], 0xFF);
+    }
+
+    #[test]
+    fn windows_app_icon_ico_contains_valid_dib_and_png_layers() {
+        const ICO_BYTES: &[u8] = include_bytes!("../../assets/images/app_icon.ico");
+        assert!(ICO_BYTES.len() >= 6);
+        let reserved = u16::from_le_bytes([ICO_BYTES[0], ICO_BYTES[1]]);
+        let kind = u16::from_le_bytes([ICO_BYTES[2], ICO_BYTES[3]]);
+        let count = u16::from_le_bytes([ICO_BYTES[4], ICO_BYTES[5]]) as usize;
+        assert_eq!(reserved, 0);
+        assert_eq!(kind, 1);
+        assert_eq!(count, 6);
+
+        let expected_dims = [16u32, 24, 32, 48, 64, 256];
+        let mut actual_dims = Vec::with_capacity(count);
+        for i in 0..count {
+            let base = 6 + i * 16;
+            let w = if ICO_BYTES[base] == 0 {
+                256
+            } else {
+                u32::from(ICO_BYTES[base])
+            };
+            let h = if ICO_BYTES[base + 1] == 0 {
+                256
+            } else {
+                u32::from(ICO_BYTES[base + 1])
+            };
+            let planes = u16::from_le_bytes([ICO_BYTES[base + 4], ICO_BYTES[base + 5]]);
+            let bpp = u16::from_le_bytes([ICO_BYTES[base + 6], ICO_BYTES[base + 7]]);
+            let size = u32::from_le_bytes([
+                ICO_BYTES[base + 8],
+                ICO_BYTES[base + 9],
+                ICO_BYTES[base + 10],
+                ICO_BYTES[base + 11],
+            ]) as usize;
+            let offset = u32::from_le_bytes([
+                ICO_BYTES[base + 12],
+                ICO_BYTES[base + 13],
+                ICO_BYTES[base + 14],
+                ICO_BYTES[base + 15],
+            ]) as usize;
+
+            assert_eq!(w, h);
+            assert_eq!(planes, 1, "ICO 目录项 wPlanes 必须为 1 ({w}x{h})");
+            assert_eq!(bpp, 32, "ICO 目录项 wBitCount 必须为 32 ({w}x{h})");
+            assert!(offset + size <= ICO_BYTES.len());
+            let payload = &ICO_BYTES[offset..offset + size];
+
+            if w < 256 {
+                // 标准 40 字节 BITMAPINFOHEADER DIB 头。
+                assert!(payload.len() >= 40);
+                let bi_size = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                let bi_width = i32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                let bi_height =
+                    i32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
+                let bi_planes = u16::from_le_bytes([payload[12], payload[13]]);
+                let bi_bpp = u16::from_le_bytes([payload[14], payload[15]]);
+                assert_eq!(bi_size, 40);
+                assert_eq!(bi_width, w as i32);
+                assert_eq!(bi_height, (h * 2) as i32);
+                assert_eq!(bi_planes, 1);
+                assert_eq!(bi_bpp, 32);
+            } else {
+                assert_eq!(&payload[..8], b"\x89PNG\r\n\x1a\n");
+                let decoded = image::load_from_memory(payload)
+                    .expect("valid 256x256 PNG layer in app_icon.ico")
+                    .into_rgba8();
+                assert_eq!(decoded.dimensions(), (256, 256));
+                assert!(decoded.pixels().any(|p| p[3] == 255));
+            }
+            actual_dims.push(w);
+        }
+        assert_eq!(actual_dims, expected_dims);
     }
 }

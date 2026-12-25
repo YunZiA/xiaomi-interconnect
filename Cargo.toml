@@ -120,8 +120,8 @@ auto-launch = "0.6"  # 开机自启（macOS 使用原生 LaunchAgents plist）
 
 [build-dependencies]
 proc-macro2 = { version = "1", features = ["span-locations"] } # 从日志调用点提取静态文案，不格式化用户数据
-
-[target.'cfg(target_os = "windows")'.build-dependencies]
+# 必须声明在无条件 build-dependencies：Cargo 对 target.'cfg(...)'.build-dependencies 按宿主机而非目标平台求值，
+# 放在 windows 目标段下会导致 Linux/macOS 使用 cargo-xwin 交叉编译 Windows 时跳过资源嵌入。
 winresource = "0.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -143,6 +143,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    "Win32_System_Registry",
     "Win32_UI_Shell",
 ] }
 

@@ -461,6 +461,52 @@ check_absent \
     'codesign\s+--force\s+--deep' \
     scripts/package_release_macos.sh scripts/dev_install_macos.sh
 
+# Windows 应用图标防回退门禁：防止 build-dependencies 或 build.rs 误按宿主机 cfg 跳过交叉编译资源嵌入。
+if [[ ! -f "assets/images/app_icon.ico" ]]; then
+    echo "[门禁失败] 缺少 Windows 应用图标资源 assets/images/app_icon.ico"
+    echo "assets/images/app_icon.ico"
+    echo
+    FAILED=1
+fi
+
+check_absent \
+    "Cargo.toml 禁止将 winresource 放在 target.'cfg(target_os = \"windows\")'.build-dependencies（Cargo 按宿主机求值，交叉编译会跳过嵌入图标）" \
+    '^\s*\[target\.\x27cfg\(target_os\s*=\s*"windows"\)\x27\.build-dependencies\]' \
+    Cargo.toml
+
+if ! rg -q '^winresource\s*=' Cargo.toml; then
+    echo "[门禁失败] Cargo.toml 必须在无条件 [build-dependencies] 中声明 winresource"
+    echo "Cargo.toml"
+    echo
+    FAILED=1
+fi
+
+check_absent \
+    "build.rs 禁止使用宿主机 #[cfg(target_os = \"windows\")] 判断目标平台，必须读取 CARGO_CFG_TARGET_OS" \
+    '^\s*#\[cfg\(.*target_os\s*=\s*"windows"' \
+    build.rs
+
+if ! rg -q 'CARGO_CFG_TARGET_OS' build.rs || ! rg -q 'assets/images/app_icon\.ico' build.rs; then
+    echo "[门禁失败] build.rs 必须基于 CARGO_CFG_TARGET_OS 为 Windows 目标嵌入 assets/images/app_icon.ico"
+    echo "build.rs"
+    echo
+    FAILED=1
+fi
+
+if ! rg -q 'check_pe_icon\.py' scripts/package_release_win.sh; then
+    echo "[门禁失败] scripts/package_release_win.sh 必须调用 scripts/check_pe_icon.py 校验产物 PE 图标资源"
+    echo "scripts/package_release_win.sh"
+    echo
+    FAILED=1
+fi
+
+if ! python3 scripts/check_pe_icon.py --self-test >/dev/null; then
+    echo "[门禁失败] scripts/check_pe_icon.py --self-test 自检失败"
+    echo "scripts/check_pe_icon.py"
+    echo
+    FAILED=1
+fi
+
 if [[ "$FAILED" -ne 0 ]]; then
     echo "架构防回退门禁检查未通过。" >&2
     exit 1

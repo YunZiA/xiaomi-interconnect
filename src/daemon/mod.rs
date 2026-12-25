@@ -65,6 +65,7 @@ fn run_daemon(data_dir: PathBuf, custom_data_dir: Option<PathBuf>, spawn_ui_on_s
     };
 
     let _logging = crate::host::logging::init_logging(&data_dir, crate::host::logging::Role::App);
+    crate::host::notify::ensure_platform_notification_identity(&data_dir);
 
     #[cfg(target_os = "linux")]
     if let Err(err) = crate::host::desktop_scope::register() {
