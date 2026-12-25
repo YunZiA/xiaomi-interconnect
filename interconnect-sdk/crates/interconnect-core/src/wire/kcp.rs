@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 mod packet_info;
 mod bulk_control;
 mod channel_ports;
+#[cfg(any(windows, test))]
+mod mux;
 use bulk_control::{
     BulkStreamController, BULK_STREAM_FAST_RESEND, BULK_STREAM_MIN_RTO_MS,
 };
@@ -155,12 +157,22 @@ pub struct XiaomiKcpTransportStats {
 }
 
 #[derive(Debug)]
-struct ConnectedUdpOutput {
-    socket: UdpSocket,
+enum UdpOutputTarget {
+    Connected(UdpSocket),
+    #[cfg(any(windows, test))]
+    SharedTo {
+        socket: Arc<UdpSocket>,
+        peer: SocketAddr,
+    },
+}
+
+#[derive(Debug)]
+struct KcpUdpOutput {
+    target: UdpOutputTarget,
     counters: Arc<UdpTransportCounters>,
 }
 
-impl Write for ConnectedUdpOutput {
+impl Write for KcpUdpOutput {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         self.counters
             .attempted_datagrams
@@ -168,7 +180,11 @@ impl Write for ConnectedUdpOutput {
         self.counters
             .attempted_udp_bytes
             .fetch_add(data.len() as u64, Ordering::Relaxed);
-        let sent = match retry_nonblocking_udp_send(|| self.socket.send(data)) {
+        let sent = match retry_nonblocking_udp_send(|| match &self.target {
+            UdpOutputTarget::Connected(socket) => socket.send(data),
+            #[cfg(any(windows, test))]
+            UdpOutputTarget::SharedTo { socket, peer } => socket.send_to(data, *peer),
+        }) {
             Ok(sent) => sent,
             Err(error) => {
                 self.counters.send_errors.fetch_add(1, Ordering::Relaxed);
@@ -279,35 +295,52 @@ pub enum KcpSendWaitOutcome {
     Cancelled,
 }
 
-/// 已连接 UDP 套接字之上的同步 KCP 状态机。
+enum KcpUdpInput {
+    Connected {
+        socket: UdpSocket,
+        datagram_buffer: Vec<u8>,
+    },
+    #[cfg(any(windows, test))]
+    Multiplexed {
+        local_addr: SocketAddr,
+        peer: SocketAddr,
+        inbox: mux::SessionInboxGuard,
+        drain_batch: Vec<Vec<u8>>,
+    },
+}
+
+/// 已连接或分用 UDP 套接字之上的同步 KCP 状态机。
 ///
 /// 采用同步设计，使调用方可在专用工作线程中独占状态机，无需跨 KCP 回调持有 Tokio 锁。
 /// 底层套接字为非阻塞模式；等待报文或发送队列回落时通过内核就绪事件（`poll`/`WSAPoll`）
-/// 驱动，兼顾微秒级入站唤醒与毫秒级重传定时推进。
+/// 或分用邮箱条件变量驱动，兼顾微秒级入站唤醒与毫秒级重传定时推进。
 pub struct XiaomiKcpSession {
-    socket: UdpSocket,
-    kcp: Kcp<ConnectedUdpOutput>,
+    input: KcpUdpInput,
+    kcp: Kcp<KcpUdpOutput>,
     epoch: Instant,
-    datagram_buffer: Vec<u8>,
     pending_messages: VecDeque<Vec<u8>>,
     transport_counters: Arc<UdpTransportCounters>,
     received_datagrams: u64,
     received_udp_bytes: u64,
     bulk_controller: Option<BulkStreamController>,
-    // 在 UDP 套接字关闭后才释放物理端口租约，移动业务会话也不会提前归还端口。
+    // 在 UDP 套接字及分用路由守卫释放后才归还物理端口租约，移动业务会话也不会提前归还端口。
     _channel_port_lease: Option<Arc<ChannelPortLease>>,
 }
 
 /// 接收手机主动发起的 Xiaomi KCP 会话。
 ///
-/// 每个对端使用独立的已连接套接字，端口与监听器相同；Linux / macOS 的 IPv4 通配监听器
-/// 还会保留对端联系的本机地址，使多网卡主机的回复与通告端点一致。
-/// 独立套接字用于隔离不同对端的 KCP 状态机。
+/// Linux / macOS 上每个对端使用独立的同端口已连接套接字隔离 KCP 状态机（IPv4 通配监听器
+/// 同步保留对端联系的本机地址）；Windows 上受 Winsock `SO_REUSEADDR` 单播路由语义限制，
+/// 统一由单监听套接字配合用户态分用器按对端 `SocketAddr` 隔离会话。
 pub struct XiaomiKcpListener {
-    socket: UdpSocket,
+    socket: Arc<UdpSocket>,
+    #[cfg(not(windows))]
     datagram_buffer: Vec<u8>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     capture_ipv4_destination: bool,
+    #[cfg(any(windows, test))]
+    demux: Option<mux::ListenerDemuxHandle>,
+    // 置于 demux 与 socket 之后，确保底层套接字关闭后再归还端口租约。
     channel_port_lease: Option<Arc<ChannelPortLease>>,
 }
 
@@ -330,10 +363,13 @@ impl XiaomiKcpListener {
             .set_nonblocking(true)
             .context("make inbound Xiaomi KCP UDP socket non-blocking")?;
         Ok(Self {
-            socket,
+            socket: Arc::new(socket),
+            #[cfg(not(windows))]
             datagram_buffer: vec![0; UDP_DATAGRAM_BUFFER_LEN],
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             capture_ipv4_destination,
+            #[cfg(any(windows, test))]
+            demux: None,
             channel_port_lease: None,
         })
     }
@@ -353,8 +389,7 @@ impl XiaomiKcpListener {
         }
         #[cfg(target_os = "linux")]
         return Self::bind_with_reuse_timing(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), true);
-        // Winsock 等平台不依赖 bind 后才开启 SO_REUSEADDR 的语义；由系统选择未占用端口，
-        // 仍按 ResponseOfPeerPort 公告实际端口，逐会话套接字保留原有复用行为。
+        // 非 Linux 平台由系统分配未占用端口，仍按 ResponseOfPeerPort 公告实际端口。
         #[cfg(not(target_os = "linux"))]
         Self::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
     }
@@ -365,23 +400,61 @@ impl XiaomiKcpListener {
             .context("read inbound Xiaomi KCP UDP address")
     }
 
-    /// 等待小米首个 KCP PUSH 分段，将 UDP 套接字固定到该源地址，并以首包初始化新的 KCP 状态机。
+    /// 等待小米首个 KCP PUSH 分段，并将入站流隔离至独立的 KCP 状态机。
     /// 在超时前会忽略无效数据报，防止杂散局域网报文耗尽单次监听器。
     pub fn accept(mut self, timeout: Duration) -> anyhow::Result<XiaomiKcpSession> {
-        let datagram = self.recv_initial_datagram(timeout)?;
-        self.session_from_datagram(datagram)
+        #[cfg(windows)]
+        {
+            self.accept_via_demux(timeout)
+        }
+        #[cfg(not(windows))]
+        {
+            #[cfg(test)]
+            if self.demux.is_some() {
+                return self.accept_via_demux(timeout);
+            }
+            let datagram = self.recv_initial_datagram(timeout)?;
+            self.session_from_datagram(datagram)
+        }
     }
 
     /// 接收一个会话后继续监听其他连接。
     ///
     /// 手机固定通告中的服务端点，会丢弃源 IP 或端口不同的回复。
-    /// 会话套接字通过 `SO_REUSEADDR` 绑定到被联系的地址和端口后连接对端，
-    /// 内核将该对端的后续报文投递给会话套接字，监听器继续接收其他对端。
+    /// Linux / macOS 上通过同端口 `SO_REUSEADDR` 已连接套接字交由内核分流；
+    /// Windows 上由单监听套接字的用户态分用器按对端 `SocketAddr` 路由，避免 Winsock 饥饿。
     pub fn accept_next(&mut self, timeout: Duration) -> anyhow::Result<XiaomiKcpSession> {
-        let datagram = self.recv_initial_datagram(timeout)?;
-        self.session_from_datagram(datagram)
+        #[cfg(windows)]
+        {
+            self.accept_via_demux(timeout)
+        }
+        #[cfg(not(windows))]
+        {
+            #[cfg(test)]
+            if self.demux.is_some() {
+                return self.accept_via_demux(timeout);
+            }
+            let datagram = self.recv_initial_datagram(timeout)?;
+            self.session_from_datagram(datagram)
+        }
     }
 
+    #[cfg(any(windows, test))]
+    fn accept_via_demux(&mut self, timeout: Duration) -> anyhow::Result<XiaomiKcpSession> {
+        if self.demux.is_none() {
+            self.demux = Some(mux::ListenerDemuxHandle::start(Arc::clone(&self.socket))?);
+        }
+        let io = self
+            .demux
+            .as_ref()
+            .expect("UDP demux handle initialized above")
+            .accept_next(timeout)?;
+        let mut session = XiaomiKcpSession::from_multiplexed_io(io)?;
+        session._channel_port_lease = self.channel_port_lease.clone();
+        Ok(session)
+    }
+
+    #[cfg(not(windows))]
     fn session_from_datagram(&self, datagram: InitialDatagram) -> anyhow::Result<XiaomiKcpSession> {
         let mut listener_addr = self
             .socket
@@ -402,6 +475,7 @@ impl XiaomiKcpListener {
         Ok(session)
     }
 
+    #[cfg(not(windows))]
     fn recv_initial_datagram(&mut self, timeout: Duration) -> anyhow::Result<InitialDatagram> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -434,6 +508,7 @@ impl XiaomiKcpListener {
         }
     }
 
+    #[cfg(not(windows))]
     fn recv_datagram(&mut self) -> io::Result<(usize, SocketAddr, Option<IpAddr>)> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self.capture_ipv4_destination {
@@ -446,6 +521,7 @@ impl XiaomiKcpListener {
     }
 }
 
+#[cfg(not(windows))]
 struct InitialDatagram {
     peer: SocketAddr,
     destination_ip: Option<IpAddr>,
@@ -525,17 +601,24 @@ fn wait_udp_readable(_socket: &UdpSocket, timeout: Duration) {
 
 /// 绑定启用 `SO_REUSEADDR`（macOS / BSD 同步启用 `SO_REUSEPORT`）的 UDP 套接字，
 /// 使监听器与逐会话套接字可共享同一监听端口。
+#[cfg(not(windows))]
 fn bind_reusable_udp(bind_addr: SocketAddr) -> anyhow::Result<UdpSocket> {
     bind_reusable_udp_with_initial_exclusivity(bind_addr, false)
 }
 
-fn bind_reusable_udp_with_initial_exclusivity(bind_addr: SocketAddr, exclusive_initial: bool) -> anyhow::Result<UdpSocket> {
+fn bind_reusable_udp_with_initial_exclusivity(
+    bind_addr: SocketAddr,
+    #[cfg_attr(windows, allow(unused_variables))] exclusive_initial: bool,
+) -> anyhow::Result<UdpSocket> {
     let domain = match bind_addr {
         SocketAddr::V4(_) => socket2::Domain::IPV4,
         SocketAddr::V6(_) => socket2::Domain::IPV6,
     };
     let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
         .context("create Xiaomi KCP UDP socket")?;
+    // Windows 使用单套接字用户态分用，不再绑定同端口第二套接字；保持默认端口独占语义，
+    // 防止两个监听器静默抢占同一显式端口。
+    #[cfg(not(windows))]
     if !exclusive_initial {
         socket.set_reuse_address(true)
             .context("enable Xiaomi KCP UDP socket address reuse")?;
@@ -556,6 +639,7 @@ fn bind_reusable_udp_with_initial_exclusivity(bind_addr: SocketAddr, exclusive_i
     socket
         .bind(&bind_addr.into())
         .with_context(|| format!("bind Xiaomi KCP UDP socket on {bind_addr}"))?;
+    #[cfg(not(windows))]
     if exclusive_initial {
         socket.set_reuse_address(true)
             .context("enable Xiaomi KCP accepted-session address reuse")?;
@@ -618,11 +702,44 @@ impl XiaomiKcpSession {
         socket
             .set_nonblocking(true)
             .context("make Xiaomi KCP UDP socket non-blocking")?;
+        let output_socket = socket
+            .try_clone()
+            .context("clone Xiaomi KCP UDP output socket")?;
+        Self::from_parts(
+            KcpUdpInput::Connected {
+                socket,
+                datagram_buffer: vec![0; UDP_DATAGRAM_BUFFER_LEN],
+            },
+            UdpOutputTarget::Connected(output_socket),
+            initial_datagram,
+        )
+    }
+
+    #[cfg(any(windows, test))]
+    fn from_multiplexed_io(io: mux::AcceptedSessionIo) -> anyhow::Result<Self> {
+        Self::from_parts(
+            KcpUdpInput::Multiplexed {
+                local_addr: io.local_addr,
+                peer: io.peer,
+                inbox: io.inbox_guard,
+                drain_batch: Vec::new(),
+            },
+            UdpOutputTarget::SharedTo {
+                socket: io.socket,
+                peer: io.peer,
+            },
+            Some(&io.initial_datagram),
+        )
+    }
+
+    fn from_parts(
+        input: KcpUdpInput,
+        output_target: UdpOutputTarget,
+        initial_datagram: Option<&[u8]>,
+    ) -> anyhow::Result<Self> {
         let transport_counters = Arc::new(UdpTransportCounters::default());
-        let output = ConnectedUdpOutput {
-            socket: socket
-                .try_clone()
-                .context("clone Xiaomi KCP UDP output socket")?,
+        let output = KcpUdpOutput {
+            target: output_target,
             counters: Arc::clone(&transport_counters),
         };
         let mut kcp = Kcp::new(XIAOMI_KCP_CONV, output);
@@ -639,10 +756,9 @@ impl XiaomiKcpSession {
         }
 
         Ok(Self {
-            socket,
+            input,
             kcp,
             epoch: Instant::now(),
-            datagram_buffer: vec![0; UDP_DATAGRAM_BUFFER_LEN],
             pending_messages: VecDeque::new(),
             transport_counters,
             received_datagrams,
@@ -654,13 +770,23 @@ impl XiaomiKcpSession {
 
     /// 返回实际绑定的本机端点，用于核对物理网卡与局域网回退条件。
     pub fn local_addr(&self) -> anyhow::Result<SocketAddr> {
-        self.socket.local_addr().context("read local Xiaomi KCP UDP address")
+        match &self.input {
+            KcpUdpInput::Connected { socket, .. } => {
+                socket.local_addr().context("read local Xiaomi KCP UDP address")
+            }
+            #[cfg(any(windows, test))]
+            KcpUdpInput::Multiplexed { local_addr, .. } => Ok(*local_addr),
+        }
     }
 
     pub fn peer_addr(&self) -> anyhow::Result<SocketAddr> {
-        self.socket
-            .peer_addr()
-            .context("read peer Xiaomi KCP UDP address")
+        match &self.input {
+            KcpUdpInput::Connected { socket, .. } => {
+                socket.peer_addr().context("read peer Xiaomi KCP UDP address")
+            }
+            #[cfg(any(windows, test))]
+            KcpUdpInput::Multiplexed { peer, .. } => Ok(*peer),
+        }
     }
 
     /// 在控制面握手与文件接收确认全部完成后，启用大块文件流自适应窗口与微突发平滑调度。
@@ -730,27 +856,60 @@ impl XiaomiKcpSession {
     fn ingest_socket_datagrams(&mut self) -> anyhow::Result<bool> {
         let mut received_any = false;
         let now_ms = self.now_ms();
-        for _ in 0..MAX_DATAGRAMS_PER_POLL {
-            match self.socket.recv(&mut self.datagram_buffer) {
-                Ok(length) => {
-                    received_any = true;
-                    self.received_datagrams = self.received_datagrams.saturating_add(1);
-                    self.received_udp_bytes = self.received_udp_bytes.saturating_add(length as u64);
-                    let datagram = &self.datagram_buffer[..length];
-                    validate_kcp_datagram(datagram)?;
-                    if let Some(ctrl) = &mut self.bulk_controller {
-                        ctrl.observe_kcp_datagram(now_ms, datagram);
+        match &mut self.input {
+            KcpUdpInput::Connected {
+                socket,
+                datagram_buffer,
+            } => {
+                for _ in 0..MAX_DATAGRAMS_PER_POLL {
+                    match socket.recv(datagram_buffer) {
+                        Ok(length) => {
+                            received_any = true;
+                            feed_inbound_kcp_datagram(
+                                &mut self.kcp,
+                                &mut self.bulk_controller,
+                                &mut self.received_datagrams,
+                                &mut self.received_udp_bytes,
+                                now_ms,
+                                &datagram_buffer[..length],
+                            )?;
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) => return Err(error).context("receive Xiaomi KCP UDP datagram"),
                     }
-                    self.kcp
-                        .input(datagram)
-                        .context("feed Xiaomi UDP datagram into KCP")?;
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error).context("receive Xiaomi KCP UDP datagram"),
+            }
+            #[cfg(any(windows, test))]
+            KcpUdpInput::Multiplexed {
+                inbox, drain_batch, ..
+            } => {
+                drain_batch.clear();
+                inbox
+                    .drain_up_to(drain_batch, MAX_DATAGRAMS_PER_POLL)
+                    .context("receive Xiaomi KCP UDP datagram")?;
+                for datagram in drain_batch.drain(..) {
+                    received_any = true;
+                    feed_inbound_kcp_datagram(
+                        &mut self.kcp,
+                        &mut self.bulk_controller,
+                        &mut self.received_datagrams,
+                        &mut self.received_udp_bytes,
+                        now_ms,
+                        &datagram,
+                    )?;
+                }
             }
         }
         Ok(received_any)
+    }
+
+    fn wait_inbound_readable(&self, wait: Duration) {
+        match &self.input {
+            KcpUdpInput::Connected { socket, .. } => wait_udp_readable(socket, wait),
+            #[cfg(any(windows, test))]
+            KcpUdpInput::Multiplexed { inbox, .. } => inbox.wait_readable(wait),
+        }
     }
 
     /// 读取当前就绪的 UDP 数据报（最多 `MAX_DATAGRAMS_PER_POLL` 个）喂入 KCP，
@@ -790,7 +949,7 @@ impl XiaomiKcpSession {
                 bail!("timed out waiting for a Xiaomi KCP message after {timeout:?}");
             }
             let wait = self.next_poll_wait(deadline - now);
-            wait_udp_readable(&self.socket, wait);
+            self.wait_inbound_readable(wait);
         }
     }
 
@@ -877,7 +1036,7 @@ impl XiaomiKcpSession {
                 );
             }
             let wait = self.next_poll_wait(deadline - now);
-            wait_udp_readable(&self.socket, wait);
+            self.wait_inbound_readable(wait);
         }
     }
 
@@ -942,7 +1101,7 @@ impl XiaomiKcpSession {
                 );
             }
             let wait = self.next_bulk_poll_wait(deadline - now);
-            wait_udp_readable(&self.socket, wait);
+            self.wait_inbound_readable(wait);
         }
     }
 
@@ -1112,6 +1271,26 @@ impl XiaomiKcpSession {
         }
         Ok(messages)
     }
+}
+
+/// 统一校验、记账并将单条入站 UDP 数据报喂入 KCP 状态机。
+fn feed_inbound_kcp_datagram(
+    kcp: &mut Kcp<KcpUdpOutput>,
+    bulk_controller: &mut Option<BulkStreamController>,
+    received_datagrams: &mut u64,
+    received_udp_bytes: &mut u64,
+    now_ms: u32,
+    datagram: &[u8],
+) -> anyhow::Result<()> {
+    *received_datagrams = received_datagrams.saturating_add(1);
+    *received_udp_bytes = received_udp_bytes.saturating_add(datagram.len() as u64);
+    validate_kcp_datagram(datagram)?;
+    if let Some(ctrl) = bulk_controller {
+        ctrl.observe_kcp_datagram(now_ms, datagram);
+    }
+    kcp.input(datagram)
+        .context("feed Xiaomi UDP datagram into KCP")?;
+    Ok(())
 }
 
 /// 小米原生 `CheckFirstPacket` 要求至少包含一个标准 KCP 分段、固定会话 ID 且序号为 0。
@@ -1367,7 +1546,6 @@ mod tests {
         let mut client_a = XiaomiKcpSession::connect(target).unwrap();
         client_a.send_message(b"wildcard-a-init").unwrap();
         let mut accepted_a = listener.accept_next(Duration::from_secs(1)).unwrap();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert_eq!(accepted_a.local_addr().unwrap(), target);
         assert_eq!(
             accepted_a.receive_message(Duration::from_secs(1)).unwrap(),
@@ -1377,7 +1555,6 @@ mod tests {
         let mut client_b = XiaomiKcpSession::connect(target).unwrap();
         client_b.send_message(b"wildcard-b-init").unwrap();
         let mut accepted_b = listener.accept_next(Duration::from_secs(1)).unwrap();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert_eq!(accepted_b.local_addr().unwrap(), target);
         assert_eq!(
             accepted_b.receive_message(Duration::from_secs(1)).unwrap(),
@@ -1508,30 +1685,8 @@ mod tests {
         server.set_nonblocking(true).unwrap();
         client.set_nonblocking(true).unwrap();
 
-        fn session(socket: UdpSocket) -> XiaomiKcpSession {
-            let transport_counters = Arc::new(UdpTransportCounters::default());
-            let output = ConnectedUdpOutput {
-                socket: socket.try_clone().unwrap(),
-                counters: Arc::clone(&transport_counters),
-            };
-            let mut kcp = Kcp::new(XIAOMI_KCP_CONV, output);
-            configure_kcp(&mut kcp, XiaomiKcpConfig::default()).unwrap();
-            XiaomiKcpSession {
-                socket,
-                kcp,
-                epoch: Instant::now(),
-                datagram_buffer: vec![0; UDP_DATAGRAM_BUFFER_LEN],
-                pending_messages: VecDeque::new(),
-                transport_counters,
-                received_datagrams: 0,
-                received_udp_bytes: 0,
-                bulk_controller: None,
-                _channel_port_lease: None,
-            }
-        }
-
-        let mut sender = session(client);
-        let mut receiver = session(server);
+        let mut sender = XiaomiKcpSession::from_connected_socket(client, None).unwrap();
+        let mut receiver = XiaomiKcpSession::from_connected_socket(server, None).unwrap();
         let expected = vec![0x5a; XIAOMI_KCP_MTU * 2];
         // 模拟发送路径已接收并缓存了一条消息；后续纯轮询不得丢失或重排它。
         let previously_received = b"cached-before-poll".to_vec();
@@ -1748,5 +1903,112 @@ mod tests {
         stop_proxy.store(true, AtomicOrdering::Release);
         proxy_thread.join().unwrap();
         rx_thread.join().unwrap();
+    }
+
+    #[test]
+    fn demux_accept_next_isolates_concurrent_sessions_and_preserves_initial_burst() {
+        let mut listener = XiaomiKcpListener::bind((Ipv4Addr::UNSPECIFIED, 0).into()).unwrap();
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port()));
+
+        // 先触发一次超时以启动分用线程，随后让客户端 A 在服务端调用 accept_via_demux 前
+        // 连续突发超过 4 KiB 的多段消息（产生 sn=0, 1, 2, 3），验证零竞态保序入队。
+        let timed_out = listener
+            .accept_via_demux(Duration::from_millis(10))
+            .err()
+            .expect("idle demux accept must time out");
+        assert_eq!(
+            timed_out
+                .downcast_ref::<io::Error>()
+                .map(io::Error::kind),
+            Some(io::ErrorKind::TimedOut)
+        );
+
+        let mut client_a = XiaomiKcpSession::connect(target).unwrap();
+        let burst_a = vec![0xA5u8; 4_500];
+        client_a.send_message(&burst_a).unwrap();
+        client_a.send_message(b"demux-a-follow").unwrap();
+
+        let mut client_b = XiaomiKcpSession::connect(target).unwrap();
+        client_b.send_message(b"demux-b-init").unwrap();
+
+        let first = listener.accept_via_demux(Duration::from_secs(1)).unwrap();
+        let second = listener.accept_via_demux(Duration::from_secs(1)).unwrap();
+        assert_eq!(first.local_addr().unwrap(), target);
+        assert_eq!(second.local_addr().unwrap(), target);
+
+        let (mut accepted_a, mut accepted_b) = if first.peer_addr().unwrap()
+            == client_a.local_addr().unwrap()
+        {
+            (first, second)
+        } else {
+            (second, first)
+        };
+
+        assert_eq!(
+            accepted_a.receive_message(Duration::from_secs(1)).unwrap(),
+            burst_a
+        );
+        assert_eq!(
+            accepted_a.receive_message(Duration::from_secs(1)).unwrap(),
+            b"demux-a-follow"
+        );
+        assert_eq!(
+            accepted_b.receive_message(Duration::from_secs(1)).unwrap(),
+            b"demux-b-init"
+        );
+
+        // 客户端 A 先关闭套接字（在 Windows 回环可能触发 WSAECONNRESET），
+        // 客户端 B 的双向收发必须不受任何影响。
+        drop(client_a);
+        let _ = accepted_a.send_message(b"demux-a-after-peer-close");
+        drop(accepted_a);
+
+        accepted_b.send_message(b"demux-b-reply").unwrap();
+        assert_eq!(
+            client_b.receive_message(Duration::from_secs(1)).unwrap(),
+            b"demux-b-reply"
+        );
+        client_b.send_message(b"demux-b-after-a-closed").unwrap();
+        assert_eq!(
+            accepted_b.receive_message(Duration::from_secs(1)).unwrap(),
+            b"demux-b-after-a-closed"
+        );
+    }
+
+    #[test]
+    fn demux_session_survives_listener_drop_and_releases_port_synchronously() {
+        let mut listener = XiaomiKcpListener::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let listener_addr = listener.local_addr().unwrap();
+
+        let mut client = XiaomiKcpSession::connect(listener_addr).unwrap();
+        client.send_message(b"demux-survive-init").unwrap();
+
+        let mut accepted = listener.accept_via_demux(Duration::from_secs(1)).unwrap();
+        assert_eq!(accepted.received_datagrams, 1);
+        // 对齐 ChannelRpcServer::accept_with_liveness：接受后立即释放监听器。
+        drop(listener);
+
+        assert_eq!(
+            accepted.receive_message(Duration::from_secs(1)).unwrap(),
+            b"demux-survive-init"
+        );
+        let payload = vec![0x3Cu8; 8_192];
+        accepted.send_message(&payload).unwrap();
+        assert_eq!(
+            client.receive_message(Duration::from_secs(1)).unwrap(),
+            payload
+        );
+        client.send_message(&payload).unwrap();
+        assert_eq!(
+            accepted.receive_message(Duration::from_secs(1)).unwrap(),
+            payload
+        );
+
+        // 释放最后一个活跃会话后，后台分用线程必须同步退出并立即归还 UDP 端口。
+        drop(accepted);
+        drop(client);
+        let rebound = UdpSocket::bind(listener_addr)
+            .expect("UDP port must be released synchronously once listener and sessions drop");
+        assert_eq!(rebound.local_addr().unwrap(), listener_addr);
     }
 }
