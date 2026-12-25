@@ -430,3 +430,180 @@ fn cancellation_after_join_releases_network_without_dialing() {
     assert_eq!(driver.joins.load(Ordering::Acquire), 1);
     assert!(restored.load(Ordering::Acquire));
 }
+
+#[test]
+fn resume_with_zero_remote_learns_peer_id_from_intro_ack_and_requests_port() {
+    use crate::wire::logical_channel::{
+        decode_connected_raw_payload_v2, encode_logical_transport_packet,
+    };
+    use logi_conn_inner_frame::Frame;
+
+    let listener = XiaomiKcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let channel = ChannelRpcClient::new();
+    let session_keys = keys();
+    let mut dial = dial(&channel, &session_keys, true);
+    dial.opening = P2pOpening::Resume {
+        local: 2,
+        remote: 0,
+        id: 77,
+    };
+    let private = dial.request.private_data.clone();
+    let worker = std::thread::spawn(move || {
+        let mut control = accept_physical(listener, true, 4, 0);
+        let (intro, inner) = logical(&mut control);
+        assert_eq!((intro.local_id, intro.remote_id, intro.logi_conn_id), (2, 0, 77));
+        assert!(inner.upgrade.unwrap().client_introduction.is_some());
+        let (_ack, _) = logical(&mut control);
+
+        // 模拟手机在 ClientIntroductionAck 中分配对端逻辑 ID=6，随后等待客户端确认与端口请求。
+        let intro_ack = upgrade_inner_frame(LogiConnUpgradeFrame {
+            frame_type: 4,
+            server_available: None,
+            server_query: None,
+            client_introduction: None,
+            client_introduction_ack: Some(LogiConnClientIntroductionAckFrame {
+                device_id: "AABBCCDD".into(),
+            }),
+        });
+        control
+            .send_message(
+                &encode_logical_transport_packet(6, 2, 77, &intro_ack, Some(&keys())).unwrap(),
+            )
+            .unwrap();
+
+        let (ack2, ack2_inner) = logical(&mut control);
+        assert_eq!((ack2.local_id, ack2.remote_id, ack2.logi_conn_id), (2, 6, 77));
+        assert!(matches!(ack2_inner.frame, Some(Frame::ResponseAck(_))));
+
+        let port_req_msg = control.receive_message(WAIT).unwrap();
+        let port_req_pkt = decode_trans_packet(&port_req_msg).unwrap();
+        assert_eq!(port_req_pkt.data_type, TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2);
+        let (dest, clear) = decode_connected_raw_payload_v2(port_req_pkt.payload, &keys()).unwrap();
+        assert_eq!(dest, 6);
+        let mut server = ChannelRpcServer::from_channel_protocol_request(&clear)
+            .unwrap()
+            .expect("应收到 RequestOfPeerPort");
+        let _ = private;
+        let reply = encode_connected_payload_v2(2, &server.open_response().unwrap(), &keys()).unwrap();
+        control
+            .send_message(&encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, &reply).unwrap())
+            .unwrap();
+
+        let mut data = server.take_socket_job().unwrap().accept().unwrap();
+        let msg = receive_encrypted_business_packet(&mut data.session, &data.transport_key, WAIT)
+            .unwrap();
+        assert_eq!(unwrap_packet_bytes(&msg).unwrap(), b"fixture-intro-ack");
+    });
+
+    let restored = Arc::new(AtomicBool::new(false));
+    let mut data = dial
+        .connect(
+            &policy(restored.clone()),
+            &WifiP2pConfig::default(),
+            endpoint,
+            &StopToken::default(),
+            || Ok(()),
+            |_| panic!("不应重复认证"),
+        )
+        .unwrap();
+    data.send_rpc(b"fixture-intro-ack").unwrap();
+    worker.join().unwrap();
+    drop(data);
+    assert!(restored.load(Ordering::Acquire));
+}
+
+#[test]
+fn resume_proactively_requests_peer_port_after_quiet_window() {
+    use crate::wire::logical_channel::decode_connected_raw_payload_v2;
+
+    let listener = XiaomiKcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let channel = ChannelRpcClient::new();
+    let session_keys = keys();
+    let dial = dial(&channel, &session_keys, true);
+    let worker = std::thread::spawn(move || {
+        let mut control = accept_physical(listener, true, 4, 0);
+        let _ = logical(&mut control);
+        let _ = logical(&mut control);
+
+        // 模拟手机在收到引入帧后静默等待客户端主动发送 RequestOfPeerPort。
+        let port_req_msg = control.receive_message(Duration::from_secs(4)).unwrap();
+        let port_req_pkt = decode_trans_packet(&port_req_msg).unwrap();
+        assert_eq!(port_req_pkt.data_type, TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2);
+        let (dest, clear) = decode_connected_raw_payload_v2(port_req_pkt.payload, &keys()).unwrap();
+        assert_eq!(dest, 8);
+        let mut server = ChannelRpcServer::from_channel_protocol_request(&clear)
+            .unwrap()
+            .expect("静默窗口后应收到 RequestOfPeerPort");
+        let reply = encode_connected_payload_v2(3, &server.open_response().unwrap(), &keys()).unwrap();
+        control
+            .send_message(&encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, &reply).unwrap())
+            .unwrap();
+
+        let mut data = server.take_socket_job().unwrap().accept().unwrap();
+        let msg = receive_encrypted_business_packet(&mut data.session, &data.transport_key, WAIT)
+            .unwrap();
+        assert_eq!(unwrap_packet_bytes(&msg).unwrap(), b"fixture-quiet-port");
+    });
+
+    let restored = Arc::new(AtomicBool::new(false));
+    let mut data = dial
+        .connect(
+            &policy(restored.clone()),
+            &WifiP2pConfig::default(),
+            endpoint,
+            &StopToken::default(),
+            || Ok(()),
+            |_| panic!("不应重复认证"),
+        )
+        .unwrap();
+    data.send_rpc(b"fixture-quiet-port").unwrap();
+    worker.join().unwrap();
+    drop(data);
+    assert!(restored.load(Ordering::Acquire));
+}
+
+#[test]
+fn resume_surfaces_plaintext_rejection_immediately_without_waiting_port_timeout() {
+    use crate::wire::logical_channel::encode_logical_transport_packet;
+
+    let listener = XiaomiKcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let channel = ChannelRpcClient::new();
+    let session_keys = keys();
+    let dial = dial(&channel, &session_keys, true);
+    let worker = std::thread::spawn(move || {
+        let mut control = accept_physical(listener, true, 4, 0);
+        let _ = logical(&mut control);
+        let _ = logical(&mut control);
+
+        let reject = response_inner_frame(LogiConnResponseFrame {
+            status: 52019,
+            ..Default::default()
+        });
+        // 不传密钥以构造 HyperOS 拒绝时可能返回的明文非零 Response。
+        control
+            .send_message(&encode_logical_transport_packet(8, 3, 77, &reject, None).unwrap())
+            .unwrap();
+        let _ = control.wait_send_drained(WAIT);
+    });
+
+    let started = std::time::Instant::now();
+    let restored = Arc::new(AtomicBool::new(false));
+    let error = dial
+        .connect(
+            &policy(restored.clone()),
+            &WifiP2pConfig::default(),
+            endpoint,
+            &StopToken::default(),
+            || Ok(()),
+            |_| Ok(()),
+        )
+        .err()
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(3), "不应等待 15s 超时");
+    assert!(error.to_string().contains("52019"), "{error:#}");
+    assert!(restored.load(Ordering::Acquire));
+    worker.join().unwrap();
+}

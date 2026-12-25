@@ -1,7 +1,10 @@
 //! Wi-Fi Direct 介质声明、升级策略与 NetBus 协商帧。平台只提供接入能力与网络信息。
 
-use crate::driver_api::wifi_p2p::{NoWifiP2pDriver, WifiInterfaceInfo, WifiP2pDriver};
-use std::sync::{Arc, Mutex};
+use crate::driver_api::wifi_p2p::{NoWifiP2pDriver, P2pJoinGuard, WifiInterfaceInfo, WifiP2pDriver};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
 use std::time::{Duration, Instant};
 use tracing::{debug, info};
 
@@ -37,6 +40,32 @@ pub struct P2pPolicy {
     observed_lan: Mutex<Option<Instant>>,
     created: Instant,
     last_advertised: Mutex<Option<bool>>,
+    active_associations: Arc<AtomicUsize>,
+    handshaking: Arc<AtomicUsize>,
+}
+
+/// 标记当前正在执行 P2P 入组或控制/数据端口握手，用于暂缓后台并发 WLAN 抢连。
+pub(crate) struct P2pHandshakeGuard(Arc<AtomicUsize>);
+
+impl Drop for P2pHandshakeGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// 包装原生入组守卫，准确维护本实例当前活跃的临时 P2P 关联计数。
+struct TrackedP2pJoinGuard {
+    inner: Option<Box<dyn P2pJoinGuard>>,
+    active: Arc<AtomicUsize>,
+}
+
+impl P2pJoinGuard for TrackedP2pJoinGuard {}
+
+impl Drop for TrackedP2pJoinGuard {
+    fn drop(&mut self) {
+        drop(self.inner.take());
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Default for P2pPolicy {
@@ -54,7 +83,32 @@ impl P2pPolicy {
             observed_lan: Mutex::new(None),
             created: Instant::now(),
             last_advertised: Mutex::new(None),
+            active_associations: Arc::new(AtomicUsize::new(0)),
+            handshaking: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// 当前实例是否正持有临时 Wi-Fi Direct 入组关联（用于阻止临时 GO 地址写入持久化局域网缓存）。
+    pub fn has_active_p2p_association(&self) -> bool {
+        self.active_associations.load(Ordering::Acquire) > 0
+    }
+
+    /// 当前实例是否正处于 P2P 入组或控制/端口握手窗口（数据通道建立后即释放，允许常规业务复用链路）。
+    pub fn is_p2p_handshaking(&self) -> bool {
+        self.handshaking.load(Ordering::Acquire) > 0
+    }
+
+    pub(crate) fn track_association(&self, guard: Box<dyn P2pJoinGuard>) -> Box<dyn P2pJoinGuard> {
+        self.active_associations.fetch_add(1, Ordering::AcqRel);
+        Box::new(TrackedP2pJoinGuard {
+            inner: Some(guard),
+            active: Arc::clone(&self.active_associations),
+        })
+    }
+
+    pub(crate) fn begin_p2p_handshake(&self) -> P2pHandshakeGuard {
+        self.handshaking.fetch_add(1, Ordering::AcqRel);
+        P2pHandshakeGuard(Arc::clone(&self.handshaking))
     }
 
     pub(crate) fn with_host(mut self, host: Arc<dyn crate::host_api::HostAdapter>) -> Self {
@@ -188,14 +242,57 @@ impl P2pPolicy {
     }
 }
 
+/// 该地址是否属于手机 Wi-Fi Direct Group Owner 的固定临时子网（`192.168.49.0/24`）。
+pub fn is_wifi_p2p_go_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            octets[0] == 192 && octets[1] == 168 && octets[2] == 49
+        }
+        std::net::IpAddr::V6(_) => false,
+    }
+}
+
+/// 该端点是否指向手机 Wi-Fi Direct Group Owner 的固定临时子网（`192.168.49.0/24`）。
+pub fn is_wifi_p2p_go_addr(addr: std::net::SocketAddr) -> bool {
+    is_wifi_p2p_go_ip(addr.ip())
+}
+
+/// 判断候选 IPv4 端点是否处于当前本机任一活动物理网卡的直连子网内。
+/// 回环地址（`127.0.0.0/8`）及未提供网卡快照的模拟测试环境（`interfaces.is_empty()`）默认放行。
+pub fn is_on_active_local_subnet(
+    endpoint: std::net::SocketAddr,
+    interfaces: &[crate::host_api::LocalInterfaceInfo],
+) -> bool {
+    let std::net::IpAddr::V4(ip) = endpoint.ip() else {
+        return false;
+    };
+    if ip.is_loopback() {
+        return true;
+    }
+    if interfaces.is_empty() {
+        return !ip.is_unspecified() && !ip.is_link_local();
+    }
+    !ip.is_unspecified()
+        && !ip.is_link_local()
+        && interfaces.iter().any(|iface| {
+            iface.running
+                && !iface.point_to_point
+                && !iface.netmask.is_unspecified()
+                && iface.address != ip
+                && (u32::from(iface.address) & u32::from(iface.netmask))
+                    == (u32::from(ip) & u32::from(iface.netmask))
+        })
+}
+
 /// 该地址是否构成“对端已在局域网内”的证据：私有 IPv4、且不是 P2P 直连网段
 /// `192.168.49.0/24`（手机当 GO 时的固定子网）。
 pub fn addr_is_lan(addr: std::net::SocketAddr) -> bool {
     match addr.ip() {
         std::net::IpAddr::V4(ip) => {
-            let octets = ip.octets();
-            let is_p2p_subnet = octets[0] == 192 && octets[1] == 168 && octets[2] == 49;
-            ip.is_private() && !is_p2p_subnet && !ip.is_link_local()
+            ip.is_private()
+                && !is_wifi_p2p_go_ip(std::net::IpAddr::V4(ip))
+                && !ip.is_link_local()
         }
         std::net::IpAddr::V6(_) => false,
     }
@@ -416,6 +513,59 @@ mod tests {
         assert!(!addr_is_lan(addr("8.8.8.8:53")));
         assert!(!addr_is_lan(addr("169.254.10.1:1234")));
         assert!(!addr_is_lan(addr("[fe80::1]:1234")));
+        assert!(is_wifi_p2p_go_addr(addr("192.168.49.1:44523")));
+        assert!(is_wifi_p2p_go_addr(addr("192.168.49.88:52117")));
+        assert!(!is_wifi_p2p_go_addr(addr("192.168.43.1:52117")));
+        assert!(!is_wifi_p2p_go_addr(addr("192.168.1.1:52117")));
+        assert!(!is_wifi_p2p_go_addr(addr("127.0.0.1:52117")));
+        assert!(!is_wifi_p2p_go_addr(addr("192.0.2.1:52117")));
+    }
+
+    #[test]
+    fn active_local_subnet_filters_stale_off_subnet_and_allows_joined_p2p_or_router() {
+        use crate::host_api::LocalInterfaceInfo;
+        let home_wifi = [LocalInterfaceInfo {
+            name: "wlan0".into(),
+            address: "192.168.1.15".parse().unwrap(),
+            netmask: "255.255.255.0".parse().unwrap(),
+            running: true,
+            point_to_point: false,
+        }];
+        assert!(!is_on_active_local_subnet(addr("192.168.49.1:52117"), &home_wifi));
+        assert!(is_on_active_local_subnet(addr("192.168.1.20:52117"), &home_wifi));
+        assert!(is_on_active_local_subnet(addr("127.0.0.1:52117"), &home_wifi));
+
+        let joined_p2p = [LocalInterfaceInfo {
+            name: "wlan0".into(),
+            address: "192.168.49.2".parse().unwrap(),
+            netmask: "255.255.255.0".parse().unwrap(),
+            running: true,
+            point_to_point: false,
+        }];
+        assert!(is_on_active_local_subnet(addr("192.168.49.1:52117"), &joined_p2p));
+        assert!(is_on_active_local_subnet(addr("192.0.2.10:52117"), &[]));
+    }
+
+    #[test]
+    fn p2p_policy_tracks_handshake_and_association_lifetimes() {
+        struct DummyGuard;
+        impl P2pJoinGuard for DummyGuard {}
+
+        let policy = P2pPolicy::default();
+        assert!(!policy.is_p2p_handshaking());
+        assert!(!policy.has_active_p2p_association());
+
+        let hs = policy.begin_p2p_handshake();
+        let assoc = policy.track_association(Box::new(DummyGuard));
+        assert!(policy.is_p2p_handshaking());
+        assert!(policy.has_active_p2p_association());
+
+        drop(hs);
+        assert!(!policy.is_p2p_handshaking());
+        assert!(policy.has_active_p2p_association());
+
+        drop(assoc);
+        assert!(!policy.has_active_p2p_association());
     }
 
     /// 确认缺少可用 P2P 后端时不会声明或允许 Wi-Fi Direct 升级。

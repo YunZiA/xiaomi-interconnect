@@ -1114,4 +1114,121 @@ mod mock_ble {
         right.stop().unwrap();
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn discovered_connect_skips_stale_off_subnet_p2p_endpoint_but_allows_active_subnet() {
+        struct DynamicInterfaceHost {
+            snapshot: HostSnapshot,
+            interfaces: Mutex<Vec<LocalInterfaceInfo>>,
+        }
+        impl HostAdapter for DynamicInterfaceHost {
+            fn snapshot(&self) -> HostSnapshot {
+                self.snapshot.clone()
+            }
+            fn hardware_descriptor(&self) -> HardwareDescriptor {
+                ["fixture"; 4].map(String::from).into()
+            }
+            fn local_interfaces(&self) -> Vec<LocalInterfaceInfo> {
+                self.interfaces.lock().unwrap().clone()
+            }
+            fn local_network_identity(&self) -> LocalNetworkIdentity {
+                LocalNetworkIdentity::default()
+            }
+        }
+
+        let authority = TestAuthority::new();
+        let (left_profile, left_identity) = authority.identity("fixture-account");
+        let (_, peer_identity) = authority.identity("fixture-account");
+        let left_short_id = ShortDeviceId::from_cert_did(&left_identity.did).unwrap();
+        let peer_short_id = ShortDeviceId::from_cert_did(&peer_identity.did).unwrap();
+        let root = std::env::temp_dir().join(format!("sdk-active-subnet-{}", uuid::Uuid::new_v4()));
+        left_profile.save(&BootstrapPaths::for_data_dir(&root).profile).unwrap();
+
+        let host = Arc::new(DynamicInterfaceHost {
+            snapshot: HostSnapshot {
+                revision: 1,
+                identity_revision: 1,
+                account: Some(AccountIdentity {
+                    user_id: "fixture-account".into(),
+                    account_hash: account_hash_for_uid("fixture-account"),
+                }),
+                local_device: LocalDeviceDescriptor {
+                    device_id: left_profile.did().into(),
+                    device_name: "fixture-left".into(),
+                    device_type: 4,
+                    local_ble_short_id: left_short_id,
+                    model_name: "fixture".into(),
+                    capabilities: LocalCapabilities {
+                        business_services: Vec::new(),
+                        mdns_extensions: Vec::new(),
+                    },
+                },
+            },
+            interfaces: Mutex::new(vec![LocalInterfaceInfo {
+                name: "wlan0".into(),
+                address: "192.168.1.15".parse().unwrap(),
+                netmask: "255.255.255.0".parse().unwrap(),
+                running: true,
+                point_to_point: false,
+            }]),
+        });
+        let mut config = EngineConfig::new(root.clone());
+        config.network.discovery_enabled = false;
+        config.network.bind_port = 0;
+        let engine = InterconnectEngine::new(
+            config,
+            host.clone(),
+            Arc::new(TestIdentity(left_identity)),
+            DriverSet::default(),
+        )
+        .unwrap();
+        engine.start().unwrap();
+
+        // 向被动发现写入退组后残留的 192.168.49.1:52117 记录。
+        let mut adv = crate::ble_proto::build_fcc0_service_data(
+            peer_short_id.to_bytes(),
+            account_hash_for_uid("fixture-account"),
+            "示例手机",
+            &[],
+        );
+        adv[2] = 1;
+        let parsed = crate::ble_proto::XiaomiBleAdvertisement::parse_fcc0(
+            Default::default(),
+            None,
+            &adv,
+        )
+        .unwrap();
+        let mut candidate =
+            crate::discovery::mdns::DiscoveredXiaomiDevice::from_ble_advertisement(&parsed)
+                .unwrap();
+        candidate.ip_addresses = vec!["192.168.49.1".into()];
+        candidate.kcp_port = Some(52117);
+        engine.discovery().unwrap().record_ble_device(candidate);
+
+        // 本机活动网卡在 192.168.1.0/24 时，残留的 192.168.49.1 被立即跳过，不发起 20s 盲拨。
+        assert_eq!(
+            engine
+                .connect_discovered_peer(&peer_short_id.to_string())
+                .err()
+                .unwrap()
+                .code(),
+            crate::sdk::SdkErrorCode::NotFound
+        );
+
+        // 当本机网卡切入 192.168.49.0/24（已入组 P2P 或真实路由器网段）时允许建立连接任务。
+        *host.interfaces.lock().unwrap() = vec![LocalInterfaceInfo {
+            name: "wlan0".into(),
+            address: "192.168.49.2".parse().unwrap(),
+            netmask: "255.255.255.0".parse().unwrap(),
+            running: true,
+            point_to_point: false,
+        }];
+        let task = engine
+            .connect_discovered_peer(&peer_short_id.to_string())
+            .unwrap();
+        task.cancel();
+
+        engine.stop().unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

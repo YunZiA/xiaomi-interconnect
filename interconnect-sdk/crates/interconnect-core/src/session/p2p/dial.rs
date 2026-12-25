@@ -2,8 +2,8 @@
 
 use super::P2pDataChannel;
 use crate::transport::p2p::{
-    client_introduction, connect_control_session, encode_physical_open,
-    encode_physical_sync, P2pPhysicalInfo, P2pPolicy, P2P_MEDIUM_TYPE,
+    client_introduction, connect_control_session_from, encode_physical_open, encode_physical_sync,
+    resolve_p2p_frequency_mhz, P2pPhysicalInfo, P2pPolicy, P2P_MEDIUM_TYPE,
 };
 use crate::{
     auth::d2d_cipher::DirectionalD2dKeys,
@@ -26,7 +26,7 @@ use crate::{
     wire::{
         kcp::XiaomiKcpSession,
         logical_channel::{
-            decode_connected_payload, decode_connected_raw_payload_v2,
+            decode_connected_payload, decode_connected_payload_v2, decode_connected_raw_payload_v2,
             decode_protocol_logical_frame, decode_typed_module_payload,
             encode_connected_payload_v2, encode_logical_transport_packet,
             encode_protocol_miconnect_frame, PayloadModule,
@@ -238,11 +238,7 @@ impl P2pDial<'_> {
             }
             P2pOpening::Resume { local, remote, id } => {
                 let wifi = policy.local_wifi_info();
-                let frequency = if config.channel >= 2400 {
-                    config.channel
-                } else {
-                    wifi.frequency_mhz
-                };
+                let frequency = resolve_p2p_frequency_mhz(config.channel, wifi.frequency_mhz);
                 Ok(ControlOpening {
                     root: None,
                     service: Route {
@@ -289,43 +285,74 @@ impl P2pDial<'_> {
         ensure!(endpoint.port() != 0, "P2P KCP 端口为零");
         ensure!(self.device_type != 0 && self.identity.is_none_or(|id| id.device_type == self.device_type),
             "直连设备类型缺失或与认证身份不匹配");
-        if let P2pOpening::Resume { local, remote, id } = self.opening {
-            ensure!(
-                local != 0 && remote != 0 && id != 0,
-                "P2P 续接缺少 BLE 路由地址"
-            );
+        if let P2pOpening::Resume { local, remote: _, id } = self.opening {
+            ensure!(local != 0 && id != 0, "P2P 续接缺少 BLE 路由地址");
         }
         ensure!(policy.p2p_upgrade_allowed(false), "Wi-Fi Direct 升级不可用");
+        let _handshake = policy.begin_p2p_handshake();
         let association = policy.join_for_service(&self.request.service_name, false, config, stop, &check)?;
         check()?;
         let mut auth =
             BleAuthentication::new(self.identity.cloned(), self.keys, self.peer_key_index);
         let mut opening = self.prepare_control(policy, config, association.local_addr, &auth)?;
-        let mut control = connect_control_session(
+        let mut control = connect_control_session_from(
+            Some(association.local_addr),
             endpoint,
             opening.attempts,
             Duration::from_millis(200),
             check,
         )?;
         control.send_message(&opening.physical)?;
+        tracing::info!("P2P KCP 控制连接已建立，已发送物理同步请求");
         let mut service = opening.service;
         let mut mc = opening.root;
         let start = Instant::now();
         let mut received = false;
         let mut requested = mc.is_none();
+        let mut introduced_at: Option<Instant> = None;
+        let mut port_request_sent = false;
         loop {
             check()?;
-            ensure!(
-                start.elapsed() < opening.port_timeout,
-                "等待 P2P 业务端口超时"
-            );
-            ensure!(
-                received || start.elapsed() < opening.first_response_timeout,
-                "等待 P2P 控制响应超时"
-            );
+            if start.elapsed() >= opening.port_timeout {
+                tracing::warn!(
+                    elapsed_ms = start.elapsed().as_millis() as u64,
+                    "等待 P2P 业务端口超时"
+                );
+                bail!("等待 P2P 业务端口超时");
+            }
+            if !received && start.elapsed() >= opening.first_response_timeout {
+                tracing::warn!(
+                    elapsed_ms = start.elapsed().as_millis() as u64,
+                    "等待 P2P 控制响应超时"
+                );
+                bail!("等待 P2P 控制响应超时");
+            }
             let msg = match control.receive_message(Duration::from_millis(250)) {
                 Ok(msg) => msg,
-                Err(error) if is_kcp_timeout(&error) => continue,
+                Err(error) if is_kcp_timeout(&error) => {
+                    // 续接模式下部分机型等待客户端在升级引入后显式发送 RequestOfPeerPort。
+                    if matches!(self.opening, P2pOpening::Resume { .. })
+                        && !port_request_sent
+                        && service.remote != 0
+                        && introduced_at
+                            .is_some_and(|at| at.elapsed() >= Duration::from_millis(1200))
+                    {
+                        if let Some(keys) = auth.active_keys.as_ref() {
+                            let data = encode_connected_payload_v2(
+                                service.remote,
+                                &self.channel.peer_port_request_protocol()?,
+                                keys,
+                            )?;
+                            control.send_message(&encode_trans_packet(
+                                TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
+                                &data,
+                            )?)?;
+                            port_request_sent = true;
+                            tracing::info!("P2P 续接静默窗口到期，主动请求业务数据端口");
+                        }
+                    }
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             received = true;
@@ -338,7 +365,9 @@ impl P2pDial<'_> {
                     decode_connected_payload(payload, keys).ok()
                 }
                 (Some(TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2), Some(keys)) => {
-                    decode_connected_raw_payload_v2(payload, keys).ok()
+                    decode_connected_raw_payload_v2(payload, keys)
+                        .or_else(|_| decode_connected_payload_v2(payload, keys))
+                        .ok()
                 }
                 (Some(TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2), None) => {
                     decode_phys_reuse_payload_v2(payload).ok().and_then(
@@ -367,6 +396,10 @@ impl P2pDial<'_> {
                 {
                     self.channel.validate_compatible_open_response(body)?;
                     let port = ResponseOfPeerPort::decode(proto.payload)?;
+                    tracing::info!(
+                        elapsed_ms = start.elapsed().as_millis() as u64,
+                        "收到 P2P 业务数据端口应答"
+                    );
                     let address = SocketAddr::new(endpoint.ip(), u16::try_from(port.port)?);
                     let active = super::data::ActiveRoute {
                         local: service.local,
@@ -439,6 +472,7 @@ impl P2pDial<'_> {
                             "对端拒绝 P2P 物理同步，状态码 {}",
                             response.result_code
                         );
+                        tracing::info!("收到 P2P 物理同步应答");
                         if let Some(embedded) = decode_miconnect_frame(&response.conn_private_data)
                             .ok()
                             .and_then(|mc| mc.frame_v0)
@@ -449,6 +483,8 @@ impl P2pDial<'_> {
                             (&auth.active_keys, opening.introduction.take())
                         {
                             service.introduce(&mut control, intro, keys)?;
+                            introduced_at = Some(Instant::now());
+                            tracing::info!("已发送 P2P ClientIntroduction 升级引入帧");
                         }
                         if v0.logi_conn_frames.is_empty() {
                             if let Some(packet) = opening.first_packet.take() {
@@ -471,12 +507,14 @@ impl P2pDial<'_> {
                     is_root,
                     frame,
                     &mut auth,
+                    &mut port_request_sent,
                     &mut learned,
                 )?;
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_logical(
         &self,
         control: &mut XiaomiKcpSession,
@@ -484,10 +522,32 @@ impl P2pDial<'_> {
         is_root: bool,
         frame: &LogiConnFrame,
         auth: &mut BleAuthentication,
+        port_request_sent: &mut bool,
         learned: &mut impl FnMut(([u8; 32], u32)) -> Result<()>,
     ) -> Result<()> {
-        let Ok(inner) = decode_protocol_logical_frame(frame, auth.active_keys.as_ref()) else {
-            return Ok(());
+        let inner = match decode_protocol_logical_frame(frame, auth.active_keys.as_ref()) {
+            Ok(inner) => inner,
+            Err(_) => {
+                // HyperOS 拒绝业务路由或重置升级时可能返回明文非零 Response，立即透出避免空等 15 秒。
+                if !frame.encrypt {
+                    if let Ok(plain) = decode_protocol_logical_frame(frame, None) {
+                        if let Some(Frame::Response(ref response)) = plain.frame {
+                            if response.status != 0 {
+                                tracing::warn!(
+                                    status = response.status,
+                                    "P2P 业务通道返回明文拒绝应答"
+                                );
+                                bail!("P2P 业务通道被拒绝，状态码 {}", response.status);
+                            }
+                        }
+                        if plain.upgrade.as_ref().is_some_and(|u| u.frame_type == 5) {
+                            tracing::warn!("对端重置了 P2P 升级协商");
+                            bail!("对端重置了 P2P 升级协商");
+                        }
+                    }
+                }
+                return Ok(());
+            }
         };
         if frame.local_id != 0 {
             route.remote = u8::try_from(frame.local_id)?;
@@ -497,13 +557,52 @@ impl P2pDial<'_> {
             u8::try_from(frame.local_id)?.max(1),
             frame.logi_conn_id,
         );
+        if let Some(upgrade) = &inner.upgrade {
+            if upgrade.frame_type == 5 {
+                tracing::warn!("对端重置了 P2P 升级协商");
+                bail!("对端重置了 P2P 升级协商");
+            }
+        }
+        let is_intro_ack = inner
+            .upgrade
+            .as_ref()
+            .is_some_and(|u| u.client_introduction_ack.is_some() || u.frame_type == 4)
+            || matches!(inner.frame, Some(Frame::ClientIntroductionAck(_)));
+        if is_intro_ack {
+            tracing::info!("收到 P2P ClientIntroductionAck 确认");
+            if inner.frame.is_none() || matches!(inner.frame, Some(Frame::ClientIntroductionAck(_))) {
+                control.send_message(&encode_logical_transport_packet(
+                    route.local,
+                    route.remote,
+                    route.id,
+                    &accepted_response_ack(),
+                    auth.active_keys.as_ref(),
+                )?)?;
+                if !is_root && !*port_request_sent && route.remote != 0 {
+                    if let Some(keys) = &auth.active_keys {
+                        let data = encode_connected_payload_v2(
+                            route.remote,
+                            &self.channel.peer_port_request_protocol()?,
+                            keys,
+                        )?;
+                        control.send_message(&encode_trans_packet(
+                            TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
+                            &data,
+                        )?)?;
+                        *port_request_sent = true;
+                    }
+                }
+            }
+        }
         match inner.frame {
             Some(Frame::Response(response)) => {
-                ensure!(
-                    is_root || response.status == 0,
-                    "P2P 业务通道被拒绝，状态码 {}",
-                    response.status
-                );
+                if !is_root && response.status != 0 {
+                    tracing::warn!(
+                        count = u64::from(response.status),
+                        "P2P 业务通道被拒绝"
+                    );
+                    bail!("P2P 业务通道被拒绝，状态码 {}", response.status);
+                }
                 control.send_message(&encode_logical_transport_packet(
                     route.local,
                     route.remote,
@@ -523,7 +622,11 @@ impl P2pDial<'_> {
                                 keys,
                             )?)?;
                         }
-                    } else if !is_root && route.used_auth {
+                    } else if !is_root
+                        && !*port_request_sent
+                        && route.remote != 0
+                        && (route.used_auth || matches!(self.opening, P2pOpening::Resume { .. }))
+                    {
                         let data = encode_connected_payload_v2(
                             route.remote,
                             &self.channel.peer_port_request_protocol()?,
@@ -533,6 +636,7 @@ impl P2pDial<'_> {
                             TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
                             &data,
                         )?)?;
+                        *port_request_sent = true;
                     }
                 }
             }

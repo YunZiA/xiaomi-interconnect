@@ -99,18 +99,54 @@ pub fn client_introduction(
     }
 }
 
+/// 将手机 `WifiP2pConfig.channel`（可能为 MHz 中心频率或 2.4G/5G 信道号）归一化为 MHz 频率；
+/// 无法识别时回退本机网卡频率。
+pub fn resolve_p2p_frequency_mhz(config_channel: u32, local_frequency_mhz: u32) -> u32 {
+    if config_channel >= 2400 {
+        config_channel
+    } else if (1..=13).contains(&config_channel) {
+        2407 + config_channel * 5
+    } else if config_channel == 14 {
+        2484
+    } else if (32..=177).contains(&config_channel) {
+        5000 + config_channel * 5
+    } else {
+        local_frequency_mhz
+    }
+}
+
 /// 刚完成 Wi-Fi Direct 关联时允许在有限次数内重试控制套接字；
 /// 每次尝试前复核调用者的运行代次与业务准入。
 pub fn connect_control_session(
     remote_addr: SocketAddr,
     attempts: u8,
     delay: Duration,
+    check: impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<XiaomiKcpSession> {
+    connect_control_session_from(None, remote_addr, attempts, delay, check)
+}
+
+/// 与 [`connect_control_session`] 相同，但在提供本机 P2P 地址时优先绑定该源地址，
+/// 避免多网卡或代理虚拟网卡下控制报文被默认路由劫持。
+pub fn connect_control_session_from(
+    local_ip: Option<std::net::IpAddr>,
+    remote_addr: SocketAddr,
+    attempts: u8,
+    delay: Duration,
     mut check: impl FnMut() -> anyhow::Result<()>,
 ) -> anyhow::Result<XiaomiKcpSession> {
+    let bind_ip = local_ip.filter(|ip| {
+        !ip.is_unspecified() && !ip.is_loopback() && ip.is_ipv4() == remote_addr.is_ipv4()
+    });
     let mut last_error = None;
     for attempt in 0..attempts {
         check()?;
-        match XiaomiKcpSession::connect(remote_addr) {
+        let connected = match bind_ip {
+            Some(ip) => XiaomiKcpSession::bind_and_connect(SocketAddr::new(ip, 0), remote_addr)
+                .or_else(|_| XiaomiKcpSession::connect(remote_addr)),
+            None => XiaomiKcpSession::connect(remote_addr),
+        };
+        match connected {
             Ok(session) => return Ok(session),
             Err(error) => {
                 last_error = Some(error);
@@ -222,6 +258,20 @@ mod tests {
             (config.medium_type, config.frequency, config.band_or_cap),
             (P2P_MEDIUM_TYPE, 2412, 0x31)
         );
+    }
+
+    #[test]
+    fn resolve_p2p_frequency_handles_mhz_channels_and_fallback() {
+        assert_eq!(resolve_p2p_frequency_mhz(5745, 5180), 5745);
+        assert_eq!(resolve_p2p_frequency_mhz(1, 5180), 2412);
+        assert_eq!(resolve_p2p_frequency_mhz(6, 5180), 2437);
+        assert_eq!(resolve_p2p_frequency_mhz(11, 5180), 2462);
+        assert_eq!(resolve_p2p_frequency_mhz(14, 5180), 2484);
+        assert_eq!(resolve_p2p_frequency_mhz(36, 2412), 5180);
+        assert_eq!(resolve_p2p_frequency_mhz(149, 2412), 5745);
+        assert_eq!(resolve_p2p_frequency_mhz(165, 2412), 5825);
+        assert_eq!(resolve_p2p_frequency_mhz(0, 5220), 5220);
+        assert_eq!(resolve_p2p_frequency_mhz(20, 5220), 5220);
     }
 
     #[test]

@@ -534,6 +534,10 @@ impl Runtime {
                         }
                     }
                 }
+                let ephemeral_p2p_endpoint = self.p2p_policy.has_active_p2p_association()
+                    && ip
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(crate::continuity::transport::p2p::is_wifi_p2p_go_ip);
                 if let Some(account) = self.current_credential() {
                     let _ = crate::continuity::discovery::endpoint_cache::upsert_endpoint_entry(
                         &self.identity_data_dir(),
@@ -544,7 +548,7 @@ impl Runtime {
                                 "device_type".into(),
                                 serde_json::Value::from(metadata.device_type),
                             );
-                            if !ip.is_empty() && port != 0 {
+                            if !ip.is_empty() && port != 0 && !ephemeral_p2p_endpoint {
                                 obj.insert("ip".into(), serde_json::Value::from(ip.clone()));
                                 obj.insert("kcp_port".into(), serde_json::Value::from(port));
                             } else if medium == MediumKind::Ble {
@@ -773,7 +777,8 @@ impl Runtime {
         attempts: &mut RecentAttempts,
     ) {
         use interconnect_core::sdk::host_adapter::HostAdapter;
-        if !snapshot.wlan_connect_ready {
+        // P2P 入组与端口握手期间暂缓后台 WLAN 自动抢连，待 P2P 数据通道就绪后再放开共享。
+        if !snapshot.wlan_connect_ready || self.p2p_policy.is_p2p_handshaking() {
             return;
         }
         let host = self.sdk_host.snapshot();
@@ -799,12 +804,15 @@ impl Runtime {
                     if !addr.is_ipv4() {
                         return false;
                     }
+                    let ifaces =
+                        local_interfaces.get_or_insert_with(|| self.sdk_host.local_interfaces());
+                    if !crate::continuity::transport::p2p::is_on_active_local_subnet(*addr, ifaces) {
+                        return false;
+                    }
                     if snapshot
                         .wlan_endpoint
                         .is_some_and(|bound| bound.port() == addr.port())
                     {
-                        let ifaces = local_interfaces
-                            .get_or_insert_with(|| self.sdk_host.local_interfaces());
                         return !is_local_wlan_endpoint(*addr, snapshot.wlan_endpoint, ifaces);
                     }
                     true

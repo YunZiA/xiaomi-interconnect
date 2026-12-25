@@ -13,8 +13,16 @@ use crate::{
     message_center::{decode_compatible_topic_sync_records, TopicEnvelope, TopicRegistry, TopicRouteContext},
     domain::channel::{AuthenticatedTrust, ChannelDirection, MediumKind},
     wire::{
-        logical_channel::{decode_protocol_logical_frame, decode_typed_module_payload, encode_connected_module_payload_v2, encode_protocol_miconnect_frame, encode_typed_module_payload, PayloadModule},
-        netbus_frame::{decode_phys_reuse_payload, decode_phys_reuse_payload_v2, logi_conn_inner_frame::Frame, request_inner_frame, LogiConnFrame, TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, TRANS_DATA_TYPE_LOGICAL_PROTOCOL},
+        logical_channel::{
+            decode_connected_payload, decode_connected_payload_v2, decode_protocol_logical_frame,
+            decode_typed_module_payload, encode_connected_module_payload_v2,
+            encode_protocol_miconnect_frame, encode_typed_module_payload, PayloadModule,
+        },
+        netbus_frame::{
+            decode_phys_reuse_payload, decode_phys_reuse_payload_v2,
+            logi_conn_inner_frame::Frame, request_inner_frame, LogiConnFrame,
+            TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
+        },
         sync_frame::TrustedDeviceInfoFrame,
         trans_packet::encode_trans_packet,
     },
@@ -123,22 +131,25 @@ impl WlanTopicSession {
     /// 返回是否属于主线路；非主线路仍由物理轮询者交给 RPC 协商器。
     pub(super) fn handle_payload(&mut self, auth: &mut AuthenticatedWlan, local_info: &TrustedDeviceInfoFrame,
         topics: &TopicRegistry, data_type: u8, payload: &[u8], stop: &StopToken) -> Result<bool> {
-        let (destination, encrypted, body) = if data_type == TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2 {
-            decode_phys_reuse_payload_v2(payload)?
+        let destination = if data_type == TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2 {
+            decode_phys_reuse_payload_v2(payload)?.0
         } else {
-            let (destination, body) = decode_phys_reuse_payload(payload)?;
-            (destination, true, body)
+            decode_phys_reuse_payload(payload)?.0
         };
         if destination != self.root_ids.0 { return Ok(false); }
         ensure!(self.connected(), "MessageCenter 主线路尚未开通");
-        let clear = if encrypted { auth.keys().open_inbound(body)? } else { body.to_vec() };
+        let (_, clear) = if data_type == TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2 {
+            // 统一复用 logical_channel 的 payload-v2 解包契约：已通过同账号认证的 WLAN 逻辑根线路上，
+            // HyperOS 对 Networking 与 MessageCenter 既可能发送 marker=1（D2D 密文），也可能发送 marker=0（明文规范模块帧）。
+            decode_connected_payload_v2(payload, auth.keys())?
+        } else {
+            decode_connected_payload(payload, auth.keys())?
+        };
         let (module, body) = decode_typed_module_payload(&clear)?;
         if module == PayloadModule::Networking {
-            // 原生 v2 Networking 控制面按确认线路允许明文；该例外绝不延伸到业务 Topic。
             self.networking.handle(auth, local_info, body)?;
             return Ok(true);
         }
-        ensure!(encrypted, "MessageCenter 业务正文必须经过 D2D 认证");
         let route = TopicRouteContext {
             peer: auth.peer_identity().context("MessageCenter 缺少已认证身份")?,
             medium: MediumKind::Wlan,
@@ -442,6 +453,272 @@ mod tests {
 
         let expected_offline = build_device_offline_notify(&local_info).expect("expected offline notify");
         assert_eq!(frames[1], expected_offline);
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn authenticated_wlan_message_center_accepts_v2_marker_zero_and_one_while_rejecting_invalid_frames() {
+        use crate::message_center::{
+            build_static_topic_sync, encode_addressed_dynamic_topic_message, DynamicTopicRecord,
+            StaticTopicRecord, TopicContext, TopicHandler, TopicKey,
+        };
+        use crate::wire::netbus_frame::{
+            encode_phys_reuse_payload, encode_phys_reuse_payload_v2,
+            TRANS_DATA_TYPE_LOGICAL_PAYLOAD,
+        };
+        use crate::wire::sync_frame::build_message_center_sync;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct RecordingHandler {
+            received: Mutex<Vec<(TopicKey, Vec<u8>)>>,
+            reply_payload: Option<Vec<u8>>,
+        }
+
+        impl TopicHandler for RecordingHandler {
+            fn on_payload(&self, ctx: &TopicContext, payload: TopicEnvelope) -> Result<()> {
+                self.received
+                    .lock()
+                    .unwrap()
+                    .push((payload.key.clone(), payload.extend_data));
+                if let Some(reply) = &self.reply_payload {
+                    let _ = ctx.reply_tracked(Vec::new(), reply.clone())?;
+                }
+                Ok(())
+            }
+        }
+
+        let authority = TestAuthority::new();
+        let (server_profile, server_identity) = authority.identity("fixture-account");
+        let (client_profile, client_identity) = authority.identity("fixture-account");
+        let root = std::env::temp_dir().join(format!("sdk-topic-v2-{}", uuid::Uuid::new_v4()));
+        let server_root = root.clone();
+        let listener = XiaomiKcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let endpoint = listener.local_addr().unwrap();
+
+        let server_info = TrustedDeviceInfoFrame {
+            device_name: "Demo-PC".to_owned(),
+            device_type: 4,
+            device_id: server_profile.device_id_short_hex(),
+            device_id_short: server_profile.device_id_short_hex(),
+            build_region: "cn".to_owned(),
+            adv_key: vec![0xAB; 32],
+            medium_types: 0,
+            ..Default::default()
+        };
+        let client_short = client_profile.device_id_short_hex();
+        let server_short = server_profile.device_id_short_hex();
+
+        let server = std::thread::spawn(move || {
+            let stop = StopToken::default();
+            let mut stores = IdentityStores::load_for_generation(
+                BootstrapPaths::for_data_dir(&server_root.join("server")),
+                &server_identity,
+                stop.clone(),
+            )
+            .unwrap();
+            let socket = listener.accept(Duration::from_secs(5)).unwrap();
+            let mut auth = accept_authenticated(
+                socket,
+                &server_identity,
+                &server_profile,
+                "测试服务端",
+                &mut stores,
+                &P2pPolicy::default(),
+                &stop,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let mut topic = WlanTopicSession::new(&auth);
+            let mut server_queue = VecDeque::new();
+            let req = recv_logical_frame(&mut auth, &mut server_queue);
+            topic.handle_logical(&mut auth, &req).unwrap();
+
+            let topics = TopicRegistry::default();
+            let static_handler = Arc::new(RecordingHandler::default());
+            let dynamic_handler = Arc::new(RecordingHandler {
+                received: Mutex::new(Vec::new()),
+                reply_payload: Some(b"ack-reply".to_vec()),
+            });
+            topics
+                .register(TopicKey::Static(2), static_handler.clone())
+                .unwrap();
+            topics
+                .register(
+                    TopicKey::Dynamic("notifi_trans".into()),
+                    dynamic_handler.clone(),
+                )
+                .unwrap();
+
+            let dest = auth.route_ids().0;
+            let static_sync = build_static_topic_sync(&[StaticTopicRecord {
+                topic_id: 2,
+                sequence: 1,
+                base_data: vec![0x01],
+                extend_data: b"plain-clip".to_vec(),
+            }])
+            .unwrap();
+            let static_module =
+                encode_typed_module_payload(PayloadModule::MessageCenter, &static_sync).unwrap();
+            let v2_plain_static =
+                encode_phys_reuse_payload_v2(dest, false, &static_module).unwrap();
+            assert!(topic
+                .handle_payload(
+                    &mut auth,
+                    &server_info,
+                    &topics,
+                    TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
+                    &v2_plain_static,
+                    &stop,
+                )
+                .unwrap());
+
+            let dynamic_topic = encode_addressed_dynamic_topic_message(
+                &DynamicTopicRecord {
+                    sequence: 2,
+                    topic_name: "notifi_trans".into(),
+                    extend_data: b"{\"className\":\"key_callback\"}".to_vec(),
+                },
+                &client_short,
+                &[server_short],
+            )
+            .unwrap();
+            let dynamic_sync = build_message_center_sync(&dynamic_topic).unwrap();
+            let dynamic_module =
+                encode_typed_module_payload(PayloadModule::MessageCenter, &dynamic_sync).unwrap();
+            let v2_plain_dynamic =
+                encode_phys_reuse_payload_v2(dest, false, &dynamic_module).unwrap();
+            assert!(topic
+                .handle_payload(
+                    &mut auth,
+                    &server_info,
+                    &topics,
+                    TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
+                    &v2_plain_dynamic,
+                    &stop,
+                )
+                .unwrap());
+
+            // 构造对端视角加密的 marker=1 载荷（服务端 inbound 密钥对应对端 outbound 密钥）。
+            let peer_keys = crate::auth::d2d_cipher::DirectionalD2dKeys {
+                outbound: auth.keys().inbound.clone(),
+                inbound: auth.keys().outbound.clone(),
+            };
+            let v2_encrypted =
+                encode_connected_module_payload_v2(dest, &static_module, &peer_keys).unwrap();
+            assert!(topic
+                .handle_payload(
+                    &mut auth,
+                    &server_info,
+                    &topics,
+                    TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
+                    &v2_encrypted,
+                    &stop,
+                )
+                .unwrap());
+
+            // 篡改 marker=1 密文必须被拒绝。
+            let mut tampered = v2_encrypted.clone();
+            let last = tampered.len() - 1;
+            tampered[last] ^= 0xFF;
+            assert!(topic
+                .handle_payload(
+                    &mut auth,
+                    &server_info,
+                    &topics,
+                    TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
+                    &tampered,
+                    &stop,
+                )
+                .is_err());
+
+            // type-4 未加密明文必须被拒绝。
+            let type4_plain = encode_phys_reuse_payload(dest, &static_module).unwrap();
+            assert!(topic
+                .handle_payload(
+                    &mut auth,
+                    &server_info,
+                    &topics,
+                    TRANS_DATA_TYPE_LOGICAL_PAYLOAD,
+                    &type4_plain,
+                    &stop,
+                )
+                .is_err());
+
+            // marker=0 的非规范损坏正文必须被拒绝。
+            let malformed_module =
+                encode_typed_module_payload(PayloadModule::MessageCenter, &[0xFF, 0x00]).unwrap();
+            let malformed_v2 =
+                encode_phys_reuse_payload_v2(dest, false, &malformed_module).unwrap();
+            assert!(topic
+                .handle_payload(
+                    &mut auth,
+                    &server_info,
+                    &topics,
+                    TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
+                    &malformed_v2,
+                    &stop,
+                )
+                .is_err());
+
+            assert_eq!(static_handler.received.lock().unwrap().len(), 2);
+            assert_eq!(dynamic_handler.received.lock().unwrap().len(), 1);
+            std::thread::sleep(Duration::from_millis(50));
+        });
+
+        let stop = StopToken::default();
+        let mut stores = IdentityStores::load_for_generation(
+            BootstrapPaths::for_data_dir(&root.join("client")),
+            &client_identity,
+            stop.clone(),
+        )
+        .unwrap();
+        let mut client = connect_authenticated(
+            endpoint,
+            &client_identity,
+            &client_profile,
+            "测试客户端",
+            &mut stores,
+            &P2pPolicy::default(),
+            &stop,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let (local_id, peer_id, conn_id) = client.route_ids();
+        let req = request_inner_frame(master_message_center_request());
+        let req_pkt =
+            encode_protocol_miconnect_frame(local_id, peer_id, conn_id, &req, Some(client.keys()))
+                .unwrap();
+        client
+            .transport()
+            .send_message(&encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &req_pkt).unwrap())
+            .unwrap();
+
+        // 验证服务端对动态 notifi_trans 的回包仍以 marker=1 D2D 加密发出。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_encrypted_reply = false;
+        while Instant::now() < deadline && !got_encrypted_reply {
+            for msg in client.poll_messages().unwrap() {
+                let pkt = decode_trans_packet(&msg).unwrap();
+                if pkt.data_type == TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2 {
+                    let (_, encrypted, body) = decode_phys_reuse_payload_v2(pkt.payload).unwrap();
+                    assert!(encrypted, "出站 MessageCenter 回复必须保持 marker=1 加密");
+                    let clear = client.keys().open_inbound(body).unwrap();
+                    let (module, mc_body) = decode_typed_module_payload(&clear).unwrap();
+                    assert_eq!(module, PayloadModule::MessageCenter);
+                    let records = decode_compatible_topic_sync_records(mc_body).unwrap();
+                    assert_eq!(records.len(), 1);
+                    got_encrypted_reply = true;
+                    break;
+                }
+            }
+            if !got_encrypted_reply {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(got_encrypted_reply, "应收到服务端加密的 notifi_trans 回包");
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(root);

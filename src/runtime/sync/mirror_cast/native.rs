@@ -28,6 +28,31 @@ impl Runtime {
         Ok(())
     }
 
+    /// 返回当前已就绪且端点仍在活动网卡子网内的 WLAN MessageCenter 认证对端。
+    pub(super) fn ready_native_mirror_peer(
+        &self,
+        device: &DiscoveredXiaomiDevice,
+        pin: Option<ShortDeviceId>,
+    ) -> Option<PeerIdentity> {
+        let selected = pin.or_else(|| self.resolve_sdk_peer(&device.device_id));
+        let interfaces = crate::platform::net_interfaces::ipv4_interfaces().unwrap_or_default();
+        self.engine
+            .snapshot()
+            .message_center_peers
+            .into_iter()
+            .find(|entry| {
+                entry.medium == MediumKind::Wlan
+                    && selected == Some(entry.peer.short_id)
+                    && entry.peer.endpoint.is_none_or(|endpoint| {
+                        crate::continuity::transport::p2p::is_on_active_local_subnet(
+                            endpoint,
+                            &interfaces,
+                        )
+                    })
+            })
+            .map(|entry| entry.peer)
+    }
+
     /// 优先查找当前已认证根线路；仅通过原生 SDK 拨号并等待真实 WLAN MessageCenter 就绪。
     pub(super) fn wait_native_mirror_peer(
         &self,
@@ -37,19 +62,8 @@ impl Runtime {
         ble_refreshed: bool,
         stop: &StopToken,
     ) -> anyhow::Result<PeerIdentity> {
-        let ready = || {
-            let selected = pin.or_else(|| self.resolve_sdk_peer(&device.device_id));
-            self.engine
-                .snapshot()
-                .message_center_peers
-                .into_iter()
-                .find(|entry| {
-                    entry.medium == MediumKind::Wlan && selected == Some(entry.peer.short_id)
-                })
-                .map(|entry| entry.peer)
-        };
         self.check_native_mirror_run(stop)?;
-        if let Some(peer) = ready() {
+        if let Some(peer) = self.ready_native_mirror_peer(device, pin) {
             return Ok(peer);
         }
         let task = if ble_refreshed {

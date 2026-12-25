@@ -766,6 +766,7 @@ impl InterconnectEngine {
             .snapshot()
             .account
             .ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "本机账号未就绪"))?;
+        let interfaces = self.inner.host.local_interfaces();
         let endpoints = discovery
             .get_discovered()
             .into_iter()
@@ -773,7 +774,8 @@ impl InterconnectEngine {
                 ShortDeviceId::from_legacy(&candidate.device_id) == Some(peer)
                     && candidate.matches_account_hash(account.account_hash)
             })
-            .flat_map(|candidate| candidate.kcp_socket_addresses());
+            .flat_map(|candidate| candidate.kcp_socket_addresses())
+            .filter(|addr| crate::transport::p2p::is_on_active_local_subnet(*addr, &interfaces));
         self.connect_expected_endpoints(endpoints, Some(peer))
     }
 
@@ -786,6 +788,7 @@ impl InterconnectEngine {
     pub fn connect_discovered_peer_with_pin(&self, advertised_id: &str, expected: Option<ShortDeviceId>) -> SdkResult<ConnectionTask> {
         let discovery = self.discovery().ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "发现服务未运行"))?;
         let account = self.inner.host_snapshot.lock().unwrap().account.clone().ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "本机账号未就绪"))?;
+        let interfaces = self.inner.host.local_interfaces();
         let endpoints = discovery
             .get_discovered()
             .into_iter()
@@ -793,7 +796,8 @@ impl InterconnectEngine {
                 crate::netbus::peer::same_discovery_id(&candidate.device_id, advertised_id)
                     && candidate.matches_account_hash(account.account_hash)
             })
-            .flat_map(|candidate| candidate.kcp_socket_addresses());
+            .flat_map(|candidate| candidate.kcp_socket_addresses())
+            .filter(|addr| crate::transport::p2p::is_on_active_local_subnet(*addr, &interfaces));
         self.connect_expected_endpoints(endpoints, expected)
     }
 

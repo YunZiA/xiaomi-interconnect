@@ -476,7 +476,10 @@ impl WlanRpcSession {
                         if logical.logi_conn_id == self.root_ids.2 && !self.direct_root {
                             if topics.is_some() {
                                 if let Err(error) = self.topic.handle_logical(auth, &logical) {
-                                    tracing::warn!("WLAN MessageCenter 主线路协商被拒绝: {error:#}");
+                                    tracing::warn!(
+                                        code = Self::classify_topic_error_code(&error),
+                                        "WLAN MessageCenter 主线路协商被拒绝: {error:#}"
+                                    );
                                 }
                             }
                             continue;
@@ -509,7 +512,10 @@ impl WlanRpcSession {
                             Ok(true) => continue,
                             Ok(false) => {}
                             Err(error) => {
-                                tracing::warn!("WLAN MessageCenter 数据被拒绝: {error:#}");
+                                tracing::warn!(
+                                    code = Self::classify_topic_error_code(&error),
+                                    "WLAN MessageCenter 数据被拒绝: {error:#}"
+                                );
                                 continue;
                             }
                         }
@@ -539,13 +545,38 @@ impl WlanRpcSession {
                 continue;
             }
             if let Err(error) = envelope.submit_with(|envelope| self.topic.send(auth, local_info, envelope, stop)) {
-                tracing::warn!("WLAN MessageCenter 发布结果未知: {error:#}");
+                tracing::warn!(
+                    code = Self::classify_topic_error_code(&error),
+                    "WLAN MessageCenter 发布结果未知: {error:#}"
+                );
             }
         }
         Ok(jobs)
     }
 
-    fn local_id(&self) -> Result<u8> {
+/// 将 WLAN MessageCenter 拒绝或发布失败归类为稳定 SDK 错误码，供脱敏诊断日志记录。
+fn classify_topic_error_code(error: &anyhow::Error) -> &'static str {
+    if let Some(code) = crate::errors::SdkError::classify(error) {
+        return code.as_str();
+    }
+    let text = format!("{error:#}");
+    if text.contains("尚未开通") || text.contains("阶段不匹配") || text.contains("已关闭") {
+        "invalid_state"
+    } else if text.contains("认证")
+        || text.contains("未加密")
+        || text.contains("D2D")
+        || text.contains("aead")
+        || text.contains("AEAD")
+    {
+        "authentication_failed"
+    } else if text.contains("unsupported") || text.contains("not a supported") {
+        "not_supported"
+    } else {
+        "invalid_argument"
+    }
+}
+
+fn local_id(&self) -> Result<u8> {
         (1..=u8::MAX).find(|id| *id != self.root_ids.0
             && !self.routes.values().any(|route| route.local_id == *id))
             .context("WLAN 逻辑路由 ID 耗尽")

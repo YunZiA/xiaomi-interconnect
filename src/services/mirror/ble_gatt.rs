@@ -70,6 +70,42 @@ fn peer_wifi_disabled(peer_dev: &TrustedDeviceInfoFrame) -> bool {
     peer_dev.wifi_switch == 2 && peer_dev.ip.trim().is_empty()
 }
 
+/// 校验投屏 BLE $\to$ P2P `ServerAvailable` 帧的路由归属、加密认证与同帧应答状态；
+/// 不属于当前投屏逻辑路由时返回 `Ok(None)`，非法或拒绝帧返回 `Err`，通过时返回更新后的对端逻辑地址。
+fn validate_cast_p2p_offer_frame(
+    logi: &crate::continuity::wire::netbus_frame::LogiConnFrame,
+    inner: &crate::continuity::wire::netbus_frame::LogiConnInnerFrame,
+    is_mc_frame: bool,
+    cast_local_id: u8,
+    logi_conn_id_cast: u32,
+    current_peer_logical_id: u8,
+    has_active_keys: bool,
+) -> Result<Option<u8>> {
+    if is_mc_frame
+        || logi.logi_conn_id != logi_conn_id_cast
+        || (logi.remote_id != 0 && logi.remote_id != u32::from(cast_local_id))
+    {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        logi.encrypt && has_active_keys,
+        "拒绝未加密的投屏 P2P ServerAvailable 升级帧"
+    );
+    if let Some(logi_conn_inner_frame::Frame::Response(resp)) = &inner.frame {
+        if resp.status != 0 {
+            bail!(
+                "Phone rejected MirrorCast BLE->P2P channel (status={})",
+                resp.status
+            );
+        }
+    }
+    let resolved_peer_id = u8::try_from(logi.local_id)
+        .ok()
+        .filter(|&id| id != 0)
+        .unwrap_or(current_peer_logical_id);
+    Ok(Some(resolved_peer_id))
+}
+
 /// BLE GATT 投屏建链协商结果。
 #[derive(Debug, Clone)]
 pub enum MirrorBleNegotiatedEndpoint {
@@ -246,7 +282,7 @@ impl MirrorGattSession {
 
         let mut learned_d2d: Option<([u8; 32], u32)> = None;
         let mut mc_peer_logical_id = 1_u8;
-        let mut peer_logical_id = 1_u8;
+        let mut peer_logical_id = 0_u8;
         let cast_local_id: u8 = if open_mc_first { 2 } else { 1 };
         let mut cast_route_requested = !open_mc_first;
         let start = Instant::now();
@@ -412,11 +448,18 @@ impl MirrorGattSession {
                                 logi_conn_id_mc,
                                 cast_route_requested,
                             );
-                        if logi.local_id != 0 {
-                            if is_mc_frame {
-                                mc_peer_logical_id = logi.local_id as u8;
-                            } else {
-                                peer_logical_id = logi.local_id as u8;
+                        if is_mc_frame {
+                            if logi.local_id != 0 && logi.remote_id != 0 {
+                                if let Ok(id) = u8::try_from(logi.local_id) {
+                                    mc_peer_logical_id = id;
+                                }
+                            }
+                        } else if logi.logi_conn_id == logi_conn_id_cast
+                            && (logi.remote_id == 0 || logi.remote_id == u32::from(cast_local_id))
+                            && logi.local_id != 0
+                        {
+                            if let Ok(id) = u8::try_from(logi.local_id) {
+                                peer_logical_id = id;
                             }
                         }
                         let Ok(inner) =
@@ -429,6 +472,18 @@ impl MirrorGattSession {
                             if let Some(avail) = &upg.server_available {
                                 if let Some(srv_cfg) = &avail.server_config {
                                     if let Some(p2p_cfg) = &srv_cfg.wifi_p2p_config {
+                                        let Some(resolved_peer_id) = validate_cast_p2p_offer_frame(
+                                            logi,
+                                            &inner,
+                                            is_mc_frame,
+                                            cast_local_id,
+                                            logi_conn_id_cast,
+                                            peer_logical_id,
+                                            auth_state.active_keys.is_some(),
+                                        )? else {
+                                            continue;
+                                        };
+                                        peer_logical_id = resolved_peer_id;
                                         let remote_ip: IpAddr = p2p_cfg
                                             .kcp_server
                                             .as_ref()
@@ -671,5 +726,73 @@ mod tests {
 
         dev.ip = "192.0.2.10".into();
         assert!(!peer_wifi_disabled(&dev));
+    }
+
+    #[test]
+    fn cast_p2p_offer_validates_encryption_route_and_peer_logical_id() {
+        use crate::continuity::wire::netbus_frame::{
+            LogiConnFrame, LogiConnInnerFrame, LogiConnResponseFrame,
+        };
+
+        let base_logi = LogiConnFrame {
+            local_id: 0,
+            remote_id: 2,
+            logi_conn_id: 305,
+            encrypt: true,
+            ..Default::default()
+        };
+        let empty_inner = LogiConnInnerFrame::default();
+
+        // 对端未分配 local_id 时保留 0，绝不误指向 MessageCenter (1)。
+        assert_eq!(
+            validate_cast_p2p_offer_frame(&base_logi, &empty_inner, false, 2, 305, 0, true)
+                .unwrap(),
+            Some(0)
+        );
+        // 分配了非零 local_id 时正确绑定。
+        let assigned = LogiConnFrame {
+            local_id: 6,
+            ..base_logi.clone()
+        };
+        assert_eq!(
+            validate_cast_p2p_offer_frame(&assigned, &empty_inner, false, 2, 305, 0, true).unwrap(),
+            Some(6)
+        );
+        // MessageCenter 帧或路由编号不匹配时跳过。
+        assert_eq!(
+            validate_cast_p2p_offer_frame(&assigned, &empty_inner, true, 2, 305, 0, true).unwrap(),
+            None
+        );
+        let wrong_conn = LogiConnFrame {
+            logi_conn_id: 304,
+            ..assigned.clone()
+        };
+        assert_eq!(
+            validate_cast_p2p_offer_frame(&wrong_conn, &empty_inner, false, 2, 305, 0, true)
+                .unwrap(),
+            None
+        );
+        // 未加密 ServerAvailable 必须拒绝。
+        let unencrypted = LogiConnFrame {
+            encrypt: false,
+            ..assigned.clone()
+        };
+        assert!(
+            validate_cast_p2p_offer_frame(&unencrypted, &empty_inner, false, 2, 305, 0, true)
+                .is_err()
+        );
+        // 同帧携带非零拒绝 Response 时必须立即报错。
+        let rejected_inner = LogiConnInnerFrame {
+            frame: Some(logi_conn_inner_frame::Frame::Response(
+                LogiConnResponseFrame {
+                    status: 15035,
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let err = validate_cast_p2p_offer_frame(&assigned, &rejected_inner, false, 2, 305, 0, true)
+            .unwrap_err();
+        assert!(err.to_string().contains("15035"), "{err:#}");
     }
 }

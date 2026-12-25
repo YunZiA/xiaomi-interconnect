@@ -2,16 +2,44 @@
 
 mod native;
 use interconnect_core::driver_api::{wifi_p2p::*, StopToken};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// 驱动实例持有能力快照、诊断和关联记录。
 #[derive(Default)]
 pub struct WindowsWifiP2pDriver {
     diagnostics: P2pDiagnostics,
-    wifi_state: Mutex<Option<(Instant, WifiConnectionState)>>,
-    mac_frequency: Mutex<Option<(Instant, String, u32)>>,
+    wifi_state: Arc<Mutex<Option<(Instant, WifiConnectionState)>>>,
+    mac_frequency: Arc<Mutex<Option<(Instant, String, u32)>>>,
     winrt_probe: native::WinrtP2pProbe,
+}
+
+fn clear_wifi_caches(
+    wifi_state: &Mutex<Option<(Instant, WifiConnectionState)>>,
+    mac_frequency: &Mutex<Option<(Instant, String, u32)>>,
+) {
+    if let Ok(mut guard) = wifi_state.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = mac_frequency.lock() {
+        *guard = None;
+    }
+}
+
+/// 在释放原生 P2P 入组守卫并触发原网络恢复后清空网卡状态与频率缓存。
+struct CacheInvalidatingJoinGuard {
+    inner: Option<native::P2pWlanGuard>,
+    wifi_state: Arc<Mutex<Option<(Instant, WifiConnectionState)>>>,
+    mac_frequency: Arc<Mutex<Option<(Instant, String, u32)>>>,
+}
+
+impl P2pJoinGuard for CacheInvalidatingJoinGuard {}
+
+impl Drop for CacheInvalidatingJoinGuard {
+    fn drop(&mut self) {
+        drop(self.inner.take());
+        clear_wifi_caches(&self.wifi_state, &self.mac_frequency);
+    }
 }
 
 impl WindowsWifiP2pDriver {
@@ -57,12 +85,20 @@ impl WifiP2pDriver for WindowsWifiP2pDriver {
     }
 
     fn join_group(&self, cfg: &P2pJoinConfig, stop: StopToken) -> anyhow::Result<P2pAssociation> {
+        let wifi_state = Arc::clone(&self.wifi_state);
+        let mac_frequency = Arc::clone(&self.mac_frequency);
         self.diagnostics.join_recorded(cfg, stop, |cfg, stop| {
             let (local_addr, interface, guard) = native::join(cfg, stop)?;
+            // 入组切换 BSS 后立即清空缓存，使后续 ClientIntroduction 读取新关联 GO 的真实频率。
+            clear_wifi_caches(&wifi_state, &mac_frequency);
             Ok(P2pAssociation {
                 local_addr: local_addr.into(),
                 interface: NetworkInterfaceId(interface),
-                guard: Box::new(guard),
+                guard: Box::new(CacheInvalidatingJoinGuard {
+                    inner: Some(guard),
+                    wifi_state,
+                    mac_frequency,
+                }),
             })
         })
     }

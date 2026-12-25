@@ -164,13 +164,17 @@ impl Upgrade {
         anyhow::ensure!(self.local_device_type != 0, "直连缺少本机认证设备类型");
         let policy = &self.client.policy;
         let stop = &self.client.stop;
+        let handshake = policy.begin_p2p_handshake();
         let association = policy.join_for_service(
             &self.request.service_name, peer_on_lan, &self.config, stop, || Ok(()),
         )?;
-        let mut session =
-            p2p::connect_control_session(endpoint, 20, Duration::from_millis(250), || {
-                stop.check()
-            })?;
+        let mut session = p2p::connect_control_session_from(
+            Some(association.local_addr),
+            endpoint,
+            20,
+            Duration::from_millis(250),
+            || stop.check(),
+        )?;
         let capabilities = policy.wifi_capabilities(Some(false));
         let hash = if self.uid.is_empty() {
             String::new()
@@ -203,12 +207,14 @@ impl Upgrade {
             }
         }
         stop.check()?;
+        let wifi = policy.local_wifi_info();
+        let frequency = p2p::resolve_p2p_frequency_mhz(self.config.channel, wifi.frequency_mhz);
         let intro = p2p::client_introduction(
             &self.short_id,
             &association.local_addr.to_string(),
-            self.config.channel,
+            frequency,
             capabilities,
-            &policy.local_wifi_info().mac_addr,
+            &wifi.mac_addr,
         );
         session.send_message(&encode_logical_transport_packet(
             self.local_id,
@@ -217,6 +223,7 @@ impl Upgrade {
             &upgrade_inner_frame(intro),
             Some(&self.keys),
         )?)?;
+        drop(handshake);
         self.serve(&mut session, endpoint)
     }
 

@@ -24,7 +24,9 @@ impl super::P2pPolicy {
         stop.check()?;
         check()?;
         anyhow::ensure!(allowed(), "Wi-Fi 直连许可已撤销");
-        connect_to_phone_p2p_group(self.driver(), cfg, stop.clone(), &active)
+        let mut joined = connect_to_phone_p2p_group(self.driver(), cfg, stop.clone(), &active)?;
+        joined.guard = self.track_association(joined.guard);
+        Ok(joined)
     }
 }
 
