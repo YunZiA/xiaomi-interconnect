@@ -46,6 +46,8 @@ pub enum EngineEvent {
     LogicalChannelConfirmed { peer: PeerIdentity, service_name: String, trust_level: u32, lease_id: ChannelLeaseId },
     /// 出站逻辑请求协商失败；状态码仅来自对应已认证且受会话密钥保护的应答。
     LogicalChannelFailed { peer: PeerIdentity, service_name: String, trust_level: u32, status: Option<u32>, detail: String, lease_id: ChannelLeaseId },
+    /// 已认证 WLAN 会话拦截了同局域网对端的 P2P 子路由请求并已回复 `52020`。
+    InboundLanFallbackTriggered { peer: PeerIdentity, service_name: String, wire_service: String },
     /// 逻辑通道或数据流已开启并进入服务调度。
     ChannelOpened { peer: PeerIdentity, service_name: String, channel_id: u32, lease_id: ChannelLeaseId },
     /// 逻辑通道或数据流已关闭。

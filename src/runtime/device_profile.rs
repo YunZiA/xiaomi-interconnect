@@ -202,6 +202,7 @@ impl Runtime {
         self.file_transfer.cancel_active_transfers();
         self.stop_xiaomi_inbound_service();
         self.transport.mishare_tcp_listener.lock().unwrap_or_else(|e| e.into_inner()).stop();
+        self.transport.lan_cast_takeover.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if changes_store {
             self.transport.ble_learned_d2d.lock().unwrap_or_else(|e| e.into_inner()).clear();
             self.transport.ble_clipboard_peers.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -214,13 +215,19 @@ impl Runtime {
 
     fn configure_transfer_channels(&self) -> Result<()> {
         self.file_transfer.set_express_enabled(self.device_mode() != DeviceMode::MacBook);
+        self.plugin_host.registry.set_enabled(
+            crate::services::trust_service::SERVICE,
+            self.device_mode() == DeviceMode::XiaomiPc,
+        )?;
+        let preferences = self.transfer_preferences();
         crate::services::file_transfer::channel_adapter::configure(
-            &self.plugin_host.registry, self.device_mode(), self.transfer_preferences(),
+            &self.plugin_host.registry, self.device_mode(), preferences,
             self.pcmanager_lan_probe,
         )?;
         crate::services::mirror::channel_adapter::configure_wlan_profile(
             &self.plugin_host.registry,
             self.device_mode(),
+            preferences,
         )
     }
 

@@ -40,13 +40,16 @@ fn repeated_pcmanager_probes_reject_only_p2p_and_accept_a_subsequent_wlan_reques
     let parent_id = server.route_ids().2;
     let device_key = server.key_indices().0;
     let ids = (1..=u32::MAX).filter(|id| *id != parent_id);
-    let mut exchange =
-        |router: &mut WlanRpcSession, client: &mut AuthenticatedWlan, frame: &[u8]| {
+    let exchange =
+        |router: &mut WlanRpcSession,
+         server: &mut AuthenticatedWlan,
+         client: &mut AuthenticatedWlan,
+         frame: &[u8]| {
             send_packet(client, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, frame).unwrap();
-            let incoming = recv_logical(&mut server);
+            let incoming = recv_logical(server);
             let job = router
                 .handle_logical(
-                    &mut server,
+                    server,
                     &server_identity.uid,
                     &info,
                     &registry,
@@ -69,7 +72,7 @@ fn repeated_pcmanager_probes_reject_only_p2p_and_accept_a_subsequent_wlan_reques
             ..Default::default()
         });
         let open = encode_protocol_miconnect_frame(client_id, 0, id, &sync, None).unwrap();
-        let reciprocal = exchange(&mut router, &mut client, &open);
+        let reciprocal = exchange(&mut router, &mut server, &mut client, &open);
         let server_id = u8::try_from(reciprocal.local_id).unwrap();
         let is_p2p = medium == P2P_MEDIUM_TYPE;
         let mut request = request_inner_frame(LogiConnRequestFrame {
@@ -95,7 +98,7 @@ fn repeated_pcmanager_probes_reject_only_p2p_and_accept_a_subsequent_wlan_reques
             Some(client.keys()),
         )
         .unwrap();
-        let reply = exchange(&mut router, &mut client, &frame);
+        let reply = exchange(&mut router, &mut server, &mut client, &frame);
         assert!(reply.encrypt);
         assert_eq!(reply.logi_conn_id, id);
         let inner = decode_protocol_logical_frame(&reply, Some(client.keys())).unwrap();
@@ -108,8 +111,49 @@ fn repeated_pcmanager_probes_reject_only_p2p_and_accept_a_subsequent_wlan_reques
         if is_p2p {
             assert_eq!(response.status, 52020);
             assert!(!router.routes.contains_key(&id));
+            let events = router.take_route_events();
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [EngineEvent::InboundLanFallbackTriggered {
+                        service_name,
+                        wire_service,
+                        ..
+                    }] if service_name == MISHARE_CANONICAL && wire_service == PCMANAGER_MISHARE
+                ),
+                "同网回复 52020 时应发出 InboundLanFallbackTriggered 事件，实际: {events:?}"
+            );
+            // 模拟对端收到 52020 后回发带非零 remote_id 的加密 ResponseAck，
+            // 已移除路由的迟到确认帧应静默忽略，不得触发「新建逻辑线路 ID 冲突」。
+            let late_ack = encode_protocol_miconnect_frame(
+                client_id,
+                server_id,
+                id,
+                &response_ack_inner_frame(LogiConnResponseAckFrame {
+                    status: 0,
+                    private_data: Vec::new(),
+                    first_sequence: 0,
+                    options: None,
+                }),
+                Some(client.keys()),
+            )
+            .unwrap();
+            send_packet(&mut client, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &late_ack).unwrap();
+            let incoming_ack = recv_logical(&mut server);
+            assert!(router
+                .handle_logical(
+                    &mut server,
+                    &server_identity.uid,
+                    &info,
+                    &registry,
+                    incoming_ack,
+                    &stop,
+                )
+                .unwrap()
+                .is_none());
         } else {
             assert_eq!(response.status, 0);
+            assert!(router.take_route_events().is_empty());
             assert!(matches!(
                 router.routes[&id].stage,
                 RouteStage::AwaitingAck(_)

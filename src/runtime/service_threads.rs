@@ -228,6 +228,11 @@ impl Runtime {
         self.plugin_host.cast.stop();
         self.plugin_host.mirror_cast.clear_sessions();
         self.plugin_host.miplay_signaling.clear_sessions();
+        self.transport
+            .lan_cast_takeover
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub(super) fn stop_xiaomi_inbound_service(self: &Arc<Self>) {
@@ -695,6 +700,17 @@ impl Runtime {
                     );
                     return;
                 }
+            }
+            EngineEvent::InboundLanFallbackTriggered {
+                peer,
+                wire_service,
+                ..
+            } => {
+                if wire_service == crate::services::mirror::protocol::MIRROR_CAST_FULL_SERVICE_NAME
+                {
+                    self.takeover_lan_mirror_cast_after_p2p_intercept(peer);
+                }
+                return;
             }
             _ => {}
         }

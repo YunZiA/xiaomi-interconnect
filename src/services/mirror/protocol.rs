@@ -107,10 +107,41 @@ impl MirrorCastChannelService {
     }
 
     fn current_local_device_name(&self) -> String {
-        self.local_device_name
+        let fallback = if self.macbook_sink.load(Ordering::Acquire) {
+            "MacBook"
+        } else {
+            "Xiaomi PC"
+        };
+        let name = self
+            .local_device_name
             .read()
-            .map(|s| s.clone())
-            .unwrap_or_default()
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        if name.is_empty() {
+            fallback.to_owned()
+        } else {
+            name
+        }
+    }
+
+    /// 构造投屏接收端建链初始化三帧：信任状态查询、`ProtoHandshake`（带非空设备名）与 `SYNC_SCREEN_INFO`。
+    ///
+    /// 入站握手响应、应用流转冷启动以及 WLAN/P2P 主动出站建连均由此单一事实源生成，
+    /// 避免出站漏发握手帧导致手机端记录远端设备名为 `null`。
+    pub(crate) fn build_sink_bootstrap_frames(&self) -> Vec<Vec<u8>> {
+        let local_id = self.local_device_id.read().unwrap().clone();
+        let local_name = self.current_local_device_name();
+        vec![
+            MirrorCastMessage::Trust(ProtoTrust::query_phone_auth_status()).encode(),
+            MirrorCastMessage::Handshake(ProtoHandshake::default_pc_sink(&local_id, &local_name))
+                .encode(),
+            MirrorCastMessage::ScreenAction(ProtoScreenAction::sync_screen_info(
+                self.default_sink_width,
+                self.default_sink_height,
+                self.default_sink_density,
+            ))
+            .encode(),
+        ]
     }
 
     fn strip_port(target: &str) -> &str {
@@ -475,6 +506,26 @@ impl MirrorCastChannelService {
             })
         })
     }
+
+    /// 判断指定设备是否已持有存活的 `com.xiaomi.mirror:cast` 认证信令租约。
+    pub(crate) fn has_live_signaling_lease_for(&self, target: &str) -> bool {
+        let keys = self.candidate_keys_for(target);
+        if keys.is_empty() {
+            return false;
+        }
+        let sessions = self.sessions.read().unwrap();
+        sessions.iter().any(|(pid, sess)| {
+            sess.signaling_sender()
+                .is_some_and(|sender| sender.is_open())
+                && keys.iter().any(|k| {
+                    pid.eq_ignore_ascii_case(k)
+                        || sess
+                            .peer_ip
+                            .as_deref()
+                            .is_some_and(|ip| ip.eq_ignore_ascii_case(k))
+                })
+        })
+    }
     fn notify_display_change(&self) {
         let mut revision = self.display_revision.0.lock().unwrap();
         *revision = revision.wrapping_add(1);
@@ -503,6 +554,56 @@ impl MirrorCastChannelService {
             let observed = *revision;
             revision = self.display_revision.1.wait_timeout_while(revision, remaining.min(std::time::Duration::from_millis(100)), |value| *value == observed).unwrap().0;
         }
+    }
+
+    /// 判定当前显示实例是否允许按电脑身份（类型 4）走 RTSP 端点 HMAC 鉴权（`authKeyType = 1`）。
+    ///
+    /// 仅非 MacBook 接收端、绑定存活认证信令租约、非 `uses_window_auth`，
+    /// 且为主屏（`screen_id == 0`）或已关联本租约已提交应用请求的子屏（`authorized_app_relay`）时允许。
+    pub(crate) fn allows_pc_endpoint_rtsp_auth(&self, initial: &MirrorScreenDisplayConfig) -> bool {
+        !self.macbook_sink.load(Ordering::Acquire)
+            && (initial.screen_id == 0 || initial.authorized_app_relay)
+            && !initial.uses_window_auth
+            && initial.signaling_lease.is_some()
+    }
+
+    /// 在电脑身份整屏投屏未收到独立 `event = 23` 屏幕密钥且无待提交/歧义协商时，
+    /// 返回可用于启动 RTSP 端点鉴权握手的显示配置（若已有就绪信令密钥则优先附带）。
+    pub(crate) fn pc_endpoint_auth_display(
+        &self,
+        peer: &str,
+        initial: &MirrorScreenDisplayConfig,
+    ) -> Option<MirrorScreenDisplayConfig> {
+        if !self.allows_pc_endpoint_rtsp_auth(initial) {
+            return None;
+        }
+        let sessions = self.sessions.read().unwrap();
+        let session = sessions.get(peer)?;
+        if !session.signaling_lease_is_live()
+            || session.signaling_lease_key() != initial.signaling_lease
+        {
+            return None;
+        }
+        let mut config = session.screens.get(&initial.screen_id)?.clone();
+        if config.session_id != initial.session_id
+            || config.signaling_lease != initial.signaling_lease
+            || config.uses_window_auth
+        {
+            return None;
+        }
+        if let Some(auth) = session.auth_for_display(&config) {
+            config.miplay_auth_params = Some(auth);
+            return Some(config);
+        }
+        if matches!(
+            session.pending_channel_auth,
+            PendingChannelAuth::Pending(_) | PendingChannelAuth::Ambiguous
+        ) || session.auth_by_session.contains_key(&initial.session_id)
+        {
+            return None;
+        }
+        config.miplay_auth_params = None;
+        Some(config)
     }
 
     pub fn clear_sessions(&self) {
@@ -917,11 +1018,144 @@ mod tests {
     }
 
     #[test]
+    fn official_trust_frames_use_status_and_verify_field_numbers() {
+        let query = MirrorCastMessage::Trust(ProtoTrust::query_phone_auth_status_with_session(42));
+        assert_eq!(
+            query.encode(),
+            vec![
+                0x44, 0x0b, 0x00, 0x00, 0x00, 0x10, 0x2a, 0x1a, 0x07, 0x0a, 0x01, 0x01, 0x22,
+                0x02, 0x04, 0x05,
+            ]
+        );
+
+        let verify = MirrorCastMessage::Trust(ProtoTrust::verify_auth_status_with_session(43, 3));
+        assert_eq!(
+            verify.encode(),
+            vec![
+                0x44, 0x0e, 0x00, 0x00, 0x00, 0x08, 0x06, 0x10, 0x2b, 0x4a, 0x08, 0x08, 0x01,
+                0x18, 0x01, 0x20, 0x03, 0x28, 0x01,
+            ]
+        );
+    }
+
+    #[test]
+    fn locked_status_event_triggers_one_verify_action_while_unlocked_is_skipped() {
+        let svc = MirrorCastChannelService::new("PC_DEV_01", "Test Workstation");
+        let make_status = |session_id, local_keyguard_status| {
+            MirrorCastMessage::Trust(ProtoTrust {
+                message_type: 1,
+                session_id,
+                status_action: None,
+                status_event: Some(ProtoStatusEvent {
+                    code: 0,
+                    local_keyguard_status,
+                    remote_keyguard_status: 0,
+                    auth: Some(ProtoAuthStatus {
+                        features: vec![1],
+                        support_version: 2,
+                        compatibility: 6,
+                        enable_status: 1,
+                        bind_status: 0,
+                        local_risk: 3,
+                        remote_risk: 0,
+                        methods: vec![ProtoAuthMethod {
+                            method: 4,
+                            strength: 2,
+                        }],
+                        support_unbind: 0,
+                        remote_finger_locked: false,
+                    }),
+                    password: Some(ProtoPasswordStatus {
+                        features: Vec::new(),
+                        support_version: 2,
+                        compatibility: 6,
+                        method: 3,
+                        length: 6,
+                    }),
+                }),
+                verify_action: None,
+                verify_event: None,
+            })
+        };
+
+        // 1. 手机未锁屏（local_keyguard_status = 0）时不发送 VerifyAction，避免多余身份认证弹窗。
+        assert!(svc
+            .handle_message("PEER_DEMO_01", make_status(99, 0))
+            .unwrap()
+            .is_empty());
+
+        // 2. 手机锁屏（local_keyguard_status = 1）时发送 1 条官方 VerifyAction。
+        let first = svc
+            .handle_message("PEER_DEMO_01", make_status(100, 1))
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        let first_msg = MirrorCastMessage::decode(&first[0]).unwrap();
+        match first_msg {
+            MirrorCastMessage::Trust(trust) => {
+                assert_eq!(trust.message_type, 6);
+                assert_ne!(trust.session_id, 100);
+                let action = trust.verify_action.expect("verify action");
+                assert_eq!(action.feature, 1);
+                assert!(action.unlock_ui);
+                assert_eq!(action.risk, 3);
+                assert!(action.not_check_setting);
+            }
+            other => panic!("expected VerifyAction, got {other:?}"),
+        }
+
+        // 3. 同一锁屏周期内，无论相同会话号或更换新会话号重推锁屏状态，均不再重复发送 VerifyAction。
+        assert!(svc
+            .handle_message("PEER_DEMO_01", make_status(100, 1))
+            .unwrap()
+            .is_empty());
+        assert!(svc
+            .handle_message("PEER_DEMO_01", make_status(101, 1))
+            .unwrap()
+            .is_empty());
+
+        // VerifyEvent 仅记日志且不复位锁屏待验证状态。
+        let verify_event = MirrorCastMessage::Trust(ProtoTrust {
+            message_type: 7,
+            session_id: 101,
+            status_action: None,
+            status_event: None,
+            verify_action: None,
+            verify_event: Some(ProtoVerifyEvent {
+                feature: 1,
+                code: 0,
+            }),
+        });
+        assert!(svc
+            .handle_message("PEER_DEMO_01", verify_event)
+            .unwrap()
+            .is_empty());
+
+        // 4. 收到已解锁状态复位锁屏周期后，再次锁屏应发送 1 条新的 VerifyAction。
+        assert!(svc
+            .handle_message("PEER_DEMO_01", make_status(102, 0))
+            .unwrap()
+            .is_empty());
+        let next = svc
+            .handle_message("PEER_DEMO_01", make_status(103, 1))
+            .unwrap();
+        assert_eq!(next.len(), 1);
+        assert!(matches!(
+            MirrorCastMessage::decode(&next[0]).unwrap(),
+            MirrorCastMessage::Trust(ProtoTrust {
+                message_type: 6,
+                verify_action: Some(_),
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn scaled_corner_radii_tracks_device_aspect_and_rotation() {
         let mut cfg = MirrorScreenDisplayConfig {
             session_id: 1,
             screen_id: 0,
             uses_window_auth: false,
+            authorized_app_relay: false,
             signaling_lease: None,
             rtsp_port: 7236,
             width: 1080,

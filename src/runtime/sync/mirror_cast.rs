@@ -11,7 +11,7 @@ use crate::{
     services::mirror::{
         ble_gatt::{BleMirrorLanPolicy, MirrorBleNegotiatedEndpoint, MirrorGattSession},
         protocol::{
-            MirrorCastMessage, ProtoScreenAction, ProtoTrust, MIRROR_CAST_FULL_SERVICE_NAME,
+            MirrorCastMessage, ProtoScreenAction, MIRROR_CAST_FULL_SERVICE_NAME,
             MIRROR_CAST_PACKAGE, MIRROR_CAST_TRUST_LEVEL,
         },
         session::CastSessionState,
@@ -396,14 +396,15 @@ impl Runtime {
             result
         };
         let session_id = interconnect_core::sdk::util::clock::unix_ms().max(1);
-        for message in [
-            MirrorCastMessage::ScreenAction(ProtoScreenAction::open_mirror_screen(
-                session_id, 0, 0, 0,
-            )),
-            MirrorCastMessage::Trust(ProtoTrust::query_phone_auth_status()),
-        ] {
+        let open_frame = MirrorCastMessage::ScreenAction(ProtoScreenAction::open_mirror_screen(
+            session_id, 0, 0, 0,
+        ))
+        .encode();
+        self.check_native_mirror_run(stop)?;
+        submit(&mut channel, &open_frame).context("提交投屏开通信令失败")?;
+        for frame in self.plugin_host.mirror_cast.build_sink_bootstrap_frames() {
             self.check_native_mirror_run(stop)?;
-            submit(&mut channel, &message.encode()).context("提交投屏开通信令失败")?;
+            submit(&mut channel, &frame).context("提交投屏初始化握手信令失败")?;
         }
         channel
             .flush(Duration::from_secs(3))

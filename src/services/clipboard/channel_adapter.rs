@@ -120,6 +120,10 @@ impl ClipboardChannelAdapter {
             },
             adapter.clone(),
         )?;
+        registry.set_wlan_profile(
+            CLIPBOARD_SERVICE_NAME,
+            crate::services::auxiliary_wlan_profile(0x10, false),
+        )?;
         Ok(adapter)
     }
 

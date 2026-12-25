@@ -15,7 +15,10 @@ fn incoming_cast_upgrades_only_off_lan_for_enabled_pc_across_identity_changes() 
     let registry = &runtime.plugin_host.registry;
     let profile = registry.wlan_profile(CAST).unwrap();
     assert!(profile.allow_p2p_upgrade && profile.accept_p2p_upgrade_fallback);
-    assert_eq!(profile.lan_fallback_wire_service.as_deref(), Some(CAST));
+    assert_eq!(
+        profile.lan_fallback_wire_service.as_deref(),
+        cfg!(target_os = "macos").then_some(CAST)
+    );
     assert!(profile.lan_fallback_probe_wire_service.is_none());
     for service in ["miplayService", "RecentApps"] {
         assert!(!registry.wlan_profile(service).unwrap().allow_p2p_upgrade);
@@ -30,15 +33,21 @@ fn incoming_cast_upgrades_only_off_lan_for_enabled_pc_across_identity_changes() 
         let host = &runtime.sdk_host;
         let cast_profile = registry.wlan_profile(CAST).unwrap();
         if mode == DeviceMode::XiaomiPc {
-            assert_eq!(cast_profile.lan_fallback_wire_service.as_deref(), Some(CAST));
+            assert_eq!(
+                cast_profile.lan_fallback_wire_service.as_deref(),
+                cfg!(target_os = "macos").then_some(CAST)
+            );
             assert!(cast_profile.accept_p2p_upgrade_fallback);
+            assert!(cast_profile.allow_p2p_upgrade);
         } else if mode == DeviceMode::MacBook {
             assert!(cast_profile.lan_fallback_wire_service.is_none());
             assert!(!cast_profile.allow_p2p_upgrade);
             assert!(!cast_profile.accept_p2p_upgrade_fallback);
         }
         for same_lan in [true, false] {
-            assert_eq!(host.allow_p2p_upgrade(CAST, same_lan), !same_lan && mode == DeviceMode::XiaomiPc);
+            let expected = mode == DeviceMode::XiaomiPc
+                && (!same_lan || !cfg!(target_os = "macos"));
+            assert_eq!(host.allow_p2p_upgrade(CAST, same_lan), expected);
             for alias in ["cast", "car-cast", "com.xiaomi.mirror:car-cast", "fixture:cast"] {
                 assert!(!host.allow_p2p_upgrade(alias, same_lan));
             }
@@ -47,6 +56,63 @@ fn incoming_cast_upgrades_only_off_lan_for_enabled_pc_across_identity_changes() 
         assert!(!host.allow_p2p_upgrade(CAST, false));
         runtime.set_mirror_relay_enabled(true).unwrap();
     }
+    // 验证小米电脑身份下投屏与文件互传共用同一套 TransferPreferences 策略。
+    runtime.set_device_mode(DeviceMode::XiaomiPc).unwrap();
+    let prefer_lan_only = TransferPreferences {
+        prefer_lan: true,
+        prevent_wifi_switch: false,
+        allow_cross_network: true,
+    };
+    runtime
+        .set_transfer_preferences(DeviceMode::XiaomiPc, prefer_lan_only)
+        .unwrap();
+    let cast_profile = registry.wlan_profile(CAST).unwrap();
+    assert!(cast_profile.allow_p2p_upgrade && cast_profile.accept_p2p_upgrade_fallback);
+    assert_eq!(cast_profile.lan_fallback_wire_service.as_deref(), Some(CAST));
+    assert!(!runtime.sdk_host.allow_p2p_upgrade(CAST, true));
+    assert!(runtime.sdk_host.allow_p2p_upgrade(CAST, false));
+
+    let no_switch = TransferPreferences {
+        prefer_lan: true,
+        prevent_wifi_switch: true,
+        allow_cross_network: false,
+    };
+    runtime
+        .set_transfer_preferences(DeviceMode::XiaomiPc, no_switch)
+        .unwrap();
+    let cast_profile = registry.wlan_profile(CAST).unwrap();
+    assert!(!cast_profile.allow_p2p_upgrade);
+    assert!(cast_profile.accept_p2p_upgrade_fallback);
+    assert_eq!(cast_profile.lan_fallback_wire_service.as_deref(), Some(CAST));
+    assert!(!runtime.sdk_host.allow_p2p_upgrade(CAST, true));
+    assert!(!runtime.sdk_host.allow_p2p_upgrade(CAST, false));
+    assert!(!runtime.sdk_host.authorize_p2p_join(CAST, &|| true));
+
+    let allow_same_lan_p2p = TransferPreferences {
+        prefer_lan: false,
+        prevent_wifi_switch: false,
+        allow_cross_network: true,
+    };
+    runtime
+        .set_transfer_preferences(DeviceMode::XiaomiPc, allow_same_lan_p2p)
+        .unwrap();
+    let cast_profile = registry.wlan_profile(CAST).unwrap();
+    assert!(cast_profile.allow_p2p_upgrade && cast_profile.accept_p2p_upgrade_fallback);
+    assert!(cast_profile.lan_fallback_wire_service.is_none());
+    assert!(runtime.sdk_host.allow_p2p_upgrade(CAST, true));
+    assert!(runtime.sdk_host.allow_p2p_upgrade(CAST, false));
+
+    // MacBook 身份即使放开切网开关，投屏仍保持纯局域网，不登记 P2P 升级或 52020 回落。
+    runtime.set_device_mode(DeviceMode::MacBook).unwrap();
+    runtime
+        .set_transfer_preferences(DeviceMode::MacBook, allow_same_lan_p2p)
+        .unwrap();
+    let cast_profile = registry.wlan_profile(CAST).unwrap();
+    assert!(!cast_profile.allow_p2p_upgrade && !cast_profile.accept_p2p_upgrade_fallback);
+    assert!(cast_profile.lan_fallback_wire_service.is_none());
+    assert!(!runtime.sdk_host.allow_p2p_upgrade(CAST, true));
+    assert!(!runtime.sdk_host.allow_p2p_upgrade(CAST, false));
+
     runtime.set_device_mode(DeviceMode::XiaomiPc).unwrap();
     runtime.set_cross_device_flow_enabled(false).unwrap();
     assert!(!runtime.sdk_host.allow_p2p_upgrade(CAST, false));
@@ -199,4 +265,101 @@ fn late_close_does_not_reset_a_reopened_hotspot_or_permit_stale_wifi_restore() {
     assert!(hotspot.mark_wifi_connecting(peer, next));
     hotspot.mark_wifi_failed(peer, next, "测试取消".into());
     assert_eq!(hotspot.wifi_session(peer), None);
+}
+
+#[test]
+fn advertised_business_services_match_registry_profiles_and_no_p2p_invariants() {
+    use crate::continuity::netbus::service::supported_logical_service;
+    use crate::runtime::service_registration::linux_pc_business_services_for;
+    use crate::services::mirror::protocol::MIRROR_CAST_FULL_SERVICE_NAME as CAST;
+
+    let fixture = Fixture::new();
+    fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
+    fixture.prepare(DeviceMode::MacBook, ACCOUNT, 14);
+    let pc_identity_path = BootstrapPaths::for_data_dir(&fixture.root).identity;
+    let pc_identity_bytes = std::fs::read(&pc_identity_path).unwrap();
+
+    let runtime = fixture.open();
+    runtime.set_cross_device_flow_enabled(true).unwrap();
+    runtime.set_notification_relay_enabled(true).unwrap();
+    runtime.set_mirror_relay_enabled(true).unwrap();
+    runtime.set_clipboard_sync_enabled(true).unwrap();
+
+    let registry = &runtime.plugin_host.registry;
+    let advertised = linux_pc_business_services_for(true, true, true);
+    for entry in &advertised {
+        let full = format!("{}:{}", entry.package_name, entry.service_name);
+        assert!(
+            registry.contains(&entry.service_name),
+            "对外宣告服务未在 ServiceRegistry 注册: {full}"
+        );
+        assert!(
+            supported_logical_service(&entry.service_name).is_some(),
+            "对外宣告服务缺席 supported_logical_service: {full}"
+        );
+        let profile = registry
+            .wlan_profile(&entry.service_name)
+            .unwrap_or_else(|| panic!("对外宣告服务缺少 WlanChannelProfile: {full}"));
+        assert!(
+            profile.compatible_socket_response,
+            "对外宣告服务应启用 compatible_socket_response: {full}"
+        );
+        assert!(
+            profile.allowed_wire_trust_levels.contains(&0x10)
+                && profile.allowed_wire_trust_levels.contains(&0x30),
+            "对外宣告服务应同时放行 0x10 与 0x30 信任等级: {full}"
+        );
+    }
+
+    // 全部官方辅助线路严格允许 [0x10, 0x28, 0x30] 且禁止 P2P 入组。
+    for service in crate::services::OFFICIAL_AUXILIARY_SERVICES {
+        assert!(registry.contains(service), "缺少辅助线路注册: {service}");
+        assert!(registry.is_enabled(service), "辅助线路在全开状态下应启用: {service}");
+        let profile = registry.wlan_profile(service).unwrap();
+        assert_eq!(
+            profile.allowed_wire_trust_levels,
+            vec![0x10, 0x28, 0x30],
+            "辅助线路信任等级不完整: {service}"
+        );
+        assert!(profile.compatible_socket_response, "{service}");
+        assert!(!profile.allow_p2p_upgrade, "辅助线路不得允许 P2P 入组: {service}");
+        assert!(
+            profile.lan_fallback_wire_service.is_none(),
+            "辅助线路不得配置 P2P 同网回落: {service}"
+        );
+        for same_lan in [true, false] {
+            assert!(
+                !runtime.sdk_host.allow_p2p_upgrade(service, same_lan),
+                "HostAdapter 必须拒绝辅助线路 P2P 升级: {service}"
+            );
+        }
+        assert!(
+            !runtime.sdk_host.authorize_p2p_join(service, &|| true),
+            "HostAdapter 必须拒绝辅助线路 P2P 入组: {service}"
+        );
+    }
+
+    // 身份在 XiaomiPc (4) <-> MacBook (14) <-> XiaomiPc (4) 之间切换后，
+    // 类型 4 证书文件、mitrustservice 身份门禁与 cast 同网 52020 回落不变量保持不变。
+    assert!(registry.is_enabled(crate::services::trust_service::SERVICE));
+    runtime.set_device_mode(DeviceMode::MacBook).unwrap();
+    assert!(!registry.is_enabled(crate::services::trust_service::SERVICE));
+    assert!(registry.is_enabled(crate::services::upgrade_continuity::SERVICE));
+    runtime.set_device_mode(DeviceMode::XiaomiPc).unwrap();
+    assert!(registry.is_enabled(crate::services::trust_service::SERVICE));
+    assert_eq!(std::fs::read(&pc_identity_path).unwrap(), pc_identity_bytes);
+    let (_, identity) = BootstrapPaths::for_data_dir(&fixture.root)
+        .load_bound_identity(ACCOUNT, 4)
+        .unwrap();
+    assert_eq!(identity.device_type, 4);
+    let cast_profile = registry.wlan_profile(CAST).unwrap();
+    assert_eq!(
+        cast_profile.lan_fallback_wire_service.as_deref(),
+        cfg!(target_os = "macos").then_some(CAST)
+    );
+    assert_eq!(
+        runtime.sdk_host.allow_p2p_upgrade(CAST, true),
+        !cfg!(target_os = "macos")
+    );
+    runtime.shutdown_daemon_runtime();
 }

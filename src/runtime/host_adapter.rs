@@ -172,19 +172,32 @@ impl HostAdapter for ApplicationHostAdapter {
             service.rsplit(':').next(),
             Some(MIRROR_CAST_SERVICE_ID | MIRROR_CAR_CAST_SERVICE_ID)
         ) {
-            // 妙享 18.06.01 的 RemoteDevicePC 即使同网也请求介质 32，RemoteDeviceMac 使用 128。
-            // 手机要求直连不代表用户同意离开已认证的局域网。协商和实际入组都要拦截。
+            // 投屏与文件互传共用同一份网络与切网偏好；仅小米电脑身份的规范 cast 线路可按策略协商 P2P。
             let local = self.snapshot().local_device;
-            return !peer_on_lan
-                && service == MIRROR_CAST_FULL_SERVICE_NAME
+            let advertised = service == MIRROR_CAST_FULL_SERVICE_NAME
                 && local.device_type == DeviceMode::XiaomiPc.device_type()
                 && local.capabilities.business_services.iter().any(|entry| {
                     entry.package_name == MIRROR_CAST_PACKAGE
                         && entry.service_name == MIRROR_CAST_SERVICE_ID
                 });
+            if !advertised {
+                return false;
+            }
+            let Some((settings, _)) = &self.transfer else {
+                return !peer_on_lan;
+            };
+            let Ok(config) = settings.read() else { return false };
+            let preferences = config.transfer_settings.get(config.device_mode);
+            return config.cross_device_flow_enabled
+                && config.mirror_relay_enabled
+                && preferences.permits_p2p()
+                && !(peer_on_lan && preferences.prefer_lan)
+                && local.device_type == config.device_mode.device_type();
         }
         if !is_file_transfer(service) {
-            return true;
+            // 仅显式白名单内的投屏与文件互传线路允许按策略协商 P2P 升级；
+            // 所有官方辅助线路及未知服务默认拒绝，严守不入组策略。
+            return false;
         }
         let Some((settings, _)) = &self.transfer else { return false };
         let Ok(config) = settings.read() else { return false };
@@ -195,16 +208,33 @@ impl HostAdapter for ApplicationHostAdapter {
     }
 
     fn authorize_p2p_join(&self, service: &str, active: &dyn Fn() -> bool) -> bool {
-        if !is_file_transfer(service) {
-            return active();
+        use crate::services::mirror::protocol::MIRROR_CAST_FULL_SERVICE_NAME;
+        let is_cast = service == MIRROR_CAST_FULL_SERVICE_NAME;
+        if !is_cast && !is_file_transfer(service) {
+            return false;
         }
-        let Some((settings, transfer)) = &self.transfer else { return false };
-        let revision = self.snapshot().identity_revision;
-        let needs_prompt = {
-            let Ok(config) = settings.read() else { return false };
-            config.device_mode == DeviceMode::MacBook
-                || config.transfer_settings.explicit(config.device_mode).is_some()
+        let Some((settings, transfer)) = &self.transfer else {
+            return is_cast && active();
         };
+        let revision = self.snapshot().identity_revision;
+        let (permitted, needs_prompt) = {
+            let Ok(config) = settings.read() else { return false };
+            let preferences = config.transfer_settings.get(config.device_mode);
+            let allowed = if is_cast {
+                config.device_mode == DeviceMode::XiaomiPc
+                    && config.cross_device_flow_enabled
+                    && config.mirror_relay_enabled
+                    && preferences.permits_p2p()
+            } else {
+                config.cross_device_flow_enabled && preferences.permits_p2p()
+            };
+            let prompt = config.device_mode == DeviceMode::MacBook
+                || config.transfer_settings.explicit(config.device_mode).is_some();
+            (allowed, prompt)
+        };
+        if !permitted {
+            return false;
+        }
         let current = || active() && self.snapshot().identity_revision == revision;
         if !needs_prompt {
             return current();
@@ -297,5 +327,34 @@ mod tests {
         assert_eq!(snapshot.identity_revision, u64::MAX);
         assert!(!host.identity_enrolled());
         assert!(host.replace_account(Some("fixture-next")).is_err());
+    }
+
+    #[test]
+    fn p2p_upgrade_and_join_reject_auxiliary_and_unknown_services() {
+        let root = std::env::temp_dir().join(format!("host-p2p-gate-{}", uuid::Uuid::new_v4()));
+        let config = AppConfig::load_readonly(&root);
+        let host = ApplicationHostAdapter::new(
+            &config,
+            None,
+            Arc::new(interconnect_core::driver_api::wifi_p2p::NoWifiP2pDriver),
+        );
+        for service in crate::services::OFFICIAL_AUXILIARY_SERVICES
+            .iter()
+            .copied()
+            .chain(["fixture.pkg:unknownService", "unknownService"])
+        {
+            assert!(
+                !host.allow_p2p_upgrade(service, true),
+                "{service} 同网不得允许 P2P 升级"
+            );
+            assert!(
+                !host.allow_p2p_upgrade(service, false),
+                "{service} 异网亦不得允许 P2P 升级"
+            );
+            assert!(
+                !host.authorize_p2p_join(service, &|| true),
+                "{service} 不得获准 P2P 入组"
+            );
+        }
     }
 }

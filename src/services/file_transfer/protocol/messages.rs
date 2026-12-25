@@ -334,6 +334,35 @@ pub fn validate_mishare_complete_response(
     Ok(())
 }
 
+/// 判断 MiShare BLE GATT 通知流关闭时是否可以把本次任务视为完成。
+///
+/// 手机端的官方互传实现可能在发送完整文件流的终止帧后直接释放 GATT，
+/// 不再发送独立的流确认或 `FileSendCompleteResponse`。只有本端已写出完整
+/// 文件流终止帧且没有本地取消时才允许收尾，避免把中途断开的传输误判为成功。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GattCloseCompletion {
+    /// 手机已经确认文件流，并且本端已经发送业务完成帧。
+    PeerConfirmed,
+    /// 本端已经发送完整文件流终止帧，手机以关闭 GATT 表示完成。
+    TerminalFrameSent,
+}
+
+pub fn mishare_gatt_close_completion(
+    stream_finished: bool,
+    stream_acked_by_phone: bool,
+    complete_sent: bool,
+    locally_cancelled: bool,
+) -> Option<GattCloseCompletion> {
+    if locally_cancelled || !stream_finished {
+        return None;
+    }
+    if stream_acked_by_phone && complete_sent {
+        Some(GattCloseCompletion::PeerConfirmed)
+    } else {
+        Some(GattCloseCompletion::TerminalFrameSent)
+    }
+}
+
 /// 判断在已收到对端文件流完成确认（`Packet::FromFile state=3` / `STREAM_RCV_END(0)`）之后，
 /// 底层传输 I/O 错误是否属于对端直接关闭连接（不包含本地取消或运行代次停止）。
 pub fn is_peer_closed_after_stream_ack(error: &anyhow::Error) -> bool {
@@ -501,5 +530,23 @@ mod outbound_response_tests {
         assert!(is_peer_closed_after_stream_ack(&reset_err));
         assert!(is_peer_closed_stream_after_ack(&reset_err, None, false));
         assert!(!is_peer_closed_stream_after_ack(&reset_err, None, true));
+    }
+
+    #[test]
+    fn gatt_close_after_terminal_frame_is_a_success_boundary() {
+        assert_eq!(
+            mishare_gatt_close_completion(true, true, true, false),
+            Some(GattCloseCompletion::PeerConfirmed)
+        );
+        assert_eq!(
+            mishare_gatt_close_completion(true, false, false, false),
+            Some(GattCloseCompletion::TerminalFrameSent)
+        );
+        assert_eq!(
+            mishare_gatt_close_completion(true, false, true, false),
+            Some(GattCloseCompletion::TerminalFrameSent)
+        );
+        assert_eq!(mishare_gatt_close_completion(false, true, true, false), None);
+        assert_eq!(mishare_gatt_close_completion(true, true, true, true), None);
     }
 }

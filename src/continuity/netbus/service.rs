@@ -28,6 +28,8 @@ pub fn supported_logical_service(service_name: &str) -> Option<SupportedLogicalS
             | "car-cast"
             | "RecentApps"
             | "LyraAccountApService"
+            | "UpgradeContinuityService"
+            | "mitrustservice"
             | "DistributedFile"
             | "DistributedFileServer"
     ) {
@@ -80,6 +82,14 @@ mod tests {
         );
         assert_eq!(
             supported_logical_service("com.xiaomi.mirror:RecentApps"),
+            Some(SupportedLogicalService::Plugin)
+        );
+        assert_eq!(
+            supported_logical_service("com.milink.service:UpgradeContinuityService"),
+            Some(SupportedLogicalService::Plugin)
+        );
+        assert_eq!(
+            supported_logical_service("com.xiaomi.trustservice:mitrustservice"),
             Some(SupportedLogicalService::Plugin)
         );
     }

@@ -143,7 +143,6 @@ pub(crate) fn configure(
         let lan_probe = pcmanager_lan_probe || !preferences.permits_p2p();
         if lan_probe {
             share.accept_p2p_upgrade_fallback = true;
-            share.lan_fallback_wire_service = None;
             share.lan_fallback_probe_wire_service = Some(PCMANAGER_TRANSFER.into());
         }
     }

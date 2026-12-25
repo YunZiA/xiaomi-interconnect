@@ -410,7 +410,7 @@ impl Render for MiShareConfirmWindow {
         };
         let headline = if self.network_switch { "允许临时切换 Wi-Fi？" } else { &self.file_name };
         let title_str = match &self.phase {
-            ConfirmPhase::Confirming if self.network_switch => "异网互传",
+            ConfirmPhase::Confirming if self.network_switch => "网络切换",
             ConfirmPhase::Confirming => "接收文件",
             ConfirmPhase::Receiving { .. } => "正在接收",
             ConfirmPhase::Completed { .. } => "接收完成",

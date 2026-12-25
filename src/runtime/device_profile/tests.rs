@@ -249,7 +249,43 @@ fn transfer_switch_requires_separate_confirmation_and_honors_revocation() {
     runtime.start_unified_service().unwrap();
     let host = &runtime.sdk_host;
     let transfer = "com.xiaomi.hyperConnect:miLyraShareTransfer";
-    assert!(host.allow_p2p_upgrade(transfer, true));
+    let cast = crate::services::mirror::protocol::MIRROR_CAST_FULL_SERVICE_NAME;
+    assert_eq!(host.allow_p2p_upgrade(transfer, true), !cfg!(target_os = "macos"));
+    assert!(host.allow_p2p_upgrade(transfer, false));
+    // 小米电脑身份显式允许切网后，投屏入组同样必须走切网确认并响应实时撤销。
+    runtime.set_mirror_relay_enabled(true).unwrap();
+    let allow_all = TransferPreferences {
+        prefer_lan: false,
+        prevent_wifi_switch: false,
+        allow_cross_network: true,
+    };
+    runtime.set_transfer_preferences(DeviceMode::XiaomiPc, allow_all).unwrap();
+    assert!(host.allow_p2p_upgrade(cast, true));
+    assert!(host.allow_p2p_upgrade(cast, false));
+    let cast_prompts = Arc::new(AtomicUsize::new(0));
+    let cast_prompts_seen = cast_prompts.clone();
+    runtime.file_transfer.install_confirmation_handler(Arc::new(move |prompt| {
+        assert!(prompt.network_switch);
+        let n = cast_prompts_seen.fetch_add(1, Ordering::SeqCst);
+        assert!(prompt.reply.unwrap().decide(n > 0));
+    }));
+    let cast_active = || host.allow_p2p_upgrade(cast, true);
+    assert!(!host.authorize_p2p_join(cast, &cast_active));
+    assert!(host.authorize_p2p_join(cast, &cast_active));
+    assert_eq!(cast_prompts.load(Ordering::SeqCst), 2);
+    runtime
+        .set_transfer_preferences(
+            DeviceMode::XiaomiPc,
+            TransferPreferences {
+                prefer_lan: true,
+                prevent_wifi_switch: true,
+                allow_cross_network: false,
+            },
+        )
+        .unwrap();
+    assert!(!host.allow_p2p_upgrade(cast, true));
+    assert!(!host.allow_p2p_upgrade(cast, false));
+    assert!(!host.authorize_p2p_join(cast, &|| true));
     runtime.set_device_mode(DeviceMode::MacBook).unwrap();
     for alias in [
         transfer, "com.miui.mishare.connectivity:miShareBasic",
@@ -260,9 +296,16 @@ fn transfer_switch_requires_separate_confirmation_and_honors_revocation() {
         assert!(!host.allow_p2p_upgrade(alias, true));
         assert!(!host.allow_p2p_upgrade(alias, false));
     }
-    let hotspot = "com.xiaomi.hyperConnect:LyraAccountApService";
-    assert!(host.allow_p2p_upgrade(hotspot, true));
-    assert!(host.authorize_p2p_join(hotspot, &|| true));
+    for aux in [
+        "com.xiaomi.hyperConnect:LyraAccountApService",
+        "com.milink.service:NotificationTrans",
+        "com.milink.service:UpgradeContinuityService",
+        "com.xiaomi.trustservice:mitrustservice",
+    ] {
+        assert!(!host.allow_p2p_upgrade(aux, true));
+        assert!(!host.allow_p2p_upgrade(aux, false));
+        assert!(!host.authorize_p2p_join(aux, &|| true));
+    }
     let mut preferences = TransferPreferences::defaults(DeviceMode::MacBook);
     preferences.allow_cross_network = true;
     runtime.set_transfer_preferences(DeviceMode::MacBook, preferences).unwrap();

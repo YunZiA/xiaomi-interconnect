@@ -367,22 +367,7 @@ impl MirrorCastChannelService {
         let cold = entry.screens.is_empty() && entry.relays.pending.len() == 1;
         drop(sessions);
         if cold {
-            frames.push(MirrorCastMessage::Trust(ProtoTrust::query_phone_auth_status()).encode());
-            frames.push(
-                MirrorCastMessage::Handshake(ProtoHandshake::default_pc_sink(
-                    &self.local_device_id.read().unwrap(),
-                    &self.current_local_device_name(),
-                ))
-                .encode(),
-            );
-            frames.push(
-                MirrorCastMessage::ScreenAction(ProtoScreenAction::sync_screen_info(
-                    self.default_sink_width,
-                    self.default_sink_height,
-                    self.default_sink_density,
-                ))
-                .encode(),
-            );
+            frames.extend(self.build_sink_bootstrap_frames());
         }
         // MirrorOS3 的 DeviceUtils.b 和 RelayAppLocalHelper.q0/s0 在宽高同时为 0 时走
         // 电脑端原始尺寸分支。应用密度也交给手机选择，避免将桌面横屏缩成窄竖屏。

@@ -37,5 +37,9 @@ pub(crate) fn register(registry: &ServiceRegistry, service: Arc<MessengerService
             mdns_extensions: Vec::new(),
         },
         Arc::new(MessengerRpc(service)),
+    )?;
+    registry.set_wlan_profile(
+        SERVICE_NAME,
+        crate::services::auxiliary_wlan_profile(0x10, true),
     )
 }

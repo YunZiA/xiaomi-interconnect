@@ -175,21 +175,7 @@ impl MirrorCastChannelService {
                 }
                 // 依次回复信任查询（LiveScreenTrustManager.queryPhoneAuthStatus）、
                 // PC 握手（CommonMessageHandler.java:691–694）与 SyncScreenInfo。
-                let trust_query = MirrorCastMessage::Trust(ProtoTrust::query_phone_auth_status());
-                let local_name = self.current_local_device_name();
-                let reply_hs = MirrorCastMessage::Handshake(ProtoHandshake::default_pc_sink(
-                    &self.local_device_id.read().unwrap(),
-                    &local_name,
-                ));
-                let sync_info =
-                    MirrorCastMessage::ScreenAction(ProtoScreenAction::sync_screen_info(
-                        self.default_sink_width,
-                        self.default_sink_height,
-                        self.default_sink_density,
-                    ));
-                replies.push(trust_query.encode());
-                replies.push(reply_hs.encode());
-                replies.push(sync_info.encode());
+                replies.extend(self.build_sink_bootstrap_frames());
             }
             MirrorCastMessage::DeviceInfo(info) => {
                 info!(
@@ -241,6 +227,7 @@ impl MirrorCastChannelService {
                             session_id: cfg.session_id,
                             screen_id: cfg.screen_id,
                             uses_window_auth: false,
+                            authorized_app_relay: false,
                             signaling_lease,
                             rtsp_port: port,
                             width: cfg.width,
@@ -281,6 +268,11 @@ impl MirrorCastChannelService {
                                 .screens
                                 .get(&cfg.screen_id)
                                 .is_some_and(|s| s.session_id == cfg.session_id);
+                            let prior_authorized_relay = !is_new_display
+                                && entry
+                                    .screens
+                                    .get(&cfg.screen_id)
+                                    .is_some_and(|s| s.session_id == cfg.session_id && s.authorized_app_relay);
                             let relay = if display_cfg.uses_window_auth {
                                 if is_new_display {
                                     let _ = entry
@@ -308,6 +300,8 @@ impl MirrorCastChannelService {
                                         .relays
                                         .consume_pending_app_window(cfg.on_create_from, &cfg.app_id))
                             };
+                            display_cfg.authorized_app_relay =
+                                cfg.screen_id != 0 && (relay || prior_authorized_relay);
                             display_cfg.miplay_auth_params = if display_cfg.uses_window_auth {
                                 entry.auth_for_display(&display_cfg)
                             } else {
@@ -550,6 +544,7 @@ impl MirrorCastChannelService {
                             session_id: mp.session_id,
                             screen_id: mp.screen_id,
                             uses_window_auth,
+                            authorized_app_relay: false,
                             signaling_lease,
                             rtsp_port: port,
                             width: 1080,
@@ -570,6 +565,91 @@ impl MirrorCastChannelService {
                 };
                 if let Some(cb) = self.on_screen_ready.lock().unwrap().clone() {
                     cb(peer_id, &display_cfg, peer_ip.as_deref())?;
+                }
+            }
+            MirrorCastMessage::Trust(trust) => {
+                if let Some(verify_event) = trust.verify_event.as_ref() {
+                    debug!(
+                        peer = trace::anonymous(peer_id),
+                        session_id = trust.session_id,
+                        feature = verify_event.feature,
+                        code = verify_event.code,
+                        "收到投屏 Trust 验证结果事件"
+                    );
+                    return Ok(replies);
+                }
+                let Some(status_event) = trust.status_event.as_ref() else {
+                    debug!(
+                        peer = trace::anonymous(peer_id),
+                        message_type = trust.message_type,
+                        session_id = trust.session_id,
+                        "忽略没有状态事件的投屏 Trust 消息"
+                    );
+                    return Ok(replies);
+                };
+                let Some(auth) = status_event.auth.as_ref() else {
+                    debug!(
+                        peer = trace::anonymous(peer_id),
+                        session_id = trust.session_id,
+                        "忽略缺少 auth 状态的投屏 Trust 消息"
+                    );
+                    return Ok(replies);
+                };
+                if trust.message_type != 1 || trust.session_id == 0 || !auth.features.contains(&1) {
+                    debug!(
+                        peer = trace::anonymous(peer_id),
+                        message_type = trust.message_type,
+                        session_id = trust.session_id,
+                        auth_features = ?auth.features,
+                        "忽略不符合官方状态事件契约的投屏 Trust 消息"
+                    );
+                    return Ok(replies);
+                }
+
+                // 仅在手机处于锁屏状态时发送一次 VerifyAction；已解锁状态或同一锁屏周期内重推均不触发弹窗。
+                let should_verify = {
+                    let mut sessions = self.sessions.write().unwrap();
+                    let entry = sessions.entry(peer_id.to_string()).or_insert_with(|| {
+                        MirrorCastPeerSession {
+                            peer_id: peer_id.to_string(),
+                            peer_ip: self.peer_ip(peer_id),
+                            ..Default::default()
+                        }
+                    });
+                    if entry.signaling_lease_key() != signaling_lease
+                        || sender.is_some_and(|sender| !sender.is_open())
+                    {
+                        false
+                    } else if status_event.local_keyguard_status == 0 {
+                        entry.trust_verify_pending_for_lock = false;
+                        entry.last_trust_status_session = Some(trust.session_id);
+                        debug!(
+                            peer = trace::anonymous(peer_id),
+                            session_id = trust.session_id,
+                            "手机未处于锁屏状态，跳过发送投屏 VerifyAction"
+                        );
+                        return Ok(replies);
+                    } else if !entry.trust_verify_pending_for_lock
+                        && entry.last_trust_status_session != Some(trust.session_id)
+                    {
+                        entry.trust_verify_pending_for_lock = true;
+                        entry.last_trust_status_session = Some(trust.session_id);
+                        true
+                    } else {
+                        entry.last_trust_status_session = Some(trust.session_id);
+                        false
+                    }
+                };
+                if should_verify {
+                    let verify = ProtoTrust::verify_auth_status(auth.local_risk);
+                    info!(
+                        peer = trace::anonymous(peer_id),
+                        status_session_id = trust.session_id,
+                        verify_session_id = verify.session_id,
+                        risk = auth.local_risk,
+                        "按官方 Trust 状态响应发送 VerifyAction"
+                    );
+                    replies.push(MirrorCastMessage::Trust(verify).encode());
                 }
             }
             MirrorCastMessage::RecentApps(recent) => {
@@ -605,18 +685,6 @@ impl MirrorCastChannelService {
                     if reason == 2 {
                         // `REASON_PREPARE_ADVANCED_FOR_SCREEN_MIRROR = 2`（手机开启镜像）：
                         // 同步桌面端身份与分辨率并下发 `OPEN_MIRROR_SCREEN (4)`，触发手机拉起 RTSP `:7236` 与 `ON_CREATE`。
-                        let trust_query =
-                            MirrorCastMessage::Trust(ProtoTrust::query_phone_auth_status());
-                        let local_name = self.current_local_device_name();
-                        let reply_hs = MirrorCastMessage::Handshake(
-                            ProtoHandshake::default_pc_sink(&self.local_device_id.read().unwrap(), &local_name),
-                        );
-                        let sync_info =
-                            MirrorCastMessage::ScreenAction(ProtoScreenAction::sync_screen_info(
-                                self.default_sink_width,
-                                self.default_sink_height,
-                                self.default_sink_density,
-                            ));
                         let effective_sid = if ev.session_id == 0 {
                             std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -628,9 +696,7 @@ impl MirrorCastChannelService {
                         let open_mirror = MirrorCastMessage::ScreenAction(
                             ProtoScreenAction::open_mirror_screen(effective_sid, 0, 0, 0),
                         );
-                        replies.push(trust_query.encode());
-                        replies.push(reply_hs.encode());
-                        replies.push(sync_info.encode());
+                        replies.extend(self.build_sink_bootstrap_frames());
                         replies.push(open_mirror.encode());
                     }
                 } else if ev.event == 36 {

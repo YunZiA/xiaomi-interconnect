@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-pub(super) const SERVICE: &str = "com.milink.service:NotificationTrans";
+pub(crate) const SERVICE: &str = "com.milink.service:NotificationTrans";
 
 type RouteKey = (String, u32, bool);
 
@@ -189,6 +189,10 @@ pub(crate) fn register(
             routes: Mutex::new(HashMap::new()),
         }),
     )?;
+    registry.set_wlan_profile(
+        SERVICE,
+        crate::services::auxiliary_wlan_profile(0x10, true),
+    )?;
     registry.set_enabled(SERVICE, enabled)
 }
 
@@ -229,6 +233,13 @@ mod tests {
         let service = Arc::new(NotifyTransService::new());
         let registry = ServiceRegistry::default();
         register(&registry, service, Arc::new(|| "fixture-local".into())).unwrap();
+        let profile = registry.wlan_profile(SERVICE).unwrap();
+        assert_eq!(profile.allowed_wire_trust_levels, vec![0x10, 0x28, 0x30]);
+        assert_eq!(profile.default_wire_trust, 0x10);
+        assert!(profile.compatible_socket_response);
+        assert!(profile.allow_unwrapped_rpc);
+        assert!(!profile.allow_p2p_upgrade);
+        assert!(!profile.accept_p2p_upgrade_fallback);
         let routes = PluginRoutes::default();
         let peer =
             PeerIdentity::from_authenticated(Some("01020304"), "fixture-cert", None).unwrap();

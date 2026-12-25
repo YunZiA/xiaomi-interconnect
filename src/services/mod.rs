@@ -28,7 +28,47 @@ pub mod hotspot;
 pub mod kv_sync;
 pub mod remote_file;
 pub(crate) mod trust_service;
+pub(crate) mod upgrade_continuity;
 pub(crate) mod rpc_adapters;
+
+/// 官方辅助线路统一允许的 WLAN 线路信任等级集合（覆盖 `0x10`、`0x28`、`0x30`）。
+pub(crate) const OFFICIAL_AUXILIARY_WIRE_TRUST_LEVELS: &[u32] = &[0x10, 0x28, 0x30];
+
+/// 对外宣告且严格不入组（禁止触发 Wi-Fi P2P 切网）的官方辅助线路规范名清单。
+#[cfg(test)]
+pub(crate) const OFFICIAL_AUXILIARY_SERVICES: &[&str] = &[
+    upgrade_continuity::SERVICE,
+    notify_trans::rpc_handler::SERVICE,
+    trust_service::SERVICE,
+    "com.milink.service:universalClipboard",
+    messenger::channel_adapter::SERVICE_NAME,
+    "com.milink.service:DistDatabaseService",
+    "com.milink.service:shared_channel",
+    "com.xiaomi.hyperConnect:LyraAccountApService",
+    "com.milink.service:miplayService",
+    "com.xiaomi.mirror:RecentApps",
+];
+
+/// 构造官方辅助线路的统一 WLAN 兼容配置（严格不入组）。
+///
+/// 所有不涉及 P2P 切网的官方辅助线路均应由此唯一出口派生 `WlanChannelProfile`，
+/// 避免漏配而回落到仅放行 `0x10` 的默认值或误开启 `allow_p2p_upgrade`。
+pub(crate) fn auxiliary_wlan_profile(
+    default_wire_trust: u32,
+    allow_unwrapped_rpc: bool,
+) -> interconnect_core::sdk::WlanChannelProfile {
+    interconnect_core::sdk::WlanChannelProfile {
+        allowed_wire_trust_levels: OFFICIAL_AUXILIARY_WIRE_TRUST_LEVELS.to_vec(),
+        default_wire_trust,
+        compatible_socket_response: true,
+        allow_unwrapped_rpc,
+        allow_p2p_upgrade: false,
+        accept_p2p_upgrade_fallback: false,
+        lan_fallback_wire_service: None,
+        lan_fallback_probe_wire_service: None,
+        ..Default::default()
+    }
+}
 
 /// 各业务能力位掩码（按固定位分配，用于对外宣告与会话能力聚合）。
 pub mod service_mask {

@@ -730,8 +730,10 @@ impl WlanRpcSession {
                     "WLAN RPC 路由不得隐式切换介质"
                 );
             }
-            if matches!(inner.frame, Some(Frame::Disconnect(_))) {
-                // 忽略已移除或协商超时路由的迟到断开帧，避免触发误报冲突。
+            if matches!(inner.frame, Some(Frame::Disconnect(_)))
+                || (logical.remote_id != 0 && matches!(inner.frame, Some(Frame::ResponseAck(_))))
+            {
+                // 忽略已移除（例如已回复 52020 拒绝）或协商超时路由的迟到断开帧与确认帧，避免触发误报冲突。
                 return Ok(None);
             }
             ensure!(logical.remote_id == 0 && self.peer_id_available(peer_id), "新建逻辑线路 ID 冲突");
@@ -941,6 +943,7 @@ impl WlanRpcSession {
                     local_info,
                     p2p.as_deref(),
                     host.as_deref(),
+                    &mut self.route_events,
                     &mut route,
                     &profile,
                     peer_id,
@@ -1028,6 +1031,7 @@ impl WlanRpcSession {
                     local_info,
                     p2p.as_deref(),
                     host.as_deref(),
+                    &mut self.route_events,
                     &mut route,
                     &profile,
                     peer_id,
@@ -1246,6 +1250,7 @@ impl WlanRpcSession {
                     local_info,
                     self.p2p.as_deref(),
                     self.host.as_deref(),
+                    &mut self.route_events,
                     &mut route,
                     &profile,
                     peer_id,
@@ -1390,6 +1395,7 @@ fn admit_and_respond_inbound_request(
     local_info: &TrustedDeviceInfoFrame,
     p2p: Option<&P2pPolicy>,
     host: Option<&dyn HostAdapter>,
+    route_events: &mut Vec<EngineEvent>,
     route: &mut Route,
     profile: &WlanChannelProfile,
     peer_id: u8,
@@ -1443,6 +1449,13 @@ fn admit_and_respond_inbound_request(
             probing,
             "WLAN RPC 已回复 52020，等待对端重新申请局域网通道"
         );
+        if let Some(peer) = auth.peer_identity() {
+            route_events.push(EngineEvent::InboundLanFallbackTriggered {
+                peer,
+                service_name: route.service.clone(),
+                wire_service: route.wire_service.clone(),
+            });
+        }
         return Ok(InboundRequestOutcome::DropRoute);
     }
     if let Some(upgrade_reply) =

@@ -1,6 +1,7 @@
 //! 投屏消息字段、枚举与业务载荷模型。
 
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 /// Continuity Channel 服务名，来源：p194y3/z.java:1064–1066。
 pub const MIRROR_CAST_PACKAGE: &str = "com.xiaomi.mirror";
@@ -1053,42 +1054,194 @@ impl ProtoSimpleEvent {
     }
 }
 
-/// `duo.screen.StatusAction`（对应 `HyperConnectSDK` 中 `Duo_Screen_StatusAction`，`0x933618`）。
+/// 用于分配 `Duo_Screen_Trust` 会话号的单调序列。
+static TRUST_SESSION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn next_trust_session_id() -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(2, |duration| duration.as_millis() as u64);
+    loop {
+        let previous = TRUST_SESSION_SEQUENCE.load(AtomicOrdering::Relaxed);
+        let candidate = now.max(previous.saturating_add(1)).max(2);
+        if TRUST_SESSION_SEQUENCE
+            .compare_exchange(
+                previous,
+                candidate,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            )
+            .is_ok()
+        {
+            return candidate;
+        }
+    }
+}
+
+/// `duo.screen.StatusAction`（对应官方 `trust.proto` 中的 `Duo_Screen_StatusAction`）。
 #[derive(Clone, PartialEq, Eq, Message, Serialize, Deserialize)]
 pub struct ProtoStatusAction {
     #[prost(uint32, repeated, tag = "1")]
-    pub bind_features: Vec<u32>,
-    #[prost(uint32, repeated, tag = "2")]
     pub auth_features: Vec<u32>,
+    #[prost(uint32, repeated, tag = "2")]
+    pub password_features: Vec<u32>,
     #[prost(int32, tag = "3")]
-    pub action: i32,
+    pub event_mode: i32,
     #[prost(uint32, repeated, tag = "4")]
-    pub verify_features: Vec<u32>,
+    pub auth_methods: Vec<u32>,
+    #[prost(int32, tag = "5")]
+    pub capabilities: i32,
 }
 
-/// `duo.screen.Trust` 信任与鉴权状态查询消息（对应 `HyperConnectSDK` 中 `Duo_Screen_Trust`，`0x932948`，`type = 68`）。
+/// 官方 `StatusEvent.auth.methods` 的认证方式与强度。
+#[derive(Clone, PartialEq, Eq, Message, Serialize, Deserialize)]
+pub struct ProtoAuthMethod {
+    #[prost(uint32, tag = "1")]
+    pub method: u32,
+    #[prost(uint32, tag = "2")]
+    pub strength: u32,
+}
+
+/// 官方 `StatusEvent.auth` 状态载荷。
+#[derive(Clone, PartialEq, Eq, Message, Serialize, Deserialize)]
+pub struct ProtoAuthStatus {
+    #[prost(uint32, repeated, tag = "1")]
+    pub features: Vec<u32>,
+    #[prost(uint32, tag = "2")]
+    pub support_version: u32,
+    #[prost(int32, tag = "3")]
+    pub compatibility: i32,
+    #[prost(int32, tag = "4")]
+    pub enable_status: i32,
+    #[prost(int32, tag = "5")]
+    pub bind_status: i32,
+    #[prost(int32, tag = "6")]
+    pub local_risk: i32,
+    #[prost(int32, tag = "7")]
+    pub remote_risk: i32,
+    #[prost(message, repeated, tag = "8")]
+    pub methods: Vec<ProtoAuthMethod>,
+    #[prost(int32, tag = "9")]
+    pub support_unbind: i32,
+    #[prost(bool, tag = "10")]
+    pub remote_finger_locked: bool,
+}
+
+/// 官方 `StatusEvent.password` 状态载荷。
+#[derive(Clone, PartialEq, Eq, Message, Serialize, Deserialize)]
+pub struct ProtoPasswordStatus {
+    #[prost(uint32, repeated, tag = "1")]
+    pub features: Vec<u32>,
+    #[prost(uint32, tag = "2")]
+    pub support_version: u32,
+    #[prost(int32, tag = "3")]
+    pub compatibility: i32,
+    #[prost(int32, tag = "4")]
+    pub method: i32,
+    #[prost(uint32, tag = "5")]
+    pub length: u32,
+}
+
+/// 官方 `Duo_Screen_StatusEvent` 状态响应。
+#[derive(Clone, PartialEq, Eq, Message, Serialize, Deserialize)]
+pub struct ProtoStatusEvent {
+    #[prost(int32, tag = "1")]
+    pub code: i32,
+    #[prost(int32, tag = "2")]
+    pub local_keyguard_status: i32,
+    #[prost(int32, tag = "3")]
+    pub remote_keyguard_status: i32,
+    #[prost(message, optional, tag = "4")]
+    pub auth: Option<ProtoAuthStatus>,
+    #[prost(message, optional, tag = "5")]
+    pub password: Option<ProtoPasswordStatus>,
+}
+
+/// 官方 `Duo_Screen_VerifyAction` 请求。
+#[derive(Clone, PartialEq, Eq, Message, Serialize, Deserialize)]
+pub struct ProtoVerifyAction {
+    #[prost(uint32, tag = "1")]
+    pub feature: u32,
+    #[prost(bool, tag = "2")]
+    pub cancel: bool,
+    #[prost(bool, tag = "3")]
+    pub unlock_ui: bool,
+    #[prost(int32, tag = "4")]
+    pub risk: i32,
+    #[prost(bool, tag = "5")]
+    pub not_check_setting: bool,
+}
+
+/// 官方 `Duo_Screen_VerifyEvent` 结果事件。
+#[derive(Clone, PartialEq, Eq, Message, Serialize, Deserialize)]
+pub struct ProtoVerifyEvent {
+    #[prost(uint32, tag = "1")]
+    pub feature: u32,
+    #[prost(int32, tag = "2")]
+    pub code: i32,
+}
+
+/// `duo.screen.Trust` 信任与鉴权状态消息（对应官方 `trust.proto`，`type = 68`）。
 #[derive(Clone, PartialEq, Eq, Message, Serialize, Deserialize)]
 pub struct ProtoTrust {
     #[prost(uint32, tag = "1")]
-    pub version: u32,
+    pub message_type: u32,
     #[prost(uint64, tag = "2")]
     pub session_id: u64,
     #[prost(message, optional, tag = "3")]
     pub status_action: Option<ProtoStatusAction>,
+    #[prost(message, optional, tag = "4")]
+    pub status_event: Option<ProtoStatusEvent>,
+    #[prost(message, optional, tag = "9")]
+    pub verify_action: Option<ProtoVerifyAction>,
+    #[prost(message, optional, tag = "10")]
+    pub verify_event: Option<ProtoVerifyEvent>,
 }
 
 impl ProtoTrust {
-    /// 构造 `LiveScreenTrustManager.queryPhoneAuthStatus`（`0x8aaad0`）发送的手机信任鉴权状态查询请求。
+    /// 构造官方 `queryPhoneAuthStatus` 发送的信任鉴权状态查询请求。
     pub fn query_phone_auth_status() -> Self {
+        Self::query_phone_auth_status_with_session(next_trust_session_id())
+    }
+
+    /// 使用指定会话号构造官方状态查询，便于测试和需要固定会话号的调用方复用。
+    pub fn query_phone_auth_status_with_session(session_id: u64) -> Self {
         Self {
-            version: 0,
-            session_id: 0,
+            message_type: 0,
+            session_id: session_id.max(2),
             status_action: Some(ProtoStatusAction {
-                bind_features: Vec::new(),
                 auth_features: vec![1],
-                action: 0,
-                verify_features: Vec::new(),
+                password_features: Vec::new(),
+                event_mode: 0,
+                auth_methods: vec![4, 5],
+                capabilities: 0,
             }),
+            status_event: None,
+            verify_action: None,
+            verify_event: None,
+        }
+    }
+
+    /// 构造官方收到 `StatusEvent.auth.features` 后发送的验证动作。
+    pub fn verify_auth_status(risk: i32) -> Self {
+        Self::verify_auth_status_with_session(next_trust_session_id(), risk)
+    }
+
+    /// 使用指定会话号构造验证动作，便于测试官方字段编码。
+    pub fn verify_auth_status_with_session(session_id: u64, risk: i32) -> Self {
+        Self {
+            message_type: 6,
+            session_id: session_id.max(2),
+            status_action: None,
+            status_event: None,
+            verify_action: Some(ProtoVerifyAction {
+                feature: 1,
+                cancel: false,
+                unlock_ui: true,
+                risk,
+                not_check_setting: true,
+            }),
+            verify_event: None,
         }
     }
 }

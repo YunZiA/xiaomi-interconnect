@@ -1,12 +1,13 @@
 //! 类型 4 设备的 MiTrustService 兼容通道。
 //!
 //! 手机会在投屏前通过该服务查询远端设备状态。macOS 没有 Android MRM
-//! 设备证明能力，因此使用官方服务的请求-响应回环保持协议时序，不伪造状态或证书。
+//! 设备证明能力；若将查询或手机自身证明回环，手机远端 MRM 校验自身证书不匹配会立即销毁投屏会话。
+//! 因此本通道仅受理已认证开通并安全消费入站查询，不返回伪造或回环证明。
 
 use anyhow::Result;
 use interconnect_core::sdk::{
     ChannelContext, ChannelProfile, MediumPolicy, RpcChannelHandler, ServiceRegistry, ServiceSpec,
-    TrustPolicy, WlanChannelProfile,
+    TrustPolicy,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -29,42 +30,20 @@ impl RpcChannelHandler for TrustServiceChannel {
         };
         let event_name = value.get("event_name").and_then(Value::as_u64);
         if event_name == Some(16) {
-            let Some(challenge) = value.get("challenge").and_then(Value::as_str) else {
-                tracing::debug!(
-                    peer = %ctx.peer.short_id,
-                    channel_id = ctx.channel_id,
-                    "忽略缺少 challenge 的 MiTrustService 状态查询"
-                );
-                return Ok(Vec::new());
-            };
-            // 官方手机服务收到同一查询后会调用本机 MRM 生成 event_name=17。
-            // 回环只复用 challenge，不构造或修改 Android MRM 证明字段。
             tracing::info!(
                 peer = %ctx.peer.short_id,
                 channel_id = ctx.channel_id,
-                "MiTrustService 状态查询请求回环"
+                "MiTrustService 状态查询不返回伪造或回环证明"
             );
-            Ok(vec![serde_json::to_vec(&serde_json::json!({
-                "event_name": 16,
-                "challenge": challenge,
-            }))?])
-        } else if event_name == Some(17) && is_status_response(&value) {
-            // event17 由手机官方服务生成，原样返回以便其本机 MRM 完成校验。
-            tracing::info!(
-                peer = %ctx.peer.short_id,
-                channel_id = ctx.channel_id,
-                "MiTrustService 状态证明响应回传"
-            );
-            Ok(vec![payload.to_vec()])
         } else {
             tracing::debug!(
                 peer = %ctx.peer.short_id,
                 channel_id = ctx.channel_id,
                 event_name = ?event_name,
-                "忽略 MiTrustService 未支持事件"
+                "忽略 MiTrustService 入站事件"
             );
-            Ok(Vec::new())
         }
+        Ok(Vec::new())
     }
 
     fn on_close(&self, ctx: &ChannelContext, reason: interconnect_core::sdk::CloseReason) {
@@ -75,26 +54,6 @@ impl RpcChannelHandler for TrustServiceChannel {
             "MiTrustService 兼容通道已关闭"
         );
     }
-}
-
-fn is_status_response(value: &Value) -> bool {
-    value
-        .get("data")
-        .and_then(|data| data.get("data"))
-        .and_then(Value::as_object)
-        .is_some_and(|data| {
-            ["unlock_l1", "unlock_l2", "root_l1", "selinux_l1", "fr_counter_l1", "challenge"]
-                .iter()
-                .all(|key| data.get(*key).and_then(Value::as_str).is_some())
-        })
-        && value
-            .get("data")
-            .and_then(|data| data.get("cert"))
-            .and_then(Value::as_object)
-            .is_some_and(|cert| {
-                cert.get("hash").and_then(Value::as_str).is_some()
-                    && cert.get("cert_chain").and_then(Value::as_str).is_some()
-            })
 }
 
 /// 登记类型 4 专用的状态查询线路。
@@ -115,13 +74,7 @@ pub(crate) fn register(registry: &ServiceRegistry) -> Result<()> {
     )?;
     registry.set_wlan_profile(
         SERVICE,
-        WlanChannelProfile {
-            allowed_wire_trust_levels: vec![0x10, 0x30],
-            default_wire_trust: 0x30,
-            compatible_socket_response: true,
-            allow_unwrapped_rpc: true,
-            ..Default::default()
-        },
+        crate::services::auxiliary_wlan_profile(0x30, true),
     )
 }
 
@@ -137,26 +90,43 @@ mod tests {
         assert!(registry.contains("mitrustservice"));
         let profile = registry.wlan_profile(SERVICE).unwrap();
         assert_eq!(profile.default_wire_trust, 0x30);
-        assert!(profile.allowed_wire_trust_levels.contains(&0x10));
+        assert_eq!(profile.allowed_wire_trust_levels, vec![0x10, 0x28, 0x30]);
+        assert!(profile.compatible_socket_response);
         assert!(profile.allow_unwrapped_rpc);
+        assert!(!profile.allow_p2p_upgrade);
+        assert!(!profile.accept_p2p_upgrade_fallback);
     }
 
     #[test]
-    fn status_query_is_looped_back_without_constructing_attestation() {
-        let value = serde_json::json!({
+    fn status_query_and_attestation_response_return_empty_without_loopback() {
+        use interconnect_core::sdk::{
+            protocol::{peer::PeerIdentity, session_registry::PluginRoutes},
+            AuthenticatedTrust, ChannelDirection, MediumKind,
+        };
+
+        let routes = PluginRoutes::default();
+        let peer =
+            PeerIdentity::from_authenticated(Some("F1F2F3F4"), "fixture-cert", None).unwrap();
+        let route = routes.register(&peer.short_id.to_string(), SERVICE);
+        let ctx = ChannelContext {
+            peer,
+            service_name: SERVICE.into(),
+            channel_id: 16,
+            medium: MediumKind::Wlan,
+            direction: ChannelDirection::Inbound,
+            trust: AuthenticatedTrust::SameAccount,
+            sender: route.sender(),
+        };
+        let channel = TrustServiceChannel;
+
+        let query = serde_json::to_vec(&serde_json::json!({
             "event_name": 16,
             "challenge": "fixture-challenge",
-            "ignored": true,
-        });
-        let response = serde_json::from_slice::<Value>(&serde_json::to_vec(&value).unwrap()).unwrap();
-        assert_eq!(response["event_name"], 16);
-        assert_eq!(response["challenge"], "fixture-challenge");
-        assert!(response.get("data").is_none());
-    }
+        }))
+        .unwrap();
+        assert!(channel.on_message(&ctx, &query).unwrap().is_empty());
 
-    #[test]
-    fn accepts_only_complete_official_status_response_shape() {
-        let response = serde_json::json!({
+        let response = serde_json::to_vec(&serde_json::json!({
             "event_name": 17,
             "data": {
                 "data": {
@@ -169,11 +139,8 @@ mod tests {
                 },
                 "cert": { "hash": "fixture-hash", "cert_chain": "fixture-chain" },
             },
-        });
-        assert!(is_status_response(&response));
-        assert!(!is_status_response(&serde_json::json!({
-            "event_name": 17,
-            "data": { "data": {}, "cert": {} },
-        })));
+        }))
+        .unwrap();
+        assert!(channel.on_message(&ctx, &response).unwrap().is_empty());
     }
 }

@@ -266,3 +266,557 @@ fn phone_and_macbook_exchange_files_over_authenticated_wlan_in_both_directions()
     phone.stop().unwrap();
     runtime.shutdown_daemon_runtime();
 }
+
+#[test]
+fn type4_wlan_accepts_sequential_auxiliary_channels_across_trust_levels() {
+    use interconnect_core::sdk::{
+        ChannelContext, ChannelProfile, RpcChannelHandler, ServiceSpec, TrustPolicy,
+    };
+    use std::sync::mpsc;
+
+    struct ReplyCollector {
+        service: &'static str,
+        tx: mpsc::Sender<(&'static str, Vec<u8>)>,
+    }
+
+    impl RpcChannelHandler for ReplyCollector {
+        fn on_message(&self, _ctx: &ChannelContext, payload: &[u8]) -> Result<Vec<Vec<u8>>> {
+            let _ = self.tx.send((self.service, payload.to_vec()));
+            Ok(Vec::new())
+        }
+    }
+
+    let fixture = Fixture::new();
+    let pc = fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
+    let runtime = fixture.open();
+    runtime.set_cross_device_flow_enabled(true).unwrap();
+    runtime.set_notification_relay_enabled(true).unwrap();
+    runtime.set_mirror_relay_enabled(true).unwrap();
+    runtime.start_unified_service().unwrap();
+    let pc_id = ShortDeviceId::from_hex(&pc.device_id_short_hex()).unwrap();
+
+    // 构造携带辅助线路客户端处理器的模拟手机（类型 1），连接至类型 4 小米电脑。
+    let phone_root = fixture.root.join("phone-aux");
+    let (phone_profile, phone_identity) = fixture.authority.identity_with_device_type(ACCOUNT, 1);
+    phone_profile
+        .save(&BootstrapPaths::for_data_dir(&phone_root).profile)
+        .unwrap();
+    let phone_id = ShortDeviceId::from_cert_did(&phone_identity.did).unwrap();
+    let phone_host = Arc::new(Phone(
+        HostSnapshot {
+            revision: 1,
+            identity_revision: 1,
+            local_device: LocalDeviceDescriptor {
+                device_id: phone_profile.did().into(),
+                device_name: "示例手机".into(),
+                device_type: 1,
+                local_ble_short_id: phone_id,
+                model_name: "示例型号".into(),
+                capabilities: LocalCapabilities {
+                    business_services: Vec::new(),
+                    mdns_extensions: Vec::new(),
+                },
+            },
+            account: Some(AccountIdentity {
+                user_id: ACCOUNT.into(),
+                account_hash: account_hash_for_uid(ACCOUNT),
+            }),
+        },
+        phone_identity,
+    ));
+    let mut phone_config = EngineConfig::new(phone_root);
+    phone_config.network.discovery_enabled = false;
+    phone_config.network.bind_port = 0;
+    let phone_services = Arc::new(ServiceRegistry::default());
+    let (reply_tx, reply_rx) = mpsc::channel();
+    for (service, default_trust) in [
+        (crate::services::notify_trans::rpc_handler::SERVICE, 0x10),
+        (crate::services::upgrade_continuity::SERVICE, 0x30),
+        (crate::services::trust_service::SERVICE, 0x30),
+    ] {
+        phone_services
+            .register_rpc(
+                ServiceSpec {
+                    canonical_name: service.into(),
+                    aliases: Vec::new(),
+                    capability_mask: 0,
+                    profile: ChannelProfile {
+                        trust_policy: TrustPolicy::Authenticated,
+                        medium_policy: interconnect_core::sdk::MediumPolicy::Any,
+                        idle_timeout: Duration::from_secs(60),
+                    },
+                    mdns_extensions: Vec::new(),
+                },
+                Arc::new(ReplyCollector {
+                    service,
+                    tx: reply_tx.clone(),
+                }),
+            )
+            .unwrap();
+        phone_services
+            .set_wlan_profile(
+                service,
+                crate::services::auxiliary_wlan_profile(default_trust, true),
+            )
+            .unwrap();
+    }
+    let phone_services_ctl = phone_services.clone();
+    // 建链期间暂不接受 PC 侧自动回探的 NotificationTrans 入站，确保手机侧可主动发起出站验证。
+    phone_services_ctl
+        .set_enabled(crate::services::notify_trans::rpc_handler::SERVICE, false)
+        .unwrap();
+    let phone_engine = InterconnectEngine::with_registry(
+        phone_config,
+        phone_host.clone(),
+        phone_host,
+        DriverSet::default(),
+        phone_services,
+        Arc::new(RoutePolicy::default()),
+    )
+    .unwrap();
+    phone_engine.start().unwrap();
+    connect(&phone_engine, &runtime.engine, pc_id);
+
+    // 在同一已认证 WLAN 会话上连续以 0x30 / 0x28 / 0x10 开通三条官方辅助线路，
+    // 验证均被类型 4 桌面端正常受理并返回预期应答，无 52019/拒接且零 P2P 入组。
+    phone_services_ctl
+        .set_enabled(crate::services::notify_trans::rpc_handler::SERVICE, true)
+        .unwrap();
+    let notify_req = serde_json::to_vec(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 101,
+        "method": "fixture.notifyPing"
+    }))
+    .unwrap();
+    let _notify_ch = phone_engine
+        .open_rpc_channel(
+            pc_id,
+            crate::services::notify_trans::rpc_handler::SERVICE,
+            Some(notify_req),
+            Some(0x30),
+        )
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let (svc, body) = reply_rx.recv_timeout(remaining).unwrap();
+        assert_eq!(svc, crate::services::notify_trans::rpc_handler::SERVICE);
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        if value.get("id") == Some(&serde_json::json!(101)) {
+            assert!(value["result"].is_null());
+            break;
+        }
+    }
+
+    let upgrade_req = serde_json::to_vec(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 202,
+        "method": "upgrade.query"
+    }))
+    .unwrap();
+    let _upgrade_ch = phone_engine
+        .open_rpc_channel(
+            pc_id,
+            crate::services::upgrade_continuity::SERVICE,
+            Some(upgrade_req),
+            Some(0x28),
+        )
+        .unwrap();
+    let (svc, body) = reply_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(svc, crate::services::upgrade_continuity::SERVICE);
+    let ack: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(ack["id"], 202);
+    assert!(ack["result"].is_null());
+
+    let trust_req = serde_json::to_vec(&serde_json::json!({
+        "event_name": 16,
+        "challenge": "fixture-wlan-challenge"
+    }))
+    .unwrap();
+    let trust_ch = phone_engine
+        .open_rpc_channel(
+            pc_id,
+            crate::services::trust_service::SERVICE,
+            Some(trust_req),
+            Some(0x10),
+        )
+        .unwrap();
+    let open_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while trust_ch.snapshot().state != interconnect_core::sdk::ChannelState::Open {
+        assert!(
+            std::time::Instant::now() < open_deadline,
+            "MiTrustService 通道未在时限内完成 WLAN 建链"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(trust_ch.is_open());
+    // MiTrustService 仅受理开通并消费状态查询，不得回环或伪造证明响应。
+    assert!(reply_rx.recv_timeout(Duration::from_millis(250)).is_err());
+
+    // 确认整个过程保持类型 4 证书且未触发任何 Wi-Fi P2P 入组。
+    let snapshot = runtime.sdk_host.snapshot();
+    assert_eq!(snapshot.local_device.device_type, 4);
+    assert_eq!(runtime.p2p_driver.join_stats(), (0, 0));
+
+    phone_engine.stop().unwrap();
+    runtime.shutdown_daemon_runtime();
+}
+
+#[test]
+fn type4_lan_p2p_cast_intercept_triggers_reverse_wlan_takeover_with_debounce() {
+    use crate::services::mirror::protocol::{
+        screen_action, MirrorCastMessage, MIRROR_CAST_FULL_SERVICE_NAME,
+    };
+    use interconnect_core::sdk::{
+        ChannelContext, ChannelProfile, RpcChannelHandler, ServiceSpec, TrustPolicy,
+        WlanChannelProfile,
+    };
+    use std::sync::mpsc;
+
+    struct CastCollector {
+        tx: mpsc::Sender<Vec<u8>>,
+    }
+
+    impl RpcChannelHandler for CastCollector {
+        fn on_message(&self, _ctx: &ChannelContext, payload: &[u8]) -> Result<Vec<Vec<u8>>> {
+            let _ = self.tx.send(payload.to_vec());
+            Ok(Vec::new())
+        }
+    }
+
+    let fixture = Fixture::new();
+    let pc = fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
+    fixture.prepare(DeviceMode::MacBook, ACCOUNT, 14);
+    let runtime = fixture.open();
+    runtime.set_cross_device_flow_enabled(true).unwrap();
+    runtime.set_mirror_relay_enabled(true).unwrap();
+    runtime
+        .set_transfer_preferences(
+            DeviceMode::XiaomiPc,
+            TransferPreferences {
+                prefer_lan: true,
+                prevent_wifi_switch: true,
+                allow_cross_network: false,
+            },
+        )
+        .unwrap();
+    runtime.start_unified_service().unwrap();
+    let pc_id = ShortDeviceId::from_hex(&pc.device_id_short_hex()).unwrap();
+
+    let phone_root = fixture.root.join("phone-cast-takeover");
+    let (phone_profile, phone_identity) = fixture.authority.identity_with_device_type(ACCOUNT, 1);
+    phone_profile
+        .save(&BootstrapPaths::for_data_dir(&phone_root).profile)
+        .unwrap();
+    let phone_id = ShortDeviceId::from_cert_did(&phone_identity.did).unwrap();
+    let phone_host = Arc::new(Phone(
+        HostSnapshot {
+            revision: 1,
+            identity_revision: 1,
+            local_device: LocalDeviceDescriptor {
+                device_id: phone_profile.did().into(),
+                device_name: "示例手机".into(),
+                device_type: 1,
+                local_ble_short_id: phone_id,
+                model_name: "示例型号".into(),
+                capabilities: LocalCapabilities {
+                    business_services: Vec::new(),
+                    mdns_extensions: Vec::new(),
+                },
+            },
+            account: Some(AccountIdentity {
+                user_id: ACCOUNT.into(),
+                account_hash: account_hash_for_uid(ACCOUNT),
+            }),
+        },
+        phone_identity,
+    ));
+    let mut phone_config = EngineConfig::new(phone_root);
+    phone_config.network.discovery_enabled = false;
+    phone_config.network.bind_port = 0;
+    let phone_services = Arc::new(ServiceRegistry::default());
+    let (cast_tx, cast_rx) = mpsc::channel();
+    phone_services
+        .register_rpc(
+            ServiceSpec {
+                canonical_name: MIRROR_CAST_FULL_SERVICE_NAME.into(),
+                aliases: vec!["cast".into()],
+                capability_mask: 0,
+                profile: ChannelProfile {
+                    trust_policy: TrustPolicy::Authenticated,
+                    medium_policy: interconnect_core::sdk::MediumPolicy::Any,
+                    idle_timeout: Duration::from_secs(60),
+                },
+                mdns_extensions: Vec::new(),
+            },
+            Arc::new(CastCollector { tx: cast_tx }),
+        )
+        .unwrap();
+    phone_services
+        .set_wlan_profile(
+            MIRROR_CAST_FULL_SERVICE_NAME,
+            WlanChannelProfile {
+                allowed_wire_trust_levels: vec![0x10, 0x30],
+                default_wire_trust: 0x30,
+                compatible_socket_response: true,
+                allow_unwrapped_rpc: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let phone_engine = InterconnectEngine::with_registry(
+        phone_config,
+        phone_host.clone(),
+        phone_host,
+        DriverSet::default(),
+        phone_services,
+        Arc::new(RoutePolicy::default()),
+    )
+    .unwrap();
+    phone_engine.start().unwrap();
+    connect(&phone_engine, &runtime.engine, pc_id);
+
+    let peer_identity = runtime
+        .engine
+        .snapshot()
+        .message_center_peers
+        .into_iter()
+        .find(|entry| entry.medium == MediumKind::Wlan && entry.peer.short_id == phone_id)
+        .expect("应存在已认证手机 WLAN 会话")
+        .peer;
+
+    // 连续触发两次同网拦截接管：第二次应命中活跃会话与防抖门禁，不重复打断首轮接管。
+    runtime.takeover_lan_mirror_cast_after_p2p_intercept(peer_identity.clone());
+    runtime.takeover_lan_mirror_cast_after_p2p_intercept(peer_identity.clone());
+
+    let first_packet = cast_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("桌面端应在同网拦截后反向经 WLAN 发送 OPEN_MIRROR_SCREEN");
+    let decoded = MirrorCastMessage::decode_all(&first_packet).unwrap();
+    assert!(
+        decoded.iter().any(|msg| matches!(
+            msg,
+            MirrorCastMessage::ScreenAction(action)
+                if action.action == screen_action::OPEN_MIRROR_SCREEN
+        )),
+        "首帧应包含 OPEN_MIRROR_SCREEN，实际: {decoded:?}"
+    );
+    assert_eq!(runtime.p2p_driver.join_stats(), (0, 0));
+
+    // 停止本轮接管并放开同网 P2P 切网后，不应再触发反向 WLAN 接管。
+    runtime.plugin_host.cast.stop_device(&phone_id.to_string());
+    runtime
+        .set_transfer_preferences(
+            DeviceMode::XiaomiPc,
+            TransferPreferences {
+                prefer_lan: false,
+                prevent_wifi_switch: false,
+                allow_cross_network: true,
+            },
+        )
+        .unwrap();
+    runtime.takeover_lan_mirror_cast_after_p2p_intercept(peer_identity.clone());
+    assert!(!runtime
+        .plugin_host
+        .cast
+        .is_device_active(&phone_id.to_string()));
+
+    // 切换到 MacBook 身份后，反向接管同样应直接忽略。
+    runtime.set_device_mode(DeviceMode::MacBook).unwrap();
+    runtime.takeover_lan_mirror_cast_after_p2p_intercept(peer_identity);
+    assert!(!runtime
+        .plugin_host
+        .cast
+        .is_device_active(&phone_id.to_string()));
+
+    phone_engine.stop().unwrap();
+    runtime.shutdown_daemon_runtime();
+}
+
+#[test]
+fn type4_lan_p2p_cast_takeover_recovers_after_peer_aborts_first_attempt_during_p2p_retry() {
+    use crate::services::mirror::protocol::{
+        screen_action, MirrorCastMessage, MIRROR_CAST_FULL_SERVICE_NAME,
+    };
+    use interconnect_core::sdk::{
+        ChannelContext, ChannelProfile, RpcChannelHandler, ServiceSpec, TrustPolicy,
+        WlanChannelProfile,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    struct FlakyRetryCastHandler {
+        attempts: AtomicUsize,
+        tx: mpsc::Sender<(usize, Vec<u8>)>,
+    }
+
+    impl RpcChannelHandler for FlakyRetryCastHandler {
+        fn on_message(&self, ctx: &ChannelContext, payload: &[u8]) -> Result<Vec<Vec<u8>>> {
+            let decoded = MirrorCastMessage::decode_all(payload).unwrap_or_default();
+            let has_open_screen = decoded.iter().any(|msg| {
+                matches!(
+                    msg,
+                    MirrorCastMessage::ScreenAction(action)
+                        if action.action == screen_action::OPEN_MIRROR_SCREEN
+                )
+            });
+            if has_open_screen {
+                let attempt = self.attempts.fetch_add(1, Ordering::AcqRel) + 1;
+                let _ = self.tx.send((attempt, payload.to_vec()));
+                if attempt == 1 {
+                    // 模拟手机在第 1 次与第 2 次 P2P 试探之间仍处于 CONNECTING，
+                    // 未下发 ON_CREATE 即主动断开第 1 条反向 cast 逻辑路由。
+                    ctx.sender.close();
+                }
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    let fixture = Fixture::new();
+    let pc = fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
+    let runtime = fixture.open();
+    runtime.set_cross_device_flow_enabled(true).unwrap();
+    runtime.set_mirror_relay_enabled(true).unwrap();
+    runtime
+        .set_transfer_preferences(
+            DeviceMode::XiaomiPc,
+            TransferPreferences {
+                prefer_lan: true,
+                prevent_wifi_switch: true,
+                allow_cross_network: false,
+            },
+        )
+        .unwrap();
+    runtime.start_unified_service().unwrap();
+    let pc_id = ShortDeviceId::from_hex(&pc.device_id_short_hex()).unwrap();
+
+    let phone_root = fixture.root.join("phone-cast-takeover-retry");
+    let (phone_profile, phone_identity) = fixture.authority.identity_with_device_type(ACCOUNT, 1);
+    phone_profile
+        .save(&BootstrapPaths::for_data_dir(&phone_root).profile)
+        .unwrap();
+    let phone_id = ShortDeviceId::from_cert_did(&phone_identity.did).unwrap();
+    let phone_host = Arc::new(Phone(
+        HostSnapshot {
+            revision: 1,
+            identity_revision: 1,
+            local_device: LocalDeviceDescriptor {
+                device_id: phone_profile.did().into(),
+                device_name: "示例手机".into(),
+                device_type: 1,
+                local_ble_short_id: phone_id,
+                model_name: "示例型号".into(),
+                capabilities: LocalCapabilities {
+                    business_services: Vec::new(),
+                    mdns_extensions: Vec::new(),
+                },
+            },
+            account: Some(AccountIdentity {
+                user_id: ACCOUNT.into(),
+                account_hash: account_hash_for_uid(ACCOUNT),
+            }),
+        },
+        phone_identity,
+    ));
+    let mut phone_config = EngineConfig::new(phone_root);
+    phone_config.network.discovery_enabled = false;
+    phone_config.network.bind_port = 0;
+    let phone_services = Arc::new(ServiceRegistry::default());
+    let (cast_tx, cast_rx) = mpsc::channel();
+    phone_services
+        .register_rpc(
+            ServiceSpec {
+                canonical_name: MIRROR_CAST_FULL_SERVICE_NAME.into(),
+                aliases: vec!["cast".into()],
+                capability_mask: 0,
+                profile: ChannelProfile {
+                    trust_policy: TrustPolicy::Authenticated,
+                    medium_policy: interconnect_core::sdk::MediumPolicy::Any,
+                    idle_timeout: Duration::from_secs(60),
+                },
+                mdns_extensions: Vec::new(),
+            },
+            Arc::new(FlakyRetryCastHandler {
+                attempts: AtomicUsize::new(0),
+                tx: cast_tx,
+            }),
+        )
+        .unwrap();
+    phone_services
+        .set_wlan_profile(
+            MIRROR_CAST_FULL_SERVICE_NAME,
+            WlanChannelProfile {
+                allowed_wire_trust_levels: vec![0x10, 0x30],
+                default_wire_trust: 0x30,
+                compatible_socket_response: true,
+                allow_unwrapped_rpc: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let phone_engine = InterconnectEngine::with_registry(
+        phone_config,
+        phone_host.clone(),
+        phone_host,
+        DriverSet::default(),
+        phone_services,
+        Arc::new(RoutePolicy::default()),
+    )
+    .unwrap();
+    phone_engine.start().unwrap();
+    connect(&phone_engine, &runtime.engine, pc_id);
+
+    let peer_identity = runtime
+        .engine
+        .snapshot()
+        .message_center_peers
+        .into_iter()
+        .find(|entry| entry.medium == MediumKind::Wlan && entry.peer.short_id == phone_id)
+        .expect("应存在已认证手机 WLAN 会话")
+        .peer;
+
+    // 1. 第 1 次同网 52020 拦截触发反向接管，手机拆掉首条反向通道。
+    runtime.takeover_lan_mirror_cast_after_p2p_intercept(peer_identity.clone());
+    let (first_attempt, _) = cast_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("首轮反向接管应经 WLAN 发出 OPEN_MIRROR_SCREEN");
+    assert_eq!(first_attempt, 1);
+
+    // 2. 250ms 后（远小于原 2.5s 前沿防抖窗口）模拟手机发出第 2 次 conn_type=32 并被回复 52020。
+    std::thread::sleep(Duration::from_millis(250));
+    runtime.takeover_lan_mirror_cast_after_p2p_intercept(peer_identity);
+
+    // 3. 桌面端不得吞掉第 2 次拦截，应在尾随静默后建立新 WLAN cast 通道重发 OPEN_MIRROR_SCREEN。
+    let (second_attempt, second_packet) = cast_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|err| {
+            panic!(
+                "首轮被对端拆链后，第 2 次同网 52020 拦截必须触发第 2 轮反向 WLAN 接管: {err}; cast_state={:?}; last_error={:?}; live_lease={}",
+                runtime.plugin_host.cast.current_state_for(&phone_id.to_string()),
+                runtime.last_error.lock().unwrap().clone(),
+                runtime.plugin_host.mirror_cast.has_live_signaling_lease_for(&phone_id.to_string()),
+            )
+        });
+    assert_eq!(second_attempt, 2);
+    let decoded = MirrorCastMessage::decode_all(&second_packet).unwrap();
+    assert!(
+        decoded.iter().any(|msg| matches!(
+            msg,
+            MirrorCastMessage::ScreenAction(action)
+                if action.action == screen_action::OPEN_MIRROR_SCREEN
+        )),
+        "第 2 轮首帧应包含 OPEN_MIRROR_SCREEN，实际: {decoded:?}"
+    );
+    assert!(
+        cast_rx.recv_timeout(Duration::from_millis(700)).is_err(),
+        "第 2 轮通道保持打开期间不应重复发出第 3 次 OPEN_MIRROR_SCREEN"
+    );
+    assert_eq!(runtime.p2p_driver.join_stats(), (0, 0));
+
+    runtime.plugin_host.cast.stop_device(&phone_id.to_string());
+    phone_engine.stop().unwrap();
+    runtime.shutdown_daemon_runtime();
+}

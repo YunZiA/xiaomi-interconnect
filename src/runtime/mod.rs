@@ -267,13 +267,15 @@ impl Runtime {
             file_transfer.clone(),
             false,
         )?;
+        let initial_preferences = config.transfer_settings.get(config.device_mode);
         crate::services::file_transfer::channel_adapter::configure(
-            &plugin_host.registry, config.device_mode, config.transfer_settings.get(config.device_mode),
+            &plugin_host.registry, config.device_mode, initial_preferences,
             pcmanager_lan_probe,
         )?;
         crate::services::mirror::channel_adapter::configure_wlan_profile(
             &plugin_host.registry,
             config.device_mode,
+            initial_preferences,
         )?;
         if let Some(ref lyra_id) = local_lyra_device_id {
             if !lyra_id.trim().is_empty() {
@@ -412,6 +414,7 @@ impl Runtime {
                 ble_run_state: Default::default(),
                 ble_clipboard_peers: Default::default(),
                 ble_long_text_refusals: AtomicU64::new(0),
+                lan_cast_takeover: Mutex::new(std::collections::HashMap::new()),
             },
         });
         if config.device_mode == crate::host::device_profile::DeviceMode::MacBook {

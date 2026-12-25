@@ -39,7 +39,7 @@ pub(super) fn diagnostic_rows(state: DeviceProfileState) -> [(&'static str, Stri
         ("当前身份", format!("类型 {} · 证书类型 {} · {ready}",
             state.mode.device_type(), state.mode.certificate_type())),
         ("独立档案", macbook_status(state.macbook_credentials).into()),
-        ("文件互传", network.into()),
+        ("网络策略", network.into()),
     ]
 }
 
@@ -175,7 +175,7 @@ impl ControlCenterModal {
             move |client| async move {
                 client.settings().set_transfer_preferences(profile.mode, preferences).await
             },
-            None, "保存文件传输偏好失败", cx,
+            None, "保存网络与直连偏好失败", cx,
         );
     }
 
@@ -190,7 +190,7 @@ impl ControlCenterModal {
             "当前自动协商，修改偏好后每次切网前询问"
         };
         div().w_full().flex().flex_col()
-            .child(ui_section_label("文件传输", palette))
+            .child(ui_section_label("网络与直连", palette))
             .child(card(palette)
                 .child(ui_switch_row_enabled(
                     "ctrl-prefer-lan", "优先使用局域网", None, preferences.prefer_lan,
@@ -199,14 +199,14 @@ impl ControlCenterModal {
                     }),
                 ))
                 .child(ui_switch_row_enabled(
-                    "ctrl-protect-wifi", "禁止自动切换当前 Wi-Fi", Some("仅限文件互传，不影响手动连接个人热点"),
+                    "ctrl-protect-wifi", "禁止自动切换当前 Wi-Fi", Some("适用于文件互传与投屏直连，不影响手动连接个人热点"),
                     preferences.prevent_wifi_switch, !self.setting_in_progress, false, palette,
                     cx.listener(|this, _, _, cx| {
                         this.change_preferences(|p| p.prevent_wifi_switch = !p.prevent_wifi_switch, cx);
                     }),
                 ))
                 .child(ui_switch_row_enabled(
-                    "ctrl-cross-network", "允许异网直连传输", Some(cross_network),
+                    "ctrl-cross-network", "允许直连切换网络", Some(cross_network),
                     preferences.allow_cross_network && !preferences.prevent_wifi_switch,
                     !self.setting_in_progress && !preferences.prevent_wifi_switch, true, palette,
                     cx.listener(|this, _, _, cx| {

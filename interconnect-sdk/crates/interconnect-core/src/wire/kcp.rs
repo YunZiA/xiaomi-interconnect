@@ -1685,19 +1685,19 @@ mod tests {
                     }
                 }
                 if fwd_flag.load(AtomicOrdering::Acquire)
-                    && last_release.elapsed() >= Duration::from_millis(45)
+                    && last_release.elapsed() >= Duration::from_millis(30)
                     && !to_receiver.is_empty()
                 {
-                    // 每次仅放行 8 个数据报，使 48 段总耗时 > 200 ms（超过 140 ms 单次空闲超时），
-                    // 但相邻 ACK 推进间隔约 45 ms（远小于 140 ms）。
-                    for _ in 0..8 {
+                    // 每次仅放行 4 个数据报，使 48 段分 12 批总耗时 >= 360 ms（超过 300 ms 单次空闲超时），
+                    // 同时相邻 ACK 推进间隔约 30 ms，为 CI 共享虚机线程调度预留充足裕度。
+                    for _ in 0..4 {
                         if let Some(pkt) = to_receiver.pop_front() {
                             let _ = proxy_r2s.send(&pkt);
                         }
                     }
                     last_release = Instant::now();
                 }
-                thread::sleep(Duration::from_millis(5));
+                thread::sleep(Duration::from_millis(2));
             }
         });
 
@@ -1713,36 +1713,37 @@ mod tests {
         let rx_thread = thread::spawn(move || {
             while !rx_stop.load(AtomicOrdering::Acquire) {
                 let _ = receiver.poll_messages();
-                thread::sleep(Duration::from_millis(5));
+                thread::sleep(Duration::from_millis(2));
             }
         });
 
-        // 排入约 48 个 KCP 分段，慢速链路下持续推进 ACK 应跨越 140 ms 总时长并成功排空。
+        // 排入约 48 个 KCP 分段，慢速链路下持续推进 ACK 应跨越 300 ms 单次空闲超时窗口并成功排空。
+        let idle_timeout = Duration::from_millis(300);
         let payload = vec![0x42u8; 64_000];
         sender.send_message(&payload).unwrap();
         let start = Instant::now();
         sender
-            .wait_send_below(0, Duration::from_millis(140))
+            .wait_send_below(0, idle_timeout)
             .expect("ongoing ACK progress must extend idle timeout");
         assert!(
-            start.elapsed() >= Duration::from_millis(160),
+            start.elapsed() >= idle_timeout,
             "test must span longer than a single idle timeout window (elapsed={:?})",
             start.elapsed()
         );
 
-        // 停止转发模拟链路彻底断流，应在约 140 ms 无 ACK 推进后超时失败。
+        // 停止转发模拟链路彻底断流，应在约 300 ms 无 ACK 推进后超时失败。
         forward_enabled.store(false, AtomicOrdering::Release);
         sender.send_message(&payload).unwrap();
         let stall_start = Instant::now();
         let err = sender
-            .wait_send_below(0, Duration::from_millis(140))
+            .wait_send_below(0, idle_timeout)
             .unwrap_err();
         assert!(
             err.to_string().contains("without ACK progress"),
             "unexpected stall error: {err}"
         );
-        assert!(stall_start.elapsed() >= Duration::from_millis(120));
-        assert!(stall_start.elapsed() < Duration::from_secs(2));
+        assert!(stall_start.elapsed() >= Duration::from_millis(250));
+        assert!(stall_start.elapsed() < Duration::from_secs(3));
 
         stop_proxy.store(true, AtomicOrdering::Release);
         proxy_thread.join().unwrap();

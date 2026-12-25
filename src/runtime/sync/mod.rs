@@ -78,6 +78,21 @@ pub(super) struct TransportState {
     pub(super) ble_clipboard_peers: Mutex<HashSet<String>>,
     /// BLE GATT 长文本拉取连续两次未取得正文的累计次数，供诊断页展示。
     pub(super) ble_long_text_refusals: AtomicU64,
+    /// 同网拦截手机 P2P 投屏（`52020`）后的反向 WLAN 接管每设备协调状态。
+    pub(super) lan_cast_takeover:
+        Mutex<HashMap<crate::continuity::netbus::peer::ShortDeviceId, LanCastTakeoverPeerState>>,
+}
+
+/// 单台对端同网拦截手机 P2P 投屏（`52020`）后的反向 WLAN 接管协调状态。
+pub(super) struct LanCastTakeoverPeerState {
+    /// 最近一次收到同网 `52020` 拦截事件的时间戳，用于尾随静默窗口合并连续试探。
+    pub(super) last_intercept_at: std::time::Instant,
+    /// 最近一次反向接管成功进入媒体流或由本机取消的时间戳；对端提前拆链未出流时不写入，避免阻塞下一轮重试接管。
+    pub(super) last_settled_at: Option<std::time::Instant>,
+    /// 当前在途接管工作者的代次标识（`None` 表示无在途工作者）。
+    pub(super) active_worker_id: Option<u64>,
+    /// 累计收到的同网 `52020` 拦截序号，供在途工作者感知手机是否发起了新一轮 P2P 试探。
+    pub(super) intercept_seq: u64,
 }
 
 pub(super) fn inferred_clipboard_file_mime(path: &Path) -> &'static str {

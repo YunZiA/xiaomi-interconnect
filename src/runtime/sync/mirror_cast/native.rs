@@ -90,7 +90,59 @@ impl Runtime {
         if result.is_err() { task.cancel(); }
         result
     }
+}
 
+/// 原生 WLAN 投屏开屏信令的等待结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NativeMirrorOpenOutcome {
+    /// 媒体会话已进入 `Streaming` 或 `Paused`。
+    Ready,
+    /// 本机用户取消、运行代次停止或通道被本机新操作替换。
+    Cancelled,
+    /// 尚未进入媒体播放，对端或底层传输便关闭了 `cast` 信令通道。
+    PeerClosedBeforeMedia,
+}
+
+/// 绑定到单次同网反向接管工作者生命周期的 RAII 守卫，退出时仅清理自身代次占位。
+struct TakeoverWorkerGuard {
+    runtime: std::sync::Arc<Runtime>,
+    peer_id: ShortDeviceId,
+    worker_id: u64,
+}
+
+impl TakeoverWorkerGuard {
+    fn mark_settled(&self) {
+        let mut map = self
+            .runtime
+            .transport
+            .lan_cast_takeover
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&self.peer_id) {
+            if entry.active_worker_id == Some(self.worker_id) {
+                entry.last_settled_at = Some(Instant::now());
+            }
+        }
+    }
+}
+
+impl Drop for TakeoverWorkerGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .runtime
+            .transport
+            .lan_cast_takeover
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&self.peer_id) {
+            if entry.active_worker_id == Some(self.worker_id) {
+                entry.active_worker_id = None;
+            }
+        }
+    }
+}
+
+impl Runtime {
     /// 跟踪本次开通请求直至媒体启动或操作撤销。提交传输层成功不代表手机接受请求。
     /// 一旦发送业务开通请求，失败不得再通过另一介质重复发送。
     pub(super) fn open_native_mirror_cast(
@@ -98,6 +150,27 @@ impl Runtime {
         peer: &PeerIdentity,
         stop: &std::sync::Arc<StopToken>,
     ) -> anyhow::Result<()> {
+        self.open_native_mirror_cast_outcome(peer, stop).map(|_| ())
+    }
+
+    /// 跟踪原生 WLAN 投屏开屏请求，区分媒体就绪、本机取消与出流前对端拆链。
+    pub(super) fn open_native_mirror_cast_outcome(
+        &self,
+        peer: &PeerIdentity,
+        stop: &std::sync::Arc<StopToken>,
+    ) -> anyhow::Result<NativeMirrorOpenOutcome> {
+        self.open_native_mirror_cast_with_options(peer, stop, Duration::from_secs(40), || false)
+    }
+
+    /// 跟踪原生 WLAN 投屏开屏请求，支持自定义子路由交付期限与提前中止条件。
+    /// 当交付尚未完成即触发超时或提前中止时，主动关闭未应答的出站租约，避免悬空等待 30 秒。
+    pub(super) fn open_native_mirror_cast_with_options(
+        &self,
+        peer: &PeerIdentity,
+        stop: &std::sync::Arc<StopToken>,
+        delivery_timeout: Duration,
+        abort_delivery: impl Fn() -> bool,
+    ) -> anyhow::Result<NativeMirrorOpenOutcome> {
         self.check_native_mirror_run(stop)?;
         self.plugin_host.cast.bind_operation_alias(stop, &peer.short_id.to_string());
         if let Some(endpoint) = peer.endpoint { self.plugin_host.cast.bind_operation_alias(stop, &endpoint.ip().to_string()); }
@@ -121,11 +194,12 @@ impl Runtime {
             payload,
             Some(MIRROR_CAST_TRUST_LEVEL),
         )?;
-        let deadline = Instant::now() + Duration::from_secs(40);
+        let deadline = Instant::now() + delivery_timeout;
+        let mut close_unanswered_route = false;
         let result = (|| -> anyhow::Result<()> {
             while Instant::now() < deadline {
                 self.check_native_mirror_run(stop)?;
-                let delivery = receipt.wait_terminal(Duration::from_millis(100));
+                let delivery = receipt.wait_terminal(Duration::from_millis(50));
                 match delivery.state {
                     DeliveryState::Submitted => return Ok(()),
                     DeliveryState::NotSent => {
@@ -134,27 +208,415 @@ impl Runtime {
                             delivery.failure, channel.state, channel.wire_status, channel.detail);
                     }
                     DeliveryState::OutcomeUnknown => anyhow::bail!("SDK 投屏信令交付结果未知: {:?}", delivery.failure),
-                    DeliveryState::Queued | DeliveryState::Claimed => {}
+                    DeliveryState::Queued | DeliveryState::Claimed => {
+                        if abort_delivery() {
+                            close_unanswered_route = true;
+                            anyhow::bail!("收到新一轮同网 52020 试探，中止未应答的旧接管子路由");
+                        }
+                    }
                 }
             }
+            close_unanswered_route = true;
             anyhow::bail!("等待 SDK 投屏信令交付超时")
         })();
-        // 只撤销本次仍在队列中的指令，不关闭可能被其他操作复用的通道。
-        if result.is_err() { receipt.cancel_queued(); }
+        // 只撤销本次仍在队列中的指令；若是未应答的悬空出站协商，一并关闭租约以便 WlanRpcSession 立即回收。
+        if result.is_err() {
+            receipt.cancel_queued();
+            if close_unanswered_route && !sender.was_established() {
+                sender.close();
+            }
+        }
         result?;
         tracing::info!("电脑主动投屏信令已提交 WLAN，等待本次媒体就绪");
+
+        let classify_pre_media_exit = || {
+            if matches!(
+                sender.snapshot().close_reason,
+                Some(
+                    interconnect_core::sdk::CloseReason::PeerClosed
+                        | interconnect_core::sdk::CloseReason::TransportError
+                )
+            ) {
+                NativeMirrorOpenOutcome::PeerClosedBeforeMedia
+            } else {
+                NativeMirrorOpenOutcome::Cancelled
+            }
+        };
 
         // 与 P2P 使用同一启动期限。以媒体工作者上报的状态为准；期限仅用于结束无响应操作。
         let deadline = Instant::now() + MIRROR_DATA_STARTUP_TIMEOUT;
         loop {
-            if stop.is_stopped() { return Ok(()); }
-            self.check_native_mirror_run(stop)?;
             match self.plugin_host.cast.state_for_operation(stop) {
-                CastSessionState::Streaming | CastSessionState::Paused | CastSessionState::Terminated => return Ok(()),
-                CastSessionState::Idle | CastSessionState::Negotiating => {}
+                CastSessionState::Streaming | CastSessionState::Paused => {
+                    return Ok(NativeMirrorOpenOutcome::Ready);
+                }
+                CastSessionState::Terminated => {
+                    return Ok(classify_pre_media_exit());
+                }
+                CastSessionState::Idle | CastSessionState::Negotiating => {
+                    if stop.is_stopped() {
+                        return Ok(classify_pre_media_exit());
+                    }
+                }
             }
+            self.check_native_mirror_run(stop)?;
             anyhow::ensure!(Instant::now() < deadline, "投屏信令已提交，但未在启动期限内收到手机画面");
             std::thread::sleep(Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())));
+        }
+    }
+
+    /// 手机端 `RemoteDevicePC` 在同局域网发送 `com.xiaomi.mirror:cast (conn_type = 32)` 被本机策略拦截并回复 `52020` 后，
+    /// 由桌面端在已认证 WLAN 会话上反向发起 `WLAN (128)` 投屏接管，避免手机端因不支持 `52020` 自回退而一直卡在「正在共享」。
+    ///
+    /// 手机 `RemoteDevicePC` 的 P2P 建链通常包含 2 次连续试探（间隔约 2.2s），在第 1 次与第 2 次之间仍处于
+    /// `CONNECTING` 状态并可能拆掉桌面端提前打开的反向通道；此处通过尾随静默窗口合并连续试探，并在出流前
+    /// 被对端拆链时执行有界退避重连，避免前沿防抖吞掉手机最后一次 `52020`。
+    pub(crate) fn takeover_lan_mirror_cast_after_p2p_intercept(
+        self: &std::sync::Arc<Self>,
+        peer: PeerIdentity,
+    ) {
+        use crate::host::device_profile::DeviceMode;
+        use crate::host::logging::{Operation, Reason, Stage, Timer, Trace};
+        use crate::runtime::sync::LanCastTakeoverPeerState;
+        use interconnect_core::sdk::host_adapter::HostAdapter;
+
+        const POST_SETTLE_COOLDOWN: Duration = Duration::from_millis(800);
+        const PEER_TEARDOWN_SETTLE: Duration = Duration::from_millis(450);
+        const MAX_SETTLE_WAIT: Duration = Duration::from_secs(4);
+        const TAKEOVER_DELIVERY_TIMEOUT: Duration = Duration::from_millis(2_000);
+        const PRE_MEDIA_RETRY_WAIT: Duration = Duration::from_millis(1_650);
+        const POLL_STEP: Duration = Duration::from_millis(30);
+        const MAX_TOTAL_ATTEMPTS: usize = 4;
+
+        let Some(engine_stop) = self.engine.stop_token() else {
+            return;
+        };
+        if self.device_mode() != DeviceMode::XiaomiPc
+            || self.check_native_mirror_run(&engine_stop).is_err()
+            || self.sdk_host.allow_p2p_upgrade(MIRROR_CAST_FULL_SERVICE_NAME, true)
+        {
+            return;
+        }
+        let short_id = peer.short_id.to_string();
+        let peer_ip = peer.endpoint.map(|ep| ep.ip().to_string());
+        let worker_id = {
+            let mut map = self
+                .transport
+                .lan_cast_takeover
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if let Some(entry) = map.get_mut(&peer.short_id) {
+                if entry.active_worker_id.is_some() {
+                    // 已有唯一在途工作者：仅刷新尾随时间戳与试探序号，不因 Negotiating 丢弃后续重试事件。
+                    entry.last_intercept_at = now;
+                    entry.intercept_seq = entry.intercept_seq.wrapping_add(1).max(1);
+                    return;
+                }
+                if self.plugin_host.cast.is_device_active(&short_id)
+                    || peer_ip
+                        .as_deref()
+                        .is_some_and(|ip| self.plugin_host.cast.is_device_active(ip))
+                    || self
+                        .plugin_host
+                        .mirror_cast
+                        .has_live_signaling_lease_for(&short_id)
+                {
+                    return;
+                }
+                if entry
+                    .last_settled_at
+                    .is_some_and(|settled| now.duration_since(settled) < POST_SETTLE_COOLDOWN)
+                {
+                    return;
+                }
+                let next_seq = entry.intercept_seq.wrapping_add(1).max(1);
+                entry.last_intercept_at = now;
+                entry.last_settled_at = None;
+                entry.active_worker_id = Some(next_seq);
+                entry.intercept_seq = next_seq;
+                next_seq
+            } else {
+                if self.plugin_host.cast.is_device_active(&short_id)
+                    || peer_ip
+                        .as_deref()
+                        .is_some_and(|ip| self.plugin_host.cast.is_device_active(ip))
+                    || self
+                        .plugin_host
+                        .mirror_cast
+                        .has_live_signaling_lease_for(&short_id)
+                {
+                    return;
+                }
+                map.insert(
+                    peer.short_id,
+                    LanCastTakeoverPeerState {
+                        last_intercept_at: now,
+                        last_settled_at: None,
+                        active_worker_id: Some(1),
+                        intercept_seq: 1,
+                    },
+                );
+                1
+            }
+        };
+
+        let guard = TakeoverWorkerGuard {
+            runtime: std::sync::Arc::clone(self),
+            peer_id: peer.short_id,
+            worker_id,
+        };
+        if let Some(ip) = peer_ip.as_deref() {
+            self.plugin_host
+                .mirror_cast
+                .set_peer_ip(&short_id, ip.to_owned());
+        }
+        let _ = self.plugin_host.mirror_cast.drain_outbound_for(&short_id);
+        self.plugin_host
+            .mirror_cast
+            .clear_stale_session_for(&short_id);
+        let mut targets = vec![short_id.as_str()];
+        if let Some(ip) = peer_ip.as_deref() {
+            targets.push(ip);
+        }
+        let operation = self.plugin_host.cast.begin_operation(&targets, &engine_stop);
+        let worker_operation = operation.clone();
+        self.changes.notify(crate::application_events::Domain::Mirror);
+
+        let runtime = std::sync::Arc::clone(self);
+        let trace = Trace::background(Operation::Cast);
+        let spawned = std::thread::Builder::new()
+            .name("xiaomi-mirror-lan-takeover".into())
+            .spawn(move || {
+                let _guard = guard;
+                trace.run(|| {
+                    let timer = Timer::start(Stage::Connect);
+                    let read_state = || {
+                        let map = runtime
+                            .transport
+                            .lan_cast_takeover
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        map.get(&peer.short_id)
+                            .map(|entry| (entry.last_intercept_at, entry.intercept_seq))
+                    };
+                    let has_wlan_peer = || {
+                        runtime
+                            .engine
+                            .snapshot()
+                            .message_center_peers
+                            .into_iter()
+                            .any(|entry| {
+                                entry.medium == MediumKind::Wlan
+                                    && entry.peer.short_id == peer.short_id
+                            })
+                    };
+                    let begin_next_op = || {
+                        let mut t = vec![short_id.as_str()];
+                        if let Some(ip) = peer_ip.as_deref() {
+                            t.push(ip);
+                        }
+                        runtime.plugin_host.cast.begin_operation(&t, &engine_stop)
+                    };
+
+                    let mut current_op = worker_operation;
+                    let mut total_attempts = 0usize;
+                    let mut last_attempt_seq = 0u64;
+                    let mut retries_for_seq = 0usize;
+
+                    loop {
+                        // 1. 尾随静默窗口：等待距离最近一次 52020 拦截至少 PEER_TEARDOWN_SETTLE。
+                        let settle_started = Instant::now();
+                        loop {
+                            if current_op.is_stopped()
+                                || runtime.check_native_mirror_run(&current_op).is_err()
+                            {
+                                _guard.mark_settled();
+                                timer.finish(Some(Reason::Cancelled));
+                                runtime.plugin_host.cast.finish_operation(&current_op);
+                                runtime.changes.notify(crate::application_events::Domain::Mirror);
+                                return;
+                            }
+                            if runtime
+                                .plugin_host
+                                .mirror_cast
+                                .has_live_signaling_lease_for(&short_id)
+                            {
+                                tracing::info!("手机已建立局域网投屏信令租约，取消重复反向接管");
+                                _guard.mark_settled();
+                                timer.finish(None);
+                                runtime.changes.notify(crate::application_events::Domain::Mirror);
+                                return;
+                            }
+                            let now = Instant::now();
+                            let last_intercept = read_state()
+                                .map(|(ts, _)| ts)
+                                .unwrap_or(settle_started);
+                            let quiet_remaining = PEER_TEARDOWN_SETTLE
+                                .saturating_sub(now.saturating_duration_since(last_intercept));
+                            let cap_remaining = MAX_SETTLE_WAIT
+                                .saturating_sub(now.saturating_duration_since(settle_started));
+                            if quiet_remaining.is_zero() || cap_remaining.is_zero() {
+                                break;
+                            }
+                            std::thread::sleep(POLL_STEP.min(quiet_remaining).min(cap_remaining));
+                        }
+
+                        if runtime
+                            .plugin_host
+                            .mirror_cast
+                            .has_live_signaling_lease_for(&short_id)
+                        {
+                            tracing::info!("手机已建立局域网投屏信令租约，取消重复反向接管");
+                            _guard.mark_settled();
+                            timer.finish(None);
+                            runtime.changes.notify(crate::application_events::Domain::Mirror);
+                            return;
+                        }
+
+                        let attempt_seq = read_state().map(|(_, seq)| seq).unwrap_or(worker_id);
+                        if attempt_seq != last_attempt_seq {
+                            last_attempt_seq = attempt_seq;
+                            retries_for_seq = 0;
+                        }
+                        total_attempts += 1;
+                        let _ = runtime.plugin_host.mirror_cast.drain_outbound_for(&short_id);
+                        runtime
+                            .plugin_host
+                            .mirror_cast
+                            .clear_stale_session_for(&short_id);
+                        tracing::info!(
+                            attempt = total_attempts,
+                            intercept_seq = attempt_seq,
+                            "已拦截手机同网 P2P 投屏请求，桌面端反向发起 WLAN 投屏接管"
+                        );
+
+                        let retry_error = match runtime.open_native_mirror_cast_with_options(
+                            &peer,
+                            &current_op,
+                            TAKEOVER_DELIVERY_TIMEOUT,
+                            || read_state().map(|(_, seq)| seq).unwrap_or(attempt_seq) > attempt_seq,
+                        ) {
+                            Ok(NativeMirrorOpenOutcome::Ready) => {
+                                _guard.mark_settled();
+                                timer.finish(None);
+                                runtime.changes.notify(crate::application_events::Domain::Mirror);
+                                return;
+                            }
+                            Ok(NativeMirrorOpenOutcome::Cancelled) => {
+                                _guard.mark_settled();
+                                timer.finish(Some(Reason::Cancelled));
+                                runtime.plugin_host.cast.finish_operation(&current_op);
+                                runtime.changes.notify(crate::application_events::Domain::Mirror);
+                                return;
+                            }
+                            Ok(NativeMirrorOpenOutcome::PeerClosedBeforeMedia) => None,
+                            Err(err) => {
+                                if current_op.is_stopped()
+                                    || engine_stop.is_stopped()
+                                    || runtime.check_native_mirror_run(&engine_stop).is_err()
+                                {
+                                    _guard.mark_settled();
+                                    timer.finish(Some(Reason::Cancelled));
+                                    runtime.plugin_host.cast.finish_operation(&current_op);
+                                    runtime.changes.notify(crate::application_events::Domain::Mirror);
+                                    return;
+                                }
+                                Some(err)
+                            }
+                        };
+
+                        if engine_stop.is_stopped()
+                            || runtime.check_native_mirror_run(&engine_stop).is_err()
+                        {
+                            _guard.mark_settled();
+                            timer.finish(Some(Reason::Cancelled));
+                            runtime.plugin_host.cast.finish_operation(&current_op);
+                            runtime.changes.notify(crate::application_events::Domain::Mirror);
+                            return;
+                        }
+
+                        let latest_seq = read_state().map(|(_, seq)| seq).unwrap_or(attempt_seq);
+                        let can_retry = total_attempts < MAX_TOTAL_ATTEMPTS
+                            && (latest_seq > attempt_seq || retries_for_seq < 1)
+                            && has_wlan_peer();
+                        if !can_retry {
+                            timer.finish(Some(Reason::Unavailable));
+                            runtime.plugin_host.cast.finish_operation(&current_op);
+                            if let Some(err) = retry_error {
+                                tracing::warn!(attempt = total_attempts, ?err, "投屏局域网反向接管失败");
+                                runtime.set_last_error(format!("投屏局域网接管失败：{err}"));
+                            } else {
+                                tracing::warn!(
+                                    attempt = total_attempts,
+                                    "手机在反向 WLAN 投屏出流前多次断开通道，停止本轮自动接管"
+                                );
+                            }
+                            runtime.changes.notify(crate::application_events::Domain::Mirror);
+                            return;
+                        }
+
+                        if let Some(err) = retry_error {
+                            tracing::info!(
+                                attempt = total_attempts,
+                                ?err,
+                                "反向 WLAN 投屏建链与对端重试竞争失败，等待静默后重连"
+                            );
+                        } else {
+                            tracing::info!(
+                                attempt = total_attempts,
+                                "手机在 P2P 重试收尾期提前断开了反向投屏通道，等待静默后重连"
+                            );
+                        }
+
+                        // 立即重建活跃操作代次，避免旧已终止别名造成误判且保证退避期可响应用户取消。
+                        current_op = begin_next_op();
+                        runtime.changes.notify(crate::application_events::Domain::Mirror);
+
+                        if read_state().map(|(_, seq)| seq).unwrap_or(attempt_seq) == attempt_seq {
+                            let retry_deadline = Instant::now() + PRE_MEDIA_RETRY_WAIT;
+                            while Instant::now() < retry_deadline {
+                                if current_op.is_stopped()
+                                    || runtime.check_native_mirror_run(&current_op).is_err()
+                                {
+                                    _guard.mark_settled();
+                                    timer.finish(Some(Reason::Cancelled));
+                                    runtime.plugin_host.cast.finish_operation(&current_op);
+                                    runtime.changes.notify(crate::application_events::Domain::Mirror);
+                                    return;
+                                }
+                                if runtime
+                                    .plugin_host
+                                    .mirror_cast
+                                    .has_live_signaling_lease_for(&short_id)
+                                {
+                                    tracing::info!("手机已建立局域网投屏信令租约，取消重复反向接管");
+                                    _guard.mark_settled();
+                                    timer.finish(None);
+                                    runtime.changes.notify(crate::application_events::Domain::Mirror);
+                                    return;
+                                }
+                                if read_state().map(|(_, seq)| seq).unwrap_or(attempt_seq) > attempt_seq
+                                {
+                                    break;
+                                }
+                                std::thread::sleep(
+                                    POLL_STEP.min(
+                                        retry_deadline.saturating_duration_since(Instant::now()),
+                                    ),
+                                );
+                            }
+                            if read_state().map(|(_, seq)| seq).unwrap_or(attempt_seq) == attempt_seq {
+                                retries_for_seq += 1;
+                            }
+                        }
+                    }
+                })
+            })
+            .is_ok();
+        if !spawned {
+            self.plugin_host.cast.finish_operation(&operation);
+            self.changes.notify(crate::application_events::Domain::Mirror);
         }
     }
 }

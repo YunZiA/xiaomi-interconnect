@@ -64,14 +64,12 @@ impl RpcChannelHandler for NativeMirrorChannel {
                 .filter(|operation| !operation.is_stopped()),
         };
         let mut started = None;
+        let mut bootstrapped = false;
         let mut last_heartbeat = Instant::now();
         let mut saw_streaming = false;
         let mut closing = false;
         Some(Box::new(move || {
-            use super::{
-                protocol::{MirrorCastMessage, ProtoTrust},
-                session::CastSessionState,
-            };
+            use super::{protocol::MirrorCastMessage, session::CastSessionState};
             let now = Instant::now();
             if let Some(operation) = cast.operation_for(&peer) {
                 if owner
@@ -92,12 +90,13 @@ impl RpcChannelHandler for NativeMirrorChannel {
             }
             let Some(start) = started else {
                 started = Some(now);
-                if outbound {
+                if outbound && !bootstrapped {
+                    bootstrapped = true;
                     // `open_native_mirror_cast` 已在邮箱首条写入 OpenMirrorScreen；
-                    // 将信任查询追加到同一邮箱尾部，保持与旧通道一致的发送顺序。
-                    let _ = sender.send(
-                        MirrorCastMessage::Trust(ProtoTrust::query_phone_auth_status()).encode(),
-                    );
+                    // 紧随其后补齐信任查询、接收端握手（含设备名）与屏幕参数，同一租约仅发一次。
+                    for frame in service.build_sink_bootstrap_frames() {
+                        let _ = sender.send(frame);
+                    }
                 }
                 return Ok(Vec::new());
             };
@@ -229,14 +228,18 @@ pub(crate) fn register_native(
     )
 }
 
-/// 按当前设备身份登记投屏的 WLAN 线路参数。
+/// 按当前设备身份与网络切换偏好登记投屏的 WLAN 线路参数。
 ///
-/// 小米电脑（类型 4）会先收到手机按 `WIFI_P2P` 发起的同网试探，必须在已认证的
-/// WLAN 会话中用 `52020` 明确要求手机重新申请 WLAN。MacBook（类型 14）始终保留
-/// WLAN 线路，不登记同网 P2P 回落或升级能力。
+/// 小米电脑（类型 4）会收到手机 `RemoteDevicePC` 按 `WIFI_P2P (32)` 发起的同网试探：
+/// - 保持 `accept_p2p_upgrade_fallback = true` 以便解包受理；
+/// - 当策略优先局域网或禁止切网时配置 `lan_fallback_wire_service`，同网回复 `52020`
+///   并由上层反向发起 `WLAN (128)` 投屏接管；
+/// - 当策略允许切网且关闭优先局域网时清空 `lan_fallback_wire_service`，放行原生 P2P 升级。
+/// MacBook（类型 14）始终保留 WLAN 线路，不登记同网 P2P 回落或升级能力。
 pub(crate) fn configure_wlan_profile(
     registry: &ServiceRegistry,
     mode: DeviceMode,
+    preferences: crate::host::device_profile::TransferPreferences,
 ) -> anyhow::Result<()> {
     let mut profile = WlanChannelProfile {
         allowed_wire_trust_levels: vec![0x10, 0x30],
@@ -248,16 +251,18 @@ pub(crate) fn configure_wlan_profile(
     match mode {
         DeviceMode::XiaomiPc => {
             profile.accept_p2p_upgrade_fallback = true;
-            profile.allow_p2p_upgrade = true;
-            profile.lan_fallback_wire_service = Some(
-                super::protocol::MIRROR_CAST_FULL_SERVICE_NAME.to_owned(),
-            );
+            profile.allow_p2p_upgrade = preferences.permits_p2p();
+            if preferences.prefer_lan || !preferences.permits_p2p() {
+                profile.lan_fallback_wire_service = Some(
+                    super::protocol::MIRROR_CAST_FULL_SERVICE_NAME.to_owned(),
+                );
+            }
         }
         DeviceMode::MacBook => {}
-        // 平板沿用电脑证书但不是本轮目标。保留旧的线路兼容声明，实际 P2P 入组仍由宿主能力判定。
+        // 平板沿用电脑证书但不是本轮目标。按同一网络偏好决定是否允许 P2P 升级，实际入组仍由宿主策略判定。
         DeviceMode::XiaomiPad => {
-            profile.accept_p2p_upgrade_fallback = true;
-            profile.allow_p2p_upgrade = true;
+            profile.accept_p2p_upgrade_fallback = preferences.permits_p2p();
+            profile.allow_p2p_upgrade = preferences.permits_p2p();
         }
     }
     registry.set_wlan_profile(super::protocol::MIRROR_CAST_FULL_SERVICE_NAME, profile)
@@ -782,13 +787,28 @@ mod tests {
         };
         let mut poll = handler.worker_poll(&ctx).unwrap();
 
-        // 首轮 `worker_poll` 将 QueryPhoneAuthStatus 附在邮箱尾部并清空当前批次返回值，确保 OpenMirrorScreen 先发。
+        // 首轮 `worker_poll` 在 OpenMirrorScreen 之后依次入队 Trust、Handshake（含设备名）与 SYNC_SCREEN_INFO。
         assert!(poll().unwrap().is_empty());
         let pending = route.take_pending();
-        assert_eq!(pending.len(), 2);
+        assert_eq!(pending.len(), 4);
         assert_eq!(pending[0], b"fixture-open-screen");
-        let decoded = MirrorCastMessage::decode_all(&pending[1]).unwrap();
-        assert!(matches!(decoded.as_slice(), [MirrorCastMessage::Trust(_)]));
+        let trust_frames = MirrorCastMessage::decode_all(&pending[1]).unwrap();
+        assert!(matches!(trust_frames.as_slice(), [MirrorCastMessage::Trust(_)]));
+        let handshake_frames = MirrorCastMessage::decode_all(&pending[2]).unwrap();
+        match handshake_frames.as_slice() {
+            [MirrorCastMessage::Handshake(hs)] => {
+                assert_eq!(hs.device_id, "FIXTUREPC");
+                assert_eq!(hs.device_name, "Fixture PC");
+                assert_eq!(hs.market_name, "Fixture PC");
+            }
+            other => panic!("期望 Handshake 帧，实际收到: {other:?}"),
+        }
+        let sync_frames = MirrorCastMessage::decode_all(&pending[3]).unwrap();
+        assert!(matches!(
+            sync_frames.as_slice(),
+            [MirrorCastMessage::ScreenAction(action)]
+                if action.action == crate::services::mirror::protocol::screen_action::SYNC_SCREEN_INFO
+        ));
 
         // 活跃轮询直接排空定向投屏控制命令，不再等到通道关闭才发送。
         service.queue_message_for(
@@ -932,6 +952,7 @@ mod tests {
         service.clear_stale_session_for(&id);
         service.clear_stale_session_for(ip);
         assert!(service.has_session_for(&id));
+        assert!(service.has_live_signaling_lease_for(&id));
 
         // 3. 同一存活租约随后收到 ON_CREATE (screen_id=0, session_id=12345, rtsp_port=7236)。
         handler
@@ -956,10 +977,14 @@ mod tests {
         assert_eq!(auth_waited.auth_key, auth_from_cfg.auth_key);
         assert_eq!(auth_waited.aes_key, auth_from_cfg.aes_key);
 
-        // 4. 关闭租约后，clear_stale_session_for 应正确清理过期会话条目。
+        // 4. 关闭租约（或仅复位为无租约条目）后，has_live_signaling_lease_for 必须为 false，
+        // 且 clear_stale_session_for 应正确清理过期会话条目。
+        service.close_signaling_lease(&id, ctx.sender.lease_id().key());
+        assert!(!service.has_live_signaling_lease_for(&id));
         ctx.sender.close();
         service.clear_stale_session_for(&id);
         assert!(!service.has_session_for(&id));
+        assert!(!service.has_live_signaling_lease_for(&id));
         assert!(service.screen_config(&id, 0).is_none());
     }
 }

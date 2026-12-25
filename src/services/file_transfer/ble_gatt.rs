@@ -111,8 +111,9 @@ impl MiShareGattSession {
             wrap_packet_file_metadata_with_tag,
         };
         use crate::services::file_transfer::protocol::{
-            evaluate_mishare_send_request_response, validate_mishare_complete_response,
-            MiShareFileSendComplete, MiShareFileSendCompleteResponse,
+            evaluate_mishare_send_request_response, mishare_gatt_close_completion,
+            validate_mishare_complete_response, GattCloseCompletion, MiShareFileSendComplete,
+            MiShareFileSendCompleteResponse,
             MiShareFileSendProtocol, MiShareFileSendRequestResponse,
             MiShareSendRequestReply, MishareControlSession, MISHARE_TAG_FILE_SEND_CANCEL,
             MISHARE_TAG_FILE_SEND_COMPLETE, MISHARE_TAG_FILE_SEND_COMPLETE_RESPONSE,
@@ -234,14 +235,41 @@ impl MiShareGattSession {
                     BleBusinessFrame::Frame(payload) => payload,
                     BleBusinessFrame::Partial => continue,
                     BleBusinessFrame::Closed => {
-                        if stream_acked_by_phone && complete_sent && !cancel() {
-                            info!(
-                                %self.endpoint,
-                                %transfer_id,
-                                "手机已确认 BLE 文件流接收完成，未额外返回 FileSendCompleteResponse（或已关闭通道），按完成收尾"
-                            );
-                            progress_cb(file_size, true);
-                            return Ok("蓝牙".to_string());
+                        let locally_cancelled = cancel();
+                        match mishare_gatt_close_completion(
+                            stream_finished_at.is_some(),
+                            stream_acked_by_phone,
+                            complete_sent,
+                            locally_cancelled,
+                        ) {
+                            Some(GattCloseCompletion::PeerConfirmed) => {
+                                info!(
+                                    %self.endpoint,
+                                    %transfer_id,
+                                    bytes = file_size.max(0) as u64,
+                                    "手机已确认 BLE 文件流并关闭 GATT，按完成收尾"
+                                );
+                                progress_cb(file_size, true);
+                                return Ok("蓝牙".to_string());
+                            }
+                            Some(GattCloseCompletion::TerminalFrameSent) => {
+                                info!(
+                                    %self.endpoint,
+                                    %transfer_id,
+                                    bytes = file_size.max(0) as u64,
+                                    "手机在完整 BLE 文件流后直接关闭 GATT，按完成收尾"
+                                );
+                                progress_cb(file_size, true);
+                                return Ok("蓝牙".to_string());
+                            }
+                            None => {
+                                warn!(
+                                    %self.endpoint,
+                                    %transfer_id,
+                                    bytes = file_size.max(0) as u64,
+                                    "手机在完整 BLE 文件流完成前关闭 GATT"
+                                );
+                            }
                         }
                         bail!("手机在互传完成前关闭了 BLE GATT 通知流");
                     }

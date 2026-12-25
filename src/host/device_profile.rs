@@ -89,12 +89,14 @@ pub struct TransferPreferences {
 }
 
 impl TransferPreferences {
+    /// macOS 单无线网卡切入手机临时 P2P 组会断开当前路由器与外网，故默认优先使用局域网；
+    /// 用户显式调整偏好后，同网与异网均严格遵循已保存开关。
     pub fn defaults(mode: DeviceMode) -> Self {
-        let mac = mode == DeviceMode::MacBook;
+        let mac_identity = mode == DeviceMode::MacBook;
         Self {
-            prefer_lan: mac,
-            prevent_wifi_switch: mac,
-            allow_cross_network: !mac,
+            prefer_lan: mac_identity || cfg!(target_os = "macos"),
+            prevent_wifi_switch: mac_identity,
+            allow_cross_network: !mac_identity,
         }
     }
 

@@ -302,18 +302,24 @@ impl PluginHost {
             .expect("Messenger 服务注册应唯一");
         rpc_adapters::register(&registry, "com.milink.service:shared_channel", shared_channel.clone())
             .expect("共享通道注册应唯一");
-        registry.set_wlan_profile("com.milink.service:shared_channel", interconnect_core::sdk::WlanChannelProfile {
-            allowed_wire_trust_levels: vec![0x10, 0x30],
-            default_wire_trust: 0x30,
-            // 为 30 秒响铃状态窗口内的 BLE 回退保留时间。
-            outbound_open_timeout: std::time::Duration::from_secs(10),
-            compatible_socket_response: true,
-            ..Default::default()
-        }).expect("共享通道线路配置有效");
+        let mut shared_channel_profile = crate::services::auxiliary_wlan_profile(0x30, false);
+        // 为 30 秒响铃状态窗口内的 BLE 回退保留时间。
+        shared_channel_profile.outbound_open_timeout = std::time::Duration::from_secs(10);
+        registry
+            .set_wlan_profile("com.milink.service:shared_channel", shared_channel_profile)
+            .expect("共享通道线路配置有效");
         rpc_adapters::register(&registry, "com.milink.service:miHandoff", handoff.clone())
             .expect("接续服务注册应唯一");
         rpc_adapters::register(&registry, "com.milink.service:DistDatabaseService", kv_sync.clone())
             .expect("KV 服务注册应唯一");
+        registry
+            .set_wlan_profile(
+                "com.milink.service:DistDatabaseService",
+                crate::services::auxiliary_wlan_profile(0x10, true),
+            )
+            .expect("KV 同步通道线路配置有效");
+        crate::services::upgrade_continuity::register(&registry)
+            .expect("UpgradeContinuityService 兼容线路注册应唯一");
         rpc_adapters::register(&registry, "com.xiaomi.hyperConnect:LyraAccountApService", hotspot.clone())
             .expect("热点服务注册应唯一");
         registry.set_wlan_profile("com.xiaomi.hyperConnect:LyraAccountApService", interconnect_core::sdk::WlanChannelProfile {
@@ -331,7 +337,7 @@ impl PluginHost {
         rpc_adapters::register(&registry, "com.milink.service:miplayService", miplay_signaling.clone())
             .expect("MiPlay 信令服务注册应唯一");
         registry.set_wlan_profile("com.milink.service:miplayService", interconnect_core::sdk::WlanChannelProfile {
-            allowed_wire_trust_levels: vec![0x10, 0x30],
+            allowed_wire_trust_levels: crate::services::OFFICIAL_AUXILIARY_WIRE_TRUST_LEVELS.to_vec(),
             default_wire_trust: 0x30,
             compatible_socket_response: true,
             accept_p2p_upgrade_fallback: true,
@@ -342,11 +348,17 @@ impl PluginHost {
         crate::services::mirror::channel_adapter::configure_wlan_profile(
             &registry,
             mode,
+            crate::host::device_profile::TransferPreferences::defaults(mode),
         ).expect("投屏通道线路配置有效");
-        if mode == DeviceMode::XiaomiPc {
-            crate::services::trust_service::register(&registry)
-                .expect("MiTrustService 兼容线路注册应唯一");
-        }
+        // 先登记再按身份启用，避免 Runtime 在 MacBook 与类型 4 之间切换后丢失线路。
+        crate::services::trust_service::register(&registry)
+            .expect("MiTrustService 兼容线路注册应唯一");
+        registry
+            .set_enabled(
+                crate::services::trust_service::SERVICE,
+                mode == DeviceMode::XiaomiPc,
+            )
+            .expect("MiTrustService 身份开关应有效");
         crate::services::mirror::recent_apps::register_native(&registry, mirror_cast.clone())
             .expect("最近应用服务注册应唯一");
         registry.set_wlan_profile("com.xiaomi.mirror:RecentApps", interconnect_core::sdk::WlanChannelProfile {
