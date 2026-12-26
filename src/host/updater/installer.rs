@@ -85,7 +85,17 @@ pub const fn detect_platform_target() -> &'static str {
     }
     #[cfg(target_os = "linux")]
     {
-        "linux-amd64"
+        if cfg!(target_arch = "x86_64") {
+            "linux-amd64"
+        } else if cfg!(target_arch = "aarch64") {
+            "linux-arm64"
+        } else if cfg!(target_arch = "loongarch64") {
+            "linux-loong64"
+        } else if cfg!(target_arch = "riscv64") {
+            "linux-riscv64"
+        } else {
+            "unknown"
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {

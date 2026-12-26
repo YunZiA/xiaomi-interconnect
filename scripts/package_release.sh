@@ -15,11 +15,31 @@ if [[ ! "$PACKAGE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; 
   echo "无效的发布版本号格式: $PACKAGE_VERSION" >&2
   exit 1
 fi
-ARCH=$(dpkg --print-architecture 2>/dev/null || uname -m)
-case "$ARCH" in
-  amd64|x86_64) ARCH=amd64 ;;
-  *) echo "当前 release 打包脚本只支持 x86_64，检测到: $ARCH" >&2; exit 1 ;;
-esac
+TARGET_DIR=${CARGO_TARGET_DIR:-"$ROOT_DIR/target"}
+[[ "$TARGET_DIR" == /* ]] || TARGET_DIR="$ROOT_DIR/$TARGET_DIR"
+TARGET_ARGS=()
+STRIP_TOOL=strip
+APPIMAGE_ARCH=x86_64
+if [[ $# -eq 0 ]]; then
+  ARCH=$(dpkg --print-architecture 2>/dev/null || uname -m)
+  case "$ARCH" in
+    amd64|x86_64) ARCH=amd64 ;;
+    *) echo "当前原生打包只支持 x86_64，检测到: $ARCH" >&2; exit 1 ;;
+  esac
+elif [[ $# -eq 2 && $1 == --target ]]; then
+  case "$2" in
+    aarch64-unknown-linux-gnu) ARCH=arm64; GNU_TARGET=aarch64-linux-gnu; APPIMAGE_ARCH=aarch64 ;;
+    loongarch64-unknown-linux-gnu) ARCH=loong64; GNU_TARGET=loongarch64-linux-gnu; APPIMAGE_ARCH= ;;
+    riscv64gc-unknown-linux-gnu) ARCH=riscv64; GNU_TARGET=riscv64-linux-gnu; APPIMAGE_ARCH= ;;
+    *) echo "不支持的交叉编译目标: $2" >&2; exit 2 ;;
+  esac
+  TARGET_ARGS=(--locked --target "$2")
+  TARGET_DIR="$TARGET_DIR/$2"
+  STRIP_TOOL="${GNU_TARGET}-strip"
+else
+  echo "用法: ${0##*/} [--target <Rust 目标>]" >&2
+  exit 2
+fi
 
 DIST_DIR=${DIST_DIR:-"$ROOT_DIR/dist"}
 RELEASE_NAME="xiaomi-interconnect-${PACKAGE_VERSION}-linux-${ARCH}"
@@ -35,15 +55,16 @@ rm -f -- \
   "$DIST_DIR/$RELEASE_NAME.sha256"
 mkdir -p "$DIST_DIR"
 
-echo '构建 Rust 原生二进制与 GPUI 客户端...'
+echo "构建 Linux ${ARCH} 二进制与 GPUI 客户端..."
 GIT_REVISION=$(git -C "$ROOT_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo source)
 BUILD_ID="${CLIPBOARD_SYNC_BUILD_ID:-${PACKAGE_VERSION}+${GIT_REVISION}.$(date -u +%Y%m%d%H%M%S)}"
 
 (cd "$ROOT_DIR" && CLIPBOARD_SYNC_BUILD_ID="$BUILD_ID" cargo build --release \
-  --bin xiaomi_interconnect)
+  --bin xiaomi_interconnect "${TARGET_ARGS[@]}")
 
 mkdir -p "$BUNDLE_DIR/data/assets/desktop" "$BUNDLE_DIR/data/assets/images"
-install -s -m 0755 "$ROOT_DIR/target/release/xiaomi_interconnect" "$BUNDLE_DIR/xiaomi_interconnect"
+install -s --strip-program="$STRIP_TOOL" -m 0755 \
+  "$TARGET_DIR/release/xiaomi_interconnect" "$BUNDLE_DIR/xiaomi_interconnect"
 cp -a "$ROOT_DIR/assets/desktop/." "$BUNDLE_DIR/data/assets/desktop/"
 install -m 0644 "$ROOT_DIR/assets/images/app_icon.png" \
   "$BUNDLE_DIR/data/assets/images/app_icon.png"
@@ -217,28 +238,30 @@ chmod 0755 "$DEB_ROOT/DEBIAN/postrm"
 dpkg-deb --build --root-owner-group "$DEB_ROOT" "$DIST_DIR/$RELEASE_NAME.deb" >/dev/null
 rm -rf -- "$DEB_ROOT"
 
-echo '生成 AppImage 独立运行包...'
-APPDIR="$DIST_DIR/$RELEASE_NAME-appdir"
-rm -rf -- "$APPDIR"
-mkdir -p \
-  "$APPDIR/bundle" \
-  "$APPDIR/usr/bin" \
-  "$APPDIR/usr/lib" \
-  "$APPDIR/usr/share/applications" \
-  "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+RELEASE_FILES=("$RELEASE_NAME.tar.gz" "$RELEASE_NAME.deb")
+if [[ -n "$APPIMAGE_ARCH" ]]; then
+  echo '生成 AppImage 独立运行包...'
+  APPDIR="$DIST_DIR/$RELEASE_NAME-appdir"
+  rm -rf -- "$APPDIR"
+  mkdir -p \
+    "$APPDIR/bundle" \
+    "$APPDIR/usr/bin" \
+    "$APPDIR/usr/lib" \
+    "$APPDIR/usr/share/applications" \
+    "$APPDIR/usr/share/icons/hicolor/256x256/apps"
 
-cp -a "$BUNDLE_DIR/." "$APPDIR/bundle/"
-cp -f "$ROOT_DIR/assets/images/app_icon.png" "$APPDIR/xiaomi-interconnect.png"
-ln -sf xiaomi-interconnect.png "$APPDIR/.DirIcon"
-cp -f "$ROOT_DIR/assets/images/app_icon.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/xiaomi-interconnect.png"
-render_desktop_entry "$ROOT_DIR/assets/desktop/application.desktop.in" \
-  "xiaomi_interconnect" "xiaomi-interconnect" \
-  > "$APPDIR/com.xiaomi.interconnect.desktop"
-cp -f "$APPDIR/com.xiaomi.interconnect.desktop" "$APPDIR/usr/share/applications/"
+  cp -a "$BUNDLE_DIR/." "$APPDIR/bundle/"
+  cp -f "$ROOT_DIR/assets/images/app_icon.png" "$APPDIR/xiaomi-interconnect.png"
+  ln -sf xiaomi-interconnect.png "$APPDIR/.DirIcon"
+  cp -f "$ROOT_DIR/assets/images/app_icon.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/xiaomi-interconnect.png"
+  render_desktop_entry "$ROOT_DIR/assets/desktop/application.desktop.in" \
+    "xiaomi_interconnect" "xiaomi-interconnect" \
+    > "$APPDIR/com.xiaomi.interconnect.desktop"
+  cp -f "$APPDIR/com.xiaomi.interconnect.desktop" "$APPDIR/usr/share/applications/"
 
-ln -s ../../bundle/xiaomi_interconnect "$APPDIR/usr/bin/xiaomi_interconnect"
+  ln -s ../../bundle/xiaomi_interconnect "$APPDIR/usr/bin/xiaomi_interconnect"
 
-cat > "$APPDIR/AppRun" <<'EOF'
+  cat > "$APPDIR/AppRun" <<'EOF'
 #!/usr/bin/env bash
 set -e
 
@@ -250,37 +273,38 @@ export LD_LIBRARY_PATH="${APPDIR}/bundle/lib:${APPDIR}/usr/lib:${LD_LIBRARY_PATH
 
 exec "${APPDIR}/bundle/xiaomi_interconnect" "$@"
 EOF
-chmod +x "$APPDIR/AppRun"
+  chmod +x "$APPDIR/AppRun"
 
-APPIMAGE_TOOL=""
-if command -v appimagetool >/dev/null 2>&1; then
-  APPIMAGE_TOOL="appimagetool"
-elif [ -x "$DIST_DIR/appimagetool" ]; then
-  APPIMAGE_TOOL="$DIST_DIR/appimagetool"
-else
-  echo "正在获取 appimagetool..."
-  if curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" -o "$DIST_DIR/appimagetool"; then
-    chmod +x "$DIST_DIR/appimagetool"
+  APPIMAGE_TOOL=""
+  if command -v appimagetool >/dev/null 2>&1; then
+    APPIMAGE_TOOL="appimagetool"
+  elif [ -x "$DIST_DIR/appimagetool" ]; then
     APPIMAGE_TOOL="$DIST_DIR/appimagetool"
-  fi
-fi
-
-if [ -n "$APPIMAGE_TOOL" ]; then
-  if ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGE_TOOL" --no-appstream "$APPDIR" "$DIST_DIR/$RELEASE_NAME.AppImage" >/dev/null 2>&1; then
-    chmod +x "$DIST_DIR/$RELEASE_NAME.AppImage"
   else
-    echo "提示: AppImage 生成失败（可能缺少运行时依赖或网络不可达），跳过 AppImage 打包。" >&2
+    echo "正在获取 appimagetool..."
+    if curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" -o "$DIST_DIR/appimagetool"; then
+      chmod +x "$DIST_DIR/appimagetool"
+      APPIMAGE_TOOL="$DIST_DIR/appimagetool"
+    fi
+  fi
+
+  if [ -n "$APPIMAGE_TOOL" ]; then
+    APPIMAGE_STAGE=$(mktemp -d "$DIST_DIR/.appimage-XXXXXXXX")
+    if ARCH="$APPIMAGE_ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGE_TOOL" --no-appstream "$APPDIR" "$APPIMAGE_STAGE/$RELEASE_NAME.AppImage" >/dev/null 2>&1 &&
+      [[ -s "$APPIMAGE_STAGE/$RELEASE_NAME.AppImage" ]]; then
+      chmod +x "$APPIMAGE_STAGE/$RELEASE_NAME.AppImage"
+      mv -f -- "$APPIMAGE_STAGE/$RELEASE_NAME.AppImage" "$DIST_DIR/$RELEASE_NAME.AppImage"
+      RELEASE_FILES+=("$RELEASE_NAME.AppImage")
+    else
+      echo "提示: AppImage 生成失败（可能缺少运行时依赖或网络不可达），跳过 AppImage 打包。" >&2
+    fi
+    rm -rf -- "$APPIMAGE_STAGE"
+  else
+    echo "提示: 未找到 appimagetool，跳过 AppImage 打包。" >&2
   fi
   rm -rf -- "$APPDIR"
-else
-  echo "提示: 未找到 appimagetool，跳过 AppImage 打包。" >&2
 fi
 rm -rf -- "$BUNDLE_DIR"
-
-RELEASE_FILES=("$RELEASE_NAME.tar.gz" "$RELEASE_NAME.deb")
-if [ -f "$DIST_DIR/$RELEASE_NAME.AppImage" ]; then
-  RELEASE_FILES+=("$RELEASE_NAME.AppImage")
-fi
 (cd "$DIST_DIR" && sha256sum "${RELEASE_FILES[@]}" > "$RELEASE_NAME.sha256")
 
 echo
