@@ -27,6 +27,13 @@ PUBLIC_TYPES = {"tokio", "prost", "bytes", "p256", "uuid", "serde", "serde_json"
 TREE_LINE = re.compile(r"^([\w-]+) v([^\s|]+).*?\|([^\n]*)$")
 
 
+def configure_utf8_stdio():
+    """统一将标准输出与错误流切换为 UTF-8，避免 Windows 非交互管道默认 cp1252 无法输出中文。"""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
 def cargo_tree(manifest, target, package, *, all_features=False, depth=None, kinds="normal"):
     command = [
         "cargo", "tree", "--locked", "--manifest-path", str(manifest),
@@ -37,7 +44,9 @@ def cargo_tree(manifest, target, package, *, all_features=False, depth=None, kin
         command.append("--all-features")
     if depth is not None:
         command.extend(["--depth", str(depth)])
-    output = subprocess.run(command, check=True, text=True, stdout=subprocess.PIPE).stdout
+    output = subprocess.run(
+        command, check=True, text=True, encoding="utf-8", stdout=subprocess.PIPE
+    ).stdout
     result = {}
     for line in output.splitlines():
         match = TREE_LINE.match(line)
@@ -55,10 +64,14 @@ def cargo_tree(manifest, target, package, *, all_features=False, depth=None, kin
 
 def audit_workspace():
     # --no-deps 仍包含成员声明的可选依赖、开发依赖和其他平台依赖。
-    output = subprocess.check_output([
-        "cargo", "metadata", "--locked", "--no-deps", "--format-version", "1",
-        "--manifest-path", str(SDK_MANIFEST),
-    ])
+    output = subprocess.check_output(
+        [
+            "cargo", "metadata", "--locked", "--no-deps", "--format-version", "1",
+            "--manifest-path", str(SDK_MANIFEST),
+        ],
+        text=True,
+        encoding="utf-8",
+    )
     metadata = json.loads(output)
     root = SDK_MANIFEST.parent
     if pathlib.Path(metadata["workspace_root"]).resolve() != root:
@@ -95,7 +108,9 @@ def audit_zbus_driver(target):
     command = ["cargo", "tree", "--locked", "--manifest-path", str(SDK_MANIFEST),
                "--target", target, "-p", "interconnect-driver-linux", "--no-default-features",
                "--features", "zbus-backend", "-e", "normal,build", "--prefix", "none", "--format", "{p}|{f}"]
-    graph = subprocess.run(command, check=True, text=True, stdout=subprocess.PIPE).stdout
+    graph = subprocess.run(
+        command, check=True, text=True, encoding="utf-8", stdout=subprocess.PIPE
+    ).stdout
     packages = {line.split(" ", 1)[0] for line in graph.splitlines()}
     forbidden = packages & {"bluer", "dbus", "dbus-tokio", "dbus-crossroads", "libdbus-sys"}
     if forbidden or "zbus" not in packages:
@@ -127,7 +142,7 @@ def audit_app(manifest, target):
     duplicates = subprocess.run([
         "cargo", "tree", "--locked", "--manifest-path", str(manifest),
         "--target", target, "-d", "-e", "normal",
-    ], check=True, text=True, stdout=subprocess.PIPE).stdout
+    ], check=True, text=True, encoding="utf-8", stdout=subprocess.PIPE).stdout
     duplicate_roots = [line for line in duplicates.splitlines()
                        if re.match(r"^[\w-]+ v\S+", line)]
     print(f"应用 normal 依赖重复版本审计（{len(duplicate_roots)} 个解析条目）：")
@@ -136,6 +151,7 @@ def audit_app(manifest, target):
 
 
 def main():
+    configure_utf8_stdio()
     parser = argparse.ArgumentParser()
     parser.add_argument("--target", required=True)
     parser.add_argument("--app-manifest", type=pathlib.Path)
@@ -150,6 +166,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except UnicodeError:
+        raise
     except (RuntimeError, ValueError, subprocess.CalledProcessError) as error:
         print(f"依赖门禁失败: {error}", file=sys.stderr)
         sys.exit(1)

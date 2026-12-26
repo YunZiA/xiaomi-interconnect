@@ -24,6 +24,10 @@ on:
 permissions:
   contents: read
 
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: 'utf-8'
+
 jobs:
   sdk:
     # PR 只在 GitHub 托管运行器执行，不访问应用的本机自托管运行器。

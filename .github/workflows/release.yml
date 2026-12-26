@@ -23,6 +23,10 @@ on:
 permissions:
   contents: read
 
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: 'utf-8'
+
 # 同通道串行执行，避免自托管运行器与滚动 nightly 标签发生并发竞争。
 concurrency:
   group: release-${{ inputs.channel }}

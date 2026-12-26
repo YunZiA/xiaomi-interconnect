@@ -1,5 +1,6 @@
 """验证依赖检查能区分应用与 SDK 的两次独立解析。"""
 
+import io
 import json
 import pathlib
 import unittest
@@ -61,3 +62,19 @@ class DependencyAuditTests(unittest.TestCase):
             with patch.object(audit, "cargo_tree", return_value={forbidden: {"0.1.0": set()}}):
                 with self.assertRaisesRegex(RuntimeError, forbidden):
                     audit.audit_core("aarch64-apple-darwin")
+
+    def test_configure_utf8_stdio_allows_chinese_on_cp1252_pipe(self):
+        raw_out = io.BytesIO()
+        raw_err = io.BytesIO()
+        stdout_pipe = io.TextIOWrapper(raw_out, encoding="cp1252")
+        stderr_pipe = io.TextIOWrapper(raw_err, encoding="cp1252")
+        with (
+            patch.object(audit.sys, "stdout", stdout_pipe),
+            patch.object(audit.sys, "stderr", stderr_pipe),
+            patch.object(audit, "cargo_tree", return_value={}),
+        ):
+            audit.configure_utf8_stdio()
+            audit.audit_core("x86_64-pc-windows-msvc")
+            stdout_pipe.flush()
+        decoded = raw_out.getvalue().decode("utf-8")
+        self.assertIn("依赖边界通过", decoded)

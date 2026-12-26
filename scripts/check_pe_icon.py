@@ -196,7 +196,15 @@ def run_self_test() -> None:
     verify_pe_icon_bytes(valid_pe)
 
 
+def _configure_utf8_stdio() -> None:
+    """统一将标准输出与错误流切换为 UTF-8，避免 Windows 非交互管道默认 cp1252 无法输出中文。"""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
 def main() -> int:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe", nargs="?", type=Path, help="待校验的 Windows PE 可执行文件路径")
     parser.add_argument("--self-test", action="store_true", help="运行内存合成 PE 校验自检")
