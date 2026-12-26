@@ -369,7 +369,7 @@ fn reciprocal_sync_roundtrip(typed: bool) {
                                 assert_eq!(&info.system_data[14..16], &14u16.to_be_bytes());
                             }
                             let rpc_server = ChannelRpcServer::from_connection_private_data(&req.private_data).unwrap();
-                            let server_local_id = 9u8;
+                            let [server_local_id] = test_subroute_local_ids(&auth);
                             // 模拟真实 HyperOS：remote_id=0、device_key=对端索引、trust_level=0x10、非证书凭据
                             let reciprocal = encode_quick_reciprocal_sync_info(
                                 server_local_id,
@@ -501,13 +501,23 @@ fn inbound_subroute_accepts_peer_key_selector_and_ignores_late_disconnect() {
     ).unwrap();
 
     // 先发送一帧针对未知路由且 remote_id != 0 的迟到 Disconnect，确认不会阻断后续建链。
+    let [late_local_id, open_local_id] = test_subroute_local_ids(&auth);
+    let [late_remote_id] = test_peer_subroute_ids(&auth);
+    let [open_conn_id, late_conn_id] = test_subroute_conn_ids(&auth, 88_888);
     let late_disconnect = crate::wire::netbus_frame::disconnect_inner_frame(
         crate::wire::netbus_frame::LogiConnDisconnectFrame {
             status: 0,
             reason: "fixture timeout".into(),
         },
     );
-    let late_outer = encode_protocol_miconnect_frame(11, 77, 99999, &late_disconnect, None).unwrap();
+    let late_outer = encode_protocol_miconnect_frame(
+        late_local_id,
+        late_remote_id,
+        late_conn_id,
+        &late_disconnect,
+        None,
+    )
+    .unwrap();
     send_packet(&mut auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &late_outer).unwrap();
 
     // 再以与双方存储键索引都不同的非零选择器发起入站子路由请求。
@@ -524,8 +534,8 @@ fn inbound_subroute_accepts_peer_key_selector_and_ignores_late_disconnect() {
     };
     let info = local_info(&client_identity);
     let open = encode_client_subroute_open(
-        12,
-        88888,
+        open_local_id,
+        open_conn_id,
         777,
         &client_identity.uid,
         &info,
@@ -793,7 +803,7 @@ fn outbound_subroute_completes_fallback_device_auth_on_zero_key_selector() {
         let mut server_hs =
             SameAccountServerHandshake::new(server_identity_thread.clone(), Vec::new(), None)
                 .unwrap();
-        let server_local_id = 15u8;
+        let [server_local_id] = test_subroute_local_ids(&auth);
         let server_key_index = 999u32;
         let mut client_local_id = 0u8;
         let mut conn_id = 0u32;
@@ -1451,6 +1461,8 @@ fn inbound_wlan_subroute_ignores_benign_p2p_server_query_only_when_opted_in() {
         let info = local_info(&server_identity);
 
         // 先构造严格模式注册表（accept_p2p_upgrade_fallback = false）验证负例拒绝。
+        let [bad_peer_1, bad_peer_2, bad_peer_3] = test_peer_subroute_ids(&auth);
+        let [bad_conn_1, bad_conn_2, bad_conn_3] = test_subroute_conn_ids(&auth, 70_001);
         let strict_registry = roundtrip_registry(0x30, true, false);
         let mut strict_session = WlanRpcSession::new(&auth);
         let rpc_client = ChannelRpcClient::new();
@@ -1494,8 +1506,8 @@ fn inbound_wlan_subroute_ignores_benign_p2p_server_query_only_when_opted_in() {
                 &server_identity.uid,
                 &info,
                 &strict_registry,
-                31,
-                70001,
+                bad_peer_1,
+                bad_conn_1,
                 strict_sync,
                 &server_stop,
             )
@@ -1543,8 +1555,8 @@ fn inbound_wlan_subroute_ignores_benign_p2p_server_query_only_when_opted_in() {
                 &server_identity.uid,
                 &info,
                 &fallback_registry,
-                32,
-                70002,
+                bad_peer_2,
+                bad_conn_2,
                 avail_sync,
                 &server_stop,
             )
@@ -1572,8 +1584,8 @@ fn inbound_wlan_subroute_ignores_benign_p2p_server_query_only_when_opted_in() {
                 &server_identity.uid,
                 &info,
                 &fallback_registry,
-                33,
-                70003,
+                bad_peer_3,
+                bad_conn_3,
                 ble_sync,
                 &server_stop,
             )
@@ -1648,8 +1660,8 @@ fn inbound_wlan_subroute_ignores_benign_p2p_server_query_only_when_opted_in() {
             .seal_outbound(&crate::wire::netbus_frame::encode_logi_conn_inner_frame(&inner).unwrap())
             .unwrap(),
     });
-    let conn_id = 88990u32;
-    let client_local_id = 16u8;
+    let [conn_id] = test_subroute_conn_ids(&auth, 88_990);
+    let [client_local_id] = test_subroute_local_ids(&auth);
     let open = encode_protocol_miconnect_frame(client_local_id, 0, conn_id, &sync, None).unwrap();
     send_packet(&mut auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &open).unwrap();
 
@@ -1819,10 +1831,11 @@ fn outbound_subroute_accepts_zero_trust_level_in_reciprocal_sync_info() {
                     if let Some(Frame::SyncInfo(sync)) = inner.frame {
                         if sync.service_name == SERVICE {
                             let peer_id = logical.local_id as u8;
+                            let [server_local_id] = test_subroute_local_ids(&auth);
                             let info = local_info(&server_identity);
                             let cred = info.trusted_group.unwrap().encode_to_vec();
                             let reciprocal = encode_quick_reciprocal_sync_info(
-                                12,
+                                server_local_id,
                                 peer_id,
                                 logical.logi_conn_id,
                                 &server_identity.uid,
@@ -1839,7 +1852,7 @@ fn outbound_subroute_accepts_zero_trust_level_in_reciprocal_sync_info() {
                             let peer_keys = auth.keys().clone();
                             send_subroute_accept_response_with_upgrade(
                                 auth.transport(),
-                                12,
+                                server_local_id,
                                 peer_id,
                                 logical.logi_conn_id,
                                 &peer_keys,
@@ -2211,8 +2224,8 @@ fn two_step_inbound_subroute_accepts_empty_field8_and_p2p_fallback_request() {
         let client = ChannelRpcClient::new();
         let info = local_info(&client_identity);
         let credential = info.trusted_group.unwrap().encode_to_vec();
-        let conn_id = if pipelined { 99102u32 } else { 99101u32 };
-        let client_local_id = 19u8;
+        let [conn_id] = test_subroute_conn_ids(&auth, if pipelined { 99_102 } else { 99_101 });
+        let [client_local_id] = test_subroute_local_ids(&auth);
         let sync = crate::wire::netbus_frame::sync_info_inner_frame(LogiConnSyncInfoFrame {
             timeout: 15_000,
             trust_level: 0x30,
@@ -2405,6 +2418,8 @@ fn two_step_inbound_subroute_rejects_plaintext_request_wrong_service_and_tampere
         .unwrap()
         .encode_to_vec();
     let mut session = WlanRpcSession::new(&server_auth);
+    let [peer_1, peer_2, peer_3] = test_subroute_local_ids(&client_auth);
+    let [conn_1, conn_2, conn_3] = test_subroute_conn_ids(&server_auth, 88_001);
 
     // 负例 1：空 field8 且篡改 encrypted_cred 的 SyncInfo 必须被拒绝。
     let mut tampered_cred = client_auth.keys().seal_outbound(&client_cred).unwrap();
@@ -2427,8 +2442,8 @@ fn two_step_inbound_subroute_rejects_plaintext_request_wrong_service_and_tampere
             &server_identity.uid,
             &server_info,
             &reg,
-            21,
-            88001,
+            peer_1,
+            conn_1,
             bad_sync,
             &server_stop,
         )
@@ -2453,14 +2468,14 @@ fn two_step_inbound_subroute_rejects_plaintext_request_wrong_service_and_tampere
             &server_identity.uid,
             &server_info,
             &reg,
-            22,
-            88002,
+            peer_2,
+            conn_2,
             good_sync.clone(),
             &server_stop,
         )
         .unwrap()
         .is_none());
-    let server_local_id = session.routes[&88002].local_id;
+    let server_local_id = session.routes[&conn_2].local_id;
     let client = ChannelRpcClient::new();
     let plain_req = request_inner_frame(LogiConnRequestFrame {
         further_confirm: false,
@@ -2473,7 +2488,8 @@ fn two_step_inbound_subroute_rejects_plaintext_request_wrong_service_and_tampere
         options: Vec::new(),
     });
     let plain_frame = decode_miconnect_frame(
-        &encode_protocol_miconnect_frame(22, server_local_id, 88002, &plain_req, None).unwrap(),
+        &encode_protocol_miconnect_frame(peer_2, server_local_id, conn_2, &plain_req, None)
+            .unwrap(),
     )
     .unwrap()
     .frame_v0
@@ -2498,14 +2514,14 @@ fn two_step_inbound_subroute_rejects_plaintext_request_wrong_service_and_tampere
             &server_identity.uid,
             &server_info,
             &reg,
-            23,
-            88003,
+            peer_3,
+            conn_3,
             good_sync,
             &server_stop,
         )
         .unwrap()
         .is_none());
-    let server_local_id = session.routes[&88003].local_id;
+    let server_local_id = session.routes[&conn_3].local_id;
     let wrong_svc_req = request_inner_frame(LogiConnRequestFrame {
         further_confirm: false,
         service_name: "fixture.pkg:other-service".into(),
@@ -2518,9 +2534,9 @@ fn two_step_inbound_subroute_rejects_plaintext_request_wrong_service_and_tampere
     });
     let wrong_svc_frame = decode_miconnect_frame(
         &encode_protocol_miconnect_frame(
-            23,
+            peer_3,
             server_local_id,
-            88003,
+            conn_3,
             &wrong_svc_req,
             Some(client_auth.keys()),
         )

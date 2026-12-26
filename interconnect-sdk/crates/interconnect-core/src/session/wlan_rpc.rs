@@ -2310,6 +2310,30 @@ fn handle_physical(auth: &mut AuthenticatedWlan, payload: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// 为测试端 `auth` 分配 `N` 个不与本端根线路 `route_ids().0` 冲突的非零子路由 `local_id`。
+#[cfg(test)]
+fn test_subroute_local_ids<const N: usize>(auth: &AuthenticatedWlan) -> [u8; N] {
+    let root_local = auth.route_ids().0;
+    let mut iter = (1..=u8::MAX).filter(|&id| id != root_local);
+    std::array::from_fn(|_| iter.next().expect("测试子路由 local_id 耗尽"))
+}
+
+/// 按 `auth` 记录的对端根线路 `route_ids().1` 分配 `N` 个不冲突的模拟对端子路由 `peer_id`。
+#[cfg(test)]
+fn test_peer_subroute_ids<const N: usize>(auth: &AuthenticatedWlan) -> [u8; N] {
+    let root_peer = auth.route_ids().1;
+    let mut iter = (1..=u8::MAX).filter(|&id| id != root_peer);
+    std::array::from_fn(|_| iter.next().expect("测试对端子路由 peer_id 耗尽"))
+}
+
+/// 分配 `N` 个从 `base` 起递增且不与根线路 `route_ids().2` 冲突的非零 `logi_conn_id`。
+#[cfg(test)]
+fn test_subroute_conn_ids<const N: usize>(auth: &AuthenticatedWlan, base: u32) -> [u32; N] {
+    let root_conn = auth.route_ids().2;
+    let mut iter = (base..=u32::MAX).filter(|&id| id != 0 && id != root_conn);
+    std::array::from_fn(|_| iter.next().expect("测试子路由 logi_conn_id 耗尽"))
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -2950,8 +2974,8 @@ mod local_close_reap_tests {
         let keys = auth.keys().clone();
 
         // 1. 客户端以空 private_data 打开 RPC 子路由（延迟协商）。
-        let client_local_id = 12u8;
-        let conn_id = 4242u32;
+        let [client_local_id, stream_local_id] = super::test_subroute_local_ids(&auth);
+        let [conn_id, stream_conn_id] = super::test_subroute_conn_ids(&auth, 4242);
         let req = LogiConnRequestFrame {
             further_confirm: false,
             service_name: REAP_SERVICE.into(),
@@ -3091,8 +3115,6 @@ mod local_close_reap_tests {
         assert_eq!(got_reply, b"proxy-reply-ok");
 
         // 4. Stream 服务尝试走延迟 ChannelProtocol(5) 代理通道必须被服务端拒绝。
-        let stream_local_id = 13u8;
-        let stream_conn_id = 4243u32;
         let stream_req = LogiConnRequestFrame {
             further_confirm: false,
             service_name: STREAM_SVC.into(),

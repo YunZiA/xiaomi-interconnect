@@ -364,8 +364,8 @@ fn two_stage_pcmanager_mishare_upgrades_over_p2p_with_channel_user_info_and_nfc_
         server_info.device_name = "测试电脑".into();
 
         // 1) 手机发两阶段 SyncInfo（field8 为空）。
-        let conn_id = 77_001u32;
-        let client_local_id = 14u8;
+        let [conn_id] = test_subroute_conn_ids(&client_auth, 77_001);
+        let [client_local_id] = test_subroute_local_ids(&client_auth);
         let sync = sync_info_inner_frame(LogiConnSyncInfoFrame {
             timeout: 15_000,
             trust_level: 0x30,
@@ -651,8 +651,8 @@ fn standalone_encrypted_server_available_after_plain_response_ack_hands_off_p2p_
     let stop = StopToken::default();
     let server_info = local_info(&server_identity);
 
-    let conn_id = 77_002u32;
-    let client_local_id = 15u8;
+    let [conn_id] = test_subroute_conn_ids(&client_auth, 77_002);
+    let [client_local_id] = test_subroute_local_ids(&client_auth);
     let mut req_inner = request_inner_frame(LogiConnRequestFrame {
         further_confirm: true,
         service_name: PCMANAGER_MISHARE.into(),
@@ -776,8 +776,8 @@ fn native_mishare_over_loopback_does_not_claim_lan_fallback() {
     server_info.kcp_port = 52117;
 
     // 仅有通告地址属于物理 LAN，实际控制连接是回环，不能据此拒绝 P2P。
-    let conn_id = 77_003u32;
-    let client_local_id = 16u8;
+    let [conn_id] = test_subroute_conn_ids(&client_auth, 77_003);
+    let [client_local_id] = test_subroute_local_ids(&client_auth);
     let mut req_inner = request_inner_frame(LogiConnRequestFrame {
         further_confirm: true,
         service_name: NATIVE_MISHARE.into(),
@@ -857,7 +857,9 @@ fn p2p_server_available_security_and_unsupported_driver_guards() {
         field7_unknown: 0,
         field8_unknown: client_auth.keys().seal_outbound(&req_bytes).unwrap(),
     });
-    let open = encode_protocol_miconnect_frame(17, 0, 77_004, &sync, None).unwrap();
+    let [client_local_id] = test_subroute_local_ids(&client_auth);
+    let [conn_id] = test_subroute_conn_ids(&client_auth, 77_004);
+    let open = encode_protocol_miconnect_frame(client_local_id, 0, conn_id, &sync, None).unwrap();
     send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &open).unwrap();
     let open_frame = recv_logical(&mut server_auth);
     assert!(router
@@ -879,9 +881,9 @@ fn p2p_server_available_security_and_unsupported_driver_guards() {
 
     // 非 AwaitingP2pServerAvailable 阶段收到 ServerAvailable 必须被拒绝。
     let rogue = encode_protocol_miconnect_frame(
-        17,
+        client_local_id,
         server_local_id,
-        77_004,
+        conn_id,
         &upgrade_inner_frame(sample_server_available("192.0.2.1:54321".parse().unwrap())),
         Some(client_auth.keys()),
     )
@@ -920,7 +922,10 @@ fn p2p_server_available_security_and_unsupported_driver_guards() {
         field7_unknown: 0,
         field8_unknown: client_auth2.keys().seal_outbound(&req_bytes2).unwrap(),
     });
-    let open2 = encode_protocol_miconnect_frame(18, 0, 77_005, &sync2, None).unwrap();
+    let [client_local_id2] = test_subroute_local_ids(&client_auth2);
+    let [conn_id2] = test_subroute_conn_ids(&client_auth2, 77_005);
+    let open2 =
+        encode_protocol_miconnect_frame(client_local_id2, 0, conn_id2, &sync2, None).unwrap();
     send_packet(&mut client_auth2, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &open2).unwrap();
     let open_frame2 = recv_logical(&mut server_auth2);
     assert!(router2
@@ -940,9 +945,9 @@ fn p2p_server_available_security_and_unsupported_driver_guards() {
 
     // 明文 ServerAvailable 必拒。
     let plain_avail = encode_protocol_miconnect_frame(
-        18,
+        client_local_id2,
         server_local_id2,
-        77_005,
+        conn_id2,
         &upgrade_inner_frame(sample_server_available("192.0.2.1:54321".parse().unwrap())),
         None,
     )
@@ -971,9 +976,9 @@ fn p2p_server_available_security_and_unsupported_driver_guards() {
     let mut bad_ack = response_ack_inner_frame(LogiConnResponseAckFrame::default());
     bad_ack.upgrade = Some(empty_avail);
     let bad_ack_bytes = encode_protocol_miconnect_frame(
-        18,
+        client_local_id2,
         server_local_id2,
-        77_005,
+        conn_id2,
         &bad_ack,
         Some(client_auth2.keys()),
     )
@@ -1058,8 +1063,8 @@ fn autonomous_go_server_full_loop_transfers_data_and_releases_guard() {
     server_info.device_type = 4;
 
     // 1) 手机发两阶段 SyncInfo。
-    let conn_id = 77_101u32;
-    let client_local_id = 21u8;
+    let [conn_id] = test_subroute_conn_ids(&client_auth, 77_101);
+    let [client_local_id] = test_subroute_local_ids(&client_auth);
     let sync = sync_info_inner_frame(LogiConnSyncInfoFrame {
         timeout: 15_000,
         trust_level: 0x30,
@@ -1460,8 +1465,8 @@ fn autonomous_go_failure_and_apipa_fall_back_to_client_mode_transfer() {
         server_info.device_name = "测试电脑".into();
         server_info.device_type = 4;
 
-        let conn_id = 77_102u32;
-        let client_local_id = 22u8;
+        let [conn_id] = test_subroute_conn_ids(&client_auth, 77_102);
+        let [client_local_id] = test_subroute_local_ids(&client_auth);
         let channel_client = ChannelRpcClient::new();
         let mut req_inner = request_inner_frame(LogiConnRequestFrame {
             further_confirm: true,
@@ -1905,8 +1910,8 @@ fn preparing_local_p2p_go_inbound_auth_rotates_keys_and_completes_server_session
     server_info.device_type = 4;
 
     // 1) 手机发两阶段 SyncInfo，电脑回 reciprocal SyncInfo。
-    let conn_id = 77_201u32;
-    let client_local_id = 23u8;
+    let [conn_id] = test_subroute_conn_ids(&client_auth, 77_201);
+    let [client_local_id] = test_subroute_local_ids(&client_auth);
     let sync = sync_info_inner_frame(LogiConnSyncInfoFrame {
         timeout: 15_000,
         trust_level: 0x30,
@@ -2269,8 +2274,8 @@ fn awaiting_ack_for_local_p2p_go_account_pair_rotates_keys_and_completes_server_
     server_info.device_type = 4;
 
     // 1) 手机发两阶段 SyncInfo + 加密 Request，待桌面端本地 GO 建组就绪并进入 AwaitingAckForLocalP2pGo。
-    let conn_id = 77_202u32;
-    let client_local_id = 24u8;
+    let [conn_id] = test_subroute_conn_ids(&client_auth, 77_202);
+    let [client_local_id] = test_subroute_local_ids(&client_auth);
     let sync = sync_info_inner_frame(LogiConnSyncInfoFrame {
         timeout: 15_000,
         trust_level: 0x30,
