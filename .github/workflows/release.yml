@@ -208,6 +208,82 @@ jobs:
           if-no-files-found: warn
           retention-days: 3
 
+      - name: Cross compile Linux packages
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+          CLIPBOARD_SYNC_BUILD_ID: ${{ needs.prepare.outputs.build_id }}
+        run: |
+          targets=(aarch64-unknown-linux-gnu loongarch64-unknown-linux-gnu riscv64gc-unknown-linux-gnu)
+          rustup target add --toolchain stable "${targets[@]}"
+          rust_toolchain=$(rustup run stable rustc --print sysroot)
+          mkdir -p dist/cross
+          rm -f -- "dist/cross/xiaomi-interconnect-${RELEASE_VERSION}-linux-"*
+          docker run --rm -i \
+            --mount "type=bind,src=$PWD,dst=/src,readonly" \
+            --mount "type=bind,src=$PWD/dist/cross,dst=/out" \
+            --mount "type=bind,src=$rust_toolchain,dst=/opt/rust,readonly" \
+            --env "ARTIFACT_UID=$(id -u)" --env "ARTIFACT_GID=$(id -g)" \
+            --env RELEASE_VERSION --env CLIPBOARD_SYNC_BUILD_ID \
+            --workdir /src debian:trixie-slim bash -euo pipefail -s -- "${targets[@]}" <<'BASH'
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl file git pkg-config libfuse2t64 mmdebstrap \
+            gcc-aarch64-linux-gnu gcc-loongarch64-linux-gnu gcc-riscv64-linux-gnu
+          git config --global --add safe.directory /src
+          mkdir -p /opt/sysroots
+          export PATH="/opt/rust/bin:$PATH" CARGO_TARGET_DIR=/tmp/target DIST_DIR=/tmp/dist
+          dev_packages=(
+            base-files libc6-dev libx11-dev libxfixes-dev libxrandr-dev libxtst-dev libxkbcommon-dev libxkbcommon-x11-dev
+            libfontconfig-dev libsecret-1-dev libsqlite3-dev libdbus-1-dev libgtk-3-dev libavahi-client-dev
+          )
+          for target in "$@"; do
+            (
+              suite=trixie
+              sources=(
+                'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian trixie main'
+                'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian-security trixie-security main'
+              )
+              case "$target" in
+                aarch64-*) gnu=aarch64-linux-gnu; arch=arm64 ;;
+                riscv64gc-*) gnu=riscv64-linux-gnu; arch=riscv64 ;;
+                loongarch64-*)
+                  gnu=loongarch64-linux-gnu; arch=loong64; suite=forky
+                  sources=(
+                    'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian forky main'
+                  ) ;;
+              esac
+              sysroot="/opt/sysroots/$arch"
+              mmdebstrap --mode=root --variant=extract --format=directory \
+                --skip=chroot/mount --architectures="$arch" --include="${dev_packages[*]}" \
+                "$suite" "$sysroot" "${sources[@]}"
+              key=${target//-/_}
+              export "CARGO_TARGET_${key^^}_LINKER=${gnu}-gcc" "CC_${key}=${gnu}-gcc" "AR_${key}=${gnu}-ar"
+              export "CARGO_TARGET_${key^^}_RUSTFLAGS=-Clink-arg=--sysroot=$sysroot" "CFLAGS_${key}=--sysroot=$sysroot"
+              export "PKG_CONFIG_ALLOW_CROSS_${key}=1" "PKG_CONFIG_SYSROOT_DIR_${key}=$sysroot"
+              export "PKG_CONFIG_LIBDIR_${key}=$sysroot/usr/lib/$gnu/pkgconfig:$sysroot/usr/share/pkgconfig"
+              bash scripts/package_release.sh --target "$target"
+            )
+          done
+          shopt -s nullglob
+          for artifact in "$DIST_DIR"/*.tar.gz "$DIST_DIR"/*.deb "$DIST_DIR"/*.AppImage "$DIST_DIR"/*.sha256; do
+            install -p -o "$ARTIFACT_UID" -g "$ARTIFACT_GID" -m "$(stat -c '%a' "$artifact")" "$artifact" /out/
+          done
+          BASH
+
+      - name: Upload Linux cross artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-cross-dist
+          path: |
+            dist/cross/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-linux-*.tar.gz
+            dist/cross/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-linux-*.deb
+            dist/cross/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-linux-arm64.AppImage
+            dist/cross/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-linux-*.sha256
+          if-no-files-found: error
+          retention-days: 3
+
   build-windows:
     needs: prepare
     # 与 Linux 同机：通过 cargo-xwin 交叉编译 x86_64-pc-windows-msvc。
@@ -358,6 +434,12 @@ jobs:
           name: linux-appimage
           path: release-assets
         continue-on-error: true  # AppImage 可能未生成（if-no-files-found: warn）
+
+      - name: Download Linux cross artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-cross-dist
+          path: release-assets
 
       - name: Download Windows artifacts
         uses: actions/download-artifact@v8
@@ -515,6 +597,7 @@ jobs:
               f"- **Linux AppImage**：`xiaomi-interconnect-{release_version}-linux-amd64.AppImage`（单文件免安装，赋予执行权限直接运行）",
               f"- **Debian / Ubuntu**：`xiaomi-interconnect-{release_version}-linux-amd64.deb`（`sudo dpkg -i` 系统级安装）",
               f"- **Linux 便携归档**：`xiaomi-interconnect-{release_version}-linux-amd64.tar.gz`（含 `install.sh` 单用户安装脚本）",
+              "- **Linux ARM64、LoongArch64 和 RISC-V 64** 提供后缀分别为 `linux-arm64`、`linux-loong64` 和 `linux-riscv64` 的 `.tar.gz` 和 `.deb`，ARM64 还支持 AppImage",
               f"- **Windows x64**：`xiaomi-interconnect-{release_version}-windows-x64.zip`（解压后直接运行 `xiaomi_interconnect.exe`）",
               f"- **macOS Apple Silicon (M 系列)**：`xiaomi-interconnect-{release_version}-macos-arm64.dmg` / `.zip`（拖入「应用程序」后运行；未公证版本首次打开如遇提示请在系统设置「隐私与安全性」中放行）",
               f"- **macOS Intel**：`xiaomi-interconnect-{release_version}-macos-x86_64.dmg` / `.zip`",
@@ -566,6 +649,13 @@ jobs:
               ("-linux-amd64.AppImage", "linux-amd64", "appimage"),
               ("-linux-amd64.tar.gz", "linux-amd64", "tar.gz"),
               ("-linux-amd64.deb", "linux-amd64", "deb"),
+              ("-linux-arm64.AppImage", "linux-arm64", "appimage"),
+              ("-linux-arm64.tar.gz", "linux-arm64", "tar.gz"),
+              ("-linux-arm64.deb", "linux-arm64", "deb"),
+              ("-linux-loong64.tar.gz", "linux-loong64", "tar.gz"),
+              ("-linux-loong64.deb", "linux-loong64", "deb"),
+              ("-linux-riscv64.tar.gz", "linux-riscv64", "tar.gz"),
+              ("-linux-riscv64.deb", "linux-riscv64", "deb"),
           ]
 
           assets = []
@@ -600,7 +690,10 @@ jobs:
               })
 
           platforms = {item["platform"] for item in assets}
-          required = {"linux-amd64", "windows-x64", "macos-arm64", "macos-x86_64"}
+          required = {
+              "linux-amd64", "linux-arm64", "linux-loong64", "linux-riscv64",
+              "windows-x64", "macos-arm64", "macos-x86_64",
+          }
           missing = sorted(required - platforms)
           if missing:
               print(f"::error::update-manifest.json 缺少平台产物: {', '.join(missing)}", file=sys.stderr)

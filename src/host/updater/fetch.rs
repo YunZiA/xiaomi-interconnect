@@ -271,6 +271,13 @@ pub fn classify_asset_name(name: &str) -> Option<(&'static str, &'static str)> {
         ("-linux-amd64.AppImage", "linux-amd64", "appimage"),
         ("-linux-amd64.tar.gz", "linux-amd64", "tar.gz"),
         ("-linux-amd64.deb", "linux-amd64", "deb"),
+        ("-linux-arm64.AppImage", "linux-arm64", "appimage"),
+        ("-linux-arm64.tar.gz", "linux-arm64", "tar.gz"),
+        ("-linux-arm64.deb", "linux-arm64", "deb"),
+        ("-linux-loong64.tar.gz", "linux-loong64", "tar.gz"),
+        ("-linux-loong64.deb", "linux-loong64", "deb"),
+        ("-linux-riscv64.tar.gz", "linux-riscv64", "tar.gz"),
+        ("-linux-riscv64.deb", "linux-riscv64", "deb"),
     ];
     MAP.iter()
         .find(|(suffix, _, _)| name.ends_with(suffix))
