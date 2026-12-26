@@ -1,6 +1,8 @@
 //! Wi-Fi Direct 介质声明、升级策略与 NetBus 协商帧。平台只提供接入能力与网络信息。
 
-use crate::driver_api::wifi_p2p::{NoWifiP2pDriver, P2pJoinGuard, WifiInterfaceInfo, WifiP2pDriver};
+use crate::driver_api::wifi_p2p::{
+    NoWifiP2pDriver, P2pHostedGroup, P2pJoinGuard, WifiInterfaceInfo, WifiP2pDriver,
+};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
@@ -130,7 +132,18 @@ impl P2pPolicy {
     }
 
     pub fn p2p_supported(&self) -> bool {
-        self.driver.capabilities().join_legacy_ap
+        let caps = self.driver.capabilities();
+        caps.join_legacy_ap || caps.host_autonomous_go
+    }
+
+    /// 平台是否支持在独立虚拟网卡上建立不切主网的 Autonomous GO。
+    pub fn autonomous_go_supported(&self) -> bool {
+        self.driver.capabilities().host_autonomous_go
+    }
+
+    /// 当前驱动执行 P2P 升级是否会中断主 Wi-Fi 连接。
+    pub fn switches_primary_wifi(&self) -> bool {
+        self.driver.switches_primary_wifi()
     }
 
     pub fn driver(&self) -> &dyn WifiP2pDriver {
@@ -285,22 +298,77 @@ pub fn is_on_active_local_subnet(
         })
 }
 
-/// 该地址是否构成“对端已在局域网内”的证据：私有 IPv4、且不是 P2P 直连网段
-/// `192.168.49.0/24`（手机当 GO 时的固定子网）。
+/// 该地址是否属于 RFC 6598 运营商级 NAT 共享内网段（`100.64.0.0/10`）。
+pub fn is_rfc6598_cgnat(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 100 && (64..=127).contains(&octets[1])
+}
+
+/// 该 IPv4 地址是否为可用于局域网互联的单播地址：排除未指定、回环、链路本地（`169.254.0.0/16`）、
+/// 组播、广播以及手机 Wi-Fi Direct GO 固定临时网段（`192.168.49.0/24`）。
+pub fn is_usable_lan_unicast_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && !is_wifi_p2p_go_ip(std::net::IpAddr::V4(ip))
+}
+
+/// 无本机网卡快照时的局域网 IPv4 候选判定：排除保留/P2P GO 网段后接纳 RFC 1918 私网与 RFC 6598 CGNAT。
+pub fn ipv4_is_lan_candidate(ip: std::net::Ipv4Addr) -> bool {
+    is_usable_lan_unicast_ipv4(ip) && (ip.is_private() || is_rfc6598_cgnat(ip))
+}
+
+/// 该地址是否构成“对端已在局域网内”的证据：接纳 RFC 1918 与 RFC 6598（`100.64.0.0/10`），
+/// 排除 P2P 直连网段 `192.168.49.0/24`、链路本地及非 IPv4 地址。
 pub fn addr_is_lan(addr: std::net::SocketAddr) -> bool {
     match addr.ip() {
-        std::net::IpAddr::V4(ip) => {
-            ip.is_private()
-                && !is_wifi_p2p_go_ip(std::net::IpAddr::V4(ip))
-                && !ip.is_link_local()
-        }
+        std::net::IpAddr::V4(ip) => ipv4_is_lan_candidate(ip),
         std::net::IpAddr::V6(_) => false,
     }
 }
 
-/// 用当前 KCP 会话的对端地址判断对端是否已在局域网内。
+/// 结合本机网卡快照判定端点是否处于局域网内：
+/// 1. 排除未指定、回环、链路本地、组播、广播及 `192.168.49.0/24` P2P GO 临时网段；
+/// 2. 命中本机任一活动非点对点物理网卡的同二层子网（支持校园网/企业网公网 IPv4 同子网直连），
+///    或属于 RFC 1918 / RFC 6598 内网段（兼容有线/无线跨 VLAN 三层内网直通）。
+pub fn endpoint_on_local_lan(
+    endpoint: std::net::SocketAddr,
+    interfaces: &[crate::host_api::LocalInterfaceInfo],
+) -> bool {
+    let std::net::IpAddr::V4(ip) = endpoint.ip() else {
+        return false;
+    };
+    if !is_usable_lan_unicast_ipv4(ip) {
+        return false;
+    }
+    let on_same_subnet = interfaces.iter().any(|iface| {
+        let mask = u32::from(iface.netmask);
+        iface.running
+            && !iface.point_to_point
+            && mask != 0
+            && mask.leading_ones() == mask.count_ones()
+            && !is_wifi_p2p_go_ip(std::net::IpAddr::V4(iface.address))
+            && (u32::from(iface.address) & mask) == (u32::from(ip) & mask)
+    });
+    on_same_subnet || ipv4_is_lan_candidate(ip)
+}
+
+/// 用当前 KCP 会话的对端地址判断对端是否已在局域网内（无网卡快照回退入口）。
 pub fn session_peer_on_lan(session: &crate::wire::kcp::XiaomiKcpSession) -> bool {
     session.peer_addr().ok().is_some_and(addr_is_lan)
+}
+
+/// 结合本机网卡快照判断当前 KCP 会话对端是否处于本机局域网内。
+pub fn session_peer_on_local_lan(
+    session: &crate::wire::kcp::XiaomiKcpSession,
+    interfaces: &[crate::host_api::LocalInterfaceInfo],
+) -> bool {
+    session
+        .peer_addr()
+        .ok()
+        .is_some_and(|addr| endpoint_on_local_lan(addr, interfaces))
 }
 
 /// 应答手机的 `ServerQuery`。平台能加入 Wi-Fi Direct 时返回带客户端能力的应答；
@@ -427,6 +495,94 @@ fn p2p_client_upgrade_reply(
 
 /// 构造 `ServerQuery` 升级帧，请求手机担当 Wi-Fi Direct GO。
 impl P2pPolicy {
+    /// 为已建立本地 Autonomous GO 的场景构造 `ServerAvailable` 升级帧（`frame_type = 1`）。
+    ///
+    /// 按线协议不变量保留对端 `role_select_type`（不擅自将 `0` 改为 `1`），仅在对方查询携带
+    /// `p2p_role_pair` 时匹配 `role_pair_type == 1 && can_be_client` 角色对并回传。
+    pub fn build_p2p_server_available_frame(
+        &self,
+        query: Option<&crate::wire::netbus_frame::LogiConnServerQueryFrame>,
+        hosted: &P2pHostedGroup,
+        kcp_port: u16,
+        local_device_type: u32,
+    ) -> crate::wire::netbus_frame::LogiConnUpgradeFrame {
+        use crate::wire::netbus_frame::{
+            ConnectMediumServerConfig, KcpConfig, LogiConnAvailableP2pRolePairFrame,
+            LogiConnP2pRolePairInfo, LogiConnServerAvailableFrame, LogiConnUpgradeFrame,
+            WifiCapabilites, WifiP2pConfig,
+        };
+        let role_select_type = query.map_or(0, |q| q.role_select_type);
+        let p2p_role_pair = query
+            .and_then(|q| q.p2p_role_pair.as_ref())
+            .and_then(|peer| {
+                peer.role_pairs
+                    .iter()
+                    .filter(|role| role.role_pair_type == 1 && role.can_be_client)
+                    .max_by_key(|role| role.priority)
+            })
+            .map(|role| LogiConnAvailableP2pRolePairFrame {
+                medium_type: P2P_MEDIUM_TYPE,
+                sub_medium_type: P2P_MEDIUM_TYPE,
+                role_pair_info: Some(LogiConnP2pRolePairInfo {
+                    role_pair_type: 1,
+                    priority: role.priority,
+                    can_be_client: false,
+                    can_be_server: true,
+                    client_network_card_type: 0,
+                    client_link_trans_mode: 1,
+                    server_network_card_type: 0,
+                    server_link_trans_mode: 1,
+                }),
+            });
+        let ip_addr = hosted.local_addr.to_string();
+        let port = u32::from(kcp_port);
+        let band_type = if hosted.channel_or_freq >= 5000
+            || (32..=177).contains(&hosted.channel_or_freq)
+        {
+            2
+        } else if hosted.channel_or_freq >= 2400 || (1..=14).contains(&hosted.channel_or_freq) {
+            1
+        } else {
+            0
+        };
+        LogiConnUpgradeFrame {
+            frame_type: 1,
+            server_available: Some(LogiConnServerAvailableFrame {
+                server_config: Some(ConnectMediumServerConfig {
+                    medium_type: P2P_MEDIUM_TYPE,
+                    kcp_config: Some(KcpConfig {
+                        ip_addr: ip_addr.clone(),
+                        port,
+                    }),
+                    wifi_p2p_config: Some(WifiP2pConfig {
+                        ssid: hosted.ssid.clone(),
+                        pwd: hosted.passphrase.clone(),
+                        auth_type: 2,
+                        band_type,
+                        device_type: local_device_type,
+                        channel: hosted.channel_or_freq,
+                        wifi_capabilities: Some(WifiCapabilites {
+                            value: self.wifi_capabilities(Some(false)),
+                        }),
+                        kcp_server: Some(KcpConfig {
+                            ip_addr: ip_addr.clone(),
+                            port,
+                        }),
+                        local_ip: ip_addr,
+                        mac_addr: hosted.mac_addr.clone(),
+                    }),
+                }),
+                can_be_server: true,
+                private_data: Vec::new(),
+                role_select_type,
+                p2p_role_pair,
+            }),
+            server_query: None,
+            client_introduction: None,
+            client_introduction_ack: None,
+        }
+    }
+
     pub fn build_p2p_upgrade_query_frame(&self) -> crate::wire::netbus_frame::LogiConnUpgradeFrame {
         use crate::wire::netbus_frame::{
             ConnectMediumClientConfig, LogiConnP2pRolePairInfo, LogiConnQueryP2pRolePairFrame,
@@ -484,6 +640,7 @@ mod tests {
             P2pCapabilities {
                 join_legacy_ap: true,
                 discover_group: true,
+                host_autonomous_go: false,
             }
         }
 
@@ -504,11 +661,17 @@ mod tests {
         value.parse().expect("socket address")
     }
 
-    /// 确认私网地址被视为局域网地址，而 P2P、外网、链路本地与 IPv6 地址不计入。
+    /// 确认 RFC 1918 私网、RFC 6598 CGNAT 与同子网直连被视为局域网，而 P2P、外网、链路本地与 IPv6 不计入。
     #[test]
     fn lan_addresses_are_recognised() {
+        use crate::host_api::LocalInterfaceInfo;
+
         assert!(addr_is_lan(addr("192.168.2.131:44523")));
         assert!(addr_is_lan(addr("10.1.2.3:1234")));
+        assert!(addr_is_lan(addr("100.64.0.1:44523")));
+        assert!(addr_is_lan(addr("100.127.255.254:44523")));
+        assert!(!addr_is_lan(addr("100.63.255.254:44523")));
+        assert!(!addr_is_lan(addr("100.128.0.1:44523")));
         assert!(!addr_is_lan(addr("192.168.49.1:44523")));
         assert!(!addr_is_lan(addr("8.8.8.8:53")));
         assert!(!addr_is_lan(addr("169.254.10.1:1234")));
@@ -519,6 +682,38 @@ mod tests {
         assert!(!is_wifi_p2p_go_addr(addr("192.168.1.1:52117")));
         assert!(!is_wifi_p2p_go_addr(addr("127.0.0.1:52117")));
         assert!(!is_wifi_p2p_go_addr(addr("192.0.2.1:52117")));
+
+        let campus_ifaces = [
+            LocalInterfaceInfo {
+                name: "eth0".into(),
+                address: "198.51.100.10".parse().unwrap(),
+                netmask: "255.255.255.0".parse().unwrap(),
+                running: true,
+                point_to_point: false,
+            },
+            LocalInterfaceInfo {
+                name: "wlan0".into(),
+                address: "10.1.10.5".parse().unwrap(),
+                netmask: "255.255.255.0".parse().unwrap(),
+                running: true,
+                point_to_point: false,
+            },
+        ];
+        // 校园网公网段同子网直连 -> 局域网；非同子网公网 -> 非局域网。
+        assert!(endpoint_on_local_lan(addr("198.51.100.20:52117"), &campus_ifaces));
+        assert!(!endpoint_on_local_lan(addr("8.8.8.8:52117"), &campus_ifaces));
+        // 企业/校园网有线与无线跨 VLAN 内网（RFC1918 / CGNAT）仍视为局域网，避免误触发 P2P 切网。
+        assert!(endpoint_on_local_lan(addr("10.2.20.9:52117"), &campus_ifaces));
+        assert!(endpoint_on_local_lan(addr("100.64.10.20:52117"), &campus_ifaces));
+        // 手机 P2P GO 网段即使网卡列表包含 192.168.49.x 也绝不判为常规局域网。
+        let joined_p2p = [LocalInterfaceInfo {
+            name: "wlan0".into(),
+            address: "192.168.49.2".parse().unwrap(),
+            netmask: "255.255.255.0".parse().unwrap(),
+            running: true,
+            point_to_point: false,
+        }];
+        assert!(!endpoint_on_local_lan(addr("192.168.49.1:52117"), &joined_p2p));
     }
 
     #[test]
@@ -622,6 +817,25 @@ mod tests {
         assert!(second.observed_lan.lock().unwrap().is_none());
         assert!(first.p2p_upgrade_allowed(true));
         assert!(!second.p2p_upgrade_allowed(false));
+    }
+
+    #[test]
+    fn lan_peer_visible_expires_and_renews_on_note_lan_peer_visible() {
+        let mut policy = P2pPolicy::default();
+        // 启动宽限期（30s）过期且未收到局域网观测时，lan_peer_visible 应为 false。
+        if let Some(past_grace) = Instant::now().checked_sub(Duration::from_secs(31)) {
+            policy.created = past_grace;
+            assert!(!policy.lan_peer_visible());
+        }
+        // 超过 120s 的历史观测应过期，调用 note_lan_peer_visible 后应立即续期。
+        if let Some(expired_obs) = Instant::now().checked_sub(Duration::from_secs(121)) {
+            *policy.observed_lan.lock().unwrap() = Some(expired_obs);
+            assert!(!policy.lan_peer_visible());
+            policy.note_lan_peer_visible();
+            assert!(policy.lan_peer_visible());
+            let renewed = policy.observed_lan.lock().unwrap().unwrap();
+            assert!(renewed > expired_obs);
+        }
     }
 }
 

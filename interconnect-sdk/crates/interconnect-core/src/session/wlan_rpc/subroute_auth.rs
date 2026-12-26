@@ -215,11 +215,11 @@ fn try_verify_inbound_cred(
     validate_peer_credential(&cred, peer, false)
 }
 
-/// 优先用物理会话当前密钥解密入站子路由请求；若因对端已轮换 D2D 密钥而失败，
-/// 仅在同证书 DID 的已持久化 D2D 候选中尝试解密，绝不跨设备匹配其他对端密钥。
+/// 优先用物理会话当前密钥（及根尚未锁定的 `fallback_keys`）解密入站子路由请求；若因对端已轮换
+/// D2D 密钥而失败，仅在同证书 DID 的已持久化 D2D 候选中尝试解密，且磁盘候选绝不修改根会话密钥。
 /// 当对端采用两阶段子路由握手（`field8_unknown` 为空）时，校验账号与可选凭据后返回 `AwaitingRequest`。
 pub(super) fn resolve_inbound_sync(
-    auth: &AuthenticatedWlan,
+    auth: &mut AuthenticatedWlan,
     account_uid: &str,
     sync: &LogiConnSyncInfoFrame,
     auth_ctx: Option<&SubrouteAuthContext>,
@@ -232,6 +232,7 @@ pub(super) fn resolve_inbound_sync(
             .is_some_and(|uid| uid.matches_account_uid(account_uid)),
         "逻辑 SyncInfo 账号不匹配"
     );
+    let peer = auth.peer().clone();
     if sync.field8_unknown.is_empty() {
         if sync.encrypted_cred.is_empty() {
             return Ok(InboundSyncResolution::AwaitingRequest {
@@ -239,7 +240,7 @@ pub(super) fn resolve_inbound_sync(
                 keys: auth.keys().clone(),
             });
         }
-        match try_verify_inbound_cred(auth.keys(), auth.peer(), sync) {
+        match auth.promote_with(true, |keys| try_verify_inbound_cred(keys, &peer, sync)) {
             Ok(()) => {
                 return Ok(InboundSyncResolution::AwaitingRequest {
                     local_key_index: auth.key_indices().0,
@@ -256,19 +257,17 @@ pub(super) fn resolve_inbound_sync(
                     stop.clone(),
                 )?;
                 ensure!(
-                    stores.contains_verified_peer(auth.peer()),
+                    stores.contains_verified_peer(&peer),
                     "已认证 WLAN 对端的可信凭据已失效"
                 );
                 for stored in stores
                     .d2d_keys
                     .inbound_authentication_candidates(sync.device_key, &stores.trusted_peers)
                 {
-                    if stored.peer_did() != auth.peer().subject.did
-                        || stored.local_key_index() == 0
-                    {
+                    if stored.peer_did() != peer.subject.did || stored.local_key_index() == 0 {
                         continue;
                     }
-                    if try_verify_inbound_cred(stored.keys(), auth.peer(), sync).is_ok() {
+                    if try_verify_inbound_cred(stored.keys(), &peer, sync).is_ok() {
                         return Ok(InboundSyncResolution::AwaitingRequest {
                             local_key_index: stored.local_key_index(),
                             keys: stored.into_keys(),
@@ -279,7 +278,7 @@ pub(super) fn resolve_inbound_sync(
             }
         }
     }
-    match try_decrypt_inbound(auth.keys(), auth.peer(), sync) {
+    match auth.promote_with(true, |keys| try_decrypt_inbound(keys, &peer, sync)) {
         Ok(clear) => Ok(InboundSyncResolution::EmbeddedRequest {
             local_key_index: auth.key_indices().0,
             keys: auth.keys().clone(),
@@ -292,17 +291,17 @@ pub(super) fn resolve_inbound_sync(
             let stores =
                 IdentityStores::load_for_generation(ctx.paths.clone(), &ctx.identity, stop.clone())?;
             ensure!(
-                stores.contains_verified_peer(auth.peer()),
+                stores.contains_verified_peer(&peer),
                 "已认证 WLAN 对端的可信凭据已失效"
             );
             for stored in stores
                 .d2d_keys
                 .inbound_authentication_candidates(sync.device_key, &stores.trusted_peers)
             {
-                if stored.peer_did() != auth.peer().subject.did || stored.local_key_index() == 0 {
+                if stored.peer_did() != peer.subject.did || stored.local_key_index() == 0 {
                     continue;
                 }
-                if let Ok(clear) = try_decrypt_inbound(stored.keys(), auth.peer(), sync) {
+                if let Ok(clear) = try_decrypt_inbound(stored.keys(), &peer, sync) {
                     return Ok(InboundSyncResolution::EmbeddedRequest {
                         local_key_index: stored.local_key_index(),
                         keys: stored.into_keys(),

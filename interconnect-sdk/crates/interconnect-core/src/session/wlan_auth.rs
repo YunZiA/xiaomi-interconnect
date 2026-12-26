@@ -7,21 +7,27 @@ use super::{
     physical::{decode_wlan_sync_request, encode_wlan_sync_request, encode_wlan_sync_response},
     protocol::{decode_authenticated_request, InitialLogicalSync},
     quick_auth::{OutboundQuick, QuickProgress, validate_expected_peer},
-    server_auth::{prepare_inbound_authentication, PreparedInboundAuthentication},
+    route_validation::message_center_sync_matches_request,
+    server_auth::{open_with_key_promotion, prepare_inbound_authentication, PreparedInboundAuthentication},
 };
 use crate::{
     auth::d2d_cipher::DirectionalD2dKeys,
+    domain::{
+        channel::{AuthenticatedTrust, ChannelDirection, MediumKind},
+        failure::{HandshakeError, HandshakeErrorKind, HandshakeRejectStage},
+    },
     driver_api::StopToken,
     identity::{cert_enrol::DeviceIdentity, profile::LinuxDeviceProfile, x509::VerifiedXiaomiPeer},
     netbus::peer::{PeerIdentity, ShortDeviceId},
-    domain::channel::{AuthenticatedTrust, ChannelDirection, MediumKind},
     service_contract::ServiceRegistry,
     transport::p2p::{addr_is_lan, P2pPolicy},
     wire::{
         kcp::XiaomiKcpSession,
+        logical_channel::decode_protocol_logical_frame,
         netbus_frame::{
-            build_miconnect_logical_frame, decode_miconnect_frame, phys_conn_frame, LogiConnFrame, LogiConnRequestFrame,
-            TRANS_DATA_TYPE_LOGICAL_PROTOCOL, TRANS_DATA_TYPE_PHYSICAL_PROTOCOL,
+            build_miconnect_logical_frame, decode_miconnect_frame, phys_conn_frame, LogiConnFrame,
+            LogiConnInnerFrame, LogiConnRequestFrame, TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
+            TRANS_DATA_TYPE_PHYSICAL_PROTOCOL,
         },
         trans_packet::{decode_trans_packet, encode_trans_packet},
     },
@@ -39,6 +45,7 @@ pub struct AuthenticatedWlan {
     session: XiaomiKcpSession,
     peer: VerifiedXiaomiPeer,
     keys: DirectionalD2dKeys,
+    fallback_keys: Vec<DirectionalD2dKeys>,
     display: PeerDisplayInfo,
     route_ids: (u8, u8, u32),
     key_indices: (u32, u32),
@@ -47,6 +54,7 @@ pub struct AuthenticatedWlan {
     reused_d2d: bool,
     message_center_root: bool,
     direct_request: Option<LogiConnRequestFrame>,
+    accepted_mc_quick_request: Option<LogiConnRequestFrame>,
     direct_request_p2p_upgrading: bool,
     pending: VecDeque<Vec<u8>>,
     /// 回环测试只替换同网判定所见的本机与对端 IP，实际收发仍走已认证的 KCP 连接。
@@ -73,9 +81,45 @@ impl AuthenticatedWlan {
     pub(crate) fn reused_d2d(&self) -> bool { self.reused_d2d }
     pub(crate) fn is_message_center_root(&self) -> bool { self.message_center_root }
     pub(crate) fn take_accepted_root_request(&mut self) -> Option<LogiConnRequestFrame> { self.direct_request.take() }
+    pub(crate) fn accepted_mc_quick_request(&self) -> Option<&LogiConnRequestFrame> {
+        self.accepted_mc_quick_request.as_ref()
+    }
     pub(crate) fn direct_request_p2p_upgrading(&self) -> bool { self.direct_request_p2p_upgrading }
     pub fn key_indices(&self) -> (u32, u32) { self.key_indices }
     pub fn transport(&mut self) -> &mut XiaomiKcpSession { &mut self.session }
+
+    /// 唯一根线路解密与密钥晋升入口：密文首帧命中 `fallback_keys` 时原地晋升主 `keys` 并清空候选。
+    pub(crate) fn promote_with<T>(
+        &mut self,
+        encrypted: bool,
+        op: impl FnMut(&DirectionalD2dKeys) -> Result<T>,
+    ) -> Result<T> {
+        open_with_key_promotion(&mut self.keys, &mut self.fallback_keys, encrypted, op)
+    }
+
+    /// 解码根线路逻辑控制帧并在加密首帧命中候选密钥时原地晋升主 `keys`。
+    pub(crate) fn decode_logical_frame(&mut self, logical: &LogiConnFrame) -> Result<LogiConnInnerFrame> {
+        self.promote_with(logical.encrypt, |keys| {
+            decode_protocol_logical_frame(logical, Some(keys))
+        })
+    }
+
+    /// 替换根线路密钥（用于入站快连 `00150323` 根回退 `DeviceAuth` 换钥完成），并清空历史候选。
+    pub(crate) fn replace_root_keys(
+        &mut self,
+        keys: DirectionalD2dKeys,
+        local_key_index: u32,
+        peer_key_index: Option<u32>,
+    ) {
+        self.keys = keys;
+        self.fallback_keys.clear();
+        if local_key_index != 0 {
+            self.key_indices.0 = local_key_index;
+        }
+        if let Some(peer_index) = peer_key_index.filter(|&idx| idx != 0) {
+            self.key_indices.1 = peer_index;
+        }
+    }
 
     /// 认证末帧与后续逻辑帧可能同次 KCP 轮询到达，优先交付未消费的尾部。
     pub fn poll_messages(&mut self) -> Result<Vec<Vec<u8>>> {
@@ -236,9 +280,22 @@ fn connect_with_bootstrap(
                     let Some(phys_conn_frame::Frame::SyncDeviceInfoResponse(response)) = physical.frame else {
                         continue;
                     };
-                    ensure!(response.result_code == 0, "对端拒绝物理同步");
+                    if response.result_code != 0 {
+                        return Err(HandshakeError::wire_reject(
+                            HandshakeErrorKind::AuthenticationFailed,
+                            response.result_code,
+                            format!("对端拒绝物理同步 (result_code={})", response.result_code),
+                        )
+                        .into());
+                    }
                     display = Some(PeerDisplayInfo::from_physical(
-                        response.device_info.as_ref().context("物理同步应答缺少设备属性")?,
+                        response.device_info.as_ref().ok_or_else(|| {
+                            HandshakeError::local_gate(
+                                HandshakeErrorKind::InvalidArgument,
+                                HandshakeRejectStage::InvalidPhysicalFrame,
+                                "物理同步应答缺少设备属性",
+                            )
+                        })?,
                     ));
                     if !response.conn_private_data.is_empty() {
                         let logical = decode_miconnect_frame(&response.conn_private_data)?
@@ -279,6 +336,7 @@ fn connect_with_bootstrap(
                 session, peer: candidate.peer,
                 key_indices: (candidate.key.local_key_index(), candidate.key.peer_key_index()),
                 keys: candidate.key.into_keys(),
+                fallback_keys: Vec::new(),
                 display: display.context("缺少已确认的物理设备属性")?,
                 route_ids: (state.local_id, peer_id, state.logi_conn_id),
                 direction: ChannelDirection::Outbound,
@@ -286,6 +344,7 @@ fn connect_with_bootstrap(
                 reused_d2d: true,
                 message_center_root: true,
                 direct_request: None,
+                accepted_mc_quick_request: None,
                 direct_request_p2p_upgrading: false,
                 pending,
                 #[cfg(test)]
@@ -302,6 +361,7 @@ fn connect_with_bootstrap(
             return Ok(AuthenticatedWlan {
                 session, peer,
                 keys: state.keys.context("认证未产生加密上下文")?,
+                fallback_keys: Vec::new(),
                 display: display.context("缺少已确认的物理设备属性")?,
                 route_ids: (state.local_id, state.peer_id.context("认证未分配对端路由")?, state.logi_conn_id),
                 key_indices: (state.local_key_index, peer_key_index),
@@ -310,6 +370,7 @@ fn connect_with_bootstrap(
                 reused_d2d: false,
                 message_center_root: true,
                 direct_request: None,
+                accepted_mc_quick_request: None,
                 direct_request_p2p_upgrading: false,
                 pending,
                 #[cfg(test)]
@@ -420,7 +481,10 @@ fn accept_authenticated_inner(
     });
     loop {
         stop.check()?;
-        ensure!(Instant::now() < deadline, "WLAN 入站认证超时");
+        ensure!(
+            Instant::now() < deadline,
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "WLAN 入站认证超时")
+        );
         for message in session.poll_messages()? {
             if result.is_some() {
                 pending.push_back(message);
@@ -430,7 +494,13 @@ fn accept_authenticated_inner(
             if state.is_none() {
                 if packet.data_type != TRANS_DATA_TYPE_PHYSICAL_PROTOCOL { continue; }
                 let Some(request) = decode_wlan_sync_request(packet.payload)? else { continue; };
-                let peer_device = request.device_info.as_ref().context("物理同步请求缺少设备属性")?;
+                let peer_device = request.device_info.as_ref().ok_or_else(|| {
+                    HandshakeError::local_gate(
+                        HandshakeErrorKind::InvalidArgument,
+                        HandshakeRejectStage::InvalidPhysicalFrame,
+                        "物理同步请求缺少设备属性",
+                    )
+                })?;
                 let display = PeerDisplayInfo::from_physical(peer_device);
                 let initial = InitialLogicalSync::decode(&request.conn_private_data, identity, service_allowed)?;
                 let wire = (initial.sync_info.service_name.clone(), initial.sync_info.timeout, initial.sync_info.trust_level);
@@ -441,13 +511,29 @@ fn accept_authenticated_inner(
                     |bytes| decode_authenticated_request(bytes, service_allowed),
                     |initial, resolved| {
                         if initial.sync_info.service_name == MESSAGE_CENTER_SYNC_SERVICE {
-                            ensure!(resolved.request.service_name == initial.sync_info.service_name
-                                && resolved.request.timeout == initial.sync_info.timeout
-                                && resolved.request.trust_level == initial.sync_info.trust_level,
-                                "快速连接请求与根线路 SyncInfo 不匹配");
-                        } else {
-                            ensure!(same_canonical_wlan_service(&initial.sync_info.service_name, &resolved.request.service_name, registry),
-                                "快速连接请求与根线路 SyncInfo 不匹配");
+                            if !message_center_sync_matches_request(
+                                initial.sync_info.timeout,
+                                initial.sync_info.trust_level,
+                                &resolved.request,
+                            ) {
+                                return Err(HandshakeError::local_gate(
+                                    HandshakeErrorKind::InvalidArgument,
+                                    HandshakeRejectStage::RequestParamsMismatch,
+                                    "快速连接请求与根线路 SyncInfo 不匹配",
+                                )
+                                .into());
+                            }
+                        } else if !same_canonical_wlan_service(
+                            &initial.sync_info.service_name,
+                            &resolved.request.service_name,
+                            registry,
+                        ) {
+                            return Err(HandshakeError::local_gate(
+                                HandshakeErrorKind::InvalidArgument,
+                                HandshakeRejectStage::RequestParamsMismatch,
+                                "快速连接请求与根线路 SyncInfo 不匹配",
+                            )
+                            .into());
                         }
                         validate_root_request(&resolved.request, registry)
                     })?;
@@ -492,7 +578,7 @@ fn accept_authenticated_inner(
             let peer_on_lan = session.peer_addr().ok().is_some_and(addr_is_lan);
             let mut root_upgrade = None;
             if direct && authenticated.pending_request.is_none() {
-                let (req, upg) = direct_request::wait_for_request(&mut session, &authenticated, &mut pending, stop, deadline)?;
+                let (req, upg) = direct_request::wait_for_request(&mut session, &mut authenticated, &mut pending, stop, deadline)?;
                 authenticated.pending_request = Some(req);
                 root_upgrade = upg;
             }
@@ -500,16 +586,28 @@ fn accept_authenticated_inner(
             let mut direct_request_p2p_upgrading = false;
             if let Some(request) = accepted_request.as_ref() {
                 if wire.0 == MESSAGE_CENTER_SYNC_SERVICE {
-                    ensure!(request.service_name == wire.0 && request.timeout == wire.1 && request.trust_level == wire.2,
-                        "已认证 Request 与根线路 SyncInfo 不匹配");
+                    if !message_center_sync_matches_request(wire.1, wire.2, request) {
+                        return Err(HandshakeError::local_gate(
+                            HandshakeErrorKind::InvalidArgument,
+                            HandshakeRejectStage::RequestParamsMismatch,
+                            "已认证 Request 与根线路 SyncInfo 不匹配",
+                        )
+                        .into());
+                    }
                     validate_root_request(request, registry)?;
                     super::shared_routes::send_subroute_accept_response_with_upgrade(
                         &mut session, authenticated.local_id, authenticated.peer_id,
                         authenticated.logi_conn_id, &authenticated.keys, None,
                     )?;
                 } else {
-                    ensure!(same_canonical_wlan_service(&wire.0, &request.service_name, registry),
-                        "已认证 Request 与根线路 SyncInfo 不匹配");
+                    if !same_canonical_wlan_service(&wire.0, &request.service_name, registry) {
+                        return Err(HandshakeError::local_gate(
+                            HandshakeErrorKind::InvalidArgument,
+                            HandshakeRejectStage::RequestParamsMismatch,
+                            "已认证 Request 与根线路 SyncInfo 不匹配",
+                        )
+                        .into());
+                    }
                     let upgrade_reply = registry
                         .and_then(|reg| reg.wlan_profile(&request.service_name))
                         .filter(|profile| profile.allow_p2p_upgrade
@@ -533,10 +631,16 @@ fn accept_authenticated_inner(
                     )?;
                 }
             }
+            let accepted_mc_quick_request = if !direct && reused_d2d {
+                accepted_request.clone()
+            } else {
+                None
+            };
             return Ok(AuthenticatedWlan {
                 session,
                 peer: authenticated.peer,
                 keys: authenticated.keys,
+                fallback_keys: authenticated.fallback_keys,
                 display: authenticated.peer_display,
                 route_ids: (authenticated.local_id, authenticated.peer_id, authenticated.logi_conn_id),
                 key_indices: (authenticated.local_key_index, authenticated.peer_key_index),
@@ -545,6 +649,7 @@ fn accept_authenticated_inner(
                 reused_d2d,
                 message_center_root: !direct,
                 direct_request: if direct { accepted_request } else { None },
+                accepted_mc_quick_request,
                 direct_request_p2p_upgrading,
                 pending,
                 #[cfg(test)]

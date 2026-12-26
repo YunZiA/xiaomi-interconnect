@@ -12,7 +12,7 @@ use crate::{
     wire::netbus_frame::{auth_handshake_inner_frame, AuthHandshakeFrame},
 };
 
-pub(super) struct InboundAuth {
+pub(in crate::session) struct InboundAuth {
     handshake: SameAccountServerHandshake,
     local_index: u32,
     // 对端可能到 AccountPair 才提供索引。无索引时密钥仅用于本次会话。
@@ -20,7 +20,7 @@ pub(super) struct InboundAuth {
 }
 
 impl InboundAuth {
-    pub(super) fn new(ctx: &SubrouteAuthContext, peer: &VerifiedXiaomiPeer) -> Result<Self> {
+    pub(in crate::session) fn new(ctx: &SubrouteAuthContext, peer: &VerifiedXiaomiPeer) -> Result<Self> {
         let handshake = SameAccountServerHandshake::new(
             ctx.identity.clone(),
             Vec::new(),
@@ -33,11 +33,23 @@ impl InboundAuth {
         })
     }
 
-    pub(super) fn advance(
+    pub(in crate::session) fn local_index(&self) -> u32 {
+        self.local_index
+    }
+
+    pub(in crate::session) fn peer_index(&self) -> Option<u32> {
+        self.peer_index
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::session) fn advance(
         &mut self,
         auth: &mut AuthenticatedWlan,
-        route: &mut Route,
+        local_id: u8,
+        peer_id: u8,
         id: u32,
+        service: &str,
+        keys_out: &mut DirectionalD2dKeys,
         frame: AuthHandshakeFrame,
     ) -> Result<()> {
         if let Some(code) = super::super::client_auth::handshake_alert(&frame.data) {
@@ -57,16 +69,10 @@ impl InboundAuth {
             key_index: self.local_index,
             data: reply,
         });
-        let outer = encode_protocol_miconnect_frame(
-            route.local_id,
-            route.peer_id.context("缺少入站对端线路编号")?,
-            id,
-            &inner,
-            None,
-        )?;
+        let outer = encode_protocol_miconnect_frame(local_id, peer_id, id, &inner, None)?;
         send_packet(auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)?;
         tracing::info!(
-            service = %route.service,
+            %service,
             phase = ?self.handshake.phase(),
             "WLAN 入站快速连接已回复设备认证帧"
         );
@@ -77,12 +83,12 @@ impl InboundAuth {
             .session_key()
             .or_else(|| self.handshake.auth_session_key())
         {
-            route.keys = DirectionalD2dKeys::from_shared_session_key(*key);
+            *keys_out = DirectionalD2dKeys::from_shared_session_key(*key);
         }
         Ok(())
     }
 
-    pub(super) fn finish(
+    pub(in crate::session) fn finish(
         mut self,
         peer: &VerifiedXiaomiPeer,
         request: &LogiConnRequestFrame,

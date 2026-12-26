@@ -1,7 +1,7 @@
 //! 互联协议入组配置与通用无线关联契约之间的适配。
 
 use crate::driver_api::{
-    wifi_p2p::{P2pAssociation, P2pJoinConfig, WifiP2pDriver},
+    wifi_p2p::{P2pAssociation, P2pHostConfig, P2pHostedGroup, P2pJoinConfig, WifiP2pDriver},
     StopToken,
 };
 
@@ -27,6 +27,33 @@ impl super::P2pPolicy {
         let mut joined = connect_to_phone_p2p_group(self.driver(), cfg, stop.clone(), &active)?;
         joined.guard = self.track_association(joined.guard);
         Ok(joined)
+    }
+
+    /// 在本机独立虚拟网卡上建立 Autonomous GO 组的唯一策略入口。
+    /// 校验业务升级策略与宿主准入后调用平台建组，并纳入活跃 P2P 关联守卫计数。
+    pub(crate) fn host_for_service(
+        &self,
+        service: &str,
+        peer_on_lan: bool,
+        config: &P2pHostConfig,
+        stop: &StopToken,
+    ) -> anyhow::Result<P2pHostedGroup> {
+        let allowed = || {
+            self.autonomous_go_supported()
+                && self.p2p_upgrade_allowed_for_service(true, peer_on_lan)
+                && self.service_upgrade_allowed(service, peer_on_lan)
+        };
+        let active = || stop.check().is_ok() && allowed();
+        stop.check()?;
+        anyhow::ensure!(allowed(), "当前策略或平台不支持本地 Autonomous GO 建组");
+        anyhow::ensure!(self.authorize_join(service, &active), "未允许建立 Wi-Fi Direct 组");
+        stop.check()?;
+        anyhow::ensure!(allowed(), "Wi-Fi Direct 建组许可已撤销");
+        let mut hosted = self.driver().host_group(config, stop.clone())?;
+        stop.check()?;
+        anyhow::ensure!(allowed(), "Wi-Fi Direct 建组期间已取消或撤销许可");
+        hosted.guard = self.track_association(hosted.guard);
+        Ok(hosted)
     }
 }
 
@@ -90,6 +117,7 @@ pub(super) mod tests {
             P2pCapabilities {
                 join_legacy_ap: true,
                 discover_group: false,
+                host_autonomous_go: false,
             }
         }
         fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {

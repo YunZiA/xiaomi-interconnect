@@ -12,14 +12,10 @@ pub fn preferred_lan_ipv4(interfaces: impl IntoIterator<Item = LocalInterfaceInf
 }
 
 fn is_lan_candidate(ip: Ipv4Addr) -> bool {
-    !ip.is_unspecified()
-        && !ip.is_loopback()
-        && !ip.is_multicast()
-        && !ip.is_broadcast()
-        && !ip.is_link_local()
+    crate::transport::p2p::is_usable_lan_unicast_ipv4(ip)
 }
 
-/// RFC1918 私有地址优先于 CGNAT/代理地址，同级再优先 WLAN/以太网；接口名仅用于排序。
+/// RFC1918 私有地址优先于 RFC6598 CGNAT 与其他单播地址，同级再优先 WLAN/以太网；接口名仅用于排序。
 fn candidate_rank(name: &str, ip: Ipv4Addr) -> (usize, usize, [u8; 4]) {
     let lower = name.to_ascii_lowercase();
     let interface_rank = if lower.starts_with("wl")
@@ -38,7 +34,13 @@ fn candidate_rank(name: &str, ip: Ipv4Addr) -> (usize, usize, [u8; 4]) {
     } else {
         2 // VPN/TUN、容器及未知接口用于兜底。
     };
-    let address_rank = usize::from(!is_rfc1918(ip));
+    let address_rank = if is_rfc1918(ip) {
+        0
+    } else if crate::transport::p2p::is_rfc6598_cgnat(ip) {
+        1
+    } else {
+        2
+    };
     (address_rank, interface_rank, ip.octets())
 }
 
@@ -65,5 +67,17 @@ mod tests {
             interface("tun-fixture", [10,0,0,2], true, true),
         ]);
         assert_eq!(chosen, Some(Ipv4Addr::new(10,0,0,4)));
+
+        // 排除手机 Wi-Fi Direct GO 临时网段 192.168.49.0/24，并优先选择 CGNAT 而非公网兜底地址。
+        let chosen_cgnat = preferred_lan_ipv4([
+            interface("wlan0", [192, 168, 49, 2], true, false),
+            interface("eth0", [198, 51, 100, 10], true, false),
+            interface("wlan1", [100, 64, 10, 20], true, false),
+        ]);
+        assert_eq!(chosen_cgnat, Some(Ipv4Addr::new(100, 64, 10, 20)));
+        assert_eq!(
+            preferred_lan_ipv4([interface("wlan0", [192, 168, 49, 2], true, false)]),
+            None
+        );
     }
 }

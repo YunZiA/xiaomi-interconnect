@@ -3,6 +3,7 @@
 use super::{identity::IdentityStores, protocol::InitialLogicalSync, route_validation::validate_quick_credential};
 use crate::{
     auth::d2d_store::StoredD2dKey,
+    domain::failure::{HandshakeError, HandshakeErrorKind, HandshakeRejectStage},
     identity::x509::{VerifiedXiaomiPeer, XiaomiCertificate},
     netbus::peer::ShortDeviceId,
     wire::{
@@ -50,7 +51,12 @@ pub fn resolve_quick_request(
 ) -> Result<ResolvedQuickRequest> {
     if initial.sync_info.device_key == 0 || initial.sync_info.encrypted_cred.is_empty()
         || initial.sync_info.field8_unknown.is_empty() {
-        bail!("Xiaomi quick-connect key, credential or request is incomplete");
+        return Err(HandshakeError::local_gate(
+            HandshakeErrorKind::AuthenticationFailed,
+            HandshakeRejectStage::InvalidQuickCredential,
+            "Xiaomi quick-connect key, credential or request is incomplete",
+        )
+        .into());
     }
     let mut candidates = stores.d2d_keys.inbound_authentication_candidates(initial.sync_info.device_key, &stores.trusted_peers);
     candidates.sort_by_key(|stored| {
@@ -95,7 +101,13 @@ pub fn resolve_quick_request(
 /// 已有 D2D 密钥本身与可信证书绑定。若快速凭据显式携带证书，还必须验证为同一主体、公钥和签名。
 /// 首次证书会话的业务子路由可以额外要求明确的证书凭据。
 pub(crate) fn validate_peer_credential(bytes: &[u8], peer: &VerifiedXiaomiPeer, require_certificate: bool) -> Result<()> {
-    validate_quick_credential(bytes, true).map_err(|_| anyhow::anyhow!("无效快速连接凭据"))?;
+    validate_quick_credential(bytes, true).map_err(|_| {
+        HandshakeError::local_gate(
+            HandshakeErrorKind::AuthenticationFailed,
+            HandshakeRejectStage::InvalidQuickCredential,
+            "无效快速连接凭据",
+        )
+    })?;
     let feature = if validate_credential_feature_bytes(bytes).is_ok() {
         bytes.to_vec()
     } else {

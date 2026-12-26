@@ -32,7 +32,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
     GAA_FLAG_SKIP_MULTICAST, GET_ADAPTERS_ADDRESSES_FLAGS, IF_TYPE_IEEE80211,
     IP_ADAPTER_ADDRESSES_LH,
 };
-use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_LUID_LH};
 use windows::Win32::NetworkManagement::WiFi::{
     dot11_BSS_type_infrastructure, wlan_connection_mode_profile, wlan_interface_state_connected,
     wlan_interface_state_not_ready, wlan_intf_opcode_current_connection, WlanCloseHandle,
@@ -94,6 +94,7 @@ pub fn probe() -> P2pStatus {
             capabilities: P2pCapabilities {
                 join_legacy_ap: true,
                 discover_group: true,
+                host_autonomous_go: super::virtual_go::winrt_advertisement_publisher_available(),
             },
         },
         None => P2pStatus::Unsupported {
@@ -790,22 +791,28 @@ fn select_p2p_ipv4(
     addresses().find(|ip| ip.octets()[..3] == P2P_SUBNET)
 }
 
-/// `GetAdaptersAddresses` 返回的网卡标识、无线标记、描述、MAC 和 IPv4 地址。
-struct AdapterAddress {
+/// `GetAdaptersAddresses` 返回的网卡标识、运行状态、无线标记、名称/描述、MAC 和 IPv4 地址。
+pub(super) struct AdapterAddress {
     /// 网卡是否为 IEEE 802.11 无线接口。
-    is_wireless: bool,
+    pub(super) is_wireless: bool,
+    /// 接口是否处于运行状态（`IfOperStatusUp`）。
+    pub(super) is_up: bool,
+    /// IP Helper 报告的接口类型码（如 `IF_TYPE_IEEE80211`）。
+    pub(super) if_type: u32,
     /// IP Helper 的接口 LUID，用于匹配 `WLAN_INTERFACE_INFO.InterfaceGuid`。
-    interface_luid: u64,
+    pub(super) interface_luid: u64,
+    /// IP Helper 报告的网卡友好名。
+    pub(super) friendly_name: String,
     /// IP Helper 报告的网卡描述。
-    description: String,
+    pub(super) description: String,
     /// 物理 MAC（大写冒号分隔）；无法读取时为空串。
-    mac: String,
+    pub(super) mac: String,
     /// 已枚举到的非 loopback IPv4 地址。
-    ipv4: Vec<Ipv4Addr>,
+    pub(super) ipv4: Vec<Ipv4Addr>,
 }
 
 /// 枚举本机网卡及 IPv4 地址；IP Helper 调用失败时返回错误。
-fn adapter_addresses() -> anyhow::Result<Vec<AdapterAddress>> {
+pub(super) fn adapter_addresses() -> anyhow::Result<Vec<AdapterAddress>> {
     const ERROR_BUFFER_OVERFLOW: u32 = 111;
     let flags = GET_ADAPTERS_ADDRESSES_FLAGS(GAA_FLAG_SKIP_ANYCAST.0 | GAA_FLAG_SKIP_MULTICAST.0);
     let mut size = 0u32;
@@ -865,6 +872,9 @@ fn adapter_addresses() -> anyhow::Result<Vec<AdapterAddress>> {
         adapters.push(AdapterAddress {
             interface_luid: unsafe { adapter.Luid.Value },
             is_wireless: adapter.IfType == IF_TYPE_IEEE80211,
+            is_up: adapter.OperStatus == IfOperStatusUp,
+            if_type: adapter.IfType,
+            friendly_name: unsafe { adapter.FriendlyName.to_string() }.unwrap_or_default(),
             description: unsafe { adapter.Description.to_string() }.unwrap_or_default(),
             mac: format_mac(&adapter.PhysicalAddress, adapter.PhysicalAddressLength),
             ipv4,
@@ -1302,21 +1312,30 @@ mod tests {
         let adapters = [
             AdapterAddress {
                 is_wireless: true,
+                is_up: true,
+                if_type: IF_TYPE_IEEE80211,
                 interface_luid: 1,
+                friendly_name: "WLAN".to_owned(),
                 description: "Joined Wi-Fi".to_owned(),
                 mac: "00:11:22:33:44:55".to_owned(),
                 ipv4: vec![Ipv4Addr::new(192, 168, 49, 2), Ipv4Addr::new(10, 20, 30, 5)],
             },
             AdapterAddress {
                 is_wireless: true,
+                is_up: true,
+                if_type: IF_TYPE_IEEE80211,
                 interface_luid: 2,
+                friendly_name: "WLAN 2".to_owned(),
                 description: "Other Wi-Fi".to_owned(),
                 mac: "00:11:22:33:44:66".to_owned(),
                 ipv4: vec![Ipv4Addr::new(10, 20, 30, 9), Ipv4Addr::new(192, 168, 49, 3)],
             },
             AdapterAddress {
                 is_wireless: false,
+                is_up: true,
+                if_type: 6,
                 interface_luid: 3,
+                friendly_name: "Ethernet".to_owned(),
                 description: "Ethernet".to_owned(),
                 mac: "00:11:22:33:44:77".to_owned(),
                 ipv4: vec![Ipv4Addr::new(10, 20, 30, 7)],

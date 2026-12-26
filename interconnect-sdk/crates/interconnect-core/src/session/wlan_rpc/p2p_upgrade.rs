@@ -5,26 +5,43 @@
 
 use crate::{
     auth::d2d_cipher::DirectionalD2dKeys,
+    driver_api::{
+        wifi_p2p::{P2pHostConfig, P2pHostedGroup},
+        StopToken,
+    },
     host_api::HostAdapter,
     service_contract::WlanChannelProfile,
-    session::wlan_auth::AuthenticatedWlan,
+    session::{p2p::LocalP2pGoGuard, wlan_auth::AuthenticatedWlan},
     transport::{
         local_medium::{local_interfaces, LocalInterface},
-        p2p::{session_peer_on_lan, P2pPolicy, P2pPreference, P2P_MEDIUM_TYPE},
+        p2p::{
+            is_wifi_p2p_go_ip, session_peer_on_local_lan, P2pPolicy, P2pPreference,
+            P2P_MEDIUM_TYPE,
+        },
     },
     wire::{
         ble_constants::netbus_medium,
+        kcp::XiaomiKcpListener,
         netbus_frame::{
             response_inner_frame, LogiConnInnerFrame, LogiConnRequestFrame, LogiConnResponseFrame,
-            LogiConnUpgradeFrame, WifiP2pConfig,
+            LogiConnServerQueryFrame, LogiConnUpgradeFrame, WifiP2pConfig,
         },
         sync_frame::TrustedDeviceInfoFrame,
     },
 };
-use std::net::{IpAddr, Ipv4Addr};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{mpsc, Arc},
+    thread::JoinHandle,
+    time::Duration,
+};
 
 /// 原生 `libmicontinuity.so` 错误码 `channel not support`：促使支持回退的对端立即改走 WLAN。
 pub(super) const CHANNEL_NOT_SUPPORTED: u32 = 52020;
+/// 后台准备本地 Autonomous GO 组与 KCP 监听端口的最大等待时长；超时无缝回退客户端模式。
+pub(super) const LOCAL_P2P_GO_PREP_TIMEOUT: Duration = Duration::from_millis(2500);
+/// 发送 `Response(status=0)` 后等待 `ResponseAck` 再发独立 `ServerAvailable` 的宽限时长。
+pub(super) const LOCAL_P2P_GO_ACK_GRACE: Duration = Duration::from_millis(400);
 
 const LAN_MEDIA: u32 = netbus_medium::WIFI_LAN
     | netbus_medium::WIFI_LAN_ALT1
@@ -42,6 +59,41 @@ pub(crate) struct WlanP2pUpgrade {
     pub keys: DirectionalD2dKeys,
     pub request: LogiConnRequestFrame,
     pub config: WifiP2pConfig,
+}
+
+/// 已在本地建立 Autonomous GO 并向手机下发 `ServerAvailable`、待交给 SDK P2P 服务端工作者的任务。
+pub(crate) struct WlanP2pServerUpgrade {
+    pub service_name: String,
+    pub wire_service: String,
+    pub local_id: u8,
+    pub peer_id: u8,
+    pub logi_conn_id: u32,
+    pub keys: DirectionalD2dKeys,
+    pub request: LogiConnRequestFrame,
+    pub local_addr: Ipv4Addr,
+    pub listener: XiaomiKcpListener,
+    pub go_guard: LocalP2pGoGuard,
+}
+
+/// 后台 Autonomous GO 建组线程完成后传回 `WlanRpcSession` 的就绪结果。
+pub(super) struct PreparedLocalP2pGo {
+    pub server_available: LogiConnUpgradeFrame,
+    pub listener: XiaomiKcpListener,
+    pub local_addr: Ipv4Addr,
+    pub release_tx: mpsc::Sender<()>,
+}
+
+/// 入站 P2P 升级判定结果。
+pub(super) enum InboundP2pDecision {
+    /// 不执行 P2P 升级，继续走普通 WLAN 逻辑通道。
+    None,
+    /// 在后台非阻塞准备本地 Autonomous GO，成功后再回复 `Response(0)` 与 `ServerAvailable`，失败则回落客户端模式。
+    PrepareLocalGo {
+        peer_on_lan: bool,
+        server_query: Option<LogiConnServerQueryFrame>,
+    },
+    /// 立即以客户端能力应答 `ServerQuery`，等待对端担当 GO 并下发 `ServerAvailable`。
+    ClientReply(LogiConnUpgradeFrame),
 }
 
 /// 仅接受纯 `ServerAvailable` 升级帧，拒绝夹带其它控制语义的异常帧。
@@ -157,6 +209,8 @@ fn covers_peer(iface: &LocalInterface, local: Ipv4Addr, peer: Ipv4Addr) -> bool 
         && mask != 0
         && mask.leading_ones() == mask.count_ones()
         && local != peer
+        && !is_wifi_p2p_go_ip(IpAddr::V4(local))
+        && !is_wifi_p2p_go_ip(IpAddr::V4(peer))
         && !peer.is_loopback()
         && !peer.is_multicast()
         && !peer.is_unspecified()
@@ -164,29 +218,127 @@ fn covers_peer(iface: &LocalInterface, local: Ipv4Addr, peer: Ipv4Addr) -> bool 
         && (u32::from(local) & mask) == (u32::from(peer) & mask)
 }
 
-/// 当服务声明允许 P2P 升级且本机驱动支持入组时，生成 `ServerQuery` 客户端能力应答。
+/// 当服务声明允许 P2P 升级且策略放行时，决定走本地 Autonomous GO 服务端或客户端入组模式。
 pub(super) fn decide_inbound_p2p_upgrade(
     profile: &WlanChannelProfile,
     p2p: Option<&P2pPolicy>,
+    host: Option<&dyn HostAdapter>,
     request: &LogiConnRequestFrame,
     upgrade: &Option<LogiConnUpgradeFrame>,
     local_info: &TrustedDeviceInfoFrame,
     auth: &mut AuthenticatedWlan,
-) -> Option<LogiConnUpgradeFrame> {
+) -> InboundP2pDecision {
     if !profile.allow_p2p_upgrade {
-        return None;
+        return InboundP2pDecision::None;
     }
-    let p2p = p2p?;
+    let Some(p2p) = p2p else {
+        return InboundP2pDecision::None;
+    };
     let server_query = upgrade.as_ref().and_then(|u| u.server_query.as_ref());
     let needs_p2p = request.request_conn_type == P2P_MEDIUM_TYPE || server_query.is_some();
     if !needs_p2p {
-        return None;
+        return InboundP2pDecision::None;
     }
-    let peer_on_lan = session_peer_on_lan(auth.transport());
-    if !p2p.service_upgrade_allowed(&request.service_name, peer_on_lan) {
-        return None;
+    let interfaces = host.map(HostAdapter::local_interfaces).unwrap_or_default();
+    let peer_on_lan = session_peer_on_local_lan(auth.transport(), &interfaces);
+    if !p2p.service_upgrade_allowed(&request.service_name, peer_on_lan)
+        || !p2p.p2p_upgrade_allowed_for_service(true, peer_on_lan)
+    {
+        return InboundP2pDecision::None;
     }
-    p2p.p2p_query_response_for_service(true, true, server_query, &local_info.ip, peer_on_lan)
+    if p2p.autonomous_go_supported() && server_query.is_some_and(|q| q.can_be_client) {
+        return InboundP2pDecision::PrepareLocalGo {
+            peer_on_lan,
+            server_query: server_query.cloned(),
+        };
+    }
+    if p2p.driver().capabilities().join_legacy_ap {
+        return InboundP2pDecision::ClientReply(
+            p2p.build_p2p_upgrade_reply_for_query(server_query, &local_info.ip),
+        );
+    }
+    InboundP2pDecision::None
+}
+
+/// 在独立后台线程上准备本地 Autonomous GO 组与 KCP 监听端口，避免阻塞 `WlanRpcSession::poll`。
+///
+/// 建组成功后线程驻留持有 `P2pHostedGroup`（尊重原生 `P2pJoinGuard` 的线程亲和性），
+/// 直到调用方释放 `release_tx`（或超时丢弃通道）时同步清理虚拟网卡资源。
+pub(super) fn spawn_local_p2p_go_prep(
+    p2p: Arc<P2pPolicy>,
+    service_name: String,
+    peer_on_lan: bool,
+    server_query: Option<LogiConnServerQueryFrame>,
+    local_device_type: u32,
+    prep_stop: StopToken,
+) -> anyhow::Result<(
+    mpsc::Receiver<anyhow::Result<PreparedLocalP2pGo>>,
+    JoinHandle<()>,
+)> {
+    let (tx, rx) = mpsc::channel();
+    let preferred_frequency_mhz = server_query
+        .as_ref()
+        .and_then(|q| q.client_config.as_ref())
+        .map(|c| c.frequency)
+        .filter(|&f| f >= 2400)
+        .unwrap_or(0);
+    let holder = std::thread::Builder::new()
+        .name("xiaomi-p2p-go-prep".into())
+        .spawn(move || {
+            let result = (|| -> anyhow::Result<(
+                P2pHostedGroup,
+                PreparedLocalP2pGo,
+                mpsc::Receiver<()>,
+            )> {
+                let config = P2pHostConfig {
+                    preferred_frequency_mhz,
+                    ..Default::default()
+                };
+                let hosted =
+                    p2p.host_for_service(&service_name, peer_on_lan, &config, &prep_stop)?;
+                anyhow::ensure!(
+                    !hosted.local_addr.is_unspecified()
+                        && !hosted.local_addr.is_link_local()
+                        && !hosted.local_addr.is_multicast()
+                        && !hosted.local_addr.is_broadcast(),
+                    "本地 Autonomous GO 虚拟网卡 IPv4 地址无效（APIPA 或不可用）: {}",
+                    hosted.local_addr
+                );
+                let listener =
+                    XiaomiKcpListener::bind(SocketAddr::new(IpAddr::V4(hosted.local_addr), 0))?;
+                let kcp_port = listener.local_addr()?.port();
+                let server_available = p2p.build_p2p_server_available_frame(
+                    server_query.as_ref(),
+                    &hosted,
+                    kcp_port,
+                    local_device_type,
+                );
+                let (release_tx, release_rx) = mpsc::channel();
+                let local_addr = hosted.local_addr;
+                Ok((
+                    hosted,
+                    PreparedLocalP2pGo {
+                        server_available,
+                        listener,
+                        local_addr,
+                        release_tx,
+                    },
+                    release_rx,
+                ))
+            })();
+            match result {
+                Ok((hosted, prepared, release_rx)) => {
+                    if tx.send(Ok(prepared)).is_ok() {
+                        let _ = release_rx.recv();
+                    }
+                    drop(hosted);
+                }
+                Err(error) => {
+                    let _ = tx.send(Err(error));
+                }
+            }
+        })?;
+    Ok((rx, holder))
 }
 
 #[cfg(test)]

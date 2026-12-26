@@ -1,0 +1,279 @@
+//! 本地 Autonomous GO（P2P 服务端）控制会话。
+//!
+//! 持有本地建组守卫与 KCP 监听器，完成对端入站控制连接、物理同步与 `ClientIntroduction`
+//! 握手后，直接复用 `inbound::Upgrade::serve_introduced` 承接数据通道协商；退出时释放 GO 守卫。
+
+use super::inbound::{physical, receive, P2pClient, Upgrade};
+use crate::{
+    auth::d2d_cipher::DirectionalD2dKeys,
+    domain::peer::PeerIdentity,
+    transport::p2p::P2P_MEDIUM_TYPE,
+    util::clock::unix_ms,
+    wire::{
+        kcp::{XiaomiKcpListener, XiaomiKcpSession},
+        logical_channel::{decode_protocol_logical_frame, encode_logical_transport_packet},
+        netbus_frame::{
+            build_miconnect_physical_sync_response, decode_miconnect_frame,
+            logi_conn_inner_frame::Frame, phys_conn_frame, upgrade_inner_frame, DeviceInfo,
+            LogiConnClientIntroductionAckFrame, LogiConnRequestFrame, LogiConnUpgradeFrame,
+            NetworkInfo, OptionalBool, PhysConnSyncDeviceInfoResponseFrame, WifiCapabilites,
+            WifiP2pConfig, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, TRANS_DATA_TYPE_PHYSICAL_PROTOCOL,
+        },
+        trans_packet::{decode_trans_packet, encode_trans_packet},
+    },
+};
+use std::{
+    io::ErrorKind,
+    sync::mpsc,
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+/// 等待手机关联本地 Autonomous GO 并连入 KCP 控制端口的最大时长。
+const ACCEPT_TIMEOUT: Duration = Duration::from_secs(18);
+/// KCP 控制连接建立后等待物理同步与 `ClientIntroduction` 握手完成的最大时长。
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 跨线程持有本地 Autonomous GO 生命周期守卫的句柄。
+///
+/// 原生 `P2pJoinGuard` 具有线程亲和性（非 `Send`），因此由建组线程驻留持有 `P2pHostedGroup`；
+/// 当本句柄被丢弃时通知驻留线程同步释放并回收虚拟网卡资源。
+pub(crate) struct LocalP2pGoGuard {
+    release_tx: Option<mpsc::Sender<()>>,
+    holder: Option<JoinHandle<()>>,
+}
+
+impl LocalP2pGoGuard {
+    pub(crate) fn new(release_tx: mpsc::Sender<()>, holder: Option<JoinHandle<()>>) -> Self {
+        Self {
+            release_tx: Some(release_tx),
+            holder,
+        }
+    }
+}
+
+impl Drop for LocalP2pGoGuard {
+    fn drop(&mut self) {
+        drop(self.release_tx.take());
+        if let Some(holder) = self.holder.take() {
+            let _ = holder.join();
+        }
+    }
+}
+
+/// 由已认证 WLAN 子路由移交的本地 Autonomous GO P2P 服务端升级参数。
+pub(crate) struct WlanP2pServerUpgradeRun {
+    pub client: P2pClient,
+    pub listener: XiaomiKcpListener,
+    pub go_guard: LocalP2pGoGuard,
+    pub local_id: u8,
+    pub peer_id: u8,
+    pub id: u32,
+    pub short_id: String,
+    pub name: String,
+    pub local_device_type: u32,
+    pub uid: String,
+    pub credential: Vec<u8>,
+    pub keys: DirectionalD2dKeys,
+    pub peer: PeerIdentity,
+    pub request: LogiConnRequestFrame,
+}
+
+/// 本地 Autonomous GO P2P 服务端协议状态机。
+pub(crate) struct P2pServerSession {
+    upgrade: Upgrade,
+    listener: XiaomiKcpListener,
+    _go_guard: LocalP2pGoGuard,
+}
+
+/// 同步执行由已认证 WLAN 会话移交的本地 Autonomous GO 服务端升级，退出时自动释放 GO 守卫。
+pub(crate) fn run_wlan_server_upgrade(run: WlanP2pServerUpgradeRun) -> anyhow::Result<()> {
+    run.client.stop.check()?;
+    let session = P2pServerSession {
+        upgrade: Upgrade {
+            client: run.client,
+            config: WifiP2pConfig::default(),
+            local_id: run.local_id,
+            peer_id: run.peer_id,
+            id: run.id,
+            short_id: run.short_id,
+            name: run.name,
+            local_device_type: run.local_device_type,
+            uid: run.uid,
+            credential: run.credential,
+            keys: run.keys,
+            peer: Some(run.peer),
+            request: run.request,
+        },
+        listener: run.listener,
+        _go_guard: run.go_guard,
+    };
+    session.run()
+}
+
+impl P2pServerSession {
+    fn run(mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.upgrade.local_device_type != 0, "直连缺少本机认证设备类型");
+        let handshake = self.upgrade.client.policy.begin_p2p_handshake();
+        let mut session = self.accept_control_session()?;
+        let peer_p2p_endpoint = session.peer_addr()?;
+        self.complete_client_introduction(&mut session)?;
+        drop(handshake);
+        self.upgrade
+            .serve_introduced(&mut session, peer_p2p_endpoint, true)
+    }
+
+    fn accept_control_session(&mut self) -> anyhow::Result<XiaomiKcpSession> {
+        let stop = &self.upgrade.client.stop;
+        let deadline = Instant::now() + ACCEPT_TIMEOUT;
+        while Instant::now() < deadline {
+            stop.check()?;
+            let slice = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(250));
+            match self.listener.accept_next(slice) {
+                Ok(session) => return Ok(session),
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == ErrorKind::TimedOut) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        anyhow::bail!("等待对端接入本地 Autonomous GO KCP 控制端口超时")
+    }
+
+    fn complete_client_introduction(
+        &mut self,
+        session: &mut XiaomiKcpSession,
+    ) -> anyhow::Result<()> {
+        let stop = &self.upgrade.client.stop;
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        while Instant::now() < deadline {
+            let Some(msg) = receive(session, stop)? else {
+                continue;
+            };
+            let Ok(packet) = decode_trans_packet(&msg) else {
+                continue;
+            };
+            match packet.data_type {
+                TRANS_DATA_TYPE_PHYSICAL_PROTOCOL => {
+                    let frame = decode_miconnect_frame(packet.payload)
+                        .ok()
+                        .and_then(|mc| mc.frame_v0?.phys_conn_frame?.frame);
+                    match frame {
+                        Some(phys_conn_frame::Frame::SyncDeviceInfoRequest(_)) => {
+                            self.send_physical_sync_response(session)?;
+                        }
+                        _ => {
+                            anyhow::ensure!(
+                                physical(session, packet.payload)?.is_some(),
+                                "对端在本地 Autonomous GO 握手阶段断开物理连接"
+                            );
+                        }
+                    }
+                }
+                TRANS_DATA_TYPE_LOGICAL_PROTOCOL => {
+                    let Some(outer) = decode_miconnect_frame(packet.payload)
+                        .ok()
+                        .and_then(|mc| mc.frame_v0)
+                    else {
+                        continue;
+                    };
+                    for logical in outer.logi_conn_frames {
+                        if logical.logi_conn_id != self.upgrade.id {
+                            continue;
+                        }
+                        anyhow::ensure!(logical.encrypt, "拒绝未加密的 P2P ClientIntroduction 帧");
+                        let inner = decode_protocol_logical_frame(&logical, Some(&self.upgrade.keys))?;
+                        if matches!(inner.frame, Some(Frame::Disconnect(_))) {
+                            anyhow::bail!("对端在 P2P 引入阶段主动断开逻辑路由");
+                        }
+                        let is_intro = inner
+                            .upgrade
+                            .as_ref()
+                            .and_then(|u| u.client_introduction.as_ref())
+                            .is_some();
+                        if !is_intro {
+                            continue;
+                        }
+                        anyhow::ensure!(
+                            inner.frame.is_none()
+                                || matches!(inner.frame, Some(Frame::ResponseAck(_))),
+                            "P2P ClientIntroduction 携带了不支持的控制帧类型"
+                        );
+                        if let Ok(remote) = u8::try_from(logical.local_id) {
+                            if remote != 0 {
+                                self.upgrade.peer_id = remote;
+                            }
+                        }
+                        self.send_client_introduction_ack(session)?;
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+        anyhow::bail!("等待对端 P2P ClientIntroduction 握手超时")
+    }
+
+    fn send_physical_sync_response(&self, session: &mut XiaomiKcpSession) -> anyhow::Result<()> {
+        let capabilities = self.upgrade.client.policy.wifi_capabilities(Some(false));
+        let hash = if self.upgrade.uid.is_empty() {
+            String::new()
+        } else {
+            hex::encode_upper(crate::identity::profile::account_hash_for_uid(
+                &self.upgrade.uid,
+            ))
+        };
+        let response = build_miconnect_physical_sync_response(
+            1,
+            PhysConnSyncDeviceInfoResponseFrame {
+                timestamp_ms: unix_ms(),
+                device_info: Some(DeviceInfo {
+                    device_id: self.upgrade.short_id.clone(),
+                    device_name: self.upgrade.name.clone(),
+                    device_type: self.upgrade.local_device_type,
+                    has_temp_device_id: !hash.is_empty(),
+                    temp_device_id: hash,
+                    wifi_capabilities: Some(WifiCapabilites {
+                        value: capabilities,
+                    }),
+                    ..Default::default()
+                }),
+                local_medium_type: P2P_MEDIUM_TYPE,
+                result_code: 0,
+                network_infos: vec![NetworkInfo {
+                    medium_type: P2P_MEDIUM_TYPE,
+                    state: 0,
+                    connected: true,
+                    is_owner: Some(OptionalBool { value: true }),
+                }],
+                ..Default::default()
+            },
+        )?;
+        session.send_message(&encode_trans_packet(
+            TRANS_DATA_TYPE_PHYSICAL_PROTOCOL,
+            &response,
+        )?)
+    }
+
+    fn send_client_introduction_ack(&self, session: &mut XiaomiKcpSession) -> anyhow::Result<()> {
+        let ack = LogiConnUpgradeFrame {
+            frame_type: 4,
+            server_available: None,
+            server_query: None,
+            client_introduction: None,
+            client_introduction_ack: Some(LogiConnClientIntroductionAckFrame {
+                device_id: self.upgrade.short_id.clone(),
+            }),
+        };
+        session.send_message(&encode_logical_transport_packet(
+            self.upgrade.local_id,
+            self.upgrade.peer_id,
+            self.upgrade.id,
+            &upgrade_inner_frame(ack),
+            Some(&self.upgrade.keys),
+        )?)
+    }
+}

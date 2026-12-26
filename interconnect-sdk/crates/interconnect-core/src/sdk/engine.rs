@@ -873,6 +873,7 @@ impl InterconnectEngine {
         let inner = self.inner.clone();
         self.inner
             .spawn_worker(generation, "interconnect-ble-connect", move || {
+                let started = Instant::now();
                 let stop = worker.0.stop_token();
                 let log_stop = stop.clone();
                 let result = inner.run_ble_central(
@@ -880,10 +881,19 @@ impl InterconnectEngine {
                 );
                 worker.0.finish(&result);
                 if let Err(error) = result {
+                    let elapsed_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let (code, status) = crate::errors::SdkError::session_diagnostics(&error);
                     if log_stop.is_stopped() {
-                        tracing::debug!(error = %format!("{error:#}"), "BLE 主动会话结束");
+                        if let Some(status) = status {
+                            tracing::debug!(code, status, elapsed_ms, error = %format!("{error:#}"), "BLE 主动会话结束");
+                        } else {
+                            tracing::debug!(code, elapsed_ms, error = %format!("{error:#}"), "BLE 主动会话结束");
+                        }
+                    } else if let Some(status) = status {
+                        tracing::info!(code, status, elapsed_ms, error = %format!("{error:#}"), "BLE 主动会话结束");
                     } else {
-                        tracing::info!(error = %format!("{error:#}"), "BLE 主动会话结束");
+                        tracing::info!(code, elapsed_ms, error = %format!("{error:#}"), "BLE 主动会话结束");
                     }
                 }
             }).map_err(SdkError::from)?;
@@ -922,6 +932,7 @@ impl InterconnectEngine {
         let inner = self.inner.clone();
         self.inner
             .spawn_worker(generation, "interconnect-wlan-connect", move || {
+                let started = Instant::now();
                 let stop = worker.0.stop_token();
                 let log_stop = stop.clone();
                 let result =
@@ -931,10 +942,19 @@ impl InterconnectEngine {
                         });
                 worker.0.finish(&result);
                 if let Err(error) = result {
+                    let elapsed_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let (code, status) = crate::errors::SdkError::session_diagnostics(&error);
                     if log_stop.is_stopped() {
-                        tracing::debug!(error = %format!("{error:#}"), "WLAN 主动会话结束");
+                        if let Some(status) = status {
+                            tracing::debug!(code, status, elapsed_ms, error = %format!("{error:#}"), "WLAN 主动会话结束");
+                        } else {
+                            tracing::debug!(code, elapsed_ms, error = %format!("{error:#}"), "WLAN 主动会话结束");
+                        }
+                    } else if let Some(status) = status {
+                        tracing::warn!(code, status, elapsed_ms, error = %format!("{error:#}"), "WLAN 主动会话结束");
                     } else {
-                        tracing::warn!(error = %format!("{error:#}"), "WLAN 主动会话结束");
+                        tracing::warn!(code, elapsed_ms, error = %format!("{error:#}"), "WLAN 主动会话结束");
                     }
                 }
             }).map_err(SdkError::from)?;

@@ -1,7 +1,11 @@
 //! 物理连接初始逻辑同步的结构校验及双向公共协议工具。
 
-use super::constants::{LOGICAL_SYNC_TIMEOUT_MS, MESSAGE_CENTER_SYNC_SERVICE, SAME_ACCOUNT_TRUST_LEVEL};
+use super::constants::MESSAGE_CENTER_SYNC_SERVICE;
+use super::route_validation::{
+    is_accepted_message_center_timeout, is_accepted_message_center_trust_level,
+};
 use crate::auth::d2d_cipher::DirectionalD2dKeys;
+use crate::domain::failure::{HandshakeError, HandshakeErrorKind, HandshakeRejectStage};
 use crate::identity::cert_enrol::DeviceIdentity;
 use crate::wire::netbus_frame::{decode_logi_conn_inner_frame, decode_miconnect_frame, logi_conn_inner_frame, LogiConnFrame, LogiConnRequestFrame, LogiConnSyncInfoFrame};
 use anyhow::{bail, Context};
@@ -43,13 +47,30 @@ impl InitialLogicalSync {
             Some(logi_conn_inner_frame::Frame::SyncInfo(sync_info)) => sync_info,
             _ => bail!("Xiaomi initial logical frame is not sync-info"),
         };
-        anyhow::ensure!(service_allowed(&sync_info.service_name), "Xiaomi initial logical sync-info targets an unsupported service");
+        if !service_allowed(&sync_info.service_name) {
+            return Err(HandshakeError::local_gate(
+                HandshakeErrorKind::NotSupported,
+                HandshakeRejectStage::ServiceNotAdmitted,
+                "Xiaomi initial logical sync-info targets an unsupported service",
+            )
+            .into());
+        }
         if sync_info.service_name == MESSAGE_CENTER_SYNC_SERVICE {
-            if sync_info.trust_level != SAME_ACCOUNT_TRUST_LEVEL {
-                bail!("Xiaomi initial logical sync-info uses an unsupported trust level");
+            if !is_accepted_message_center_trust_level(sync_info.trust_level, true) {
+                return Err(HandshakeError::local_gate(
+                    HandshakeErrorKind::InvalidArgument,
+                    HandshakeRejectStage::SyncInfoMismatch,
+                    "Xiaomi initial logical sync-info uses an unsupported trust level",
+                )
+                .into());
             }
-            if sync_info.timeout != LOGICAL_SYNC_TIMEOUT_MS {
-                bail!("Xiaomi initial logical sync-info uses an unsupported timeout");
+            if !is_accepted_message_center_timeout(sync_info.timeout) {
+                return Err(HandshakeError::local_gate(
+                    HandshakeErrorKind::InvalidArgument,
+                    HandshakeRejectStage::SyncInfoMismatch,
+                    "Xiaomi initial logical sync-info uses an unsupported timeout",
+                )
+                .into());
             }
         }
         if !sync_info
@@ -57,7 +78,12 @@ impl InitialLogicalSync {
             .as_ref()
             .is_some_and(|feature| feature.matches_account_uid(&identity.uid))
         {
-            bail!("Xiaomi initial logical sync-info account feature does not match local identity");
+            return Err(HandshakeError::local_gate(
+                HandshakeErrorKind::AuthenticationFailed,
+                HandshakeRejectStage::AccountMismatch,
+                "Xiaomi initial logical sync-info account feature does not match local identity",
+            )
+            .into());
         }
         Ok(Self { logical, sync_info })
     }
@@ -84,10 +110,20 @@ pub fn peer_initial_sync_info(
 }
 
 pub fn decode_authenticated_request(bytes: &[u8], service_allowed: impl Fn(&str) -> bool) -> anyhow::Result<LogiConnRequestFrame> {
-    let (request, _) = super::route_validation::decode_request(bytes)
-        .map_err(|_| anyhow::anyhow!("decode authenticated Xiaomi logical request private data"))?;
-    super::route_validation::validate_request(&request, false, service_allowed)
-        .map_err(|_| anyhow::anyhow!("Xiaomi logical Request is not canonical or targets an unsupported service"))?;
+    let (request, _) = super::route_validation::decode_request(bytes).map_err(|_| {
+        HandshakeError::local_gate(
+            HandshakeErrorKind::InvalidArgument,
+            HandshakeRejectStage::RequestParamsMismatch,
+            "decode authenticated Xiaomi logical request private data",
+        )
+    })?;
+    super::route_validation::validate_request(&request, false, service_allowed).map_err(|_| {
+        HandshakeError::local_gate(
+            HandshakeErrorKind::InvalidArgument,
+            HandshakeRejectStage::RequestParamsMismatch,
+            "Xiaomi logical Request is not canonical or targets an unsupported service",
+        )
+    })?;
     Ok(request)
 }
 

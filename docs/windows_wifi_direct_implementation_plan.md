@@ -9,6 +9,7 @@
 > SSID/口令自己做 GO 协商，与协议模型不符（其能力另作诊断展示，见 §2.2）。
 
 > - 2026-12-06 后续迁出：`src/platform/wifi_p2p/` 原生后端（Linux NetworkManager / Windows `wlanapi`）已迁入 `interconnect-sdk/crates/interconnect-driver-{linux,windows}/src/wifi_p2p/`，P2P 协商与会话已迁入 `interconnect-sdk/crates/interconnect-core/src/transport/p2p/`，主仓 `src/platform/wifi_p2p/mod.rs` 与 `src/continuity/transport/p2p/` 保留桥接/重导出。以下保留设计原文与历史实测证据。
+> - 2026-12-26 架构演进（虚拟网卡 Autonomous GO 优先 + `wlanapi` 自动回退）：新增 `interconnect-sdk/crates/interconnect-driver-windows/src/wifi_p2p/virtual_go.rs`，在保留原有 `wlanapi` 客户端入组作为回退路径的前提下，优先使用 WinRT `WiFiDirectAdvertisementPublisher`（Autonomous GO + LegacySettings）在 Wi-Fi Direct 虚拟网卡上建组，从而不切换主物理 Wi-Fi；详见 §2.3。当前仅完成纯 Rust 逻辑单测与本地协议回环测试，Windows 真机实测仍待验证。
 
 ## 实施状态（2026-11-06）
 
@@ -72,9 +73,9 @@ netsh wlan show drivers
 
 | 路线 | 原理 | 前提 | 结论 |
 |---|---|---|---|
-| **A. WLAN API legacy 关联**（推荐） | `WlanSetProfile`(WPA2-PSK) + `WlanConnect`，把 GO 当 AP | 驱动允许普通 STA 关联 P2P BSS | 主方案 |
-| B. WinRT `Windows.Devices.WiFiDirect` | `WiFiDirectDevice.FromIdAsync` 建 P2P 连接 | 需要 `proximity` 能力 → MSIX 包身份 | 不采用 |
-| C. 我们当 GO（`WiFiDirectAdvertisementPublisher`） | 手机以 P2P client 入组 | 手机协议里明确 `can_be_server=false`，它只当 GO | 不采用 |
+| **A. WLAN API legacy 关联** | `WlanSetProfile`(WPA2-PSK) + `WlanConnect`，把手机 GO 当 AP | 驱动允许普通 STA 关联 P2P BSS；单网卡会断开原 Wi-Fi | 自动回退方案 |
+| B. WinRT `WiFiDirectDevice.FromIdAsync` 主动入组 | 通过 WinRT 设备枚举与配对协商加入手机组 | 发现周期 >5 s 且绕开手机下发的 SSID/口令模型 | 不采用（仅保留诊断探针） |
+| **C. Windows 虚拟网卡 Autonomous GO（推荐优先）** | `WiFiDirectAdvertisementPublisher`（Autonomous GO + LegacySettings）+ `WiFiDirectConnectionListener` + IP Helper 非 APIPA 网关自检 | 无线网卡与驱动支持 Wi-Fi Direct 虚拟适配器；无移动热点资源冲突 | 主方案（失败/APIPA 时自动回退路线 A） |
 
 ### 2.1 路线 A 的 API 序列
 
@@ -127,6 +128,23 @@ DeviceInformation::FindAllAsyncAqsFilter(...)    -> Ok（耗时 5.27 s）
 - 依旧不用它做**接入**：`FromIdAsync` 会走微软自己的 GO 协商与配网，而协议要求
   加入手机已经建好、且用 `ssid`/`pwd` 明文下发的那一组，并连 `192.168.49.1` 的 KCP。
   两条路即使都“连上”，地址与路由模型也不一致，收益不抵成本。
+
+### 2.3 路线 C：Windows 虚拟网卡 Autonomous GO 与自动回退（2026-12-26）
+
+为避免单网卡 Windows 设备在 P2P 互传时断开主物理 Wi-Fi，`interconnect-driver-windows` 新增 `wifi_p2p/virtual_go.rs` 实现 `WifiP2pDriver::host_group`（`P2pCapabilities::host_autonomous_go`），与路线 A 的 `wlanapi` 客户端入组形成「虚拟网卡优先、失败自动回退」双层架构：
+
+1. **能力探测与切网语义**：`native::probe()` 在检测到可用无线网卡后同步检测 `WiFiDirectAdvertisementPublisher::new()`，可用时声明 `host_autonomous_go = true`，此时 `switches_primary_wifi()` 返回 `false`；不可用时仍保留 `join_legacy_ap = true` 作为回退。
+2. **凭据与 WinRT 建组**：
+   - `generate_go_credentials` 确保 SSID 以 `"DIRECT-"` 开头且长度 `<= 32`（默认 `DIRECT-XM-<4 位大写字母数字>`），WPA2 口令为 `8..=63` 字节 ASCII 可打印字符；
+   - 启用 `SetIsAutonomousGroupOwnerEnabled(true)`、`ListenStateDiscoverability::Normal` 与 `LegacySettings`（通过 `PasswordCredential` 写入 SSID/口令），并注册 `WiFiDirectConnectionListener::ConnectionRequested` 接纳非 legacy P2P 对端；
+   - 注册 `publisher.StatusChanged` 监听 `Aborted` 状态及 `WiFiDirectError`（如移动热点占用的 `ResourceInUse`、`RadioNotAvailable`），一旦中止立刻失败而不空等超时。
+3. **IP Helper 非 APIPA 网关自检（2.2 s 预算，80 ms 轮询）**：
+   - 启动前先快照全部非虚拟网卡的既有 IPv4 集合，防止误选主物理 STA 网卡地址；
+   - 启动后轮询 `GetAdaptersAddresses`，通过 `select_virtual_go_adapter_ipv4` 仅接受处于 `IfOperStatusUp` 状态、且拥有有效私网单播 IPv4（如 `192.168.137.1`）的 Wi-Fi Direct 虚拟适配器（或新上线且不复用主网卡 IP 的无线接口）；
+   - **明确拒绝 `169.254.0.0/16` APIPA 链路本地地址**、回环、未指定、组播与广播地址。若 2.2 s 内虚拟网卡仅有 APIPA 地址或未分配有效网关，立即释放 RAII 守卫 `WindowsVirtualGoGuard`（反注册事件回调、`Stop()` 广播并关闭已连 `WiFiDirectDevice`）并返回错误，由 `WlanRpcSession` 无缝回退至路线 A（`wlanapi`）。
+4. **当前验证边界**：
+   - **已验证**：跨平台纯 Rust 单元测试（`virtual_go.rs` 覆盖 `192.168.137.1` 选中、拒绝主 STA 既有 IP、拒绝 `169.254.x.x` APIPA、拒绝 Down 态适配器及 SSID/口令约束）以及核心层协议回环测试；
+   - **待验证**：Windows 物理真机上 `WiFiDirectAdvertisementPublisher` 实际拉起虚拟网卡、手机以客户端入组并完成 KCP 传输，以及与 Windows 移动热点冲突时的 `ResourceInUse` 自动回退实测。
 
 ## 3. 方案设计
 

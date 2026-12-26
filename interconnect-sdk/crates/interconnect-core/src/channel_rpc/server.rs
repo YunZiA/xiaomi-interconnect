@@ -7,6 +7,59 @@ fn bind_channel_kcp_listener() -> anyhow::Result<XiaomiKcpListener> {
     XiaomiKcpListener::bind_channel().context("bind Xiaomi Channel socket")
 }
 
+/// 代理通道多分片重组缓冲；仅在单条 `ChannelRpcServer` 生命周期内使用。
+struct ProxyFragmentAssembler {
+    count: usize,
+    fragments: Vec<Option<Vec<u8>>>,
+    total_len: usize,
+}
+
+impl ProxyFragmentAssembler {
+    fn feed(
+        slot: &mut Option<Self>,
+        index: usize,
+        count: usize,
+        chunk: Vec<u8>,
+    ) -> Option<Vec<u8>> {
+        if count == 0 || count > MAX_CHANNEL_FRAGMENT_COUNT || index >= count {
+            *slot = None;
+            return None;
+        }
+        if count == 1 {
+            *slot = None;
+            return Some(chunk);
+        }
+        let reset = slot.as_ref().is_none_or(|state| state.count != count);
+        if reset {
+            *slot = Some(Self {
+                count,
+                fragments: vec![None; count],
+                total_len: 0,
+            });
+        }
+        let state = slot.as_mut().expect("分片缓冲已初始化");
+        if state.fragments[index].is_none() {
+            let next_len = state.total_len.checked_add(chunk.len())?;
+            if next_len > MAX_CHANNEL_BUSINESS_PACKET_LEN + 26 {
+                *slot = None;
+                return None;
+            }
+            state.total_len = next_len;
+            state.fragments[index] = Some(chunk);
+        }
+        if state.fragments.iter().all(Option::is_some) {
+            let done = slot.take().expect("分片缓冲存在");
+            let mut out = Vec::with_capacity(done.total_len);
+            for frag in done.fragments {
+                out.extend_from_slice(&frag.expect("全部分片已就绪"));
+            }
+            Some(out)
+        } else {
+            None
+        }
+    }
+}
+
 /// Channel SDK 服务端协商状态。已认证逻辑连接协商端口和密钥，业务 RPC 通过代理通道或独立 KCP 连接传输。
 pub struct ChannelRpcServer {
     pub(crate) client_channel_id: u32,
@@ -16,6 +69,7 @@ pub struct ChannelRpcServer {
     pub(crate) response_user_security_key: [u8; 32],
     pub(crate) proxy_secret_key: Option<[u8; 32]>,
     pub(crate) listener: Option<XiaomiKcpListener>,
+    proxy_assembler: std::sync::Mutex<Option<ProxyFragmentAssembler>>,
 }
 
 pub struct ChannelSocketEndpoint {
@@ -37,6 +91,56 @@ impl ChannelRpcServer {
             return Ok(None);
         }
         Self::from_user_info(info).map(Some)
+    }
+
+    /// 纯校验可选 `Request.private_data`（不绑定临时 Socket）：
+    /// - 空载荷或合法 UTF-8 JSON 对象（如 `NfcShareClientInfo`）放行进入延迟协商；
+    /// - `ChannelUserInfo` 若携带端口/代理请求则严格校验字段长度与服务类型限制（仅 `Rpc` 允许代理）；
+    /// - 损坏字节或仅含未知 tag 的噪声数据直接拒绝。
+    pub(crate) fn validate_optional_private_data(
+        bytes: &[u8],
+        allow_proxy: bool,
+    ) -> anyhow::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if std::str::from_utf8(bytes).ok().map(str::trim).is_some_and(|text| {
+            text.starts_with('{')
+                && text.ends_with('}')
+                && serde_json::from_str::<serde_json::Value>(text).is_ok()
+        }) {
+            return Ok(());
+        }
+        let info = ChannelUserInfo::decode(bytes)
+            .context("decode Xiaomi Channel UserInfo private data")?;
+        if !info.peer_port_request.is_empty() {
+            let request = RequestOfPeerPort::decode(info.peer_port_request.as_slice())
+                .context("decode Xiaomi Channel peer-port request")?;
+            anyhow::ensure!(
+                request.client_channel_id != 0
+                    && request.trans_key.len() == 32
+                    && (request.user_security_key.is_empty()
+                        || request.user_security_key.len() == 32),
+                "Xiaomi Channel peer-port request parameters are invalid"
+            );
+            return Ok(());
+        }
+        if !info.proxy_channel_request.is_empty() {
+            anyhow::ensure!(allow_proxy, "非 RPC 服务不支持代理数据通道");
+            let request =
+                RequestOfCreateProxyChannel::decode(info.proxy_channel_request.as_slice())
+                    .context("decode Xiaomi Channel proxy-channel request")?;
+            anyhow::ensure!(
+                request.client_channel_id != 0 && request.user_security_key.len() == 32,
+                "Xiaomi Channel proxy-channel request parameters are invalid"
+            );
+            return Ok(());
+        }
+        anyhow::ensure!(
+            info != ChannelUserInfo::default(),
+            "Xiaomi Channel private_data contains unknown or malformed bytes"
+        );
+        Ok(())
     }
 
     fn from_user_info(user_info: ChannelUserInfo) -> anyhow::Result<Self> {
@@ -92,6 +196,7 @@ impl ChannelRpcServer {
             response_user_security_key,
             proxy_secret_key: None,
             listener: Some(listener),
+            proxy_assembler: std::sync::Mutex::new(None),
         })
     }
 
@@ -124,6 +229,7 @@ impl ChannelRpcServer {
             response_user_security_key,
             proxy_secret_key: Some(proxy_key),
             listener: None,
+            proxy_assembler: std::sync::Mutex::new(None),
         })
     }
 
@@ -154,17 +260,75 @@ impl ChannelRpcServer {
             && self.transport_key == other.transport_key
     }
 
-    /// 解码已认证逻辑路由上的代理外部数据帧。
+    /// 判断重复到达的代理协商请求是否与当前已建立的代理通道一致。
+    pub fn matches_proxy_request(&self, other: &Self) -> bool {
+        self.proxy_secret_key.is_some()
+            && other.proxy_secret_key.is_some()
+            && self.client_channel_id == other.client_channel_id
+    }
+
+    /// 解码已认证逻辑路由上的代理外部数据帧，校验目标通道号并支持加密/明文多分片重组。
     pub fn decode_external_data(&self, plaintext: &[u8]) -> Option<Vec<u8>> {
         let proto = decode_channel_protocol(plaintext).ok()?;
         if proto.protocol_type != CHANNEL_PROTOCOL_EXTERNAL_DATA || proto.payload.len() <= 4 {
             return None;
         }
+        let target_id = u32::from_be_bytes(proto.payload[..4].try_into().ok()?);
+        if target_id != 0
+            && target_id != self.server_channel_id
+            && target_id != self.client_channel_id
+        {
+            return None;
+        }
+        let body = &proto.payload[4..];
         let key = self
             .proxy_secret_key
             .as_ref()
             .unwrap_or(&self.transport_key);
-        decode_proxy_channel_business_packet(&proto.payload[4..], key)
+        if let Ok(decoded) = decode_encrypted_fragment(body, key) {
+            let assembled = if decoded.count == 1 {
+                decoded.plaintext
+            } else {
+                let mut guard = self
+                    .proxy_assembler
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                ProxyFragmentAssembler::feed(
+                    &mut guard,
+                    decoded.index,
+                    decoded.count,
+                    decoded.plaintext,
+                )?
+            };
+            if let Ok(inner) = unwrap_packet_bytes(&assembled) {
+                return Some(inner.to_vec());
+            }
+            return Some(assembled);
+        }
+        if body.len() >= CHANNEL_PACKET_HEADER_LEN {
+            let flags = u16::from_le_bytes([body[0], body[1]]);
+            let header_len = usize::from((flags >> 8) & 0x0f);
+            let total_len = usize::from(u16::from_be_bytes([body[2], body[3]]));
+            let frag_index = usize::from(u16::from_be_bytes([body[4], body[5]]));
+            let frag_count = usize::from(u16::from_be_bytes([body[6], body[7]]));
+            if header_len == CHANNEL_PACKET_HEADER_LEN && total_len == body.len() && frag_count >= 1 {
+                let chunk = body[CHANNEL_PACKET_HEADER_LEN..].to_vec();
+                let assembled = if frag_count == 1 {
+                    chunk
+                } else {
+                    let mut guard = self
+                        .proxy_assembler
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner());
+                    ProxyFragmentAssembler::feed(&mut guard, frag_index, frag_count, chunk)?
+                };
+                if let Ok(inner) = unwrap_packet_bytes(&assembled) {
+                    return Some(inner.to_vec());
+                }
+                return Some(assembled);
+            }
+        }
+        decode_proxy_channel_business_packet(body, key)
     }
 
     /// 将业务应答封装为发往对应客户端通道 ID 的外部数据帧。

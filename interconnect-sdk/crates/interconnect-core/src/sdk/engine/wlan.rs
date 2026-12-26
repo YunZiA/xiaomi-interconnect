@@ -12,7 +12,10 @@ use crate::{
     service_contract::inline::InlineBusinessRegistry,
     session::{
         identity::IdentityStores,
-        p2p::{run_wlan_upgrade, server_endpoint, P2pClient, P2pServices, P2pSocket, WlanP2pUpgradeRun},
+        p2p::{
+            run_wlan_server_upgrade, run_wlan_upgrade, server_endpoint, P2pClient, P2pServices,
+            P2pSocket, WlanP2pServerUpgradeRun, WlanP2pUpgradeRun,
+        },
         protocol::current_lyra_state_version,
         wlan_auth::{accept_authenticated_for_services, connect_authenticated_for_peer_tracked, AuthenticatedWlan},
         wlan_rpc::WlanRpcSession,
@@ -205,23 +208,19 @@ impl WlanGeneration {
         Ok(())
     }
 
-    /// 与旧桌面监听器相同，每五秒更新在线版本及广播序号，不重建证书或本机 AdvKey。
+    /// 每五秒重建并发布最新本机设备信息与发现广播，不重建证书或本机 AdvKey。
+    /// 后台网卡信息或业务服务在代次启动后变化时可即时同步至 `auth.published`，已连接会话仅在实质字段变化时重发。
     fn refresh_periodic(&self, inner: &EngineInner, stop: &StopToken) -> Result<()> {
         stop.check()?;
         let snapshot = lock_required(&inner.host_snapshot, "宿主身份快照")?.clone();
-        ensure!(snapshot.account.as_ref().is_some_and(|account| account.user_id == self.auth.identity.uid),
-            "WLAN 广播账号已失效");
-        let device_name = lock_required(&self.auth.published, "运行代次身份属性")?.0.clone();
-        let current_name: String = if snapshot.local_device.device_name.trim().is_empty() {
-            snapshot.local_device.model_name.clone()
-        } else {
-            snapshot.local_device.device_name.chars().take(128).collect()
-        };
-        if device_name != current_name {
-            return self.refresh(inner, &snapshot, stop);
-        }
-        self.refresh_advertiser(inner, &snapshot, &device_name, stop)?;
-        self.auth.refresh_version(stop)
+        ensure!(
+            snapshot
+                .account
+                .as_ref()
+                .is_some_and(|account| account.user_id == self.auth.identity.uid),
+            "WLAN 广播账号已失效"
+        );
+        self.refresh(inner, &snapshot, stop)
     }
 }
 
@@ -251,6 +250,7 @@ impl EngineInner {
                     let worker_stop = stop.clone();
                     if let Err(error) =
                         self.spawn_worker(generation, "interconnect-wlan-accept", move || {
+                            let started = Instant::now();
                             let log_stop = worker_stop.clone();
                             let result =
                                 wlan.accept(&inner, &worker_stop, session)
@@ -265,10 +265,20 @@ impl EngineInner {
                                         )
                                     });
                             if let Err(error) = result {
+                                let elapsed_ms =
+                                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                                let (code, status) =
+                                    crate::errors::SdkError::session_diagnostics(&error);
                                 if log_stop.is_stopped() {
-                                    tracing::debug!(error = %format!("{error:#}"), "WLAN 入站会话结束");
+                                    if let Some(status) = status {
+                                        tracing::debug!(code, status, elapsed_ms, error = %format!("{error:#}"), "WLAN 入站会话结束");
+                                    } else {
+                                        tracing::debug!(code, elapsed_ms, error = %format!("{error:#}"), "WLAN 入站会话结束");
+                                    }
+                                } else if let Some(status) = status {
+                                    tracing::warn!(code, status, elapsed_ms, error = %format!("{error:#}"), "WLAN 入站会话结束");
                                 } else {
-                                    tracing::warn!(error = %format!("{error:#}"), "WLAN 入站会话结束");
+                                    tracing::warn!(code, elapsed_ms, error = %format!("{error:#}"), "WLAN 入站会话结束");
                                 }
                             }
                         })
@@ -304,10 +314,14 @@ impl EngineInner {
         let peer = connection
             .peer_identity()
             .ok_or_else(|| anyhow::anyhow!("认证未提供可路由身份"))?;
-        ensure!(
-            expected.is_none_or(|id| id == peer.short_id),
-            "认证对端与发现身份不匹配"
-        );
+        if !expected.is_none_or(|id| id == peer.short_id) {
+            return Err(crate::domain::failure::HandshakeError::local_gate(
+                crate::domain::failure::HandshakeErrorKind::AuthenticationFailed,
+                crate::domain::failure::HandshakeRejectStage::PeerIdentityMismatch,
+                "认证对端与发现身份不匹配",
+            )
+            .into());
+        }
         ensure!(self.host.allow_peer_connect(&peer), "宿主拒绝对端连接");
         if let Some(task) = task { task.authenticated(&peer); }
         let sessions = {
@@ -329,7 +343,7 @@ impl EngineInner {
         self.events
             .publish(EngineEvent::PeerAuthenticated { peer: peer.clone() });
         let mut router = WlanRpcSession::with_auth_context(
-            &connection,
+            &mut connection,
             wlan.auth.identity.clone(),
             wlan.auth.paths.clone(),
         )
@@ -392,7 +406,12 @@ impl EngineInner {
                     self.events.message_center_ready(generation, peer.clone(), MediumKind::Wlan);
                     ready_reported = true;
                 } else if message_center_root && !router.topic_ready() && !ready_reported && Instant::now() >= ready_deadline {
-                    anyhow::bail!(std::io::Error::new(std::io::ErrorKind::TimedOut, "WLAN MessageCenter 设备信息与广播密钥交换超时"));
+                    return Err(crate::domain::failure::HandshakeError::local_gate(
+                        crate::domain::failure::HandshakeErrorKind::Timeout,
+                        crate::domain::failure::HandshakeRejectStage::NetworkingExchangeTimeout,
+                        "WLAN MessageCenter 设备信息与广播密钥交换超时",
+                    )
+                    .into());
                 }
                 for event in router.take_route_events() {
                     self.events.publish(event);
@@ -426,6 +445,7 @@ impl EngineInner {
                     let logi_conn_id = upgrade.logi_conn_id;
                     if let Err(error) =
                         self.spawn_worker(generation, "interconnect-wlan-p2p-upgrade", move || {
+                            let started = Instant::now();
                             // 单网卡切换至手机 P2P GO 期间，父级局域网 KCP 连接可能短暂断开；
                             // 预先为已认证对端注册独立会话，确保数据通道准入与回调期间对端身份保持有效。
                             let _direct_session = match sessions.register_direct_session(&peer) {
@@ -475,17 +495,47 @@ impl EngineInner {
                                 request: upgrade.request,
                             });
                             if let Err(error) = outcome {
+                                let elapsed_ms =
+                                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                                let (code, status) =
+                                    crate::errors::SdkError::session_diagnostics(&error);
                                 if worker_stop.is_stopped() {
-                                    tracing::debug!(
+                                    if let Some(status) = status {
+                                        tracing::debug!(
+                                            service = %worker_service,
+                                            logi_conn_id,
+                                            code,
+                                            status,
+                                            elapsed_ms,
+                                            error = %format!("{error:#}"),
+                                            "WLAN P2P 升级会话结束"
+                                        );
+                                    } else {
+                                        tracing::debug!(
+                                            service = %worker_service,
+                                            logi_conn_id,
+                                            code,
+                                            elapsed_ms,
+                                            error = %format!("{error:#}"),
+                                            "WLAN P2P 升级会话结束"
+                                        );
+                                    }
+                                } else if let Some(status) = status {
+                                    tracing::warn!(
                                         service = %worker_service,
                                         logi_conn_id,
+                                        code,
+                                        status,
+                                        elapsed_ms,
                                         error = %format!("{error:#}"),
-                                        "WLAN P2P 升级会话结束"
+                                        "WLAN P2P 升级会话失败"
                                     );
                                 } else {
                                     tracing::warn!(
                                         service = %worker_service,
                                         logi_conn_id,
+                                        code,
+                                        elapsed_ms,
                                         error = %format!("{error:#}"),
                                         "WLAN P2P 升级会话失败"
                                     );
@@ -498,6 +548,140 @@ impl EngineInner {
                             logi_conn_id,
                             %error,
                             "启动 WLAN P2P 升级工作线程失败"
+                        );
+                    }
+                }
+                for server_upgrade in router.take_p2p_server_upgrades() {
+                    let inner = self.clone();
+                    let sessions = sessions.clone();
+                    let worker_stop = stop.clone();
+                    let peer = peer.clone();
+                    let account = wlan.auth.identity.uid.clone();
+                    let local_device_type = wlan.auth.identity.device_type;
+                    let short_id = local_info.device_id_short.clone();
+                    let local_name = local_info.device_name.clone();
+                    let credential = local_info
+                        .trusted_group
+                        .as_ref()
+                        .map(prost::Message::encode_to_vec)
+                        .unwrap_or_default();
+                    let service_name = server_upgrade.service_name.clone();
+                    let worker_service = service_name.clone();
+                    let wire_service = server_upgrade.wire_service.clone();
+                    let logi_conn_id = server_upgrade.logi_conn_id;
+                    let local_addr = server_upgrade.local_addr;
+                    if let Err(error) = self.spawn_worker(
+                        generation,
+                        "interconnect-wlan-p2p-server-upgrade",
+                        move || {
+                            let started = Instant::now();
+                            tracing::info!(
+                                service = %worker_service,
+                                wire_service = %wire_service,
+                                logi_conn_id,
+                                %local_addr,
+                                "启动 WLAN P2P 本地 Autonomous GO 服务端工作线程"
+                            );
+                            let _direct_session = match sessions.register_direct_session(&peer) {
+                                Ok(guard) => guard,
+                                Err(error) => {
+                                    tracing::warn!(
+                                        service = %worker_service,
+                                        wire_service = %wire_service,
+                                        logi_conn_id,
+                                        %error,
+                                        "WLAN P2P 本地 Autonomous GO 服务端会话注册失败"
+                                    );
+                                    return;
+                                }
+                            };
+                            let services = Arc::new(EngineP2pServices {
+                                registry: inner.registry.clone(),
+                                sessions: sessions.clone(),
+                                stop: worker_stop.clone(),
+                                account: account.clone(),
+                            });
+                            let inline = InlineBusinessRegistry::for_generation(
+                                inner.registry.clone(),
+                                worker_stop.clone(),
+                                sessions.clone(),
+                            );
+                            let client = P2pClient::new(
+                                inner.p2p.clone(),
+                                worker_stop.clone(),
+                                services,
+                                inline,
+                            );
+                            let outcome = run_wlan_server_upgrade(WlanP2pServerUpgradeRun {
+                                client,
+                                listener: server_upgrade.listener,
+                                go_guard: server_upgrade.go_guard,
+                                local_id: server_upgrade.local_id,
+                                peer_id: server_upgrade.peer_id,
+                                id: server_upgrade.logi_conn_id,
+                                short_id,
+                                name: local_name,
+                                local_device_type,
+                                uid: account,
+                                credential,
+                                keys: server_upgrade.keys,
+                                peer,
+                                request: server_upgrade.request,
+                            });
+                            if let Err(error) = outcome {
+                                let elapsed_ms =
+                                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                                let (code, status) =
+                                    crate::errors::SdkError::session_diagnostics(&error);
+                                if worker_stop.is_stopped() {
+                                    if let Some(status) = status {
+                                        tracing::debug!(
+                                            service = %worker_service,
+                                            logi_conn_id,
+                                            code,
+                                            status,
+                                            elapsed_ms,
+                                            error = %format!("{error:#}"),
+                                            "WLAN P2P 本地 Autonomous GO 服务端会话结束"
+                                        );
+                                    } else {
+                                        tracing::debug!(
+                                            service = %worker_service,
+                                            logi_conn_id,
+                                            code,
+                                            elapsed_ms,
+                                            error = %format!("{error:#}"),
+                                            "WLAN P2P 本地 Autonomous GO 服务端会话结束"
+                                        );
+                                    }
+                                } else if let Some(status) = status {
+                                    tracing::warn!(
+                                        service = %worker_service,
+                                        logi_conn_id,
+                                        code,
+                                        status,
+                                        elapsed_ms,
+                                        error = %format!("{error:#}"),
+                                        "WLAN P2P 本地 Autonomous GO 服务端会话失败"
+                                    );
+                                } else {
+                                    tracing::warn!(
+                                        service = %worker_service,
+                                        logi_conn_id,
+                                        code,
+                                        elapsed_ms,
+                                        error = %format!("{error:#}"),
+                                        "WLAN P2P 本地 Autonomous GO 服务端会话失败"
+                                    );
+                                }
+                            }
+                        },
+                    ) {
+                        tracing::warn!(
+                            service = %service_name,
+                            logi_conn_id,
+                            %error,
+                            "启动 WLAN P2P 本地 Autonomous GO 服务端工作线程失败"
                         );
                     }
                 }
@@ -514,11 +698,53 @@ impl EngineInner {
                     let failure_alive = negotiated.alive.clone();
                     let failure_lease = negotiated.sender.as_ref().map(|sender| sender.sender().lease_id());
                     let worker_lease = failure_lease.clone();
+                    match negotiated.job.into_transport() {
+                        crate::session::wlan_rpc::RpcTransportJob::Proxy(endpoint) => {
+                            let route = negotiated.sender.unwrap_or_else(|| {
+                                sessions
+                                    .routes
+                                    .register(&peer.short_id.to_string(), &negotiated.service_name)
+                            });
+                            if let Err(error) = self.attach_authenticated_proxy_rpc_connection(
+                                endpoint,
+                                peer.clone(),
+                                &negotiated.service_name,
+                                direction,
+                                MediumKind::Wlan,
+                                AuthenticatedTrust::SameAccount,
+                                route,
+                                Some(negotiated.alive.clone()),
+                            ) {
+                                failure_alive.store(false, std::sync::atomic::Ordering::Release);
+                                if let Some(lease_id) = failure_lease
+                                    .filter(|_| direction == ChannelDirection::Outbound && !stop.is_stopped())
+                                {
+                                    lease_id.failed(None, error.to_string());
+                                    self.events.publish(EngineEvent::LogicalChannelFailed {
+                                        peer: failed_peer,
+                                        service_name: failed_service,
+                                        trust_level,
+                                        status: None,
+                                        detail: error.to_string(),
+                                        lease_id,
+                                    });
+                                } else if !stop.is_stopped() {
+                                    tracing::warn!(
+                                        service = %negotiated.service_name,
+                                        ?direction,
+                                        %error,
+                                        "WLAN RPC 代理通道挂载失败"
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        crate::session::wlan_rpc::RpcTransportJob::Socket(socket_job) => {
                     if let Err(error) = self.spawn_worker(generation, "interconnect-rpc-negotiate", move || {
                         let alive = negotiated.alive.clone();
                         let mut pending = negotiated.sender;
                         let result = (|| -> Result<()> {
-                            let (connection, fallback_key) = negotiated.job.complete_with_fallback(&job_stop)?;
+                            let (connection, fallback_key) = socket_job.complete_with_fallback(&job_stop)?;
                             job_stop.check()?;
                             let route = pending.take().unwrap_or_else(|| {
                                 let id = peer.short_id.to_string();
@@ -564,6 +790,8 @@ impl EngineInner {
                         if let Some(lease_id) = failure_lease.filter(|_| direction == ChannelDirection::Outbound && !stop.is_stopped()) {
                             lease_id.failed(None, error.to_string());
                             self.events.publish(EngineEvent::LogicalChannelFailed { peer: failed_peer, service_name: failed_service, trust_level, status: None, detail: error.to_string(), lease_id });
+                        }
+                    }
                         }
                     }
                 }
@@ -686,5 +914,177 @@ impl P2pServices for EngineP2pServices {
         _endpoint: SocketAddr,
     ) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        domain::service::BusinessServiceInfo,
+        identity::{
+            account::ServiceToken,
+            bootstrap::BootstrapPaths,
+            cert_enrol::{local_test_identity::TestAuthority, DeviceIdentity},
+            profile::{account_hash_for_uid, HardwareDescriptor},
+        },
+        sdk::{
+            config::EngineConfig,
+            host_adapter::{
+                AccountIdentity, HostAdapter, LocalCapabilities, LocalDeviceDescriptor,
+                LocalInterfaceInfo, LocalNetworkIdentity,
+            },
+            identity_provider::IdentityProvider,
+            DriverSet, InterconnectEngine,
+        },
+    };
+
+    struct MutableNetworkHost {
+        snapshot: Mutex<HostSnapshot>,
+        network: Mutex<(String, String, String, String)>,
+    }
+
+    impl HostAdapter for MutableNetworkHost {
+        fn snapshot(&self) -> HostSnapshot {
+            self.snapshot.lock().unwrap().clone()
+        }
+
+        fn hardware_descriptor(&self) -> HardwareDescriptor {
+            ["fixture", "fixture", "fixture", "fixture"]
+                .map(String::from)
+                .into()
+        }
+
+        fn local_interfaces(&self) -> Vec<LocalInterfaceInfo> {
+            Vec::new()
+        }
+
+        fn local_network_identity(&self) -> LocalNetworkIdentity {
+            let (bluetooth_mac, wifi_mac, ip, ssid) = self.network.lock().unwrap().clone();
+            LocalNetworkIdentity {
+                bluetooth_mac,
+                wifi_mac,
+                ip,
+                ssid,
+            }
+        }
+    }
+
+    struct FixtureIdentityProvider(DeviceIdentity);
+
+    impl IdentityProvider for FixtureIdentityProvider {
+        fn enrolled_identity(&self, account: &AccountIdentity) -> Result<DeviceIdentity> {
+            ensure!(account.user_id == self.0.uid, "测试账号不匹配");
+            Ok(self.0.clone())
+        }
+
+        fn enrollment_credential(&self, _: &AccountIdentity) -> Result<ServiceToken> {
+            anyhow::bail!("本地证书测试不访问云服务")
+        }
+    }
+
+    #[test]
+    fn refresh_periodic_publishes_updated_network_and_service_fields_when_name_is_unchanged() {
+        let authority = TestAuthority::new();
+        let (profile, identity) = authority.identity("10001");
+        let root = std::env::temp_dir().join(format!(
+            "sdk-wlan-periodic-refresh-{}",
+            uuid::Uuid::new_v4()
+        ));
+        profile
+            .save(&BootstrapPaths::for_data_dir(&root).profile)
+            .unwrap();
+
+        let initial_snapshot = HostSnapshot {
+            revision: 1,
+            identity_revision: 1,
+            local_device: LocalDeviceDescriptor {
+                device_id: profile.did().into(),
+                device_name: "测试主机".into(),
+                device_type: identity.device_type,
+                local_ble_short_id: ShortDeviceId::from_hex(&profile.device_id_short_hex()).unwrap(),
+                model_name: "测试机型".into(),
+                capabilities: LocalCapabilities {
+                    business_services: Vec::new(),
+                    mdns_extensions: Vec::new(),
+                },
+            },
+            account: Some(AccountIdentity {
+                user_id: identity.uid.clone(),
+                account_hash: account_hash_for_uid(&identity.uid),
+            }),
+        };
+
+        let host = Arc::new(MutableNetworkHost {
+            snapshot: Mutex::new(initial_snapshot.clone()),
+            network: Mutex::new((String::new(), String::new(), String::new(), String::new())),
+        });
+        let mut config = EngineConfig::new(root.clone());
+        config.network.discovery_enabled = false;
+        config.network.bind_port = 0;
+
+        let engine = InterconnectEngine::new(
+            config,
+            host.clone(),
+            Arc::new(FixtureIdentityProvider(identity)),
+            DriverSet::default(),
+        )
+        .unwrap();
+        let stop = StopToken::default();
+        let auth = AuthenticatedGeneration::prepare(&engine.inner, &initial_snapshot, &stop)
+            .unwrap()
+            .expect("认证代次应成功准备");
+        let (wlan, _listener) =
+            WlanGeneration::prepare(&engine.inner, &initial_snapshot, &stop, Some(auth))
+                .unwrap()
+                .expect("WLAN 代次应成功准备");
+
+        {
+            let published = wlan.auth.published.lock().unwrap();
+            assert!(published.1.ip.is_empty());
+            assert!(published.1.ssid.is_empty());
+            assert!(published.1.wifi_mac.is_empty());
+            assert!(published.1.br_mac.is_empty());
+            assert!(published.1.business_services.is_empty());
+        }
+
+        // 模拟代次启动后网卡属性与业务服务列表更新，同时设备名称保持不变。
+        *host.network.lock().unwrap() = (
+            "02:00:00:00:00:01".into(),
+            "02:00:00:00:00:02".into(),
+            "192.0.2.10".into(),
+            "FixtureSSID".into(),
+        );
+        let mut updated_snapshot = initial_snapshot.clone();
+        updated_snapshot.revision = 2;
+        updated_snapshot
+            .local_device
+            .capabilities
+            .business_services
+            .push(BusinessServiceInfo {
+                service_name: "fixture.pkg:cast".into(),
+                package_name: "fixture.pkg".into(),
+                service_data: Vec::new(),
+                flag: 1,
+                customized_app_name: String::new(),
+            });
+        *host.snapshot.lock().unwrap() = updated_snapshot.clone();
+        *engine.inner.host_snapshot.lock().unwrap() = updated_snapshot;
+
+        wlan.refresh_periodic(&engine.inner, &stop).unwrap();
+
+        let published = wlan.auth.published.lock().unwrap();
+        assert_eq!(published.1.device_name, "测试主机");
+        assert_eq!(published.1.br_mac, "02:00:00:00:00:01");
+        assert_eq!(published.1.wifi_mac, "02:00:00:00:00:02");
+        assert_eq!(published.1.ip, "192.0.2.10");
+        assert_eq!(published.1.ssid, "FixtureSSID");
+        assert_eq!(published.1.business_services.len(), 1);
+        assert_eq!(
+            published.1.business_services[0].service_name,
+            "fixture.pkg:cast"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

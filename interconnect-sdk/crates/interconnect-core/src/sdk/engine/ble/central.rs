@@ -16,6 +16,7 @@ impl EngineInner {
         endpoint: BleEndpoint, expected: Option<ShortDeviceId>,
         task: &crate::sdk::ConnectionTask,
     ) -> Result<()> {
+        let started = std::time::Instant::now();
         stop.check()?;
         let snapshot = lock_required(&self.host_snapshot, "宿主身份快照")?.clone();
         ensure!(snapshot.account.as_ref().is_some_and(|account| account.user_id == authenticated.identity.uid), "BLE 本机认证账号已失效");
@@ -66,10 +67,18 @@ impl EngineInner {
         self.events.message_center_closed(generation, &peer, MediumKind::Ble);
         self.events.publish(EngineEvent::PeerDisconnected { peer });
         if let Err(ref error) = result {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let (code, status) = crate::errors::SdkError::session_diagnostics(error);
             if stop.is_stopped() || manager.is_interactive_pending() {
-                tracing::debug!(error = %format!("{error:#}"), "BLE 中心 MessageCenter 会话已让路关闭");
+                if let Some(status) = status {
+                    tracing::debug!(code, status, elapsed_ms, error = %format!("{error:#}"), "BLE 中心 MessageCenter 会话已让路关闭");
+                } else {
+                    tracing::debug!(code, elapsed_ms, error = %format!("{error:#}"), "BLE 中心 MessageCenter 会话已让路关闭");
+                }
+            } else if let Some(status) = status {
+                tracing::info!(code, status, elapsed_ms, error = %format!("{error:#}"), "BLE 中心 MessageCenter 会话结束");
             } else {
-                tracing::info!(error = %format!("{error:#}"), "BLE 中心 MessageCenter 会话结束");
+                tracing::info!(code, elapsed_ms, error = %format!("{error:#}"), "BLE 中心 MessageCenter 会话结束");
             }
         }
         result

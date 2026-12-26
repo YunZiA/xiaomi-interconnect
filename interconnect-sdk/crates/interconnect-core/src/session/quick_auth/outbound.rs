@@ -3,12 +3,16 @@
 use super::{expected_peer_context, validate_peer_credential, IdentityStores};
 use crate::{
     auth::d2d_store::StoredD2dKey,
+    domain::failure::{HandshakeError, HandshakeErrorKind, HandshakeRejectStage},
     identity::{cert_enrol::DeviceIdentity, x509::VerifiedXiaomiPeer},
     netbus::peer::ShortDeviceId,
     session::{
         client_auth::ClientAuthSession,
         constants::{LOGICAL_SYNC_TIMEOUT_MS, MESSAGE_CENTER_SYNC_SERVICE, SAME_ACCOUNT_TRUST_LEVEL},
-        shared_routes::{encode_client_subroute_open, is_accepted_subroute_trust_level},
+        route_validation::{
+            is_accepted_message_center_timeout, is_accepted_message_center_trust_level,
+        },
+        shared_routes::encode_client_subroute_open,
     },
     wire::{
         logical_channel::decode_protocol_logical_frame,
@@ -73,16 +77,22 @@ impl OutboundQuick {
         ensure!(inner.upgrade.is_none(), "MessageCenter 快速连接不能隐式升级介质");
         match inner.frame {
             Some(Frame::SyncInfo(sync)) if self.peer_id.is_none() => {
-                ensure!(
-                    sync.uid_feature.as_ref().is_some_and(|uid| uid.matches_account_uid(account_uid)),
-                    "快速连接 SyncInfo 账号不匹配 (sync_svc={})",
-                    sync.service_name
-                );
-                ensure!(
-                    sync.service_name.is_empty() || sync.service_name == MESSAGE_CENTER_SYNC_SERVICE,
-                    "快速连接 SyncInfo 服务不匹配 (sync_svc={})",
-                    sync.service_name
-                );
+                if !sync.uid_feature.as_ref().is_some_and(|uid| uid.matches_account_uid(account_uid)) {
+                    return Err(HandshakeError::local_gate(
+                        HandshakeErrorKind::AuthenticationFailed,
+                        HandshakeRejectStage::AccountMismatch,
+                        format!("快速连接 SyncInfo 账号不匹配 (sync_svc={})", sync.service_name),
+                    )
+                    .into());
+                }
+                if !(sync.service_name.is_empty() || sync.service_name == MESSAGE_CENTER_SYNC_SERVICE) {
+                    return Err(HandshakeError::local_gate(
+                        HandshakeErrorKind::NotSupported,
+                        HandshakeRejectStage::ServiceNotAdmitted,
+                        format!("快速连接 SyncInfo 服务不匹配 (sync_svc={})", sync.service_name),
+                    )
+                    .into());
+                }
                 if sync.device_key == 0 && sync.encrypted_cred.is_empty() {
                     let embedded_auth = match decode_sync_info_embedded_frame(&sync)? {
                         Some(embedded) => match embedded.frame {
@@ -96,25 +106,36 @@ impl OutboundQuick {
                         embedded_auth,
                     });
                 }
-                ensure!(
-                    sync.device_key != 0,
-                    "快速连接应答缺少密钥索引 (device_key={}, cred_len={})",
-                    sync.device_key,
-                    sync.encrypted_cred.len()
-                );
-                ensure!(
-                    (sync.trust_level == 0
-                        || is_accepted_subroute_trust_level(sync.trust_level, SAME_ACCOUNT_TRUST_LEVEL))
-                        && (sync.timeout == 0
-                            || matches!(sync.timeout, LOGICAL_SYNC_TIMEOUT_MS | 15_000 | 20_000))
-                        && sync.field8_unknown.is_empty(),
-                    "快速连接 SyncInfo 参数不匹配 (sync_svc={}, sync_trust={}, sync_timeout={}, device_key={}, f8_len={})",
-                    sync.service_name,
-                    sync.trust_level,
-                    sync.timeout,
-                    sync.device_key,
-                    sync.field8_unknown.len()
-                );
+                if sync.device_key == 0 {
+                    return Err(HandshakeError::local_gate(
+                        HandshakeErrorKind::AuthenticationFailed,
+                        HandshakeRejectStage::InvalidQuickCredential,
+                        format!(
+                            "快速连接应答缺少密钥索引 (device_key={}, cred_len={})",
+                            sync.device_key,
+                            sync.encrypted_cred.len()
+                        ),
+                    )
+                    .into());
+                }
+                if !(is_accepted_message_center_trust_level(sync.trust_level, true)
+                    && is_accepted_message_center_timeout(sync.timeout)
+                    && sync.field8_unknown.is_empty())
+                {
+                    return Err(HandshakeError::local_gate(
+                        HandshakeErrorKind::InvalidArgument,
+                        HandshakeRejectStage::SyncInfoMismatch,
+                        format!(
+                            "快速连接 SyncInfo 参数不匹配 (sync_svc={}, sync_trust={}, sync_timeout={}, device_key={}, f8_len={})",
+                            sync.service_name,
+                            sync.trust_level,
+                            sync.timeout,
+                            sync.device_key,
+                            sync.field8_unknown.len()
+                        ),
+                    )
+                    .into());
+                }
                 // 真正的信任证据是保存的证书对应的 D2D AEAD（以及后续加密 Response），而非小型原生选择器；
                 // HyperOS 部分快连回包会省略 encrypted_cred，仅在后续 Frame::Response 开启 D2D 加密。
                 if !sync.encrypted_cred.is_empty() {
@@ -125,7 +146,22 @@ impl OutboundQuick {
                 Ok(QuickProgress::AwaitingResponse)
             }
             Some(Frame::Response(response)) if self.peer_id == Some(peer_id) => {
-                ensure!(logical.encrypt && response.status == 0, "快速连接逻辑请求被拒绝");
+                if response.status != 0 {
+                    return Err(HandshakeError::wire_reject(
+                        HandshakeErrorKind::AuthenticationFailed,
+                        response.status,
+                        format!("快速连接逻辑请求被拒绝 (status={})", response.status),
+                    )
+                    .into());
+                }
+                if !logical.encrypt {
+                    return Err(HandshakeError::local_gate(
+                        HandshakeErrorKind::AuthenticationFailed,
+                        HandshakeRejectStage::InvalidQuickCredential,
+                        "快速连接逻辑应答未加密",
+                    )
+                    .into());
+                }
                 Ok(QuickProgress::Connected(peer_id))
             }
             _ => bail!("快速连接应答阶段不匹配"),
@@ -133,17 +169,7 @@ impl OutboundQuick {
     }
 }
 
-/// 对端已通过证书验证，但身份与调用方预期的短 ID 或历史 DID 不一致；无需回退重做证书认证。
-#[derive(Debug)]
-pub(in crate::session) struct PeerIdentityMismatchError(&'static str);
-
-impl std::fmt::Display for PeerIdentityMismatchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
-    }
-}
-
-impl std::error::Error for PeerIdentityMismatchError {}
+pub(in crate::session) use crate::domain::failure::PeerIdentityMismatchError;
 
 /// 无论快连还是证书回退，身份必须绑定到证书主体中的短 ID 与已知完整 DID。
 pub(in crate::session) fn validate_expected_peer(peer: &VerifiedXiaomiPeer, expected: Option<ShortDeviceId>, expected_did: Option<&str>) -> Result<()> {

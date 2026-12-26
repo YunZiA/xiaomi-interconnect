@@ -11,13 +11,18 @@ use tokio::task::JoinHandle;
 static SHARED_TOKIO_RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
 /// 获取进程级共享多线程 Tokio 运行时（延迟初始化，进程生命周期内常驻复用）。
+///
+/// 收敛核心异步 worker、突发阻塞线程池上限、空闲回收时间与线程栈大小，
+/// 避免界面打开瞬间并发快照读取分裂出大量长期驻留线程并放大分配器碎片。
 pub fn shared_runtime() -> &'static Runtime {
     SHARED_TOKIO_RUNTIME.get_or_init(|| {
         let workers = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 4))
+            .map(|n| n.get().clamp(1, 2))
             .unwrap_or(2);
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers)
+            .max_blocking_threads(6)
+            .thread_keep_alive(std::time::Duration::from_secs(3))
             .thread_name("xiaomi-async")
             .enable_all()
             .build()
@@ -167,5 +172,21 @@ mod tests {
             assert_eq!(result.unwrap(), "flushed");
             task.await.unwrap();
         });
+    }
+
+    #[test]
+    fn bounded_blocking_pool_completes_concurrent_bursts() {
+        let sum = block_on(async {
+            let mut handles = Vec::with_capacity(16);
+            for i in 0..16usize {
+                handles.push(shared_runtime().spawn_blocking(move || i + 1));
+            }
+            let mut total = 0usize;
+            for handle in handles {
+                total += handle.await.unwrap();
+            }
+            total
+        });
+        assert_eq!(sum, (1..=16).sum::<usize>());
     }
 }

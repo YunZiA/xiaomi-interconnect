@@ -47,6 +47,27 @@ pub struct P2pCapabilities {
     /// 可作为客户端关联对端的无线热点；不保证具体组的准入成功。
     pub join_legacy_ap: bool,
     pub discover_group: bool,
+    /// 平台是否支持在独立虚拟网卡上建立不切主网的 Autonomous Group Owner（如 Windows Wi-Fi Direct Virtual Adapter）。
+    pub host_autonomous_go: bool,
+}
+
+/// 本地建立 Autonomous GO 组时的可选偏好参数；留空时由平台驱动自动生成合法凭据。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct P2pHostConfig {
+    pub preferred_ssid: String,
+    pub preferred_passphrase: String,
+    pub preferred_frequency_mhz: u32,
+}
+
+/// 成功建立本地 Autonomous GO 组后返回的虚拟接口地址、凭据与生命周期守卫。
+pub struct P2pHostedGroup {
+    pub ssid: String,
+    pub passphrase: String,
+    pub local_addr: Ipv4Addr,
+    pub interface: NetworkInterfaceId,
+    pub channel_or_freq: u32,
+    pub mac_addr: String,
+    pub guard: Box<dyn P2pJoinGuard>,
 }
 
 /// 驱动观测到的无线网卡基础设施连接状态。
@@ -105,6 +126,24 @@ pub trait WifiP2pDriver: Send + Sync + 'static {
         anyhow::ensure!(active(), "Wi-Fi 入组许可已撤销");
         self.join_group(config, stop)
     }
+
+    /// 判断当前驱动执行 P2P 升级是否会打断本机主 Wi-Fi 连接。
+    /// 支持独立虚拟网卡 Autonomous GO 时不切主网（返回 `false`）；否则仅当无线网卡已证实断开时返回 `false`。
+    fn switches_primary_wifi(&self) -> bool {
+        !self.capabilities().host_autonomous_go
+            && self
+                .local_wifi_info()
+                .is_none_or(|info| info.state != WifiConnectionState::Disconnected)
+    }
+
+    /// 在本机独立虚拟网卡上建立 Autonomous GO 组；默认不支持，由具备虚拟网卡能力的平台驱动覆盖实现。
+    fn host_group(
+        &self,
+        _config: &P2pHostConfig,
+        _stop: StopToken,
+    ) -> anyhow::Result<P2pHostedGroup> {
+        anyhow::bail!("当前平台 Wi-Fi Direct 驱动不支持本地 Autonomous GO 建组")
+    }
 }
 
 /// 无无线网卡或未装配驱动时使用，保持 WLAN 等其他介质仍可用。
@@ -134,9 +173,14 @@ mod tests {
     fn absent_driver_reports_no_capability_or_association() {
         let driver: &dyn WifiP2pDriver = &NoWifiP2pDriver;
         assert!(!driver.capabilities().join_legacy_ap);
+        assert!(!driver.capabilities().host_autonomous_go);
+        assert!(driver.switches_primary_wifi());
         assert!(driver.local_wifi_info().is_none());
         assert!(driver
             .join_group(&P2pJoinConfig::default(), StopToken::default())
+            .is_err());
+        assert!(driver
+            .host_group(&P2pHostConfig::default(), StopToken::default())
             .is_err());
     }
 }

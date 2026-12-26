@@ -85,14 +85,22 @@ pub fn encode_auth_reciprocal_sync_info(
         peer_service, LOGICAL_SYNC_TIMEOUT_MS, SAME_ACCOUNT_TRUST_LEVEL)
 }
 
-/// 已验证 SyncInfo 选中的直接业务根应原样回显登记的线路超时及信任值。
+/// 已验证 SyncInfo 选中的根线路应原样回显对端非零超时与信任值，零值回落规范默认值。
 pub(super) fn encode_auth_reciprocal_sync_info_with_profile(
     local_id: u8, peer_id: u8, logi_conn_id: u32, account_uid: &str, peer_service: &str,
     timeout: u32, trust_level: u32,
 ) -> anyhow::Result<Vec<u8>> {
     let inner = sync_info_inner_frame(LogiConnSyncInfoFrame {
-        timeout,
-        trust_level,
+        timeout: if timeout > 0 {
+            timeout
+        } else {
+            LOGICAL_SYNC_TIMEOUT_MS
+        },
+        trust_level: if trust_level != 0 {
+            trust_level
+        } else {
+            SAME_ACCOUNT_TRUST_LEVEL
+        },
         device_key: 0,
         service_name: peer_service.to_owned(),
         uid_feature: Some(UidFeatureInfo::for_account_uid(account_uid)?),

@@ -7,21 +7,26 @@ use super::{
     route_validation::validate_request,
     shared_routes::{master_message_center_request, send_subroute_accept_response_with_upgrade},
     wlan_auth::AuthenticatedWlan,
+    wlan_rpc::{InboundAuth, SubrouteAuthContext},
 };
 use crate::{
+    domain::{
+        channel::{AuthenticatedTrust, ChannelDirection, MediumKind},
+        failure::{HandshakeError, HandshakeErrorKind},
+    },
     driver_api::StopToken,
     message_center::{decode_compatible_topic_sync_records, TopicEnvelope, TopicRegistry, TopicRouteContext},
-    domain::channel::{AuthenticatedTrust, ChannelDirection, MediumKind},
     wire::{
         logical_channel::{
-            decode_connected_payload, decode_connected_payload_v2, decode_protocol_logical_frame,
-            decode_typed_module_payload, encode_connected_module_payload_v2,
-            encode_protocol_miconnect_frame, encode_typed_module_payload, PayloadModule,
+            decode_connected_payload, decode_connected_payload_v2, decode_typed_module_payload,
+            encode_connected_module_payload_v2, encode_protocol_miconnect_frame,
+            encode_typed_module_payload, PayloadModule,
         },
         netbus_frame::{
             decode_phys_reuse_payload, decode_phys_reuse_payload_v2,
             logi_conn_inner_frame::Frame, request_inner_frame, LogiConnFrame,
-            TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
+            LogiConnRequestFrame, TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
+            TRANS_DATA_TYPE_LOGICAL_PROTOCOL,
         },
         sync_frame::TrustedDeviceInfoFrame,
         trans_packet::encode_trans_packet,
@@ -38,6 +43,8 @@ enum Phase {
     New,
     RequestSent,
     Connected,
+    /// 入站快连 `00150323` 根线路在对端确认前收到 `AuthHandshake`，正在执行换钥回退认证。
+    Reauthenticating,
     Closed,
 }
 
@@ -46,11 +53,26 @@ pub(super) struct WlanTopicSession {
     direction: ChannelDirection,
     phase: Phase,
     networking: Networking,
+    quick_fallback_request: Option<LogiConnRequestFrame>,
+    inbound_auth: Option<InboundAuth>,
+    peer_confirmed: bool,
 }
 
 impl WlanTopicSession {
     pub(super) fn new(auth: &AuthenticatedWlan) -> Self {
-        Self { root_ids: auth.route_ids(), direction: auth.direction(), phase: if auth.root_connected() { Phase::Connected } else { Phase::New }, networking: Networking::default() }
+        Self {
+            root_ids: auth.route_ids(),
+            direction: auth.direction(),
+            phase: if auth.root_connected() {
+                Phase::Connected
+            } else {
+                Phase::New
+            },
+            networking: Networking::default(),
+            quick_fallback_request: auth.accepted_mc_quick_request().cloned(),
+            inbound_auth: None,
+            peer_confirmed: false,
+        }
     }
 
     pub(super) fn ready(&self) -> bool {
@@ -91,11 +113,23 @@ impl WlanTopicSession {
         Ok(())
     }
 
-    pub(super) fn handle_logical(&mut self, auth: &mut AuthenticatedWlan, logical: &LogiConnFrame) -> Result<()> {
+    pub(super) fn handle_logical(
+        &mut self,
+        auth: &mut AuthenticatedWlan,
+        logical: &LogiConnFrame,
+        auth_ctx: Option<&SubrouteAuthContext>,
+        stop: &StopToken,
+    ) -> Result<()> {
         let (local_id, peer_id, connection_id) = self.root_ids;
-        ensure!(logical.logi_conn_id == connection_id && logical.local_id == u32::from(peer_id)
-            && logical.remote_id == u32::from(local_id), "MessageCenter 主线路 ID 不匹配");
-        let inner = decode_protocol_logical_frame(logical, Some(auth.keys()))?;
+        let remote_id_ok = logical.remote_id == u32::from(local_id)
+            || (!self.peer_confirmed && logical.remote_id == 0);
+        ensure!(
+            logical.logi_conn_id == connection_id
+                && logical.local_id == u32::from(peer_id)
+                && remote_id_ok,
+            "MessageCenter 主线路 ID 不匹配"
+        );
+        let inner = auth.decode_logical_frame(logical)?;
         ensure!(inner.upgrade.is_none(), "MessageCenter 主线路不接受隐式介质切换");
         match (self.phase, self.direction, inner.frame.context("MessageCenter 主线路缺少正文")?) {
             (Phase::New, ChannelDirection::Inbound, Frame::Request(request)) => {
@@ -107,17 +141,111 @@ impl WlanTopicSession {
                 send_subroute_accept_response_with_upgrade(auth.transport(), local_id, peer_id, connection_id, &keys, None)?;
                 self.phase = Phase::Connected;
             }
+            (Phase::Connected, ChannelDirection::Inbound, Frame::AuthHandshake(first))
+                if !self.peer_confirmed && self.quick_fallback_request.is_some() =>
+            {
+                let ctx = auth_ctx.context("MessageCenter 入站快连回退缺少认证上下文")?;
+                let mut state = InboundAuth::new(ctx, auth.peer())?;
+                let mut next_keys = auth.keys().clone();
+                state.advance(
+                    auth,
+                    local_id,
+                    peer_id,
+                    connection_id,
+                    MESSAGE_CENTER_SYNC_SERVICE,
+                    &mut next_keys,
+                    first,
+                )?;
+                auth.replace_root_keys(next_keys, state.local_index(), state.peer_index());
+                self.inbound_auth = Some(state);
+                // 清除首轮轮询在读到 AuthHandshake 前提前发出的 SyncDeviceInfo，换钥完成后重新发送。
+                self.networking = Networking::default();
+                self.phase = Phase::Reauthenticating;
+            }
+            (Phase::Reauthenticating, ChannelDirection::Inbound, Frame::AuthHandshake(next)) => {
+                let state = self
+                    .inbound_auth
+                    .as_mut()
+                    .context("MessageCenter 入站回退认证状态丢失")?;
+                let mut next_keys = auth.keys().clone();
+                state.advance(
+                    auth,
+                    local_id,
+                    peer_id,
+                    connection_id,
+                    MESSAGE_CENTER_SYNC_SERVICE,
+                    &mut next_keys,
+                    next,
+                )?;
+                auth.replace_root_keys(next_keys, state.local_index(), state.peer_index());
+            }
+            (Phase::Reauthenticating, ChannelDirection::Inbound, Frame::Request(request)) => {
+                ensure!(logical.encrypt, "拒绝未加密的 MessageCenter 回退请求");
+                validate_request(&request, false, |name| name == MESSAGE_CENTER_SYNC_SERVICE)
+                    .map_err(|_| anyhow::anyhow!("MessageCenter 回退请求参数不匹配"))?;
+                let ctx = auth_ctx.context("MessageCenter 入站快连回退缺少认证上下文")?;
+                let state = self
+                    .inbound_auth
+                    .take()
+                    .context("MessageCenter 入站回退认证状态丢失")?;
+                state.finish(auth.peer(), &request, ctx, stop)?;
+                let keys = auth.keys().clone();
+                send_subroute_accept_response_with_upgrade(
+                    auth.transport(),
+                    local_id,
+                    peer_id,
+                    connection_id,
+                    &keys,
+                    None,
+                )?;
+                self.quick_fallback_request = None;
+                self.peer_confirmed = true;
+                self.networking = Networking::default();
+                self.phase = Phase::Connected;
+            }
+            (Phase::Reauthenticating, ChannelDirection::Inbound, Frame::ResponseAck(ack)) => {
+                ensure!(
+                    logical.encrypt && ack.status == 0,
+                    "MessageCenter 回退确认无效"
+                );
+                let ctx = auth_ctx.context("MessageCenter 入站快连回退缺少认证上下文")?;
+                let original = self
+                    .quick_fallback_request
+                    .take()
+                    .context("MessageCenter 入站回退缺少原始请求")?;
+                let state = self
+                    .inbound_auth
+                    .take()
+                    .context("MessageCenter 入站回退认证状态丢失")?;
+                state.finish(auth.peer(), &original, ctx, stop)?;
+                self.peer_confirmed = true;
+                self.networking = Networking::default();
+                self.phase = Phase::Connected;
+            }
             (Phase::Connected, _, Frame::ResponseAck(ack))
-                if logical.encrypt && ack.status == 0 => {}
+                if logical.encrypt && ack.status == 0 =>
+            {
+                self.peer_confirmed = true;
+                self.quick_fallback_request = None;
+            }
             (Phase::RequestSent, ChannelDirection::Outbound, Frame::Response(response)) => {
                 ensure!(logical.encrypt, "MessageCenter 主线路应答未加密");
                 if response.status != 0 {
                     self.phase = Phase::Closed;
-                    bail!("对端拒绝 MessageCenter 主线路");
+                    return Err(HandshakeError::wire_reject(
+                        HandshakeErrorKind::AuthenticationFailed,
+                        response.status,
+                        format!("对端拒绝 MessageCenter 主线路 (status={})", response.status),
+                    )
+                    .into());
                 }
+                self.peer_confirmed = true;
                 self.phase = Phase::Connected;
             }
-            (_, _, Frame::Disconnect(_)) => self.phase = Phase::Closed,
+            (_, _, Frame::Disconnect(_)) => {
+                self.inbound_auth = None;
+                self.phase = Phase::Closed;
+            }
             _ => bail!(
                 "MessageCenter 主线路协商阶段不匹配 (phase={:?}, direction={:?}, frame_type={})",
                 self.phase,
@@ -131,21 +259,26 @@ impl WlanTopicSession {
     /// 返回是否属于主线路；非主线路仍由物理轮询者交给 RPC 协商器。
     pub(super) fn handle_payload(&mut self, auth: &mut AuthenticatedWlan, local_info: &TrustedDeviceInfoFrame,
         topics: &TopicRegistry, data_type: u8, payload: &[u8], stop: &StopToken) -> Result<bool> {
-        let destination = if data_type == TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2 {
-            decode_phys_reuse_payload_v2(payload)?.0
+        let (destination, encrypted) = if data_type == TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2 {
+            let (dest, enc, _) = decode_phys_reuse_payload_v2(payload)?;
+            (dest, enc)
         } else {
-            decode_phys_reuse_payload(payload)?.0
+            (decode_phys_reuse_payload(payload)?.0, true)
         };
         if destination != self.root_ids.0 { return Ok(false); }
         ensure!(self.connected(), "MessageCenter 主线路尚未开通");
-        let (_, clear) = if data_type == TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2 {
-            // 统一复用 logical_channel 的 payload-v2 解包契约：已通过同账号认证的 WLAN 逻辑根线路上，
-            // HyperOS 对 Networking 与 MessageCenter 既可能发送 marker=1（D2D 密文），也可能发送 marker=0（明文规范模块帧）。
-            decode_connected_payload_v2(payload, auth.keys())?
-        } else {
-            decode_connected_payload(payload, auth.keys())?
-        };
+        let (_, clear) = auth.promote_with(encrypted, |keys| {
+            if data_type == TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2 {
+                // 统一复用 logical_channel 的 payload-v2 解包契约：已通过同账号认证的 WLAN 逻辑根线路上，
+                // HyperOS 对 Networking 与 MessageCenter 既可能发送 marker=1（D2D 密文），也可能发送 marker=0（明文规范模块帧）。
+                decode_connected_payload_v2(payload, keys)
+            } else {
+                decode_connected_payload(payload, keys)
+            }
+        })?;
         let (module, body) = decode_typed_module_payload(&clear)?;
+        self.peer_confirmed = true;
+        self.quick_fallback_request = None;
         if module == PayloadModule::Networking {
             self.networking.handle(auth, local_info, body)?;
             return Ok(true);
@@ -270,13 +403,13 @@ mod tests {
             let mut topic = WlanTopicSession::new(&auth);
             let mut server_queue = VecDeque::new();
             let req = recv_logical_frame(&mut auth, &mut server_queue);
-            topic.handle_logical(&mut auth, &req).unwrap();
+            topic.handle_logical(&mut auth, &req, None, &stop).unwrap();
             let valid_ack = recv_logical_frame(&mut auth, &mut server_queue);
-            topic.handle_logical(&mut auth, &valid_ack).unwrap();
+            topic.handle_logical(&mut auth, &valid_ack, None, &stop).unwrap();
             let plain_ack = recv_logical_frame(&mut auth, &mut server_queue);
-            assert!(topic.handle_logical(&mut auth, &plain_ack).is_err());
+            assert!(topic.handle_logical(&mut auth, &plain_ack, None, &stop).is_err());
             let bad_status_ack = recv_logical_frame(&mut auth, &mut server_queue);
-            assert!(topic.handle_logical(&mut auth, &bad_status_ack).is_err());
+            assert!(topic.handle_logical(&mut auth, &bad_status_ack, None, &stop).is_err());
         });
 
         let stop = StopToken::default();
@@ -409,7 +542,7 @@ mod tests {
             let mut topic = WlanTopicSession::new(&auth);
             let mut server_queue = VecDeque::new();
             let req = recv_logical_frame(&mut auth, &mut server_queue);
-            topic.handle_logical(&mut auth, &req).unwrap();
+            topic.handle_logical(&mut auth, &req, None, &stop).unwrap();
 
             // 尚未同步过设备信息前，优雅关闭通知必须是无副作用的空操作。
             topic.notify_shutdown_offline(&mut auth, &server_info).unwrap();
@@ -534,7 +667,7 @@ mod tests {
             let mut topic = WlanTopicSession::new(&auth);
             let mut server_queue = VecDeque::new();
             let req = recv_logical_frame(&mut auth, &mut server_queue);
-            topic.handle_logical(&mut auth, &req).unwrap();
+            topic.handle_logical(&mut auth, &req, None, &stop).unwrap();
 
             let topics = TopicRegistry::default();
             let static_handler = Arc::new(RecordingHandler::default());
@@ -721,6 +854,280 @@ mod tests {
         assert!(got_encrypted_reply, "应收到服务端加密的 notifi_trans 回包");
 
         server.join().unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn inbound_quick_message_center_recovers_via_auth_handshake_and_resends_networking_sync() {
+        use crate::{
+            auth::chain::SameAccountClientHandshake,
+            identity::x509::verify_xiaomi_leaf_at,
+            session::{
+                wlan_auth::connect_authenticated_for_peer,
+                wlan_rpc::SubrouteAuthContext,
+            },
+            wire::{
+                netbus_frame::{
+                    auth_handshake_inner_frame, AuthHandshakeFrame,
+                },
+                sync_frame::{parse_device_info_exchange, DeviceInfoExchange},
+            },
+        };
+
+        let authority = TestAuthority::new();
+        let (server_profile, server_identity) = authority.identity("fixture-account");
+        let (client_profile, client_identity) = authority.identity("fixture-account");
+        let root = std::env::temp_dir().join(format!("sdk-topic-quick-fb-{}", uuid::Uuid::new_v4()));
+        let server_paths = BootstrapPaths::for_data_dir(&root.join("server"));
+        let client_paths = BootstrapPaths::for_data_dir(&root.join("client"));
+
+        // 预置双方可信证书与旧 D2D 密钥，确保入站走快连路径。
+        let client_peer = verify_xiaomi_leaf_at(
+            &client_identity.leaf_certificate_der().unwrap(),
+            &client_identity.level2_certificate_der().unwrap(),
+            crate::util::clock::unix_seconds(),
+        )
+        .unwrap();
+        let server_peer = verify_xiaomi_leaf_at(
+            &server_identity.leaf_certificate_der().unwrap(),
+            &server_identity.level2_certificate_der().unwrap(),
+            crate::util::clock::unix_seconds(),
+        )
+        .unwrap();
+        let old_key = [0x55; 32];
+        {
+            let mut s_stores = IdentityStores::load_for_generation(
+                server_paths.clone(),
+                &server_identity,
+                StopToken::default(),
+            )
+            .unwrap();
+            s_stores
+                .record_device_auth(&server_identity, &client_peer, 11, 22, old_key)
+                .unwrap();
+            let mut c_stores = IdentityStores::load_for_generation(
+                client_paths.clone(),
+                &client_identity,
+                StopToken::default(),
+            )
+            .unwrap();
+            c_stores
+                .record_device_auth(&client_identity, &server_peer, 22, 11, old_key)
+                .unwrap();
+        }
+
+        let listener = XiaomiKcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let expected_server =
+            crate::netbus::peer::ShortDeviceId::from_cert_did(&server_identity.did).unwrap();
+        let server_info = TrustedDeviceInfoFrame {
+            device_name: "Demo-PC".to_owned(),
+            device_type: 4,
+            device_id: server_profile.device_id_short_hex(),
+            device_id_short: server_profile.device_id_short_hex(),
+            build_region: "cn".to_owned(),
+            adv_key: vec![0xAB; 32],
+            medium_types: 0,
+            ..Default::default()
+        };
+
+        let server_paths_bg = server_paths.clone();
+        let server_identity_bg = server_identity.clone();
+        let server = std::thread::spawn(move || {
+            let stop = StopToken::default();
+            let mut stores = IdentityStores::load_for_generation(
+                server_paths_bg.clone(),
+                &server_identity_bg,
+                stop.clone(),
+            )
+            .unwrap();
+            let socket = listener.accept(Duration::from_secs(5)).unwrap();
+            let mut auth = accept_authenticated(
+                socket,
+                &server_identity_bg,
+                &server_profile,
+                "测试服务端",
+                &mut stores,
+                &P2pPolicy::default(),
+                &stop,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            assert!(auth.reused_d2d() && auth.root_connected());
+            let mut topic = WlanTopicSession::new(&auth);
+            let ctx = SubrouteAuthContext {
+                identity: server_identity_bg,
+                paths: server_paths_bg,
+            };
+            // 首轮 prepare 提前发出第一次 SyncDeviceInfo，模拟对端尚未送达 AuthHandshake 时的时序。
+            topic.prepare(&mut auth, &server_info).unwrap();
+
+            let mut queue = VecDeque::new();
+            let auth1 = recv_logical_frame(&mut auth, &mut queue);
+            topic.handle_logical(&mut auth, &auth1, Some(&ctx), &stop).unwrap();
+            assert_eq!(topic.phase, Phase::Reauthenticating);
+            let auth2 = recv_logical_frame(&mut auth, &mut queue);
+            topic.handle_logical(&mut auth, &auth2, Some(&ctx), &stop).unwrap();
+            let resent_req = recv_logical_frame(&mut auth, &mut queue);
+            topic
+                .handle_logical(&mut auth, &resent_req, Some(&ctx), &stop)
+                .unwrap();
+            assert_eq!(topic.phase, Phase::Connected);
+            // 换钥完成后 prepare 必须重新发送 SyncDeviceInfo（因 Networking 已重置）。
+            topic.prepare(&mut auth, &server_info).unwrap();
+
+            // 已确认后再次发来 AuthHandshake 必须被拒绝。
+            assert!(topic.handle_logical(&mut auth, &auth1, Some(&ctx), &stop).is_err());
+            std::thread::sleep(Duration::from_millis(50));
+            auth.keys().clone()
+        });
+
+        let stop = StopToken::default();
+        let mut c_stores = IdentityStores::load_for_generation(
+            client_paths,
+            &client_identity,
+            stop.clone(),
+        )
+        .unwrap();
+        let mut client = connect_authenticated_for_peer(
+            endpoint,
+            &client_identity,
+            &client_profile,
+            "测试客户端",
+            &mut c_stores,
+            &P2pPolicy::default(),
+            &stop,
+            Some(expected_server),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(client.reused_d2d());
+        let (local_id, peer_id, conn_id) = client.route_ids();
+
+        // 模拟手机对快连不认旧索引、发起 Auth-only 回退握手并重发加密 Request。
+        let mut hs = SameAccountClientHandshake::new(client_identity.clone(), Vec::new(), None).unwrap();
+        let msg1 = hs.start().unwrap();
+        let f1 = encode_protocol_miconnect_frame(
+            local_id,
+            peer_id,
+            conn_id,
+            &auth_handshake_inner_frame(AuthHandshakeFrame {
+                key_index: 77,
+                data: msg1,
+            }),
+            None,
+        )
+        .unwrap();
+        client
+            .transport()
+            .send_message(&encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &f1).unwrap())
+            .unwrap();
+
+        let mut c_queue = VecDeque::new();
+        let s_reply1 = recv_logical_frame(&mut client, &mut c_queue);
+        let Frame::AuthHandshake(a1) =
+            crate::wire::logical_channel::decode_protocol_logical_frame(&s_reply1, None)
+                .unwrap()
+                .frame
+                .unwrap()
+        else {
+            panic!("预期收到首个 AuthHandshake 回复");
+        };
+        let msg2 = hs.handle_server_payload(&a1.data).unwrap().unwrap();
+        let f2 = encode_protocol_miconnect_frame(
+            local_id,
+            peer_id,
+            conn_id,
+            &auth_handshake_inner_frame(AuthHandshakeFrame {
+                key_index: 77,
+                data: msg2,
+            }),
+            None,
+        )
+        .unwrap();
+        client
+            .transport()
+            .send_message(&encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &f2).unwrap())
+            .unwrap();
+
+        let s_reply2 = recv_logical_frame(&mut client, &mut c_queue);
+        let Frame::AuthHandshake(a2) =
+            crate::wire::logical_channel::decode_protocol_logical_frame(&s_reply2, None)
+                .unwrap()
+                .frame
+                .unwrap()
+        else {
+            panic!("预期收到第二帧 AuthHandshake 回复");
+        };
+        let _ = hs.handle_server_payload(&a2.data).unwrap();
+        let new_session_key = *hs.session_key().unwrap();
+        let new_keys = crate::auth::d2d_cipher::DirectionalD2dKeys::from_shared_session_key(new_session_key);
+
+        let req_pkt = encode_protocol_miconnect_frame(
+            local_id,
+            peer_id,
+            conn_id,
+            &request_inner_frame(master_message_center_request()),
+            Some(&new_keys),
+        )
+        .unwrap();
+        client
+            .transport()
+            .send_message(&encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &req_pkt).unwrap())
+            .unwrap();
+
+        // 同时接收新密钥加密的 Response(0) 与换钥重置后重发的 SyncDeviceInfo（二者可能在同次 KCP 轮询到达）。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_new_resp = false;
+        let mut got_resent_sync = false;
+        while (!got_new_resp || !got_resent_sync) && Instant::now() < deadline {
+            for msg in client.poll_messages().unwrap() {
+                let pkt = decode_trans_packet(&msg).unwrap();
+                if pkt.data_type == TRANS_DATA_TYPE_LOGICAL_PROTOCOL {
+                    for frame in decode_miconnect_frame(pkt.payload)
+                        .unwrap()
+                        .frame_v0
+                        .unwrap()
+                        .logi_conn_frames
+                    {
+                        if let Ok(inner) =
+                            crate::wire::logical_channel::decode_protocol_logical_frame(
+                                &frame,
+                                Some(&new_keys),
+                            )
+                        {
+                            if matches!(inner.frame, Some(Frame::Response(r)) if r.status == 0) {
+                                got_new_resp = true;
+                            }
+                        }
+                    }
+                } else if pkt.data_type == TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2 {
+                    let (_, encrypted, body) = decode_phys_reuse_payload_v2(pkt.payload).unwrap();
+                    let clear = if encrypted {
+                        new_keys.open_inbound(body).unwrap()
+                    } else {
+                        body.to_vec()
+                    };
+                    let (module, module_body) = decode_typed_module_payload(&clear).unwrap();
+                    if module == PayloadModule::Networking
+                        && matches!(
+                            parse_device_info_exchange(module_body),
+                            Ok(DeviceInfoExchange::Request { .. })
+                        )
+                    {
+                        got_resent_sync = true;
+                    }
+                }
+            }
+            if !got_new_resp || !got_resent_sync {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(got_new_resp, "应收到新密钥加密的 Response(0)");
+        assert!(got_resent_sync, "换钥完成后应重新发送 SyncDeviceInfo");
+
+        let server_keys = server.join().unwrap();
+        assert_eq!(server_keys.inbound, new_keys.outbound);
         let _ = std::fs::remove_dir_all(root);
     }
 }

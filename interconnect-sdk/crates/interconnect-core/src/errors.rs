@@ -5,7 +5,11 @@ use crate::{
         wifi_p2p::{P2pJoinError, P2pJoinResult},
         GattRequestError, StopRequested,
     },
-    domain::failure::{ChannelSendError, ChannelStreamCancelled, ClientAuthError, GattPeerDisconnected, RouteRequestError},
+    domain::failure::{
+        ChannelSendError, ChannelStreamCancelled, ClientAuthError, GattPeerDisconnected,
+        HandshakeError, HandshakeErrorKind, HandshakeRejectStage, PeerIdentityMismatchError,
+        RouteRequestError,
+    },
 };
 
 /// 可供宿主分支处理的稳定错误码；后续版本允许增加分类。
@@ -119,6 +123,19 @@ impl SdkError {
                 RouteRequestError::QueueFull => Backpressure,
             });
         }
+        if let Some(error) = cause.downcast_ref::<HandshakeError>() {
+            return Some(match error.kind {
+                HandshakeErrorKind::InvalidArgument => InvalidArgument,
+                HandshakeErrorKind::InvalidState => InvalidState,
+                HandshakeErrorKind::NotSupported => NotSupported,
+                HandshakeErrorKind::AuthenticationFailed => AuthenticationFailed,
+                HandshakeErrorKind::Disconnected => Disconnected,
+                HandshakeErrorKind::Timeout => Timeout,
+            });
+        }
+        if cause.downcast_ref::<PeerIdentityMismatchError>().is_some() {
+            return Some(AuthenticationFailed);
+        }
         if cause.downcast_ref::<ClientAuthError>().is_some() {
             return Some(AuthenticationFailed);
         }
@@ -151,6 +168,34 @@ impl SdkError {
             return Some(Self::classify_io_error(error));
         }
         None
+    }
+
+    /// 提取握手或会话失败中可安全落盘的整型协议码（正整数）或本端门禁子阶段码（负整数）。
+    pub fn wire_status(cause: &anyhow::Error) -> Option<i64> {
+        if let Some(error) = cause.downcast_ref::<HandshakeError>() {
+            return Some(error.status);
+        }
+        if cause.downcast_ref::<PeerIdentityMismatchError>().is_some() {
+            return Some(HandshakeRejectStage::PeerIdentityMismatch as i64);
+        }
+        if let Some(error) = cause.downcast_ref::<ClientAuthError>() {
+            return Some(match error {
+                ClientAuthError::HandshakeAlert(Some(code)) => i64::try_from(*code)
+                    .ok()
+                    .unwrap_or(HandshakeRejectStage::DeviceAuthFailed as i64),
+                ClientAuthError::PeerSyncAccountMismatch => {
+                    HandshakeRejectStage::AccountMismatch as i64
+                }
+                _ => HandshakeRejectStage::DeviceAuthFailed as i64,
+            });
+        }
+        None
+    }
+
+    /// 返回会话结束日志所需的脱敏 `(code, status)` 指标对。
+    pub(crate) fn session_diagnostics(cause: &anyhow::Error) -> (&'static str, Option<i64>) {
+        let code = Self::classify(cause).unwrap_or(SdkErrorCode::Internal).as_str();
+        (code, Self::wire_status(cause))
     }
 }
 
@@ -295,5 +340,57 @@ mod tests {
             SdkError::classify(&auth_err),
             Some(SdkErrorCode::AuthenticationFailed)
         );
+    }
+
+    #[test]
+    fn session_diagnostics_extracts_wire_status_and_negative_local_gate_codes() {
+        let peer_reject = anyhow::Error::new(HandshakeError::wire_reject(
+            HandshakeErrorKind::AuthenticationFailed,
+            16037,
+            "对端拒绝物理同步 (result_code=16037)",
+        ));
+        assert_eq!(
+            SdkError::session_diagnostics(&peer_reject),
+            ("authentication_failed", Some(16037))
+        );
+
+        let local_gate = anyhow::Error::new(HandshakeError::local_gate(
+            HandshakeErrorKind::InvalidArgument,
+            HandshakeRejectStage::RequestParamsMismatch,
+            "请求参数不匹配",
+        ))
+        .context("外层上下文");
+        assert_eq!(
+            SdkError::session_diagnostics(&local_gate),
+            ("invalid_argument", Some(-107))
+        );
+
+        let net_timeout = anyhow::Error::new(HandshakeError::local_gate(
+            HandshakeErrorKind::Timeout,
+            HandshakeRejectStage::NetworkingExchangeTimeout,
+            "Networking 交换超时",
+        ));
+        assert_eq!(
+            SdkError::session_diagnostics(&net_timeout),
+            ("timeout", Some(-109))
+        );
+
+        let alert = anyhow::Error::new(ClientAuthError::HandshakeAlert(Some(42)));
+        assert_eq!(
+            SdkError::session_diagnostics(&alert),
+            ("authentication_failed", Some(42))
+        );
+
+        let peer_mismatch = anyhow::Error::new(PeerIdentityMismatchError("短 ID 不匹配"));
+        assert_eq!(
+            SdkError::session_diagnostics(&peer_mismatch),
+            ("authentication_failed", Some(-108))
+        );
+
+        let plain_timeout = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "WLAN 入站认证超时",
+        ));
+        assert_eq!(SdkError::session_diagnostics(&plain_timeout), ("timeout", None));
     }
 }

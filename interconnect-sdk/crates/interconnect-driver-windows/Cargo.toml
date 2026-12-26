@@ -22,6 +22,8 @@ windows = { version = "0.62", features = [
     "Devices_Radios",
     "Foundation",
     "Foundation_Collections",
+    "Networking",
+    "Security_Credentials",
     "Storage_Streams",
     "Win32_System_Com",
     "Win32_Foundation",

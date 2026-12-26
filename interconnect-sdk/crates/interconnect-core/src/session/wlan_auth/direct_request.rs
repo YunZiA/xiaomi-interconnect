@@ -2,29 +2,63 @@
 
 use super::{poll_wait, push_logical_tail, XiaomiKcpSession, StopToken};
 use crate::{
-    channel_rpc::{ChannelUserInfo, RequestOfPeerPort},
-    domain::channel::{AuthenticatedTrust, MediumKind},
-    service_contract::ServiceRegistry,
+    channel_rpc::ChannelRpcServer,
+    domain::{
+        channel::{AuthenticatedTrust, MediumKind},
+        failure::{HandshakeError, HandshakeErrorKind, HandshakeRejectStage},
+    },
+    service_contract::{ServiceChannelKind, ServiceRegistry},
     session::{constants::MESSAGE_CENTER_SYNC_SERVICE,
         route_validation::validate_request, server_auth::AuthenticatedLogicalContext,
         wlan_rpc::{is_accepted_route_request_params, is_accepted_wire_timeout}},
     wire::{
-        logical_channel::decode_protocol_logical_frame,
         netbus_frame::{decode_miconnect_frame, logi_conn_inner_frame::Frame, LogiConnRequestFrame,
             LogiConnUpgradeFrame, TRANS_DATA_TYPE_LOGICAL_PROTOCOL}, trans_packet::decode_trans_packet,
     },
 };
 use anyhow::{ensure, Context, Result};
-use prost::Message;
 use std::{collections::VecDeque, time::Instant};
 
 pub(super) fn validate_root_service(service: &str, timeout: u32, trust: u32, registry: Option<&ServiceRegistry>) -> Result<()> {
     if service == MESSAGE_CENTER_SYNC_SERVICE { return Ok(()); }
-    let registry = registry.context("直接业务根需要服务注册表")?;
-    registry.admitted_spec(service, AuthenticatedTrust::SameAccount, MediumKind::Wlan)?;
-    let profile = registry.wlan_profile(service).context("直接业务根缺少 WLAN 线路配置")?;
-    profile.wire_trust(Some(trust))?;
-    ensure!(is_accepted_wire_timeout(timeout, profile.wire_timeout_ms), "直接业务根使用未登记的线路超时");
+    let registry = registry.ok_or_else(|| {
+        HandshakeError::local_gate(
+            HandshakeErrorKind::NotSupported,
+            HandshakeRejectStage::ServiceNotAdmitted,
+            "直接业务根需要服务注册表",
+        )
+    })?;
+    registry
+        .admitted_spec(service, AuthenticatedTrust::SameAccount, MediumKind::Wlan)
+        .map_err(|error| {
+            HandshakeError::local_gate(
+                HandshakeErrorKind::NotSupported,
+                HandshakeRejectStage::ServiceNotAdmitted,
+                format!("直接业务根服务未准入: {error:#}"),
+            )
+        })?;
+    let profile = registry.wlan_profile(service).ok_or_else(|| {
+        HandshakeError::local_gate(
+            HandshakeErrorKind::NotSupported,
+            HandshakeRejectStage::ServiceNotAdmitted,
+            "直接业务根缺少 WLAN 线路配置",
+        )
+    })?;
+    profile.wire_trust(Some(trust)).map_err(|error| {
+        HandshakeError::local_gate(
+            HandshakeErrorKind::InvalidArgument,
+            HandshakeRejectStage::SyncInfoMismatch,
+            format!("直接业务根信任等级不匹配: {error:#}"),
+        )
+    })?;
+    if !is_accepted_wire_timeout(timeout, profile.wire_timeout_ms) {
+        return Err(HandshakeError::local_gate(
+            HandshakeErrorKind::InvalidArgument,
+            HandshakeRejectStage::SyncInfoMismatch,
+            "直接业务根使用未登记的线路超时",
+        )
+        .into());
+    }
     Ok(())
 }
 
@@ -36,46 +70,72 @@ pub(super) fn validate_root_request_with_mode(
     request: &LogiConnRequestFrame,
     upgrade: &Option<LogiConnUpgradeFrame>,
     registry: Option<&ServiceRegistry>,
-    require_socket_private_data: bool,
+    validate_channel_private_data: bool,
 ) -> Result<()> {
     validate_root_service(&request.service_name, request.timeout, request.trust_level, registry)?;
     validate_request(request, request.service_name != MESSAGE_CENTER_SYNC_SERVICE, |_| true)
-        .map_err(|_| anyhow::anyhow!("根线路 Request 参数不匹配"))?;
+        .map_err(|_| {
+            HandshakeError::local_gate(
+                HandshakeErrorKind::InvalidArgument,
+                HandshakeRejectStage::RequestParamsMismatch,
+                "根线路 Request 参数不匹配",
+            )
+        })?;
     if request.service_name != MESSAGE_CENTER_SYNC_SERVICE {
         let profile = registry
             .and_then(|registry| registry.wlan_profile(&request.service_name))
-            .context("直接业务根缺少 WLAN 线路配置")?;
-        ensure!(
-            is_accepted_route_request_params(request, upgrade, &profile, true)
-                && (!require_socket_private_data || !request.private_data.is_empty()),
-            "直接业务根线路参数不匹配 (service={}, conn_type={}, timeout={}, trust={}, field7={}, options={}, private_data_len={})",
-            request.service_name,
-            request.request_conn_type,
-            request.timeout,
-            request.trust_level,
-            request.field7_enabled,
-            request.options.len(),
-            request.private_data.len()
-        );
-        if require_socket_private_data {
-            // 原生直接业务根非 P2P 升级路径只支持独立数据 Socket，接受逻辑线路之前先验证其协商载荷。
-            let user = ChannelUserInfo::decode(request.private_data.as_slice())?;
-            let port = RequestOfPeerPort::decode(user.peer_port_request.as_slice())?;
-            ensure!(port.client_channel_id != 0 && port.trans_key.len() == 32
-                && (port.user_security_key.is_empty() || port.user_security_key.len() == 32),
-                "直接业务根缺少有效的独立数据通道请求");
+            .ok_or_else(|| {
+                HandshakeError::local_gate(
+                    HandshakeErrorKind::NotSupported,
+                    HandshakeRejectStage::ServiceNotAdmitted,
+                    "直接业务根缺少 WLAN 线路配置",
+                )
+            })?;
+        if !is_accepted_route_request_params(request, upgrade, &profile, true) {
+            return Err(HandshakeError::local_gate(
+                HandshakeErrorKind::InvalidArgument,
+                HandshakeRejectStage::RequestParamsMismatch,
+                format!(
+                    "直接业务根线路参数不匹配 (service={}, conn_type={}, timeout={}, trust={}, field7={}, options={}, private_data_len={})",
+                    request.service_name,
+                    request.request_conn_type,
+                    request.timeout,
+                    request.trust_level,
+                    request.field7_enabled,
+                    request.options.len(),
+                    request.private_data.len()
+                ),
+            )
+            .into());
+        }
+        if validate_channel_private_data {
+            let allow_proxy = registry
+                .and_then(|registry| registry.channel_kind(&request.service_name))
+                == Some(ServiceChannelKind::Rpc);
+            // 支持独立 Socket、RPC 代理通道以及首包留空/业务 JSON 的延迟协商；损坏字节立即拦截。
+            ChannelRpcServer::validate_optional_private_data(&request.private_data, allow_proxy)
+                .map_err(|error| {
+                    HandshakeError::local_gate(
+                        HandshakeErrorKind::InvalidArgument,
+                        HandshakeRejectStage::RequestParamsMismatch,
+                        format!("直接业务根通道协商载荷无效: {error:#}"),
+                    )
+                })?;
         }
     }
     Ok(())
 }
 
 pub(super) fn wait_for_request(
-    session: &mut XiaomiKcpSession, auth: &AuthenticatedLogicalContext,
+    session: &mut XiaomiKcpSession, auth: &mut AuthenticatedLogicalContext,
     pending: &mut VecDeque<Vec<u8>>, stop: &StopToken, deadline: Instant,
 ) -> Result<(LogiConnRequestFrame, Option<LogiConnUpgradeFrame>)> {
     loop {
         stop.check()?;
-        ensure!(Instant::now() < deadline, "直接业务根 Request 等待超时");
+        ensure!(
+            Instant::now() < deadline,
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "直接业务根 Request 等待超时")
+        );
         if pending.is_empty() {
             pending.extend(session.poll_messages()?);
         }
@@ -88,7 +148,7 @@ pub(super) fn wait_for_request(
             ensure!(frame.encrypt && frame.local_id == u32::from(auth.peer_id)
                 && frame.remote_id == u32::from(auth.local_id) && frame.logi_conn_id == auth.logi_conn_id,
                 "直接业务根 Request 不属于已认证线路");
-            let inner = decode_protocol_logical_frame(&frame, Some(&auth.keys))?;
+            let inner = auth.decode_logical_frame(&frame)?;
             let upgrade = inner.upgrade;
             let Some(Frame::Request(request)) = inner.frame else { anyhow::bail!("直接业务根未收到 Request"); };
             let mut tail = VecDeque::new();
@@ -112,7 +172,7 @@ mod tests {
             shared_routes::encode_client_subroute_open, wlan_auth::accept_authenticated_for_services,
             physical::encode_wlan_sync_request, wlan_rpc::WlanRpcSession},
         transport::p2p::P2pPolicy,
-        wire::{kcp::XiaomiKcpListener, logical_channel::{encode_protocol_miconnect_frame, decode_connected_payload_v2},
+        wire::{kcp::XiaomiKcpListener, logical_channel::{decode_protocol_logical_frame, encode_protocol_miconnect_frame, decode_connected_payload_v2},
             netbus_frame::{decode_logi_conn_inner_frame, logi_conn_inner_frame, request_inner_frame, response_ack_inner_frame,
                 LogiConnResponseAckFrame, TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2},
             sync_frame::TrustedDeviceInfoFrame, trans_packet::encode_trans_packet},
@@ -166,6 +226,80 @@ mod tests {
         assert!(validate_root_request(&invalid, Some(&registry)).is_err());
         registry.set_enabled(SERVICE, false).unwrap();
         assert!(validate_root_request(&request, Some(&registry)).is_err());
+    }
+
+    #[test]
+    fn direct_root_accepts_proxy_and_deferred_for_rpc_while_rejecting_proxy_for_stream() {
+        use crate::channel_rpc::{ChannelUserInfo, RequestOfCreateProxyChannel};
+        use crate::sdk::{EncryptedChannelStream, StreamChannelHandler, StreamContext};
+        use prost::Message;
+
+        struct NoopStream;
+        impl StreamChannelHandler for NoopStream {
+            fn on_stream(&self, _: StreamContext, _: EncryptedChannelStream<'_>) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let registry = registry();
+        const STREAM_SVC: &str = "fixture-direct-stream";
+        registry
+            .register_stream(
+                ServiceSpec {
+                    canonical_name: STREAM_SVC.into(),
+                    aliases: Vec::new(),
+                    capability_mask: 0,
+                    profile: ChannelProfile {
+                        trust_policy: TrustPolicy::SameAccount,
+                        medium_policy: MediumPolicy::WlanOnly,
+                        idle_timeout: Duration::from_secs(30),
+                    },
+                    mdns_extensions: Vec::new(),
+                },
+                Arc::new(NoopStream),
+            )
+            .unwrap();
+        registry
+            .set_wlan_profile(
+                STREAM_SVC,
+                crate::sdk::WlanChannelProfile {
+                    allowed_wire_trust_levels: vec![0x28],
+                    default_wire_trust: 0x28,
+                    wire_timeout_ms: 15_000,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let proxy_private_data = ChannelUserInfo {
+            platform_type: 2,
+            app_id: "fixture.pkg".into(),
+            proxy_channel_request: RequestOfCreateProxyChannel {
+                client_channel_id: 9,
+                user_security_key: vec![0xAB; 32],
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+
+        // RPC 服务允许代理通道、空私有数据（延迟协商）及合法业务 JSON。
+        let mut rpc_req = request();
+        rpc_req.private_data = proxy_private_data.clone();
+        assert!(validate_root_request(&rpc_req, Some(&registry)).is_ok());
+        rpc_req.private_data = Vec::new();
+        assert!(validate_root_request(&rpc_req, Some(&registry)).is_ok());
+        rpc_req.private_data = br#"{"nfc":"fixture"}"#.to_vec();
+        assert!(validate_root_request(&rpc_req, Some(&registry)).is_ok());
+
+        // Stream 服务必须拒绝代理通道请求，但允许空私有数据进入延迟 Socket 协商。
+        let mut stream_req = request();
+        stream_req.service_name = STREAM_SVC.into();
+        stream_req.private_data = proxy_private_data;
+        assert!(validate_root_request(&stream_req, Some(&registry)).is_err());
+        stream_req.private_data = Vec::new();
+        assert!(validate_root_request(&stream_req, Some(&registry)).is_ok());
     }
 
     #[test]
@@ -251,7 +385,7 @@ mod tests {
                     assert_eq!(root_request, request);
                     assert!(authenticated.take_accepted_root_request().is_none());
                     assert!(!authenticated.is_message_center_root());
-                    let mut router = WlanRpcSession::new(&authenticated);
+                    let mut router = WlanRpcSession::new(&mut authenticated);
                     assert!(router.initialize_direct_root(&mut authenticated, root_request, &registry).unwrap().is_none());
                     let deadline = Instant::now() + Duration::from_secs(5);
                     let job = loop {

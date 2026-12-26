@@ -227,13 +227,32 @@ impl Upgrade {
         self.serve(&mut session, endpoint)
     }
 
-    fn serve(&self, session: &mut XiaomiKcpSession, endpoint: SocketAddr) -> anyhow::Result<()> {
+    pub(super) fn serve(
+        &self,
+        session: &mut XiaomiKcpSession,
+        endpoint: SocketAddr,
+    ) -> anyhow::Result<()> {
+        self.serve_introduced(session, endpoint, false)
+    }
+
+    /// 运行 P2P 控制连接上的逻辑路由与数据端口协商循环。
+    /// `already_introduced` 为 `true` 时（例如本地 Autonomous GO 已完成 `ClientIntroduction` 握手），
+    /// 立即尝试打开主路由数据端口，不额外等待 1500ms 宽限。
+    pub(super) fn serve_introduced(
+        &self,
+        session: &mut XiaomiKcpSession,
+        endpoint: SocketAddr,
+        already_introduced: bool,
+    ) -> anyhow::Result<()> {
         const IDLE: Duration = Duration::from_secs(35);
         let started = Instant::now();
         let mut idle = started + IDLE;
         let mut routes = Routes::new(self, endpoint);
-        // 引入确认可能与首个业务请求同帧抵达，也可能缺省。未收到时沿用 BLE 协商的对端地址。
-        let mut introduced = false;
+        // 引入确认可能与首个业务请求同帧抵达，也可能缺省。未收到时沿用协商的对端地址。
+        let mut introduced = already_introduced;
+        if already_introduced {
+            routes.open_primary(session)?;
+        }
         let services = &self.client.services;
         let shared = || services.shared_link_active(self.peer.as_ref(), endpoint);
         while Instant::now() < idle && started.elapsed() < Duration::from_secs(30 * 60) {
@@ -306,7 +325,10 @@ pub fn server_endpoint(config: &WifiP2pConfig) -> anyhow::Result<SocketAddr> {
     Ok(SocketAddr::new(server.ip_addr.trim().parse()?, port))
 }
 
-fn receive(session: &mut XiaomiKcpSession, stop: &StopToken) -> anyhow::Result<Option<Vec<u8>>> {
+pub(super) fn receive(
+    session: &mut XiaomiKcpSession,
+    stop: &StopToken,
+) -> anyhow::Result<Option<Vec<u8>>> {
     stop.check()?;
     let result = session.receive_message(Duration::from_millis(250));
     stop.check()?;

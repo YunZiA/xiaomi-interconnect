@@ -110,6 +110,7 @@ fn linux_probe() -> P2pStatus {
         capabilities: P2pCapabilities {
             join_legacy_ap: true,
             discover_group: true,
+            host_autonomous_go: false,
         },
     }
 }

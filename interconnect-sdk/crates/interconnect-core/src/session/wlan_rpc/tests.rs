@@ -641,7 +641,7 @@ fn rotated_d2d_key_in_store_is_used_for_both_outbound_and_inbound_subroutes() {
             paths: server_paths_thread.clone(),
         };
         assert!(resolve_inbound_sync(
-            &auth,
+            &mut auth,
             &server_identity_thread.uid,
             &cross_peer_sync,
             Some(&server_ctx),
@@ -1350,7 +1350,7 @@ fn hyperos_outbound_empty_reciprocal_service_and_plain_v2_port_response_succeed(
     let last = tampered_cipher.len() - 1;
     tampered_cipher[last] ^= 0xff;
     assert!(tamper_session
-        .handle_payload(&mut auth, TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, &tampered_cipher)
+        .handle_payload(&mut auth, &reg, TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, &tampered_cipher)
         .is_err());
     let mut bad_plain_route = WlanRpcSession::new(&auth);
     bad_plain_route.routes.insert(
@@ -1377,7 +1377,7 @@ fn hyperos_outbound_empty_reciprocal_service_and_plain_v2_port_response_succeed(
     );
     let malformed_plain = encode_phys_reuse_payload_v2(23, false, b"not-channel-proto").unwrap();
     assert!(bad_plain_route
-        .handle_payload(&mut auth, TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, &malformed_plain)
+        .handle_payload(&mut auth, &reg, TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, &malformed_plain)
         .is_err());
 
     // 正例：真实协商流程通过。

@@ -77,7 +77,7 @@ graph TD
 3. **BLE GATT（三级通道）**：
    - 通过 BlueZ/WinRT 写入手机 `miShareBasic` GATT 服务，采用 ATT `WriteOp::Request` 逐包确认，收发进度 1:1 对齐；
    - 当 GATT 流解析出 `channel_desc == "Wi-Fi 直连"` 时，表示已在其内部升级为 Wi-Fi P2P KCP，最终标签记为 `continuity_p2p_kcp`；否则记为 `continuity_ble_gatt`。
-   - Wi-Fi P2P 由 `platform::wifi_p2p` 建组：Linux 使用 NetworkManager (`nmcli`)，Windows 使用 WLAN API profile + `WlanConnect`。Windows 后端已实现，但手机 GO 入组成功路径尚未实测，见 [Windows 实施方案](../windows_wifi_direct_implementation_plan.md)。
+   - Wi-Fi P2P 由 `platform::wifi_p2p` 建组：Linux 使用 NetworkManager (`nmcli`)；Windows 优先通过 WinRT `WiFiDirectAdvertisementPublisher`（Autonomous GO + LegacySettings）在 Wi-Fi Direct 虚拟网卡上建组（不切换主物理 Wi-Fi），并经 IP Helper 做非 APIPA（拒绝 `169.254.0.0/16`）IPv4 网关自检，若被系统中止或 2.2 s 内未获得有效私网网关则立即 RAII 停播并自动回退至 `wlanapi` 临时 profile + `WlanConnect` 客户端入组。当前虚拟网卡选址/凭据单测与协议层回环测试已覆盖，Windows 真机实测仍待验证，见 [Windows 实施方案](../windows_wifi_direct_implementation_plan.md)。
 
 实际写入传输记录的标签：`continuity_kcp`、`express_channel`、`continuity_p2p_kcp`、`continuity_ble_gatt`。
 

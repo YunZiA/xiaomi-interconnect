@@ -10,6 +10,7 @@ use crate::auth::chain::SameAccountServerHandshake;
 use crate::auth::chain::SameAccountServerPhase;
 use crate::auth::d2d_cipher::DirectionalD2dKeys;
 use crate::auth::trusted_auth::TrustedPeerCredential;
+use crate::domain::failure::{HandshakeError, HandshakeErrorKind, HandshakeRejectStage};
 use crate::identity::cert_enrol::DeviceIdentity;
 use crate::identity::x509::VerifiedXiaomiPeer;
 use crate::wire::kcp::XiaomiKcpSession;
@@ -20,23 +21,47 @@ use crate::wire::netbus_frame::decode_sync_info_embedded_frame;
 use crate::wire::netbus_frame::logi_conn_inner_frame;
 use crate::wire::netbus_frame::AuthHandshakeFrame;
 use crate::wire::netbus_frame::LogiConnFrame;
+use crate::wire::netbus_frame::LogiConnInnerFrame;
 use crate::wire::netbus_frame::LogiConnRequestFrame;
 use crate::wire::netbus_frame::TRANS_DATA_TYPE_LOGICAL_PROTOCOL;
 use crate::wire::trans_packet::encode_trans_packet;
 use anyhow::bail;
 use anyhow::Context;
 
-/// 每条物理连接的 DeviceAuth 状态；密钥和握手材料不提供 Debug。
-pub struct QuickFallbackContext<'a> {
-    pub local_id: u8,
-    pub peer_id: u8,
-    pub logi_conn_id: u32,
-    pub allow_auth_fallback: bool,
-    pub pending_request: &'a mut Option<LogiConnRequestFrame>,
-    pub peer: &'a VerifiedXiaomiPeer,
-    pub keys: &'a DirectionalD2dKeys,
-    pub peer_service: &'a str,
-    pub peer_display: &'a PeerDisplayInfo,
+fn keys_equal(a: &DirectionalD2dKeys, b: &DirectionalD2dKeys) -> bool {
+    a.inbound == b.inbound && a.outbound == b.outbound
+}
+
+/// 唯一根线路解密与密钥晋升原语。
+///
+/// - 明文帧（`encrypted == false`）仅执行解码，绝不清空或遍历 `fallback_keys`；
+/// - 密文帧（`encrypted == true`）主 `keys` 成功时立即清空 `fallback_keys`，避免旧中间密钥长期残留；
+/// - 密文帧主 `keys` 失败且某候选成功时，将该候选原地晋升为主 `keys` 并清空其余候选。
+pub(crate) fn open_with_key_promotion<T>(
+    keys: &mut DirectionalD2dKeys,
+    fallback_keys: &mut Vec<DirectionalD2dKeys>,
+    encrypted: bool,
+    mut op: impl FnMut(&DirectionalD2dKeys) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    if !encrypted {
+        return op(keys);
+    }
+    match op(keys) {
+        Ok(value) => {
+            fallback_keys.clear();
+            Ok(value)
+        }
+        Err(primary_err) => {
+            for idx in 0..fallback_keys.len() {
+                if let Ok(value) = op(&fallback_keys[idx]) {
+                    *keys = fallback_keys.swap_remove(idx);
+                    fallback_keys.clear();
+                    return Ok(value);
+                }
+            }
+            Err(primary_err)
+        }
+    }
 }
 
 /// 证书握手已完成，可由通道层据此继续业务协商。
@@ -52,6 +77,21 @@ pub struct AuthenticatedLogicalContext {
     pub pending_request: Option<LogiConnRequestFrame>,
     pub peer_service: String,
     pub peer_display: PeerDisplayInfo,
+}
+
+impl AuthenticatedLogicalContext {
+    /// 解码逻辑控制帧并在加密首帧命中候选密钥时原地晋升主 `keys`。
+    pub(crate) fn decode_logical_frame(
+        &mut self,
+        logical: &LogiConnFrame,
+    ) -> anyhow::Result<LogiConnInnerFrame> {
+        open_with_key_promotion(
+            &mut self.keys,
+            &mut self.fallback_keys,
+            logical.encrypt,
+            |keys| decode_protocol_logical_frame(logical, Some(keys)),
+        )
+    }
 }
 
 pub struct QuickAuthenticatedContext {
@@ -78,7 +118,14 @@ pub fn prepare_inbound_authentication(
     validate_quick: impl Fn(&InitialLogicalSync, &ResolvedQuickRequest) -> anyhow::Result<()>,
 ) -> anyhow::Result<PreparedInboundAuthentication> {
     let has_quick = initial.sync_info.device_key != 0;
-    anyhow::ensure!(has_quick != initial.sync_info.encrypted_cred.is_empty(), "快速连接密钥与凭据不完整");
+    if has_quick == initial.sync_info.encrypted_cred.is_empty() {
+        return Err(HandshakeError::local_gate(
+            HandshakeErrorKind::AuthenticationFailed,
+            HandshakeRejectStage::InvalidQuickCredential,
+            "快速连接密钥与凭据不完整",
+        )
+        .into());
+    }
     let credentials = stores.trusted_peers.credentials().cloned().collect();
     if !has_quick {
         return Ok(PreparedInboundAuthentication::DeviceAuth(LogicalAuthSession::from_initial(
@@ -88,7 +135,14 @@ pub fn prepare_inbound_authentication(
     match resolve_quick_request(&initial, peer_did_candidates, stores, decode_request) {
         Ok(resolved) => {
             validate_quick(&initial, &resolved)?;
-            anyhow::ensure!(resolved.peer.subject.matches_account(&identity.uid), "快速连接记录属于其他账号");
+            if !resolved.peer.subject.matches_account(&identity.uid) {
+                return Err(HandshakeError::local_gate(
+                    HandshakeErrorKind::AuthenticationFailed,
+                    HandshakeRejectStage::AccountMismatch,
+                    "快速连接记录属于其他账号",
+                )
+                .into());
+            }
             let local_key_index = resolved.key.local_key_index();
             let peer_key_index = resolved.key.peer_key_index();
             tracing::debug!(
@@ -170,7 +224,13 @@ impl LogicalAuthSession {
         .context("initialize Xiaomi same-account server handshake")?;
         let response = handshake
             .handle_client_payload(&auth.data)
-            .context("process Xiaomi DeviceAuth initial client payload")?;
+            .map_err(|error| {
+                HandshakeError::local_gate(
+                    HandshakeErrorKind::AuthenticationFailed,
+                    HandshakeRejectStage::DeviceAuthFailed,
+                    format!("process Xiaomi DeviceAuth initial client payload: {error:#}"),
+                )
+            })?;
         Ok(Self {
             local_id: random_nonzero_u8(),
             peer_id: initial.peer_id(),
@@ -220,50 +280,6 @@ impl LogicalAuthSession {
             peer_service: initial.sync_info.service_name.clone(),
             peer_display,
             sync_profile: (initial.sync_info.timeout, initial.sync_info.trust_level),
-        })
-    }
-
-    pub fn from_quick_fallback(
-        route: QuickFallbackContext<'_>,
-        auth: AuthHandshakeFrame,
-        identity: DeviceIdentity,
-    ) -> anyhow::Result<Self> {
-        if !route.allow_auth_fallback {
-            bail!("Xiaomi DeviceAuth fallback arrived outside quick-connect acknowledgement");
-        }
-        if auth.key_index == 0 {
-            bail!("Xiaomi DeviceAuth fallback used a zero peer key index");
-        }
-        let pending_request = route
-            .pending_request
-            .take()
-            .context("Xiaomi quick-connect fallback lost its authenticated request")?;
-        let sync_profile = (pending_request.timeout, pending_request.trust_level);
-        let local_key_index = random_nonzero_u32();
-        let peer_key_index = auth.key_index;
-        let expected_peer = TrustedPeerCredential::from_verified(&route.peer);
-        let mut handshake =
-            SameAccountServerHandshake::new(identity, Vec::new(), Some(expected_peer))
-                .context("initialize Xiaomi fallback same-account server handshake")?;
-        let response = handshake
-            .handle_client_payload(&auth.data)
-            .context("process Xiaomi fallback DeviceAuth initial client payload")?;
-        Ok(Self {
-            local_id: route.local_id,
-            peer_id: route.peer_id,
-            logi_conn_id: route.logi_conn_id,
-            local_key_index,
-            peer_key_index,
-            initial_auth_response: Some(response),
-            pending_request: Some(pending_request),
-            transport_keys: Some(route.keys.clone()),
-            handshake,
-            auth_key_recorded: false,
-            auth_peer_key_index: None,
-            auth_only: true,
-            peer_service: route.peer_service.to_owned(),
-            peer_display: route.peer_display.clone(),
-            sync_profile,
         })
     }
 
@@ -426,19 +442,65 @@ impl LogicalAuthSession {
         let auth = match inner.frame {
             Some(logi_conn_inner_frame::Frame::AuthHandshake(auth)) => auth,
             Some(logi_conn_inner_frame::Frame::Disconnect(disconnect)) => {
-                bail!(
-                    "phone disconnected the Xiaomi logical connection (status={})",
-                    disconnect.status
+                if disconnect.status != 0 {
+                    return Err(HandshakeError::wire_reject(
+                        HandshakeErrorKind::Disconnected,
+                        disconnect.status,
+                        format!(
+                            "phone disconnected the Xiaomi logical connection (status={})",
+                            disconnect.status
+                        ),
+                    )
+                    .into());
+                }
+                return Err(HandshakeError::local_gate(
+                    HandshakeErrorKind::Disconnected,
+                    HandshakeRejectStage::DeviceAuthFailed,
+                    "phone disconnected the Xiaomi logical connection (status=0)",
                 )
+                .into());
             }
-            _ => bail!("Xiaomi logical connection advanced before DeviceAuth completed"),
+            _ => {
+                return Err(HandshakeError::local_gate(
+                    HandshakeErrorKind::InvalidState,
+                    HandshakeRejectStage::DeviceAuthFailed,
+                    "Xiaomi logical connection advanced before DeviceAuth completed",
+                )
+                .into());
+            }
         };
+        if let Some(Some(code)) = super::client_auth::handshake_alert(&auth.data) {
+            let status = u32::try_from(code).ok();
+            return Err(match status {
+                Some(code) if code != 0 => HandshakeError::wire_reject(
+                    HandshakeErrorKind::AuthenticationFailed,
+                    code,
+                    format!("Xiaomi DeviceAuth received peer Alert (code={code})"),
+                ),
+                _ => HandshakeError::local_gate(
+                    HandshakeErrorKind::AuthenticationFailed,
+                    HandshakeRejectStage::DeviceAuthFailed,
+                    format!("Xiaomi DeviceAuth received peer Alert (code={code})"),
+                ),
+            }
+            .into());
+        }
         if self.handshake.phase() == SameAccountServerPhase::Complete {
-            bail!("Xiaomi DeviceAuth sent an extra frame after completion");
+            return Err(HandshakeError::local_gate(
+                HandshakeErrorKind::InvalidState,
+                HandshakeRejectStage::DeviceAuthFailed,
+                "Xiaomi DeviceAuth sent an extra frame after completion",
+            )
+            .into());
         }
         if auth.key_index != 0 && auth.key_index != self.peer_key_index {
             if !post_auth && !awaiting_fallback && self.peer_key_index != 0 {
-                bail!("Xiaomi DeviceAuth peer key index changed during handshake");
+                return Err(HandshakeError::local_gate(
+                    HandshakeErrorKind::AuthenticationFailed,
+                    HandshakeRejectStage::DeviceAuthFailed,
+                    "Xiaomi DeviceAuth peer key index changed during handshake",
+                )
+                .into());
             }
             self.peer_key_index = auth.key_index;
         }
@@ -448,7 +510,13 @@ impl LogicalAuthSession {
         let response = self
             .handshake
             .handle_client_payload(&auth.data)
-            .context("process Xiaomi DeviceAuth client payload")?;
+            .map_err(|error| {
+                HandshakeError::local_gate(
+                    HandshakeErrorKind::AuthenticationFailed,
+                    HandshakeRejectStage::DeviceAuthFailed,
+                    format!("process Xiaomi DeviceAuth client payload: {error:#}"),
+                )
+            })?;
         let outer = self.encode_auth_payload(&response)?;
         send(&encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)?)?;
         if self.handshake.phase() == SameAccountServerPhase::WaitAccountPairClientNotify {
@@ -524,19 +592,23 @@ impl LogicalAuthSession {
             (Some(quick), _) => Some(quick),
             (None, authenticated) => authenticated,
         };
-        let mut fallback_keys = Vec::new();
-        if let Some(auth_key) = self.handshake.auth_session_key() {
-            if *auth_key != session_key {
-                fallback_keys.push(DirectionalD2dKeys::from_shared_session_key(*auth_key));
+        let primary_keys = DirectionalD2dKeys::from_shared_session_key(session_key);
+        let mut fallback_keys: Vec<DirectionalD2dKeys> = Vec::new();
+        let mut push_unique = |candidate: DirectionalD2dKeys| {
+            if !keys_equal(&candidate, &primary_keys)
+                && !fallback_keys.iter().any(|existing| keys_equal(existing, &candidate))
+            {
+                fallback_keys.push(candidate);
             }
+        };
+        if let Some(auth_key) = self.handshake.auth_session_key() {
+            push_unique(DirectionalD2dKeys::from_shared_session_key(*auth_key));
         }
         if let Some(d2d) = self.handshake.d2d_key() {
-            if *d2d != session_key {
-                fallback_keys.push(DirectionalD2dKeys::from_shared_session_key(*d2d));
-            }
+            push_unique(DirectionalD2dKeys::from_shared_session_key(*d2d));
         }
         if let Some(transport) = self.transport_keys.as_ref() {
-            fallback_keys.push(transport.clone());
+            push_unique(transport.clone());
         }
         let connected = AuthenticatedLogicalContext {
             local_id: self.local_id,
@@ -545,7 +617,7 @@ impl LogicalAuthSession {
             local_key_index: self.local_key_index,
             peer_key_index: self.peer_key_index,
             peer,
-            keys: DirectionalD2dKeys::from_shared_session_key(session_key),
+            keys: primary_keys,
             fallback_keys,
             pending_request,
             peer_service: self.peer_service.clone(),
@@ -565,5 +637,50 @@ impl LogicalAuthSession {
             bail!("Xiaomi logical protocol used an unexpected local network id");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fallback_key_tests {
+    use super::*;
+
+    #[test]
+    fn open_with_key_promotion_preserves_candidates_on_plaintext_and_promotes_on_encrypted_hit() {
+        let primary = DirectionalD2dKeys::from_shared_session_key([0x11; 32]);
+        let auth_stage = DirectionalD2dKeys::from_shared_session_key([0x22; 32]);
+        let other = DirectionalD2dKeys::from_shared_session_key([0x33; 32]);
+
+        // 1. 明文帧不得提前清空 fallback_keys。
+        let mut keys = primary.clone();
+        let mut fallbacks = vec![auth_stage.clone(), other.clone()];
+        let clear = open_with_key_promotion(&mut keys, &mut fallbacks, false, |_| Ok(42)).unwrap();
+        assert_eq!(clear, 42);
+        assert_eq!(fallbacks.len(), 2);
+
+        // 2. 加密首帧由 auth_stage 加密时，原地晋升 auth_stage 为主 keys 并清空其余候选。
+        let peer_auth_cipher = auth_stage.seal_outbound(b"fixture-request").unwrap();
+        let opened = open_with_key_promotion(&mut keys, &mut fallbacks, true, |k| {
+            k.open_inbound(&peer_auth_cipher)
+        })
+        .unwrap();
+        assert_eq!(opened, b"fixture-request");
+        assert_eq!(keys.inbound, auth_stage.inbound);
+        assert_eq!(keys.outbound, auth_stage.outbound);
+        assert!(fallbacks.is_empty());
+
+        // 3. 加密首帧命中主 keys 后立即清空 fallback_keys，旧候选不再被接受。
+        let mut keys2 = primary.clone();
+        let mut fallbacks2 = vec![auth_stage.clone()];
+        let peer_primary_cipher = primary.seal_outbound(b"fixture-primary").unwrap();
+        let opened2 = open_with_key_promotion(&mut keys2, &mut fallbacks2, true, |k| {
+            k.open_inbound(&peer_primary_cipher)
+        })
+        .unwrap();
+        assert_eq!(opened2, b"fixture-primary");
+        assert!(fallbacks2.is_empty());
+        assert!(open_with_key_promotion(&mut keys2, &mut fallbacks2, true, |k| {
+            k.open_inbound(&peer_auth_cipher)
+        })
+        .is_err());
     }
 }

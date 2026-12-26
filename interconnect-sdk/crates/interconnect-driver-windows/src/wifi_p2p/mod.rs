@@ -1,6 +1,7 @@
 //! 原生 Wi-Fi P2P 驱动，通过 SDK 通用关联契约工作。
 
 mod native;
+mod virtual_go;
 use interconnect_core::driver_api::{wifi_p2p::*, StopToken};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -63,6 +64,19 @@ impl WifiP2pDriver for WindowsWifiP2pDriver {
             P2pStatus::Ready { capabilities, .. } => capabilities,
             _ => P2pCapabilities::default(),
         }
+    }
+
+    fn switches_primary_wifi(&self) -> bool {
+        // 虚拟网卡 Autonomous GO 可用时不切换主物理 Wi-Fi；仅回退到 wlanapi 客户端入组时才会切网。
+        !self.capabilities().host_autonomous_go
+    }
+
+    fn host_group(
+        &self,
+        config: &P2pHostConfig,
+        stop: StopToken,
+    ) -> anyhow::Result<P2pHostedGroup> {
+        virtual_go::host_autonomous_go(config, stop)
     }
 
     fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {

@@ -179,7 +179,10 @@ impl AuthenticatedBle {
             return Err(StopRequested.into());
         }
         ensure!(active() && self.is_active(), "BLE 已认证线路失效");
-        ensure!(self.last_activity.elapsed() < IDLE_TIMEOUT, "BLE 认证线路空闲超时");
+        ensure!(
+            self.last_activity.elapsed() < IDLE_TIMEOUT,
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "BLE 认证线路空闲超时")
+        );
         let now = Instant::now();
         if now >= self.next_heartbeat {
             let request = build_miconnect_physical_keep_alive_request(PhysConnKeepAliveRequestFrame {
@@ -517,7 +520,18 @@ async fn connect_attempt(manager: &BleSessionManager, endpoint: BleEndpoint, ide
                 let physical = frame.phys_conn_frame.and_then(|physical| physical.frame).context("缺少 BLE 物理同步应答")?;
                 match physical {
                     phys_conn_frame::Frame::SyncDeviceInfoResponse(response) => {
-                        ensure!(!physical_confirmed && response.result_code == 0
+                        if response.result_code != 0 {
+                            return Err(crate::domain::failure::HandshakeError::wire_reject(
+                                crate::domain::failure::HandshakeErrorKind::AuthenticationFailed,
+                                response.result_code,
+                                format!(
+                                    "BLE 对端拒绝物理同步 (result_code={})",
+                                    response.result_code
+                                ),
+                            )
+                            .into());
+                        }
+                        ensure!(!physical_confirmed
                             && (response.local_medium_type == 0 || response.local_medium_type == 2),
                             "BLE 物理同步应答不符合协商介质");
                         peer_display_id = response
@@ -606,8 +620,19 @@ async fn connect_attempt(manager: &BleSessionManager, endpoint: BleEndpoint, ide
                 ensure!(logical.encrypt, "BLE MessageCenter 应答必须加密");
                 let keys = auth.keys.as_ref().context("缺少 BLE 认证密钥")?;
                 let inner = decode_protocol_logical_frame(&logical, Some(keys))?;
-                ensure!(inner.upgrade.is_none() && matches!(inner.frame, Some(Frame::Response(response)) if response.status == 0),
-                    "BLE MessageCenter 逻辑请求被拒绝");
+                ensure!(inner.upgrade.is_none(), "BLE MessageCenter 不允许隐式介质切换");
+                match inner.frame {
+                    Some(Frame::Response(response)) if response.status == 0 => {}
+                    Some(Frame::Response(response)) => {
+                        return Err(crate::domain::failure::HandshakeError::wire_reject(
+                            crate::domain::failure::HandshakeErrorKind::AuthenticationFailed,
+                            response.status,
+                            format!("BLE MessageCenter 逻辑请求被拒绝 (status={})", response.status),
+                        )
+                        .into());
+                    }
+                    _ => bail!("BLE MessageCenter 逻辑请求被拒绝"),
+                }
                 let peer = auth.handshake.peer().cloned().context("BLE 证书认证未提供对端")?;
                 let peer_key_index = auth.peer_key_index.context("BLE 证书认证未提供密钥索引")?;
                 stores.record_device_auth(identity, &peer, auth.local_key_index, peer_key_index,

@@ -322,9 +322,20 @@ impl ServiceRegistry {
         specs
     }
 
+    /// 返回全部已注册的服务规范（不论当前启用状态，按 `canonical_name` 升序排列）。
+    pub fn registered_specifications(&self) -> Vec<ServiceSpec> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut specs: Vec<_> = state
+            .services
+            .values()
+            .map(|entry| entry.spec.clone())
+            .collect();
+        specs.sort_by(|a, b| a.canonical_name.cmp(&b.canonical_name));
+        specs
+    }
+
     pub(crate) fn route_specifications(&self) -> Vec<ServiceSpec> {
-        self.state.read().unwrap_or_else(|e| e.into_inner()).services.values()
-            .map(|entry| entry.spec.clone()).collect()
+        self.registered_specifications()
     }
 
     /// 协议会话认证完成后调用。未注册、关闭、认证或介质策略不匹配时不启动回调。
