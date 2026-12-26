@@ -8,6 +8,13 @@ if [[ -z "$VERSION" ]]; then
   echo "无法从 Cargo.toml 读取版本号" >&2
   exit 1
 fi
+# 支持 CI 传入 RELEASE_VERSION（如 0.1.0-nightly.20261225.da220f1）覆盖安装包命名版本；
+# 本地未设置时默认沿用 Cargo.toml 中的正式版本号。
+PACKAGE_VERSION="${RELEASE_VERSION:-$VERSION}"
+if [[ ! "$PACKAGE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+  echo "无效的发布版本号格式: $PACKAGE_VERSION" >&2
+  exit 1
+fi
 ARCH=$(dpkg --print-architecture 2>/dev/null || uname -m)
 case "$ARCH" in
   amd64|x86_64) ARCH=amd64 ;;
@@ -15,17 +22,22 @@ case "$ARCH" in
 esac
 
 DIST_DIR=${DIST_DIR:-"$ROOT_DIR/dist"}
-RELEASE_NAME="xiaomi-interconnect-${VERSION}-linux-${ARCH}"
+RELEASE_NAME="xiaomi-interconnect-${PACKAGE_VERSION}-linux-${ARCH}"
 BUNDLE_DIR="$DIST_DIR/$RELEASE_NAME-bundle"
 STAGE_DIR="$DIST_DIR/$RELEASE_NAME"
 DEB_ROOT="$DIST_DIR/$RELEASE_NAME-deb"
 
 rm -rf -- "$STAGE_DIR" "$DEB_ROOT" "$BUNDLE_DIR"
+rm -f -- \
+  "$DIST_DIR/$RELEASE_NAME.tar.gz" \
+  "$DIST_DIR/$RELEASE_NAME.deb" \
+  "$DIST_DIR/$RELEASE_NAME.AppImage" \
+  "$DIST_DIR/$RELEASE_NAME.sha256"
 mkdir -p "$DIST_DIR"
 
 echo '构建 Rust 原生二进制与 GPUI 客户端...'
 GIT_REVISION=$(git -C "$ROOT_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo source)
-BUILD_ID="${VERSION}+${GIT_REVISION}.$(date -u +%Y%m%d%H%M%S)"
+BUILD_ID="${CLIPBOARD_SYNC_BUILD_ID:-${PACKAGE_VERSION}+${GIT_REVISION}.$(date -u +%Y%m%d%H%M%S)}"
 
 (cd "$ROOT_DIR" && CLIPBOARD_SYNC_BUILD_ID="$BUILD_ID" cargo build --release \
   --bin xiaomi_interconnect)
@@ -42,7 +54,7 @@ install -m 0755 "$ROOT_DIR/scripts/packaging/install.sh" "$STAGE_DIR/install.sh"
 install -m 0755 "$ROOT_DIR/scripts/packaging/uninstall.sh" "$STAGE_DIR/uninstall.sh"
 install -m 0644 "$ROOT_DIR/scripts/packaging/desktop_entries.sh" "$STAGE_DIR/desktop_entries.sh"
 cat > "$STAGE_DIR/README.txt" <<EOF
-小米互联 Linux release ${VERSION}
+小米互联 Linux release ${PACKAGE_VERSION}
 
 安装（无需 sudo，推荐）：
   ./install.sh
@@ -87,9 +99,11 @@ title=Xiaomi Interconnect
 description=Xiaomi HyperOS Continuity KCP, mDNS discovery and MiShare TCP transfer
 ports=5353,52117:52160/udp|14929:14960/tcp
 EOF
+# Debian 版本号规范中 `~` 表示预发布（排序低于对应正式版），将 SemVer 首个 `-` 转为 `~`。
+DEB_VERSION="${PACKAGE_VERSION/-/\~}"
 cat > "$DEB_ROOT/DEBIAN/control" <<EOF
 Package: xiaomi-interconnect
-Version: ${VERSION}
+Version: ${DEB_VERSION}
 Section: utils
 Priority: optional
 Architecture: ${ARCH}

@@ -1,0 +1,715 @@
+name: Release
+
+run-name: Release (${{ inputs.channel }}) · ${{ github.ref_name }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: '发布通道 (nightly: 滚动预发布 / release: 正式版)'
+        required: true
+        default: 'nightly'
+        type: choice
+        options:
+          - nightly
+          - release
+      overwrite_existing_tag:
+        description: '允许覆盖已存在的正式版 Tag (仅 release 通道生效)'
+        required: false
+        default: false
+        type: boolean
+
+# 默认最小权限：构建任务仅需读取代码，仅 publish-release 阶段授予 contents: write。
+permissions:
+  contents: read
+
+# 同通道串行执行，避免自托管运行器与滚动 nightly 标签发生并发竞争。
+concurrency:
+  group: release-${{ inputs.channel }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    # 统一计算本次发布的版本、标签与 build_id 作为全流水线单一事实源，
+    # 并在编译前完成正式版 Tag 冲突预检，避免跨平台长耗时构建后才发现版本冲突。
+    runs-on: [self-hosted, linux, x64]
+    outputs:
+      channel: ${{ steps.meta.outputs.channel }}
+      base_version: ${{ steps.meta.outputs.base_version }}
+      release_version: ${{ steps.meta.outputs.release_version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      title: ${{ steps.meta.outputs.title }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      make_latest: ${{ steps.meta.outputs.make_latest }}
+      build_id: ${{ steps.meta.outputs.build_id }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      build_time_iso: ${{ steps.meta.outputs.build_time_iso }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: 解析发布通道与版本元数据
+        id: meta
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          OVERWRITE_EXISTING_TAG: ${{ inputs.overwrite_existing_tag }}
+        run: |
+          set -euo pipefail
+
+          BASE_VERSION=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -1)
+          if [[ ! "$BASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::无法从 Cargo.toml 解析合法的主版本号（期望 MAJOR.MINOR.PATCH），实际值: '${BASE_VERSION}'"
+            exit 1
+          fi
+
+          SHORT_SHA=$(git rev-parse --short=7 HEAD)
+          REV12=$(git rev-parse --short=12 HEAD)
+          BUILD_TS=$(date -u +%Y%m%d%H%M%S)
+          BUILD_DATE="${BUILD_TS:0:8}"
+          BUILD_TIME_ISO=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
+
+          case "$CHANNEL" in
+            release)
+              TAG="v${BASE_VERSION}"
+              if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+                if [[ "$OVERWRITE_EXISTING_TAG" != "true" ]]; then
+                  echo "::error::正式版标签 ${TAG} 已存在于远端！请先升级 Cargo.toml 版本号，或在手动触发时勾选 overwrite_existing_tag。"
+                  exit 1
+                fi
+                echo "::warning::正式版标签 ${TAG} 已存在，已按 overwrite_existing_tag=true 允许覆盖更新。"
+              fi
+              RELEASE_VERSION="${BASE_VERSION}"
+              TITLE="Xiaomi Interconnect ${TAG}"
+              PRERELEASE="false"
+              MAKE_LATEST="true"
+              BUILD_ID="${BASE_VERSION}+${REV12}.${BUILD_TS}"
+              ;;
+            nightly)
+              TAG="nightly"
+              RELEASE_VERSION="${BASE_VERSION}-nightly.${BUILD_DATE}.${SHORT_SHA}"
+              TITLE="Xiaomi Interconnect Nightly (${BUILD_DATE} · ${SHORT_SHA})"
+              PRERELEASE="true"
+              MAKE_LATEST="false"
+              BUILD_ID="${RELEASE_VERSION}+${BUILD_TS}"
+              ;;
+            *)
+              echo "::error::未知的发布通道: ${CHANNEL}"
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "channel=${CHANNEL}"
+            echo "base_version=${BASE_VERSION}"
+            echo "release_version=${RELEASE_VERSION}"
+            echo "tag=${TAG}"
+            echo "title=${TITLE}"
+            echo "prerelease=${PRERELEASE}"
+            echo "make_latest=${MAKE_LATEST}"
+            echo "build_id=${BUILD_ID}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "build_time_iso=${BUILD_TIME_ISO}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### 发布元数据"
+            echo ""
+            echo "| 字段 | 值 |"
+            echo "| :--- | :--- |"
+            echo "| 通道 | \`${CHANNEL}\` |"
+            echo "| 分支/引用 | \`${GITHUB_REF_NAME}\` (\`${SHORT_SHA}\`) |"
+            echo "| 发布版本号 | \`${RELEASE_VERSION}\` |"
+            echo "| GitHub Tag | \`${TAG}\` |"
+            echo "| Release 标题 | ${TITLE} |"
+            echo "| Pre-release / Latest | \`prerelease=${PRERELEASE}\` / \`make_latest=${MAKE_LATEST}\` |"
+            echo "| Build ID | \`${BUILD_ID}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build-linux:
+    needs: prepare
+    # 自托管运行器：本仓库在本机注册的 Linux x64 runner。
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install system dependencies
+        # 本机无免密 sudo 时跳过安装；构建依赖需提前在本机装好，缺失则后续构建报错。
+        run: |
+          if sudo -n true 2>/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y \
+              libx11-dev libxfixes-dev libxrandr-dev libxtst-dev \
+              libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev \
+              libsecret-1-dev libsqlite3-dev libdbus-1-dev cmake clang pkg-config \
+              libgtk-3-dev libavahi-client-dev dpkg-dev ninja-build libfuse2 file ripgrep
+          else
+            echo "::warning::no passwordless sudo; assuming system deps already installed on self-hosted runner"
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Configure local PATH
+        run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Ensure ripgrep (rg)
+        # 自托管 runner 无免密 sudo 且缺少 rg 时，安装到持久化的 $CARGO_HOME/bin 供后续复用。
+        run: command -v rg || cargo install --locked ripgrep
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: 验证桌面应用、互联 SDK 与依赖边界
+        run: bash scripts/verify.sh
+
+      - name: Build Release Packages (tar.gz, DEB, AppImage)
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+          CLIPBOARD_SYNC_BUILD_ID: ${{ needs.prepare.outputs.build_id }}
+        run: |
+          # 仅清理历史产物文件，保留可能缓存的 dist/appimagetool。
+          rm -f dist/xiaomi-interconnect-*
+          chmod +x scripts/package_release.sh
+          ./scripts/package_release.sh
+
+      - name: Upload Linux tar.gz artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-tarball
+          path: |
+            dist/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-linux-amd64.tar.gz
+            dist/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-linux-amd64.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload Linux DEB artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-deb
+          path: dist/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-linux-amd64.deb
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload Linux AppImage artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-appimage
+          path: dist/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-linux-amd64.AppImage
+          # AppImage 依赖外部 appimagetool 下载，缺失时脚本会跳过 → 降级为警告。
+          if-no-files-found: warn
+          retention-days: 3
+
+  build-windows:
+    needs: prepare
+    # 与 Linux 同机：通过 cargo-xwin 交叉编译 x86_64-pc-windows-msvc。
+    # D3D11 着色器字节码已预编译进 assets/windows/gpui_d3d11_shaders（由 .cargo/config.toml 注入 GPUI_SHADERS_DIR），
+    # CI 无需 Wine/fxc；仅需要 ~/.local/bin 下的 llvm-lib/lld-link/llvm-rc。
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Configure local toolchain PATH
+        # 让门禁的 cargo xwin check 与后续打包步骤统一可见 ~/.local/bin 下的 llvm 工具，并在缺失时提前失败。
+        run: |
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          for tool in llvm-lib lld-link llvm-rc; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "::error::自托管 runner 缺少交叉编译工具 ${tool}（请检查 ~/.local/bin 或 PATH）"
+              exit 1
+            fi
+          done
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install cargo-xwin
+        run: command -v cargo-xwin || cargo install cargo-xwin
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Windows 全目标与 SDK 依赖门禁
+        run: |
+          python3 interconnect-sdk/scripts/check_dependencies.py --target x86_64-pc-windows-msvc --app-manifest Cargo.toml
+          cargo xwin check --locked --all-targets --target x86_64-pc-windows-msvc
+
+      - name: Build Windows release zip (cargo-xwin cross)
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+          CLIPBOARD_SYNC_BUILD_ID: ${{ needs.prepare.outputs.build_id }}
+        run: |
+          rm -f dist/xiaomi-interconnect-*
+          chmod +x scripts/package_release_win.sh
+          ./scripts/package_release_win.sh
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-dist
+          path: |
+            dist/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-windows-x64.zip
+            dist/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-windows-x64.zip.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+  build-macos:
+    needs: prepare
+    # 在 GitHub 托管 macos-latest（Apple Silicon，含 Xcode/actool/swiftc/hdiutil/codesign）上
+    # 原生构建 arm64 并交叉构建 Intel x86_64。
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - name: Ensure ripgrep (rg)
+        run: command -v rg || brew install ripgrep
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: 验证桌面应用、互联 SDK 与依赖边界 (macOS)
+        # x86_64-apple-darwin 仅执行依赖边界审计，避免在 macOS 托管运行器上重复编译一套 debug 依赖；
+        # 下一步 release 打包会完整编译 x86_64-apple-darwin。
+        run: |
+          bash scripts/verify.sh
+          python3 interconnect-sdk/scripts/check_dependencies.py --target x86_64-apple-darwin --app-manifest Cargo.toml
+
+      - name: Build macOS release packages (arm64 & x86_64)
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+          CLIPBOARD_SYNC_BUILD_ID: ${{ needs.prepare.outputs.build_id }}
+        run: |
+          chmod +x scripts/package_release_macos.sh
+          ./scripts/package_release_macos.sh --arch arm64
+          ./scripts/package_release_macos.sh --arch x86_64
+          for arch in arm64 x86_64; do
+            for ext in dmg dmg.sha256 zip zip.sha256; do
+              artifact="dist/xiaomi-interconnect-${RELEASE_VERSION}-macos-${arch}.${ext}"
+              test -f "$artifact" || { echo "::error::缺少 macOS 发布产物: ${artifact}"; exit 1; }
+            done
+          done
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-dist
+          path: |
+            dist/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-macos-arm64.dmg
+            dist/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-macos-arm64.dmg.sha256
+            dist/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-macos-arm64.zip
+            dist/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-macos-arm64.zip.sha256
+            dist/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-macos-x86_64.dmg
+            dist/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-macos-x86_64.dmg.sha256
+            dist/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-macos-x86_64.zip
+            dist/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-macos-x86_64.zip.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+  publish-release:
+    needs: [prepare, build-linux, build-windows, build-macos]
+    runs-on: [self-hosted, linux, x64]
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download Linux tar.gz artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-tarball
+          path: release-assets
+
+      - name: Download Linux DEB artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-deb
+          path: release-assets
+
+      - name: Download Linux AppImage artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-appimage
+          path: release-assets
+        continue-on-error: true  # AppImage 可能未生成（if-no-files-found: warn）
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-dist
+          path: release-assets
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: macos-dist
+          path: release-assets
+
+      - name: 生成统一校验清单 (SHA256SUMS.txt)
+        run: |
+          set -euo pipefail
+          (
+            cd release-assets
+            shopt -s nullglob
+            PKG_FILES=()
+            for f in xiaomi-interconnect-*; do
+              case "$f" in
+                *.sha256) continue ;;
+              esac
+              PKG_FILES+=("$f")
+            done
+            if [[ "${#PKG_FILES[@]}" -eq 0 ]]; then
+              echo "::error::release-assets 目录中未找到任何安装包文件"
+              exit 1
+            fi
+            sha256sum "${PKG_FILES[@]}" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: 生成发布说明 (RELEASE_NOTES.md)
+        env:
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+          BUILD_TIME_ISO: ${{ needs.prepare.outputs.build_time_iso }}
+        run: |
+          set -euo pipefail
+
+          # 仅选取语义化正式版标签（vX.Y.Z）作为变更基线，排除 nightly 等预发布标签。
+          PREV_TAG=$(git tag --list 'v*' --sort=-version:refname \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            | grep -Fxv "$TAG" \
+            | head -n 1 || true)
+
+          export PREV_TAG
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import pathlib
+
+          channel = os.environ["CHANNEL"]
+          release_version = os.environ["RELEASE_VERSION"]
+          tag = os.environ["TAG"]
+          short_sha = os.environ["SHORT_SHA"]
+          build_time_iso = os.environ["BUILD_TIME_ISO"]
+          github_sha = os.environ["GITHUB_SHA"]
+          ref_name = os.environ["GITHUB_REF_NAME"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          prev_tag = os.environ.get("PREV_TAG", "").strip()
+
+          git_range = [f"{prev_tag}..HEAD"] if prev_tag else ["-n", "20", "HEAD"]
+          proc = subprocess.run(
+              ["git", "log", *git_range, "--no-merges", "--pretty=format:%h\t%s"],
+              check=False,
+              text=True,
+              stdout=subprocess.PIPE,
+          )
+          raw_commits = []
+          for line in proc.stdout.splitlines():
+              if "\t" not in line:
+                  continue
+              sha, subj = line.split("\t", 1)
+              subj = subj.strip()
+              if subj:
+                  raw_commits.append((sha.strip(), subj))
+
+          cc_re = re.compile(r"^([a-zA-Z]+)(?:\([^)]*\))?(!)?:\s*(.+)$")
+          buckets = {"新增": [], "修复": [], "优化": [], "更新": []}
+          ignored_types = {"ci", "chore", "docs", "test", "style", "build"}
+
+          def fmt_item(desc: str, sha: str) -> str:
+              return f"- {desc} (`{sha}`)" if channel == "nightly" else f"- {desc}"
+
+          for sha, subj in raw_commits:
+              m = cc_re.match(subj)
+              if m:
+                  kind = m.group(1).lower()
+                  breaking = bool(m.group(2))
+                  desc = m.group(3).strip()
+                  if not desc:
+                      continue
+                  if kind == "feat" or breaking:
+                      buckets["新增"].append(fmt_item(desc, sha))
+                  elif kind == "fix":
+                      buckets["修复"].append(fmt_item(desc, sha))
+                  elif kind in ("perf", "refactor"):
+                      buckets["优化"].append(fmt_item(desc, sha))
+                  elif kind in ignored_types:
+                      continue
+                  else:
+                      buckets["更新"].append(fmt_item(desc, sha))
+              else:
+                  buckets["更新"].append(fmt_item(subj, sha))
+
+          if not any(buckets.values()):
+              if raw_commits:
+                  for sha, subj in raw_commits[:10]:
+                      m = cc_re.match(subj)
+                      desc = m.group(3).strip() if m else subj
+                      buckets["更新"].append(fmt_item(desc, sha))
+              elif prev_tag:
+                  buckets["更新"].append(f"- 基于 {prev_tag} 当前提交构建，无新增提交")
+              else:
+                  buckets["更新"].append("- 常规维护与构建更新")
+
+          lines = []
+          if channel == "nightly":
+              lines.extend([
+                  "> [!WARNING]",
+                  f"> **Nightly 预发布构建（Pre-release）**：此版本基于开发分支最新代码构建，仅供抢先体验与问题验证，可能包含未完全验证的改动；日常稳定使用请前往 [Latest Release](https://github.com/{repo}/releases/latest)。",
+                  "",
+                  f"- **构建版本**：`{release_version}`",
+                  f"- **构建提交**：`{github_sha}`（引用：`{ref_name}`）",
+                  f"- **构建时间**：`{build_time_iso}`",
+                  "",
+                  f"## 自 {prev_tag} 以来的变更" if prev_tag else f"## 近期变更 ({short_sha})",
+              ])
+          else:
+              lines.append(f"## 更新日志 ({prev_tag} -> {tag})" if prev_tag else f"## 更新日志 ({tag})")
+
+          for title in ("新增", "修复", "优化", "更新"):
+              items = buckets[title]
+              if not items:
+                  continue
+              lines.append("")
+              lines.append(f"### {title}")
+              lines.extend(items)
+
+          if channel == "release" and prev_tag:
+              lines.extend([
+                  "",
+                  f"完整变更对比：https://github.com/{repo}/compare/{prev_tag}...{tag}",
+              ])
+
+          lines.extend([
+              "",
+              "### 安装包说明",
+              f"- **Linux AppImage**：`xiaomi-interconnect-{release_version}-linux-amd64.AppImage`（单文件免安装，赋予执行权限直接运行）",
+              f"- **Debian / Ubuntu**：`xiaomi-interconnect-{release_version}-linux-amd64.deb`（`sudo dpkg -i` 系统级安装）",
+              f"- **Linux 便携归档**：`xiaomi-interconnect-{release_version}-linux-amd64.tar.gz`（含 `install.sh` 单用户安装脚本）",
+              f"- **Windows x64**：`xiaomi-interconnect-{release_version}-windows-x64.zip`（解压后直接运行 `xiaomi_interconnect.exe`）",
+              f"- **macOS Apple Silicon (M 系列)**：`xiaomi-interconnect-{release_version}-macos-arm64.dmg` / `.zip`（拖入「应用程序」后运行；未公证版本首次打开如遇提示请在系统设置「隐私与安全性」中放行）",
+              f"- **macOS Intel**：`xiaomi-interconnect-{release_version}-macos-x86_64.dmg` / `.zip`",
+              "- **完整性校验**：`SHA256SUMS.txt`（以及各平台独立 `.sha256` 文件）",
+          ])
+
+          pathlib.Path("RELEASE_NOTES.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+
+      - name: 生成自动更新清单 (update-manifest.json)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          BASE_VERSION: ${{ needs.prepare.outputs.base_version }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          BUILD_ID: ${{ needs.prepare.outputs.build_id }}
+          GIT_SHA: ${{ github.sha }}
+          BUILD_TIME_ISO: ${{ needs.prepare.outputs.build_time_iso }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import sys
+          import urllib.request
+
+          assets_dir = pathlib.Path("release-assets")
+          sums_path = assets_dir / "SHA256SUMS.txt"
+          notes_path = pathlib.Path("RELEASE_NOTES.md")
+
+          channel = os.environ["CHANNEL"]
+          base_version = os.environ["BASE_VERSION"]
+          release_version = os.environ["RELEASE_VERSION"]
+          tag = os.environ["TAG"]
+          build_id = os.environ["BUILD_ID"]
+          git_sha = os.environ["GIT_SHA"]
+          build_time_iso = os.environ["BUILD_TIME_ISO"]
+          repo = os.environ["REPO"]
+
+          suffix_map = [
+              ("-macos-arm64.zip", "macos-arm64", "zip"),
+              ("-macos-arm64.dmg", "macos-arm64", "dmg"),
+              ("-macos-x86_64.zip", "macos-x86_64", "zip"),
+              ("-macos-x86_64.dmg", "macos-x86_64", "dmg"),
+              ("-windows-x64.zip", "windows-x64", "zip"),
+              ("-linux-amd64.AppImage", "linux-amd64", "appimage"),
+              ("-linux-amd64.tar.gz", "linux-amd64", "tar.gz"),
+              ("-linux-amd64.deb", "linux-amd64", "deb"),
+          ]
+
+          assets = []
+          for raw_line in sums_path.read_text(encoding="utf-8").splitlines():
+              line = raw_line.strip()
+              if not line:
+                  continue
+              parts = line.split()
+              if len(parts) < 2:
+                  continue
+              digest = parts[0].lower()
+              name = parts[-1].lstrip("*")
+              matched = None
+              for suffix, platform, kind in suffix_map:
+                  if name.endswith(suffix):
+                      matched = (platform, kind)
+                      break
+              if matched is None:
+                  continue
+              file_path = assets_dir / name
+              if not file_path.is_file():
+                  print(f"::error::SHA256SUMS.txt 引用的产物不存在: {name}", file=sys.stderr)
+                  sys.exit(1)
+              platform, kind = matched
+              assets.append({
+                  "name": name,
+                  "platform": platform,
+                  "kind": kind,
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+                  "sha256": digest,
+                  "size": file_path.stat().st_size,
+              })
+
+          platforms = {item["platform"] for item in assets}
+          required = {"linux-amd64", "windows-x64", "macos-arm64", "macos-x86_64"}
+          missing = sorted(required - platforms)
+          if missing:
+              print(f"::error::update-manifest.json 缺少平台产物: {', '.join(missing)}", file=sys.stderr)
+              sys.exit(1)
+
+          recent_releases = []
+          gh_token = os.environ.get("GH_TOKEN", "").strip()
+          semver_tag_re = re.compile(r"^v?(\d+\.\d+\.\d+)$")
+          if gh_token:
+              try:
+                  req = urllib.request.Request(
+                      f"https://api.github.com/repos/{repo}/releases?per_page=15",
+                      headers={
+                          "Accept": "application/vnd.github+json",
+                          "Authorization": f"Bearer {gh_token}",
+                          "X-GitHub-Api-Version": "2022-11-28",
+                          "User-Agent": "xiaomi-interconnect-ci",
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=10) as resp:
+                      items = json.loads(resp.read().decode("utf-8"))
+                  for item in items:
+                      if item.get("draft") or item.get("prerelease"):
+                          continue
+                      item_tag = (item.get("tag_name") or "").strip()
+                      if not item_tag or item_tag == tag:
+                          continue
+                      matched_ver = semver_tag_re.match(item_tag)
+                      if not matched_ver:
+                          continue
+                      recent_releases.append({
+                          "version": matched_ver.group(1),
+                          "published_at_utc": item.get("published_at") or "",
+                          "notes_markdown": item.get("body") or "",
+                      })
+                      if len(recent_releases) >= 8:
+                          break
+              except Exception as err:
+                  print(f"::warning::拉取历史正式版日志失败，跳过 recent_releases 聚合: {err}", file=sys.stderr)
+
+          manifest = {
+              "schema_version": 1,
+              "channel": channel,
+              "base_version": base_version,
+              "release_version": release_version,
+              "tag": tag,
+              "build_id": build_id,
+              "git_sha": git_sha,
+              "published_at_utc": build_time_iso,
+              "html_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "notes_markdown": notes_path.read_text(encoding="utf-8") if notes_path.is_file() else "",
+              "recent_releases": recent_releases,
+              "assets": assets,
+          }
+
+          out_path = assets_dir / "update-manifest.json"
+          out_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          print(f"已生成 {out_path}（包含 {len(assets)} 个平台产物，{len(recent_releases)} 条历史正式版日志）")
+          PY
+
+      - name: 清理旧 Nightly Release 并同步远端 Tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          OVERWRITE_EXISTING_TAG: ${{ inputs.overwrite_existing_tag }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$CHANNEL" == "nightly" ]]; then
+            # 仅在三端全部构建成功后才删除上一期 nightly Release，
+            # 防止带旧日期/SHA 的历史安装包堆积，同时刷新发布时间戳。
+            RESPONSE=$(curl -sS -w "\n%{http_code}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/nightly")
+            HTTP_CODE=$(printf '%s\n' "$RESPONSE" | tail -n 1)
+            BODY=$(printf '%s\n' "$RESPONSE" | sed '$d')
+
+            if [[ "$HTTP_CODE" == "200" ]]; then
+              RELEASE_ID=$(printf '%s' "$BODY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+              echo "删除旧的 nightly Release (id=${RELEASE_ID})..."
+              curl -fsSL -X DELETE \
+                -H "Accept: application/vnd.github+json" \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}"
+            elif [[ "$HTTP_CODE" != "404" ]]; then
+              echo "::error::查询现有 nightly Release 失败 (HTTP ${HTTP_CODE}): ${BODY}"
+              exit 1
+            fi
+
+            # GitHub Releases API 对已存在 tag 会忽略 target_commitish，
+            # 因此显式强推 refs/tags/nightly 指向本次提交。
+            git tag -f nightly "${GITHUB_SHA}"
+            git push --force origin refs/tags/nightly
+          elif [[ "$CHANNEL" == "release" && "$OVERWRITE_EXISTING_TAG" == "true" ]]; then
+            if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+              git tag -f "${TAG}" "${GITHUB_SHA}"
+              git push --force origin "refs/tags/${TAG}"
+            fi
+          fi
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: ${{ needs.prepare.outputs.title }}
+          target_commitish: ${{ github.sha }}
+          body_path: RELEASE_NOTES.md
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.prepare.outputs.make_latest }}
+          generate_release_notes: false
+          files: release-assets/*
+          fail_on_unmatched_files: true

@@ -38,7 +38,9 @@ BIN_PATH="${BIN_PATH:-}"
 # 统一管理临时目录生命周期，避免多处覆盖 EXIT trap 导致残留。
 CLEANUP_DIRS=()
 cleanup() {
-    for dir in "${CLEANUP_DIRS[@]:-}"; do
+    # 兼容 macOS 默认 Bash 3.2 在 set -u 下展开空数组报错的问题。
+    [[ ${#CLEANUP_DIRS[@]} -gt 0 ]] || return 0
+    for dir in "${CLEANUP_DIRS[@]}"; do
         [[ -n "$dir" ]] && rm -rf "$dir"
     done
 }
@@ -99,12 +101,19 @@ esac
 
 VERSION="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$ROOT_DIR/Cargo.toml" | head -1)"
 [[ -n "$VERSION" ]] || { echo "错误：无法从 Cargo.toml 读取版本号" >&2; exit 1; }
+# 支持 CI 传入 RELEASE_VERSION（如 0.1.0-nightly.20261225.da220f1）覆盖安装包命名版本；
+# 本地未设置时默认沿用 Cargo.toml 中的正式版本号。
+PACKAGE_VERSION="${RELEASE_VERSION:-$VERSION}"
+if [[ ! "$PACKAGE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+    echo "错误：无效的发布版本号格式: $PACKAGE_VERSION" >&2
+    exit 1
+fi
 
 GIT_REVISION="source"
 if git -C "$ROOT_DIR" rev-parse --short=12 HEAD >/dev/null 2>&1; then
     GIT_REVISION="$(git -C "$ROOT_DIR" rev-parse --short=12 HEAD)"
 fi
-BUILD_ID="${VERSION}+${GIT_REVISION}.$(date +%Y%m%d%H%M%S)"
+BUILD_ID="${CLIPBOARD_SYNC_BUILD_ID:-${PACKAGE_VERSION}+${GIT_REVISION}.$(date -u +%Y%m%d%H%M%S)}"
 
 if [[ -z "$BIN_PATH" ]]; then
     if [[ "$ARCH" == "$HOST_ARCH" ]]; then
@@ -236,6 +245,8 @@ if [[ -n "$ICON_NAME_ENTRY" ]]; then
 "
 fi
 
+# 宿主 App 与 FinderSync 扩展的 CFBundleShortVersionString / CFBundleVersion 保持纯数字主版本号，
+# 避免 macOS pluginkit 因预发布后缀拒绝注册扩展；通道与构建标识写入产物名和 CLIPBOARD_SYNC_BUILD_ID。
 cat > "$APP_DIR/Contents/Info.plist" <<PLIST_EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -363,7 +374,7 @@ else
     echo "警告：未找到 codesign，跳过代码签名" >&2
 fi
 
-RELEASE_NAME="xiaomi-interconnect-${VERSION}-macos-${ARCH}"
+RELEASE_NAME="xiaomi-interconnect-${PACKAGE_VERSION}-macos-${ARCH}"
 
 if [[ "$NO_ZIP" -eq 0 ]]; then
     ZIP_PATH="$DIST_DIR/${RELEASE_NAME}.zip"
@@ -414,4 +425,4 @@ fi
 if [[ "$NO_ZIP" -ne 0 && "$NO_DMG" -ne 0 ]]; then
     echo "已装配 $APP_DIR"
 fi
-echo "版本 $VERSION / 目标 $TARGET_TRIPLE"
+echo "版本 $PACKAGE_VERSION / 目标 $TARGET_TRIPLE"

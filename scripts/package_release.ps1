@@ -50,12 +50,18 @@ function Get-HostTriple {
 }
 
 $Version = Get-CargoVersion
+# 支持 CI 传入 RELEASE_VERSION（如 0.1.0-nightly.20261225.da220f1）覆盖安装包命名版本；
+# 本地未设置时默认沿用 Cargo.toml 中的正式版本号。
+$PackageVersion = if ($env:RELEASE_VERSION) { $env:RELEASE_VERSION } else { $Version }
+if ($PackageVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$') {
+    throw "无效的发布版本号格式: $PackageVersion"
+}
 $Triple = Get-HostTriple
 if ($Triple -notmatch '^x86_64-pc-windows-') {
     Write-Warning "当前宿主三元组为 $Triple，仅 x86_64-pc-windows-msvc 经过验证。"
 }
 $ArchName = if ($Triple -like 'aarch64*') { 'arm64' } elseif ($Triple -like 'i686*') { 'x86' } else { 'x64' }
-$ReleaseName = "xiaomi-interconnect-$Version-windows-$ArchName"
+$ReleaseName = "xiaomi-interconnect-$PackageVersion-windows-$ArchName"
 
 $GitRevision = 'source'
 try {
@@ -66,7 +72,11 @@ try {
 } catch {
     # 非 git 检出目录也能打包。
 }
-$BuildId = "$Version+$GitRevision.$(Get-Date -Format 'yyyyMMddHHmmss')"
+$BuildId = if ($env:CLIPBOARD_SYNC_BUILD_ID) {
+    $env:CLIPBOARD_SYNC_BUILD_ID
+} else {
+    "$PackageVersion+$GitRevision.$((Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss'))"
+}
 
 if (-not $SkipBuild) {
     Write-Host '构建 Rust 原生二进制与 GPUI 客户端...'
@@ -124,10 +134,15 @@ New-Item -ItemType Directory -Path $ReleaseDir -Force | Out-Null
 Copy-Item -LiteralPath $Required[0] -Destination $ReleaseDir
 
 $Readme = @"
-小米互联 Windows 发布包 $Version
+小米互联 Windows 发布包 $PackageVersion
 
 直接运行：xiaomi_interconnect.exe
   首次登录后可用「设置 → 开机自启」写入注册表自启项（带 --hidden，窗口最小化到托盘）。
+
+防火墙放行说明：
+  Windows 下 Wi-Fi Direct 虚拟网卡默认划归「公用网络」，若防火墙拦截本程序入站端口，会导致
+  小米互传或投屏等待超时。可在应用内「设置 → 系统诊断」点击「一键放行防火墙」，或以管理员
+  身份运行：xiaomi_interconnect.exe --configure-firewall
 
 目录说明：
   xiaomi_interconnect.exe  桌面客户端 / 托盘 / 运行时 / 入站服务（单进程多线程，图片已内嵌）
@@ -151,4 +166,4 @@ if (-not $NoZip) {
 } else {
     Write-Host "已装配 $ReleaseDir"
 }
-Write-Host "版本 $Version / 宿主 $Triple"
+Write-Host "版本 $PackageVersion / 宿主 $Triple"
