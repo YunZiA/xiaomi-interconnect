@@ -4,6 +4,7 @@ pub mod about;
 pub mod account;
 pub mod diagnostics;
 mod device_profile;
+mod lan_receiver;
 mod join_code;
 pub mod general;
 pub mod interconnect;

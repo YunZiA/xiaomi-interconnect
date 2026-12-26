@@ -456,7 +456,7 @@ mod winrt {
                         passphrase,
                         local_addr,
                         interface: NetworkInterfaceId(iface_name),
-                        channel_or_freq: config.preferred_frequency_mhz,
+                        channel_or_freq: native::hosted_channel(local_addr),
                         mac_addr,
                         guard: Box::new(guard),
                     });

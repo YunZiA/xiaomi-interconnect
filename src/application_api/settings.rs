@@ -111,6 +111,32 @@ impl SettingsApi<'_> {
             .map_err(|_| AppError::Internal("macbook_enrolment_failed".into()))
     }
 
+    /// 用户单独确认后申请接收证书并启用。切换开关无权申请证书。
+    pub(crate) async fn enrol_lan_receiver(&self, account_generation: u64) -> AppResult<()> {
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc.request_async(RpcRequest::SettingsEnrolLanReceiver { account_generation }).await? {
+                RpcResponse::Unit => Ok(()),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
+        let runtime = self.0.active_runtime()?.clone();
+        crate::host::async_rt::spawn(async move {
+            runtime.enrol_lan_receiver(account_generation).await
+        }).await.map_err(|_| AppError::Cancelled)?
+            .map_err(|_| AppError::Internal("lan_receiver_enrolment_failed".into()))
+    }
+
+    pub(crate) async fn set_lan_receiver(&self, account_generation: u64, enabled: bool) -> AppResult<()> {
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc.request_async(RpcRequest::SettingsSetLanReceiver { account_generation, enabled }).await? {
+                RpcResponse::Unit => Ok(()),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
+        self.0.run(move |rt| rt.set_lan_receiver(account_generation, enabled)
+            .map_err(|_| AppError::Internal("lan_receiver_update_failed".into()))).await
+    }
+
     pub(crate) async fn device_join_code(&self) -> AppResult<DeviceJoinCode> {
         if let Some(ipc) = self.0.ipc_client() {
             return match ipc.request_async(RpcRequest::SettingsDeviceJoinCode).await? {

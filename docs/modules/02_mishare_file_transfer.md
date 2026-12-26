@@ -1,5 +1,27 @@
 # 模块 02：小米互传与隔空投送 (`MiShare`)
 
+## 小米电脑双身份局域网接收
+
+在「设置 → 设备互联」保持「小米电脑」和跨设备流转开启。在「网络与直连」打开「纯局域网接收」，首次点击「确认申请并开启」才会向小米申请第二份设备证书。手机和电脑需登录同一账号，并能在局域网内互相发现、访问。手机分享时选择名称带「（局域网）」的目标。手机可能缓存或合并名称，需结合电脑的监听状态和传输介质判定。
+
+- 主身份 `PC (4)` 保留原证书、发现、剪贴板、通知、投屏、互传收发和直连策略。手机选中原目标仍可能请求 P2P。副身份失败时不代替用户改选主目标。
+- 副身份 `OTHER_PC (21)` 使用独立设备 ID、证书、可信库和 KCP 端口。只在小米电脑主服务就绪时运行。关闭开关、停用跨设备流转、切换主身份或退出账号会停止接收端。再次启用复用该账号已签发的档案。
+- 副身份只通过 mDNS 发现，物理同步不带 `wifi_capabilities` 或介质 32，可信同步的 `medium_types` 保持 0。只发布 `com.miui.mishare.connectivity:miLyraShare`，标志为 1，不带业务数据。认证后的 WLAN 互传支持 `pcmanager:miLyraShareTransfer` 和 `com.miui.mishare.connectivity:miLyraShareTransfer`，要求同账号认证与线路信任值 `0x30`。两者共用主身份的收件确认、保存目录和任务历史。支持本次连接协商的 Express 数据端口，不为副身份开放固定 TCP 入口。
+
+### 兼容性与验收
+
+[社区 Windows 11 与 HyperOS 的 LAN-only 记录](https://github.com/q1hangfpv/mi-hyperconnect-lite/blob/c7d1cafd1c0a252ae391ba7a0059428c0bf882c1/docs/LAN-ONLY.md)验证了独立类型 21 收件。2026-12-27，本项目在 macOS 上用测试证书和回环网络同时连接主、副身份。模拟手机分别通过两个完整服务名发送文件，接收内容逐字节一致，主身份剪贴板仍可用，关闭副身份后主身份继续发送。该测试未使用真实账号、无线网卡或手机分享页。
+
+真机验收时先用主身份连接手机、建立剪贴板会话，再开副身份，从系统分享页选局域网目标分别发送小文件和大文件。核对请求为 `medium=128`、文件内容一致、主 Wi-Fi 关联未变化、剪贴板仍正常。关闭副身份后复测原目标的收发和其他业务。双身份能否同时显示以及不同版本手机选择的介质仍待实测。
+
+### Windows 主身份的 P2P 兼容
+
+电脑建组时在成功应答 `Response(0).upgrade` 内携带 `ServerAvailable`，换钥后的新请求也遵循此规则。确认和宽限期满只交接监听，不重复下发独立升级帧。手机建组时仍可接收独立的加密建组参数。
+
+`WifiP2pConfig` 的字段 5 传信道号，不直接填写 MHz。优先查询虚拟接口，无法查询时只在恰有一个已连接的物理无线接口时使用其信道作提示，未知则填 0。物理接口信道可能与实际 GO 不同。字段 5 参考[社区协议定义](https://github.com/q1hangfpv/mi-hyperconnect-lite/blob/c7d1cafd1c0a252ae391ba7a0059428c0bf882c1/crates/proto/proto/lyra.proto#L252-L259)，字段 6 的设备类型和频段编码仍需真机复核。
+
+[Windows 11 与 HyperOS 4 的反馈](https://github.com/YunZiA/xiaomi-interconnect/issues/4#issuecomment-8101551474)显示，手机开始关联后仍可能遇到驱动拒绝（`status_code=12`）。如需单独试验手机建组，给后台进程设置 `MISHARE_WINDOWS_VIRTUAL_GO=0` 后重启，仍须满足主身份的直连和切网偏好。单网卡加入手机组可能打断主 Wi-Fi 约 3–5 秒。移除变量并重启可恢复默认的本地建组能力。该开关不影响副身份。
+
 ## MacBook 模式
 
 业务引擎仍按 `miShareBasic` 归并服务别名，外部声明和线路目标独立配置。参考小米互联服务 Mac 4.0.5 静态资料，`com.xiaomi.hyperConnect` 声明 `miLyraShare`、`miLyraShareTransfer`、`miShareBasic`，其中发现数据为大端八字节整数 1。出站请求发送到 `com.miui.mishare.connectivity:miLyraShareTransfer`。本机应用为 `com.xiaomi.hyperConnect`，平台 5，WLAN 128，信任等级 48，线路协商 15 秒。手机小米互传 5.5.1 已接受正文 `pkg_name` 为 `com.miui.mishare.connectivity` 的请求。

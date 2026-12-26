@@ -64,6 +64,37 @@ fn device_mode_selector_centers_on_title_and_status(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn first_lan_receiver_click_requires_explicit_certificate_confirmation(cx: &mut TestAppContext) {
+    let backend = TestBackend::new();
+    let (view, cx) = cx.add_window_view(|_, cx| settings(backend.client.clone(), cx));
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).0);
+    view.update(cx, |view, cx| {
+        view.update_snapshot(Domain::Settings, cx, |snapshot| {
+            snapshot.device_profile.identity_ready = true;
+            snapshot.device_profile.lan_receiver = crate::application_api::LanReceiverState::Missing;
+        });
+        view.select_tab(ControlTab::Interconnect, cx);
+    });
+    cx.run_until_parked();
+    let panel = cx.debug_bounds("settings-panel").unwrap();
+    cx.simulate_event(ScrollEvent {
+        position: panel.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-1000.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    click("ctrl-lan-receiver", cx);
+    let confirm = cx.debug_bounds("settings-enrol-lan").unwrap();
+    assert!(confirm.bottom() <= panel.bottom() && confirm.right() <= panel.right());
+    view.read_with(cx, |view, _| {
+        assert!(view.confirm.as_deref().is_some_and(|key| key.starts_with("lan-receiver-")));
+        assert!(!view.setting_in_progress && view.pending_settings.is_empty());
+    });
+    click("ctrl-nav-account", cx);
+    assert!(view.read_with(cx, |view, _| view.confirm.as_deref().is_none()));
+}
+
+#[gpui::test]
 fn first_click_only_requests_separate_enrolment_confirmation(cx: &mut TestAppContext) {
     let backend = TestBackend::new();
     let (view, cx) = cx.add_window_view(|_, cx| settings(backend.client.clone(), cx));

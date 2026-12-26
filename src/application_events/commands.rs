@@ -26,6 +26,7 @@ macro_rules! command_names {
             Cloud => [CloudLoadSnapshot, CloudSaveSnapshot, CloudSync, CloudSendFindCommand, CloudRefreshFindDevice,
                 CloudSaveNote, CloudUpdateTodo, CloudDownloadMedia, CloudUploadMedia, CloudSimpleCommand],
             Settings => [SettingsSnapshot, SettingsDeviceJoinCode, SettingsEnrolNewMacbook, SettingsCheckJoinCode,
+                SettingsEnrolLanReceiver, SettingsSetLanReceiver,
                 SettingsSetDeviceMode, SettingsSetTransferPreferences, SettingsSetBool, SettingsSetHistoryTtl,
                 SettingsSetDeviceName, SettingsSetMishareSaveDir],
             Updater => [UpdaterSnapshot, UpdaterSetChannel, UpdaterSetAutoCheck, UpdaterSetAutoDownload,

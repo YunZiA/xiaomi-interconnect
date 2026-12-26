@@ -9,6 +9,7 @@ use std::time::Instant;
 /// 驱动实例持有能力快照、诊断和关联记录。
 #[derive(Default)]
 pub struct WindowsWifiP2pDriver {
+    disable_virtual_go: bool,
     diagnostics: P2pDiagnostics,
     wifi_state: Arc<Mutex<Option<(Instant, WifiConnectionState)>>>,
     mac_frequency: Arc<Mutex<Option<(Instant, String, u32)>>>,
@@ -44,9 +45,21 @@ impl Drop for CacheInvalidatingJoinGuard {
 }
 
 impl WindowsWifiP2pDriver {
+    /// 仅关闭本机建组，保留通过系统 WLAN 接口加入手机组的能力。
+    pub fn without_virtual_go(mut self) -> Self {
+        self.disable_virtual_go = true;
+        self
+    }
+
     /// 查询本机 `wlanapi` Wi-Fi Direct 驱动就绪状态（内部复用 60 秒探测缓存）。
     pub fn status(&self) -> P2pStatus {
-        self.diagnostics.status(native::probe)
+        let mut status = self.diagnostics.status(native::probe);
+        if self.disable_virtual_go {
+            if let P2pStatus::Ready { capabilities, .. } = &mut status {
+                capabilities.host_autonomous_go = false;
+            }
+        }
+        status
     }
     /// 返回最近一次加入 P2P 组的诊断记录。
     pub fn last_join(&self) -> Option<P2pJoinRecord> {
@@ -76,6 +89,7 @@ impl WifiP2pDriver for WindowsWifiP2pDriver {
         config: &P2pHostConfig,
         stop: StopToken,
     ) -> anyhow::Result<P2pHostedGroup> {
+        anyhow::ensure!(!self.disable_virtual_go, "已停用 Windows 本地建组");
         virtual_go::host_autonomous_go(config, stop)
     }
 

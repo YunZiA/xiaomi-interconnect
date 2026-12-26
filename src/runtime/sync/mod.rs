@@ -161,6 +161,7 @@ impl Runtime {
         self.start_xiaomi_inbound_service().context("启动 SDK 发现与会话代次")?;
         let stop = self.engine.stop_token().context("互传监听所属 SDK 代次已结束")?;
         self.file_transfer.set_inbound_enabled(self.cross_device_flow_enabled());
+        self.refresh_lan_receiver();
         if self.device_mode() == crate::host::device_profile::DeviceMode::MacBook {
             // 独立身份只接受经过认证的业务路由，不开放电脑兼容模式的 Express TCP 入口。
             return Ok(());

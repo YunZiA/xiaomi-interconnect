@@ -1001,6 +1001,11 @@ fn p2p_server_available_security_and_unsupported_driver_guards() {
 
 #[test]
 fn autonomous_go_server_full_loop_transfers_data_and_releases_guard() {
+    run_autonomous_go_transfer(true);
+    run_autonomous_go_transfer(false);
+}
+
+fn run_autonomous_go_transfer(acknowledged: bool) {
     struct MockAutonomousGoDriver {
         hosted_released: Arc<AtomicBool>,
     }
@@ -1123,7 +1128,7 @@ fn autonomous_go_server_full_loop_transfers_data_and_releases_guard() {
     .unwrap();
     send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &req_outer).unwrap();
 
-    // 轮询 WlanRpcSession 直到后台 Autonomous GO 建组完成并发送 Response(0, upgrade=None)。
+    // 首个加密应答必须完整携带建组配置，手机进入升级状态后可能丢弃独立升级帧。
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         router
@@ -1152,18 +1157,26 @@ fn autonomous_go_server_full_loop_transfers_data_and_releases_guard() {
     let resp_inner =
         decode_protocol_logical_frame(&resp_frame, Some(client_auth.keys())).unwrap();
     assert!(matches!(resp_inner.frame, Some(Frame::Response(ref r)) if r.status == 0));
-    assert!(resp_inner.upgrade.is_none(), "本地 GO 建组成功后首包 Response 不夹带 ServerQuery");
+    let avail_upgrade = resp_inner.upgrade.expect("首个成功应答缺少建组结果");
+    assert!(avail_upgrade.server_query.is_none());
 
-    // 3) 手机发送加密 ResponseAck，服务端下发独立加密 ServerAvailable 并交接 WlanP2pServerUpgrade。
-    let ack_outer = encode_protocol_miconnect_frame(
-        client_local_id,
-        server_local_id,
-        conn_id,
-        &response_ack_inner_frame(LogiConnResponseAckFrame::default()),
-        Some(client_auth.keys()),
-    )
-    .unwrap();
-    send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &ack_outer).unwrap();
+    // 3) 收到确认和宽限期满都只交接监听，不再发第二份建组配置。
+    if acknowledged {
+        let ack_outer = encode_protocol_miconnect_frame(
+            client_local_id,
+            server_local_id,
+            conn_id,
+            &response_ack_inner_frame(LogiConnResponseAckFrame::default()),
+            Some(client_auth.keys()),
+        )
+        .unwrap();
+        send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &ack_outer).unwrap();
+    } else {
+        let RouteStage::AwaitingAckForLocalP2pGo(state) = &mut router.routes.get_mut(&conn_id).unwrap().stage else {
+            panic!("本地建组未进入确认阶段");
+        };
+        state.sent_at = Instant::now() - LOCAL_P2P_GO_ACK_GRACE;
+    }
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let handoff = loop {
@@ -1185,12 +1198,9 @@ fn autonomous_go_server_full_loop_transfers_data_and_releases_guard() {
         thread::sleep(Duration::from_millis(5));
     };
 
-    let avail_frame = recv_logical(&mut client_auth);
-    assert!(avail_frame.encrypt);
-    let avail_inner =
-        decode_protocol_logical_frame(&avail_frame, Some(client_auth.keys())).unwrap();
-    assert!(avail_inner.frame.is_none());
-    let avail_upgrade = avail_inner.upgrade.expect("应下发独立加密 ServerAvailable");
+    assert!(!router.routes.contains_key(&conn_id));
+    assert!(client_auth.transport().receive_message(Duration::from_millis(150)).is_err(),
+        "交接后多发了独立升级帧");
     assert_eq!(avail_upgrade.frame_type, 1);
     let avail = avail_upgrade.server_available.expect("缺少 server_available");
     assert!(avail.can_be_server);
@@ -1208,6 +1218,8 @@ fn autonomous_go_server_full_loop_transfers_data_and_releases_guard() {
         .expect("缺少 wifi_p2p_config");
     assert_eq!(p2p_cfg.ssid, "DIRECT-XM-FIXTURE");
     assert_eq!(p2p_cfg.pwd, "fixture-go-pass");
+    assert_eq!(p2p_cfg.channel, 36);
+    assert_eq!(p2p_cfg.band_type, 2);
     let kcp_srv = p2p_cfg.kcp_server.expect("缺少 kcp_server");
     let go_addr = SocketAddr::new(
         kcp_srv.ip_addr.parse().unwrap(),
@@ -2066,7 +2078,7 @@ fn preparing_local_p2p_go_inbound_auth_rotates_keys_and_completes_server_session
         Some(RouteStage::PreparingLocalP2pGo(_))
     ));
 
-    // 5) 放行后台 Autonomous GO 建组，验证 Response(0) 与 ServerAvailable 均使用新密钥加密。
+    // 5) 放行后台 Autonomous GO 建组，验证携带 ServerAvailable 的应答使用新密钥加密。
     release_go_tx.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !matches!(
@@ -2095,9 +2107,9 @@ fn preparing_local_p2p_go_inbound_auth_rotates_keys_and_completes_server_session
     );
     let resp_inner = decode_protocol_logical_frame(&resp_frame, Some(&new_keys)).unwrap();
     assert!(matches!(resp_inner.frame, Some(Frame::Response(ref r)) if r.status == 0));
-    assert!(resp_inner.upgrade.is_none());
+    assert!(resp_inner.upgrade.as_ref().is_some_and(|frame| frame.server_available.is_some()));
 
-    // 手机用新密钥发送 ResponseAck，收取新密钥加密的 ServerAvailable。
+    // 手机用新密钥确认已经收到的建组配置。
     let ack_outer = encode_protocol_miconnect_frame(
         client_local_id,
         server_local_id,
@@ -2128,14 +2140,7 @@ fn preparing_local_p2p_go_inbound_auth_rotates_keys_and_completes_server_session
         thread::sleep(Duration::from_millis(5));
     };
 
-    let avail_frame = recv_logical(&mut client_auth);
-    assert!(avail_frame.encrypt);
-    assert!(
-        decode_protocol_logical_frame(&avail_frame, Some(client_auth.keys())).is_err(),
-        "换钥后的 ServerAvailable 不得能被旧物理根密钥解密"
-    );
-    let avail_inner = decode_protocol_logical_frame(&avail_frame, Some(&new_keys)).unwrap();
-    let kcp_srv = avail_inner
+    let kcp_srv = resp_inner
         .upgrade
         .and_then(|u| u.server_available)
         .and_then(|a| a.server_config)
@@ -2348,10 +2353,10 @@ fn awaiting_ack_for_local_p2p_go_account_pair_rotates_keys_and_completes_server_
         thread::sleep(Duration::from_millis(5));
     }
     let initial_resp = recv_logical(&mut client_auth);
+    assert!(initial_resp.encrypt);
+    let initial = decode_protocol_logical_frame(&initial_resp, Some(client_auth.keys())).unwrap();
     assert!(matches!(
-        decode_protocol_logical_frame(&initial_resp, Some(client_auth.keys()))
-            .unwrap()
-            .frame,
+        initial.frame,
         Some(Frame::Response(ref r)) if r.status == 0
     ));
 
@@ -2406,7 +2411,7 @@ fn awaiting_ack_for_local_p2p_go_account_pair_rotates_keys_and_completes_server_
     }
     let new_keys = DirectionalD2dKeys::from_shared_session_key(*client_hs.session_key().unwrap());
 
-    // 3) 手机用新密钥发送 ResponseAck，桌面端用新密钥下发 ServerAvailable 并交接 GO 会话。
+    // 3) 手机用新密钥确认原应答，后续连接必须沿用首次下发的端点并使用新密钥。
     let ack_outer = encode_protocol_miconnect_frame(
         client_local_id,
         server_local_id,
@@ -2433,14 +2438,7 @@ fn awaiting_ack_for_local_p2p_go_account_pair_rotates_keys_and_completes_server_
     assert_eq!(server_upgrades.len(), 1);
     let handoff = server_upgrades.remove(0);
 
-    let avail_frame = recv_logical(&mut client_auth);
-    assert!(avail_frame.encrypt);
-    assert!(
-        decode_protocol_logical_frame(&avail_frame, Some(client_auth.keys())).is_err(),
-        "AccountPair 换钥后的 ServerAvailable 不得能被旧物理根密钥解密"
-    );
-    let avail_inner = decode_protocol_logical_frame(&avail_frame, Some(&new_keys)).unwrap();
-    let kcp_srv = avail_inner
+    let kcp_srv = initial
         .upgrade
         .and_then(|u| u.server_available)
         .and_then(|a| a.server_config)

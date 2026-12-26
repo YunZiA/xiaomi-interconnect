@@ -444,6 +444,22 @@ pub fn build_local_trusted_device_info(
 }
 
 
+/// 独立局域网接收身份在主动与被动同步中都省略字段 10。仅清除 P2P 位仍会发出基础能力值。
+/// 参照 mi-hyperconnect-lite 的 LAN-ONLY.md（c7d1cafd），保留其他身份的线路声明。
+pub(super) fn wlan_capabilities(
+    device_type: u32,
+    peer_on_lan: Option<bool>,
+    p2p: &crate::transport::p2p::P2pPolicy,
+) -> Option<WifiCapabilites> {
+    use crate::device_type::DeviceKind;
+    if DeviceKind::from_lyra_type(device_type) == DeviceKind::OtherPc
+        && p2p.p2p_preference() == crate::transport::p2p::P2pPreference::Never
+    {
+        return None;
+    }
+    Some(WifiCapabilites { value: p2p.wifi_capabilities(peer_on_lan) })
+}
+
 pub fn local_device_info_with_uid(
     device_name: &str,
     profile: &LinuxDeviceProfile,
@@ -473,9 +489,7 @@ pub fn local_device_info_with_uid(
         field7_unknown: 0,
         field8_unknown: String::new(),
         group_id: 0,
-        wifi_capabilities: Some(WifiCapabilites {
-            value: p2p.wifi_capabilities(peer_on_lan),
-        }),
+        wifi_capabilities: wlan_capabilities(device_type, peer_on_lan, p2p),
         field11_unknown: None,
         field12_unknown: None,
         field13_unknown: 0,

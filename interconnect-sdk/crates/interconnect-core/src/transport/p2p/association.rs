@@ -23,7 +23,8 @@ impl super::P2pPolicy {
         anyhow::ensure!(self.authorize_join(service, &active), "未允许临时切换 Wi-Fi");
         stop.check()?;
         check()?;
-        anyhow::ensure!(allowed(), "Wi-Fi 直连许可已撤销");
+        // 入组后无线接口已经关联手机，不能再用此时的连接状态反推入组前是否切网。
+        anyhow::ensure!(allowed() && self.allow_client_join(), "Wi-Fi 直连许可已撤销");
         let mut joined = connect_to_phone_p2p_group(self.driver(), cfg, stop.clone(), &active)?;
         joined.guard = self.track_association(joined.guard);
         Ok(joined)

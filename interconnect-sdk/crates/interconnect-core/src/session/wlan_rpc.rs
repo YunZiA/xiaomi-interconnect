@@ -60,7 +60,7 @@ use crate::{
             decode_phys_reuse_payload, decode_phys_reuse_payload_v2,
             decode_sync_info_embedded_frame,
             logi_conn_inner_frame::Frame, phys_conn_frame, request_inner_frame,
-            response_ack_inner_frame, upgrade_inner_frame,
+            response_ack_inner_frame,
             LogiConnFrame, LogiConnRequestFrame, LogiConnResponseAckFrame,
             LogiConnServerQueryFrame, LogiConnSyncInfoFrame,
             LogiConnUpgradeFrame, TRANS_DATA_TYPE_LOGICAL_PAYLOAD,
@@ -762,13 +762,15 @@ impl WlanRpcSession {
                         }
                         Some(Ok(prepared)) => {
                             let peer_id = route.peer_id.context("本地 Autonomous GO 缺少对端路由 ID")?;
+                            // HyperOS 4 在进入客户端升级状态后丢弃独立升级帧（项目 issue #4）。
+                            // 让本次加密应答直接携带建组结果，仅在认证换钥后重发请求时复用。
                             send_subroute_accept_response_with_upgrade(
                                 auth.transport(),
                                 route.local_id,
                                 peer_id,
                                 id,
                                 &route.keys,
-                                None,
+                                Some(prepared.server_available.clone()),
                             )?;
                             let further_confirm = prep.request.further_confirm;
                             let handoff = WlanP2pServerUpgrade {
@@ -787,19 +789,11 @@ impl WlanRpcSession {
                                 ),
                             };
                             if !further_confirm {
-                                let outer = encode_protocol_miconnect_frame(
-                                    route.local_id,
-                                    peer_id,
-                                    id,
-                                    &upgrade_inner_frame(prepared.server_available),
-                                    Some(&route.keys),
-                                )?;
-                                send_packet(auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)?;
                                 tracing::info!(
                                     service = %route.service,
                                     wire_service = %route.wire_service,
                                     logi_conn_id = id,
-                                    "WLAN RPC 本地 Autonomous GO 就绪，已发送 Response(0) 与独立加密 ServerAvailable"
+                                    "WLAN RPC 已在加密应答中下发本地建组参数，直接交接服务端"
                                 );
                                 self.pending_p2p_server_upgrades.push(handoff);
                             } else {
@@ -807,7 +801,7 @@ impl WlanRpcSession {
                                     service = %route.service,
                                     wire_service = %route.wire_service,
                                     logi_conn_id = id,
-                                    "WLAN RPC 本地 Autonomous GO 就绪，已发送 Response(0)，等待 ResponseAck"
+                                    "WLAN RPC 已在加密应答中下发本地建组参数，等待确认"
                                 );
                                 route.stage = RouteStage::AwaitingAckForLocalP2pGo(Box::new(
                                     AwaitingAckForLocalP2pGo {
@@ -851,22 +845,11 @@ impl WlanRpcSession {
                 }
                 RouteStage::AwaitingAckForLocalP2pGo(state) => {
                     if state.sent_at.elapsed() >= LOCAL_P2P_GO_ACK_GRACE {
-                        let peer_id = route
-                            .peer_id
-                            .context("本地 Autonomous GO 下发 ServerAvailable 缺少对端路由 ID")?;
-                        let outer = encode_protocol_miconnect_frame(
-                            route.local_id,
-                            peer_id,
-                            id,
-                            &upgrade_inner_frame(state.server_available),
-                            Some(&route.keys),
-                        )?;
-                        send_packet(auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)?;
                         tracing::info!(
                             service = %route.service,
                             wire_service = %route.wire_service,
                             logi_conn_id = id,
-                            "WLAN RPC ResponseAck 宽限期满，已主动下发独立加密 ServerAvailable"
+                            "WLAN RPC 确认宽限期满，交接已下发参数的本地建组会话"
                         );
                         self.pending_p2p_server_upgrades.push(state.handoff);
                     } else {
@@ -1355,19 +1338,11 @@ fn local_id(&self) -> Result<u8> {
                     logical.encrypt && ack.status == 0,
                     "对端拒绝或未认证本地 P2P GO 升级确认"
                 );
-                let outer = encode_protocol_miconnect_frame(
-                    route.local_id,
-                    peer_id,
-                    id,
-                    &upgrade_inner_frame(state.server_available),
-                    Some(&route.keys),
-                )?;
-                send_packet(auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)?;
                 tracing::info!(
                     service = %route.service,
                     wire_service = %route.wire_service,
                     logi_conn_id = id,
-                    "WLAN RPC 收到加密 ResponseAck，已下发独立加密 ServerAvailable 并交接本地 Autonomous GO 会话"
+                    "WLAN RPC 收到加密确认，交接本地建组会话"
                 );
                 p2p_server_handoff = Some(state.handoff);
                 keep_route = false;
@@ -1497,22 +1472,14 @@ fn local_id(&self) -> Result<u8> {
                             peer_id,
                             id,
                             &route.keys,
-                            None,
+                            Some(go_state.server_available.clone()),
                         )?;
                         if !request.further_confirm {
-                            let outer = encode_protocol_miconnect_frame(
-                                route.local_id,
-                                peer_id,
-                                id,
-                                &upgrade_inner_frame(go_state.server_available),
-                                Some(&route.keys),
-                            )?;
-                            send_packet(auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)?;
                             tracing::info!(
                                 service = %route.service,
                                 wire_service = %route.wire_service,
                                 logi_conn_id = id,
-                                "WLAN 入站设备认证完成，已用新密钥发送 Response(0) 与独立加密 ServerAvailable"
+                                "WLAN 入站认证完成，新密钥加密的应答已携带建组参数"
                             );
                             p2p_server_handoff = Some(go_state.handoff);
                             keep_route = false;
@@ -1572,19 +1539,11 @@ fn local_id(&self) -> Result<u8> {
                     }
                     InboundAuthTarget::AwaitingLocalGoAck(mut go_state) => {
                         go_state.handoff.keys = route.keys.clone();
-                        let outer = encode_protocol_miconnect_frame(
-                            route.local_id,
-                            peer_id,
-                            id,
-                            &upgrade_inner_frame(go_state.server_available),
-                            Some(&route.keys),
-                        )?;
-                        send_packet(auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)?;
                         tracing::info!(
                             service = %route.service,
                             wire_service = %route.wire_service,
                             logi_conn_id = id,
-                            "WLAN 入站设备认证完成并收到新密钥 ResponseAck，已下发独立加密 ServerAvailable"
+                            "WLAN 入站认证完成，收到新密钥确认并交接本地建组会话"
                         );
                         p2p_server_handoff = Some(go_state.handoff);
                         keep_route = false;

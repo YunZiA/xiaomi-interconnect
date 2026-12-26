@@ -85,7 +85,12 @@ pub trait HostAdapter: Send + Sync + 'static {
         true
     }
 
-    /// 仅在工作线程即将入组时调用。需确认的宿主必须在取消、超时或未获同意时拒绝。
+    /// 仅在加入对端组之前追加检查。支持无损建组不代表允许客户端切网。
+    fn allow_p2p_client_join(&self) -> bool {
+        true
+    }
+
+    /// 仅在工作线程即将建组或入组时调用。需确认的宿主必须在取消、超时或未获同意时拒绝。
     fn authorize_p2p_join(&self, _service: &str, _active: &dyn Fn() -> bool) -> bool {
         true
     }

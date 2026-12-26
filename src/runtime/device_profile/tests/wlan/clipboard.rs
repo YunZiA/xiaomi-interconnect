@@ -27,7 +27,7 @@ fn fetch(
     rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap()
 }
 
-fn verify_contents(
+pub(super) fn verify_contents(
     receiver: &InterconnectEngine,
     adapter: &ClipboardChannelAdapter,
     source: ShortDeviceId,

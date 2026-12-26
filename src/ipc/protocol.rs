@@ -381,6 +381,9 @@ pub(crate) enum RpcRequest {
     SettingsDeviceJoinCode,
     /// 与身份切换分开的显式授权，只适用于发起确认时的账号代次。
     SettingsEnrolNewMacbook { account_generation: u64 },
+    /// 首次申请并启用。普通开关命令不能隐式签发证书。
+    SettingsEnrolLanReceiver { account_generation: u64 },
+    SettingsSetLanReceiver { account_generation: u64, enabled: bool },
     SettingsCheckJoinCode { scope: [u8; 32] },
     SettingsSetDeviceMode {
         mode: DeviceMode,

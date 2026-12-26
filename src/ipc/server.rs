@@ -1293,6 +1293,14 @@ async fn dispatch_request(
             client.settings().enrol_new_macbook(account_generation).await?;
             Ok(RpcResponse::Unit)
         }
+        RpcRequest::SettingsEnrolLanReceiver { account_generation } => {
+            client.settings().enrol_lan_receiver(account_generation).await?;
+            Ok(RpcResponse::Unit)
+        }
+        RpcRequest::SettingsSetLanReceiver { account_generation, enabled } => {
+            client.settings().set_lan_receiver(account_generation, enabled).await?;
+            Ok(RpcResponse::Unit)
+        }
         RpcRequest::SettingsDeviceJoinCode => {
             Ok(RpcResponse::DeviceJoinCode(client.settings().device_join_code().await?))
         }

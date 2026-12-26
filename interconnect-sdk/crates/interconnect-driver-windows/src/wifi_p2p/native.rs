@@ -45,6 +45,8 @@ use windows::Win32::NetworkManagement::WiFi::{
 };
 use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 
+mod channel;
+pub(super) use channel::hosted_channel;
 use super::P2pSessionToken;
 use interconnect_core::driver_api::wifi_p2p::{
     P2pBackend, P2pCapabilities, P2pJoinConfig, P2pJoinError, P2pJoinResult, P2pStatus,

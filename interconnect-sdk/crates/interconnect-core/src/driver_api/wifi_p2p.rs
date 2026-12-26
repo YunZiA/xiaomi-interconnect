@@ -65,6 +65,7 @@ pub struct P2pHostedGroup {
     pub passphrase: String,
     pub local_addr: Ipv4Addr,
     pub interface: NetworkInterfaceId,
+    /// 已建组的工作信道号或中心频率（MHz），无法确认时为 0，不能直接回填对端偏好。
     pub channel_or_freq: u32,
     pub mac_addr: String,
     pub guard: Box<dyn P2pJoinGuard>,

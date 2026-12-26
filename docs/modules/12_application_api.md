@@ -4,6 +4,8 @@
 
 ## 依赖和命令
 
+`SettingsApi` 通过 `enrol_lan_receiver` 单独确认局域网接收证书的申请，通过 `set_lan_receiver` 启停已有档案。两个命令均检查小米电脑身份和账号代次。设置快照中的 `lan_receiver` 区分未登录、缺少或损坏的档案、关闭、等待主服务、启动失败和监听中。JSON v1 不开放证书申请。
+
 身份设置由 `SettingsApi` 提供 `set_device_mode`、`set_transfer_preferences`。偏好提交携带界面所见的身份，拒绝跨身份写入。普通切换只加载已有材料。首次独立签发用单独确认的 `enrol_new_macbook` 和账号代次。扫码使用 `device_join_code`、`is_join_code_current`，只返回图片和展示校验值。设备详情通过 `cloud_peer_options` 获取候选并按本轮范围关联或解绑。所有接口共用进程内与类型化 IPC 的运行时实现，JSON v1 不提供签发、二维码或云关联写入入口。
 
 `src/application_api/` 是应用内 Rust 模块。页面使用应用模型、`AppResult<T>` 和业务句柄。应用接口调用 Runtime 并将其 `CommandError` 转为 `AppError`。双方共享独立的 `src/application_events.rs` 事件契约，Runtime 不引用应用接口。Runtime 在装配服务时注入实例级回调，服务只发送变更信号。协议对象、媒体工作者和连接租约由后端持有。

@@ -215,6 +215,12 @@ impl std::fmt::Display for AppError {
             Self::PreconditionFailed(message) | Self::RemoteFileConnectFailed(message) => {
                 message.as_str()
             }
+            Self::Internal(code) if code == "lan_receiver_enrolment_failed" => {
+                "未能完成局域网接收配置，请检查账号、网络和证书状态"
+            }
+            Self::Internal(code) if code == "lan_receiver_update_failed" => {
+                "无法更改局域网接收，请检查当前账号和接收档案"
+            }
             Self::Internal(code) if code == "macbook_enrolment_failed" => {
                 "无法完成申请，请检查账号、网络和独立档案状态。已有证书不会被覆盖"
             }

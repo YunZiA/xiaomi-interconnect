@@ -62,7 +62,10 @@ pub(crate) fn serve_mishare_stream(
     )));
     let receive_gate = Arc::new(ExpressReceiveGate::default());
 
-    let express = transfer.express_enabled.load(std::sync::atomic::Ordering::Acquire);
+    // 局域网接收端与电脑共享任务引擎。已选择逐通道协商时不能再启动电脑兼容监听，
+    // 否则会在协商前抢发旧握手，并沿用主身份的任务编号。
+    let express = !allow_negotiated
+        && transfer.express_enabled.load(std::sync::atomic::Ordering::Acquire);
     let temp_file_path =
         prepare_inbound_part_path(&transfer, &format!("express_{}", uuid::Uuid::new_v4()));
     let inbound_finalizer = Some(MishareInboundFinalizer {
@@ -129,7 +132,7 @@ pub(crate) fn serve_mishare_stream(
             while std::time::Instant::now() < loop_deadline {
                 anyhow::ensure!(alive(), "互传逻辑通道已关闭");
                 anyhow::ensure!(transfer.is_inbound_enabled(), "互传接收已禁用");
-                if allow_negotiated && !express && !handshake_sent && manifest.is_none()
+                if allow_negotiated && !handshake_sent && manifest.is_none()
                     && channel_connected_at.elapsed() >= Duration::from_millis(320)
                 {
                     data = Some(negotiated::DataReceiver::offer(&mut stream)?);

@@ -335,11 +335,12 @@ impl Runtime {
             .same_account_hash
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let devices = filter_visible_discovered_devices(
+        let mut devices = filter_visible_discovered_devices(
             devices,
             Some(&local_id),
             same_account_hash,
         );
+        devices.retain(|device| !self.lan_receiver.is_local(&device.device_id));
         let Some(account) = self.current_credential().filter(|_| same_account_hash.is_some()) else {
             return Vec::new();
         };

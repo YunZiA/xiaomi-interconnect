@@ -136,7 +136,7 @@ fn invalid_credentials_never_change_running_identity_or_write_a_certificate() {
 
 #[test]
 fn separate_enrolment_is_exclusive_and_never_overwrites_existing_material() {
-    use super::enrolment::Preparation;
+    use super::enrolment::{IndependentIdentity::MacBook, Preparation};
     let fixture = Fixture::new();
     fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
     let pc = BootstrapPaths::for_data_dir(&fixture.root);
@@ -145,10 +145,10 @@ fn separate_enrolment_is_exclusive_and_never_overwrites_existing_material() {
     runtime.start_unified_service().unwrap();
     let stop = runtime.engine.stop_token().unwrap();
     let generation = runtime.account_session_generation();
-    assert!(Preparation::begin(&runtime, "other", generation).is_err());
-    assert!(Preparation::begin(&runtime, ACCOUNT, generation + 1).is_err());
-    let attempt = Preparation::begin(&runtime, ACCOUNT, generation).unwrap();
-    assert!(Preparation::begin(&runtime, ACCOUNT, generation).is_err());
+    assert!(Preparation::begin(&runtime, "other", generation, MacBook).is_err());
+    assert!(Preparation::begin(&runtime, ACCOUNT, generation + 1, MacBook).is_err());
+    let attempt = Preparation::begin(&runtime, ACCOUNT, generation, MacBook).unwrap();
+    assert!(Preparation::begin(&runtime, ACCOUNT, generation, MacBook).is_err());
     let active = BootstrapPaths::for_data_dir(&identity_root(&fixture.root, DeviceMode::MacBook, ACCOUNT));
     let pending = BootstrapPaths::for_data_dir(&attempt.pending);
     let (profile, identity) = fixture.authority.identity_with_device_type(ACCOUNT, 14);
@@ -165,7 +165,7 @@ fn separate_enrolment_is_exclusive_and_never_overwrites_existing_material() {
     // 模拟签发后被中断，显式重试应直接校验并发布已有的测试链。
     let owner = runtime.clone();
     crate::host::async_rt::block_on(async move { owner.enrol_new_macbook(generation).await }).unwrap();
-    assert!(Preparation::begin(&runtime, ACCOUNT, generation).is_err());
+    assert!(Preparation::begin(&runtime, ACCOUNT, generation, MacBook).is_err());
     assert_eq!(std::fs::read(&active.identity).unwrap(), expected);
     assert_eq!(std::fs::read(&pc.identity).unwrap(), pc_bytes);
     assert_eq!(runtime.device_mode(), DeviceMode::XiaomiPc);
@@ -177,7 +177,7 @@ fn separate_enrolment_is_exclusive_and_never_overwrites_existing_material() {
 
 #[test]
 fn pending_macbook_result_binds_only_the_current_account_and_resumes_requested_service() {
-    use super::enrolment::Preparation;
+    use super::enrolment::{IndependentIdentity::MacBook, Preparation};
     let fixture = Fixture::new();
     let mut config = AppConfig::load_readonly(&fixture.root);
     config.device_mode = DeviceMode::MacBook;
@@ -187,7 +187,7 @@ fn pending_macbook_result_binds_only_the_current_account_and_resumes_requested_s
     assert!(runtime.engine.stop_token().is_none());
     assert_eq!(runtime.device_profile_state().macbook_credentials, MacBookCredentials::Missing);
     let first_generation = runtime.account_session_generation();
-    let attempt = Preparation::begin(&runtime, ACCOUNT, first_generation).unwrap();
+    let attempt = Preparation::begin(&runtime, ACCOUNT, first_generation, MacBook).unwrap();
     let pending = BootstrapPaths::for_data_dir(&attempt.pending);
     let (profile, identity) = fixture.authority.identity_with_device_type(ACCOUNT, 14);
     profile.save(&pending.profile).unwrap();
@@ -197,7 +197,7 @@ fn pending_macbook_result_binds_only_the_current_account_and_resumes_requested_s
     drop(attempt);
     runtime.install_credential(token(ACCOUNT), false).unwrap();
     assert!(runtime.engine.stop_token().is_none());
-    assert!(Preparation::begin(&runtime, ACCOUNT, first_generation).is_err());
+    assert!(Preparation::begin(&runtime, ACCOUNT, first_generation, MacBook).is_err());
     let current_generation = runtime.account_session_generation();
     let owner = runtime.clone();
     crate::host::async_rt::block_on(async move { owner.enrol_new_macbook(current_generation).await }).unwrap();
@@ -691,6 +691,7 @@ fn autonomous_go_driver_allows_non_disruptive_p2p_on_xiaomi_pc_without_confirmat
         .unwrap();
     assert!(host.allow_p2p_upgrade(transfer, false));
     assert!(host.authorize_p2p_join(transfer, &|| true));
+    assert!(!host.allow_p2p_client_join(), "虚拟建组许可不能转用于物理网卡入组");
     assert_eq!(prompts.load(Ordering::SeqCst), 0);
 
     runtime.shutdown_daemon_runtime();

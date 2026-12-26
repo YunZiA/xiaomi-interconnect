@@ -1,6 +1,6 @@
 //! 单进程运行时装配与生命周期管理。
 //!
-//! 本模块负责组装并持有唯一的 [`Runtime`] 实例与 [`interconnect_core::sdk::InterconnectEngine`]，
+//! 本模块持有主引擎和可选的局域网接收引擎，两者由同一 [`Runtime`] 管理，
 //! 统一协调桌面宿主适配、身份提供、插件业务总线、剪贴板/历史存储及跨设备传输状态。
 pub mod sync_state;
 
@@ -94,6 +94,7 @@ pub(crate) struct Runtime {
     p2p_policy: Arc<interconnect_core::sdk::P2pPolicy>,
     pcmanager_lan_probe: bool,
     engine: Arc<interconnect_core::sdk::InterconnectEngine>,
+    lan_receiver: device_profile::lan_receiver::LanReceiver,
     settings: Arc<configuration::Configuration>,
     sdk_host: Arc<host_adapter::ApplicationHostAdapter>,
     identity_provider: Arc<identity_provider::ApplicationIdentityProvider>,
@@ -299,7 +300,14 @@ impl Runtime {
         let clipboard_sync_enabled = config.clipboard_sync_enabled;
         plugin_host.registry.set_enabled("universalClipboard", cross_device_flow_enabled && clipboard_sync_enabled)?;
         let settings = Arc::new(configuration::Configuration::new(config.clone()));
-        let p2p_driver = Arc::new(crate::platform::wifi_p2p::PlatformWifiP2pDriver::default());
+        let p2p_driver = crate::platform::wifi_p2p::PlatformWifiP2pDriver::default();
+        #[cfg(all(target_os = "windows", not(test)))]
+        let p2p_driver = if std::env::var("MISHARE_WINDOWS_VIRTUAL_GO").as_deref() == Ok("0") {
+            p2p_driver.without_virtual_go()
+        } else {
+            p2p_driver
+        };
+        let p2p_driver = Arc::new(p2p_driver);
         let sdk_host = Arc::new(host_adapter::ApplicationHostAdapter::new(
             &config,
             local_lyra_device_id.as_deref(),
@@ -362,6 +370,7 @@ impl Runtime {
             p2p_driver,
             p2p_policy,
             engine: engine.clone(),
+            lan_receiver: Default::default(),
             plugin_host,
             notification_icons,
             device_images: crate::host::device_image_cache::DeviceImageCache::new(&config.data_dir),
@@ -518,6 +527,10 @@ impl Runtime {
         }
         self.update_config(|config| config.device_name.clone_from(&device_name))?;
         self.plugin_host.set_local_device_name(&device_name);
+        {
+            let _lifecycle = crate::host::lock_policy::lock_required(&self.transport.lifecycle, "互联服务生命周期")?;
+            self.refresh_lan_receiver();
+        }
         self.refresh_ble_device_advertisement();
         Ok(())
     }

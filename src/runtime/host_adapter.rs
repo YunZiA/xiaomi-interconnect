@@ -218,6 +218,18 @@ impl HostAdapter for ApplicationHostAdapter {
             && self.snapshot().local_device.device_type == config.device_mode.device_type()
     }
 
+    fn allow_p2p_client_join(&self) -> bool {
+        use interconnect_core::driver_api::wifi_p2p::WifiConnectionState;
+        // Windows 虚拟建组失败后会走物理网卡入组，此时不能沿用建组时的免切网判断。
+        let Some((settings, _)) = &self.transfer else { return true };
+        let protected = {
+            let Ok(config) = settings.read() else { return false };
+            config.transfer_settings.get(config.device_mode).prevent_wifi_switch
+        };
+        !protected || !self.wifi.capabilities().host_autonomous_go || self.wifi.local_wifi_info()
+            .is_some_and(|info| info.state == WifiConnectionState::Disconnected)
+    }
+
     fn authorize_p2p_join(&self, service: &str, active: &dyn Fn() -> bool) -> bool {
         use crate::services::mirror::protocol::MIRROR_CAST_FULL_SERVICE_NAME;
         let is_cast = service == MIRROR_CAST_FULL_SERVICE_NAME;

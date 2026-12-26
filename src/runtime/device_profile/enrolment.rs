@@ -11,22 +11,46 @@ use crate::host::lock_policy::lock_required;
 use anyhow::{ensure, Context, Result};
 use std::{fs, path::PathBuf, sync::Arc};
 
+/// 两项独立申请有不同的证书主体和发布目录，均不允许复用主身份的设备标识。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IndependentIdentity {
+    MacBook,
+    LanReceiver,
+}
+
+impl IndependentIdentity {
+    fn certificate_type(self) -> u32 {
+        match self {
+            Self::MacBook => DeviceMode::MacBook.certificate_type(),
+            Self::LanReceiver => super::lan_receiver::DEVICE_TYPE,
+        }
+    }
+}
+
 pub(super) struct Preparation {
     root: PathBuf,
     pub(super) pending: PathBuf,
     ticket: BootstrapTicket,
     identity_revision: u64,
+    kind: IndependentIdentity,
     _lock: fs::File,
 }
 
 impl Preparation {
     /// 所有检查都在宿主账号事务中执行。跨进程互斥只作用于同一账号的新档案。
-    pub(super) fn begin(runtime: &Runtime, uid: &str, account_generation: u64) -> Result<Self> {
+    pub(super) fn begin(runtime: &Runtime, uid: &str, account_generation: u64, kind: IndependentIdentity) -> Result<Self> {
         let snapshot = runtime.sdk_host.snapshot();
         ensure!(!runtime.is_closed()
             && runtime.account_session_generation() == account_generation
             && snapshot.account.is_some_and(|a| a.user_id == uid), "申请所属账号已变化");
-        let root = identity_root(&runtime.config.data_dir, DeviceMode::MacBook, uid);
+        let root = match kind {
+            IndependentIdentity::MacBook => identity_root(&runtime.config.data_dir, DeviceMode::MacBook, uid),
+            IndependentIdentity::LanReceiver => {
+                ensure!(runtime.device_mode() == DeviceMode::XiaomiPc && runtime.sdk_host.identity_enrolled(),
+                    "请先启用已认证的小米电脑身份");
+                super::lan_receiver::root(&runtime.config.data_dir, uid)
+            }
+        };
         let active = BootstrapPaths::for_data_dir(&root);
         let mut directory = fs::DirBuilder::new();
         directory.recursive(true);
@@ -43,7 +67,7 @@ impl Preparation {
             "已存在独立证书或档案，拒绝覆盖");
         let pending = root.join("pending");
         Ok(Self {
-            root, pending, _lock: lock,
+            root, pending, kind, _lock: lock,
             ticket: runtime.account.bootstrap_epoch.current_ticket(),
             identity_revision: snapshot.identity_revision,
         })
@@ -61,7 +85,7 @@ impl Preparation {
             && snapshot.account.is_some_and(|a| a.user_id == uid), "签发期间账号或身份已切换");
         let ready = BootstrapPaths::for_data_dir(&self.pending);
         let active = BootstrapPaths::for_data_dir(&self.root);
-        let (profile, _) = ready.load_bound_identity(uid, DeviceMode::MacBook.certificate_type())?;
+        let (profile, _) = ready.load_bound_identity(uid, self.kind.certificate_type())?;
         let pc = BootstrapPaths::for_data_dir(&runtime.config.data_dir);
         if let Ok(old) = LinuxDeviceProfile::load(&pc.profile) {
             ensure!(old.device_id_short_hex() != profile.device_id_short_hex(), "独立身份与电脑短标识冲突");
@@ -97,10 +121,19 @@ impl Preparation {
 impl Runtime {
     /// 仅由“确认向小米申请”操作调用。申请与切换分开，旧电脑服务可以持续运行。
     pub(crate) async fn enrol_new_macbook(self: &Arc<Self>, account_generation: u64) -> Result<()> {
+        self.enrol_independent(account_generation, IndependentIdentity::MacBook).await
+    }
+
+    /// “申请并开启”单独授权一份新接收证书。重试可以发布上次已经签发的准备档案。
+    pub(crate) async fn enrol_lan_receiver(self: &Arc<Self>, account_generation: u64) -> Result<()> {
+        self.enrol_independent(account_generation, IndependentIdentity::LanReceiver).await
+    }
+
+    async fn enrol_independent(self: &Arc<Self>, account_generation: u64, kind: IndependentIdentity) -> Result<()> {
         let (preparation, token, device_name, descriptor) = {
             let _account = lock_required(&self.account.credential_update, "账号更新事务")?;
             let token = self.current_credential().context("请先登录小米账号")?;
-            let preparation = Preparation::begin(self, &token.user_id, account_generation)?;
+            let preparation = Preparation::begin(self, &token.user_id, account_generation, kind)?;
             (preparation, token, self.device_name(), self.sdk_host.hardware_descriptor())
         };
         let pending = BootstrapPaths::for_data_dir(&preparation.pending);
@@ -110,7 +143,7 @@ impl Runtime {
             ensure!(self.account.online_enrolment_enabled(), "测试环境禁止在线申请");
             preparation.ticket.persist(|| Ok(()))?;
             let result = bootstrap_account_for_device(
-                &token, &preparation.pending, &device_name, &descriptor, DeviceMode::MacBook.certificate_type(),
+                &token, &preparation.pending, &device_name, &descriptor, kind.certificate_type(),
                 &preparation.ticket, |_| {},
             ).await?;
             ensure!(result.certificate_enrolled, "小米未签发可用的独立证书");
@@ -121,6 +154,9 @@ impl Runtime {
             let _account = lock_required(&runtime.account.credential_update, "账号更新事务")?;
             preparation.publish(&runtime, &token.user_id, refreshed)?;
             runtime.account_changed();
+            if kind == IndependentIdentity::LanReceiver {
+                return runtime.set_lan_receiver_locked(account_generation, true);
+            }
             if runtime.device_mode() == DeviceMode::MacBook {
                 runtime.schedule_identity_bootstrap()?;
                 ensure!(runtime.sdk_host.identity_enrolled(), "证书已保存，无法激活当前身份");

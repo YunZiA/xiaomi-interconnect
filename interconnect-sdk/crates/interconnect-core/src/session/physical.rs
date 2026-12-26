@@ -10,7 +10,7 @@ use crate::{
             build_miconnect_physical_keep_alive_request, build_miconnect_physical_keep_alive_response,
             build_miconnect_physical_disconnect_response, decode_miconnect_frame, phys_conn_frame,
             PhysConnSyncDeviceInfoRequestFrame, PhysConnSyncDeviceInfoResponseFrame, DeviceInfo,
-            WifiCapabilites, OptionalBool, PhysConnExtOptions, PhysConnKeepAliveRequestFrame,
+            OptionalBool, PhysConnExtOptions, PhysConnKeepAliveRequestFrame,
             PhysConnDisconnectionRequestFrame, TRANS_DATA_TYPE_PHYSICAL_PROTOCOL},
         trans_packet::encode_trans_packet,
     }
@@ -47,9 +47,7 @@ pub fn make_physical_request(
             field7_unknown: 0,
             field8_unknown: String::new(),
             group_id: 0,
-            wifi_capabilities: Some(WifiCapabilites {
-                value: p2p.wifi_capabilities(peer_on_lan),
-            }),
+            wifi_capabilities: super::identity::wlan_capabilities(device_type, peer_on_lan, p2p),
             field11_unknown: None,
             field12_unknown: None,
             field13_unknown: 0,
@@ -133,6 +131,24 @@ pub fn encode_disconnect_response(request: &PhysConnDisconnectionRequestFrame) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lan_receiver_omits_wifi_field_in_both_directions_without_changing_pc() {
+        use crate::{driver_api::wifi_p2p::NoWifiP2pDriver, transport::p2p::{P2pPreference, P2pPolicy}};
+        let policy = P2pPolicy::new(std::sync::Arc::new(NoWifiP2pDriver), P2pPreference::Never);
+        let profile = LinuxDeviceProfile::create(&["fixture"; 4].map(String::from).into()).unwrap();
+        for kind in [4, 14, 21] {
+            let req = make_physical_request("示例", &profile.device_id_short_hex(), kind, "", b"", None, &policy).unwrap();
+            let reply = local_device_info_with_uid("示例", &profile, kind, "", None, &policy);
+            assert_eq!(req.request_medium_group, 128);
+            assert_eq!(req.network_infos.len(), 1);
+            assert_eq!(req.network_infos[0].medium_type, 256);
+            for info in [req.device_info.unwrap(), reply] {
+                assert_eq!(info.device_type, kind);
+                assert_eq!(info.wifi_capabilities.is_none(), kind == 21);
+            }
+        }
+    }
 
     #[test]
     fn physical_info_only_lists_p2p_medium_when_supported() {

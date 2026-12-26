@@ -32,6 +32,51 @@ const MISHARE_ALIASES: &[&str] = &[
 ];
 const CROSS_FILE_SERVICE_NAME: &str = "com.xiaomi.mirror:CrossFileShare";
 
+/// 独立接收端只注册两个完整线路名。协商端口的生命周期隶属本次认证流，
+/// 不改动主身份共享的 Express 监听、收件确认或出站任务。
+struct LanReceiverHandler(Arc<FileTransferEngine>);
+
+impl StreamChannelHandler for LanReceiverHandler {
+    fn on_stream(&self, ctx: StreamContext, stream: EncryptedChannelStream<'_>) -> anyhow::Result<()> {
+        use interconnect_core::sdk::{AuthenticatedTrust, ChannelDirection, MediumKind};
+        anyhow::ensure!(
+            ctx.direction == ChannelDirection::Inbound && ctx.medium == MediumKind::Wlan
+                && ctx.trust == AuthenticatedTrust::SameAccount && ctx.authenticated_account.is_some(),
+            "局域网接收只允许同账号 WLAN 入站通道"
+        );
+        super::channel_socket::serve_mishare_stream(
+            stream, ctx.channel_id, self.0.clone(), ctx.authenticated_account.as_deref(), true,
+        )
+    }
+}
+
+pub(crate) fn register_lan_receiver(
+    registry: &ServiceRegistry,
+    transfer: Arc<FileTransferEngine>,
+) -> anyhow::Result<()> {
+    const MOBILE_TRANSFER: &str = "com.miui.mishare.connectivity:miLyraShareTransfer";
+    registry.register_stream(ServiceSpec {
+        canonical_name: MOBILE_TRANSFER.into(),
+        aliases: vec![PCMANAGER_TRANSFER.into()],
+        capability_mask: 0,
+        profile: ChannelProfile {
+            trust_policy: TrustPolicy::SameAccount,
+            medium_policy: MediumPolicy::WlanOnly,
+            idle_timeout: crate::continuity::channel_rpc::BUSINESS_PACKET_TIMEOUT,
+        },
+        mdns_extensions: Vec::new(),
+    }, Arc::new(LanReceiverHandler(transfer)))?;
+    registry.set_wlan_profile(MOBILE_TRANSFER, WlanChannelProfile {
+        platform_type: 2,
+        allowed_wire_trust_levels: vec![0x30],
+        default_wire_trust: 0x30,
+        wire_timeout_ms: 15_000,
+        compatible_socket_response: true,
+        further_confirm: false,
+        ..Default::default()
+    })
+}
+
 impl InlineBusinessHandler for MiShareStreamHandler {
     fn on_payload(
         &self,
@@ -296,6 +341,29 @@ mod inline_tests {
                 || true
             )
             .is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lan_receiver_requires_full_transfer_name_and_same_account_wlan_only() {
+        let services = ServiceRegistry::default();
+        let root = std::env::temp_dir().join(format!("mishare-lan-{}", uuid::Uuid::new_v4()));
+        let transfer = Arc::new(FileTransferEngine::new(&root, &root));
+        register_lan_receiver(&services, transfer).unwrap();
+        for name in [PCMANAGER_TRANSFER, "com.miui.mishare.connectivity:miLyraShareTransfer"] {
+            let profile = services.profile(name).unwrap();
+            assert_eq!(profile.trust_policy, TrustPolicy::SameAccount);
+            assert_eq!(profile.medium_policy, MediumPolicy::WlanOnly);
+            let wlan = services.wlan_profile(name).unwrap();
+            assert_eq!(wlan.allowed_wire_trust_levels, [0x30]);
+            assert!(!wlan.accept_p2p_upgrade_fallback && !wlan.allow_p2p_upgrade);
+        }
+        for name in [
+            "miLyraShareTransfer", "fixture:miLyraShareTransfer", "miLyraShare",
+            MISHARE_SERVICE_NAME, CROSS_FILE_SERVICE_NAME, "com.milink.service:universalClipboard",
+        ] {
+            assert!(!services.contains(name), "接收端不应注册 {name}");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 

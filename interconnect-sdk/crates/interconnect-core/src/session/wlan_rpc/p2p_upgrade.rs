@@ -40,7 +40,7 @@ use std::{
 pub(super) const CHANNEL_NOT_SUPPORTED: u32 = 52020;
 /// 后台准备本地 Autonomous GO 组与 KCP 监听端口的最大等待时长；超时无缝回退客户端模式。
 pub(super) const LOCAL_P2P_GO_PREP_TIMEOUT: Duration = Duration::from_millis(2500);
-/// 发送 `Response(status=0)` 后等待 `ResponseAck` 再发独立 `ServerAvailable` 的宽限时长。
+/// 携带建组参数的应答发出后，为确认或换钥保留的窗口。超时只交接监听，不重发升级帧。
 pub(super) const LOCAL_P2P_GO_ACK_GRACE: Duration = Duration::from_millis(400);
 
 const LAN_MEDIA: u32 = netbus_medium::WIFI_LAN
@@ -87,7 +87,7 @@ pub(super) struct PreparedLocalP2pGo {
 pub(super) enum InboundP2pDecision {
     /// 不执行 P2P 升级，继续走普通 WLAN 逻辑通道。
     None,
-    /// 在后台非阻塞准备本地 Autonomous GO，成功后再回复 `Response(0)` 与 `ServerAvailable`，失败则回落客户端模式。
+    /// 在后台准备本地 Autonomous GO，成功后在 `Response(0)` 中携带 `ServerAvailable`，失败则回落客户端模式。
     PrepareLocalGo {
         peer_on_lan: bool,
         server_query: Option<LogiConnServerQueryFrame>,

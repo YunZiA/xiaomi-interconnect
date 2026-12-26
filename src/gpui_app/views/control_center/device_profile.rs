@@ -24,7 +24,7 @@ fn macbook_status(state: MacBookCredentials) -> &'static str {
     }
 }
 
-pub(super) fn diagnostic_rows(state: DeviceProfileState) -> [(&'static str, String); 3] {
+pub(super) fn diagnostic_rows(state: DeviceProfileState) -> [(&'static str, String); 4] {
     let mode_label = match state.mode {
         DeviceMode::XiaomiPc => "小米电脑",
         DeviceMode::MacBook => "MacBook",
@@ -42,7 +42,8 @@ pub(super) fn diagnostic_rows(state: DeviceProfileState) -> [(&'static str, Stri
     };
     [
         ("当前身份", format!("{mode_label}（{ready}）")),
-        ("独立证书", macbook_status(state.macbook_credentials).into()),
+        ("MacBook 证书", macbook_status(state.macbook_credentials).into()),
+        ("局域网接收", super::lan_receiver::status(state.lan_receiver).into()),
         ("切网策略", network.into()),
     ]
 }
@@ -214,11 +215,14 @@ impl ControlCenterModal {
             "关闭后仅使用当前局域网，不切换 Wi-Fi"
         };
         let show_macbook_lan_hint =
-            matches!(state.mode, DeviceMode::XiaomiPc | DeviceMode::XiaomiPad)
+            state.mode == DeviceMode::XiaomiPad
                 && !preferences.permits_p2p();
         div().w_full().flex().flex_col()
             .child(ui_section_label("网络与直连", palette))
             .child(card(palette)
+                .when(state.mode == DeviceMode::XiaomiPc, |card| {
+                    card.child(self.lan_receiver_row(state, palette, cx))
+                })
                 .child(ui_switch_row_enabled(
                     "ctrl-prefer-lan", "优先使用局域网", None, preferences.prefer_lan,
                     !self.setting_in_progress, false, palette, cx.listener(|this, _, _, cx| {
@@ -249,7 +253,7 @@ impl ControlCenterModal {
                             .text_size(px(FONT_CAPTION))
                             .text_color(palette.text_secondary)
                             .child(
-                                "提示：小米电脑 / 平板身份下手机发起互传仍会请求 P2P 直连；如需纯局域网无切网互传，建议在上方申请独立证书后切换为「MacBook」身份。",
+                                "平板身份可能需要直连。可切回小米电脑并开启纯局域网接收。",
                             ),
                     )
                 }))

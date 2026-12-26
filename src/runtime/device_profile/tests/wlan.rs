@@ -12,6 +12,7 @@ use interconnect_core::sdk::{
 use std::{net::{Ipv4Addr, SocketAddr}, time::Duration};
 
 mod clipboard;
+mod lan_receiver;
 
 struct Phone(HostSnapshot, DeviceIdentity);
 
