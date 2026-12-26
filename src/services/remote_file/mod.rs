@@ -219,26 +219,37 @@ impl RemoteFileService {
         }
         {
             let mut guard = self.devices.write().unwrap();
-            let state = guard
-                .entry(norm_id.clone())
-                .or_insert_with(|| RemoteDeviceFileState {
+            let mut changed = false;
+            let state = guard.entry(norm_id.clone()).or_insert_with(|| {
+                changed = true;
+                RemoteDeviceFileState {
                     device_id: norm_id.clone(),
                     ..Default::default()
-                });
-            if !device_name.is_empty() {
-                state.device_name = device_name.to_string();
-            }
-            if !peer_ip.is_empty() {
-                if state.peer_ip != peer_ip {
-                    state.local_mount_path = None;
-                    state.samba_info = None;
-                    state.mirror_65538_supported = None;
-                    state.active_engine = None;
                 }
-                state.peer_ip = peer_ip.to_string();
+            });
+            if !device_name.is_empty() && state.device_name != device_name {
+                state.device_name = device_name.to_string();
+                changed = true;
             }
+            if !peer_ip.is_empty() && state.peer_ip != peer_ip {
+                state.local_mount_path = None;
+                state.samba_info = None;
+                state.mirror_65538_supported = None;
+                state.active_engine = None;
+                // 仅当对端 IP 实际变更时清除失败冷却，避免同 IP 轮询破坏冷却窗口。
+                state.last_failed_at_ms = None;
+                state.peer_ip = peer_ip.to_string();
+                changed = true;
+            }
+            let prev_engines = state.available_engines.clone();
+            let prev_active = state.active_engine;
             Self::recompute_engines(state);
-            state.updated_at_ms = unix_ms_i64();
+            if state.available_engines != prev_engines || state.active_engine != prev_active {
+                changed = true;
+            }
+            if changed {
+                state.updated_at_ms = unix_ms_i64();
+            }
         }
         self.load_disk_metadata_only(&norm_id);
     }
@@ -289,6 +300,7 @@ impl RemoteFileService {
         }
         state.channel_unsupported = false;
         state.last_error = None;
+        state.last_failed_at_ms = None;
         state.updated_at_ms = unix_ms_i64();
     }
 
@@ -297,7 +309,13 @@ impl RemoteFileService {
         let now = Instant::now();
         let norm_id = canonical_peer_key(raw_device_id);
         if !norm_id.is_empty() {
-            self.data_channel_ready.lock().unwrap().insert(norm_id, now);
+            self.data_channel_ready
+                .lock()
+                .unwrap()
+                .insert(norm_id.clone(), now);
+            if let Some(state) = self.devices.write().unwrap().get_mut(&norm_id) {
+                state.last_failed_at_ms = None;
+            }
         }
         now
     }
@@ -340,7 +358,7 @@ impl RemoteFileService {
         self.record_channel_failure(raw_device_id, message, false);
     }
 
-    /// 记录远程文件通道失败并标记对端是否明确不支持该通道（如 52017 / 52020）。
+    /// 记录远程文件通道失败并标记对端是否明确不支持该通道（如 52017 / 52020 / 15014）。
     pub(crate) fn record_channel_failure(
         &self,
         raw_device_id: &str,
@@ -352,6 +370,8 @@ impl RemoteFileService {
             return;
         }
         let msg = message.into();
+        let data_ready = self.is_data_channel_ready(&norm_id);
+        let now_ms = unix_ms_i64();
         let mut guard = self.devices.write().unwrap();
         let state = guard
             .entry(norm_id.clone())
@@ -361,10 +381,11 @@ impl RemoteFileService {
             });
         state.channel_unsupported = unsupported;
         state.last_error = Some(msg);
-        if state.auth_status == "connecting" {
+        if state.samba_info.is_none() && !data_ready {
             state.auth_status = "error".to_string();
+            state.last_failed_at_ms = Some(now_ms);
         }
-        state.updated_at_ms = unix_ms_i64();
+        state.updated_at_ms = now_ms;
     }
 
     /// 获取所有已注册设备的远程文件状态列表。
@@ -425,6 +446,7 @@ impl RemoteFileService {
         let device_id = dev_id_owned.as_str();
         self.mark_connecting(device_id);
         self.request_connect(device_id);
+        let has_handler = self.connect_handler.read().unwrap().is_some();
         // 等待实时 SMB 凭据或明确失败诊断，不被旧磁盘 storage_info / 索引缓存短路。
         for _ in 0..32 {
             let done = self
@@ -432,7 +454,11 @@ impl RemoteFileService {
                 .read()
                 .unwrap()
                 .get(device_id)
-                .is_some_and(|s| s.samba_info.is_some() || s.last_error.is_some());
+                .is_some_and(|s| {
+                    s.samba_info.is_some()
+                        || s.last_error.is_some()
+                        || (!has_handler && s.peer_ip.is_empty())
+                });
             if done {
                 break;
             }
@@ -444,16 +470,20 @@ impl RemoteFileService {
                 return Ok("已连接手机文件服务（MiDFS/SMB 已就绪）".to_string());
             }
             if let Some(err) = s.last_error {
-                return Ok(err);
+                anyhow::bail!("{err}");
             }
             if s.peer_ip.is_empty() {
-                return Ok("当前未建立与手机的 WLAN 互联会话，请确认手机与电脑连接同一 Wi-Fi 并开启互联互通".to_string());
+                let msg = "当前未建立与手机的 WLAN 互联会话，请确认手机与电脑连接同一 Wi-Fi 并开启互联互通";
+                self.record_channel_error(device_id, msg);
+                anyhow::bail!("{msg}");
             }
-            if !s.storage_info.is_empty() || s.indexed_file_count > 0 {
+            if self.is_data_channel_ready(device_id) {
                 return Ok("已同步手机存储与目录索引，手机端 SMB 文件服务仍在初始化…".to_string());
             }
         }
-        Ok("已发起手机文件服务连接，正在同步目录索引…".to_string())
+        let msg = "连接手机远程文件服务超时，请确认手机与电脑处于同一局域网并开启互联互通";
+        self.record_channel_error(device_id, msg);
+        anyhow::bail!("{msg}");
     }
 }
 
@@ -1192,6 +1222,80 @@ mod tests {
         let msg = svc.connect_and_authorize(dev).unwrap();
         assert!(msg.contains("MiDFS/SMB 已就绪"), "got: {msg}");
         assert!(svc.has_active_smb(dev));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn register_peer_preserves_failure_cooldown_until_ip_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "remote-file-cooldown-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let svc = RemoteFileService::new("LOCAL001", &root);
+        let dev = "AABBCCDD";
+        svc.register_peer(dev, "MockPhone", "192.0.2.10");
+
+        // 即使先前处于 idle 状态，通道失败也应进入 error 并记录失败冷却时间戳。
+        svc.record_channel_failure(dev, "对端主动断开逻辑路由", false);
+        let failed = svc.device_states().into_iter().next().unwrap();
+        assert_eq!(failed.auth_status, "error");
+        let failed_at = failed
+            .last_failed_at_ms
+            .expect("失败时必须记录 last_failed_at_ms");
+        let updated_at = failed.updated_at_ms;
+        assert!(!failed.should_auto_connect(failed_at + 5_000));
+
+        // 同 IP 重复 register_peer 不得覆盖 last_failed_at_ms 或无意义刷新 updated_at_ms。
+        std::thread::sleep(Duration::from_millis(5));
+        svc.register_peer(dev, "MockPhone", "192.0.2.10");
+        let after_same_ip = svc.device_states().into_iter().next().unwrap();
+        assert_eq!(after_same_ip.last_failed_at_ms, Some(failed_at));
+        assert_eq!(after_same_ip.updated_at_ms, updated_at);
+        assert!(!after_same_ip.should_auto_connect(failed_at + 10_000));
+
+        // 对端切换到新 IP 时清除冷却时间戳，允许重新尝试建连。
+        svc.register_peer(dev, "MockPhone", "192.0.2.20");
+        let after_new_ip = svc.device_states().into_iter().next().unwrap();
+        assert_eq!(after_new_ip.last_failed_at_ms, None);
+
+        // mark_connecting 与 mark_data_channel_ready 均应清除 last_failed_at_ms。
+        svc.record_channel_failure(dev, "临时失败", false);
+        assert!(svc.device_states()[0].last_failed_at_ms.is_some());
+        svc.mark_connecting(dev);
+        assert_eq!(svc.device_states()[0].last_failed_at_ms, None);
+
+        svc.record_channel_failure(dev, "再次失败", false);
+        assert!(svc.device_states()[0].last_failed_at_ms.is_some());
+        let _ = svc.mark_data_channel_ready(dev);
+        assert_eq!(svc.device_states()[0].last_failed_at_ms, None);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn connect_and_authorize_propagates_errors_instead_of_returning_ok() {
+        let root = std::env::temp_dir().join(format!(
+            "remote-file-connect-err-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let svc = Arc::new(RemoteFileService::new("LOCAL001", &root));
+        let dev = "AABBCCDD";
+
+        // 无 peer_ip 时返回 Err，不再吞成 Ok。
+        svc.register_peer(dev, "MockPhone", "");
+        let offline_err = svc.connect_and_authorize(dev).unwrap_err().to_string();
+        assert!(offline_err.contains("WLAN 互联会话"), "got: {offline_err}");
+
+        // 通道失败写入 last_error 时返回 Err，不再吞成 Ok。
+        svc.register_peer(dev, "MockPhone", "192.0.2.10");
+        let svc_cb = svc.clone();
+        svc.set_connect_handler(Arc::new(move |peer| {
+            svc_cb.record_channel_failure(peer, "手机端拒绝通道 (status=52017)", true);
+        }));
+        let err = svc.connect_and_authorize(dev).unwrap_err().to_string();
+        assert!(err.contains("52017"), "got: {err}");
+        assert!(svc.device_states()[0].channel_unsupported);
+
         let _ = std::fs::remove_dir_all(root);
     }
 }

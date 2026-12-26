@@ -24,6 +24,7 @@ pub(super) fn spawn_platform_clipboard_watcher(signal: Arc<ClipboardWatchSignal>
     let signal_for_thread = Arc::clone(&signal);
     let spawn_result = std::thread::Builder::new()
         .name("macos-clipboard-watcher".into())
+        .stack_size(512 * 1024)
         .spawn(move || {
             run_macos_pasteboard_watcher(&signal_for_thread);
         });

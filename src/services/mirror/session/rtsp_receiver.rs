@@ -73,6 +73,45 @@ fn bind_even_udp_socket_pair() -> Option<(UdpSocket, Option<UdpSocket>, u16)> {
     None
 }
 
+/// RTSP 套接字读取终止原因分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RtspReadTermination {
+    /// 本端已进入停止或 RTSP Teardown 阶段，对端随会话结束关闭连接。
+    ExpectedTeardown,
+    /// 对端主动关闭媒体流连接（例如手机端结束投屏或 `ON_HIDE` 后断开）。
+    PeerClosed,
+    /// 非预期的底层 I/O 读取错误。
+    AbnormalError,
+}
+
+/// 区分正常结束、对端主动断开与异常 I/O 中断（`kind == None` 表示 EOF `Ok(0)`）。
+fn classify_rtsp_read_termination(
+    stopping: bool,
+    in_teardown: bool,
+    kind: Option<std::io::ErrorKind>,
+) -> RtspReadTermination {
+    use std::io::ErrorKind;
+    let is_teardown_close = matches!(
+        kind,
+        None | Some(
+            ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+        )
+    );
+    if (stopping || in_teardown) && is_teardown_close {
+        return RtspReadTermination::ExpectedTeardown;
+    }
+    if matches!(
+        kind,
+        None | Some(ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted)
+    ) {
+        return RtspReadTermination::PeerClosed;
+    }
+    RtspReadTermination::AbnormalError
+}
+
 /// 手机确认 PLAY 后还要等本地输出就绪。失败时保留媒体凭据，由接收循环统一通知手机销毁该屏幕。
 fn apply_media_phase(
     phase: RtspPhase,
@@ -156,6 +195,9 @@ fn process_demuxed_frames(
     frame_cb: &Option<MediaFrameCallback>,
 ) {
     for media_frame in demuxed {
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
         match &media_frame {
             DemuxedMediaFrame::Video {
                 codec,
@@ -362,7 +404,20 @@ pub(super) fn run_rtsp_sink_loop(
 
         match stream.read(&mut read_buf) {
             Ok(0) => {
-                info!("MiPlay WFD RTSP source closed connection");
+                let stopping = stop_flag.load(Ordering::Acquire)
+                    || media_ticket.is_some_and(|t| !t.is_current());
+                let in_teardown = rtsp.phase() == RtspPhase::Teardown;
+                match classify_rtsp_read_termination(stopping, in_teardown, None) {
+                    RtspReadTermination::ExpectedTeardown => {
+                        debug!("RTSP 对端连接已随投屏结束关闭");
+                    }
+                    RtspReadTermination::PeerClosed => {
+                        info!("手机端已关闭 RTSP 媒体流连接");
+                    }
+                    RtspReadTermination::AbnormalError => {
+                        warn!("RTSP 媒体流读取异常中断");
+                    }
+                }
                 break;
             }
             Ok(n) => {
@@ -501,7 +556,20 @@ pub(super) fn run_rtsp_sink_loop(
                 continue;
             }
             Err(err) => {
-                warn!(?err, "RTSP socket read failed");
+                let stopping = stop_flag.load(Ordering::Acquire)
+                    || media_ticket.is_some_and(|t| !t.is_current());
+                let in_teardown = rtsp.phase() == RtspPhase::Teardown;
+                match classify_rtsp_read_termination(stopping, in_teardown, Some(err.kind())) {
+                    RtspReadTermination::ExpectedTeardown => {
+                        debug!(kind = ?err.kind(), "RTSP 对端连接已随投屏结束关闭");
+                    }
+                    RtspReadTermination::PeerClosed => {
+                        info!(kind = ?err.kind(), "手机端已关闭 RTSP 媒体流连接");
+                    }
+                    RtspReadTermination::AbnormalError => {
+                        warn!(?err, "RTSP 媒体流读取异常中断");
+                    }
+                }
                 break;
             }
         }
@@ -559,5 +627,55 @@ mod tests {
             panic!("结束投屏时不应创建窗口")
         }));
         assert!(current.finish_with(|| {}));
+    }
+
+    #[test]
+    fn rtsp_read_termination_classifies_teardown_peer_close_and_abnormal_io() {
+        use std::io::ErrorKind;
+
+        for kind in [
+            None,
+            Some(ErrorKind::ConnectionReset),
+            Some(ErrorKind::ConnectionAborted),
+            Some(ErrorKind::BrokenPipe),
+            Some(ErrorKind::UnexpectedEof),
+        ] {
+            assert_eq!(
+                classify_rtsp_read_termination(true, false, kind),
+                RtspReadTermination::ExpectedTeardown
+            );
+            assert_eq!(
+                classify_rtsp_read_termination(false, true, kind),
+                RtspReadTermination::ExpectedTeardown
+            );
+        }
+
+        for kind in [
+            None,
+            Some(ErrorKind::ConnectionReset),
+            Some(ErrorKind::ConnectionAborted),
+        ] {
+            assert_eq!(
+                classify_rtsp_read_termination(false, false, kind),
+                RtspReadTermination::PeerClosed
+            );
+        }
+
+        for kind in [
+            Some(ErrorKind::BrokenPipe),
+            Some(ErrorKind::UnexpectedEof),
+            Some(ErrorKind::PermissionDenied),
+            Some(ErrorKind::Other),
+        ] {
+            assert_eq!(
+                classify_rtsp_read_termination(false, false, kind),
+                RtspReadTermination::AbnormalError
+            );
+        }
+
+        assert_eq!(
+            classify_rtsp_read_termination(true, true, Some(ErrorKind::PermissionDenied)),
+            RtspReadTermination::AbnormalError
+        );
     }
 }

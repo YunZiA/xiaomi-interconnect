@@ -9,6 +9,54 @@ impl Drop for DisplayChanged<'_> {
     }
 }
 
+/// 屏幕配置事件（`ProtoScreenConfigurationChanged.configuration`）的分发分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScreenConfigKind {
+    /// 建屏预检查请求（`PREPARE_CHECK = 12`）。
+    PrepareCheck,
+    /// 创建虚拟屏幕（`ON_CREATE = 0`）。
+    Create,
+    /// 屏幕尺寸或全屏状态变化（`SIZE_CHANGED = 1`、`FULL_SCREEN_CHANGED = 4`）。
+    Resize,
+    /// 屏幕隐藏/关闭（`ON_HIDE = 3`）。
+    Hide,
+    /// 建屏被拒绝或失败（`SUPPORT_SCREEN_MAX_WARNING = 7`、`SUBSCREEN_ALREADY_OPEN = 13`、`OPEN_ERROR_APP_UNINSTALL = 14`）。
+    OpenRejected,
+    /// 运行期状态或提示通知（`2, 5, 6, 8, 9, 10, 11`），无需修改会话状态。
+    BenignRuntimeEvent(&'static str),
+    /// 协议 `0..=14` 之外的未知配置码。
+    Unknown(i32),
+}
+
+/// 将 `ProtoScreenConfigurationChanged.configuration` 映射为明确的协议分类。
+pub(crate) fn classify_screen_config(configuration: i32) -> ScreenConfigKind {
+    match configuration {
+        screen_config::PREPARE_CHECK => ScreenConfigKind::PrepareCheck,
+        screen_config::ON_CREATE => ScreenConfigKind::Create,
+        screen_config::SIZE_CHANGED | screen_config::FULL_SCREEN_CHANGED => {
+            ScreenConfigKind::Resize
+        }
+        screen_config::ON_HIDE => ScreenConfigKind::Hide,
+        screen_config::SUPPORT_SCREEN_MAX_WARNING
+        | screen_config::SUBSCREEN_ALREADY_OPEN
+        | screen_config::OPEN_ERROR_APP_UNINSTALL => ScreenConfigKind::OpenRejected,
+        screen_config::SUPPORT_SWITCH_TASK_TO_NEW_SCREEN => {
+            ScreenConfigKind::BenignRuntimeEvent("支持切换任务到新屏幕")
+        }
+        screen_config::BACK_PRESS_WARNING => ScreenConfigKind::BenignRuntimeEvent("返回键提示"),
+        screen_config::ON_FOCUS => ScreenConfigKind::BenignRuntimeEvent("屏幕焦点变化"),
+        screen_config::UPDATE_SCREEN_APP => ScreenConfigKind::BenignRuntimeEvent("屏幕应用信息更新"),
+        screen_config::UPDATE_SCREENSHOT => ScreenConfigKind::BenignRuntimeEvent("屏幕截图更新"),
+        screen_config::UPDATE_SUBSCREEN_APPS => {
+            ScreenConfigKind::BenignRuntimeEvent("副屏应用列表更新")
+        }
+        screen_config::SUBSCREEN_OVERLAY_WARNING => {
+            ScreenConfigKind::BenignRuntimeEvent("副屏悬浮遮挡提示")
+        }
+        other => ScreenConfigKind::Unknown(other),
+    }
+}
+
 impl MirrorCastChannelService {
     /// 处理 mirror:cast 通道中连续的一帧或多帧 MessageConvert。
     pub fn handle_channel_payload(&self, peer_id: &str, payload: &[u8]) -> Result<Vec<Vec<u8>>> {
@@ -208,8 +256,8 @@ impl MirrorCastChannelService {
                 } else {
                     DEFAULT_MIRROR_RTSP_PORT.saturating_add(cfg.screen_id as u16)
                 };
-                match cfg.configuration {
-                    screen_config::PREPARE_CHECK => {
+                match classify_screen_config(cfg.configuration) {
+                    ScreenConfigKind::PrepareCheck => {
                         let mut prep = ProtoScreenAction::prepare_result(
                             cfg.session_id,
                             cfg.screen_id,
@@ -219,7 +267,7 @@ impl MirrorCastChannelService {
                         prep.open_mirror_screen_from = cfg.on_create_from;
                         replies.push(MirrorCastMessage::ScreenAction(prep).encode());
                     }
-                    screen_config::ON_CREATE => {
+                    ScreenConfigKind::Create => {
                         let peer_ip = self.peer_ip(peer_id);
                         let is_landscape = cfg.is_landscape
                             || (cfg.width > 0 && cfg.height > 0 && cfg.width > cfg.height);
@@ -348,7 +396,7 @@ impl MirrorCastChannelService {
                             cb(peer_id, &display_cfg, peer_ip.as_deref())?;
                         }
                     }
-                    screen_config::SIZE_CHANGED | screen_config::FULL_SCREEN_CHANGED => {
+                    ScreenConfigKind::Resize => {
                         let updated = {
                             let mut sessions = self.sessions.write().unwrap();
                             let entry = sessions.entry(peer_id.to_string()).or_insert_with(|| {
@@ -415,7 +463,7 @@ impl MirrorCastChannelService {
                             cb(peer_id, &updated);
                         }
                     }
-                    screen_config::ON_HIDE => {
+                    ScreenConfigKind::Hide => {
                         info!(
                             peer = trace::anonymous(peer_id),
                             screen_id = cfg.screen_id,
@@ -456,15 +504,45 @@ impl MirrorCastChannelService {
                             );
                         }
                     }
-                    screen_config::SUBSCREEN_ALREADY_OPEN
-                    | screen_config::OPEN_ERROR_APP_UNINSTALL
-                    | screen_config::SUPPORT_SCREEN_MAX_WARNING => {
-                        if let Some(entry) = self.sessions.write().unwrap().get_mut(peer_id) {
-                            if entry.signaling_lease_key() == signaling_lease {
+                    ScreenConfigKind::OpenRejected => {
+                        let removed_screen = {
+                            let mut sessions = self.sessions.write().unwrap();
+                            sessions.get_mut(peer_id).is_some_and(|entry| {
+                                if entry.signaling_lease_key() != signaling_lease
+                                    || sender.is_some_and(|sender| !sender.is_open())
+                                {
+                                    return false;
+                                }
                                 if entry.relays.cancel(cfg.session_id) {
                                     entry.discard_unassigned_auth();
                                 }
                                 let _ = entry.relays.cancel_app_window(&cfg.app_id);
+                                // 应用未安装导致的建屏错误若已残留对应屏幕条目则一并清理；
+                                // `SUBSCREEN_ALREADY_OPEN` 等提示不误关已有健康屏幕。
+                                let removed = if cfg.configuration
+                                    == screen_config::OPEN_ERROR_APP_UNINSTALL
+                                    && entry
+                                        .screens
+                                        .get(&cfg.screen_id)
+                                        .is_some_and(|screen| screen.session_id == cfg.session_id)
+                                {
+                                    entry.screens.remove(&cfg.screen_id);
+                                    true
+                                } else {
+                                    false
+                                };
+                                entry.forget_unused_session_auth(cfg.session_id);
+                                removed
+                            })
+                        };
+                        if removed_screen {
+                            if let Some(cb) = self.on_screen_closed.lock().unwrap().clone() {
+                                cb(&MirrorScreenKey {
+                                    peer_id: peer_id.into(),
+                                    signaling_lease,
+                                    screen_id: cfg.screen_id,
+                                    session_id: cfg.session_id,
+                                });
                             }
                         }
                         info!(
@@ -474,12 +552,22 @@ impl MirrorCastChannelService {
                             "手机未新建应用屏幕"
                         );
                     }
-                    other => {
+                    ScreenConfigKind::BenignRuntimeEvent(event) => {
+                        debug!(
+                            peer = trace::anonymous(peer_id),
+                            screen_id = cfg.screen_id,
+                            session_id = cfg.session_id,
+                            configuration = cfg.configuration,
+                            event,
+                            "收到投屏运行期状态通知"
+                        );
+                    }
+                    ScreenConfigKind::Unknown(other) => {
                         info!(
                             peer = trace::anonymous(peer_id),
                             configuration = other,
                             screen_id = cfg.screen_id,
-                            "忽略未支持的屏幕配置"
+                            "收到未知屏幕配置码"
                         );
                     }
                 }
@@ -892,5 +980,203 @@ impl MirrorCastChannelService {
             }
         }
         Ok(replies)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_screen_config(configuration: i32) -> ProtoScreenConfigurationChanged {
+        ProtoScreenConfigurationChanged {
+            session_id: 1001,
+            screen_id: 0,
+            configuration,
+            port: 7236,
+            width: 1080,
+            height: 2400,
+            real_width: 1080,
+            real_height: 2400,
+            app_id: "com.example.demo".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn screen_config_0_to_14_are_all_classified_as_known() {
+        for code in 0..=14 {
+            let kind = classify_screen_config(code);
+            assert!(
+                !matches!(kind, ScreenConfigKind::Unknown(_)),
+                "screen_config {code} 应归类为已知协议事件"
+            );
+        }
+        assert_eq!(
+            classify_screen_config(screen_config::ON_CREATE),
+            ScreenConfigKind::Create
+        );
+        assert_eq!(
+            classify_screen_config(screen_config::SIZE_CHANGED),
+            ScreenConfigKind::Resize
+        );
+        assert_eq!(
+            classify_screen_config(screen_config::FULL_SCREEN_CHANGED),
+            ScreenConfigKind::Resize
+        );
+        assert_eq!(
+            classify_screen_config(screen_config::ON_HIDE),
+            ScreenConfigKind::Hide
+        );
+        assert_eq!(
+            classify_screen_config(screen_config::PREPARE_CHECK),
+            ScreenConfigKind::PrepareCheck
+        );
+        for code in [
+            screen_config::SUPPORT_SCREEN_MAX_WARNING,
+            screen_config::SUBSCREEN_ALREADY_OPEN,
+            screen_config::OPEN_ERROR_APP_UNINSTALL,
+        ] {
+            assert_eq!(classify_screen_config(code), ScreenConfigKind::OpenRejected);
+        }
+        for code in [
+            screen_config::SUPPORT_SWITCH_TASK_TO_NEW_SCREEN,
+            screen_config::BACK_PRESS_WARNING,
+            screen_config::ON_FOCUS,
+            screen_config::UPDATE_SCREEN_APP,
+            screen_config::UPDATE_SCREENSHOT,
+            screen_config::UPDATE_SUBSCREEN_APPS,
+            screen_config::SUBSCREEN_OVERLAY_WARNING,
+        ] {
+            assert!(matches!(
+                classify_screen_config(code),
+                ScreenConfigKind::BenignRuntimeEvent(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn screen_config_outside_0_to_14_classified_as_unknown() {
+        for code in [-1, 15, 16, 99, i32::MAX] {
+            assert_eq!(
+                classify_screen_config(code),
+                ScreenConfigKind::Unknown(code)
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_benign_runtime_and_unknown_configs_preserve_active_screen() {
+        let service = MirrorCastChannelService::new("DEV_TEST_01", "Test Sink");
+        let peer = "PEER_TEST_01";
+
+        let create_replies = service
+            .handle_message(
+                peer,
+                MirrorCastMessage::ScreenConfigurationChanged(Box::new(sample_screen_config(
+                    screen_config::ON_CREATE,
+                ))),
+            )
+            .unwrap();
+        assert_eq!(create_replies.len(), 1);
+        assert!(service.screen_config(peer, 0).is_some());
+
+        for code in [
+            screen_config::SUPPORT_SWITCH_TASK_TO_NEW_SCREEN,
+            screen_config::BACK_PRESS_WARNING,
+            screen_config::ON_FOCUS,
+            screen_config::UPDATE_SCREEN_APP,
+            screen_config::UPDATE_SCREENSHOT,
+            screen_config::UPDATE_SUBSCREEN_APPS,
+            screen_config::SUBSCREEN_OVERLAY_WARNING,
+            15,
+            99,
+        ] {
+            let replies = service
+                .handle_message(
+                    peer,
+                    MirrorCastMessage::ScreenConfigurationChanged(Box::new(sample_screen_config(
+                        code,
+                    ))),
+                )
+                .unwrap();
+            assert!(replies.is_empty());
+        }
+
+        let active = service.screen_config(peer, 0).unwrap();
+        assert_eq!(active.session_id, 1001);
+        assert_eq!(active.width, 1080);
+        assert_eq!(active.height, 2400);
+    }
+
+    #[test]
+    fn dispatch_hide_and_uninstall_error_clean_up_matching_screen() {
+        let service = MirrorCastChannelService::new("DEV_TEST_02", "Test Sink");
+        let peer = "PEER_TEST_02";
+        let closed_screens = Arc::new(Mutex::new(Vec::<(u32, u64)>::new()));
+        let closed_capture = Arc::clone(&closed_screens);
+        service.set_screen_closed_callback(Arc::new(move |key| {
+            closed_capture
+                .lock()
+                .unwrap()
+                .push((key.screen_id, key.session_id));
+        }));
+
+        // 先创建主屏，验证 ON_HIDE 正常清理并触发关闭回调。
+        service
+            .handle_message(
+                peer,
+                MirrorCastMessage::ScreenConfigurationChanged(Box::new(sample_screen_config(
+                    screen_config::ON_CREATE,
+                ))),
+            )
+            .unwrap();
+        assert!(service.screen_config(peer, 0).is_some());
+
+        // SUBSCREEN_ALREADY_OPEN 不应误关闭已有健康屏幕。
+        service
+            .handle_message(
+                peer,
+                MirrorCastMessage::ScreenConfigurationChanged(Box::new(sample_screen_config(
+                    screen_config::SUBSCREEN_ALREADY_OPEN,
+                ))),
+            )
+            .unwrap();
+        assert!(service.screen_config(peer, 0).is_some());
+
+        service
+            .handle_message(
+                peer,
+                MirrorCastMessage::ScreenConfigurationChanged(Box::new(sample_screen_config(
+                    screen_config::ON_HIDE,
+                ))),
+            )
+            .unwrap();
+        assert!(service.screen_config(peer, 0).is_none());
+
+        // 验证 OPEN_ERROR_APP_UNINSTALL 能清理残留的匹配子屏条目。
+        let mut sub_create = sample_screen_config(screen_config::ON_CREATE);
+        sub_create.screen_id = 1;
+        sub_create.session_id = 2002;
+        service
+            .handle_message(
+                peer,
+                MirrorCastMessage::ScreenConfigurationChanged(Box::new(sub_create)),
+            )
+            .unwrap();
+        assert!(service.screen_config(peer, 1).is_some());
+
+        let mut sub_err = sample_screen_config(screen_config::OPEN_ERROR_APP_UNINSTALL);
+        sub_err.screen_id = 1;
+        sub_err.session_id = 2002;
+        service
+            .handle_message(
+                peer,
+                MirrorCastMessage::ScreenConfigurationChanged(Box::new(sub_err)),
+            )
+            .unwrap();
+        assert!(service.screen_config(peer, 1).is_none());
+
+        let closed = closed_screens.lock().unwrap().clone();
+        assert_eq!(closed, vec![(0, 1001), (1, 2002)]);
     }
 }

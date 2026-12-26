@@ -362,6 +362,8 @@ impl Runtime {
                     self.set_last_error(error.to_string());
                     return;
                 }
+                // 扫码登录完成身份签发后立即同步全部业务插件的本机标识，避免各插件仍沿用签发前快照。
+                self.replace_plugin_identity();
                 if let Err(error) = app.engine.notify_host_changed() {
                     tracing::warn!(%error, "SDK 身份快照刷新失败");
                 }

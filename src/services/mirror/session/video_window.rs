@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::services::mirror::wgpu_window::{
-    MirrorSessionContext, MirrorWindowBackend, MirrorWindowControl, dispatch_remote_window_event,
+    MIRROR_HOST_READY_WAIT_TIMEOUT, MIRROR_IPC_ACCEPT_TIMEOUT, MirrorSessionContext,
+    MirrorWindowBackend, MirrorWindowControl, dispatch_remote_window_event,
     notify_mirror_window_closed_backend, request_idr_keyframe_for, resolve_mirror_device_title,
     snapshot_display_state,
 };
@@ -31,7 +32,7 @@ impl VideoWindowProcess {
         stop_flag: Arc<AtomicBool>,
         context: Arc<MirrorSessionContext>,
     ) -> Option<Self> {
-        if context.prefer_subprocess {
+        let spawned = if context.prefer_subprocess {
             // 生产后台严禁在进程内初始化 wgpu 或硬件解码器；子进程拉起失败时仅回退 ffplay。
             if let Some(subproc) = SubprocessMirrorWindowHandle::spawn(
                 source_ip,
@@ -44,26 +45,44 @@ impl VideoWindowProcess {
                     ?codec,
                     "Opened isolated --mirror-window wgpu subprocess"
                 );
-                return Some(Self::Subprocess(subproc));
+                Some(Self::Subprocess(subproc))
+            } else {
+                FfplayWindowProcess::spawn_annex_b(
+                    source_ip,
+                    codec,
+                    Arc::clone(&stop_flag),
+                    context,
+                )
+                .map(Self::Ffplay)
             }
-            return FfplayWindowProcess::spawn_annex_b(source_ip, codec, stop_flag, context)
-                .map(Self::Ffplay);
-        }
-
-        if let Some(wgpu_win) = crate::services::mirror::wgpu_window::MirrorWgpuWindowHandle::spawn(
-            source_ip,
-            codec,
-            Arc::clone(&stop_flag),
-            context.clone(),
-        ) {
+        } else if let Some(wgpu_win) =
+            crate::services::mirror::wgpu_window::MirrorWgpuWindowHandle::spawn(
+                source_ip,
+                codec,
+                Arc::clone(&stop_flag),
+                context.clone(),
+            )
+        {
             info!(
                 source_ip,
                 ?codec,
                 "Opened native wgpu YUV420P mirror window"
             );
-            return Some(Self::Wgpu(wgpu_win));
+            Some(Self::Wgpu(wgpu_win))
+        } else {
+            FfplayWindowProcess::spawn_annex_b(
+                source_ip,
+                codec,
+                Arc::clone(&stop_flag),
+                context,
+            )
+            .map(Self::Ffplay)
+        };
+        if spawned.is_none() {
+            // 子进程与回退窗口均未能打开时立即置停机信号，防止投屏流在无窗口状态下空跑。
+            stop_flag.store(true, Ordering::Release);
         }
-        FfplayWindowProcess::spawn_annex_b(source_ip, codec, stop_flag, context).map(Self::Ffplay)
+        spawned
     }
 
     pub(super) fn is_alive(&self) -> bool {
@@ -142,7 +161,7 @@ impl SubprocessMirrorWindowHandle {
         };
 
         let (mut ipc_reader, mut ipc_writer) =
-            match server.accept_with_timeout(Duration::from_secs(3)) {
+            match server.accept_with_timeout(MIRROR_IPC_ACCEPT_TIMEOUT) {
                 Ok(pair) => pair,
                 Err(err) => {
                     warn!(%err, source_ip, "等待 --mirror-window 子进程握手超时或失败");
@@ -170,7 +189,7 @@ impl SubprocessMirrorWindowHandle {
             return None;
         }
 
-        let _ = ipc_reader.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = ipc_reader.set_read_timeout(Some(MIRROR_HOST_READY_WAIT_TIMEOUT));
         let ready = match ipc_reader.read_window_event() {
             Ok(Some(WindowEvent::Ready)) => true,
             Ok(Some(WindowEvent::Failed { reason })) => {

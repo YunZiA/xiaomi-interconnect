@@ -55,7 +55,12 @@ pub(crate) fn should_use_ble_lan_shortcut(
     if preference == crate::continuity::transport::p2p::P2pPreference::Always {
         return false;
     }
-    if !crate::continuity::transport::p2p::addr_is_lan(candidate) || !same_subnet {
+    if !same_subnet
+        || !matches!(
+            candidate.ip(),
+            IpAddr::V4(ip) if crate::continuity::transport::p2p::is_usable_lan_unicast_ipv4(ip)
+        )
+    {
         return false;
     }
     match policy {
@@ -691,13 +696,31 @@ mod tests {
             P2pPreference::Auto,
             &BleMirrorLanPolicy::AllowExcept(Vec::new()),
         ));
-        // P2P 固定子网 192.168.49.1 不是局域网地址
+        // 手机 P2P 固定子网 192.168.49.1 不是局域网地址
         assert!(!should_use_ble_lan_shortcut(
             p2p_ep,
             true,
             P2pPreference::Auto,
             &BleMirrorLanPolicy::AllowExcept(Vec::new()),
         ));
+        // CGNAT 100.64.0.0/10 与校园网非 RFC1918 同子网地址在 same_subnet == true 时允许走 LAN 短路
+        for campus_ep in [
+            "100.64.10.20:60109".parse().unwrap(),
+            "198.51.100.20:60109".parse().unwrap(),
+        ] {
+            assert!(should_use_ble_lan_shortcut(
+                campus_ep,
+                true,
+                P2pPreference::Auto,
+                &BleMirrorLanPolicy::AllowExcept(Vec::new()),
+            ));
+            assert!(!should_use_ble_lan_shortcut(
+                campus_ep,
+                false,
+                P2pPreference::Auto,
+                &BleMirrorLanPolicy::AllowExcept(Vec::new()),
+            ));
+        }
         // 显式 ForceP2p 或 Always 时跳过 LAN 短路
         assert!(!should_use_ble_lan_shortcut(
             lan_ep,

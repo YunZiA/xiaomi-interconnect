@@ -310,6 +310,11 @@ impl PluginHost {
             .expect("共享通道线路配置有效");
         rpc_adapters::register(&registry, "com.milink.service:miHandoff", handoff.clone())
             .expect("接续服务注册应唯一");
+        let mut handoff_profile = crate::services::auxiliary_wlan_profile(0x30, true);
+        handoff_profile.accept_p2p_upgrade_fallback = true;
+        registry
+            .set_wlan_profile("com.milink.service:miHandoff", handoff_profile)
+            .expect("接续通道线路配置有效");
         rpc_adapters::register(&registry, "com.milink.service:DistDatabaseService", kv_sync.clone())
             .expect("KV 服务注册应唯一");
         registry
@@ -334,6 +339,11 @@ impl PluginHost {
         }).expect("热点通道线路配置有效");
         rpc_adapters::register(&registry, "com.milink.service:aiAction", aiot.clone())
             .expect("AIoT 服务注册应唯一");
+        let mut aiot_profile = crate::services::auxiliary_wlan_profile(0x30, true);
+        aiot_profile.accept_p2p_upgrade_fallback = true;
+        registry
+            .set_wlan_profile("com.milink.service:aiAction", aiot_profile)
+            .expect("AIoT 通道线路配置有效");
         rpc_adapters::register(&registry, "com.milink.service:miplayService", miplay_signaling.clone())
             .expect("MiPlay 信令服务注册应唯一");
         registry.set_wlan_profile("com.milink.service:miplayService", interconnect_core::sdk::WlanChannelProfile {

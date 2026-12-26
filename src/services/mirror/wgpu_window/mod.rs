@@ -9,6 +9,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+/// 宿主等待投屏子进程 IPC 建连握手与子进程读取 `HostControl::Init` 的统一预算。
+pub(crate) const MIRROR_IPC_ACCEPT_TIMEOUT: Duration = Duration::from_secs(5);
+/// 子进程及进程内 `wgpu` Adapter/Surface/Pipeline 冷启动初始化预算。
+pub(crate) const MIRROR_WGPU_READY_TIMEOUT: Duration = Duration::from_secs(9);
+/// 宿主等待子进程 `WindowEvent::Ready` 的预算（略长于子进程 1 秒，确保先收到明确 `Failed`）。
+pub(crate) const MIRROR_HOST_READY_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
 mod geometry;
 mod input;
 #[cfg(target_os = "linux")]
@@ -104,9 +111,9 @@ impl MirrorWgpuWindowHandle {
             })
             .ok()?;
 
-        // 等待原生窗口与 wgpu surface 初始化完成（最长 3 秒）
+        // 等待原生窗口与 wgpu surface 初始化完成
         if !ready_rx
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(MIRROR_WGPU_READY_TIMEOUT)
             .unwrap_or(false)
         {
             alive.store(false, Ordering::Release);
@@ -288,7 +295,7 @@ pub fn run_mirror_window_process(endpoint: &str, data_dir: &Path) {
         }
     };
 
-    let _ = ipc_reader.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = ipc_reader.set_read_timeout(Some(MIRROR_IPC_ACCEPT_TIMEOUT));
     let init = match ipc_reader.read_host_message() {
         Ok(Some(HostMessage::Control(HostControl::Init {
             title,
@@ -462,7 +469,7 @@ fn run_subprocess_platform_window(
     let ready_event_tx = event_tx.clone();
     std::thread::Builder::new()
         .name("mirror-win-ready-fwd".into())
-        .spawn(move || match ready_rx.recv_timeout(Duration::from_secs(3)) {
+        .spawn(move || match ready_rx.recv_timeout(MIRROR_WGPU_READY_TIMEOUT) {
             Ok(true) => {
                 let _ = ready_event_tx.send(WindowEvent::Ready);
             }
@@ -531,7 +538,7 @@ fn run_subprocess_platform_window(
     let ready_event_tx = event_tx.clone();
     std::thread::Builder::new()
         .name("mirror-win-ready-fwd".into())
-        .spawn(move || match ready_rx.recv_timeout(Duration::from_secs(3)) {
+        .spawn(move || match ready_rx.recv_timeout(MIRROR_WGPU_READY_TIMEOUT) {
             Ok(true) => {
                 let _ = ready_event_tx.send(WindowEvent::Ready);
             }
@@ -770,5 +777,12 @@ mod tests {
             client_thread.join().expect("写线程应在终结事件后立即退出");
             drop(_extra_clone);
         }
+    }
+
+    #[test]
+    fn mirror_cold_start_timeout_budgets_keep_host_longer_than_child() {
+        assert!(MIRROR_IPC_ACCEPT_TIMEOUT >= Duration::from_secs(5));
+        assert!(MIRROR_WGPU_READY_TIMEOUT >= Duration::from_secs(9));
+        assert!(MIRROR_HOST_READY_WAIT_TIMEOUT > MIRROR_WGPU_READY_TIMEOUT);
     }
 }

@@ -201,11 +201,14 @@ pub struct RemoteDeviceFileState {
     pub local_mount_path: Option<String>,
     /// 仅授权目录查询成功可置为 true。未验证为 None，明确拒绝为 false。
     pub mirror_65538_supported: Option<bool>,
-    /// 对端返回 52017/52020 等确定性不支持错误码时置为 true，避免重新进入页面时反复自动重连。
+    /// 对端返回 52017/52020/15014 等确定性不支持错误码时置为 true，避免重新进入页面时反复自动重连。
     #[serde(default)]
     pub channel_unsupported: bool,
     pub indexed_file_count: usize,
     pub last_error: Option<String>,
+    /// 最近一次通道连接失败的毫秒时间戳，用于自动重连冷却判断（不被同 IP 的 `register_peer` 覆盖）。
+    #[serde(default)]
+    pub last_failed_at_ms: Option<i64>,
     pub updated_at_ms: i64,
 }
 
@@ -225,6 +228,7 @@ impl Default for RemoteDeviceFileState {
             channel_unsupported: false,
             indexed_file_count: 0,
             last_error: None,
+            last_failed_at_ms: None,
             updated_at_ms: 0,
         }
     }
@@ -235,15 +239,19 @@ pub const AUTO_RECONNECT_ERROR_COOLDOWN_MS: i64 = 30_000;
 
 impl RemoteDeviceFileState {
     /// 判断设备在进入远程文件视图时是否应自动触发后台建连：
-    /// 已就绪、连接中或对端已明确返回永久不支持错误码时不自动重连；临时失败在冷却窗口后允许自愈。
+    /// 已就绪、连接中或对端已明确返回永久不支持错误码时不自动重连；
+    /// 临时失败在冷却窗口内不自动重连，冷却窗口过后允许自愈。
     pub fn should_auto_connect(&self, now_ms: i64) -> bool {
         if self.samba_info.is_some() || self.channel_unsupported {
             return false;
         }
-        match self.auth_status.as_str() {
-            "idle" => true,
-            "error" => now_ms.saturating_sub(self.updated_at_ms) >= AUTO_RECONNECT_ERROR_COOLDOWN_MS,
-            _ => false,
+        if self.auth_status == "error" || self.last_failed_at_ms.is_some() {
+            let failed_at = self.last_failed_at_ms.unwrap_or(self.updated_at_ms);
+            if now_ms.saturating_sub(failed_at) < AUTO_RECONNECT_ERROR_COOLDOWN_MS {
+                return false;
+            }
+            return matches!(self.auth_status.as_str(), "idle" | "error");
         }
+        self.auth_status == "idle"
     }
 }

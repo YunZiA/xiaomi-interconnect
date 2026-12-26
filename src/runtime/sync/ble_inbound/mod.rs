@@ -189,8 +189,9 @@ impl Runtime {
                     }
                 }
                 let _running_guard = BleRunningGuard(Arc::clone(&runtime), generation);
-                let rt = match tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
+                // 直接在 `xiaomi-ble-disc` 线程上运行单线程 Tokio 执行器，避免额外常驻多线程 worker，
+                // 同时保留代次退出时 `drop(rt)` 的完整任务隔离与清理语义。
+                let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {

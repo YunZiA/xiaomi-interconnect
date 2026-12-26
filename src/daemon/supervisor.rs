@@ -61,6 +61,7 @@ impl ChildSupervisor {
         let running = Arc::clone(&self.reaper_running);
         if std::thread::Builder::new()
             .name("daemon-child-reaper".into())
+            .stack_size(256 * 1024)
             .spawn(move || run_child_reaper(ui_child, extra_children, running))
             .is_err()
         {
@@ -104,7 +105,7 @@ impl ChildSupervisor {
             if let Some((mut stale_child, started_at)) = slot.take() {
                 tracing::warn!(
                     pid = stale_child.id(),
-                    elapsed_ms = started_at.elapsed().as_millis(),
+                    elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
                     "上次拉起的 --ui 子进程超时未连接 IPC，终止并回收旧进程后重新拉起"
                 );
                 let _ = stale_child.kill();

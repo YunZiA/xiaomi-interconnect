@@ -105,6 +105,39 @@ impl TransferPreferences {
     }
 }
 
+/// 判断当前路径是否允许启用 P2P 直连。
+/// 非破坏性路径（`!switches_primary_wifi`，例如有线联网且 Wi-Fi 空闲或独立虚拟网卡）
+/// 仅受 `allow_cross_network` 约束，不被 `prevent_wifi_switch` 拦截；
+/// 破坏性主 Wi-Fi 切换路径则必须同时满足 `allow_cross_network && !prevent_wifi_switch`。
+pub fn permits_p2p_for_path(
+    preferences: TransferPreferences,
+    switches_primary_wifi: bool,
+) -> bool {
+    if switches_primary_wifi {
+        preferences.permits_p2p()
+    } else {
+        preferences.allow_cross_network
+    }
+}
+
+/// 判断入组前是否需要弹出阻塞式切网确认。
+/// 非破坏性路径不会断开主网络，永不弹窗；
+/// 破坏性路径下，若用户已显式保存偏好且允许 P2P（`permits_p2p()`），视为已在设置中明确授权切网，
+/// 不再于每次 `ServerAvailable` 冷启动确认弹窗以免错过手机 GO 窗口。
+pub fn requires_network_switch_confirmation(
+    mode: DeviceMode,
+    explicit: Option<TransferPreferences>,
+    switches_primary_wifi: bool,
+) -> bool {
+    if !switches_primary_wifi {
+        return false;
+    }
+    if explicit.is_some_and(TransferPreferences::permits_p2p) {
+        return false;
+    }
+    mode == DeviceMode::MacBook && explicit.is_none()
+}
+
 /// 按身份保存显式偏好，避免电脑的兼容默认值在切换后自动授权 Mac 切网。
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]

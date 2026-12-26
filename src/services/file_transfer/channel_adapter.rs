@@ -125,7 +125,7 @@ pub(crate) fn configure(
     let mut cross_file = mishare_wlan_profile();
     for profile in [&mut share, &mut cross_file] {
         profile.allow_p2p_upgrade = preferences.permits_p2p();
-        if !profile.allow_p2p_upgrade {
+        if !profile.allow_p2p_upgrade && mode == DeviceMode::MacBook {
             profile.accept_p2p_upgrade_fallback = false;
             profile.lan_fallback_wire_service = None;
         }
@@ -137,10 +137,9 @@ pub(crate) fn configure(
         share.outbound_open_timeout = std::time::Duration::from_millis(share.wire_timeout_ms.into());
         share.lan_fallback_wire_service = None;
     } else if mode == DeviceMode::XiaomiPc {
-        // 禁止切网时仍需接受手机的 P2P 试探请求，才能在确认同网后回复 52020
-        // 并让手机重新申请普通 WLAN。这里不打开 P2P 升级能力，也不向跨网线路
-        // 放行回落，避免同网投屏或互传验收过程中加入 Wi-Fi Direct 组。
-        let lan_probe = pcmanager_lan_probe || !preferences.permits_p2p();
+        // 仅显式开启实验性 `pcmanager_lan_probe` 时才启用 `pcmanager` 52020 探测；
+        // 不得因 `!preferences.permits_p2p()` 自动启用，避免手机端无 `wlanConnect()` 回退时循环 7 次 P2P 失败。
+        let lan_probe = pcmanager_lan_probe;
         if lan_probe {
             share.accept_p2p_upgrade_fallback = true;
             share.lan_fallback_probe_wire_service = Some(PCMANAGER_TRANSFER.into());
@@ -355,11 +354,11 @@ mod inline_tests {
             .expect("应登记电脑互传 WLAN 线路");
         assert!(!profile.allow_p2p_upgrade);
         assert!(profile.accept_p2p_upgrade_fallback);
-        assert!(profile.lan_fallback_wire_service.is_none());
         assert_eq!(
-            profile.lan_fallback_probe_wire_service.as_deref(),
-            Some(PCMANAGER_TRANSFER)
+            profile.lan_fallback_wire_service.as_deref(),
+            Some("com.miui.mishare.connectivity:miLyraShareTransfer")
         );
+        assert!(profile.lan_fallback_probe_wire_service.is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 }

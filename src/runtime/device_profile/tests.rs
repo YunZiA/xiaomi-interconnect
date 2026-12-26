@@ -240,8 +240,43 @@ fn failed_mac_generation_restores_pc_listener_and_saved_choice() {
 
 #[test]
 fn transfer_switch_requires_separate_confirmation_and_honors_revocation() {
+    use crate::host::device_profile::{
+        permits_p2p_for_path, requires_network_switch_confirmation,
+    };
+    use crate::runtime::host_adapter::ApplicationHostAdapter;
     use crate::services::file_transfer::confirmation::SameAccountReceivePolicy;
+    use interconnect_core::driver_api::{
+        wifi_p2p::{
+            P2pAssociation, P2pCapabilities, P2pJoinConfig, WifiConnectionState,
+            WifiInterfaceInfo, WifiP2pDriver,
+        },
+        StopToken,
+    };
     use std::sync::atomic::AtomicUsize;
+
+    struct MockWifiStateDriver(WifiConnectionState);
+
+    impl WifiP2pDriver for MockWifiStateDriver {
+        fn capabilities(&self) -> P2pCapabilities {
+            P2pCapabilities::default()
+        }
+
+        fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+            Some(WifiInterfaceInfo {
+                state: self.0,
+                ..Default::default()
+            })
+        }
+
+        fn join_group(
+            &self,
+            _config: &P2pJoinConfig,
+            _stop: StopToken,
+        ) -> anyhow::Result<P2pAssociation> {
+            anyhow::bail!("测试桩禁止实际入组")
+        }
+    }
+
     let fixture = Fixture::new();
     fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
     fixture.prepare(DeviceMode::MacBook, ACCOUNT, 14);
@@ -252,7 +287,9 @@ fn transfer_switch_requires_separate_confirmation_and_honors_revocation() {
     let cast = crate::services::mirror::protocol::MIRROR_CAST_FULL_SERVICE_NAME;
     assert_eq!(host.allow_p2p_upgrade(transfer, true), !cfg!(target_os = "macos"));
     assert!(host.allow_p2p_upgrade(transfer, false));
-    // 小米电脑身份显式允许切网后，投屏入组同样必须走切网确认并响应实时撤销。
+
+    // 1. 显式开启「允许直连切换网络」（allow_cross_network && !prevent_wifi_switch）后，
+    // 入组应立即放行且触发 0 次阻塞确认弹窗；撤销任一开关则立即拒绝升级与入组。
     runtime.set_mirror_relay_enabled(true).unwrap();
     let allow_all = TransferPreferences {
         prefer_lan: false,
@@ -260,25 +297,43 @@ fn transfer_switch_requires_separate_confirmation_and_honors_revocation() {
         allow_cross_network: true,
     };
     runtime.set_transfer_preferences(DeviceMode::XiaomiPc, allow_all).unwrap();
+    assert!(!runtime.device_profile_state().confirm_network_switch);
     assert!(host.allow_p2p_upgrade(cast, true));
     assert!(host.allow_p2p_upgrade(cast, false));
     let cast_prompts = Arc::new(AtomicUsize::new(0));
     let cast_prompts_seen = cast_prompts.clone();
     runtime.file_transfer.install_confirmation_handler(Arc::new(move |prompt| {
-        assert!(prompt.network_switch);
-        let n = cast_prompts_seen.fetch_add(1, Ordering::SeqCst);
-        assert!(prompt.reply.unwrap().decide(n > 0));
+        cast_prompts_seen.fetch_add(1, Ordering::SeqCst);
+        if let Some(reply) = prompt.reply {
+            let _ = reply.decide(false);
+        }
     }));
     let cast_active = || host.allow_p2p_upgrade(cast, true);
-    assert!(!host.authorize_p2p_join(cast, &cast_active));
     assert!(host.authorize_p2p_join(cast, &cast_active));
-    assert_eq!(cast_prompts.load(Ordering::SeqCst), 2);
+    assert_eq!(cast_prompts.load(Ordering::SeqCst), 0);
+
+    // 撤销 prevent_wifi_switch（置为 true）立即拒绝。
     runtime
         .set_transfer_preferences(
             DeviceMode::XiaomiPc,
             TransferPreferences {
-                prefer_lan: true,
+                prefer_lan: false,
                 prevent_wifi_switch: true,
+                allow_cross_network: true,
+            },
+        )
+        .unwrap();
+    assert!(!host.allow_p2p_upgrade(cast, true));
+    assert!(!host.allow_p2p_upgrade(cast, false));
+    assert!(!host.authorize_p2p_join(cast, &|| true));
+
+    // 撤销 allow_cross_network（置为 false）同样立即拒绝。
+    runtime
+        .set_transfer_preferences(
+            DeviceMode::XiaomiPc,
+            TransferPreferences {
+                prefer_lan: false,
+                prevent_wifi_switch: false,
                 allow_cross_network: false,
             },
         )
@@ -286,6 +341,7 @@ fn transfer_switch_requires_separate_confirmation_and_honors_revocation() {
     assert!(!host.allow_p2p_upgrade(cast, true));
     assert!(!host.allow_p2p_upgrade(cast, false));
     assert!(!host.authorize_p2p_join(cast, &|| true));
+
     runtime.set_device_mode(DeviceMode::MacBook).unwrap();
     for alias in [
         transfer, "com.miui.mishare.connectivity:miShareBasic",
@@ -312,28 +368,117 @@ fn transfer_switch_requires_separate_confirmation_and_honors_revocation() {
     assert!(!host.allow_p2p_upgrade(transfer, false));
     preferences.prevent_wifi_switch = false;
     runtime.set_transfer_preferences(DeviceMode::MacBook, preferences).unwrap();
+    assert!(!runtime.device_profile_state().confirm_network_switch);
     let active = || host.allow_p2p_upgrade(transfer, false);
     assert!(active());
     assert!(!host.allow_p2p_upgrade(transfer, true));
     runtime.file_transfer.install_same_account_receive_policy(Arc::new(|_| SameAccountReceivePolicy::Accept));
     let count = Arc::new(AtomicUsize::new(0));
     let prompts = count.clone();
-    let weak = Arc::downgrade(&runtime);
     runtime.file_transfer.install_confirmation_handler(Arc::new(move |prompt| {
-        assert!(prompt.network_switch);
-        let n = prompts.fetch_add(1, Ordering::SeqCst);
-        if n == 2 {
-            weak.upgrade().unwrap().set_transfer_preferences(
-                DeviceMode::MacBook, TransferPreferences::defaults(DeviceMode::MacBook),
-            ).unwrap();
+        prompts.fetch_add(1, Ordering::SeqCst);
+        if let Some(reply) = prompt.reply {
+            let _ = reply.decide(false);
         }
-        assert!(prompt.reply.unwrap().decide(n > 0));
     }));
-    assert!(!host.authorize_p2p_join(transfer, &active));
+    // MacBook 显式开启直连切网后，入组直接放行且不弹出阻塞确认框。
     assert!(host.authorize_p2p_join(transfer, &active));
-    assert!(!host.authorize_p2p_join(transfer, &active));
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    // 撤销偏好后立即拒绝升级与入组。
+    runtime
+        .set_transfer_preferences(
+            DeviceMode::MacBook,
+            TransferPreferences::defaults(DeviceMode::MacBook),
+        )
+        .unwrap();
     assert!(!active());
-    assert_eq!(count.load(Ordering::SeqCst), 3);
+    assert!(!host.authorize_p2p_join(transfer, &|| true));
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+
+    // 2. 非破坏性路径（switches_primary_wifi == false，例如纯有线联网且 Wi-Fi 空闲）：
+    // 即使 prevent_wifi_switch == true，只要 allow_cross_network == true 仍应允许 P2P 且 0 弹窗；
+    // allow_cross_network == false 时仍拒绝 P2P。
+    let protected_but_cross = TransferPreferences {
+        prefer_lan: true,
+        prevent_wifi_switch: true,
+        allow_cross_network: true,
+    };
+    assert!(permits_p2p_for_path(protected_but_cross, false));
+    assert!(!permits_p2p_for_path(protected_but_cross, true));
+    assert!(!requires_network_switch_confirmation(
+        DeviceMode::MacBook,
+        Some(protected_but_cross),
+        false,
+    ));
+    assert!(!requires_network_switch_confirmation(
+        DeviceMode::MacBook,
+        None,
+        false,
+    ));
+    let cross_disabled = TransferPreferences {
+        prefer_lan: false,
+        prevent_wifi_switch: false,
+        allow_cross_network: false,
+    };
+    assert!(!permits_p2p_for_path(cross_disabled, false));
+
+    let non_disruptive_host = ApplicationHostAdapter::new(
+        &runtime.settings.read().unwrap(),
+        None,
+        Arc::new(MockWifiStateDriver(WifiConnectionState::Disconnected)),
+    )
+    .with_transfer(runtime.settings.clone(), &runtime.file_transfer);
+    assert!(!non_disruptive_host.p2p_switches_primary_wifi());
+    runtime
+        .set_transfer_preferences(DeviceMode::MacBook, protected_but_cross)
+        .unwrap();
+    assert!(non_disruptive_host.allow_p2p_upgrade(transfer, false));
+    assert!(non_disruptive_host.authorize_p2p_join(transfer, &|| true));
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+
+    runtime
+        .set_transfer_preferences(DeviceMode::MacBook, cross_disabled)
+        .unwrap();
+    assert!(!non_disruptive_host.allow_p2p_upgrade(transfer, false));
+    assert!(!non_disruptive_host.authorize_p2p_join(transfer, &|| true));
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+
+    runtime.shutdown_daemon_runtime();
+}
+
+#[test]
+fn set_device_mode_returns_structured_precondition_command_errors() {
+    let fixture = Fixture::new();
+    fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
+    let runtime = fixture.open();
+
+    // 已登录但未申请 MacBook 独立证书 -> macbook_credentials_missing
+    let missing_err = runtime.set_device_mode(DeviceMode::MacBook).unwrap_err();
+    let missing_cmd = missing_err
+        .downcast_ref::<crate::runtime::CommandError>()
+        .expect("缺少 MacBook 证书应返回结构化 CommandError");
+    assert_eq!(missing_cmd.code, "macbook_credentials_missing");
+    assert_eq!(
+        missing_cmd.message,
+        "尚未申请 MacBook 独立证书，请先在下方申请独立证书后再切换"
+    );
+
+    // 证书材料设备类型无效 -> identity_precondition_failed
+    fixture.prepare(DeviceMode::MacBook, ACCOUNT, 4);
+    let invalid_err = runtime.set_device_mode(DeviceMode::MacBook).unwrap_err();
+    let invalid_cmd = invalid_err
+        .downcast_ref::<crate::runtime::CommandError>()
+        .expect("无效 MacBook 证书应返回结构化 CommandError");
+    assert_eq!(invalid_cmd.code, "identity_precondition_failed");
+
+    // 退出登录后切换 MacBook -> identity_precondition_failed
+    assert_eq!(runtime.logout(), 0);
+    let signed_out_err = runtime.set_device_mode(DeviceMode::MacBook).unwrap_err();
+    let signed_out_cmd = signed_out_err
+        .downcast_ref::<crate::runtime::CommandError>()
+        .expect("未登录切换 MacBook 应返回结构化 CommandError");
+    assert_eq!(signed_out_cmd.code, "identity_precondition_failed");
+
     runtime.shutdown_daemon_runtime();
 }
 
@@ -467,5 +612,86 @@ fn mac_account_without_material_never_reuses_previous_authenticated_generation()
     runtime.set_device_mode(DeviceMode::XiaomiPc).unwrap();
     assert_eq!(runtime.plugin_host.remote_file.local_device_id(), pc.device_id_short_hex());
     assert!(!runtime.sdk_host.identity_enrolled());
+    runtime.shutdown_daemon_runtime();
+}
+
+#[test]
+fn autonomous_go_driver_allows_non_disruptive_p2p_on_xiaomi_pc_without_confirmation() {
+    use crate::runtime::host_adapter::ApplicationHostAdapter;
+    use interconnect_core::driver_api::{
+        wifi_p2p::{
+            P2pAssociation, P2pCapabilities, P2pJoinConfig, WifiConnectionState,
+            WifiInterfaceInfo, WifiP2pDriver,
+        },
+        StopToken,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct AutonomousGoConnectedWifiDriver;
+
+    impl WifiP2pDriver for AutonomousGoConnectedWifiDriver {
+        fn capabilities(&self) -> P2pCapabilities {
+            P2pCapabilities {
+                join_legacy_ap: true,
+                discover_group: true,
+                host_autonomous_go: true,
+            }
+        }
+
+        fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+            Some(WifiInterfaceInfo {
+                state: WifiConnectionState::Connected,
+                ..Default::default()
+            })
+        }
+
+        fn join_group(
+            &self,
+            _config: &P2pJoinConfig,
+            _stop: StopToken,
+        ) -> anyhow::Result<P2pAssociation> {
+            anyhow::bail!("测试桩禁止实际入组")
+        }
+    }
+
+    let fixture = Fixture::new();
+    fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
+    let runtime = fixture.open();
+    runtime.start_unified_service().unwrap();
+    let transfer = "com.xiaomi.hyperConnect:miLyraShareTransfer";
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let prompts_seen = prompts.clone();
+    runtime.file_transfer.install_confirmation_handler(Arc::new(move |prompt| {
+        prompts_seen.fetch_add(1, Ordering::SeqCst);
+        if let Some(reply) = prompt.reply {
+            let _ = reply.decide(false);
+        }
+    }));
+
+    // 即便主 Wi-Fi 处于 Connected，支持独立虚拟网卡 Autonomous GO 的驱动不切主网。
+    let host = ApplicationHostAdapter::new(
+        &runtime.settings.read().unwrap(),
+        None,
+        Arc::new(AutonomousGoConnectedWifiDriver),
+    )
+    .with_transfer(runtime.settings.clone(), &runtime.file_transfer);
+    assert!(!host.p2p_switches_primary_wifi());
+
+    // XiaomiPc 开启防止切网（prevent_wifi_switch: true）且允许跨网（allow_cross_network: true）时，
+    // 仍应放行 P2P 升级与建组授权，且触发 0 次确认弹窗。
+    runtime
+        .set_transfer_preferences(
+            DeviceMode::XiaomiPc,
+            TransferPreferences {
+                prefer_lan: false,
+                prevent_wifi_switch: true,
+                allow_cross_network: true,
+            },
+        )
+        .unwrap();
+    assert!(host.allow_p2p_upgrade(transfer, false));
+    assert!(host.authorize_p2p_join(transfer, &|| true));
+    assert_eq!(prompts.load(Ordering::SeqCst), 0);
+
     runtime.shutdown_daemon_runtime();
 }

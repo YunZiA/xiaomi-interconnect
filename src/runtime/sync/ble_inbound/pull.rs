@@ -43,6 +43,27 @@ fn resolve_authenticated_ble_device_id(
     None
 }
 
+/// 记录周期拉取到的非空剪贴板，并联动更新空闲退避计数。
+///
+/// 仅当拉取到新文本或新序号时重置退避；重复拉取到未变化的旧文本时视为空闲轮询，
+/// 推进退避计数，避免设备持续停留在最小轮询间隔。
+fn record_polled_clipboard_with_backoff(
+    last: &mut HashMap<String, PolledClipboardRecord>,
+    idle_polls: &IdlePollTracker,
+    poll_device_id: &str,
+    resolved_source_device_id: &str,
+    polled_seq: Option<i32>,
+    text: &str,
+) -> bool {
+    if remember_polled_clipboard(last, resolved_source_device_id, polled_seq, text) {
+        idle_polls.reset(poll_device_id);
+        true
+    } else {
+        idle_polls.record_empty(poll_device_id);
+        false
+    }
+}
+
 /// 判定本次 BLE 剪贴板拉取失败后是否应移除设备的 BLE 已认证状态。
 /// 仅当对端明确断开或连续真实失败达到阈值时移除；被交互任务抢占绝不计数也不降级。
 fn should_drop_ble_authenticated(
@@ -917,7 +938,6 @@ pub(super) fn spawn_ble_clipboard_pull(
         };
         match result {
             Ok((text, polled_seq)) if !text.is_empty() => {
-                idle_polls.reset(&device_id);
                 if !runtime.clipboard_sync_enabled() {
                     return;
                 }
@@ -930,7 +950,14 @@ pub(super) fn spawn_ble_clipboard_pull(
                 let Ok(mut last) = last_text.lock() else {
                     return;
                 };
-                if remember_polled_clipboard(&mut last, &resolved_source_device_id, polled_seq, &text) {
+                if record_polled_clipboard_with_backoff(
+                    &mut last,
+                    &idle_polls,
+                    &device_id,
+                    &resolved_source_device_id,
+                    polled_seq,
+                    &text,
+                ) {
                     if let Some(state) = states.entries.get_mut(&device_id.to_ascii_uppercase()) {
                         if state.pull.is_some() {
                             state.last_text = Some(text.clone());
@@ -1037,5 +1064,99 @@ mod tests {
             resolve_authenticated_ble_device_id("a1b2c3", Some("not_hex!")),
             None
         );
+    }
+
+    #[test]
+    fn repeated_unchanged_non_empty_clipboard_advances_idle_backoff_and_resets_on_change() {
+        use crate::runtime::sync::ble_poll_scheduler::resolve_periodic_pull_interval_with_idle;
+
+        let mut last = HashMap::new();
+        let idle_polls = IdlePollTracker::default();
+        let poll_device_id = "1122AABB";
+        let resolved_source_id = "1122AABB";
+
+        // 首次拉取到非空文本：视为新内容并重置空闲退避计数。
+        assert!(record_polled_clipboard_with_backoff(
+            &mut last,
+            &idle_polls,
+            poll_device_id,
+            resolved_source_id,
+            Some(1),
+            "fixture-clipboard-v1",
+        ));
+        assert_eq!(idle_polls.count(poll_device_id), 0);
+        let interval_0 = resolve_periodic_pull_interval_with_idle(
+            true,
+            true,
+            0,
+            idle_polls.count(poll_device_id),
+        );
+
+        // 重复拉取未变化的非空文本：推进空闲退避计数并拉长周期轮询间隔。
+        assert!(!record_polled_clipboard_with_backoff(
+            &mut last,
+            &idle_polls,
+            poll_device_id,
+            resolved_source_id,
+            Some(1),
+            "fixture-clipboard-v1",
+        ));
+        assert_eq!(idle_polls.count(poll_device_id), 1);
+        let interval_1 = resolve_periodic_pull_interval_with_idle(
+            true,
+            true,
+            0,
+            idle_polls.count(poll_device_id),
+        );
+        assert!(interval_1 > interval_0);
+
+        assert!(!record_polled_clipboard_with_backoff(
+            &mut last,
+            &idle_polls,
+            poll_device_id,
+            resolved_source_id,
+            Some(1),
+            "fixture-clipboard-v1",
+        ));
+        assert_eq!(idle_polls.count(poll_device_id), 2);
+        let interval_2 = resolve_periodic_pull_interval_with_idle(
+            true,
+            true,
+            0,
+            idle_polls.count(poll_device_id),
+        );
+        assert!(interval_2 > interval_1);
+
+        // 拉取到新文本：立即将空闲退避计数清零。
+        assert!(record_polled_clipboard_with_backoff(
+            &mut last,
+            &idle_polls,
+            poll_device_id,
+            resolved_source_id,
+            Some(1),
+            "fixture-clipboard-v2",
+        ));
+        assert_eq!(idle_polls.count(poll_device_id), 0);
+
+        // 再次拉取相同内容使退避递增，随后仅变更 sequence_id 也应清零退避。
+        assert!(!record_polled_clipboard_with_backoff(
+            &mut last,
+            &idle_polls,
+            poll_device_id,
+            resolved_source_id,
+            Some(1),
+            "fixture-clipboard-v2",
+        ));
+        assert_eq!(idle_polls.count(poll_device_id), 1);
+
+        assert!(record_polled_clipboard_with_backoff(
+            &mut last,
+            &idle_polls,
+            poll_device_id,
+            resolved_source_id,
+            Some(2),
+            "fixture-clipboard-v2",
+        ));
+        assert_eq!(idle_polls.count(poll_device_id), 0);
     }
 }

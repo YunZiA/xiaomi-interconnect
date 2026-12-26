@@ -6,7 +6,9 @@ use crate::continuity::{
     sdk::host_adapter::*,
 };
 use crate::host::config::AppConfig;
-use crate::host::device_profile::DeviceMode;
+use crate::host::device_profile::{
+    permits_p2p_for_path, requires_network_switch_confirmation, DeviceMode, TransferPreferences,
+};
 use crate::services::file_transfer::FileTransferEngine;
 use crate::host::lock_policy::lock_required;
 use sha2::{Digest, Sha256};
@@ -160,6 +162,13 @@ impl ApplicationHostAdapter {
     pub(super) fn identity_enrolled(&self) -> bool {
         !self.state.is_poisoned() && self.enrolled.load(std::sync::atomic::Ordering::Acquire)
     }
+
+    /// 判断当前 P2P 升级是否会打断本机主 Wi-Fi 连接。
+    /// 支持独立虚拟网卡 Autonomous GO 或无线接口未连接时返回 `false`；
+    /// 已连接且需切网或无法探测状态时按保守策略视为会切换主 Wi-Fi。
+    pub(crate) fn p2p_switches_primary_wifi(&self) -> bool {
+        self.wifi.switches_primary_wifi()
+    }
 }
 
 impl HostAdapter for ApplicationHostAdapter {
@@ -168,6 +177,7 @@ impl HostAdapter for ApplicationHostAdapter {
             MIRROR_CAR_CAST_SERVICE_ID, MIRROR_CAST_FULL_SERVICE_NAME, MIRROR_CAST_PACKAGE,
             MIRROR_CAST_SERVICE_ID,
         };
+        let switches_primary_wifi = self.p2p_switches_primary_wifi();
         if matches!(
             service.rsplit(':').next(),
             Some(MIRROR_CAST_SERVICE_ID | MIRROR_CAR_CAST_SERVICE_ID)
@@ -190,7 +200,7 @@ impl HostAdapter for ApplicationHostAdapter {
             let preferences = config.transfer_settings.get(config.device_mode);
             return config.cross_device_flow_enabled
                 && config.mirror_relay_enabled
-                && preferences.permits_p2p()
+                && permits_p2p_for_path(preferences, switches_primary_wifi)
                 && !(peer_on_lan && preferences.prefer_lan)
                 && local.device_type == config.device_mode.device_type();
         }
@@ -202,7 +212,8 @@ impl HostAdapter for ApplicationHostAdapter {
         let Some((settings, _)) = &self.transfer else { return false };
         let Ok(config) = settings.read() else { return false };
         let preferences = config.transfer_settings.get(config.device_mode);
-        config.cross_device_flow_enabled && preferences.permits_p2p()
+        config.cross_device_flow_enabled
+            && permits_p2p_for_path(preferences, switches_primary_wifi)
             && !(peer_on_lan && preferences.prefer_lan)
             && self.snapshot().local_device.device_type == config.device_mode.device_type()
     }
@@ -217,19 +228,26 @@ impl HostAdapter for ApplicationHostAdapter {
             return is_cast && active();
         };
         let revision = self.snapshot().identity_revision;
+        let switches_primary_wifi = self.p2p_switches_primary_wifi();
         let (permitted, needs_prompt) = {
             let Ok(config) = settings.read() else { return false };
-            let preferences = config.transfer_settings.get(config.device_mode);
+            let explicit = config.transfer_settings.explicit(config.device_mode);
+            let preferences =
+                explicit.unwrap_or_else(|| TransferPreferences::defaults(config.device_mode));
+            let p2p_allowed = permits_p2p_for_path(preferences, switches_primary_wifi);
             let allowed = if is_cast {
                 config.device_mode == DeviceMode::XiaomiPc
                     && config.cross_device_flow_enabled
                     && config.mirror_relay_enabled
-                    && preferences.permits_p2p()
+                    && p2p_allowed
             } else {
-                config.cross_device_flow_enabled && preferences.permits_p2p()
+                config.cross_device_flow_enabled && p2p_allowed
             };
-            let prompt = config.device_mode == DeviceMode::MacBook
-                || config.transfer_settings.explicit(config.device_mode).is_some();
+            let prompt = requires_network_switch_confirmation(
+                config.device_mode,
+                explicit,
+                switches_primary_wifi,
+            );
             (allowed, prompt)
         };
         if !permitted {

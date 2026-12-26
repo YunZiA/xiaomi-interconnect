@@ -339,6 +339,53 @@ fn advertised_business_services_match_registry_profiles_and_no_p2p_invariants() 
         );
     }
 
+    // 全量已注册服务（含未对外宣告能力的 miHandoff / aiAction 及按身份启停的兼容端点）
+    // 均须显式配置 WlanChannelProfile，禁止漏配而回落到仅放行 0x10 的默认配置。
+    let all_registered = registry.registered_specifications();
+    assert!(
+        all_registered
+            .iter()
+            .any(|spec| spec.canonical_name == "com.milink.service:miHandoff")
+            && all_registered
+                .iter()
+                .any(|spec| spec.canonical_name == "com.milink.service:aiAction"),
+        "注册表应包含 miHandoff 与 aiAction 兼容端点"
+    );
+    let default_profile = interconnect_core::sdk::WlanChannelProfile::default();
+    for spec in &all_registered {
+        let profile = registry
+            .wlan_profile(&spec.canonical_name)
+            .unwrap_or_else(|| panic!("已注册服务缺少 WlanChannelProfile: {}", spec.canonical_name));
+        assert_ne!(
+            profile, default_profile,
+            "已注册服务漏配 set_wlan_profile，仍停留在默认值: {}",
+            spec.canonical_name
+        );
+        if registry.channel_kind(&spec.canonical_name)
+            == Some(interconnect_core::sdk::ServiceChannelKind::Rpc)
+        {
+            assert!(
+                profile.compatible_socket_response,
+                "RPC 服务应启用 compatible_socket_response: {}",
+                spec.canonical_name
+            );
+            assert!(
+                profile.allowed_wire_trust_levels.contains(&0x10)
+                    && profile.allowed_wire_trust_levels.contains(&0x30),
+                "RPC 服务应同时放行 0x10 与 0x30 信任等级: {}",
+                spec.canonical_name
+            );
+        }
+    }
+    for compat_service in ["com.milink.service:miHandoff", "com.milink.service:aiAction"] {
+        let profile = registry.wlan_profile(compat_service).unwrap();
+        assert_eq!(profile.allowed_wire_trust_levels, vec![0x10, 0x28, 0x30]);
+        assert!(profile.compatible_socket_response);
+        assert!(profile.allow_unwrapped_rpc);
+        assert!(profile.accept_p2p_upgrade_fallback);
+        assert!(!profile.allow_p2p_upgrade);
+    }
+
     // 身份在 XiaomiPc (4) <-> MacBook (14) <-> XiaomiPc (4) 之间切换后，
     // 类型 4 证书文件、mitrustservice 身份门禁与 cast 同网 52020 回落不变量保持不变。
     assert!(registry.is_enabled(crate::services::trust_service::SERVICE));

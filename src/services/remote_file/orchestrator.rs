@@ -15,6 +15,8 @@ use crate::continuity::session::shared_routes::{
     SHARED_SAME_ACCOUNT_TRUST_LEVEL, SHARED_TRUST_SAME_GROUP_LEVEL, SHARED_TRUST_SHARED_LEVEL,
 };
 
+/// 手机端返回服务未找到/未注册时的状态码（`service not found`）。
+pub(crate) const STATUS_SERVICE_NOT_FOUND: u32 = 15014;
 /// 手机端通道校验发现服务未注册时返回的状态码（`channel invalid service`）。
 pub(crate) const STATUS_CHANNEL_INVALID_SERVICE: u32 = 52017;
 /// 手机端通道校验发现 `trust_level` 不匹配时返回的状态码。
@@ -26,7 +28,11 @@ pub(crate) const STATUS_CHANNEL_NOT_SUPPORTED: u32 = 52020;
 pub(crate) const fn is_permanent_unsupported_wire_status(status: Option<u32>) -> bool {
     matches!(
         status,
-        Some(STATUS_CHANNEL_INVALID_SERVICE | STATUS_CHANNEL_NOT_SUPPORTED)
+        Some(
+            STATUS_CHANNEL_INVALID_SERVICE
+                | STATUS_CHANNEL_NOT_SUPPORTED
+                | STATUS_SERVICE_NOT_FOUND
+        )
     )
 }
 
@@ -37,6 +43,17 @@ pub(crate) const ROUTE_PLAN_ID: &str = "remote-file";
 
 const CONTROL_COLD_START_RETRY_DELAY: Duration = Duration::from_millis(900);
 const DATA_COLD_START_RETRY_DELAY: Duration = Duration::from_millis(700);
+/// 控制通道派发后在该阈值内被对端无状态码主动断开时，视为瞬时断开（典型 50–150ms）。
+const INSTANT_PEER_DISCONNECT_THRESHOLD: Duration = Duration::from_millis(350);
+
+/// 判断失败原因文本是否对应对端主动发起的 `Disconnect` 断开。
+fn is_peer_disconnect_reason(reason: &str) -> bool {
+    reason.contains("对端主动断开")
+        || reason.contains("对端断开")
+        || reason.contains("Disconnect")
+        || reason.contains("disconnect")
+        || reason.contains("PeerClosed")
+}
 
 /// 判断服务名是否属于远程文件控制通道或数据通道。
 pub(crate) fn is_distributed_file_service(service_name: &str) -> bool {
@@ -80,6 +97,10 @@ pub(crate) struct RemoteFileRouteOrchestrator {
     control_trust_step: u8,
     data_trust_step: u8,
     data_requested: bool,
+    /// 最近一次派发 `DistributedFile` 控制通道开通动作的时刻，用于识别 < 350ms 瞬时断开。
+    last_open_dispatched_at: Option<Instant>,
+    /// 连续命中 < 350ms 无状态码对端主动断开的次数。
+    instant_peer_disconnects: u8,
     last_reported_error: Option<String>,
 }
 
@@ -116,6 +137,8 @@ impl RemoteFileRouteOrchestrator {
         self.control_trust_step = 0;
         self.data_trust_step = 0;
         self.data_requested = false;
+        self.last_open_dispatched_at = None;
+        self.instant_peer_disconnects = 0;
         self.last_reported_error = None;
         self.pending.push(ScheduledRouteAction {
             due_at: now,
@@ -143,6 +166,7 @@ impl RemoteFileRouteOrchestrator {
             return;
         }
         self.data_requested = true;
+        self.instant_peer_disconnects = 0;
         self.pending.push(ScheduledRouteAction {
             due_at: now,
             action: open_action(DISTRIBUTED_FILE_DATA_SERVICE_NAME, device_id, trust_level),
@@ -230,6 +254,29 @@ impl RemoteFileRouteOrchestrator {
             return;
         }
 
+        if is_control {
+            let is_instant_peer_disconnect = status.is_none()
+                && is_peer_disconnect_reason(reason)
+                && self.last_open_dispatched_at.is_some_and(|sent_at| {
+                    now.saturating_duration_since(sent_at) < INSTANT_PEER_DISCONNECT_THRESHOLD
+                });
+            if is_instant_peer_disconnect {
+                self.instant_peer_disconnects = self.instant_peer_disconnects.saturating_add(1);
+                if self.instant_peer_disconnects >= 2 {
+                    tracing::warn!(
+                        %device_id,
+                        svc = %service_name,
+                        instant_disconnects = self.instant_peer_disconnects,
+                        %reason,
+                        "DistributedFile 控制通道连续瞬时被对端无状态码断开，停止继续重试并收敛至冷却状态"
+                    );
+                    self.control_retries_left = 0;
+                }
+            } else {
+                self.instant_peer_disconnects = 0;
+            }
+        }
+
         if is_control && self.control_retries_left > 0 {
             self.control_retries_left -= 1;
             tracing::info!(
@@ -295,6 +342,9 @@ impl RemoteFileRouteOrchestrator {
         let mut remaining = Vec::new();
         for item in self.pending.drain(..) {
             if item.due_at <= now {
+                if is_distributed_file_control_service(&item.action.service_name) {
+                    self.last_open_dispatched_at = Some(now);
+                }
                 due.push(item.action);
             } else {
                 remaining.push(item);
@@ -579,8 +629,12 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_status_52017_and_52020_fail_immediately_without_cold_start_retries() {
-        for status in [STATUS_CHANNEL_INVALID_SERVICE, STATUS_CHANNEL_NOT_SUPPORTED] {
+    fn unsupported_status_52017_52020_and_15014_fail_immediately_without_cold_start_retries() {
+        for status in [
+            STATUS_CHANNEL_INVALID_SERVICE,
+            STATUS_CHANNEL_NOT_SUPPORTED,
+            STATUS_SERVICE_NOT_FOUND,
+        ] {
             let root = std::env::temp_dir()
                 .join(format!("route-unsupported-{status}-{}", uuid::Uuid::new_v4()));
             let service = Arc::new(RemoteFileService::new("fixture-local", &root));
@@ -604,9 +658,67 @@ mod tests {
                 .find(|s| s.device_id == "AABBCCDD")
                 .unwrap();
             assert!(state.channel_unsupported);
+            assert_eq!(state.auth_status, "error");
+            assert!(state.last_failed_at_ms.is_some());
             assert!(state.last_error.as_deref().is_some_and(|e| e.contains(&status.to_string())));
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    #[test]
+    fn consecutive_instant_statusless_peer_disconnects_converge_after_one_retry() {
+        let root = std::env::temp_dir()
+            .join(format!("route-instant-disconnect-{}", uuid::Uuid::new_v4()));
+        let service = Arc::new(RemoteFileService::new("fixture-local", &root));
+        service.register_peer("AABBCCDD", "MockPhone", "192.0.2.10");
+        let mut orch = RemoteFileRouteOrchestrator::with_service(service.clone());
+
+        let t0 = Instant::now();
+        orch.request_connect_at("AABBCCDD", t0);
+        assert_eq!(orch.take_due_actions(t0).len(), 1);
+
+        // 第 1 次在 100ms (< 350ms) 被对端无状态码主动断开：允许 1 次冷启动重试。
+        let t_fail_1 = t0 + Duration::from_millis(100);
+        orch.on_route_failed_at(
+            DISTRIBUTED_FILE_FULL_SERVICE_NAME,
+            "AABBCCDD",
+            SHARED_SAME_ACCOUNT_TRUST_LEVEL,
+            None,
+            "对端主动断开逻辑路由 (status=0, elapsed_ms=100)",
+            t_fail_1,
+        );
+        assert!(!orch.has_terminal_error());
+        assert!(orch.take_due_actions(t_fail_1 + Duration::from_millis(899)).is_empty());
+
+        let t_retry = t_fail_1 + CONTROL_COLD_START_RETRY_DELAY;
+        assert_eq!(orch.take_due_actions(t_retry).len(), 1);
+
+        // 第 2 次仍在 120ms (< 350ms) 被对端无状态码主动断开：立即收敛，不再消耗第 3 次重试。
+        let t_fail_2 = t_retry + Duration::from_millis(120);
+        orch.on_route_failed_at(
+            DISTRIBUTED_FILE_FULL_SERVICE_NAME,
+            "AABBCCDD",
+            SHARED_SAME_ACCOUNT_TRUST_LEVEL,
+            None,
+            "对端主动断开逻辑路由 (status=0, elapsed_ms=120)",
+            t_fail_2,
+        );
+        assert!(orch.has_terminal_error());
+        assert!(orch.take_due_actions(t_fail_2 + Duration::from_secs(10)).is_empty());
+
+        let state = service
+            .device_states()
+            .into_iter()
+            .find(|s| s.device_id == "AABBCCDD")
+            .unwrap();
+        assert_eq!(state.auth_status, "error");
+        assert!(!state.channel_unsupported);
+        assert!(state.last_failed_at_ms.is_some());
+        assert!(state
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("elapsed_ms=120")));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

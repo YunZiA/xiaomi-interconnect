@@ -6,7 +6,10 @@ use crate::continuity::{
     sdk::host_adapter::{HostAdapter, HostSnapshot},
 };
 use crate::host::{
-    device_profile::{DeviceMode, DeviceProfileState, MacBookCredentials, TransferPreferences},
+    device_profile::{
+        requires_network_switch_confirmation, DeviceMode, DeviceProfileState, MacBookCredentials,
+        TransferPreferences,
+    },
     lock_policy::lock_required,
 };
 use anyhow::{ensure, Context, Result};
@@ -50,12 +53,17 @@ impl Runtime {
             }
         };
         let explicit = self.settings.read().ok().and_then(|s| s.transfer_settings.explicit(mode));
+        let switches_primary_wifi = self.sdk_host.p2p_switches_primary_wifi();
         DeviceProfileState {
             mode,
             identity_ready,
             macbook_credentials,
             preferences: explicit.unwrap_or_else(|| TransferPreferences::defaults(mode)),
-            confirm_network_switch: mode == DeviceMode::MacBook || explicit.is_some(),
+            confirm_network_switch: requires_network_switch_confirmation(
+                mode,
+                explicit,
+                switches_primary_wifi,
+            ),
         }
     }
 
@@ -142,8 +150,28 @@ impl Runtime {
             // 退出后仍允许选回兼容模式，登录时再由原账号流程恢复电脑档案。
             (None, None)
         } else if changes_store {
-            let uid = &account.as_ref().context("请先登录小米账号，再切换独立设备身份")?.user_id;
-            let target = self.existing_profile(next, uid)?;
+            let Some(account) = account.as_ref() else {
+                return Err(super::CommandError::new(
+                    "identity_precondition_failed",
+                    "请先登录小米账号，再切换独立设备身份",
+                )
+                .into());
+            };
+            let uid = &account.user_id;
+            if next == DeviceMode::MacBook {
+                let root = identity_root(&self.config.data_dir, DeviceMode::MacBook, uid);
+                let paths = BootstrapPaths::for_data_dir(&root);
+                if !paths.profile.exists() && !paths.identity.exists() {
+                    return Err(super::CommandError::new(
+                        "macbook_credentials_missing",
+                        "尚未申请 MacBook 独立证书，请先在下方申请独立证书后再切换",
+                    )
+                    .into());
+                }
+            }
+            let target = self.existing_profile(next, uid).map_err(|err| {
+                super::CommandError::new("identity_precondition_failed", err.to_string())
+            })?;
             let previous = self.sdk_host.identity_enrolled().then(|| self.existing_profile(old, uid).ok()).flatten();
             (Some(target), previous)
         } else {

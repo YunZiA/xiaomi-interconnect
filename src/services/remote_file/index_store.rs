@@ -86,7 +86,8 @@ fn open_rw_at(path: &Path, use_wal: bool) -> Result<Connection> {
     conn.execute_batch(&format!(
         "PRAGMA busy_timeout = 5000;
          PRAGMA journal_mode = {journal};
-         PRAGMA synchronous = NORMAL;"
+         PRAGMA synchronous = NORMAL;
+         PRAGMA cache_size = -256;"
     ))?;
     init_schema(&conn)?;
     Ok(conn)
@@ -97,7 +98,7 @@ fn open_ro_at(path: &Path) -> Result<Connection> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA cache_size = -256;")?;
     Ok(conn)
 }
 

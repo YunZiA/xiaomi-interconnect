@@ -35,7 +35,12 @@ impl JoinAdvertisement {
 
 impl Runtime {
     pub(super) fn join_advertisement(&self, address: Ipv4Addr) -> Result<JoinAdvertisement> {
-        ensure!(address.is_private() && self.cross_device_flow_enabled(), "需要可用的局域网");
+        let local_interfaces = self.sdk_host.local_interfaces();
+        let address_on_lan = interconnect_core::sdk::protocol::p2p::endpoint_on_local_lan(
+            std::net::SocketAddr::new(std::net::IpAddr::V4(address), 1),
+            &local_interfaces,
+        );
+        ensure!(address_on_lan && self.cross_device_flow_enabled(), "需要可用的局域网");
         let host = self.sdk_host.snapshot();
         let account = host.account.context("请先登录账号")?;
         let kind = host.local_device.device_type;

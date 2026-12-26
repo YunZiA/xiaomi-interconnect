@@ -156,6 +156,14 @@ impl Drop for TakeoverWorkerGuard {
     }
 }
 
+/// 单次原生 WLAN 投屏开屏尝试的内部结果，区分已进入后续阶段与未应答握手超时。
+enum MirrorCastAttemptOutcome {
+    /// 媒体启动流程已收敛（就绪、本机取消或出流前对端拆链）。
+    Finished(NativeMirrorOpenOutcome),
+    /// 首次出站子路由在尚未提交且租约从未建立前交付超时，可安全回收并最多重开一次。
+    UnansweredHandshakeTimeout(anyhow::Error),
+}
+
 impl Runtime {
     /// 跟踪本次开通请求直至媒体启动或操作撤销。提交传输层成功不代表手机接受请求。
     /// 一旦发送业务开通请求，失败不得再通过另一介质重复发送。
@@ -168,16 +176,60 @@ impl Runtime {
     }
 
     /// 跟踪原生 WLAN 投屏开屏请求，区分媒体就绪、本机取消与出流前对端拆链。
+    /// 首次出站子路由若在尚未提交且租约未建立前 4 秒内无应答（例如扫码登录后手机端 `DevRepo` 仍在收敛），
+    /// 会立即回收悬空路由并在 120ms 后最多干净重开一次；一旦已提交或租约曾建立则绝不重试。
     pub(super) fn open_native_mirror_cast_outcome(
         &self,
         peer: &PeerIdentity,
         stop: &std::sync::Arc<StopToken>,
     ) -> anyhow::Result<NativeMirrorOpenOutcome> {
-        self.open_native_mirror_cast_with_options(peer, stop, Duration::from_secs(40), || false)
+        const FIRST_CAST_DELIVERY_TIMEOUT: Duration = Duration::from_secs(4);
+        const SECOND_CAST_DELIVERY_TIMEOUT: Duration = Duration::from_secs(8);
+        const REAP_WAIT: Duration = Duration::from_millis(120);
+
+        match self.open_native_mirror_cast_attempt(
+            peer,
+            stop,
+            FIRST_CAST_DELIVERY_TIMEOUT,
+            || false,
+        )? {
+            MirrorCastAttemptOutcome::Finished(outcome) => Ok(outcome),
+            MirrorCastAttemptOutcome::UnansweredHandshakeTimeout(first_err) => {
+                if stop.is_stopped() || self.check_native_mirror_run(stop).is_err() {
+                    return Err(first_err);
+                }
+                tracing::info!(
+                    peer = %peer.short_id,
+                    "首次投屏出站子路由在 4 秒内未获应答，回收悬空路由后干净重开一次"
+                );
+                // 短暂等待 WlanRpcSession 的 5ms 轮询循环回收已关闭的未应答路由并发送 Disconnect。
+                let reap_deadline = Instant::now() + REAP_WAIT;
+                while Instant::now() < reap_deadline {
+                    if stop.is_stopped() || self.check_native_mirror_run(stop).is_err() {
+                        return Err(first_err);
+                    }
+                    std::thread::sleep(
+                        Duration::from_millis(20)
+                            .min(reap_deadline.saturating_duration_since(Instant::now())),
+                    );
+                }
+                match self.open_native_mirror_cast_attempt(
+                    peer,
+                    stop,
+                    SECOND_CAST_DELIVERY_TIMEOUT,
+                    || false,
+                )? {
+                    MirrorCastAttemptOutcome::Finished(outcome) => Ok(outcome),
+                    MirrorCastAttemptOutcome::UnansweredHandshakeTimeout(second_err) => {
+                        Err(second_err)
+                    }
+                }
+            }
+        }
     }
 
     /// 跟踪原生 WLAN 投屏开屏请求，支持自定义子路由交付期限与提前中止条件。
-    /// 当交付尚未完成即触发超时或提前中止时，主动关闭未应答的出站租约，避免悬空等待 30 秒。
+    /// 只要交付未成功（超时、提前中止或取消）且租约从未建立，一律主动关闭未应答的出站租约，避免悬空等待 30 秒。
     pub(super) fn open_native_mirror_cast_with_options(
         &self,
         peer: &PeerIdentity,
@@ -185,6 +237,19 @@ impl Runtime {
         delivery_timeout: Duration,
         abort_delivery: impl Fn() -> bool,
     ) -> anyhow::Result<NativeMirrorOpenOutcome> {
+        match self.open_native_mirror_cast_attempt(peer, stop, delivery_timeout, abort_delivery)? {
+            MirrorCastAttemptOutcome::Finished(outcome) => Ok(outcome),
+            MirrorCastAttemptOutcome::UnansweredHandshakeTimeout(err) => Err(err),
+        }
+    }
+
+    fn open_native_mirror_cast_attempt(
+        &self,
+        peer: &PeerIdentity,
+        stop: &std::sync::Arc<StopToken>,
+        delivery_timeout: Duration,
+        abort_delivery: impl Fn() -> bool,
+    ) -> anyhow::Result<MirrorCastAttemptOutcome> {
         self.check_native_mirror_run(stop)?;
         self.plugin_host.cast.bind_operation_alias(stop, &peer.short_id.to_string());
         if let Some(endpoint) = peer.endpoint { self.plugin_host.cast.bind_operation_alias(stop, &endpoint.ip().to_string()); }
@@ -209,7 +274,7 @@ impl Runtime {
             Some(MIRROR_CAST_TRUST_LEVEL),
         )?;
         let deadline = Instant::now() + delivery_timeout;
-        let mut close_unanswered_route = false;
+        let mut delivery_timed_out = false;
         let result = (|| -> anyhow::Result<()> {
             while Instant::now() < deadline {
                 self.check_native_mirror_run(stop)?;
@@ -224,23 +289,27 @@ impl Runtime {
                     DeliveryState::OutcomeUnknown => anyhow::bail!("SDK 投屏信令交付结果未知: {:?}", delivery.failure),
                     DeliveryState::Queued | DeliveryState::Claimed => {
                         if abort_delivery() {
-                            close_unanswered_route = true;
                             anyhow::bail!("收到新一轮同网 52020 试探，中止未应答的旧接管子路由");
                         }
                     }
                 }
             }
-            close_unanswered_route = true;
+            delivery_timed_out = true;
             anyhow::bail!("等待 SDK 投屏信令交付超时")
         })();
-        // 只撤销本次仍在队列中的指令；若是未应答的悬空出站协商，一并关闭租约以便 WlanRpcSession 立即回收。
-        if result.is_err() {
+        // 无论超时、提前中止还是本机取消，只要交付失败就撤销队列中指令；
+        // 若租约从未进入已建立状态，必须立即关闭以便 WlanRpcSession 下一轮立即回收。
+        if let Err(err) = result {
             receipt.cancel_queued();
-            if close_unanswered_route && !sender.was_established() {
+            let was_established = sender.was_established();
+            if !was_established {
                 sender.close();
             }
+            if delivery_timed_out && !was_established {
+                return Ok(MirrorCastAttemptOutcome::UnansweredHandshakeTimeout(err));
+            }
+            return Err(err);
         }
-        result?;
         tracing::info!("电脑主动投屏信令已提交 WLAN，等待本次媒体就绪");
 
         let classify_pre_media_exit = || {
@@ -262,14 +331,16 @@ impl Runtime {
         loop {
             match self.plugin_host.cast.state_for_operation(stop) {
                 CastSessionState::Streaming | CastSessionState::Paused => {
-                    return Ok(NativeMirrorOpenOutcome::Ready);
+                    return Ok(MirrorCastAttemptOutcome::Finished(
+                        NativeMirrorOpenOutcome::Ready,
+                    ));
                 }
                 CastSessionState::Terminated => {
-                    return Ok(classify_pre_media_exit());
+                    return Ok(MirrorCastAttemptOutcome::Finished(classify_pre_media_exit()));
                 }
                 CastSessionState::Idle | CastSessionState::Negotiating => {
                     if stop.is_stopped() {
-                        return Ok(classify_pre_media_exit());
+                        return Ok(MirrorCastAttemptOutcome::Finished(classify_pre_media_exit()));
                     }
                 }
             }
