@@ -118,6 +118,7 @@ impl AppClient {
             Domain::Mirror => self.mirror().snapshot().into(),
             Domain::Settings => self.settings().snapshot().into(),
             Domain::Hotspot => self.hotspot().snapshot().into(),
+            Domain::Updater => self.updater().snapshot().into(),
         })
     }
 }

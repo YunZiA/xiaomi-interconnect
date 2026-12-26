@@ -52,6 +52,8 @@ fn classify(error: &AppError) -> Reason {
         AppError::Cancelled => Reason::Cancelled,
         AppError::InvalidInput => Reason::InvalidInput,
         AppError::FileAlreadyExists => Reason::AlreadyExists,
+        AppError::PreconditionFailed(_) => Reason::InvalidState,
+        AppError::RemoteFileConnectFailed(_) => Reason::Unavailable,
         AppError::Internal(_) => Reason::Internal,
     }
 }

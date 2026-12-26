@@ -1,6 +1,6 @@
 //! 小米互传页。设备固定在底层，传输队列与历史在上层滚动，收发筛选只作用于历史。
 
-use crate::application_api::{events::Domain, DeviceInfo};
+use crate::application_api::{events::Domain, AppError, DeviceInfo};
 use crate::gpui_app::assets::resolve_file_name_icon;
 use crate::gpui_app::components::{
     ui_button, ui_file_icon_box, ButtonSize, ButtonVariant, MeasuredList, FONT_BODY_COMPACT,
@@ -15,6 +15,7 @@ use gpui::{div, prelude::*, px, svg, Context, Render, Window};
 use std::path::PathBuf;
 
 const PENDING_SEND_BANNER_HEIGHT_PX: f32 = 62.0;
+const FIREWALL_BANNER_HEIGHT_PX: f32 = 62.0;
 
 mod actions;
 mod device_card;
@@ -207,6 +208,103 @@ impl MiShareView {
                 ),
         )
     }
+
+    fn render_firewall_hint_banner(
+        &self,
+        layout: PageLayout,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .w_full()
+            .px(layout.inset)
+            .pb_2p5()
+            .child(
+                div()
+                    .debug_selector(|| "mishare-firewall-hint-banner".into())
+                    .w_full()
+                    .h(px(52.0))
+                    .px_3()
+                    .rounded(px(RADIUS_CARD))
+                    .bg(palette.warning_bg)
+                    .border_1()
+                    .border_color(palette.warning.opacity(0.35))
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(FONT_BODY_COMPACT))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(palette.warning)
+                                    .child("检测到 Windows 防火墙未放行本程序入站端口"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(FONT_CAPTION))
+                                    .text_color(palette.text_secondary)
+                                    .child("Wi-Fi Direct 默认属公用网络，放行入站规则可避免互传超时失败"),
+                            ),
+                    )
+                    .child(
+                        ui_button(
+                            "mishare-configure-firewall-btn",
+                            "一键放行防火墙",
+                            ButtonVariant::Primary,
+                            ButtonSize::Sm,
+                            palette,
+                        )
+                        .debug_selector(|| "mishare-configure-firewall".into())
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.configure_firewall(cx);
+                        })),
+                    ),
+            )
+    }
+
+    fn configure_firewall(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        self.show_toast("正在请求管理员权限配置 Windows 防火墙…", cx);
+        cx.spawn(async move |this, cx| {
+            let result = client.system().configure_firewall().await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(firewall) => {
+                    let still_needs = firewall.needs_remediation();
+                    let summary = firewall.summary.clone();
+                    this.update_snapshot(Domain::Device, cx, |snapshot| {
+                        snapshot.firewall = firewall;
+                    });
+                    this.refresh_now(Domain::Device, cx);
+                    if still_needs {
+                        this.show_toast(format!("防火墙规则已提交：{summary}"), cx);
+                    } else {
+                        this.show_toast("已放行 Windows 防火墙入站规则", cx);
+                    }
+                    cx.notify();
+                }
+                Err(AppError::Cancelled) => {
+                    this.show_toast("已取消管理员授权，未修改 Windows 防火墙规则", cx);
+                }
+                Err(err) => {
+                    this.show_toast(format!("配置 Windows 防火墙失败：{err}"), cx);
+                }
+            });
+        })
+        .detach();
+    }
 }
 
 impl WorkspacePage for MiShareView {
@@ -249,10 +347,16 @@ impl Render for MiShareView {
         if !cx.has_active_drag() {
             self.file_drag = None;
         }
+        let has_failed_transfer = snapshot.transfers.iter().any(|row| row.failed);
+        let show_firewall_banner = has_failed_transfer && snapshot.firewall.needs_remediation();
         let extra_header_px = if self.pending_send_files.is_empty() {
             0.0
         } else {
             PENDING_SEND_BANNER_HEIGHT_PX
+        } + if show_firewall_banner {
+            FIREWALL_BANNER_HEIGHT_PX
+        } else {
+            0.0
         };
         let grid = self.reveal.resolve(
             &snapshot.devices,
@@ -296,10 +400,13 @@ impl Render for MiShareView {
 
         let body = self.transfer_layers(snapshot, grid, layout, palette, window, cx);
         let pending_banner = self.render_pending_send_banner(layout, palette, cx);
+        let firewall_banner =
+            show_firewall_banner.then(|| self.render_firewall_hint_banner(layout, palette, cx));
         layout
             .page(SidebarNavItem::MiShare, palette, tools)
             .bg(palette.list_canvas)
             .children(pending_banner)
+            .children(firewall_banner)
             .child(self.drop_area(body, cx))
     }
 }

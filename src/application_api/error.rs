@@ -37,12 +37,22 @@ pub(crate) enum AppError {
     Cancelled,
     InvalidInput,
     FileAlreadyExists,
+    /// 前置条件未满足（如未申请 MacBook 独立证书或身份档案状态异常）。
+    PreconditionFailed(String),
+    /// 远程文件通道连接失败，保留面向用户的中文失败原因。
+    RemoteFileConnectFailed(String),
     Internal(String),
 }
 
 impl AppError {
     /// 仅按稳定的命令码分类，不解析业务层的人类可读消息。
     pub(crate) fn from_code(code: &str) -> Self {
+        Self::from_code_with_message(code, "")
+    }
+
+    /// 按稳定命令码分类，并对允许透传面向用户中文提示的错误保留详情。
+    pub(crate) fn from_code_with_message(code: &str, message: impl Into<String>) -> Self {
+        let message = message.into();
         match code {
             "not_logged_in" | "account_required" => Self::NotLoggedIn,
             "no_eligible_device"
@@ -62,17 +72,47 @@ impl AppError {
             "invalid_device_name" | "invalid_file" | "invalid_params" | "ambiguous_device" => {
                 Self::InvalidInput
             }
+            "macbook_credentials_missing" => {
+                let detail = if message.trim().is_empty() {
+                    "尚未申请 MacBook 独立证书，请先在下方申请独立证书后再切换".to_string()
+                } else {
+                    message
+                };
+                Self::PreconditionFailed(detail)
+            }
+            "identity_precondition_failed" => {
+                let detail = if message.trim().is_empty() {
+                    "当前设备身份前置条件未满足，请检查账号登录状态与证书档案".to_string()
+                } else {
+                    message
+                };
+                Self::PreconditionFailed(detail)
+            }
+            "remote_file_connect_failed" => {
+                let detail = if message.trim().is_empty() {
+                    "无法连接手机远程文件服务，请确认设备在同一局域网后重试".to_string()
+                } else {
+                    message
+                };
+                Self::RemoteFileConnectFailed(detail)
+            }
             _ => {
                 tracing::warn!(code, "应用业务命令失败");
                 Self::Internal(code.into())
             }
         }
     }
+
+    /// 判断错误是否属于未分类的内部故障。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_internal(&self) -> bool {
+        matches!(self, Self::Internal(_))
+    }
 }
 
 impl From<crate::runtime::CommandError> for AppError {
     fn from(error: crate::runtime::CommandError) -> Self {
-        Self::from_code(error.code)
+        Self::from_code_with_message(error.code, error.message)
     }
 }
 
@@ -108,7 +148,7 @@ impl From<anyhow::Error> for AppError {
             return error.clone();
         }
         if let Some(command) = error.downcast_ref::<crate::runtime::CommandError>() {
-            return Self::from_code(command.code);
+            return Self::from_code_with_message(command.code, command.message.clone());
         }
         if let Some(login) = error.downcast_ref::<crate::services::micloud::PassportLoginError>() {
             return (*login).into();
@@ -172,6 +212,9 @@ impl std::fmt::Display for AppError {
             Self::Cancelled => "操作已取消",
             Self::InvalidInput => "请检查输入内容或所选设备",
             Self::FileAlreadyExists => "目标已存在，请换一个名称",
+            Self::PreconditionFailed(message) | Self::RemoteFileConnectFailed(message) => {
+                message.as_str()
+            }
             Self::Internal(code) if code == "macbook_enrolment_failed" => {
                 "无法完成申请，请检查账号、网络和独立档案状态。已有证书不会被覆盖"
             }
@@ -320,5 +363,60 @@ mod tests {
             AppError::from_code("device_offline"),
             AppError::DeviceOffline
         );
+    }
+
+    #[test]
+    fn precondition_and_remote_file_connect_codes_are_not_internal_faults() {
+        let missing = AppError::from_code_with_message(
+            "macbook_credentials_missing",
+            "尚未申请 MacBook 独立证书，请先在下方申请独立证书后再切换",
+        );
+        assert!(!missing.is_internal());
+        assert_eq!(
+            missing,
+            AppError::PreconditionFailed(
+                "尚未申请 MacBook 独立证书，请先在下方申请独立证书后再切换".into()
+            )
+        );
+        assert_eq!(
+            missing.to_string(),
+            "尚未申请 MacBook 独立证书，请先在下方申请独立证书后再切换"
+        );
+
+        let precondition = AppError::from_code_with_message(
+            "identity_precondition_failed",
+            "请先登录小米账号，再切换独立设备身份",
+        );
+        assert!(!precondition.is_internal());
+        assert_eq!(
+            precondition,
+            AppError::PreconditionFailed("请先登录小米账号，再切换独立设备身份".into())
+        );
+
+        let remote_connect = AppError::from_code_with_message(
+            "remote_file_connect_failed",
+            "手机端已断开远程文件通道，请稍后重试",
+        );
+        assert!(!remote_connect.is_internal());
+        assert_eq!(
+            remote_connect,
+            AppError::RemoteFileConnectFailed("手机端已断开远程文件通道，请稍后重试".into())
+        );
+        assert_eq!(
+            remote_connect.to_string(),
+            "手机端已断开远程文件通道，请稍后重试"
+        );
+
+        for code in [
+            "macbook_credentials_missing",
+            "identity_precondition_failed",
+            "remote_file_connect_failed",
+            "device_offline",
+            "device_not_supported",
+        ] {
+            let err = AppError::from_code(code);
+            assert!(!err.is_internal(), "{code} 不应落入 AppError::Internal");
+            assert!(!err.to_string().is_empty(), "{code} 应具备面向用户的提示文案");
+        }
     }
 }

@@ -25,11 +25,7 @@ use self::mishare_window::MiShareConfirmWindow;
 use self::workspace::InterconnectWorkspace;
 
 fn optimize_gui_process_memory_and_gpu() {
-    #[cfg(target_os = "linux")]
-    unsafe {
-        // 将 glibc 每线程 malloc arena 上限压低至 2（默认为 8 × 核数），防止多线程后台执行器造成内存碎片膨胀。
-        libc::mallopt(libc::M_ARENA_MAX, 2);
-    }
+    crate::host::memory::configure_process_allocator();
 }
 
 fn local_build_id() -> &'static str {
@@ -130,7 +126,7 @@ gpui::actions!(
 
 /// 构造支持 `secondary-*` 跨平台修饰符的快捷键绑定（macOS 解析为 `cmd-*`，其余平台为 `ctrl-*`）。
 ///
-/// `gpui-pre` 中 `KeyBinding::new` 不带宿主平台上下文，遇到 `secondary-` 会直接 panic；
+/// `gpui` 中 `KeyBinding::new` 不带宿主平台上下文，遇到 `secondary-` 会直接 panic；
 /// 统一经 `KeyBinding::load` 结合当前宿主平台信息解析。
 pub(crate) fn platform_key_binding<A: gpui::Action>(
     keystrokes: &str,
@@ -264,7 +260,7 @@ fn open_mishare_confirm_window_in_app(
         "接收文件"
     };
     let bounds = Bounds::centered(None, size(px(360.0), px(156.0)), cx);
-    if let Ok(handle) = cx.open_window(
+    let open_task = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
@@ -331,11 +327,15 @@ fn open_mishare_confirm_window_in_app(
             window.focus(&focus_handle, cx);
             view
         },
-    ) {
-        let _ = handle.update(cx, |_, window, _| {
-            window.activate_window();
-        });
-    }
+    );
+    cx.spawn(async move |cx| {
+        if let Ok(handle) = open_task.await {
+            let _ = handle.update(cx, |_, window, _| {
+                window.activate_window();
+            });
+        }
+    })
+    .detach();
 }
 
 pub fn run_mishare_confirm_window(
@@ -599,46 +599,50 @@ pub(crate) fn run_ui_process(data_dir: PathBuf, dev_attach: bool) {
         configure_macos_app_menus(client.clone(), cx);
         let (init_size, min_size) = workspace_window_sizes(initial_logged_in);
         let bounds = Bounds::centered(None, init_size, cx);
-        let window_handle = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some(workspace_window_title().into()),
-                        appears_transparent: true,
-                        traffic_light_position: main_window_traffic_light_position(
-                            initial_logged_in,
-                        ),
-                    }),
-                    window_background: WindowBackgroundAppearance::Opaque,
-                    window_decorations: platform_window_decorations(),
-                    window_min_size: Some(min_size),
-                    app_id: Some("com.xiaomi.interconnect".into()),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    window.on_window_should_close(cx, |window, _cx| {
-                        handle_main_window_close(window)
-                    });
-                    let view = cx.new(|cx| {
-                        cx.observe_window_appearance(window, |_, window, _| {
-                            window.refresh();
-                        })
-                        .detach();
-                        InterconnectWorkspace::new(client.clone(), cx)
-                    });
-                    let focus_handle = view.read(cx).focus_handle(cx);
-                    window.focus(&focus_handle, cx);
-                    view
-                },
-            )
-            .expect("open GPUI window");
-        if let Ok(mut slot) = ACTIVE_WORKSPACE_WINDOW.lock() {
-            *slot = Some(window_handle);
-        }
-        desktop_events::start_ui_events(client, cx);
-
-        activate_gpui_window_role(MacosGpuiWindowRole::MainWorkspace, cx);
+        let client_for_window = client.clone();
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(workspace_window_title().into()),
+                    appears_transparent: true,
+                    traffic_light_position: main_window_traffic_light_position(
+                        initial_logged_in,
+                    ),
+                }),
+                window_background: WindowBackgroundAppearance::Opaque,
+                window_decorations: platform_window_decorations(),
+                window_min_size: Some(min_size),
+                app_id: Some("com.xiaomi.interconnect".into()),
+                ..Default::default()
+            },
+            move |window, cx| {
+                window.on_window_should_close(cx, |window, _cx| {
+                    handle_main_window_close(window)
+                });
+                let view = cx.new(|cx| {
+                    cx.observe_window_appearance(window, |_, window, _| {
+                        window.refresh();
+                    })
+                    .detach();
+                    InterconnectWorkspace::new(client_for_window.clone(), cx)
+                });
+                let focus_handle = view.read(cx).focus_handle(cx);
+                window.focus(&focus_handle, cx);
+                view
+            },
+        );
+        cx.spawn(async move |cx| {
+            let window_handle = open_task.await.expect("open GPUI window");
+            if let Ok(mut slot) = ACTIVE_WORKSPACE_WINDOW.lock() {
+                *slot = Some(window_handle);
+            }
+            cx.update(|cx| {
+                desktop_events::start_ui_events(client, cx);
+                activate_gpui_window_role(MacosGpuiWindowRole::MainWorkspace, cx);
+            });
+        })
+        .detach();
     });
     // 关闭窗口仅退出 `--ui` 子进程以释放 GPUI 与 GPU 内存，严禁在此停止后台守护进程。
 }
@@ -665,13 +669,14 @@ fn workspace_window_sizes(logged_in: bool) -> (gpui::Size<gpui::Pixels>, gpui::S
     }
 }
 
-/// 按目标登录态尺寸在原窗口中心位置打开新主窗口；成功时返回 `true` 以便调用方安全关闭旧窗口。
+/// 按目标登录态尺寸在原窗口中心位置异步打开新主窗口，并在新窗口挂载后通过 `cx.defer` 安全销毁旧窗口。
 pub fn reopen_centered_workspace_window(
     view: gpui::Entity<InterconnectWorkspace>,
+    old_window: gpui::AnyWindowHandle,
     logged_in: bool,
     old_bounds: Bounds<gpui::Pixels>,
     cx: &mut App,
-) -> bool {
+) -> gpui::Task<bool> {
     let (target_size, min_size) = workspace_window_sizes(logged_in);
     let bounds = if old_bounds.origin.x > px(0.0) || old_bounds.origin.y > px(0.0) {
         let cx_pt = old_bounds.origin.x + old_bounds.size.width * 0.5;
@@ -682,7 +687,7 @@ pub fn reopen_centered_workspace_window(
     } else {
         Bounds::centered(None, target_size, cx)
     };
-    if let Ok(handle) = cx.open_window(
+    let open_task = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
@@ -708,16 +713,24 @@ pub fn reopen_centered_workspace_window(
             });
             let focus_handle = view.read(cx).focus_handle(cx);
             window.focus(&focus_handle, cx);
+            // 在 `open_window_sync` 将新窗口登记入 `cx.windows` 后、同一轮 `flush_effects` 重绘前移除旧窗口，
+            // 既避免 `QuitMode::LastWindowClosed` 在 0 窗口瞬间误退，也防止新旧双窗共享视图在测试模式下交替重绘。
+            cx.defer(move |cx| {
+                let _ = old_window.update(cx, |_, window, _| window.remove_window());
+            });
             view
         },
-    ) {
-        if let Ok(mut slot) = ACTIVE_WORKSPACE_WINDOW.lock() {
-            *slot = Some(handle);
+    );
+    cx.spawn(async move |_cx| {
+        if let Ok(handle) = open_task.await {
+            if let Ok(mut slot) = ACTIVE_WORKSPACE_WINDOW.lock() {
+                *slot = Some(handle);
+            }
+            true
+        } else {
+            false
         }
-        true
-    } else {
-        false
-    }
+    })
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! 日志文件由同数据目录的各进程共享。文件操作只在阻塞池执行，界面不能指定待读取的文件。
 use super::{
     client::{ClientBackend, DiagnosticsApi},
-    AppError, AppResult, AppSnapshot, BleView, LogReport, LogSettings, P2pView,
+    AppError, AppResult, AppSnapshot, BleView, FirewallView, LogReport, LogSettings, P2pView,
 };
 use crate::host::logging;
 use crate::runtime::control_plane::snapshot::ServiceApiSnapshot;
@@ -11,14 +11,19 @@ impl DiagnosticsApi<'_> {
     /// 只格式化调用方持有的同一版状态，复制诊断信息时不发起新的硬件查询。
     pub(crate) fn summary(&self, snapshot: &AppSnapshot) -> String {
         format!(
-            "version={} build={} platform={} service_running={}\n{}\n{}",
+            "version={} build={} platform={} service_running={}\n{}\n{}\n{}",
             env!("CARGO_PKG_VERSION"),
             env!("CLIPBOARD_SYNC_BUILD_ID"),
             std::env::consts::OS,
             snapshot.service_running,
             self.ble_summary(&snapshot.ble),
             self.p2p_summary(&snapshot.p2p),
+            self.firewall_summary(&snapshot.firewall),
         )
+    }
+
+    pub(crate) fn firewall_summary(&self, firewall: &FirewallView) -> String {
+        firewall.diagnostic_line()
     }
 
     pub(crate) fn ble_summary(&self, ble: &BleView) -> String {
@@ -133,6 +138,11 @@ impl DiagnosticsApi<'_> {
             BleView::from_typed_snapshot(service),
             P2pView::from_typed_snapshot(&service.p2p),
         )
+    }
+
+    /// 将当前轮采样的防火墙入站状态投影为应用层视图。
+    pub(super) fn firewall(&self, service: &ServiceApiSnapshot) -> FirewallView {
+        FirewallView::from_profile(service.firewall.clone())
     }
 }
 

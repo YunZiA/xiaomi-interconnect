@@ -36,6 +36,18 @@ pub struct AppConfig {
     /// 小米互传自定义接收目录（`None` 时按系统下载目录解析）。
     #[serde(default)]
     pub mishare_save_dir: Option<String>,
+    /// 自动更新通道覆盖（`None` 时按当前二进制构建通道自动推断）。
+    #[serde(default)]
+    pub update_channel: Option<super::updater::UpdateChannel>,
+    /// 是否启用后台自动检查 GitHub 新版本。
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    /// 是否启用后台静默下载并校验更新包（`None` 时跟随当前通道默认策略）。
+    #[serde(default)]
+    pub auto_download_updates: Option<bool>,
+    /// 用户主动忽略的远端构建标识（不再在侧栏展示未读红点或后台自动下载）。
+    #[serde(default)]
+    pub ignored_update_build_id: Option<String>,
     pub data_dir: PathBuf,
 }
 
@@ -80,6 +92,10 @@ fn default_mirror_relay_enabled() -> bool {
 }
 
 fn default_clipboard_sync_enabled() -> bool {
+    true
+}
+
+fn default_auto_check_updates() -> bool {
     true
 }
 
@@ -170,6 +186,10 @@ impl AppConfig {
             transfer_settings: TransferSettings::default(),
             clipboard_sync_enabled,
             mishare_save_dir,
+            update_channel: None,
+            auto_check_updates: true,
+            auto_download_updates: None,
+            ignored_update_build_id: None,
             data_dir: data_dir.to_path_buf(),
         };
         (config, Migration { save: true, ..Default::default() })

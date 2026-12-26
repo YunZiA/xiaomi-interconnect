@@ -436,8 +436,9 @@ impl P2pView {
 
     pub fn backend_label(&self) -> String {
         match self.backend.as_str() {
-            "wlanapi" => "wlanapi (Windows)".to_owned(),
-            "nmcli" => "nmcli (NetworkManager)".to_owned(),
+            "wlanapi" => "wlanapi".to_owned(),
+            "nmcli" => "NetworkManager".to_owned(),
+            "corewlan" => "CoreWLAN".to_owned(),
             _ => "—".to_owned(),
         }
     }
@@ -456,11 +457,11 @@ impl P2pView {
             return "是".to_owned();
         }
         match self.state.as_str() {
-            _ if self.preference == "never" => "否（策略 MISHARE_P2P=never）".to_owned(),
+            _ if self.preference == "never" => "否（已禁用）".to_owned(),
             "unsupported" => "否（平台不支持）".to_owned(),
             "failed" => "否（探测失败）".to_owned(),
             "ready" if self.preference == "auto" && self.lan_peer => {
-                "否（对端在同一局域网：直传）".to_owned()
+                "否（同网直连）".to_owned()
             }
             "ready" if self.preference == "auto" => "否".to_owned(),
             "ready" => "否".to_owned(),
@@ -468,29 +469,29 @@ impl P2pView {
         }
     }
 
-    /// `5 GHz · 149 · 5745 MHz`；未知时 `—`。
+    /// `5 GHz（信道 149）`；未知时 `—`。
     pub fn channel_label(&self) -> String {
         let mhz = self.wifi_frequency;
         if mhz < 2400 {
             return "—".to_owned();
         }
         if mhz == 2484 {
-            return "2.4 GHz · 14 · 2484 MHz".to_owned();
+            return "2.4 GHz（信道 14）".to_owned();
         }
         if (2412..2500).contains(&mhz) {
             let channel = (mhz - 2412) / 5 + 1;
-            return format!("2.4 GHz · {channel} · {mhz} MHz");
+            return format!("2.4 GHz（信道 {channel}）");
         }
         if (2400..2412).contains(&mhz) {
-            return format!("2.4 GHz · ? · {mhz} MHz");
+            return format!("2.4 GHz（{mhz} MHz）");
         }
         if (5950..7125).contains(&mhz) {
             let channel = (mhz - 5950) / 5;
-            return format!("6 GHz · {channel} · {mhz} MHz");
+            return format!("6 GHz（信道 {channel}）");
         }
         if (5000..5900).contains(&mhz) {
             let channel = (mhz - 5000) / 5;
-            return format!("5 GHz · {channel} · {mhz} MHz");
+            return format!("5 GHz（信道 {channel}）");
         }
         format!("{mhz} MHz")
     }
@@ -503,9 +504,9 @@ impl P2pView {
         let ssid = truncate_chars(&join.ssid, 24);
         let seconds = join.elapsed_ms as f64 / 1000.0;
         if join.succeeded() {
-            format!("{ssid} · 成功 · {seconds:.1} s")
+            format!("{ssid} 成功（{seconds:.1} s）")
         } else {
-            format!("{ssid} · 失败（{}）· {seconds:.1} s", join.result_label())
+            format!("{ssid} {}（{seconds:.1} s）", join.result_label())
         }
     }
 
@@ -572,6 +573,69 @@ impl P2pView {
             last_join,
             if last_ssid.is_empty() { "-" } else { last_ssid },
             if last_error.is_empty() { "-" } else { last_error },
+        )
+    }
+}
+
+/// 诊断页与互传页使用的 Windows 防火墙入站状态视图。
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FirewallView {
+    pub supported: bool,
+    pub probe_ok: bool,
+    pub private_allowed: bool,
+    pub public_allowed: bool,
+    pub summary: String,
+}
+
+impl FirewallView {
+    /// 从平台层只读探测快照构造应用视图。
+    pub(crate) fn from_profile(profile: crate::platform::firewall::FirewallProfileSnapshot) -> Self {
+        Self {
+            supported: profile.supported,
+            probe_ok: profile.probe_ok,
+            private_allowed: profile.private_allowed,
+            public_allowed: profile.public_allowed,
+            summary: profile.summary,
+        }
+    }
+
+    /// 返回当前是否需要提示用户执行一键放行。
+    pub fn needs_remediation(&self) -> bool {
+        self.supported && self.probe_ok && (!self.private_allowed || !self.public_allowed)
+    }
+
+    /// 面向诊断页的中文状态标签。
+    pub fn status_label(&self) -> &'static str {
+        if !self.supported {
+            "不适用"
+        } else if !self.probe_ok {
+            "探测失败"
+        } else if self.private_allowed && self.public_allowed {
+            "已放行"
+        } else if !self.private_allowed && !self.public_allowed {
+            "专用/公用均未放行"
+        } else if !self.public_allowed {
+            "公用网络未放行"
+        } else {
+            "专用网络未放行"
+        }
+    }
+
+    /// 当存在未放行的入站配置文件时，返回面向用户的中文原因提示。
+    pub fn remediation_warning(&self) -> Option<&'static str> {
+        if !self.needs_remediation() {
+            return None;
+        }
+        Some(
+            "Windows 防火墙尚未放行本程序入站规则：Wi-Fi Direct 虚拟网卡默认划归「公用网络」，拦截入站端口会导致文件互传与投屏等待约 20 秒后超时",
+        )
+    }
+
+    /// 供「复制诊断」使用的机器可读摘要（单行，不包含敏感路径）。
+    pub fn diagnostic_line(&self) -> String {
+        format!(
+            "firewall.supported={} firewall.probe_ok={} firewall.private_allowed={} firewall.public_allowed={}",
+            self.supported, self.probe_ok, self.private_allowed, self.public_allowed
         )
     }
 }

@@ -35,7 +35,8 @@ struct Health {
 
 struct LogLayer {
     role: Role,
-    tx: SyncSender<Option<Record>>,
+    /// 使用装箱载荷使 2048 容量的有界环形缓冲仅按指针尺寸预分配，降低空闲常驻内存。
+    tx: SyncSender<Option<Box<Record>>>,
     health: Arc<Health>,
 }
 
@@ -44,7 +45,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogLayer {
         if !self.health.stopping.load(Ordering::Acquire)
             && self
                 .tx
-                .try_send(Some(Record::event(self.role, event)))
+                .try_send(Some(Box::new(Record::event(self.role, event))))
                 .is_err()
         {
             self.health.lost.fetch_add(1, Ordering::Relaxed);
@@ -54,7 +55,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogLayer {
 
 /// 持有到当前进程角色退出。磁盘失去响应时最多等待三秒，不阻塞桌面退出。
 pub(crate) struct LogGuard {
-    tx: SyncSender<Option<Record>>,
+    tx: SyncSender<Option<Box<Record>>>,
     health: Arc<Health>,
     done: Receiver<()>,
 }
@@ -92,7 +93,7 @@ impl Worker {
         }
     }
 
-    fn run(mut self, rx: Receiver<Option<Record>>) {
+    fn run(mut self, rx: Receiver<Option<Box<Record>>>) {
         let mut next_refresh = Instant::now() + REFRESH;
         let mut rows = Vec::with_capacity(BATCH + 1);
         loop {
@@ -110,8 +111,8 @@ impl Worker {
             let empty = first.is_err();
             let closed = matches!(first, Err(mpsc::RecvTimeoutError::Disconnected));
             rows.clear();
-            rows.extend(first.ok().flatten());
-            rows.extend(rx.try_iter().take(BATCH - 1).flatten());
+            rows.extend(first.ok().flatten().map(|record| *record));
+            rows.extend(rx.try_iter().take(BATCH - 1).flatten().map(|record| *record));
             let finish = closed || (stopping && empty && rows.is_empty());
             let count = rows.len() as u64;
             let lost = self.health.lost.swap(0, Ordering::Relaxed);
@@ -166,6 +167,7 @@ pub(crate) fn init_logging(dir: &Path, role: Role) -> Option<LogGuard> {
     };
     if std::thread::Builder::new()
         .name(format!("log-writer-{}", role.file()))
+        .stack_size(512 * 1024)
         .spawn(move || {
             worker.run(rx);
             let _ = done_tx.send(());

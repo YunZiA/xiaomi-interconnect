@@ -1,4 +1,4 @@
-use super::{client::SystemApi, AppResult};
+use super::{client::SystemApi, AppError, AppResult, FirewallView};
 use std::path::Path;
 
 impl SystemApi<'_> {
@@ -21,6 +21,41 @@ impl SystemApi<'_> {
         rt.wait_for_tray_flash_change().await;
         rt.tray_flash_enabled()
             .then_some(rt.take_tray_flash_requested())
+    }
+
+    /// 从交互式桌面会话发起 UAC 提权以放行本程序 Windows 防火墙入站规则；
+    /// 执行完成后同步失效守护进程探测缓存并通知设备/诊断域刷新。
+    pub(crate) async fn configure_firewall(&self) -> AppResult<FirewallView> {
+        let snapshot = crate::host::async_rt::shared_runtime()
+            .spawn_blocking(crate::platform::firewall::elevate_and_configure_current_exe_firewall)
+            .await
+            .map_err(|err| {
+                if err.is_cancelled() {
+                    AppError::Cancelled
+                } else {
+                    AppError::Internal("firewall_worker".into())
+                }
+            })?
+            .map_err(|err| {
+                let message = err.to_string();
+                if message.contains("已取消管理员授权") {
+                    AppError::Cancelled
+                } else {
+                    tracing::warn!(error = %err, "配置 Windows 防火墙失败");
+                    AppError::Internal("firewall_configure_failed".into())
+                }
+            })?;
+
+        if let Some(ipc) = self.0.ipc_client() {
+            let _ = ipc
+                .request_async(crate::ipc::protocol::RpcRequest::SystemRefreshFirewallCache)
+                .await;
+        } else if let Some(rt) = self.0.runtime() {
+            crate::platform::firewall::invalidate_firewall_cache();
+            rt.changes.notify(crate::application_events::Domain::Device);
+        }
+
+        Ok(FirewallView::from_profile(snapshot))
     }
 
     pub(crate) fn open_local_path(path: &Path) -> AppResult<()> {

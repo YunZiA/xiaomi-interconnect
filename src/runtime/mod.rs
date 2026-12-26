@@ -58,6 +58,7 @@ mod native_remote;
 mod native_activity;
 mod native_clipboard;
 mod ui_commands;
+pub(crate) mod updater;
 pub(crate) use ui_commands::{CommandError, CommandResult};
 pub(crate) mod sync;
 pub(crate) mod sync_lock;
@@ -108,6 +109,7 @@ pub(crate) struct Runtime {
     pub(crate) plugin_host: Arc<crate::runtime::plugins::PluginHost>,
     notification_icons: Arc<crate::host::app_icon_cache::AppIconCache>,
     device_images: Arc<crate::host::device_image_cache::DeviceImageCache>,
+    updater: Arc<updater::RuntimeUpdater>,
     closed: AtomicBool,
     pub(crate) changes: Arc<Changes>,
 }
@@ -363,6 +365,7 @@ impl Runtime {
             plugin_host,
             notification_icons,
             device_images: crate::host::device_image_cache::DeviceImageCache::new(&config.data_dir),
+            updater: Arc::new(updater::RuntimeUpdater::new(&config.data_dir)),
             config: RuntimeStaticConfig::from(&config),
             settings: settings.clone(),
             sdk_host,
@@ -657,6 +660,11 @@ impl Runtime {
             return Ok(());
         }
         self.set_device_mode(if enabled { DeviceMode::XiaomiPad } else { DeviceMode::XiaomiPc })
+    }
+
+    /// 在无交互界面连接时主动收紧后台运行时的非必要缓存占用。
+    pub(crate) fn trim_idle_memory(&self) {
+        self.history.trim_idle_memory();
     }
 
     pub(crate) fn shutdown_daemon_runtime(self: &Arc<Self>) {

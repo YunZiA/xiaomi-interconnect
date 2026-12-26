@@ -42,6 +42,7 @@ pub(crate) fn start_runtime(
         }
     }
     let _ = runtime.start_clipboard_monitor_worker();
+    runtime.start_update_scheduler();
     Ok(runtime)
 }
 

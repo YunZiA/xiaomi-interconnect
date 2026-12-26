@@ -75,6 +75,7 @@ pub(super) enum InlineSubpage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EscapeLayer {
     Login,
+    Update,
     Control,
     DeviceInfo,
     Page,
@@ -87,6 +88,7 @@ pub(super) struct WorkspaceRoute {
     /// 仅在设备详情存续期间有效，设置或登录覆盖时保留。
     pub(super) device_info_open: bool,
     pub(super) control_open: bool,
+    pub(super) update_open: bool,
     pub(super) login_open: bool,
 }
 
@@ -97,6 +99,7 @@ impl Default for WorkspaceRoute {
             detail: None,
             device_info_open: false,
             control_open: false,
+            update_open: false,
             login_open: false,
         }
     }
@@ -115,6 +118,8 @@ impl WorkspaceRoute {
     pub(super) fn escape_layer(self) -> EscapeLayer {
         if self.login_open {
             EscapeLayer::Login
+        } else if self.update_open {
+            EscapeLayer::Update
         } else if self.control_open {
             EscapeLayer::Control
         } else if self.device_info_open {

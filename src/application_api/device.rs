@@ -57,6 +57,7 @@ impl DeviceApi<'_> {
                     devices: Vec::new().into(),
                     ble: Default::default(),
                     p2p: Default::default(),
+                    firewall: Default::default(),
                 },
             };
         }
@@ -78,6 +79,7 @@ impl DeviceApi<'_> {
             }
         };
         let (ble, p2p) = self.0.diagnostics().radios(&service);
+        let firewall = self.0.diagnostics().firewall(&service);
         let profiles = runtime.plugin_host.deviceprofile.remote_devices();
         let devices = service
             .devices
@@ -116,6 +118,7 @@ impl DeviceApi<'_> {
             devices,
             ble,
             p2p,
+            firewall,
         }
     }
 }

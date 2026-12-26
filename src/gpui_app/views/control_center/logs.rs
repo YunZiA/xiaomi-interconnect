@@ -41,7 +41,7 @@ pub(super) struct LogPanel {
     loading: bool,
     failed: bool,
     writing: bool,
-    exporting: bool,
+    pub(super) exporting: bool,
     subscription: Option<Task<()>>,
 }
 
@@ -110,7 +110,7 @@ impl ControlCenterModal {
         cx.notify();
     }
 
-    fn toggle_logs(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_logs(&mut self, cx: &mut Context<Self>) {
         self.clear_confirmation(cx);
         if self.logs.open {
             self.logs.close();
@@ -222,7 +222,7 @@ impl ControlCenterModal {
         .detach();
     }
 
-    fn export_logs(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn export_logs(&mut self, cx: &mut Context<Self>) {
         if self.logs.exporting || self.logs.writing {
             return;
         }

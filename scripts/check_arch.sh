@@ -216,6 +216,11 @@ check_absent \
 
 # Gate 3: 持久化端点/密钥与默认数据目录单源约束
 check_absent \
+    "源码禁止硬编码 /private/tmp/ 或遗留调试日志 wlan-debug.log" \
+    '/private/tmp/|wlan-debug\.log' \
+    src/ interconnect-sdk/crates/ --glob '*.rs'
+
+check_absent \
     "ble-wlan-endpoints.json 只能出现在 endpoint_cache.rs" \
     'ble-wlan-endpoints\.json' \
     src/ "$CORE_SRC" \
@@ -364,6 +369,10 @@ check_absent \
     '\.text_size\(px\((11\.?0?|11\.5|12\.?0?|12\.5|13\.?0?|13\.5|14\.?0?|14\.5|15\.?0?)\)\)|\.rounded\(px\((4|6|7|8|10|12|14|16)\.0\)\)' src/gpui_app/
 
 check_absent \
+    "设置中心界面文案禁止使用中点符号「·」拼接字段" \
+    '·' src/gpui_app/views/control_center/ --glob '*.rs'
+
+check_absent \
     "旧 WLAN 会话入口不得重新加入应用模块树" \
     '\bmod\s+(inbound|outbound|clipboard_subroute|peer_subroute|lan_preference|route_validation)\s*;|\boutbound_manager\b' \
     src/continuity/session/mod.rs
@@ -504,6 +513,63 @@ if ! python3 scripts/check_pe_icon.py --self-test >/dev/null; then
     echo "[门禁失败] scripts/check_pe_icon.py --self-test 自检失败"
     echo "scripts/check_pe_icon.py"
     echo
+    FAILED=1
+fi
+
+# GPUI 官方包与 Windows D3D11 预编译着色器防回退门禁
+check_absent \
+    "Cargo.toml 禁止回退到社区快照 gpui-pre 或已退役的 gpui_windows_patch" \
+    'gpui-pre|gpui_windows_patch' \
+    Cargo.toml
+
+if ! python3 - <<'PY'
+import pathlib, re, struct, sys
+
+cfg_text = pathlib.Path(".cargo/config.toml").read_text(encoding="utf-8")
+if "GPUI_SHADERS_DIR" not in cfg_text or "assets/windows/gpui_d3d11_shaders" not in cfg_text:
+    print("[门禁失败] .cargo/config.toml 必须配置 GPUI_SHADERS_DIR 指向 assets/windows/gpui_d3d11_shaders", file=sys.stderr)
+    sys.exit(1)
+
+shader_dir = pathlib.Path("assets/windows/gpui_d3d11_shaders")
+modules = [
+    "quad", "opaque_quad", "shadow", "path_tile",
+    "underline", "monochrome_sprite", "subpixel_sprite", "polychrome_sprite",
+]
+for mod in modules:
+    for suffix in ("vs", "ps"):
+        path = shader_dir / f"{mod}_{suffix}.cso"
+        if not path.is_file():
+            print(f"[门禁失败] 缺少 Windows D3D11 预编译着色器: {path}", file=sys.stderr)
+            sys.exit(1)
+        raw = path.read_bytes()
+        if len(raw) < 28 or raw[:4] != b"DXBC" or struct.unpack_from("<I", raw, 24)[0] != len(raw):
+            print(f"[门禁失败] Windows D3D11 预编译着色器格式无效: {path}", file=sys.stderr)
+            sys.exit(1)
+
+checksum_file = shader_dir / "CRATE_CHECKSUM"
+if not checksum_file.is_file():
+    print(f"[门禁失败] 缺少 {checksum_file}", file=sys.stderr)
+    sys.exit(1)
+expected_checksum = checksum_file.read_text(encoding="utf-8").strip()
+
+lock_text = pathlib.Path("Cargo.lock").read_text(encoding="utf-8")
+match = re.search(
+    r'\[\[package\]\]\s+name = "gpui_renderer_d3d11"\s+version = "[^"]+"\s+source = "[^"]+"\s+checksum = "([0-9a-f]+)"',
+    lock_text,
+)
+if not match:
+    print("[门禁失败] Cargo.lock 中未找到 gpui_renderer_d3d11 包条目", file=sys.stderr)
+    sys.exit(1)
+actual_checksum = match.group(1)
+if actual_checksum != expected_checksum:
+    print(
+        f"[门禁失败] gpui_renderer_d3d11 校验和已变更（Cargo.lock={actual_checksum}, CRATE_CHECKSUM={expected_checksum}），"
+        "请使用 scripts/gen_gpui_shaders.sh 重新生成 .cso 并更新 CRATE_CHECKSUM",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
+then
     FAILED=1
 fi
 

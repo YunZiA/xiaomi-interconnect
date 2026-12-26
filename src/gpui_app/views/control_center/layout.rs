@@ -1,10 +1,13 @@
 //! 设置弹窗的双栏布局。分类和标题固定，只有当前分页的内容参与滚动。
 
-use gpui::{div, point, prelude::*, px, BoxShadow, Context, Div, FontWeight, MouseButton, Window};
+use gpui::{
+    div, point, prelude::*, px, BoxShadow, Context, Div, FontWeight, MouseButton, Stateful, Window,
+};
 
 use super::{ControlCenterModal, ControlTab};
 use crate::gpui_app::components::{
-    scroll_view, ui_grouped_card, ui_icon_button, FONT_MD, RADIUS_CARD_SM, RADIUS_DIALOG,
+    scroll_view, ui_button, ui_grouped_card, ui_icon_button, ButtonSize, ButtonVariant,
+    FONT_BODY_LG, FONT_MD, RADIUS_CARD, RADIUS_CARD_SM, RADIUS_DIALOG,
 };
 use crate::gpui_app::theme::ThemePalette;
 
@@ -17,6 +20,41 @@ pub(super) fn card(palette: ThemePalette) -> Div {
     } else {
         palette.elevated_bg
     })
+}
+
+/// 设置分页底部的通栏卡片操作按钮（如「退出登录」「停止并退出」），支持二次确认红色高亮态。
+pub(super) fn card_action_button(
+    id: &'static str,
+    label: &'static str,
+    confirm_label: &'static str,
+    confirming: bool,
+    palette: ThemePalette,
+) -> Stateful<Div> {
+    ui_button(
+        id,
+        if confirming { confirm_label } else { label },
+        if confirming {
+            ButtonVariant::DangerTint
+        } else {
+            ButtonVariant::Ghost
+        },
+        ButtonSize::Xl,
+        palette,
+    )
+    .when(!confirming, |button| {
+        button
+            .bg(if palette.is_dark {
+                palette.card_bg
+            } else {
+                palette.elevated_bg
+            })
+            .text_color(palette.text_primary)
+    })
+    .w_full()
+    .h(px(48.))
+    .text_size(px(FONT_BODY_LG))
+    .font_weight(FontWeight::MEDIUM)
+    .rounded(px(RADIUS_CARD))
 }
 
 fn heading(title: &'static str, palette: ThemePalette) -> Div {
@@ -57,22 +95,69 @@ impl ControlCenterModal {
                 .into_any_element(),
         };
 
+        let in_logs = self.control_tab == ControlTab::Diagnostics && self.logs.open;
         let header = div()
             .id("control-center-header")
             .flex_shrink_0()
             .px(px(INSET))
             .flex()
             .items_center()
-            .gap_3()
-            .child(
-                heading(if self.logs.open { "运行日志" } else { self.control_tab.title() }, palette)
-                    // 只给标题留出分组标签和卡片的内边距，关闭按钮仍与卡片右缘对齐。
-                    .ml_4()
-                    .flex_1()
-                    .debug_selector(|| "settings-title".into()),
-            )
-            .when(self.control_tab == ControlTab::Diagnostics, |row| {
-                row.child(self.logs_header(palette, cx))
+            .gap_2()
+            .when(in_logs, |row| {
+                row.child(
+                    div()
+                        .ml_2()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            ui_icon_button(
+                                "diag-logs-back",
+                                "icons/arrow_left.svg",
+                                palette.text_secondary,
+                                palette,
+                            )
+                            .debug_selector(|| "diag-logs".into())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_logs(cx);
+                                window.focus(&this.focus_handle, cx);
+                            })),
+                        )
+                        .child(
+                            heading("运行日志", palette)
+                                .debug_selector(|| "settings-title".into()),
+                        ),
+                )
+                .child(
+                    ui_button(
+                        "diag-export",
+                        if self.logs.exporting {
+                            "导出中…"
+                        } else {
+                            "导出诊断包"
+                        },
+                        ButtonVariant::Ghost,
+                        ButtonSize::Sm,
+                        palette,
+                    )
+                    .debug_selector(|| "diag-export".into())
+                    .text_color(palette.accent)
+                    .on_click(cx.listener(|this, _, _, cx| this.export_logs(cx))),
+                )
+            })
+            .when(!in_logs, |row| {
+                row.child(
+                    heading(self.control_tab.title(), palette)
+                        // 只给标题留出分组标签和卡片的内边距，关闭按钮仍与卡片右缘对齐。
+                        .ml_4()
+                        .flex_1()
+                        .debug_selector(|| "settings-title".into()),
+                )
+                .when(self.control_tab == ControlTab::Diagnostics, |row| {
+                    row.child(self.copy_all_button(palette, cx))
+                })
             })
             .child(
                 ui_icon_button(
@@ -170,6 +255,8 @@ impl ControlCenterModal {
             ControlTab::About => "ctrl-nav-about",
         };
         let selected = self.control_tab == tab;
+        let show_update_badge =
+            tab == ControlTab::About && self.snapshot(cx).updater.has_unread_badge();
         div()
             .id(id)
             .debug_selector(|| id.into())
@@ -178,6 +265,7 @@ impl ControlCenterModal {
             .px_3()
             .flex()
             .items_center()
+            .justify_between()
             .cursor_pointer()
             .text_size(px(FONT_MD))
             .text_color(palette.sidebar_item_fg)
@@ -194,5 +282,14 @@ impl ControlCenterModal {
                 window.focus(&this.focus_handle, cx);
             }))
             .child(tab.title())
+            .when(show_update_badge, |item| {
+                item.child(
+                    div()
+                        .debug_selector(|| "about-update-badge".into())
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(palette.accent_solid),
+                )
+            })
     }
 }

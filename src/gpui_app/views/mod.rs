@@ -8,5 +8,6 @@ pub mod mishare_window;
 pub mod notifications_view;
 pub mod remote_files;
 pub mod sidebar;
+pub(crate) mod update_modal;
 pub(crate) mod page;
 pub(crate) mod page_layout;

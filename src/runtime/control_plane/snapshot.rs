@@ -14,6 +14,7 @@ use crate::services::file_transfer::engine::TransferProgress;
 use crate::services::hotspot::HotspotDeviceState;
 use crate::services::mirror::session::MiPlayStreamStats;
 use crate::services::notify_trans::{ClientStatus, NotificationHistoryItem};
+use interconnect_core::sdk::host_adapter::HostAdapter;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -125,6 +126,7 @@ pub(crate) struct ServiceApiSnapshot {
     pub ble_long_text_refusals: u64,
     pub wlan_clipboard_deliveries: u64,
     pub p2p: UiP2pSnapshot,
+    pub firewall: crate::platform::firewall::FirewallProfileSnapshot,
     pub service_start_count: u64,
     pub pending_event_count: usize,
     pub logged_in: bool,
@@ -259,6 +261,19 @@ impl Runtime {
             credential.as_ref().map(|token| token.user_id.as_str()),
             &self.device_images,
         );
+        let local_interfaces = self.sdk_host.local_interfaces();
+        let has_active_lan_wlan_peer = sdk.message_center_peers.iter().any(|entry| {
+            entry.medium == MediumKind::Wlan
+                && entry.peer.endpoint.is_some_and(|ep| {
+                    interconnect_core::sdk::protocol::p2p::endpoint_on_local_lan(
+                        ep,
+                        &local_interfaces,
+                    )
+                })
+        });
+        if has_active_lan_wlan_peer {
+            self.p2p_policy.note_lan_peer_visible();
+        }
         let p2p = {
             let status = self.p2p_driver.status();
             let preference = match self.p2p_policy.p2p_preference() {
@@ -290,13 +305,14 @@ impl Runtime {
                 wifi_mac: wifi.mac_addr,
                 wifi_frequency: wifi.frequency_mhz,
                 winrt_p2p,
-                lan_peer: self.p2p_policy.lan_peer_visible(),
+                lan_peer: self.p2p_policy.lan_peer_visible() || has_active_lan_wlan_peer,
                 lan_wifi: wifi.state == interconnect_core::driver_api::wifi_p2p::WifiConnectionState::Connected,
                 joins,
                 failures,
                 last_join,
             }
         };
+        let firewall = crate::platform::firewall::inspect_current_exe_firewall();
         ServiceApiSnapshot {
             running: service_requested,
             service_requested,
@@ -329,6 +345,7 @@ impl Runtime {
                 .load(Ordering::Acquire),
             wlan_clipboard_deliveries: self.service_bus.wlan_count.load(std::sync::atomic::Ordering::Relaxed),
             p2p,
+            firewall,
             service_start_count: self.transport.service_start_count.load(Ordering::Acquire),
             pending_event_count: self.history.event_count(),
             logged_in: self.is_logged_in() == 1,

@@ -47,7 +47,9 @@ impl Database {
         }
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(2))?;
-        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;",
+        )?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -275,6 +277,13 @@ impl Database {
             .execute("DELETE FROM kv_store WHERE key=?1", params![key])?;
         Ok(())
     }
+
+    /// 主动释放 SQLite 连接持有的非必要页缓存内存；锁不可用或释放失败时静默跳过。
+    pub fn shrink_memory(&self) {
+        if let Ok(conn) = self.connection() {
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -318,6 +327,30 @@ mod poison_tests {
         assert!(db.get_kv("fixture-key").is_err());
         assert!(db.set_kv("fixture-key", "new").is_err());
         assert!(db.conn.is_poisoned());
+    }
+
+    #[test]
+    fn shrink_memory_preserves_persisted_records_and_kv() {
+        let dir = std::env::temp_dir().join(format!("storage-shrink-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(&dir.join("clipboard.db")).unwrap();
+        db.set_kv("k1", "v1").unwrap();
+        db.add_record(&ClipboardRecord {
+            id: 0,
+            content: "shrink fixture".into(),
+            mime_type: "text/plain".into(),
+            is_across_devices: false,
+            source_device_id: None,
+            source_device_name: None,
+            source_device_type: None,
+            created_at_ms: 100,
+            is_favorite: false,
+        })
+        .unwrap();
+        db.shrink_memory();
+        assert_eq!(db.get_kv("k1").unwrap().as_deref(), Some("v1"));
+        assert_eq!(db.get_history(10).unwrap().len(), 1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

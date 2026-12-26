@@ -216,8 +216,8 @@ mod p2p_view_tests {
             }
         }));
         assert!(view.is_ready());
-        assert_eq!(view.backend_label(), "wlanapi (Windows)");
-        assert_eq!(view.channel_label(), "5 GHz · 149 · 5745 MHz");
+        assert_eq!(view.backend_label(), "wlanapi");
+        assert_eq!(view.channel_label(), "5 GHz（信道 149）");
         assert_eq!(view.preference_label(), "自动（同网不升级）");
         assert_eq!(view.advertised_medium_label(), "是");
         assert_eq!(view.join_stats_label(), "尝试 0 / 失败 0");
@@ -245,10 +245,10 @@ mod p2p_view_tests {
         }));
         assert_eq!(
             view.last_join_label(),
-            "DIRECT-ab-AndroidShare_… · 失败（密钥错误）· 5.9 s"
+            "DIRECT-ab-AndroidShare_… 密钥错误（5.9 s）"
         );
         assert_eq!(view.join_stats_label(), "尝试 3 / 失败 1");
-        assert_eq!(view.channel_label(), "2.4 GHz · 6 · 2437 MHz");
+        assert_eq!(view.channel_label(), "2.4 GHz（信道 6）");
         let line = view.diagnostic_line();
         assert!(line.contains("p2p.last_join=auth_failed/5900ms"), "{line}");
         assert!(line.contains("p2p.error=\"WlanConnect code 5\""), "{line}");

@@ -27,19 +27,15 @@ impl Line {
             })
             .unwrap_or_default();
         let mut title = row.message.clone();
-        let mut detail = format!(
-            "{timestamp}  ·  {}  ·  {}",
-            row.role.label(),
-            row.business()
-        );
+        let mut detail = format!("{timestamp}  {}  {}", row.role.label(), row.business());
         if let Some(trace) = row.trace {
-            let _ = write!(detail, "  ·  #{:08x}", trace.trace_id >> 96);
+            let _ = write!(detail, "  #{:08x}", trace.trace_id >> 96);
             if row.step.is_some() {
                 let command = trace
                     .command
                     .map(|c| format!("{c:?}"))
                     .unwrap_or_else(|| format!("{:?}", trace.operation));
-                title = format!("{command} · {title}");
+                title = format!("{command}  {title}");
             }
         }
         if let Some(step) = row.step {
@@ -55,25 +51,30 @@ impl Line {
                 LogStage::Fallback => "回退",
                 LogStage::Publish => "发布入队",
             };
-            let _ = write!(title, " · {label}");
+            let _ = write!(title, "  {label}");
             if let Some(route) = step.route {
-                let _ = write!(title, " · {}", route.label());
+                let _ = write!(title, "  {}", route.label());
             }
             if let Some(ms) = step.elapsed_ms {
-                let _ = write!(title, " · {ms} ms");
+                let _ = write!(title, "  {ms} ms");
             }
             if let Some(reason) = step.reason {
-                let _ = write!(title, " · {reason:?}");
+                let _ = write!(title, "  {reason:?}");
+            }
+        }
+        if row.step.and_then(|s| s.elapsed_ms).is_none() {
+            if let Some(ms) = row.metrics.elapsed_ms {
+                let _ = write!(title, "  {ms} ms");
             }
         }
         if let Some(count) = row.metrics.count {
-            let _ = write!(title, " · {count}");
+            let _ = write!(title, "  {count}");
         }
         if let Some(code) = row.metrics.code {
-            let _ = write!(title, " · {code:?}");
+            let _ = write!(title, "  {code:?}");
         }
         if let Some(status) = row.metrics.status {
-            let _ = write!(title, " · status={status}");
+            let _ = write!(title, "  status={status}");
         }
         let mut full = format!("{} {detail}\n{title}", row.level.label());
         if !row.file.is_empty() || row.line != 0 {
@@ -159,5 +160,62 @@ impl LogPanel {
             let _ = write!(summary, "   平均 {mean} ms");
         }
         summary
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_title_renders_metrics_elapsed_ms_without_duplicating_step_elapsed_ms() {
+        let row_without_step: LogRecord = serde_json::from_str(
+            r#"{
+                "time_ms": 1700000000000,
+                "role": "App",
+                "level": "INFO",
+                "file": "src/daemon/supervisor.rs",
+                "line": 108,
+                "message": "超时回收测试",
+                "trace": null,
+                "step": null,
+                "metrics": { "elapsed_ms": 135 }
+            }"#,
+        )
+        .unwrap();
+        let line = Line::new(row_without_step);
+        assert!(
+            line.title.contains("  135 ms"),
+            "标题应包含 metrics.elapsed_ms: {}",
+            line.title
+        );
+        assert_eq!(line.duration, Some(135));
+
+        let row_with_step_elapsed: LogRecord = serde_json::from_str(
+            r#"{
+                "time_ms": 1700000000000,
+                "role": "App",
+                "level": "INFO",
+                "file": "src/daemon/supervisor.rs",
+                "line": 108,
+                "message": "阶段耗时测试",
+                "trace": null,
+                "step": { "stage": "Wlan", "elapsed_ms": 42, "reason": null },
+                "metrics": { "elapsed_ms": 135 }
+            }"#,
+        )
+        .unwrap();
+        let line_with_step = Line::new(row_with_step_elapsed);
+        assert!(
+            line_with_step.title.contains("  42 ms"),
+            "标题应包含 step.elapsed_ms: {}",
+            line_with_step.title
+        );
+        assert!(
+            !line_with_step.title.contains("135 ms"),
+            "存在 step.elapsed_ms 时标题不应重复拼接 metrics.elapsed_ms: {}",
+            line_with_step.title
+        );
+        assert_eq!(line_with_step.duration, Some(42));
     }
 }

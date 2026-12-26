@@ -7,7 +7,10 @@ use gpui::{
     div, prelude::*, px, svg, Context, Div, IntoElement, ParentElement, Styled, Svg, Window,
 };
 
-use super::{layout::card, AppSnapshot, ControlCenterModal, Domain};
+use super::{
+    layout::{card, card_action_button},
+    AppSnapshot, ControlCenterModal, Domain,
+};
 use crate::gpui_app::assets::avatar_image_sized;
 use crate::gpui_app::components::{ui_button, ui_section_label, ButtonSize, ButtonVariant};
 use crate::gpui_app::store::Confirmable;
@@ -112,31 +115,15 @@ impl ControlCenterModal {
 
     fn account_action(&self, palette: ThemePalette, cx: &Context<Self>) -> impl IntoElement {
         let logout_confirming = self.confirm.as_deref() == Some("ctrl_logout");
-        let button = if self.snapshot(cx).logged_in {
-            ui_button(
+        if self.snapshot(cx).logged_in {
+            card_action_button(
                 "ctrl-logout-btn",
-                if logout_confirming {
-                    "确认退出"
-                } else {
-                    "退出登录"
-                },
-                if logout_confirming {
-                    ButtonVariant::DangerTint
-                } else {
-                    ButtonVariant::Ghost
-                },
-                ButtonSize::Xl,
+                "退出登录",
+                "确认退出",
+                logout_confirming,
                 palette,
             )
-            .when(!logout_confirming, |button| {
-                button
-                    .bg(if palette.is_dark {
-                        palette.card_bg
-                    } else {
-                        palette.elevated_bg
-                    })
-                    .text_color(palette.text_primary)
-            })
+            .debug_selector(|| "settings-account-action".into())
             .on_click(cx.listener(|this, _, _, cx| {
                 if this.busy_message(cx).is_some() {
                     return;
@@ -169,17 +156,16 @@ impl ControlCenterModal {
                 ButtonSize::Xl,
                 palette,
             )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.open_login_view(cx);
-            }))
-        };
-        button
             .debug_selector(|| "settings-account-action".into())
             .w_full()
             .h(px(48.))
             .text_size(px(FONT_BODY_LG))
             .font_weight(gpui::FontWeight::MEDIUM)
             .rounded(px(RADIUS_CARD))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_login_view(cx);
+            }))
+        }
     }
 
     fn device_info(

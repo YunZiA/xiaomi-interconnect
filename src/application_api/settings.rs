@@ -141,7 +141,10 @@ impl SettingsApi<'_> {
             };
         }
         self.0.run(move |rt| {
-            rt.set_device_mode(mode).map_err(|_| {
+            rt.set_device_mode(mode).map_err(|err| {
+                if let Some(command) = err.downcast_ref::<crate::runtime::CommandError>() {
+                    return AppError::from_code_with_message(command.code, command.message.clone());
+                }
                 let state = rt.device_profile_state();
                 if state.macbook_credentials == super::MacBookCredentials::SignedOut {
                     AppError::NotLoggedIn

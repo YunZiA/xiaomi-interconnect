@@ -23,6 +23,8 @@ pub(crate) enum PageEvent {
     OpenLogin,
     CloseLogin,
     CloseControl,
+    OpenUpdate,
+    CloseUpdate,
 }
 
 pub(crate) trait WorkspacePage: Render + Confirmable {

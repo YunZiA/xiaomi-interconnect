@@ -50,7 +50,7 @@ domains! {
     transfer => TransferApi, mirror => MirrorApi, remote_file => RemoteFileApi,
     notification => NotificationApi, ring => RingApi, hotspot => HotspotApi,
     cloud => CloudApi, settings => SettingsApi,
-    diagnostics => DiagnosticsApi, system => SystemApi,
+    diagnostics => DiagnosticsApi, system => SystemApi, updater => UpdaterApi,
 }
 
 impl AppClient {

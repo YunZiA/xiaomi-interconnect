@@ -133,6 +133,40 @@ impl Visit for Metrics {
             _ => self.record_debug(field, &value),
         }
     }
+    fn record_u128(&mut self, field: &Field, value: u128) {
+        match field.name() {
+            "status" | "wire_status" | "result" | "result_code" | "configuration" => {
+                self.status = i64::try_from(value).ok();
+            }
+            "count" | "attempt" | "attempts" | "retries" => {
+                self.count = Some(u64::try_from(value).unwrap_or(u64::MAX));
+            }
+            "bytes" | "size_bytes" => {
+                self.bytes = Some(u64::try_from(value).unwrap_or(u64::MAX));
+            }
+            "elapsed_ms" | "duration_ms" => {
+                self.elapsed_ms = Some(u64::try_from(value).unwrap_or(u64::MAX));
+            }
+            _ => self.record_debug(field, &value),
+        }
+    }
+    fn record_i128(&mut self, field: &Field, value: i128) {
+        match field.name() {
+            "status" | "wire_status" | "result" | "result_code" | "configuration" => {
+                self.status = i64::try_from(value).ok();
+            }
+            "count" | "attempt" | "attempts" | "retries" => {
+                self.count = u64::try_from(value).ok();
+            }
+            "bytes" | "size_bytes" => {
+                self.bytes = u64::try_from(value).ok();
+            }
+            "elapsed_ms" | "duration_ms" => {
+                self.elapsed_ms = u64::try_from(value).ok();
+            }
+            _ => self.record_debug(field, &value),
+        }
+    }
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         if matches!(
             field.name(),
@@ -288,11 +322,13 @@ impl Record {
                 Ring => return "响铃",
                 Hotspot => return "热点",
                 Cloud => return "云服务",
+                Updater => return "更新",
                 Settings | System => return "系统",
                 ReadDomain => {}
             }
         }
         for (part, label) in [
+            ("updater", "更新"),
             ("mishare", "互传"),
             ("file_transfer", "互传"),
             ("clipboard", "剪贴板"),

@@ -1,3 +1,8 @@
 [build]
 # 桌面应用和互联 SDK 复用仓库根目录的编译缓存，各自使用独立的锁文件。
 target-dir = "target"
+
+[env]
+# 为 Windows 目标（尤其是 Linux/macOS 上的 cargo-xwin --release 交叉编译）提供
+# gpui_renderer_d3d11 预编译着色器目录，避免非 Windows 宿主机缺少 fxc.exe 构建失败。
+GPUI_SHADERS_DIR = { value = "assets/windows/gpui_d3d11_shaders", relative = true }

@@ -109,7 +109,7 @@ states! {
         phase: String, connected_device_count: usize, device_id: String,
         app_version: String, build_id: String, service_start_count: u64, pending_event_count: u64,
         diagnostic: Option<String>, last_error: Option<String>, devices: SharedList<DeviceInfo>,
-        ble: BleView, p2p: P2pView,
+        ble: BleView, p2p: P2pView, firewall: FirewallView,
     }
     Clipboard(ClipboardState) {
         history: SharedList<ClipboardItemView>, history_more: bool,
@@ -141,6 +141,7 @@ states! {
         mirror_device_audio: HashMap<String, bool>, recent_apps: Vec<RecentAppView>,
     }
     Hotspot(HotspotState) { hotspot_devices: Vec<HotspotDeviceView>, }
+    Updater(UpdaterState) { updater: crate::host::updater::UpdaterView, }
 }
 
 impl Default for AppSnapshot {
@@ -200,6 +201,8 @@ impl Default for AppSnapshot {
             recent_apps: Vec::new(),
             ble: BleView::default(),
             p2p: P2pView::default(),
+            firewall: FirewallView::default(),
+            updater: crate::host::updater::UpdaterView::default(),
         }
     }
 }

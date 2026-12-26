@@ -38,6 +38,8 @@ enum ProcessRole {
     MishareConfirm,
     /// 独立投屏渲染窗口子进程（`--mirror-window`）。
     MirrorWindow,
+    /// 一次性配置当前可执行文件的 Windows 防火墙入站规则后立即退出（`--configure-firewall`）。
+    ConfigureFirewall,
 }
 
 impl ProcessRole {
@@ -58,17 +60,19 @@ struct ParsedArgs {
     custom_data_dir: Option<PathBuf>,
     mirror_endpoint: Option<String>,
     dev_attach: bool,
+    after_update: bool,
 }
 
-/// 解析进程启动参数，提取可选 `--data-dir <path>`、`--endpoint <value>`、`--dev-attach` 与进程角色。
+/// 解析进程启动参数，提取可选 `--data-dir <path>`、`--endpoint <value>`、`--dev-attach`、`--after-update` 与进程角色。
 ///
 /// 一旦识别到 `--mishare-confirm`，后续互传选项值或位置参数（如文件名、发送方名称）即使与
-/// 角色标志重名（如 `--ui`、`--hidden`、`--dev-attach`），也不会覆盖已锁定的 `MishareConfirm` 角色或误开调试挂载。
+/// 角色标志重名（如 `--ui`、`--hidden`、`--dev-attach`、`--after-update`），也不会覆盖已锁定的 `MishareConfirm` 角色或误开调试挂载。
 fn parse_launch_args(args: &[String]) -> ParsedArgs {
     let mut role = ProcessRole::LaunchOrActivate;
     let mut custom_data_dir = None;
     let mut mirror_endpoint = None;
     let mut dev_attach = false;
+    let mut after_update = false;
 
     let mut idx = 1usize;
     while idx < args.len() {
@@ -104,14 +108,19 @@ fn parse_launch_args(args: &[String]) -> ParsedArgs {
             "--mishare-confirm" => {
                 role = ProcessRole::MishareConfirm;
                 dev_attach = false;
+                after_update = false;
             }
             "--ui" if role != ProcessRole::MishareConfirm => role = ProcessRole::Ui,
             "--dev-attach" if role != ProcessRole::MishareConfirm => dev_attach = true,
+            "--after-update" if role != ProcessRole::MishareConfirm => after_update = true,
             "--daemon" | "--hidden" if role != ProcessRole::MishareConfirm => {
                 role = ProcessRole::DaemonOnly;
             }
             "--mirror-window" if role != ProcessRole::MishareConfirm => {
                 role = ProcessRole::MirrorWindow;
+            }
+            "--configure-firewall" if role != ProcessRole::MishareConfirm => {
+                role = ProcessRole::ConfigureFirewall;
             }
             _ => {}
         }
@@ -123,6 +132,7 @@ fn parse_launch_args(args: &[String]) -> ParsedArgs {
         custom_data_dir,
         mirror_endpoint,
         dev_attach,
+        after_update,
     }
 }
 
@@ -136,7 +146,9 @@ fn main() {
 
     match parsed.role {
         ProcessRole::Ui => gpui_app::run_ui_process(data_dir, parsed.dev_attach),
-        ProcessRole::DaemonOnly => daemon::run_daemon_only(data_dir, parsed.custom_data_dir),
+        ProcessRole::DaemonOnly => {
+            daemon::run_daemon_only(data_dir, parsed.custom_data_dir, parsed.after_update)
+        }
         ProcessRole::MishareConfirm => gpui_app::run_mishare_confirm_from_args(&args, data_dir),
         ProcessRole::MirrorWindow => {
             if let Some(endpoint) = parsed.mirror_endpoint.as_deref() {
@@ -145,8 +157,14 @@ fn main() {
                 eprintln!("--mirror-window 缺少必需参数 --endpoint <path_or_pipe>");
             }
         }
+        ProcessRole::ConfigureFirewall => {
+            if let Err(err) = platform::firewall::configure_current_exe_firewall() {
+                eprintln!("配置 Windows 防火墙规则失败：{err}");
+                std::process::exit(1);
+            }
+        }
         ProcessRole::LaunchOrActivate => {
-            daemon::launch_or_activate(data_dir, parsed.custom_data_dir);
+            daemon::launch_or_activate(data_dir, parsed.custom_data_dir, parsed.after_update);
         }
     }
 }
@@ -169,6 +187,7 @@ mod tests {
                 custom_data_dir: None,
                 mirror_endpoint: None,
                 dev_attach: false,
+                after_update: false,
             }
         );
         assert_eq!(
@@ -178,6 +197,7 @@ mod tests {
                 custom_data_dir: None,
                 mirror_endpoint: None,
                 dev_attach: false,
+                after_update: false,
             }
         );
         assert_eq!(
@@ -187,6 +207,7 @@ mod tests {
                 custom_data_dir: None,
                 mirror_endpoint: None,
                 dev_attach: false,
+                after_update: false,
             }
         );
         assert_eq!(
@@ -201,6 +222,7 @@ mod tests {
                 custom_data_dir: Some(PathBuf::from("/tmp/xi-test")),
                 mirror_endpoint: None,
                 dev_attach: false,
+                after_update: false,
             }
         );
         assert_eq!(
@@ -219,6 +241,7 @@ mod tests {
                 custom_data_dir: Some(PathBuf::from("/tmp/xi-confirm")),
                 mirror_endpoint: None,
                 dev_attach: false,
+                after_update: false,
             }
         );
         assert_eq!(
@@ -235,6 +258,17 @@ mod tests {
                 custom_data_dir: Some(PathBuf::from("/tmp/xi-mirror")),
                 mirror_endpoint: Some("/tmp/m-12345678.sock".to_string()),
                 dev_attach: false,
+                after_update: false,
+            }
+        );
+        assert_eq!(
+            parse_launch_args(&argv(&["xiaomi_interconnect", "--configure-firewall"])),
+            ParsedArgs {
+                role: ProcessRole::ConfigureFirewall,
+                custom_data_dir: None,
+                mirror_endpoint: None,
+                dev_attach: false,
+                after_update: false,
             }
         );
     }
@@ -248,6 +282,7 @@ mod tests {
                 custom_data_dir: None,
                 mirror_endpoint: None,
                 dev_attach: true,
+                after_update: false,
             }
         );
         assert_eq!(
@@ -257,6 +292,17 @@ mod tests {
                 custom_data_dir: None,
                 mirror_endpoint: None,
                 dev_attach: true,
+                after_update: false,
+            }
+        );
+        assert_eq!(
+            parse_launch_args(&argv(&["xiaomi_interconnect", "--after-update"])),
+            ParsedArgs {
+                role: ProcessRole::LaunchOrActivate,
+                custom_data_dir: None,
+                mirror_endpoint: None,
+                dev_attach: false,
+                after_update: true,
             }
         );
     }
@@ -285,6 +331,7 @@ mod tests {
                 custom_data_dir: Some(PathBuf::from("/tmp/xi-confirm-flags")),
                 mirror_endpoint: None,
                 dev_attach: false,
+                after_update: false,
             }
         );
 
@@ -305,6 +352,7 @@ mod tests {
                 custom_data_dir: Some(PathBuf::from("/tmp/xi-confirm-dev-flag")),
                 mirror_endpoint: None,
                 dev_attach: false,
+                after_update: false,
             }
         );
 
@@ -327,6 +375,7 @@ mod tests {
                 custom_data_dir: Some(PathBuf::from("/tmp/xi-confirm-pos")),
                 mirror_endpoint: None,
                 dev_attach: false,
+                after_update: false,
             }
         );
     }
@@ -338,5 +387,6 @@ mod tests {
         assert!(ProcessRole::Ui.shows_macos_dock_icon());
         assert!(!ProcessRole::MishareConfirm.shows_macos_dock_icon());
         assert!(!ProcessRole::MirrorWindow.shows_macos_dock_icon());
+        assert!(!ProcessRole::ConfigureFirewall.shows_macos_dock_icon());
     }
 }

@@ -75,8 +75,8 @@ rust-embed = { version = "8.13", features = ["debug-embed"] }
 # GPUI 界面栈。`gpui_platform` 只声明一次：它的特性只是向目标平台专属的子 crate 转发
 # （x11/wayland → gpui_linux，font-kit/runtime_shaders → gpui_macos/ios），
 # 未参与当前目标平台的转发是空操作，所以两个平台可以共用同一份声明。
-gpui = { package = "gpui-pre", version = "=0.3.14" }  # GPUI 桌面 UI 框架
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["font-kit", "runtime_shaders", "x11", "wayland"] }  # 平台后端与字体/着色器特性
+gpui = "=0.3.0"  # GPUI 桌面 UI 框架
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders", "x11", "wayland"] }  # 平台后端与字体/着色器特性
 raw-window-handle = "0.6"  # 独立投屏窗口原生句柄桥接
 bytemuck = { version = "1", features = ["derive"] }  # wgpu uniform / vertex 零拷贝转换
 pollster = "0.4"  # wgpu 异步初始化同步等待
@@ -145,15 +145,18 @@ windows = { version = "0.62", features = [
     "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_UI_Shell",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
 ] }
 
 [dev-dependencies]
 interconnect-core = { path = "interconnect-sdk/crates/interconnect-core", version = "=0.1.0", features = ["test-support"] }
-gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }
+gpui = { version = "=0.3.0", features = ["test-support"] }
 
-# gpui-pre-windows 交叉编译补丁：让 gpui-pre-windows 的 build.rs 在非 Windows
-# 宿主机（如 Linux + cargo-xwin）上 include 预生成的着色器常量文件
-# （src/shaders_bytes.generated.rs，由 scripts/gen_gpui_shaders.sh 通过
-# Wine 包装的 fxc.exe 生成），原生 Windows 构建行为不变。
-[patch.crates-io]
-gpui-pre-windows = { path = "gpui_windows_patch" }
+[profile.release]
+# 跨 crate 薄 LTO 与单代码生成单元可消除死代码并减小产物体积；
+# 保留符号名（仅剥离 debuginfo）以确保 panic.log 崩溃栈可被静态白名单解析。
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

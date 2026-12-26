@@ -24,6 +24,7 @@ use super::views::{
     notifications_view::NotificationsView,
     page::{PageEvent, WorkspacePage},
     remote_files::RemoteFilesView,
+    update_modal::UpdateModal,
 };
 pub(crate) use route::{ControlTab, SidebarNavItem};
 use route::{EscapeLayer, InlineSubpage, WorkspaceRoute};
@@ -72,6 +73,8 @@ pub(crate) struct InterconnectWorkspace {
     cloud_find: Entity<CloudFindView>,
     login: Entity<LoginView>,
     control: Entity<ControlCenterModal>,
+    update_modal: Entity<UpdateModal>,
+    focus_before_update: Option<FocusHandle>,
 }
 
 impl std::ops::Deref for InterconnectWorkspace {
@@ -121,8 +124,18 @@ impl InterconnectWorkspace {
         let cloud_find = Self::new_page(cx, |cx| CloudFindView::new(services.clone(), cx));
         let login = Self::new_page(cx, |cx| LoginView::new(services.clone(), cx));
         let control = Self::new_page(cx, |cx| ControlCenterModal::new(services.clone(), cx));
+        let update_modal = Self::new_page(cx, |cx| UpdateModal::new(services.clone(), cx));
         cx.subscribe(&services.runtime, |this, runtime, domain, cx| {
-            if !matches!(domain, Domain::Account | Domain::Device | Domain::Settings | Domain::Notification) { return; }
+            if !matches!(
+                domain,
+                Domain::Account
+                    | Domain::Device
+                    | Domain::Settings
+                    | Domain::Notification
+                    | Domain::Updater
+            ) {
+                return;
+            }
             let generation = runtime.read(cx).account_generation();
             if generation != this.account_generation {
                 this.account_generation = generation;
@@ -132,6 +145,17 @@ impl InterconnectWorkspace {
             }
             if this.route.device_info_open && !this.has_detail_device(cx) {
                 this.route.device_info_open = false;
+            }
+            if *domain == Domain::Updater && this.route.update_open {
+                let snapshot = this.snapshot(cx);
+                if snapshot.updater.phase.target().is_none() {
+                    this.close_update_modal(cx);
+                    if let crate::application_api::UpdaterPhase::Error { message, .. } =
+                        &snapshot.updater.phase
+                    {
+                        this.show_toast(format!("更新失败：{message}"), cx);
+                    }
+                }
             }
             cx.notify();
         })
@@ -166,6 +190,8 @@ impl InterconnectWorkspace {
             cloud_find,
             login,
             control,
+            update_modal,
+            focus_before_update: None,
         }
     }
 
@@ -231,6 +257,13 @@ impl InterconnectWorkspace {
                 });
             }
             PageEvent::CloseControl => self.close_control_modal(cx),
+            PageEvent::OpenUpdate => {
+                if self.snapshot(cx).updater.phase.target().is_some() {
+                    self.route.update_open = true;
+                    cx.notify();
+                }
+            }
+            PageEvent::CloseUpdate => self.close_update_modal(cx),
         }
     }
 
@@ -253,6 +286,8 @@ impl InterconnectWorkspace {
     }
 
     fn reset_account_route(&mut self, cx: &mut Context<Self>) {
+        self.close_update_modal(cx);
+        self.focus_before_update = None;
         page_update!(self, self.route.nav, cx, on_deactivate);
         self.close_inline_detail(cx);
         self.close_control_modal(cx);
@@ -384,6 +419,12 @@ impl InterconnectWorkspace {
     pub(crate) fn close_control_modal(&mut self, cx: &mut Context<Self>) {
         self.control.update(cx, |modal, cx| modal.on_deactivate(cx));
         self.route.control_open = false;
+        cx.notify();
+    }
+
+    fn close_update_modal(&mut self, cx: &mut Context<Self>) {
+        self.update_modal.update(cx, |modal, cx| modal.on_deactivate(cx));
+        self.route.update_open = false;
         cx.notify();
     }
 

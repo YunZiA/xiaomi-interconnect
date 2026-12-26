@@ -211,6 +211,16 @@ impl ServerState {
             mishare_save_dir,
         }
     }
+    fn has_interactive_client(&self) -> bool {
+        let guard = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.values().any(|conn| {
+            matches!(conn.role, ClientRole::Ui | ClientRole::ConfirmWindow) && !conn.tx.is_closed()
+        })
+    }
+
     fn enqueue_or_broadcast_open_mishare_send(&self, paths: Vec<PathBuf>) {
         // 固定加锁顺序：先 `connections` 后 `pending_mishare_send`，避免与新 UI 连接竞争导致丢失投递。
         let guard = self
@@ -583,6 +593,29 @@ async fn handle_connection(
         task.abort();
     }
     let _ = writer_task.await;
+
+    // 最后一个交互窗口（主界面或确认弹窗）关闭后立即收紧后台缓存并归还空闲堆页，
+    // 并在共享运行时突发阻塞线程空闲回收（3 秒）后再做一次一次性尾部归还。
+    if matches!(hello, ClientRole::Ui | ClientRole::ConfirmWindow)
+        && !state.has_interactive_client()
+    {
+        state.runtime.trim_idle_memory();
+        crate::host::memory::release_free_memory_to_os();
+
+        let settle_state = Arc::clone(&state);
+        let mut settle_shutdown = server_shutdown_rx.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = settle_shutdown.changed() => {}
+                _ = tokio::time::sleep(Duration::from_secs(4)) => {
+                    if !*settle_shutdown.borrow() && !settle_state.has_interactive_client() {
+                        crate::host::memory::release_free_memory_to_os();
+                    }
+                }
+            }
+        });
+    }
 }
 
 async fn run_domain_pusher(
@@ -600,6 +633,7 @@ async fn run_domain_pusher(
     let mut sub_ring = state.client.subscribe(Domain::Ring);
     let mut sub_hotspot = state.client.subscribe(Domain::Hotspot);
     let mut sub_settings = state.client.subscribe(Domain::Settings);
+    let mut sub_updater = state.client.subscribe(Domain::Updater);
 
     loop {
         let changed = tokio::select! {
@@ -649,6 +683,10 @@ async fn run_domain_pusher(
             res = sub_settings.changed() => res.ok().map(|_| {
                 let _ = sub_settings.take_tasks();
                 (Domain::Settings, None)
+            }),
+            res = sub_updater.changed() => res.ok().map(|_| {
+                let _ = sub_updater.take_tasks();
+                (Domain::Updater, None)
             }),
         };
 
@@ -1299,6 +1337,50 @@ async fn dispatch_request(
             Ok(RpcResponse::Unit)
         }
 
+        // 自动更新领域
+        RpcRequest::UpdaterSnapshot => {
+            let snapshot = run_blocking_rpc(move || Ok(client.updater().snapshot())).await?;
+            Ok(RpcResponse::UpdaterState(snapshot))
+        }
+        RpcRequest::UpdaterSetChannel { channel } => {
+            client.updater().set_channel(channel).await?;
+            Ok(RpcResponse::Unit)
+        }
+        RpcRequest::UpdaterSetAutoCheck { enabled } => {
+            client.updater().set_auto_check(enabled).await?;
+            Ok(RpcResponse::Unit)
+        }
+        RpcRequest::UpdaterSetAutoDownload { enabled } => {
+            client.updater().set_auto_download(enabled).await?;
+            Ok(RpcResponse::Unit)
+        }
+        RpcRequest::UpdaterIgnoreBuild { build_id } => {
+            client.updater().ignore_build(build_id).await?;
+            Ok(RpcResponse::Unit)
+        }
+        RpcRequest::UpdaterCheckNow => {
+            client.updater().check_now().await?;
+            Ok(RpcResponse::Unit)
+        }
+        RpcRequest::UpdaterStartDownload => {
+            client.updater().start_download().await?;
+            Ok(RpcResponse::Unit)
+        }
+        RpcRequest::UpdaterCancelDownload => {
+            client.updater().cancel_download().await?;
+            Ok(RpcResponse::Unit)
+        }
+        RpcRequest::UpdaterApplyReady { reopen_ui } => {
+            let outcome = client.updater().apply_ready(reopen_ui).await?;
+            if outcome.restarting {
+                (state.on_shutdown)();
+            }
+            Ok(RpcResponse::UpdaterApplied {
+                restarting: outcome.restarting,
+                opened_path: outcome.opened_path,
+            })
+        }
+
         // 系统控制
         RpcRequest::ActivateUi => {
             (state.on_activate_ui)();
@@ -1313,6 +1395,11 @@ async fn dispatch_request(
         }
         RpcRequest::SystemShutdown => {
             (state.on_shutdown)();
+            Ok(RpcResponse::Unit)
+        }
+        RpcRequest::SystemRefreshFirewallCache => {
+            crate::platform::firewall::invalidate_firewall_cache();
+            state.runtime.changes.notify(Domain::Device);
             Ok(RpcResponse::Unit)
         }
     }

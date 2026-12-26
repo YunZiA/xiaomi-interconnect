@@ -11,7 +11,7 @@ fn capture(work: impl FnOnce()) -> Vec<Record> {
         health: Arc::default(),
     };
     tracing::subscriber::with_default(Registry::default().with(layer), work);
-    rx.try_iter().flatten().collect()
+    rx.try_iter().flatten().map(|record| *record).collect()
 }
 
 pub(crate) fn write_example(dir: &Path) {
@@ -82,6 +82,56 @@ fn metrics_capture_numeric_protocol_status_and_stay_backward_compatible() {
     let checked = Record::checked(&serde_json::to_vec(&legacy).unwrap()).unwrap();
     assert_eq!(checked.metrics.status, None);
     assert_eq!(checked.metrics.code, Some(Reason::Authentication));
+}
+
+#[test]
+fn metrics_capture_u128_and_i128_elapsed_ms() {
+    let rows = capture(|| {
+        tracing::info!(elapsed_ms = 135u128, "耗时指标 u128 测试");
+        tracing::info!(elapsed_ms = -5i128, "负数耗时忽略测试");
+    });
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].metrics.elapsed_ms, Some(135));
+    assert_eq!(rows[1].metrics.elapsed_ms, None);
+}
+
+#[test]
+fn session_end_metrics_preserve_code_signed_status_and_elapsed_while_stripping_error() {
+    let secret = "fixture-private-device-token";
+    let rows = capture(|| {
+        tracing::warn!(
+            code = "invalid_argument",
+            status = -107i64,
+            elapsed_ms = 245u64,
+            error = %secret,
+            "WLAN 入站会话结束"
+        );
+        tracing::warn!(
+            code = "authentication_failed",
+            status = 16037i64,
+            elapsed_ms = 89u64,
+            error = %secret,
+            "WLAN 主动会话结束"
+        );
+        tracing::info!(
+            code = "timeout",
+            status = -109i64,
+            elapsed_ms = 20001u64,
+            error = %secret,
+            "BLE 主动会话结束"
+        );
+    });
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].metrics.code, Some(Reason::InvalidInput));
+    assert_eq!(rows[0].metrics.status, Some(-107));
+    assert_eq!(rows[0].metrics.elapsed_ms, Some(245));
+    assert_eq!(rows[1].metrics.code, Some(Reason::Authentication));
+    assert_eq!(rows[1].metrics.status, Some(16037));
+    assert_eq!(rows[1].metrics.elapsed_ms, Some(89));
+    assert_eq!(rows[2].metrics.code, Some(Reason::Timeout));
+    assert_eq!(rows[2].metrics.status, Some(-109));
+    assert_eq!(rows[2].metrics.elapsed_ms, Some(20001));
+    assert!(!serde_json::to_string(&rows).unwrap().contains(secret));
 }
 
 #[test]

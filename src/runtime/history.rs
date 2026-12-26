@@ -215,6 +215,26 @@ impl HistoryState {
         self.pending_events.lock().unwrap().drain(..).map(|event| event.record).collect()
     }
 
+    /// 守护进程进入无界面空闲态时收紧 SQLite 页缓存与待推送事件队列容量。
+    ///
+    /// 保留最近 8 条事件以维持 2 秒内的防重窗口；更早游标仍会通过 `oldest.sequence` 准确报告 `gap`。
+    pub(super) fn trim_idle_memory(&self) {
+        const IDLE_PENDING_EVENT_RETENTION: usize = 8;
+
+        self.db.shrink_memory();
+        if self.history_persistence_enabled() {
+            if let Ok(mut history) = self.runtime_history.lock() {
+                history.shrink_to_fit();
+            }
+        }
+        if let Ok(mut events) = self.pending_events.lock() {
+            while events.len() > IDLE_PENDING_EVENT_RETENTION {
+                events.pop_front();
+            }
+            events.shrink_to_fit();
+        }
+    }
+
     pub(super) fn matching_recent_event(&self, record: &ClipboardRecord) -> Option<ClipboardRecord> {
         let events = self.pending_events.lock().ok()?;
         let last = &events.back()?.record;
@@ -536,5 +556,54 @@ mod tests {
         drop(history);
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trim_idle_memory_retains_recent_dedup_and_reports_gap() {
+        let root = std::env::temp_dir().join(format!("history-trim-{}", uuid::Uuid::new_v4()));
+        let mut config = crate::host::config::AppConfig::load_readonly(&root);
+        config.persist_clipboard_history = true;
+        let db = Arc::new(Database::open(&config.db_path()).unwrap());
+        let settings = Arc::new(Configuration::new(config));
+        let history = HistoryState::new(db.clone(), root.clone(), 64, settings);
+        let now = chrono::Utc::now().timestamp_millis();
+        for i in 0..32i64 {
+            let record = ClipboardRecord {
+                id: 0,
+                content: format!("item-{i}"),
+                mime_type: "text/plain".into(),
+                is_across_devices: false,
+                source_device_id: None,
+                source_device_name: None,
+                source_device_type: None,
+                created_at_ms: now + i,
+                is_favorite: false,
+            };
+            history.enqueue_record_with_storage(record).unwrap();
+        }
+
+        history.trim_idle_memory();
+
+        assert_eq!(history.event_count(), 8);
+        assert!(history.pending_events.lock().unwrap().capacity() <= 16);
+        let latest_probe = ClipboardRecord {
+            id: 0,
+            content: "item-31".into(),
+            mime_type: "text/plain".into(),
+            is_across_devices: false,
+            source_device_id: None,
+            source_device_name: None,
+            source_device_type: None,
+            created_at_ms: now + 32,
+            is_favorite: false,
+        };
+        assert!(history.matching_recent_event(&latest_probe).is_some());
+        let (events, _cursor, gap) = history.events_after(0, 10);
+        assert!(gap);
+        assert_eq!(events.len(), 8);
+
+        drop(history);
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

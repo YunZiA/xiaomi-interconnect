@@ -17,10 +17,11 @@ pub(crate) enum Domain {
     Ring,
     Hotspot,
     Settings,
+    Updater,
 }
 
 impl Domain {
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Account,
         Self::Device,
         Self::Clipboard,
@@ -31,6 +32,7 @@ impl Domain {
         Self::Ring,
         Self::Hotspot,
         Self::Settings,
+        Self::Updater,
     ];
 }
 

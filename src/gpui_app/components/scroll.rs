@@ -257,7 +257,7 @@ impl MeasuredList {
         let state = self.state.clone();
         let previous_width = state.viewport_bounds().size.width;
         let estimate = self.estimate;
-        // gpui-pre 0.3.14 的 List::prepaint 在首帧和宽度变化时清空行高提示。
+        // gpui 0.3.0 的 List::prepaint 在首帧和宽度变化时清空行高提示。
         // 在滚动条读取总高度前补回屏外行的估值，保留刚测出的可见行高度。
         let restore_estimates = gpui::canvas(
             move |_, _, _| {

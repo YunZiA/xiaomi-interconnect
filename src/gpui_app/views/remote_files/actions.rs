@@ -100,10 +100,15 @@ impl RemoteFilesView {
             let dev_clone = device_id.clone();
             let path_clone = path.clone();
             let client_clone = client.clone();
-            let (states_res, entries_res) = cx
+            let (states_res, refreshed_states, entries_res) = cx
                 .background_executor()
                 .spawn(async move {
                     let states = client_clone.remote_file().connect(&dev_clone).await;
+                    let refreshed = if states.is_err() {
+                        client_clone.remote_file().status().await.ok()
+                    } else {
+                        None
+                    };
                     let entries = if let Some(c) = cat {
                         client_clone
                             .remote_file()
@@ -115,7 +120,7 @@ impl RemoteFilesView {
                             .list(&dev_clone, &path_clone)
                             .await
                     };
-                    (states, entries)
+                    (states, refreshed, entries)
                 })
                 .await;
             let mut need_follow_up = false;
@@ -125,7 +130,11 @@ impl RemoteFilesView {
                 }
                 let toast_msg = match states_res {
                     Err(error) => {
+                        if let Some(states) = refreshed_states {
+                            this.remote_file_states = states;
+                        }
                         this.report_error("连接远程文件", error, cx);
+                        cx.notify();
                         return;
                     }
                     Ok((msg, states)) => {

@@ -339,11 +339,27 @@ impl InterconnectWorkspace {
                     .child(display_name),
             )
             .child(
-                svg()
-                    .path("icons/settings.svg")
-                    .size(px(17.0))
+                div()
+                    .relative()
                     .flex_shrink_0()
-                    .text_color(palette.text_secondary),
+                    .child(
+                        svg()
+                            .path("icons/settings.svg")
+                            .size(px(17.0))
+                            .text_color(palette.text_secondary),
+                    )
+                    .when(snapshot.updater.has_unread_badge(), |icon| {
+                        icon.child(
+                            div()
+                                .debug_selector(|| "sidebar-update-badge".into())
+                                .absolute()
+                                .top(px(-2.0))
+                                .right(px(-2.0))
+                                .size(px(6.0))
+                                .rounded_full()
+                                .bg(palette.accent_solid),
+                        )
+                    }),
             )
     }
 

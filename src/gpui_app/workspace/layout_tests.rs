@@ -9,6 +9,7 @@ use crate::gpui_app::store::test_support::TestBackend;
 use gpui::{px, size, TestAppContext};
 
 mod records;
+mod updates;
 
 fn workspace(client: AppClient, cx: &mut Context<InterconnectWorkspace>) -> InterconnectWorkspace {
     let services = ViewServices::with_snapshot(

@@ -101,7 +101,7 @@ async fn device_profile_ipc_keeps_network_consent_scoped_and_never_enrols_on_swi
     let restored = settings.snapshot().device_profile;
     assert_eq!(restored.mode, initial.mode);
     assert_eq!(restored.preferences, protected);
-    assert!(restored.confirm_network_switch);
+    assert!(!restored.confirm_network_switch);
     assert!(!harness.dir.join("identities").exists());
 }
 

@@ -149,7 +149,7 @@ fn settings_keep_actions_visible_and_clear_confirmation_when_switching(cx: &mut 
                 ControlTab::Diagnostics,
                 "settings-copy-ble",
             ),
-            ("ctrl-nav-about", ControlTab::About, "settings-quit"),
+            ("ctrl-nav-about", ControlTab::About, "settings-check-update"),
         ] {
             click(nav, cx);
             assert_eq!(view.read_with(cx, |view, _| view.tab()), tab);
@@ -379,8 +379,14 @@ fn diagnostics_scroll_keeps_copy_all_and_resets_on_tab_change(cx: &mut TestAppCo
     cx.run_until_parked();
     click("ctrl-nav-diagnostics", cx);
     let all = cx.debug_bounds("settings-copy-all").unwrap();
+    let close = cx.debug_bounds("settings-close").unwrap();
+    let logs_entry = cx.debug_bounds("diag-logs").unwrap();
+    let export_entry = cx.debug_bounds("diag-export").unwrap();
     let ble = cx.debug_bounds("settings-copy-ble").unwrap();
     let panel = cx.debug_bounds("settings-panel").unwrap();
+    assert!(logs_entry.bottom() <= export_entry.top());
+    assert!(export_entry.bottom() < panel.bottom());
+    assert!(ble.bottom() < panel.bottom());
     cx.simulate_event(ScrollEvent {
         position: panel.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(-2000.))),
@@ -388,8 +394,147 @@ fn diagnostics_scroll_keeps_copy_all_and_resets_on_tab_change(cx: &mut TestAppCo
     });
     cx.run_until_parked();
     assert_eq!(cx.debug_bounds("settings-copy-all"), Some(all));
-    assert!(cx.debug_bounds("settings-copy-wifi").unwrap().top() < panel.bottom());
+    let wifi = cx.debug_bounds("settings-copy-wifi").unwrap();
+    let identity = cx.debug_bounds("settings-copy-identity").unwrap();
+    assert!(wifi.top() < panel.bottom() && wifi.right() <= close.right());
+    assert!(identity.top() < panel.bottom() && identity.right() <= close.right());
     click("ctrl-nav-interconnect", cx);
     click("ctrl-nav-diagnostics", cx);
     assert_eq!(cx.debug_bounds("settings-copy-ble"), Some(ble));
+}
+
+#[gpui::test]
+fn about_tab_renders_updater_controls_project_links_and_badge(cx: &mut TestAppContext) {
+    use crate::application_api::UpdaterPhase;
+
+    let backend = TestBackend::new();
+    let (view, cx) = cx.add_window_view(|_, cx| settings(backend.client.clone(), cx));
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
+    cx.run_until_parked();
+
+    click("ctrl-nav-about", cx);
+    let panel = cx.debug_bounds("settings-panel").unwrap();
+    let header = cx.debug_bounds("settings-title").unwrap();
+    let close = cx.debug_bounds("settings-close").unwrap();
+    let brand_card = cx.debug_bounds("about-brand-card").unwrap();
+    let brand_icon = cx.debug_bounds("about-brand-icon").unwrap();
+    let brand_title = cx.debug_bounds("about-brand-title").unwrap();
+    let brand_version = cx.debug_bounds("about-brand-version").unwrap();
+    let status_pill = cx.debug_bounds("about-service-status").unwrap();
+    let check_row = cx.debug_bounds("settings-check-update").unwrap();
+    let channel = cx.debug_bounds("settings-update-channel").unwrap();
+    assert!(brand_card.top() >= header.bottom());
+    assert!(brand_card.bottom() < check_row.top());
+    assert!(check_row.top() >= header.bottom());
+    assert!(check_row.bottom() <= channel.top());
+    assert!(channel.bottom() < panel.bottom());
+    assert_eq!(brand_icon.left(), header.left());
+    assert_eq!(brand_card.right(), close.right());
+    assert_eq!(brand_title.left(), brand_version.left());
+    assert!(brand_icon.right() < brand_title.left());
+    assert!((px(0.)..=px(4.)).contains(&(brand_version.top() - brand_title.bottom())));
+    assert!((brand_icon.center().y - brand_card.center().y).abs() <= px(1.));
+    assert!((status_pill.center().y - brand_card.center().y).abs() <= px(1.));
+    assert_eq!(status_pill.right(), brand_card.right() - px(16.));
+    assert!(brand_title.right() + px(48.) < status_pill.left());
+    assert!(cx.debug_bounds("about-update-badge").is_none());
+
+    // 切换服务运行态与流转总开关，状态胶囊始终锚定在品牌卡右内边距并垂直居中。
+    for (service_running, flow_enabled) in [(true, true), (true, false), (false, true)] {
+        view.update(cx, |view, cx| {
+            view.update_snapshot(Domain::Device, cx, |snapshot| {
+                snapshot.service_running = service_running;
+            });
+            view.update_snapshot(Domain::Settings, cx, |snapshot| {
+                snapshot.cross_device_flow_enabled = flow_enabled;
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let pill = cx.debug_bounds("about-service-status").unwrap();
+        assert_eq!(pill.right(), brand_card.right() - px(16.));
+        assert!((pill.center().y - brand_card.center().y).abs() <= px(1.));
+    }
+
+    // 被动更新状态直接收口到「检查更新」整行，不出现额外的发布页或主行动按钮。
+    for phase in [UpdaterPhase::UpToDate, UpdaterPhase::NoPublishedRelease] {
+        view.update(cx, |view, cx| {
+            view.update_snapshot(Domain::Updater, cx, |snapshot| {
+                snapshot.updater.phase = phase;
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("update-action").is_none());
+        assert!(cx.debug_bounds("settings-check-update").is_some());
+    }
+
+    // 向下滚动到底部验证项目信息卡片（版本复制、仓库、协议、作者、贡献者）与通栏退出按钮。
+    cx.simulate_event(ScrollEvent {
+        position: panel.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-1200.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let action_rows = [
+        "about-version-copy",
+        "about-changelog-link",
+        "about-repo-link",
+        "about-license-link",
+        "about-author-link",
+        "about-contributors-link",
+    ];
+    let first_row = cx.debug_bounds(action_rows[0]).unwrap();
+    for selector in action_rows {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("关于页缺少控件 {selector}"));
+        assert_eq!(bounds.left(), header.left(), "{selector} 左缘未与标题对齐");
+        assert_eq!(bounds.right(), first_row.right(), "{selector} 右缘未对齐");
+        assert!(bounds.right() <= close.right(), "{selector} 越出右边界");
+    }
+
+    // 底部「停止并退出」采用与「退出登录」一致的通栏卡片宽度并支持二次确认。
+    let quit_btn = cx.debug_bounds("settings-quit").unwrap();
+    assert_eq!(quit_btn.left(), header.left() - px(16.0));
+    assert_eq!(quit_btn.right(), close.right());
+
+    // 点击当前版本整行复制完整版本与构建号。
+    let expected_version = view.read_with(cx, |view, cx| {
+        let snapshot = view.snapshot(cx);
+        format!("v{} ({})", snapshot.app_version, snapshot.build_id)
+    });
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("原内容".into())));
+    click("about-version-copy", cx);
+    let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some(expected_version.as_str()));
+
+    // 点击一次「停止并退出」仅进入二次确认，切换分页后自动清空。
+    click("settings-quit", cx);
+    assert!(view.read_with(cx, |view, _| {
+        view.confirm.as_deref() == Some("ctrl_shutdown_daemon")
+    }));
+    click("ctrl-nav-account", cx);
+    assert!(view.read_with(cx, |view, _| view.confirm.as_deref().is_none()));
+    click("ctrl-nav-about", cx);
+
+    // 可用和就绪状态都只提供查看入口，日志和更新按钮由工作台弹窗承载。
+    let target = crate::gpui_app::views::update_modal::sample_target();
+    for phase in [
+        UpdaterPhase::Available(target.clone()),
+        UpdaterPhase::ReadyToInstall {
+            target,
+            staged_path: "example-update.zip".into(),
+            install_command_hint: None,
+        },
+    ] {
+        view.update(cx, |view, cx| {
+            view.update_snapshot(Domain::Updater, cx, |snapshot| snapshot.updater.phase = phase);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("about-update-badge").is_some());
+        assert_eq!(cx.debug_bounds("settings-check-update"), Some(check_row));
+        assert_eq!(cx.debug_bounds("settings-update-channel"), Some(channel));
+        assert!(cx.debug_bounds("update-dialog").is_none());
+    }
 }

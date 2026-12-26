@@ -29,15 +29,22 @@ async fn diagnostic_actions_are_scoped_to_the_panel(cx: &mut TestAppContext) {
     cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
     cx.run_until_parked();
     click("ctrl-nav-diagnostics", cx);
+    let title = cx.debug_bounds("settings-title").unwrap();
     let copy = cx.debug_bounds("settings-copy-all").unwrap();
+    let close = cx.debug_bounds("settings-close").unwrap();
     let open = cx.debug_bounds("diag-logs").unwrap();
-    assert!(
-        copy.right() <= open.left()
-            && open.right() <= cx.debug_bounds("diag-export").unwrap().left()
-    );
+    let export_entry = cx.debug_bounds("diag-export").unwrap();
+    assert!(title.right() <= copy.left() && copy.right() <= close.left());
+    assert!(open.top() >= copy.bottom() && open.bottom() <= export_entry.top());
     click("diag-logs", cx);
     cx.condition(&view, |v, _| !v.logs.loading).await;
     cx.run_until_parked();
+    let back = cx.debug_bounds("diag-logs").unwrap();
+    let logs_title = cx.debug_bounds("settings-title").unwrap();
+    let logs_export = cx.debug_bounds("diag-export").unwrap();
+    assert!(cx.debug_bounds("settings-copy-all").is_none());
+    assert!(back.right() <= logs_title.left());
+    assert!(logs_title.right() <= logs_export.left() && logs_export.right() <= close.left());
     click("logs-pause", cx);
     assert!(view.read_with(cx, |v, _| v.logs.paused && v.logs.subscription.is_none()));
     click("logs-business", cx);

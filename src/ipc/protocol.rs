@@ -13,7 +13,8 @@ use crate::application_api::{
     HistoryRead, HotspotState, LoginAction, LoginOutcome, MiShareTransferView, MirrorNavigation,
     MirrorSnapshot, NotificationState, QrImageFormat, QrWaitOutcome, RelayState,
     RemoteDeviceFileState, RemoteFileCategory, RemoteFileEntry, RingState, SessionId,
-    SettingsState, Update, DeviceMode, TransferPreferences, CloudPeerOptions,
+    SettingsState, Update, UpdateChannel, UpdaterState, DeviceMode, TransferPreferences,
+    CloudPeerOptions,
 };
 use crate::application_events::Domain;
 use crate::services::micloud::{CloudAlbumView, CloudNoteFolderView, CloudTransferTaskView};
@@ -402,12 +403,35 @@ pub(crate) enum RpcRequest {
         path: PathBuf,
     },
 
+    // 自动更新领域
+    UpdaterSnapshot,
+    UpdaterSetChannel {
+        channel: UpdateChannel,
+    },
+    UpdaterSetAutoCheck {
+        enabled: bool,
+    },
+    UpdaterSetAutoDownload {
+        enabled: bool,
+    },
+    UpdaterIgnoreBuild {
+        build_id: Option<String>,
+    },
+    UpdaterCheckNow,
+    UpdaterStartDownload,
+    UpdaterCancelDownload,
+    UpdaterApplyReady {
+        reopen_ui: bool,
+    },
+
     // 系统与生命周期控制
     ActivateUi,
     OpenMiShareSend {
         paths: Vec<PathBuf>,
     },
     SystemShutdown,
+    /// 失效守护进程侧防火墙只读探测缓存并推送设备/诊断域刷新。
+    SystemRefreshFirewallCache,
 }
 
 /// 与 [`RpcRequest`] 一一对应的强类型 RPC 应答载荷。
@@ -488,4 +512,9 @@ pub(crate) enum RpcResponse {
         media: Vec<CloudMediaView>,
     },
     SettingsState(SettingsState),
+    UpdaterState(UpdaterState),
+    UpdaterApplied {
+        restarting: bool,
+        opened_path: Option<PathBuf>,
+    },
 }

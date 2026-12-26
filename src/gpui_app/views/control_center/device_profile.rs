@@ -16,30 +16,34 @@ use gpui::{div, prelude::*, px, Context, Div};
 
 fn macbook_status(state: MacBookCredentials) -> &'static str {
     match state {
-        MacBookCredentials::SignedOut => "登录后可检查 MacBook 证书",
-        MacBookCredentials::Missing => "缺少 MacBook 独立证书或档案",
-        MacBookCredentials::Present => "切换时将校验 MacBook 证书",
-        MacBookCredentials::Invalid => "MacBook 身份校验失败",
-        MacBookCredentials::Ready => "MacBook 身份已就绪",
+        MacBookCredentials::SignedOut => "未登录",
+        MacBookCredentials::Missing => "未配置",
+        MacBookCredentials::Present => "待校验",
+        MacBookCredentials::Invalid => "校验失败",
+        MacBookCredentials::Ready => "已就绪",
     }
 }
 
 pub(super) fn diagnostic_rows(state: DeviceProfileState) -> [(&'static str, String); 3] {
+    let mode_label = match state.mode {
+        DeviceMode::XiaomiPc => "小米电脑",
+        DeviceMode::MacBook => "MacBook",
+        DeviceMode::XiaomiPad => "小米平板",
+    };
     let ready = if state.identity_ready { "已就绪" } else { "未就绪" };
     let network = if state.preferences.prevent_wifi_switch {
-        "禁止切换 Wi-Fi"
+        "禁止切网"
     } else if !state.preferences.allow_cross_network {
         "异网直连已关闭"
     } else if state.confirm_network_switch {
-        "每次切网前确认"
+        "切网前确认"
     } else {
-        "兼容模式自动协商"
+        "已允许直连切换网络"
     };
     [
-        ("当前身份", format!("类型 {} · 证书类型 {} · {ready}",
-            state.mode.device_type(), state.mode.certificate_type())),
-        ("独立档案", macbook_status(state.macbook_credentials).into()),
-        ("网络策略", network.into()),
+        ("当前身份", format!("{mode_label}（{ready}）")),
+        ("独立证书", macbook_status(state.macbook_credentials).into()),
+        ("切网策略", network.into()),
     ]
 }
 
@@ -55,8 +59,25 @@ impl ControlCenterModal {
             label: label.into(),
             selected: profile.mode == mode,
             on_click: Box::new(cx.listener(move |this, _, _, cx| {
-                if this.setting_in_progress || this.snapshot(cx).device_profile.mode == mode {
+                let current = this.snapshot(cx).device_profile;
+                if this.setting_in_progress || current.mode == mode {
                     return;
+                }
+                if mode == DeviceMode::MacBook {
+                    match current.macbook_credentials {
+                        MacBookCredentials::SignedOut => {
+                            this.show_toast("请先登录小米账号后再切换 MacBook 身份", cx);
+                            return;
+                        }
+                        MacBookCredentials::Missing => {
+                            this.show_toast(
+                                "尚未申请 MacBook 独立证书，请先在下方点击「申请独立证书」后再切换",
+                                cx,
+                            );
+                            return;
+                        }
+                        _ => {}
+                    }
                 }
                 this.join_code.hide();
                 this.clear_confirmation(cx);
@@ -99,7 +120,7 @@ impl ControlCenterModal {
                     .debug_selector(|| "settings-device-mode-summary".into())
                     .text_size(px(FONT_CAPTION))
                     .text_color(palette.text_secondary)
-                    .child(format!("{protocol} · {status}")),
+                    .child(format!("{protocol}，{status}")),
             );
         div()
             .w_full()
@@ -170,7 +191,8 @@ impl ControlCenterModal {
         self.update_setting(
             |snapshot| {
                 snapshot.device_profile.preferences = preferences;
-                snapshot.device_profile.confirm_network_switch = true;
+                // 显式保存偏好后以后台单源策略为准，不再乐观强置弹窗确认。
+                snapshot.device_profile.confirm_network_switch = false;
             },
             move |client| async move {
                 client.settings().set_transfer_preferences(profile.mode, preferences).await
@@ -186,9 +208,14 @@ impl ControlCenterModal {
             "需先关闭禁止自动切换 Wi-Fi"
         } else if state.confirm_network_switch {
             "每次切网前询问，结束后尝试恢复原网络"
+        } else if preferences.allow_cross_network {
+            "已授权按需切入手机直连网络，传输结束后自动恢复原网络"
         } else {
-            "当前自动协商，修改偏好后每次切网前询问"
+            "关闭后仅使用当前局域网，不切换 Wi-Fi"
         };
+        let show_macbook_lan_hint =
+            matches!(state.mode, DeviceMode::XiaomiPc | DeviceMode::XiaomiPad)
+                && !preferences.permits_p2p();
         div().w_full().flex().flex_col()
             .child(ui_section_label("网络与直连", palette))
             .child(card(palette)
@@ -208,10 +235,23 @@ impl ControlCenterModal {
                 .child(ui_switch_row_enabled(
                     "ctrl-cross-network", "允许直连切换网络", Some(cross_network),
                     preferences.allow_cross_network && !preferences.prevent_wifi_switch,
-                    !self.setting_in_progress && !preferences.prevent_wifi_switch, true, palette,
+                    !self.setting_in_progress && !preferences.prevent_wifi_switch,
+                    !show_macbook_lan_hint, palette,
                     cx.listener(|this, _, _, cx| {
                         this.change_preferences(|p| p.allow_cross_network = !p.allow_cross_network, cx);
                     }),
-                )))
+                ))
+                .when(show_macbook_lan_hint, |card| {
+                    card.child(
+                        div()
+                            .w_full()
+                            .py_2()
+                            .text_size(px(FONT_CAPTION))
+                            .text_color(palette.text_secondary)
+                            .child(
+                                "提示：小米电脑 / 平板身份下手机发起互传仍会请求 P2P 直连；如需纯局域网无切网互传，建议在上方申请独立证书后切换为「MacBook」身份。",
+                            ),
+                    )
+                }))
     }
 }

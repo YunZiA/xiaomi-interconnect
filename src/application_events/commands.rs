@@ -28,7 +28,10 @@ macro_rules! command_names {
             Settings => [SettingsSnapshot, SettingsDeviceJoinCode, SettingsEnrolNewMacbook, SettingsCheckJoinCode,
                 SettingsSetDeviceMode, SettingsSetTransferPreferences, SettingsSetBool, SettingsSetHistoryTtl,
                 SettingsSetDeviceName, SettingsSetMishareSaveDir],
-            System => [ActivateUi, SystemShutdown]
+            Updater => [UpdaterSnapshot, UpdaterSetChannel, UpdaterSetAutoCheck, UpdaterSetAutoDownload,
+                UpdaterIgnoreBuild, UpdaterCheckNow, UpdaterStartDownload, UpdaterCancelDownload,
+                UpdaterApplyReady],
+            System => [ActivateUi, SystemShutdown, SystemRefreshFirewallCache]
         }
     };
 }

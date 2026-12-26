@@ -1,4 +1,4 @@
-//! 顶部保留状态返回与导出操作。筛选项在工具栏下展开，避免遮挡设置弹窗的焦点与退出按钮。
+//! 运行日志子视图内容区。筛选项在工具栏下展开，避免遮挡设置弹窗的焦点与退出按钮。
 use super::super::WorkspacePage;
 use super::{presentation::Line, Action, ControlCenterModal, LogLevel, LogRole, Picker};
 use crate::gpui_app::{
@@ -52,40 +52,6 @@ fn action(
 }
 
 impl ControlCenterModal {
-    pub(in super::super) fn logs_header(&self, p: ThemePalette, cx: &Context<Self>) -> Div {
-        let open = self.logs.open;
-        div()
-            .flex()
-            .gap_1()
-            .items_center()
-            .when(!open, |bar| bar.child(self.copy_all_button(p, cx)))
-            .child(
-                action(
-                    "diag-logs",
-                    if open { "无线状态" } else { "运行日志" },
-                    ButtonVariant::Subtle,
-                    p,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_logs(cx);
-                    window.focus(&this.focus_handle, cx);
-                })),
-            )
-            .child(
-                action(
-                    "diag-export",
-                    if self.logs.exporting {
-                        "导出中…"
-                    } else {
-                        "导出诊断包"
-                    },
-                    ButtonVariant::AccentTint,
-                    p,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.export_logs(cx))),
-            )
-    }
-
     fn picker_button(
         &self,
         picker: Picker,
@@ -267,21 +233,27 @@ impl ControlCenterModal {
                     .child(self.picker_button(
                         Picker::Business,
                         "logs-business",
-                        format!("业务 · {}", logs.business.unwrap_or("全部")),
+                        logs.business
+                            .map_or_else(|| "业务".to_owned(), |b| format!("业务：{b}")),
                         p,
                         cx,
                     ))
                     .child(self.picker_button(
                         Picker::Role,
                         "logs-role",
-                        format!("进程 · {}", logs.role.map_or("全部", LogRole::label)),
+                        logs.role
+                            .map_or_else(|| "进程".to_owned(), |r| format!("进程：{}", r.label())),
                         p,
                         cx,
                     ))
                     .child(self.picker_button(
                         Picker::Severity,
                         "logs-level",
-                        format!("级别 · {severity}"),
+                        if logs.severity == LogLevel::Auto {
+                            "级别".to_owned()
+                        } else {
+                            format!("级别：{severity}")
+                        },
                         p,
                         cx,
                     )),
@@ -292,14 +264,14 @@ impl ControlCenterModal {
                     .child(self.picker_button(
                         Picker::Logging,
                         "logs-writing",
-                        format!("写入 · {}", settings.level.label()),
+                        format!("写入：{}", settings.level.label()),
                         p,
                         cx,
                     ))
                     .child(self.picker_button(
                         Picker::Retention,
                         "logs-copies",
-                        format!("备份 · {} 份", settings.backups),
+                        format!("备份：{} 份", settings.backups),
                         p,
                         cx,
                     ))
@@ -312,7 +284,11 @@ impl ControlCenterModal {
                             } else {
                                 "清理日志"
                             },
-                            ButtonVariant::DangerTint,
+                            if confirming {
+                                ButtonVariant::DangerTint
+                            } else {
+                                ButtonVariant::Subtle
+                            },
                             p,
                         )
                         .on_click(

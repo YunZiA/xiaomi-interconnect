@@ -29,6 +29,7 @@ mod system;
 #[cfg(test)]
 pub(crate) mod test_support;
 mod transfer;
+mod updater;
 
 pub(crate) use self::remote_file::{RemoteDeviceFileState, RemoteFileCategory, RemoteFileEntry};
 pub(crate) use crate::services::file_transfer::confirmation::{ConfirmationReply, ReceivePrompt};
@@ -69,6 +70,12 @@ pub(crate) use self::account::{QrLoginTestDriver, QrTestWaitDecision};
 #[allow(unused_imports)]
 pub(crate) use self::account::QrTestCredential;
 pub(crate) use self::client::{AppClient, SystemApi, TransferApi};
+pub(crate) use crate::host::updater::{
+    AvailableUpdate, InstallCapability, NoteCategoryGroup, UpdateAvailabilityKind, UpdateChannel,
+    UpdaterPhase, UpdaterView, VersionNoteBlock, PROJECT_AUTHOR_NAME, PROJECT_AUTHOR_URL,
+    PROJECT_CONTRIBUTORS_URL, PROJECT_LICENSE_NAME, PROJECT_LICENSE_URL, PROJECT_RELEASES_URL,
+    PROJECT_REPO_DISPLAY, PROJECT_REPO_URL,
+};
 pub(crate) use crate::services::deviceprofile::cloud::CloudPeerOptions;
 pub(crate) use self::cloud::{CloudSession, FindCommand};
 pub(crate) use self::error::{AppError, AppResult};
