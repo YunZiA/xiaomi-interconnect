@@ -53,6 +53,7 @@ impl LinuxAvCodecDecoder {
         use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_LAZY};
         unsafe {
             let avcodec_candidates = [
+                "libavcodec.so.63",
                 "libavcodec.so.62",
                 "libavcodec.so.61",
                 "libavcodec.so.60",
@@ -64,6 +65,7 @@ impl LinuxAvCodecDecoder {
                 "libavcodec.dylib",
             ];
             let avutil_candidates = [
+                "libavutil.so.61",
                 "libavutil.so.60",
                 "libavutil.so.59",
                 "libavutil.so.58",

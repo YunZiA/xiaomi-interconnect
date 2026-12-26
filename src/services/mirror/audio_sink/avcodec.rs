@@ -52,6 +52,7 @@ impl LinuxAvCodecAudioDecoder {
     pub(super) fn new() -> Option<Self> {
         unsafe {
             let avutil_candidates = [
+                b"libavutil.so.61\0".as_slice(),
                 b"libavutil.so.60\0".as_slice(),
                 b"libavutil.so.59\0".as_slice(),
                 b"libavutil.so.58\0".as_slice(),
@@ -63,6 +64,7 @@ impl LinuxAvCodecAudioDecoder {
                 b"libavutil.dylib\0".as_slice(),
             ];
             let avcodec_candidates = [
+                b"libavcodec.so.63\0".as_slice(),
                 b"libavcodec.so.62\0".as_slice(),
                 b"libavcodec.so.61\0".as_slice(),
                 b"libavcodec.so.60\0".as_slice(),
