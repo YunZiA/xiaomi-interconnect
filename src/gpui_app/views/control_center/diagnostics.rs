@@ -7,8 +7,8 @@ use gpui::{
 
 use super::{layout::card, ControlCenterModal};
 use crate::application_api::{
-    events::Domain, AppError, AppSnapshot, BleView, P2pView, SelfTestStepStatus, WifiSelfTestPhase,
-    WifiSelfTestReport,
+    events::Domain, AppError, AppSnapshot, BleView, P2pView, SelfTestStepStatus,
+    WifiSelfTestGrade, WifiSelfTestPhase, WifiSelfTestReport,
 };
 use crate::gpui_app::components::tokens::{
     FONT_BODY_LG, FONT_BODY_SM, FONT_CAPTION, FONT_XS, RADIUS_CARD,
@@ -510,12 +510,18 @@ impl ControlCenterModal {
                 WifiSelfTestPhase::RunningStage1 | WifiSelfTestPhase::RunningStage2
             );
         let grade_text = p2p.self_test_grade_label();
-        let grade_color = match report.verification_grade.as_str() {
-            "Verified" => palette.connected,
-            "LocalGoVerified" | "Stage1Ready" => palette.accent,
-            "Unstable" | "Cancelled" => palette.warning,
-            "Failed" => palette.danger,
-            _ => palette.text_muted,
+        let grade_color = match report.parsed_grade() {
+            Some(WifiSelfTestGrade::Verified) => palette.connected,
+            Some(WifiSelfTestGrade::LocalGoVerified | WifiSelfTestGrade::Stage1Ready) => {
+                palette.accent
+            }
+            Some(
+                WifiSelfTestGrade::Unstable
+                | WifiSelfTestGrade::Cancelled
+                | WifiSelfTestGrade::Unsupported,
+            ) => palette.warning,
+            Some(WifiSelfTestGrade::Failed) => palette.danger,
+            Some(WifiSelfTestGrade::Unverified) | None => palette.text_muted,
         };
 
         let mut panel = div()

@@ -745,5 +745,39 @@ fn autonomous_go_driver_allows_non_disruptive_p2p_on_xiaomi_pc_without_confirmat
     assert!(active_p2p_session.is_stopped());
     assert!(!parent_stop.is_stopped());
 
+    // 桌面宿主在 ConcurrentOnly 模式下，若入组前 Wi-Fi 空闲（baseline_switches_wifi = false），
+    // 即使入组连上手机 GO 后底层 Wi-Fi 变为 Connected，按入组前基线复核仍应放行，绝不自撤连接；
+    // 但若中途切至 LanOnly，则必须立即拒绝。
+    runtime
+        .set_wifi_direct_mode(DeviceMode::XiaomiPc, WifiDirectMode::ConcurrentOnly)
+        .unwrap();
+    assert!(host.allow_p2p_action_with_impact(
+        transfer,
+        false,
+        P2pAction::JoinLegacySwitchSta,
+        false,
+    ));
+    assert!(host.authorize_p2p_action_with_impact(
+        transfer,
+        P2pAction::JoinLegacySwitchSta,
+        false,
+        &|| true,
+    ));
+    assert!(!host.allow_p2p_action_with_impact(
+        transfer,
+        false,
+        P2pAction::JoinLegacySwitchSta,
+        true,
+    ));
+    runtime
+        .set_wifi_direct_mode(DeviceMode::XiaomiPc, WifiDirectMode::LanOnly)
+        .unwrap();
+    assert!(!host.allow_p2p_action_with_impact(
+        transfer,
+        false,
+        P2pAction::JoinLegacySwitchSta,
+        false,
+    ));
+
     runtime.shutdown_daemon_runtime();
 }

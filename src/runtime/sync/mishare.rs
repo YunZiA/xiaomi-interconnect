@@ -162,15 +162,39 @@ impl Runtime {
 
         let direct_mode = self.wifi_direct_mode();
         let express_ip = target.parse::<std::net::IpAddr>().ok().filter(|_| !native);
+        // 统一经由策略引擎 `strategy.rs` 计算异网可用路径，杜绝业务层与策略层漂移。
+        let outbound_paths = self.p2p_policy.select_outbound_paths_for_service(
+            mode.mishare().target,
+            false,
+            false,
+            true,
+            !native,
+            hotspot_session.is_some(),
+        );
+        let has_p2p_path = outbound_paths.iter().any(|path| {
+            matches!(
+                path,
+                interconnect_core::sdk::ConnectionPath::ConcurrentStaGoScc
+                    | interconnect_core::sdk::ConnectionPath::ConcurrentStaGc
+                    | interconnect_core::sdk::ConnectionPath::ConcurrentMultiChannel
+                    | interconnect_core::sdk::ConnectionPath::LegacySwitchToPhoneGo
+            )
+        });
+        let has_ble_path =
+            outbound_paths.contains(&interconnect_core::sdk::ConnectionPath::BleGatt);
         // `LanOnly`（仅使用局域网）模式下严格零 P2P、零 BLE GATT 文件回退；无同网路由立即快速失败。
         if direct_mode == crate::host::device_profile::WifiDirectMode::LanOnly && express_ip.is_none() {
             return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("未找到可用的局域网连接")))
                 .context("当前为「仅使用局域网」模式，请将手机和电脑接入同一局域网后重试");
         }
-        // Mac 同网互传只使用已认证 WLAN；异网场景由 P2pPolicy 动作级门控判定是否允许非切网路径或已授权切网。
-        if native && !self.p2p_policy.service_upgrade_allowed(mode.mishare().target, false) {
+        // Mac 同网互传只使用已认证 WLAN；异网场景由单源策略引擎裁决是否存在可用直连路径。
+        if native && !has_p2p_path {
             return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("未找到可用的局域网连接")))
                 .context("请接入同一局域网，或在设备详情中开启并连接手机个人热点后重试");
+        }
+        if !has_p2p_path && !has_ble_path && express_ip.is_none() {
+            return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("未找到可用的直连或蓝牙传输路径")))
+                .context("请将手机和电脑接入同一局域网后重试");
         }
         // 2. 电脑兼容模式对明确 IP 地址保留 ExpressChannel TCP 直连通道。
         if self.file_transfer.is_cancelled(transfer_id) || self.account_session_generation() != account_generation

@@ -310,14 +310,23 @@ impl Runtime {
             });
             let caps = self.p2p_policy.effective_concurrency_capabilities();
             let primary_interruptions = self.p2p_policy.primary_interruption_count();
-            let active_path = if self.p2p_policy.has_active_p2p_association() {
-                "wifi_p2p"
-            } else if has_active_lan_wlan_peer {
-                "lan_wlan"
-            } else if ble_authenticated_peers > 0 {
-                "ble_gatt"
-            } else {
-                "idle"
+            let active_path = {
+                use crate::host::device_profile::ActiveDiagnosticPath;
+                use interconnect_core::driver_api::wifi_p2p::P2pAction;
+
+                match self.p2p_policy.active_p2p_action() {
+                    Some(P2pAction::HostAutonomousGo) => ActiveDiagnosticPath::StaGo.as_str(),
+                    Some(P2pAction::JoinConcurrentGc) => ActiveDiagnosticPath::StaGc.as_str(),
+                    Some(P2pAction::JoinLegacySwitchSta) => {
+                        ActiveDiagnosticPath::LegacySwitch.as_str()
+                    }
+                    None if self.p2p_policy.has_active_p2p_association() => {
+                        ActiveDiagnosticPath::WifiP2p.as_str()
+                    }
+                    None if has_active_lan_wlan_peer => ActiveDiagnosticPath::Lan.as_str(),
+                    None if ble_authenticated_peers > 0 => ActiveDiagnosticPath::Ble.as_str(),
+                    None => ActiveDiagnosticPath::Idle.as_str(),
+                }
             };
             UiP2pSnapshot {
                 state: status.state_str(),

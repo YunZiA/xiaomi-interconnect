@@ -222,11 +222,21 @@ impl HostAdapter for ApplicationHostAdapter {
     }
 
     fn allow_p2p_action(&self, service: &str, peer_on_lan: bool, action: P2pAction) -> bool {
+        let switches_primary_wifi = self.p2p_switches_primary_wifi_for(action);
+        self.allow_p2p_action_with_impact(service, peer_on_lan, action, switches_primary_wifi)
+    }
+
+    fn allow_p2p_action_with_impact(
+        &self,
+        service: &str,
+        peer_on_lan: bool,
+        _action: P2pAction,
+        switches_primary_wifi: bool,
+    ) -> bool {
         use crate::services::mirror::protocol::{
             MIRROR_CAR_CAST_SERVICE_ID, MIRROR_CAST_FULL_SERVICE_NAME, MIRROR_CAST_PACKAGE,
             MIRROR_CAST_SERVICE_ID,
         };
-        let switches_primary_wifi = self.p2p_switches_primary_wifi_for(action);
         if matches!(
             service.rsplit(':').next(),
             Some(MIRROR_CAST_SERVICE_ID | MIRROR_CAR_CAST_SERVICE_ID)
@@ -296,6 +306,17 @@ impl HostAdapter for ApplicationHostAdapter {
         action: P2pAction,
         active: &dyn Fn() -> bool,
     ) -> bool {
+        let switches_primary_wifi = self.p2p_switches_primary_wifi_for(action);
+        self.authorize_p2p_action_with_impact(service, action, switches_primary_wifi, active)
+    }
+
+    fn authorize_p2p_action_with_impact(
+        &self,
+        service: &str,
+        _action: P2pAction,
+        switches_primary_wifi: bool,
+        active: &dyn Fn() -> bool,
+    ) -> bool {
         use crate::services::mirror::protocol::MIRROR_CAST_FULL_SERVICE_NAME;
         let is_cast = service == MIRROR_CAST_FULL_SERVICE_NAME;
         if !is_cast && !is_file_transfer(service) {
@@ -305,7 +326,6 @@ impl HostAdapter for ApplicationHostAdapter {
             return is_cast && active();
         };
         let revision = self.snapshot().identity_revision;
-        let switches_primary_wifi = self.p2p_switches_primary_wifi_for(action);
         let permitted = {
             let Ok(config) = settings.read() else { return false };
             let direct_mode = config.network_direct.wifi_direct_mode(config.device_mode);

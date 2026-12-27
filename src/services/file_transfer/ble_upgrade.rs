@@ -44,7 +44,7 @@ impl Approval {
         credential: &(String, Vec<u8>),
     ) -> Result<Vec<u8>> {
         let mut inner = request_inner_frame(self.request.clone());
-        inner.upgrade = Some(roles::query(policy, None));
+        inner.upgrade = Some(roles::query(policy, &self.request.service_name, None)?);
         let sync = encrypted_sync_info(
             self.request.timeout, self.request.trust_level, self.request.service_name.clone(),
             index, keys, &credential.0, &credential.1, &encode_logi_conn_inner_frame(&inner)?,
@@ -144,7 +144,12 @@ impl Upgrade {
                 return Ok(None);
             }
             if let Some(query) = &upgrade.server_query {
-                ack.upgrade = Some(roles::query(policy, Some(query)));
+                if policy.allow_host_autonomous_go(&pending.request.service_name, false)
+                    && query.can_be_client
+                {
+                    return Ok(None);
+                }
+                ack.upgrade = Some(roles::query(policy, &pending.request.service_name, Some(query))?);
             }
         }
         ensure!(matches!(inner.frame, Some(Frame::Response(_))) || ack.upgrade.is_some(),

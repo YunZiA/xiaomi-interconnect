@@ -56,6 +56,8 @@ pub struct OutboundRouteContext {
     pub capabilities: WifiConcurrencyCapabilities,
     pub compatibility: EffectiveCompatibilityPolicy,
     pub legacy_switch_available: bool,
+    /// 当前物理 Wi-Fi 网卡处于空闲未连接态（例如电脑有线上网），使用空闲网卡入组不会打断主网。
+    pub idle_wifi_non_disruptive_join: bool,
     pub personal_hotspot_explicitly_requested: bool,
 }
 
@@ -108,7 +110,9 @@ pub fn select_outbound_paths(ctx: &OutboundRouteContext) -> Vec<ConnectionPath> 
     if ctx.ble_supported_by_service {
         paths.push(ConnectionPath::BleGatt);
     }
-    if ctx.mode == WifiDirectMode::AllowSwitch && ctx.legacy_switch_available {
+    let legacy_permitted = ctx.mode == WifiDirectMode::AllowSwitch
+        || (ctx.mode == WifiDirectMode::ConcurrentOnly && ctx.idle_wifi_non_disruptive_join);
+    if legacy_permitted && ctx.legacy_switch_available {
         paths.push(ConnectionPath::LegacySwitchToPhoneGo);
     }
     if ctx.personal_hotspot_explicitly_requested {
@@ -156,6 +160,33 @@ pub fn decide_inbound_protocol_strategy(
     can_join_concurrent_gc: bool,
     can_legacy_client_join: bool,
 ) -> InboundProtocolVerdict {
+    decide_inbound_protocol_strategy_with_idle_wifi(
+        local_device_type,
+        service_name,
+        peer_on_lan,
+        mode,
+        advanced,
+        can_host_concurrent_go,
+        can_join_concurrent_gc,
+        can_legacy_client_join,
+        false,
+    )
+}
+
+/// 在 `decide_inbound_protocol_strategy` 基础上显式传入“空闲 Wi-Fi 非破坏性入组”基线标记。
+#[allow(clippy::too_many_arguments)]
+pub fn decide_inbound_protocol_strategy_with_idle_wifi(
+    local_device_type: u32,
+    service_name: &str,
+    peer_on_lan: bool,
+    mode: WifiDirectMode,
+    advanced: NetworkAdvancedSettings,
+    can_host_concurrent_go: bool,
+    can_join_concurrent_gc: bool,
+    can_legacy_client_join: bool,
+    idle_wifi_non_disruptive: bool,
+) -> InboundProtocolVerdict {
+    let concurrent_allows_idle_legacy = idle_wifi_non_disruptive && can_legacy_client_join;
     // 1. 小米电脑副身份（类型 21）：纯同账号 WLAN (128) 入站，零切网风险。
     if local_device_type == DEVICE_TYPE_LAN_RECEIVER {
         return InboundProtocolVerdict::AcceptWlan;
@@ -173,6 +204,8 @@ pub fn decide_inbound_protocol_strategy(
                     InboundProtocolVerdict::PrepareLocalGo
                 } else if can_join_concurrent_gc {
                     InboundProtocolVerdict::JoinConcurrentGc
+                } else if concurrent_allows_idle_legacy {
+                    InboundProtocolVerdict::AllowLegacyClientReply
                 } else {
                     InboundProtocolVerdict::RejectPromptSameLan
                 }
@@ -192,7 +225,7 @@ pub fn decide_inbound_protocol_strategy(
     }
 
     // 3. 小米电脑（类型 4）`pcmanager:miLyraShareTransfer`：
-    // 手机侧收到 52020 无 WLAN 回退，且剥离 P2P 位报 36018；ConcurrentOnly 下绝不回发 can_be_client=true。
+    // 手机侧收到 52020 无 WLAN 回退，且剥离 P2P 位报 36018；ConcurrentOnly 下绝不回发破坏主网的 can_be_client=true。
     if service_name == SERVICE_PCMANAGER_MISHARE {
         return match mode {
             WifiDirectMode::LanOnly => InboundProtocolVerdict::RejectGuideLanReceiver,
@@ -201,6 +234,8 @@ pub fn decide_inbound_protocol_strategy(
                     InboundProtocolVerdict::PrepareLocalGo
                 } else if can_join_concurrent_gc {
                     InboundProtocolVerdict::JoinConcurrentGc
+                } else if concurrent_allows_idle_legacy {
+                    InboundProtocolVerdict::AllowLegacyClientReply
                 } else {
                     InboundProtocolVerdict::RejectGuideLanReceiver
                 }
@@ -231,6 +266,8 @@ pub fn decide_inbound_protocol_strategy(
                     InboundProtocolVerdict::PrepareLocalGo
                 } else if can_join_concurrent_gc {
                     InboundProtocolVerdict::JoinConcurrentGc
+                } else if concurrent_allows_idle_legacy {
+                    InboundProtocolVerdict::AllowLegacyClientReply
                 } else if peer_on_lan {
                     InboundProtocolVerdict::FallbackWlan52020WithReverseTakeover
                 } else {
@@ -264,6 +301,8 @@ pub fn decide_inbound_protocol_strategy(
                 InboundProtocolVerdict::PrepareLocalGo
             } else if can_join_concurrent_gc {
                 InboundProtocolVerdict::JoinConcurrentGc
+            } else if concurrent_allows_idle_legacy {
+                InboundProtocolVerdict::AllowLegacyClientReply
             } else if peer_on_lan {
                 InboundProtocolVerdict::FallbackWlan52020
             } else {
@@ -308,6 +347,7 @@ mod tests {
             },
             compatibility: EffectiveCompatibilityPolicy::default(),
             legacy_switch_available: true,
+            idle_wifi_non_disruptive_join: false,
             personal_hotspot_explicitly_requested: true,
         };
         assert_eq!(
@@ -343,6 +383,7 @@ mod tests {
             },
             compatibility: EffectiveCompatibilityPolicy::default(),
             legacy_switch_available: true,
+            idle_wifi_non_disruptive_join: false,
             personal_hotspot_explicitly_requested: false,
         };
         let paths = select_outbound_paths(&ctx);

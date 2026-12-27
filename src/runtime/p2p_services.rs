@@ -173,9 +173,6 @@ impl P2pServices for P2pAdapter {
         if !self.dispatch.sessions.is_active() {
             return false;
         }
-        if self.p2p_policy.has_shared_peer_lease(peer, endpoint) {
-            return true;
-        }
         let active = |target: &str| {
             host.cast.is_device_active(target) || host.mirror_cast.has_session_for(target)
         };
@@ -282,12 +279,23 @@ mod clipboard_stream_tests {
         assert!(!adapter.renew_on_keepalive("fixture:CrossFileShare"));
         assert!(adapter.renew_on_keepalive("fixture:cast"));
         assert!(!adapter.shared_link_active(Some(&peer), endpoint));
-        // 同对端物理直连共享租约有效时，即使尚未启动投屏会话也应保持共享链路活跃。
-        let lease = p2p_policy.acquire_peer_link_lease(peer.short_id, endpoint);
-        assert!(adapter.shared_link_active(Some(&peer), endpoint));
-        assert!(!adapter.shared_link_active(Some(&other), "192.0.2.2:12345".parse().unwrap()));
-        drop(lease);
+        // 同对端物理直连共享租约由 SDK `P2pPolicy::has_other_shared_peer_lease` 排除自身计数判定，
+        // `shared_link_active` 仅反映独立应用层会话（如投屏），避免单会话自身租约将 35s 空闲释放延长至 30 分钟。
+        let lease1 = p2p_policy.acquire_peer_link_lease(peer.short_id, endpoint);
         assert!(!adapter.shared_link_active(Some(&peer), endpoint));
+        assert!(!p2p_policy.has_other_shared_peer_lease(Some(&peer), endpoint, 1));
+        assert!(p2p_policy.has_other_shared_peer_lease(Some(&peer), endpoint, 0));
+        let lease2 = p2p_policy.acquire_peer_link_lease(peer.short_id, endpoint);
+        assert!(p2p_policy.has_other_shared_peer_lease(Some(&peer), endpoint, 1));
+        assert!(!p2p_policy.has_other_shared_peer_lease(
+            Some(&other),
+            "192.0.2.2:12345".parse().unwrap(),
+            0
+        ));
+        drop(lease2);
+        assert!(!p2p_policy.has_other_shared_peer_lease(Some(&peer), endpoint, 1));
+        drop(lease1);
+        assert!(!p2p_policy.has_other_shared_peer_lease(Some(&peer), endpoint, 0));
         let operation = host
             .cast
             .begin_operation(&["AABBCCDD"], &Default::default());

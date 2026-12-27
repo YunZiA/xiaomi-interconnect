@@ -48,6 +48,10 @@ impl WifiP2pDriver for MacosWifiP2pDriver {
         native::local_wifi_info()
     }
 
+    fn live_wifi_association(&self) -> Option<LiveWifiAssociation> {
+        native::live_wifi_association()
+    }
+
     fn concurrency_capabilities(&self) -> WifiConcurrencyCapabilities {
         let mut cache = self
             .cached_concurrency
@@ -97,15 +101,26 @@ impl WifiP2pDriver for MacosWifiP2pDriver {
     }
 
     fn join_group(&self, cfg: &P2pJoinConfig, stop: StopToken) -> anyhow::Result<P2pAssociation> {
-        self.join_group_while(cfg, stop, &|| true)
+        self.join_group_staged(cfg, stop, &|| true, &|| true)
     }
 
     fn join_group_while(
         &self, cfg: &P2pJoinConfig, stop: StopToken, active: &dyn Fn() -> bool,
     ) -> anyhow::Result<P2pAssociation> {
+        self.join_group_staged(cfg, stop, active, active)
+    }
+
+    fn join_group_staged(
+        &self,
+        cfg: &P2pJoinConfig,
+        stop: StopToken,
+        active: &dyn Fn() -> bool,
+        will_associate: &dyn Fn() -> bool,
+    ) -> anyhow::Result<P2pAssociation> {
         anyhow::ensure!(active(), "入组许可已撤销");
-        self.diagnostics
-            .join_recorded(cfg, stop, |cfg, stop| native::join(cfg, stop, active))
+        self.diagnostics.join_recorded(cfg, stop, |cfg, stop| {
+            native::join(cfg, stop, active, will_associate)
+        })
     }
 }
 

@@ -106,6 +106,22 @@ pub trait HostAdapter: Send + Sync + 'static {
         self.allow_p2p_upgrade(service, peer_on_lan)
     }
 
+    /// 结合 SDK 计算（或在入组前冻结）的主 Wi-Fi 切网冲击标记执行无阻塞动作准入判定。
+    ///
+    /// 默认严格守住直连模式底线：`LanOnly` 拒绝一切 P2P，`ConcurrentOnly` 拒绝一切会打断主 Wi-Fi 的动作。
+    fn allow_p2p_action_with_impact(
+        &self,
+        service: &str,
+        peer_on_lan: bool,
+        action: P2pAction,
+        switches_primary_wifi: bool,
+    ) -> bool {
+        if !self.wifi_direct_mode().permits_action(switches_primary_wifi) {
+            return false;
+        }
+        self.allow_p2p_action(service, peer_on_lan, action)
+    }
+
     /// 仅在工作线程即将入组时调用。需确认的宿主必须在取消、超时或未获同意时拒绝。
     fn authorize_p2p_join(&self, _service: &str, _active: &dyn Fn() -> bool) -> bool {
         true
@@ -122,6 +138,20 @@ pub trait HostAdapter: Send + Sync + 'static {
             return false;
         }
         self.authorize_p2p_join(service, active)
+    }
+
+    /// 结合入组前冻结的主 Wi-Fi 切网冲击标记执行工作线程二次确认授权。
+    fn authorize_p2p_action_with_impact(
+        &self,
+        service: &str,
+        action: P2pAction,
+        switches_primary_wifi: bool,
+        active: &dyn Fn() -> bool,
+    ) -> bool {
+        if !self.wifi_direct_mode().permits_action(switches_primary_wifi) {
+            return false;
+        }
+        self.authorize_p2p_action(service, action, active)
     }
 
     /// 加载脱敏的本机无线网卡兼容性运行记录；不支持持久化时返回空列表。

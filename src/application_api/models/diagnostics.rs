@@ -562,36 +562,26 @@ impl P2pView {
         }
     }
 
-    /// 当前通信路径的中文标签。
+    /// 当前通信路径的中文标签（经由单源 `ActiveDiagnosticPath` 解析）。
     pub fn active_path_label(&self) -> &'static str {
-        match self.active_path.trim().to_ascii_lowercase().as_str() {
-            "lan" | "wlan" => "局域网",
-            "sta_go" | "virtual_go" | "concurrent_go" => "并发直连 (STA + GO)",
-            "sta_gc" | "concurrent_gc" => "并发直连 (STA + GC)",
-            "ble" => "蓝牙",
-            "legacy_switch" | "switch_wifi" => "切网直连",
-            _ => "空闲",
-        }
+        crate::host::device_profile::ActiveDiagnosticPath::parse(&self.active_path)
+            .unwrap_or(crate::host::device_profile::ActiveDiagnosticPath::Idle)
+            .label()
     }
 
-    /// 两阶段自检验证分级中文标签（区分 `LocalGoVerified` 与 `Verified`）。
+    /// 两阶段自检验证分级中文标签（经由单源 `WifiSelfTestGrade` 解析）。
     pub fn self_test_grade_label(&self) -> &'static str {
-        match self.self_test.verification_grade.as_str() {
-            "Verified" => "完整业务实测通过 (Verified)",
-            "LocalGoVerified" => "本机并发建组就绪 (LocalGoVerified)",
-            "Stage1Ready" => "静态环境检查通过",
-            "Unstable" => "主网异常已降级 (Unstable)",
-            "Cancelled" => "已取消",
-            "Failed" => "检测未通过",
-            _ => match self.self_test.phase {
-                WifiSelfTestPhase::Idle => "未执行",
-                WifiSelfTestPhase::RunningStage1 => "正在执行基础静态检测",
-                WifiSelfTestPhase::Stage1Ready => "静态环境检查通过",
-                WifiSelfTestPhase::RunningStage2 => "正在执行受控并发实测",
-                WifiSelfTestPhase::Completed => "已完成",
-                WifiSelfTestPhase::Cancelled => "已取消",
-                WifiSelfTestPhase::Failed => "检测未通过",
-            },
+        if let Some(grade) = self.self_test.parsed_grade() {
+            return grade.label();
+        }
+        match self.self_test.phase {
+            WifiSelfTestPhase::Idle => "未执行",
+            WifiSelfTestPhase::RunningStage1 => "正在执行基础静态检测",
+            WifiSelfTestPhase::Stage1Ready => "静态环境检查通过",
+            WifiSelfTestPhase::RunningStage2 => "正在执行受控并发实测",
+            WifiSelfTestPhase::Completed => "已完成",
+            WifiSelfTestPhase::Cancelled => "已取消",
+            WifiSelfTestPhase::Failed => "检测未通过",
         }
     }
 

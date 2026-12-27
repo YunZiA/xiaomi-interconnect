@@ -133,6 +133,20 @@ impl TransferRateCoordinator {
         guard.mcc_time_sliced = time_sliced;
     }
 
+    /// 查询当前是否处于 MCC 时分多信道限速态。
+    pub fn is_mcc_time_sliced(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mcc_time_sliced
+    }
+
+    /// 最后一个活跃 P2P 关联释放时复位会话级 MCC 限速标记，避免泄漏影响后续局域网互传。
+    pub fn reset_p2p_session_state(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.mcc_time_sliced = false;
+    }
+
     /// 应用来自兼容性修正规则的空口占空比上限（百分比）。
     pub fn set_compatibility_airtime_cap(&self, cap_pct: Option<u8>) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());

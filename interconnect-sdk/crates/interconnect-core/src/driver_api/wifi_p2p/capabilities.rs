@@ -2,7 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::net::IpAddr;
 
 /// 核心网络与直连连接模式（单一事实源，三选一互斥）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -24,6 +23,15 @@ impl WifiDirectMode {
             Self::LanOnly => "lan_only",
             Self::ConcurrentOnly => "concurrent_only",
             Self::AllowSwitch => "allow_switch",
+        }
+    }
+
+    /// 判断当前直连模式在给定动作是否打断原主 Wi-Fi 的前提下是否允许执行该 P2P 动作。
+    pub fn permits_action(self, switches_primary_wifi: bool) -> bool {
+        match self {
+            Self::LanOnly => false,
+            Self::ConcurrentOnly => !switches_primary_wifi,
+            Self::AllowSwitch => true,
         }
     }
 }
@@ -236,7 +244,7 @@ pub struct WifiConcurrencyCapabilities {
 }
 
 /// 本机兼容性记录的验证等级，严格区分无手机参与的本地建组自检与完整业务闭环验证。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdapterVerificationLevel {
     /// 尚未完成任何受控并发实测。
@@ -250,6 +258,7 @@ pub enum AdapterVerificationLevel {
 
 /// 脱敏的本机无线网卡兼容性运行记录（经 `HostAdapter` 回调持久化，不含 MAC/SSID）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AdapterCompatibilityRecord {
     pub adapter_fingerprint: String,
     pub vendor: WifiVendor,
@@ -259,10 +268,24 @@ pub struct AdapterCompatibilityRecord {
     pub band: Option<WifiBand>,
     pub sta_go_state: CapabilityState,
     pub sta_gc_state: CapabilityState,
+    /// GO 角色独立验证等级（与 GC 解耦）。
+    pub sta_go_verification_level: AdapterVerificationLevel,
+    /// GC 角色独立验证等级（与 GO 解耦）。
+    pub sta_gc_verification_level: AdapterVerificationLevel,
+    /// GO 角色独立连续异常次数（用于独立指数退避）。
+    pub sta_go_consecutive_failures: u32,
+    /// GC 角色独立连续异常次数（用于独立指数退避）。
+    pub sta_gc_consecutive_failures: u32,
+    /// GO 角色独立熔断冷却截止时间戳（Unix 毫秒）。
+    pub sta_go_cooldown_until_unix_ms: Option<u64>,
+    /// GC 角色独立熔断冷却截止时间戳（Unix 毫秒）。
+    pub sta_gc_cooldown_until_unix_ms: Option<u64>,
+    /// 面向展示与向后兼容的汇总验证等级（由 GO/GC 独立等级派生）。
     pub verification_level: AdapterVerificationLevel,
     pub consecutive_successes: u32,
     pub consecutive_failures: u32,
     pub primary_interruptions: u32,
+    /// 面向旧版本兼容的汇总冷却截止时间戳（实际熔断恢复以各角色独立时间戳为准）。
     pub cooldown_until_unix_ms: Option<u64>,
     pub updated_at_unix_ms: u64,
 }
@@ -378,23 +401,21 @@ pub fn desensitized_adapter_fingerprint(
     hex::encode(hasher.finalize())
 }
 
-/// 计算仅限进程内比对的主网络指纹（SHA-256），用于识别用户手动切换 Wi-Fi 而不暴露明文 SSID。
-pub fn compute_network_fingerprint(
-    interface: &str,
-    network_token: &str,
-    gateway: Option<IpAddr>,
-) -> [u8; 32] {
+/// 计算仅限进程内比对的 Wi-Fi 关联身份指纹（SHA-256），用于识别用户手动切换 Wi-Fi 而不暴露明文 SSID。
+///
+/// 仅包含接口标识与无线关联身份（如 SSID/BSSID/Profile），绝不混入默认网关等动态路由健康状态，
+/// 避免 P2P 建组导致默认路由消失或变更时被误判为用户主动换网。
+/// 当 `network_token` 为空（未关联或掉线瞬间丢失 SSID）时返回全零哨兵值 `[0u8; 32]`。
+pub fn compute_network_fingerprint(interface: &str, network_token: &str) -> [u8; 32] {
+    let token = network_token.trim();
+    if token.is_empty() {
+        return [0u8; 32];
+    }
     let mut hasher = Sha256::new();
-    hasher.update(b"xiaomi-interconnect:network:v1|");
+    hasher.update(b"xiaomi-interconnect:network:v2|");
     hasher.update(interface.trim().as_bytes());
     hasher.update(b"|");
-    hasher.update(network_token.trim().as_bytes());
-    hasher.update(b"|");
-    if let Some(gw) = gateway {
-        hasher.update(gw.to_string().as_bytes());
-    } else {
-        hasher.update(b"none");
-    }
+    hasher.update(token.as_bytes());
     hasher.finalize().into()
 }
 
@@ -416,7 +437,9 @@ const NL80211_IFACE_LIMIT_TYPES: u16 = 2;
 
 const NL80211_IFTYPE_STATION: u32 = 2;
 const NL80211_IFTYPE_AP: u32 = 3;
+#[cfg(test)]
 const NL80211_IFTYPE_P2P_CLIENT: u32 = 8;
+#[cfg(test)]
 const NL80211_IFTYPE_P2P_GO: u32 = 9;
 
 fn iter_nlattrs(mut payload: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
@@ -545,16 +568,18 @@ pub fn derive_linux_concurrency_from_combinations(
     }
 
     let sta_bit = 1u32 << NL80211_IFTYPE_STATION;
-    let go_or_ap_mask = (1u32 << NL80211_IFTYPE_AP) | (1u32 << NL80211_IFTYPE_P2P_GO);
-    let gc_or_sta_mask = sta_bit | (1u32 << NL80211_IFTYPE_P2P_CLIENT);
+    let ap_bit = 1u32 << NL80211_IFTYPE_AP;
 
     let mut supports_sta_go = false;
     let mut supports_sta_gc = false;
     let mut max_concurrent_channels: Option<u8> = None;
 
     for combo in combos {
-        let is_sta_go = combo_supports_pair(combo, sta_bit, go_or_ap_mask);
-        let is_sta_gc = combo_supports_pair(combo, sta_bit, gc_or_sta_mask);
+        // 严格按 Linux 并发驱动实际创建的接口类型判断：
+        // - 并发 GO 创建 `iw ... type __ap`（`NL80211_IFTYPE_AP`），不与 `P2P_GO` 混用；
+        // - 并发 GC 创建 `iw ... type managed`（`NL80211_IFTYPE_STATION`），不与 `P2P_CLIENT` 混用。
+        let is_sta_go = combo_supports_pair(combo, sta_bit, ap_bit);
+        let is_sta_gc = combo_supports_pair(combo, sta_bit, sta_bit);
         if is_sta_go {
             supports_sta_go = true;
         }
@@ -569,14 +594,6 @@ pub fn derive_linux_concurrency_from_combinations(
                     }),
             );
         }
-    }
-
-    if max_concurrent_channels.is_none() {
-        max_concurrent_channels = combos
-            .iter()
-            .map(|c| c.num_different_channels)
-            .filter(|&n| n > 0)
-            .max();
     }
 
     let sta_go = if supports_sta_go {
@@ -705,17 +722,49 @@ mod tests {
         assert_eq!(fp1.len(), 64);
         assert!(!fp1.contains("fixture-salt"));
 
-        let net1 = compute_network_fingerprint(
-            "wlan0",
-            "fixture-net-a",
-            Some("192.0.2.1".parse().unwrap()),
-        );
-        let net2 = compute_network_fingerprint(
-            "wlan0",
-            "fixture-net-b",
-            Some("192.0.2.1".parse().unwrap()),
-        );
+        let net1 = compute_network_fingerprint("wlan0", "fixture-net-a");
+        let net2 = compute_network_fingerprint("wlan0", "fixture-net-b");
         assert_ne!(net1, net2);
+        assert_ne!(net1, [0u8; 32]);
+        assert_eq!(compute_network_fingerprint("wlan0", ""), [0u8; 32]);
+        assert_eq!(compute_network_fingerprint("wlan0", "   "), [0u8; 32]);
+    }
+
+    #[test]
+    fn nl80211_combinations_strictly_match_actual_managed_and_ap_iftypes() {
+        // 1. 仅支持 STA(1) + P2P_GO/P2P_CLIENT(1) 但不支持 AP 与双 managed：不得误判支持 __ap/managed 并发。
+        let p2p_only_combo = Nl80211InterfaceCombination {
+            max_interfaces: 2,
+            num_different_channels: 2,
+            limits: vec![
+                (1, 1u32 << NL80211_IFTYPE_STATION),
+                (
+                    1,
+                    (1u32 << NL80211_IFTYPE_P2P_GO) | (1u32 << NL80211_IFTYPE_P2P_CLIENT),
+                ),
+            ],
+        };
+        let (sta_go, sta_gc, same_ch, multi_ch, max_ch) =
+            derive_linux_concurrency_from_combinations(&[p2p_only_combo]);
+        assert_eq!(sta_go, CapabilityState::Unsupported);
+        assert_eq!(sta_gc, CapabilityState::Unsupported);
+        assert_eq!(same_ch, CapabilityState::Unsupported);
+        assert_eq!(multi_ch, CapabilityState::Unsupported);
+        assert_eq!(max_ch, None);
+
+        // 2. 明确支持双 managed（STA <= 2）：仅 sta_gc 为 Advertised。
+        let dual_sta_combo = Nl80211InterfaceCombination {
+            max_interfaces: 2,
+            num_different_channels: 2,
+            limits: vec![(2, 1u32 << NL80211_IFTYPE_STATION)],
+        };
+        let (sta_go, sta_gc, same_ch, multi_ch, max_ch) =
+            derive_linux_concurrency_from_combinations(&[dual_sta_combo]);
+        assert_eq!(sta_go, CapabilityState::Unsupported);
+        assert_eq!(sta_gc, CapabilityState::Advertised);
+        assert_eq!(same_ch, CapabilityState::Advertised);
+        assert_eq!(multi_ch, CapabilityState::Advertised);
+        assert_eq!(max_ch, Some(2));
     }
 
     #[test]

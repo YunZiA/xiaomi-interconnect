@@ -53,12 +53,165 @@ impl LocalP2pGoGuard {
     }
 }
 
+impl crate::driver_api::wifi_p2p::P2pJoinGuard for LocalP2pGoGuard {}
+
 impl Drop for LocalP2pGoGuard {
     fn drop(&mut self) {
         drop(self.release_tx.take());
         if let Some(holder) = self.holder.take() {
             let _ = holder.join();
         }
+    }
+}
+
+/// 面向出站 BLE 协商的本地 Autonomous GO 预备句柄（`Send`，可跨异步 `.await` 持有）。
+///
+/// 底层 `!Send` 的 `P2pHostedGroup` 由专用建组线程驻留持有；当本句柄或其移交后的
+/// `P2pDataChannel` 释放时，通过 `LocalP2pGoGuard` 同步通知驻留线程回收虚拟网卡与 MCC 限速状态。
+pub struct PreparedOutboundLocalGo {
+    pub(super) server_available: LogiConnUpgradeFrame,
+    pub(super) local_addr: std::net::Ipv4Addr,
+    pub(super) interface: crate::driver_api::wifi_p2p::NetworkInterfaceId,
+    pub(super) listener: XiaomiKcpListener,
+    pub(super) go_guard: LocalP2pGoGuard,
+}
+
+impl PreparedOutboundLocalGo {
+    /// 按策略与信道规划在后台线程建立本地 Autonomous GO 并绑定 KCP 监听端口，返回可跨线程传递的句柄。
+    pub fn prepare(
+        policy: &crate::transport::p2p::P2pPolicy,
+        service_name: &str,
+        peer_on_lan: bool,
+        peer_query: Option<&crate::wire::netbus_frame::LogiConnServerQueryFrame>,
+        local_device_type: u32,
+        stop: &crate::driver_api::StopToken,
+    ) -> anyhow::Result<Self> {
+        use crate::driver_api::wifi_p2p::P2pHostConfig;
+        use std::net::{IpAddr, SocketAddr};
+
+        stop.check()?;
+        let p2p = policy.clone();
+        let service = service_name.to_owned();
+        let peer_query = peer_query.cloned();
+        let prep_stop = p2p.register_active_p2p_session(stop);
+        let peer_freq = peer_query
+            .as_ref()
+            .and_then(|q| q.client_config.as_ref())
+            .map(|c| c.frequency)
+            .filter(|&f| f >= 2400);
+        let (tx, rx) = mpsc::channel();
+        let holder = std::thread::Builder::new()
+            .name("xiaomi-p2p-outbound-go".into())
+            .spawn(move || {
+                let outcome = (|| -> anyhow::Result<(
+                    crate::driver_api::wifi_p2p::P2pHostedGroup,
+                    LogiConnUpgradeFrame,
+                    std::net::Ipv4Addr,
+                    crate::driver_api::wifi_p2p::NetworkInterfaceId,
+                    XiaomiKcpListener,
+                    mpsc::Sender<()>,
+                    mpsc::Receiver<()>,
+                )> {
+                    let mut plan = p2p.plan_go_channel(peer_freq).map_err(|reason| {
+                        anyhow::anyhow!("出站本地 Autonomous GO 信道规划被拒绝: {reason:?}")
+                    })?;
+                    let config = P2pHostConfig {
+                        preferred_frequency_mhz: plan.preferred_frequency_mhz.unwrap_or(0),
+                        readiness_timeout: p2p.effective_readiness_timeout(),
+                        ..Default::default()
+                    };
+                    let hosted =
+                        p2p.host_for_service(&service, peer_on_lan, &config, &prep_stop)?;
+                    let observed_freq =
+                        (hosted.channel_or_freq >= 2400).then_some(hosted.channel_or_freq);
+                    p2p.finalize_go_channel(&mut plan, observed_freq);
+                    anyhow::ensure!(
+                        !hosted.local_addr.is_unspecified()
+                            && !hosted.local_addr.is_link_local()
+                            && !hosted.local_addr.is_multicast()
+                            && !hosted.local_addr.is_broadcast(),
+                        "本地 Autonomous GO 虚拟网卡 IPv4 地址无效（APIPA 或不可用）: {}",
+                        hosted.local_addr
+                    );
+                    let listener =
+                        XiaomiKcpListener::bind(SocketAddr::new(IpAddr::V4(hosted.local_addr), 0))?;
+                    let kcp_port = listener.local_addr()?.port();
+                    let server_available = p2p.build_p2p_server_available_frame(
+                        peer_query.as_ref(),
+                        &hosted,
+                        kcp_port,
+                        local_device_type,
+                    );
+                    let local_addr = hosted.local_addr;
+                    let interface = hosted.interface.clone();
+                    let (release_tx, release_rx) = mpsc::channel();
+                    Ok((
+                        hosted,
+                        server_available,
+                        local_addr,
+                        interface,
+                        listener,
+                        release_tx,
+                        release_rx,
+                    ))
+                })();
+                match outcome {
+                    Ok((
+                        hosted,
+                        server_available,
+                        local_addr,
+                        interface,
+                        listener,
+                        release_tx,
+                        release_rx,
+                    )) => {
+                        if tx
+                            .send(Ok((
+                                server_available,
+                                local_addr,
+                                interface,
+                                listener,
+                                release_tx,
+                            )))
+                            .is_ok()
+                        {
+                            let _ = release_rx.recv();
+                        }
+                        drop(hosted);
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                    }
+                }
+            })?;
+
+        match rx.recv() {
+            Ok(Ok((server_available, local_addr, interface, listener, release_tx))) => Ok(Self {
+                server_available,
+                local_addr,
+                interface,
+                listener,
+                go_guard: LocalP2pGoGuard::new(release_tx, Some(holder)),
+            }),
+            Ok(Err(err)) => {
+                let _ = holder.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = holder.join();
+                anyhow::bail!("出站本地 Autonomous GO 建组线程意外退出")
+            }
+        }
+    }
+
+    /// 返回应通过 BLE GATT 发送给对端手机的 `ServerAvailable` 升级帧。
+    pub fn server_available(&self) -> &LogiConnUpgradeFrame {
+        &self.server_available
+    }
+
+    /// 返回本地 Autonomous GO 虚拟网卡绑定的私网 IPv4 地址。
+    pub fn local_addr(&self) -> std::net::Ipv4Addr {
+        self.local_addr
     }
 }
 

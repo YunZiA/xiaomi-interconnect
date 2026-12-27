@@ -493,14 +493,14 @@ mod winrt {
                     // 步骤 7：复核主 Wi-Fi 仍处于 Connected 且默认路由出口未被虚拟网卡抢占。
                     let primary_after = snapshot::snapshot_primary_network();
                     let virtual_guid = snapshot::interface_guid_for_ipv4(local_addr);
-                    if let Err(reason) = snapshot::verify_primary_network_intact(
+                    if let Err(primary_err) = snapshot::verify_primary_network_intact(
                         primary_before.as_ref(),
                         primary_after.as_ref(),
                         virtual_guid.as_deref(),
                     ) {
-                        warn!(%ssid, %local_addr, %reason, "Primary network check failed after virtual GO startup");
+                        warn!(%ssid, %local_addr, error = %primary_err, "Primary network check failed after virtual GO startup");
                         drop(guard);
-                        bail!("{reason}");
+                        return Err(primary_err.into());
                     }
 
                     info!(

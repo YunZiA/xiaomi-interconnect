@@ -388,6 +388,121 @@ pub enum WifiSelfTestPhase {
     Failed,
 }
 
+/// 两阶段无线网卡自检验证分级（运行时写入、脱敏过滤、应用模型与界面展示共用单一事实源）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WifiSelfTestGrade {
+    #[default]
+    Unverified,
+    Stage1Ready,
+    LocalGoVerified,
+    Verified,
+    Unstable,
+    Unsupported,
+    Cancelled,
+    Failed,
+}
+
+impl WifiSelfTestGrade {
+    /// 返回规范的序列化/传输标识符（PascalCase，与既有诊断契约保持一致）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unverified => "Unverified",
+            Self::Stage1Ready => "Stage1Ready",
+            Self::LocalGoVerified => "LocalGoVerified",
+            Self::Verified => "Verified",
+            Self::Unstable => "Unstable",
+            Self::Unsupported => "Unsupported",
+            Self::Cancelled => "Cancelled",
+            Self::Failed => "Failed",
+        }
+    }
+
+    /// 兼容解析 PascalCase 与 snake_case 分级字符串。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "unverified" => Some(Self::Unverified),
+            "stage1ready" | "stage1_ready" => Some(Self::Stage1Ready),
+            "localgoverified" | "local_go_verified" => Some(Self::LocalGoVerified),
+            "verified" => Some(Self::Verified),
+            "unstable" => Some(Self::Unstable),
+            "unsupported" => Some(Self::Unsupported),
+            "cancelled" | "canceled" => Some(Self::Cancelled),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    /// 返回面向诊断界面的统一中文标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Verified => "完整业务实测通过 (Verified)",
+            Self::LocalGoVerified => "本机并发建组就绪 (LocalGoVerified)",
+            Self::Stage1Ready => "静态环境检查通过",
+            Self::Unstable => "主网异常已降级 (Unstable)",
+            Self::Unsupported => "硬件或平台不支持并发建组",
+            Self::Cancelled => "已取消",
+            Self::Failed => "检测未通过",
+            Self::Unverified => "未执行实测",
+        }
+    }
+}
+
+/// 诊断快照中的当前通信路径枚举（运行时、脱敏层与界面展示共用单一事实源）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActiveDiagnosticPath {
+    #[default]
+    Idle,
+    Lan,
+    StaGo,
+    StaGc,
+    LegacySwitch,
+    WifiP2p,
+    Ble,
+}
+
+impl ActiveDiagnosticPath {
+    /// 返回规范的小写路径标识。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Lan => "lan",
+            Self::StaGo => "sta_go",
+            Self::StaGc => "sta_gc",
+            Self::LegacySwitch => "legacy_switch",
+            Self::WifiP2p => "wifi_p2p",
+            Self::Ble => "ble",
+        }
+    }
+
+    /// 兼容解析运行时、历史快照与脱敏层输入的路径字符串。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "idle" | "none" => Some(Self::Idle),
+            "lan" | "wlan" | "lan_wlan" => Some(Self::Lan),
+            "sta_go" | "virtual_go" | "concurrent_go" => Some(Self::StaGo),
+            "sta_gc" | "concurrent_gc" => Some(Self::StaGc),
+            "legacy_switch" | "switch_wifi" => Some(Self::LegacySwitch),
+            "wifi_p2p" | "p2p" => Some(Self::WifiP2p),
+            "ble" | "ble_gatt" => Some(Self::Ble),
+            _ => None,
+        }
+    }
+
+    /// 返回面向诊断界面的统一中文标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "空闲",
+            Self::Lan => "局域网",
+            Self::StaGo => "并发直连 (STA + GO)",
+            Self::StaGc => "并发直连 (STA + GC)",
+            Self::LegacySwitch => "切网直连",
+            Self::WifiP2p => "Wi-Fi 直连",
+            Self::Ble => "蓝牙",
+        }
+    }
+}
+
 /// 两阶段无线网卡兼容性自检报告（不含明文 MAC、SSID 或本地敏感路径）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WifiSelfTestReport {
@@ -397,6 +512,13 @@ pub struct WifiSelfTestReport {
     pub verification_grade: String,
     pub primary_interruptions: u32,
     pub summary: String,
+}
+
+impl WifiSelfTestReport {
+    /// 将 `verification_grade` 规范解析为单源枚举。
+    pub fn parsed_grade(&self) -> Option<WifiSelfTestGrade> {
+        WifiSelfTestGrade::parse(&self.verification_grade)
+    }
 }
 
 /// 提供给设置和诊断页的非敏感状态。不会回传账号、目录、设备标识或证书内容。

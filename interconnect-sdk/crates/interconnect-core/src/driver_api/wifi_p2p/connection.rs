@@ -93,3 +93,32 @@ impl NetworkAnomaly {
         )
     }
 }
+
+/// 驱动在建立或维护并发 P2P 虚拟接口期间直接观测到主网络受损时返回的结构化错误。
+///
+/// 即使驱动在返回错误前已自动清理临时虚拟接口、使系统默认路由恢复正常，
+/// 上层 `P2pPolicy` 与自检引擎仍可通过 `downcast_ref::<P2pPrimaryNetworkError>()`
+/// 提取准确异常类型，确保主网中断计数与 `Unstable` 熔断稳定生效。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct P2pPrimaryNetworkError {
+    pub anomaly: NetworkAnomaly,
+    pub message: String,
+}
+
+impl P2pPrimaryNetworkError {
+    /// 构造携带主网络异常分类的结构化错误。
+    pub fn new(anomaly: NetworkAnomaly, message: impl Into<String>) -> Self {
+        Self {
+            anomaly,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for P2pPrimaryNetworkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for P2pPrimaryNetworkError {}

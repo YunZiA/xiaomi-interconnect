@@ -11,10 +11,10 @@ use interconnect_core::driver_api::network::{
 };
 use interconnect_core::driver_api::wifi_p2p::{
     compute_network_fingerprint, desensitized_adapter_fingerprint, CapabilityState,
-    ConnectivityState, NetworkInterfaceId, P2pAssociation, P2pBackend, P2pCapabilities,
-    P2pJoinConfig, P2pJoinError, P2pJoinGuard, P2pJoinResult, P2pSessionToken, P2pStatus,
-    PrimaryNetworkSnapshot, RouteInfo, WifiBand, WifiBusType, WifiConcurrencyCapabilities,
-    WifiConnectionState, WifiInterfaceInfo, WifiVendor,
+    ConnectivityState, LiveWifiAssociation, NetworkInterfaceId, P2pAssociation, P2pBackend,
+    P2pCapabilities, P2pJoinConfig, P2pJoinError, P2pJoinGuard, P2pJoinResult, P2pSessionToken,
+    P2pStatus, PrimaryNetworkSnapshot, RouteInfo, WifiBand, WifiBusType,
+    WifiConcurrencyCapabilities, WifiConnectionState, WifiInterfaceInfo, WifiVendor,
 };
 use interconnect_core::driver_api::StopToken;
 use objc2::msg_send;
@@ -384,10 +384,10 @@ pub(super) fn snapshot_primary_network() -> Option<PrimaryNetworkSnapshot> {
         .map(IpAddr::V4)
         .collect();
     let default_route = default_route_info();
-    let connected = info.state == WifiConnectionState::Connected || !local_addresses.is_empty();
+    let connected = info.state == WifiConnectionState::Connected
+        || (info.state == WifiConnectionState::Unknown && !local_addresses.is_empty());
     let network_token = crate::network::preferred_lan_ssid().unwrap_or_default();
-    let gateway = default_route.as_ref().and_then(|route| route.gateway);
-    let network_fingerprint = compute_network_fingerprint(&iface_name, &network_token, gateway);
+    let network_fingerprint = compute_network_fingerprint(&iface_name, &network_token);
     let connectivity = if !connected {
         ConnectivityState::Disconnected
     } else if default_route.is_some() {
@@ -445,6 +445,28 @@ pub(super) fn local_wifi_info() -> Option<WifiInterfaceInfo> {
     })
 }
 
+/// 实时读取当前 macOS Wi-Fi 接口的连接状态与关联 SSID（受 macOS 定位权限遮蔽时回退 `None`）。
+pub(super) fn live_wifi_association() -> Option<LiveWifiAssociation> {
+    let info = local_wifi_info()?;
+    let connected_ssid = if info.state == WifiConnectionState::Connected {
+        autoreleasepool(|_| {
+            corewlan_default_interface()
+                .and_then(|iface| {
+                    let ssid_obj: *mut AnyObject = unsafe { msg_send![iface, ssid] };
+                    nsstring_to_string(ssid_obj)
+                })
+                .or_else(crate::network::preferred_lan_ssid)
+        })
+    } else {
+        None
+    };
+    Some(LiveWifiAssociation {
+        state: info.state,
+        connected_ssid,
+        interface: info.interface,
+    })
+}
+
 enum CoreWlanAssociateOutcome {
     Connected,
     NotFound,
@@ -456,7 +478,7 @@ fn corewlan_associate_once(
     ssid: &str,
     pwd: &str,
     target_bssid: &str,
-    active: &dyn Fn() -> bool,
+    will_associate: &dyn Fn() -> bool,
     attempted: &mut bool,
 ) -> CoreWlanAssociateOutcome {
     if is_background_scan_suppressed() {
@@ -495,8 +517,8 @@ fn corewlan_associate_once(
             }
         };
         let mut assoc_err: *mut AnyObject = ptr::null_mut();
-        // 扫描是阻塞调用，用户可能在扫描期间取消传输或收回入组许可。
-        if !active() {
+        // 扫描是阻塞调用，用户可能在扫描期间连接了其他 Wi-Fi、取消传输或收回入组许可。
+        if !will_associate() {
             return CoreWlanAssociateOutcome::Cancelled;
         }
         *attempted = true;
@@ -638,9 +660,11 @@ pub(super) fn join(
     cfg: &P2pJoinConfig,
     stop: &StopToken,
     permitted: &dyn Fn() -> bool,
+    will_associate: &dyn Fn() -> bool,
 ) -> anyhow::Result<P2pAssociation> {
     stop.check()?;
     let active = || !stop.is_stopped() && permitted();
+    let commit_associate = || !stop.is_stopped() && will_associate();
     let cancelled = || join_error(P2pJoinResult::Aborted, "入组已取消或许可已撤销");
     if !active() {
         return Err(cancelled());
@@ -700,7 +724,7 @@ pub(super) fn join(
             return Err(cancelled());
         }
         match corewlan_associate_once(
-            &ssid, pwd, cfg.mac_addr.trim(), &active, &mut guard.association_attempted,
+            &ssid, pwd, cfg.mac_addr.trim(), &commit_associate, &mut guard.association_attempted,
         ) {
             CoreWlanAssociateOutcome::Cancelled => return Err(cancelled()),
             CoreWlanAssociateOutcome::Connected => {
@@ -725,7 +749,7 @@ pub(super) fn join(
                         .min(total_deadline)
                         .saturating_duration_since(Instant::now());
                     if !remaining.is_zero() {
-                        if !active() {
+                        if !commit_associate() {
                             return Err(cancelled());
                         }
                         guard.association_attempted = true;

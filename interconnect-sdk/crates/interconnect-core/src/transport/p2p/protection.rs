@@ -101,7 +101,7 @@ impl NetworkProtectionGuard {
         };
 
         // 建组前主 Wi-Fi 本身未连接（例如有线联网 + Wi-Fi 空闲）：
-        // 若运行期用户主动连上了新 Wi-Fi，同样尊重用户操作。
+        // 若运行期用户主动连上了新 Wi-Fi，同样尊重用户操作并更新基线。
         if !base.connected {
             if let Some(cur) = current {
                 if cur.connected
@@ -109,6 +109,7 @@ impl NetworkProtectionGuard {
                     && cur.network_fingerprint != base.network_fingerprint
                 {
                     self.user_switched_wifi = true;
+                    self.baseline = Some(cur.clone());
                     return ProtectionVerdict::RespectUserWifiSwitch {
                         new_snapshot: cur.clone(),
                     };
@@ -131,6 +132,7 @@ impl NetworkProtectionGuard {
         };
 
         // 3. 优先判定用户是否已主动切换到新的 Wi-Fi（严禁抢回旧网）。
+        // 指纹仅反映 Wi-Fi 关联身份（不含默认网关），因此路由消失/被抢占不会误入此分支。
         if cur.connected
             && base.network_fingerprint != [0u8; 32]
             && cur.network_fingerprint != [0u8; 32]
@@ -138,6 +140,7 @@ impl NetworkProtectionGuard {
         {
             self.user_switched_wifi = true;
             self.ipv4_lost_since = None;
+            self.baseline = Some(cur.clone());
             return ProtectionVerdict::RespectUserWifiSwitch {
                 new_snapshot: cur.clone(),
             };
@@ -361,5 +364,113 @@ mod tests {
                 attempt_restore_primary: false,
             }
         );
+    }
+
+    #[test]
+    fn default_route_loss_with_real_fingerprint_triggers_abort_not_user_switch() {
+        use crate::driver_api::wifi_p2p::compute_network_fingerprint;
+
+        let base = PrimaryNetworkSnapshot {
+            connected: true,
+            interface: NetworkInterfaceId("wlan0".into()),
+            network_fingerprint: compute_network_fingerprint("wlan0", "fixture-home-5g"),
+            local_addresses: vec!["192.0.2.10".parse().unwrap()],
+            default_route: Some(RouteInfo {
+                interface: NetworkInterfaceId("wlan0".into()),
+                gateway: Some("192.0.2.1".parse().unwrap()),
+                metric: 25,
+            }),
+            frequency_mhz: Some(5745),
+            connectivity: ConnectivityState::Online,
+        };
+        let t0 = Instant::now();
+
+        // 场景 A：P2P 建组导致默认路由消失（网关变为 None），Wi-Fi 关联身份未变。
+        let route_lost = PrimaryNetworkSnapshot {
+            connected: true,
+            interface: NetworkInterfaceId("wlan0".into()),
+            network_fingerprint: compute_network_fingerprint("wlan0", "fixture-home-5g"),
+            local_addresses: vec!["192.0.2.10".parse().unwrap()],
+            default_route: None,
+            frequency_mhz: Some(5745),
+            connectivity: ConnectivityState::LocalOnly,
+        };
+        let mut guard = NetworkProtectionGuard::new(Some(base.clone()));
+        assert_eq!(
+            guard.evaluate(Some(&route_lost), t0),
+            ProtectionVerdict::AbortAndRecover {
+                anomaly: NetworkAnomaly::DefaultRouteHijacked,
+                mark_unstable: true,
+                attempt_restore_primary: true,
+            }
+        );
+        assert!(!guard.has_user_switched_wifi());
+
+        // 场景 B：默认路由被虚拟 GO 抢占且网关变化，不得误判为用户换网。
+        let route_hijacked = PrimaryNetworkSnapshot {
+            connected: true,
+            interface: NetworkInterfaceId("wlan0".into()),
+            network_fingerprint: compute_network_fingerprint("wlan0", "fixture-home-5g"),
+            local_addresses: vec!["192.0.2.10".parse().unwrap()],
+            default_route: Some(RouteInfo {
+                interface: NetworkInterfaceId("p2p-go0".into()),
+                gateway: Some("198.51.100.1".parse().unwrap()),
+                metric: 5,
+            }),
+            frequency_mhz: Some(5745),
+            connectivity: ConnectivityState::Online,
+        };
+        let mut guard2 = NetworkProtectionGuard::new(Some(base.clone()));
+        assert_eq!(
+            guard2.evaluate(Some(&route_hijacked), t0),
+            ProtectionVerdict::AbortAndRecover {
+                anomaly: NetworkAnomaly::DefaultRouteHijacked,
+                mark_unstable: true,
+                attempt_restore_primary: true,
+            }
+        );
+
+        // 场景 C：主 Wi-Fi 掉线瞬间 SSID 变空但残留旧 IPv4，空 token 指纹为全零，不会误判换网。
+        let disassociated = PrimaryNetworkSnapshot {
+            connected: true,
+            interface: NetworkInterfaceId("wlan0".into()),
+            network_fingerprint: compute_network_fingerprint("wlan0", ""),
+            local_addresses: vec!["192.0.2.10".parse().unwrap()],
+            default_route: None,
+            frequency_mhz: None,
+            connectivity: ConnectivityState::LocalOnly,
+        };
+        let mut guard3 = NetworkProtectionGuard::new(Some(base.clone()));
+        assert_eq!(
+            guard3.evaluate(Some(&disassociated), t0),
+            ProtectionVerdict::AbortAndRecover {
+                anomaly: NetworkAnomaly::DefaultRouteHijacked,
+                mark_unstable: true,
+                attempt_restore_primary: true,
+            }
+        );
+
+        // 场景 D：用户真正切换到另一个 SSID，正确识别为 RespectUserWifiSwitch。
+        let user_switched = PrimaryNetworkSnapshot {
+            connected: true,
+            interface: NetworkInterfaceId("wlan0".into()),
+            network_fingerprint: compute_network_fingerprint("wlan0", "fixture-cafe-5g"),
+            local_addresses: vec!["203.0.113.10".parse().unwrap()],
+            default_route: Some(RouteInfo {
+                interface: NetworkInterfaceId("wlan0".into()),
+                gateway: Some("203.0.113.1".parse().unwrap()),
+                metric: 25,
+            }),
+            frequency_mhz: Some(5180),
+            connectivity: ConnectivityState::Online,
+        };
+        let mut guard4 = NetworkProtectionGuard::new(Some(base));
+        assert_eq!(
+            guard4.evaluate(Some(&user_switched), t0),
+            ProtectionVerdict::RespectUserWifiSwitch {
+                new_snapshot: user_switched,
+            }
+        );
+        assert!(guard4.has_user_switched_wifi());
     }
 }

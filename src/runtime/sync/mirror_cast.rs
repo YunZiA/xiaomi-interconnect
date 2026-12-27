@@ -294,7 +294,8 @@ impl Runtime {
             self.check_native_mirror_run(stop)?;
             let learned = match &negotiated {
                 MirrorBleNegotiatedEndpoint::Lan { learned_d2d, .. }
-                | MirrorBleNegotiatedEndpoint::P2p { learned_d2d, .. } => *learned_d2d,
+                | MirrorBleNegotiatedEndpoint::P2p { learned_d2d, .. }
+                | MirrorBleNegotiatedEndpoint::LocalGo { learned_d2d, .. } => *learned_d2d,
             };
             if let Some(learned) = learned {
                 self.persist_mirror_d2d_key(
@@ -374,6 +375,68 @@ impl Runtime {
                         &matched_device.device_id,
                         peer_did.as_deref(),
                         kcp_addr,
+                        channel,
+                        stop,
+                    )?;
+                    self.plugin_host.cast.finish_operation(stop);
+                    Ok(())
+                }
+                MirrorBleNegotiatedEndpoint::LocalGo {
+                    hosted,
+                    cast_local_id,
+                    peer_logical_id,
+                    logi_conn_id_cast,
+                    channel_client,
+                    ..
+                } => {
+                    let local = self.sdk_host.snapshot().local_device;
+                    let go_addr = std::net::SocketAddr::new(
+                        std::net::IpAddr::V4(hosted.local_addr()),
+                        0,
+                    );
+                    let dial = P2pDial {
+                        opening: P2pOpening::Resume {
+                            local: cast_local_id,
+                            remote: peer_logical_id,
+                            id: logi_conn_id_cast,
+                        },
+                        request: business_request(
+                            true,
+                            MIRROR_CAST_FULL_SERVICE_NAME.into(),
+                            channel_client.connection_private_data_for_app(MIRROR_CAST_PACKAGE),
+                            MIRROR_CAST_TRUST_LEVEL,
+                            15_000,
+                            32,
+                        ),
+                        channel: &channel_client,
+                        identity: identity.as_ref(),
+                        credential: local_cred.as_ref(),
+                        keys: d2d_keys.as_ref(),
+                        peer_key_index,
+                        fallback_short_id: self.local_ble_short_id(),
+                        device_name: &local.device_name,
+                        device_type: identity.as_ref().map_or(local.device_type, |id| id.device_type),
+                    };
+                    let channel = dial.accept_hosted(
+                        &self.p2p_policy,
+                        hosted,
+                        stop,
+                        || self.check_native_mirror_run(stop),
+                        |key| {
+                            self.persist_mirror_d2d_key(
+                                stop,
+                                &data_dir,
+                                &dev_id_upper,
+                                peer_did.as_deref(),
+                                key,
+                            )
+                        },
+                    )?;
+                    drop(ble_handoff);
+                    self.run_mirror_data_loop(
+                        &matched_device.device_id,
+                        peer_did.as_deref(),
+                        go_addr,
                         channel,
                         stop,
                     )?;

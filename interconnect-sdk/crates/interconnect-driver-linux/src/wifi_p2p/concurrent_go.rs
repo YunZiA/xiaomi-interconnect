@@ -229,13 +229,22 @@ fn generate_go_credentials(cfg: &P2pHostConfig) -> (String, String) {
     (ssid, passphrase)
 }
 
-/// 校核并发虚拟接口建立后主网络与默认路由未被破坏或劫持。
+/// 校核并发虚拟接口建立后主网络与默认路由未被破坏或劫持，失败时返回结构化 `P2pPrimaryNetworkError`。
 pub(super) fn verify_primary_network_intact(
     before: Option<&PrimaryNetworkSnapshot>,
     after: Option<&PrimaryNetworkSnapshot>,
     virt_iface: &str,
 ) -> Result<()> {
+    use interconnect_core::driver_api::wifi_p2p::{NetworkAnomaly, P2pPrimaryNetworkError};
+
     let Some(after) = after else {
+        if before.is_some_and(|b| b.connected) {
+            return Err(P2pPrimaryNetworkError::new(
+                NetworkAnomaly::AdapterResetOrRemoved,
+                "建立并发虚拟接口后无法观测主无线网卡状态，主网络可能已中断",
+            )
+            .into());
+        }
         return Ok(());
     };
     if after
@@ -243,21 +252,45 @@ pub(super) fn verify_primary_network_intact(
         .as_ref()
         .is_some_and(|route| route.interface.0 == virt_iface)
     {
-        bail!("并发虚拟接口 {virt_iface} 接管了系统默认路由，已中止并发直连");
+        return Err(P2pPrimaryNetworkError::new(
+            NetworkAnomaly::DefaultRouteHijacked,
+            format!("并发虚拟接口 {virt_iface} 接管了系统默认路由，已中止并发直连"),
+        )
+        .into());
     }
     if let Some(before) = before {
+        let user_switched_wifi = after.connected
+            && before.network_fingerprint != [0u8; 32]
+            && after.network_fingerprint != [0u8; 32]
+            && after.network_fingerprint != before.network_fingerprint;
+        if user_switched_wifi {
+            return Ok(());
+        }
         if before.connected && !after.connected {
-            bail!("建立并发虚拟接口后主 Wi-Fi 意外断开，已中止并清理并发直连");
+            return Err(P2pPrimaryNetworkError::new(
+                NetworkAnomaly::PrimaryWifiDisconnected,
+                "建立并发虚拟接口后主 Wi-Fi 意外断开，已中止并清理并发直连",
+            )
+            .into());
         }
         if let Some(before_route) = before.default_route.as_ref() {
             match after.default_route.as_ref() {
-                None => bail!("建立并发虚拟接口后原默认路由消失，已中止并清理并发直连"),
+                None => {
+                    return Err(P2pPrimaryNetworkError::new(
+                        NetworkAnomaly::DefaultRouteHijacked,
+                        "建立并发虚拟接口后原默认路由消失，已中止并清理并发直连",
+                    )
+                    .into());
+                }
                 Some(after_route) if after_route.interface != before_route.interface => {
-                    bail!(
-                        "建立并发虚拟接口后默认路由出口从 {} 变更为 {}，已中止并发直连",
-                        before_route.interface.0,
-                        after_route.interface.0
-                    );
+                    return Err(P2pPrimaryNetworkError::new(
+                        NetworkAnomaly::DefaultRouteHijacked,
+                        format!(
+                            "建立并发虚拟接口后默认路由出口从 {} 变更为 {}，已中止并发直连",
+                            before_route.interface.0, after_route.interface.0
+                        ),
+                    )
+                    .into());
                 }
                 _ => {}
             }

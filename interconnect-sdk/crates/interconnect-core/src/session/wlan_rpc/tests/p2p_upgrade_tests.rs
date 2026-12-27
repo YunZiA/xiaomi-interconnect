@@ -125,6 +125,10 @@ impl HostAdapter for MockLanHost {
     fn local_network_identity(&self) -> LocalNetworkIdentity {
         LocalNetworkIdentity::default()
     }
+
+    fn wifi_direct_mode(&self) -> crate::driver_api::wifi_p2p::WifiDirectMode {
+        crate::driver_api::wifi_p2p::WifiDirectMode::AllowSwitch
+    }
 }
 
 struct CaptureP2pServices {

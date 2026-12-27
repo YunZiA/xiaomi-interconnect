@@ -104,6 +104,15 @@ pub struct WifiInterfaceInfo {
     pub interface: Option<NetworkInterfaceId>,
 }
 
+/// 绕过短期缓存实时采样的本机无线网卡关联快照，用于入组各阶段区分「网卡空闲」「已关联本次目标 GO」与「用户刚连上其他 Wi-Fi」。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveWifiAssociation {
+    pub state: WifiConnectionState,
+    /// 当前已关联网络的 SSID（平台或权限不可读时为 `None`）。
+    pub connected_ssid: Option<String>,
+    pub interface: Option<NetworkInterfaceId>,
+}
+
 /// 独占关联所需资源并在释放时恢复网络。守卫仅由取得它的工作线程持有，
 /// 以兼容具有线程约束的原生 API 句柄。驱动不得将恢复责任转移给业务。
 pub trait P2pJoinGuard {}
@@ -123,6 +132,17 @@ pub trait WifiP2pDriver: Send + Sync + 'static {
     fn capabilities(&self) -> P2pCapabilities;
     /// 查询本机无线接口当前状态与工作频率；不可用时返回 `None`。
     fn local_wifi_info(&self) -> Option<WifiInterfaceInfo>;
+
+    /// 绕过驱动内部短期状态缓存（如 Windows 的 5 秒 `wifi_state` 缓存）实时读取无线网卡关联状态与当前 SSID。
+    /// 默认从 `local_wifi_info()` 派生；具备缓存或可读取实时关联 SSID 的平台驱动必须覆盖本方法。
+    fn live_wifi_association(&self) -> Option<LiveWifiAssociation> {
+        self.local_wifi_info().map(|info| LiveWifiAssociation {
+            state: info.state,
+            connected_ssid: None,
+            interface: info.interface,
+        })
+    }
+
     /// 按给定参数加入对端 GO 组；在 `stop` 触发时须尽快中止并返回错误。
     fn join_group(&self, config: &P2pJoinConfig, stop: StopToken)
         -> anyhow::Result<P2pAssociation>;
@@ -134,6 +154,22 @@ pub trait WifiP2pDriver: Send + Sync + 'static {
         stop.check()?;
         anyhow::ensure!(active(), "Wi-Fi 入组许可已撤销");
         self.join_group(config, stop)
+    }
+
+    /// 带关联提交临界点复核的客户端入组入口：
+    /// - 扫描探测阶段调用 `active()` 复核最新状态；
+    /// - 驱动完成扫描、即将向操作系统写入/激活 `config.ssid` 关联前调用 `will_associate()`，
+    ///   执行最后一次关联前实时网卡校验（拦截扫描期用户刚连接其他 Wi-Fi 的竞态），
+    ///   通过后将入组状态切换至「目标网络关联中」。
+    /// 默认转发至 `join_group_while`（保持全程处于关联前校验模式，直到 `join_group_while` 返回）。
+    fn join_group_staged(
+        &self,
+        config: &P2pJoinConfig,
+        stop: StopToken,
+        active: &dyn Fn() -> bool,
+        _will_associate: &dyn Fn() -> bool,
+    ) -> anyhow::Result<P2pAssociation> {
+        self.join_group_while(config, stop, active)
     }
 
     /// 返回无线网卡的五态并发能力画像；默认由旧 `capabilities()` 保守派生。

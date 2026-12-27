@@ -2126,7 +2126,7 @@ fn admit_and_respond_inbound_request(
         }
         return Ok(InboundRequestOutcome::DropRoute);
     }
-    match decide_inbound_p2p_upgrade(profile, p2p.map(Arc::as_ref), host, &request, upgrade, local_info, auth) {
+    match decide_inbound_p2p_upgrade(profile, &route.wire_service, p2p.map(Arc::as_ref), host, &request, upgrade, local_info, auth) {
         InboundP2pDecision::PrepareLocalGo {
             peer_on_lan,
             server_query,

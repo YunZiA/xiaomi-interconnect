@@ -104,7 +104,7 @@ impl WifiP2pDriver for LinuxWifiP2pDriver {
                 !self.concurrency_capabilities().sta_gc.is_usable_for_concurrent()
             }
             P2pAction::JoinLegacySwitchSta => self
-                .local_wifi_info()
+                .live_wifi_association()
                 .is_none_or(|info| info.state != WifiConnectionState::Disconnected),
         }
     }
@@ -156,9 +156,63 @@ impl WifiP2pDriver for LinuxWifiP2pDriver {
         })
     }
 
+    fn live_wifi_association(&self) -> Option<LiveWifiAssociation> {
+        let info = self.local_wifi_info()?;
+        let iface_name = info
+            .interface
+            .as_ref()
+            .map(|id| id.0.as_str())
+            .filter(|s| !s.is_empty());
+        if let Some((state, ssid)) = iface_name.and_then(nl80211::query_live_iw_link) {
+            let connected_ssid = if state == WifiConnectionState::Connected {
+                ssid.or_else(|| {
+                    crate::network::preferred_lan_ssid().filter(|s| !s.trim().is_empty())
+                })
+            } else {
+                None
+            };
+            return Some(LiveWifiAssociation {
+                state,
+                connected_ssid,
+                interface: info.interface,
+            });
+        }
+        let connected_ssid = (info.state == WifiConnectionState::Connected)
+            .then(crate::network::preferred_lan_ssid)
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        Some(LiveWifiAssociation {
+            state: info.state,
+            connected_ssid,
+            interface: info.interface,
+        })
+    }
+
     fn join_group(&self, cfg: &P2pJoinConfig, stop: StopToken) -> anyhow::Result<P2pAssociation> {
+        self.join_group_staged(cfg, stop, &|| true, &|| true)
+    }
+
+    fn join_group_while(
+        &self,
+        cfg: &P2pJoinConfig,
+        stop: StopToken,
+        active: &dyn Fn() -> bool,
+    ) -> anyhow::Result<P2pAssociation> {
+        self.join_group_staged(cfg, stop, active, active)
+    }
+
+    fn join_group_staged(
+        &self,
+        cfg: &P2pJoinConfig,
+        stop: StopToken,
+        active: &dyn Fn() -> bool,
+        will_associate: &dyn Fn() -> bool,
+    ) -> anyhow::Result<P2pAssociation> {
+        stop.check()?;
+        anyhow::ensure!(active(), "Wi-Fi 入组许可已撤销");
         self.diagnostics.join_recorded(cfg, stop, |cfg, stop| {
-            let (local_addr, interface, guard) = native::connect(cfg, stop)?;
+            let (local_addr, interface, guard) =
+                native::connect_staged(cfg, stop, active, will_associate)?;
             Ok(P2pAssociation {
                 local_addr: local_addr.into(),
                 interface: NetworkInterfaceId(interface),

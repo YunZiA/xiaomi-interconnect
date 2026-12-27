@@ -115,7 +115,7 @@ impl WifiP2pDriver for WindowsWifiP2pDriver {
                 CapabilityState::Advertised | CapabilityState::Verified
             ),
             P2pAction::JoinLegacySwitchSta => self
-                .local_wifi_info()
+                .live_wifi_association()
                 .is_none_or(|info| info.state != WifiConnectionState::Disconnected),
         }
     }
@@ -172,12 +172,50 @@ impl WifiP2pDriver for WindowsWifiP2pDriver {
         })
     }
 
+    fn live_wifi_association(&self) -> Option<LiveWifiAssociation> {
+        let (state, connected_ssid, interface) = native::live_wlan_association(&self.wifi_state);
+        Some(LiveWifiAssociation {
+            state,
+            connected_ssid,
+            interface: interface.map(NetworkInterfaceId),
+        })
+    }
+
     fn join_group(&self, cfg: &P2pJoinConfig, stop: StopToken) -> anyhow::Result<P2pAssociation> {
+        self.join_group_staged(cfg, stop, &|| true, &|| true)
+    }
+
+    fn join_group_while(
+        &self,
+        cfg: &P2pJoinConfig,
+        stop: StopToken,
+        active: &dyn Fn() -> bool,
+    ) -> anyhow::Result<P2pAssociation> {
+        self.join_group_staged(cfg, stop, active, active)
+    }
+
+    fn join_group_staged(
+        &self,
+        cfg: &P2pJoinConfig,
+        stop: StopToken,
+        active: &dyn Fn() -> bool,
+        will_associate: &dyn Fn() -> bool,
+    ) -> anyhow::Result<P2pAssociation> {
+        clear_wifi_caches(&self.wifi_state, &self.mac_frequency);
+        stop.check()?;
+        anyhow::ensure!(active(), "Wi-Fi 入组许可已撤销");
         let wifi_state = Arc::clone(&self.wifi_state);
         let mac_frequency = Arc::clone(&self.mac_frequency);
         let suppress_scan = self.is_background_scan_suppressed();
         self.diagnostics.join_recorded(cfg, stop, |cfg, stop| {
-            let (local_addr, interface, guard) = native::join(cfg, stop, suppress_scan)?;
+            let (local_addr, interface, guard) = native::join_staged(
+                cfg,
+                stop,
+                suppress_scan,
+                Some(&wifi_state),
+                active,
+                will_associate,
+            )?;
             // 入组切换 BSS 后立即清空缓存，使后续 ClientIntroduction 读取新关联 GO 的真实频率。
             clear_wifi_caches(&wifi_state, &mac_frequency);
             Ok(P2pAssociation {

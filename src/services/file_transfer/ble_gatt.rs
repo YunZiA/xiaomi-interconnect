@@ -164,14 +164,14 @@ impl MiShareGattSession {
             wire.app_id, wire.platform_type, 2, mode.certificate_type().try_into()?,
         );
         // MacBook 先打开 BLE Basic 通道，文件获准后再查询手机的临时网络。
-        // 统一经 P2pPolicy 动作级门控判定是否允许直连升级，避免未授权时触发切网。
-        let mut request_p2p = p2p.service_upgrade_allowed(&service_name, false)
-            && p2p.p2p_upgrade_allowed(false)
-            && (p2p.allow_host_autonomous_go(&service_name, false)
-                || p2p.allow_client_join_for_service(&service_name, false));
+        // 统一经 P2pPolicy 动作级与单源策略引擎判定实际允许声明的角色（client / server），
+        // 绝不在仅允许本地 GO 建组时向手机谎称 can_be_client = true。
+        let (can_join_client, can_host_go) = p2p.allowed_outbound_p2p_roles(&service_name, false);
+        let mut request_p2p = can_join_client || can_host_go;
         anyhow::ensure!(!native || request_p2p, "异网直连不可用，请将手机和 Mac 连接到同一局域网");
         let p2p_upgrade = (request_p2p && !native)
-            .then(|| p2p.build_p2p_upgrade_query_frame());
+            .then(|| p2p.build_p2p_upgrade_query_frame_for_service(&service_name, false))
+            .flatten();
         let request_frame = business_request(
             false,
             service_name.clone(),
@@ -502,12 +502,10 @@ impl MiShareGattSession {
                                     }
                                     if let Some(transfer) = upgrade.accepted(resp.request_id, logi_conn_id, peer_task_id.clone())? {
                                         let keys = auth_state.active_keys.as_ref().context("互传基础通道尚未认证")?;
+                                        let (can_client, can_host) =
+                                            p2p.allowed_outbound_p2p_roles(&service_name, false);
                                         anyhow::ensure!(
-                                            p2p.service_upgrade_allowed(&service_name, false)
-                                                && p2p.p2p_upgrade_allowed(false)
-                                                && (p2p.allow_host_autonomous_go(&service_name, false)
-                                                    || p2p.allow_client_join_for_service(&service_name, false))
-                                                && !cancel(),
+                                            (can_client || can_host) && !cancel(),
                                             "异网许可已撤销，请在同一局域网重试"
                                         );
                                         let credential = local_cred.context("缺少互传数据通道认证材料")?;
@@ -594,6 +592,117 @@ impl MiShareGattSession {
                                     }
                                 }
                                 if let Some(ref upg) = inner.upgrade {
+                                    if let Some(ref peer_query) = upg.server_query {
+                                        if request_p2p
+                                            && !is_mc_frame
+                                            && logi.encrypt
+                                            && peer_query.can_be_client
+                                            && p2p.allow_host_autonomous_go(&service_name, false)
+                                        {
+                                            if let Some(keys) = auth_state.active_keys.as_ref() {
+                                                let local_device_type = identity
+                                                    .as_ref()
+                                                    .map_or(mode.device_type(), |id| id.device_type);
+                                                if matches!(
+                                                    inner.frame,
+                                                    Some(logi_conn_inner_frame::Frame::Response(ref r))
+                                                        if r.status == 0
+                                                ) {
+                                                    let ack_local = if native { 3 } else { basic::LOCAL };
+                                                    let ack_remote = if native {
+                                                        u8::try_from(logi.local_id).unwrap_or(peer_logical_id)
+                                                    } else {
+                                                        peer_logical_id
+                                                    };
+                                                    let _ = auth_state
+                                                        .acknowledge(
+                                                            self,
+                                                            (ack_local, ack_remote, logi.logi_conn_id),
+                                                            None,
+                                                        )
+                                                        .await;
+                                                }
+                                                use crate::host::logging::{FallbackRoute, Reason, Stage, Timer};
+                                                let timer = Timer::start(Stage::P2p);
+                                                match interconnect_core::sdk::protocol::p2p::PreparedOutboundLocalGo::prepare(
+                                                    p2p,
+                                                    &service_name,
+                                                    false,
+                                                    Some(peer_query),
+                                                    local_device_type,
+                                                    stop,
+                                                ) {
+                                                    Ok(prepared) => {
+                                                        let avail_inner = crate::continuity::wire::netbus_frame::upgrade_inner_frame(
+                                                            prepared.server_available().clone(),
+                                                        );
+                                                        let send_local = if native { 3 } else { basic::LOCAL };
+                                                        let send_remote = u8::try_from(logi.local_id)
+                                                            .ok()
+                                                            .filter(|&id| id != 0)
+                                                            .unwrap_or(peer_logical_id);
+                                                        let avail_pkt = encode_logical_packet(
+                                                            send_local,
+                                                            send_remote,
+                                                            logi.logi_conn_id,
+                                                            &avail_inner,
+                                                            Some(keys),
+                                                        )?;
+                                                        self.write_payload(&avail_pkt).await?;
+                                                        let approval = upgrade.take_offer(logi, logi_conn_id)?;
+                                                        let result = ft_engine.send_file_via_hosted_p2p_kcp_with_progress(
+                                                            prepared,
+                                                            file_path,
+                                                            &meta,
+                                                            approval,
+                                                            local_device_name,
+                                                            fallback_short_id,
+                                                            auth_state.active_keys.as_ref(),
+                                                            auth_state
+                                                                .completed_key()
+                                                                .map(|_| auth_state.peer_key_index)
+                                                                .or(peer_key_index),
+                                                            local_cred,
+                                                            identity.as_ref(),
+                                                            local_device_info,
+                                                            p2p,
+                                                            stop,
+                                                            cancel,
+                                                            &mut progress_cb,
+                                                        );
+                                                        timer.finish(result.is_err().then_some(Reason::Unavailable));
+                                                        match result {
+                                                            Ok(_) => {
+                                                                progress_cb(file_size, true);
+                                                                return Ok("并发直连 (STA + GO)".to_string());
+                                                            }
+                                                            Err(error)
+                                                                if cancel()
+                                                                    || stop.is_stopped()
+                                                                    || mode == crate::host::device_profile::DeviceMode::MacBook
+                                                                    || error.is::<super::engine::MishareBusinessPhaseError>() =>
+                                                            {
+                                                                return Err(error);
+                                                            }
+                                                            Err(error) => {
+                                                                Timer::fallback(FallbackRoute::P2pToBle, Reason::Unavailable);
+                                                                warn!(%error, "出站本地 Autonomous GO 尚未进入业务阶段，继续 BLE 传输");
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(error) => {
+                                                        timer.finish(Some(Reason::Unavailable));
+                                                        if native {
+                                                            return Err(error);
+                                                        }
+                                                        Timer::fallback(FallbackRoute::P2pToBle, Reason::Unavailable);
+                                                        warn!(%error, "出站本地 Autonomous GO 建组失败，继续 BLE 传输");
+                                                    }
+                                                }
+                                                continue;
+                                            }
+                                        }
+                                    }
                                     if let Some(ref avail) = upg.server_available {
                                         if !request_p2p || is_mc_frame
                                             || !logi.encrypt || auth_state.active_keys.is_none()

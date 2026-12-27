@@ -6,8 +6,8 @@
 
 use super::native;
 use interconnect_core::driver_api::wifi_p2p::{
-    compute_network_fingerprint, ConnectivityState, NetworkInterfaceId, PrimaryNetworkSnapshot,
-    RouteInfo,
+    compute_network_fingerprint, ConnectivityState, NetworkAnomaly, NetworkInterfaceId,
+    P2pPrimaryNetworkError, PrimaryNetworkSnapshot, RouteInfo,
 };
 use std::net::{IpAddr, Ipv4Addr};
 use windows::core::GUID;
@@ -67,9 +67,7 @@ fn capture_primary_network_with_handle(handle: HANDLE) -> Option<PrimaryNetworkS
 
     let local_addresses = primary_interface_ipv4s(&primary.guid);
     let default_route = query_default_ipv4_route();
-    let gateway = default_route.as_ref().and_then(|route| route.gateway);
-    let network_fingerprint =
-        compute_network_fingerprint(&interface_guid, &network_token, gateway);
+    let network_fingerprint = compute_network_fingerprint(&interface_guid, &network_token);
 
     let frequency_mhz = if connected {
         native::bss_frequency_mhz(handle, &primary.guid)
@@ -257,7 +255,7 @@ pub(super) fn verify_primary_network_intact(
     before: Option<&PrimaryNetworkSnapshot>,
     after: Option<&PrimaryNetworkSnapshot>,
     virtual_interface_luid_guid: Option<&str>,
-) -> Result<(), &'static str> {
+) -> Result<(), P2pPrimaryNetworkError> {
     let Some(before) = before else {
         return Ok(());
     };
@@ -265,24 +263,45 @@ pub(super) fn verify_primary_network_intact(
         return Ok(());
     }
     let Some(after) = after else {
-        return Err("建组后无法观测主无线网卡状态，主网络可能已中断");
+        return Err(P2pPrimaryNetworkError::new(
+            NetworkAnomaly::AdapterResetOrRemoved,
+            "建组后无法观测主无线网卡状态，主网络可能已中断",
+        ));
     };
+    let user_switched_wifi = after.connected
+        && before.network_fingerprint != [0u8; 32]
+        && after.network_fingerprint != [0u8; 32]
+        && after.network_fingerprint != before.network_fingerprint;
+    if user_switched_wifi {
+        return Ok(());
+    }
     if !after.connected {
-        return Err("建组后主 Wi-Fi 意外断开，已立即停止虚拟 GO 保护主网络");
+        return Err(P2pPrimaryNetworkError::new(
+            NetworkAnomaly::PrimaryWifiDisconnected,
+            "建组后主 Wi-Fi 意外断开，已立即停止虚拟 GO 保护主网络",
+        ));
     }
     if let Some(before_route) = before.default_route.as_ref() {
         match after.default_route.as_ref() {
             None => {
-                return Err("建组后系统默认路由丢失，已立即停止虚拟 GO 保护主网络");
+                return Err(P2pPrimaryNetworkError::new(
+                    NetworkAnomaly::DefaultRouteHijacked,
+                    "建组后系统默认路由丢失，已立即停止虚拟 GO 保护主网络",
+                ));
             }
             Some(after_route) => {
-                if let Some(virt_guid) = virtual_interface_luid_guid {
-                    if !virt_guid.is_empty()
+                let hijacked_by_virtual = virtual_interface_luid_guid.is_some_and(|virt_guid| {
+                    !virt_guid.is_empty()
                         && after_route.interface.0.eq_ignore_ascii_case(virt_guid)
                         && !before_route.interface.0.eq_ignore_ascii_case(virt_guid)
-                    {
-                        return Err("建组后系统默认路由被虚拟 GO 网卡抢占，已立即停止虚拟 GO");
-                    }
+                });
+                let route_iface_changed =
+                    !after_route.interface.0.eq_ignore_ascii_case(&before_route.interface.0);
+                if hijacked_by_virtual || route_iface_changed {
+                    return Err(P2pPrimaryNetworkError::new(
+                        NetworkAnomaly::DefaultRouteHijacked,
+                        "建组后系统默认路由被虚拟 GO 网卡抢占或偏离原出口，已立即停止虚拟 GO",
+                    ));
                 }
             }
         }

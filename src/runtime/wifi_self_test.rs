@@ -9,55 +9,59 @@
 use super::Runtime;
 use crate::application_events::Domain;
 use crate::host::device_profile::{
-    SelfTestStepStatus, WifiSelfTestPhase, WifiSelfTestReport, WifiSelfTestStep,
+    SelfTestStepStatus, WifiSelfTestGrade, WifiSelfTestPhase, WifiSelfTestReport, WifiSelfTestStep,
 };
 use interconnect_core::driver_api::{
     wifi_p2p::{
-        AdapterVerificationLevel, CapabilityState, P2pAction, P2pHostConfig, P2pStatus, WifiBand,
-        WifiConnectionState, WifiP2pDriver,
+        AdapterVerificationLevel, CapabilityState, NetworkAnomaly, P2pAction, P2pHostConfig,
+        P2pPrimaryNetworkError, P2pStatus, WifiBand, WifiConnectionState, WifiDirectMode,
+        WifiP2pDriver,
     },
     StopToken,
 };
 use interconnect_core::sdk::{
     host_adapter::HostAdapter,
     protocol::p2p::{builtin_compatibility_rules, evaluate_compatibility_rules, ProtectionVerdict},
-    P2pPolicy,
+    P2pPolicy, P2pPreference,
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
 
-/// 运行时持有的无线网卡两阶段自检状态管理器。
+/// 运行时持有的无线网卡两阶段自检状态管理器（单锁维护代次、取消令牌与报告，消除取消竞态）。
 #[derive(Default)]
 pub(crate) struct WifiSelfTestManager {
-    report: Mutex<WifiSelfTestReport>,
-    active_stop: Mutex<Option<StopToken>>,
+    state: Mutex<WifiSelfTestState>,
+}
+
+#[derive(Default)]
+struct WifiSelfTestState {
+    generation: u64,
+    active_stop: Option<StopToken>,
+    report: WifiSelfTestReport,
 }
 
 impl WifiSelfTestManager {
     /// 读取当前最新的脱敏自检报告快照。
     pub(crate) fn report(&self) -> WifiSelfTestReport {
-        self.report
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .report
             .clone()
     }
 
-    /// 取消正在执行的自检，将未完成步骤标记为 `Skipped` 并返回最新报告。
+    /// 取消正在执行的自检，递增任务代次防止旧线程写回覆盖，返回最新报告。
     pub(crate) fn cancel(&self) -> WifiSelfTestReport {
-        if let Some(stop) = self
-            .active_stop
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        if let Some(stop) = state.active_stop.take() {
             stop.request_stop();
         }
-        let mut report = self.report.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(
-            report.phase,
+            state.report.phase,
             WifiSelfTestPhase::RunningStage1 | WifiSelfTestPhase::RunningStage2
         ) {
-            for step in &mut report.steps {
+            for step in &mut state.report.steps {
                 if matches!(
                     step.status,
                     SelfTestStepStatus::Pending | SelfTestStepStatus::Running
@@ -68,29 +72,25 @@ impl WifiSelfTestManager {
                     }
                 }
             }
-            report.phase = WifiSelfTestPhase::Cancelled;
-            report.verification_grade = "cancelled".into();
-            report.summary = "已取消无线网卡自检，临时资源已清理".into();
+            state.report.phase = WifiSelfTestPhase::Cancelled;
+            state.report.verification_grade = WifiSelfTestGrade::Cancelled.as_str().into();
+            state.report.summary = "已取消无线网卡自检，临时资源已清理".into();
         }
-        report.clone()
+        state.report.clone()
     }
 
-    fn begin(&self, stage: u8, phase: WifiSelfTestPhase) -> StopToken {
+    fn begin(&self, stage: u8, phase: WifiSelfTestPhase) -> (u64, StopToken) {
         let stop = StopToken::default();
-        if let Some(prev) = self
-            .active_stop
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(stop.clone())
-        {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        if let Some(prev) = state.active_stop.replace(stop.clone()) {
             prev.request_stop();
         }
-        let mut report = self.report.lock().unwrap_or_else(|e| e.into_inner());
-        *report = WifiSelfTestReport {
+        state.report = WifiSelfTestReport {
             phase,
             stage,
             steps: Vec::new(),
-            verification_grade: "unverified".into(),
+            verification_grade: WifiSelfTestGrade::Unverified.as_str().into(),
             primary_interruptions: 0,
             summary: if stage == 1 {
                 "正在执行阶段 1 基础静态与环境检测…".into()
@@ -98,13 +98,17 @@ impl WifiSelfTestManager {
                 "正在执行阶段 2 受控并发建组实测…".into()
             },
         };
-        stop
+        (state.generation, stop)
     }
 
-    fn finish(&self, next: WifiSelfTestReport) -> WifiSelfTestReport {
-        *self.active_stop.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let mut report = self.report.lock().unwrap_or_else(|e| e.into_inner());
-        *report = next.clone();
+    fn finish(&self, generation: u64, next: WifiSelfTestReport) -> WifiSelfTestReport {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.generation != generation {
+            // 过期任务绝不覆盖新代次报告，也不得清空新任务的取消令牌。
+            return state.report.clone();
+        }
+        state.active_stop = None;
+        state.report = next.clone();
         next
     }
 }
@@ -132,6 +136,20 @@ fn has_non_virtual_192_168_137_conflict(
     })
 }
 
+/// 真实绑定虚拟网卡 IPv4 地址校验本地 UDP 监听能力；严禁回退至回环地址掩盖绑定失败。
+fn bind_virtual_adapter_udp(addr: Ipv4Addr) -> std::io::Result<()> {
+    let socket = UdpSocket::bind(SocketAddr::from((addr, 0)))?;
+    let bound = socket.local_addr()?;
+    if bound.ip() == IpAddr::V4(addr) && bound.port() != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "绑定的本地 UDP 地址与虚拟网卡地址不一致",
+        ))
+    }
+}
+
 /// 执行阶段 2 受控并发实测的纯核心逻辑（便于离线单测注入模拟驱动与主网故障）。
 pub(crate) fn run_stage2_controlled_probe(
     driver: &dyn WifiP2pDriver,
@@ -139,6 +157,24 @@ pub(crate) fn run_stage2_controlled_probe(
     firewall: &crate::platform::firewall::FirewallProfileSnapshot,
     authenticated_peer_probe: Option<bool>,
     stop: &StopToken,
+) -> WifiSelfTestReport {
+    run_stage2_controlled_probe_with_binder(
+        driver,
+        policy,
+        firewall,
+        authenticated_peer_probe,
+        stop,
+        bind_virtual_adapter_udp,
+    )
+}
+
+fn run_stage2_controlled_probe_with_binder(
+    driver: &dyn WifiP2pDriver,
+    policy: &P2pPolicy,
+    firewall: &crate::platform::firewall::FirewallProfileSnapshot,
+    authenticated_peer_probe: Option<bool>,
+    stop: &StopToken,
+    udp_binder: impl FnOnce(Ipv4Addr) -> std::io::Result<()>,
 ) -> WifiSelfTestReport {
     let mut steps = Vec::with_capacity(10);
     let mut primary_interruptions = 0u32;
@@ -148,7 +184,7 @@ pub(crate) fn run_stage2_controlled_probe(
             phase: WifiSelfTestPhase::Cancelled,
             stage: 2,
             steps,
-            verification_grade: "cancelled".into(),
+            verification_grade: WifiSelfTestGrade::Cancelled.as_str().into(),
             primary_interruptions,
             summary: "阶段 2 自检已取消".into(),
         };
@@ -178,7 +214,23 @@ pub(crate) fn run_stage2_controlled_probe(
         ),
     });
 
-    // 2. Wi-Fi Direct 服务与能力复核
+    // 2. Wi-Fi Direct 模式与能力复核（仅局域网或禁用直连时严禁调用驱动建组）
+    if policy.effective_wifi_direct_mode() == WifiDirectMode::LanOnly
+        || policy.p2p_preference() == P2pPreference::Never
+    {
+        steps.push(step(
+            2,
+            "复核 Wi-Fi Direct 服务与热点冲突",
+            SelfTestStepStatus::Skipped,
+            "当前直连模式为「仅使用局域网」（或已禁用 Wi-Fi Direct），未建立临时虚拟网卡",
+        ));
+        return permission_revoked_stage2(
+            steps,
+            "仅局域网模式下跳过虚拟网卡实测",
+            "当前处于「仅使用局域网」模式，已跳过虚拟网卡建组实测；如需验证并发直连能力，请先切换为智能连接模式",
+        );
+    }
+
     let caps = policy.effective_concurrency_capabilities();
     let can_host_go = driver.capabilities().host_autonomous_go
         && caps.sta_go.is_usable_for_concurrent();
@@ -199,7 +251,7 @@ pub(crate) fn run_stage2_controlled_probe(
             phase: WifiSelfTestPhase::Failed,
             stage: 2,
             steps,
-            verification_grade: "unsupported".into(),
+            verification_grade: WifiSelfTestGrade::Unsupported.as_str().into(),
             primary_interruptions,
             summary: "当前无线网卡不支持不切主网的并发建组，建议优先使用同一局域网".into(),
         };
@@ -213,6 +265,15 @@ pub(crate) fn run_stage2_controlled_probe(
 
     if stop.is_stopped() {
         return cancelled_stage2(steps, primary_interruptions);
+    }
+    if policy.effective_wifi_direct_mode() == WifiDirectMode::LanOnly
+        || policy.p2p_preference() == P2pPreference::Never
+    {
+        return permission_revoked_stage2(
+            steps,
+            "直连模式已切换为仅局域网，跳过虚拟建组",
+            "直连模式已切换为仅局域网，已中止阶段 2 自检（未计入主网中断）",
+        );
     }
 
     // 3. 创建临时虚拟网卡 Autonomous GO
@@ -231,18 +292,36 @@ pub(crate) fn run_stage2_controlled_probe(
             group
         }
         Err(err) => {
+            let revoked = policy.effective_wifi_direct_mode() == WifiDirectMode::LanOnly
+                || policy.p2p_preference() == P2pPreference::Never
+                || err
+                    .downcast_ref::<P2pPrimaryNetworkError>()
+                    .is_some_and(|e| !e.anomaly.marks_adapter_unstable());
+            if revoked {
+                steps.push(step(
+                    3,
+                    "创建临时虚拟网卡 Autonomous GO",
+                    SelfTestStepStatus::Skipped,
+                    "建组期间直连许可已撤销，已跳过虚拟网卡建组",
+                ));
+                return permission_revoked_stage2(
+                    steps,
+                    "直连许可已撤销，跳过后续探测",
+                    "自检期间直连模式已切换为仅局域网，已安全中止实测（不计入主网中断）",
+                );
+            }
             steps.push(step(
                 3,
                 "创建临时虚拟网卡 Autonomous GO",
                 SelfTestStepStatus::Failed,
                 format!("建组失败：{err}"),
             ));
-            // 建组失败后立即检查主网是否被误伤。
-            if let ProtectionVerdict::AbortAndRecover { anomaly, .. } =
-                policy.poll_network_protection(&mut guard)
+            // 建组失败后立即从结构化驱动错误或主网保护守卫提取异常，确保驱动自清理后仍触发熔断。
+            if policy
+                .record_driver_error_anomaly(P2pAction::HostAutonomousGo, &err, Some(&mut guard))
+                .is_some()
             {
                 primary_interruptions = primary_interruptions.saturating_add(1);
-                policy.record_concurrent_session_unstable(P2pAction::HostAutonomousGo, anomaly);
             }
             for idx in 4..=10u8 {
                 steps.push(step(idx, stage2_title(idx), SelfTestStepStatus::Skipped, "虚拟建组未成功，跳过后续步骤"));
@@ -252,9 +331,9 @@ pub(crate) fn run_stage2_controlled_probe(
                 stage: 2,
                 steps,
                 verification_grade: if primary_interruptions > 0 {
-                    "unstable".into()
+                    WifiSelfTestGrade::Unstable.as_str().into()
                 } else {
-                    "failed".into()
+                    WifiSelfTestGrade::Failed.as_str().into()
                 },
                 primary_interruptions,
                 summary: "虚拟网卡建组失败，已保护主网络并中止实测".into(),
@@ -320,7 +399,27 @@ pub(crate) fn run_stage2_controlled_probe(
                 "检测到用户手动切换 Wi-Fi，已尊重用户操作并停止旧网恢复",
             ));
         }
-        ProtectionVerdict::AbortAndRecover { anomaly, .. } => {
+        ProtectionVerdict::AbortAndRecover {
+            anomaly,
+            mark_unstable,
+            ..
+        } => {
+            // 严格区分用户撤销直连许可（例如切换至仅局域网模式）与真实主网故障：
+            // 许可撤销只中止并清理临时虚拟接口，绝不计入主网中断次数，也不得标记 Unstable 熔断。
+            if !mark_unstable || !anomaly.marks_adapter_unstable() {
+                drop(hosted);
+                steps.push(step(
+                    5,
+                    "复核主 Wi-Fi 关联保持状态",
+                    SelfTestStepStatus::Skipped,
+                    "自检期间直连许可被撤销（如切换至仅局域网模式），已立即中止并释放临时虚拟接口",
+                ));
+                return permission_revoked_stage2(
+                    steps,
+                    "直连许可已撤销，跳过后续探测",
+                    "自检期间直连模式已切换为仅局域网，已安全清理临时虚拟接口（不计入主网中断）",
+                );
+            }
             main_healthy = false;
             primary_interruptions = primary_interruptions.saturating_add(1);
             policy.record_concurrent_session_unstable(P2pAction::HostAutonomousGo, anomaly);
@@ -364,11 +463,16 @@ pub(crate) fn run_stage2_controlled_probe(
         ));
     }
 
-    // 7. 本地 KCP UDP 监听端口绑定与防火墙状态校验
-    let bind_addr = SocketAddr::from((local_go_addr, 0));
-    let bind_result = UdpSocket::bind(bind_addr).or_else(|_| UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)));
+    // 7. 本地 KCP UDP 监听端口绑定与防火墙状态校验（必须真实绑定虚拟网卡地址，严禁回退回环地址）
+    let bind_result = if valid_ip {
+        udp_binder(local_go_addr)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "虚拟网卡未获取有效私网 IPv4 地址",
+        ))
+    };
     let step7_ok = bind_result.is_ok();
-    drop(bind_result);
     if step7_ok {
         let fw_warn = firewall.supported && firewall.probe_ok && !firewall.public_allowed;
         steps.push(step(
@@ -386,11 +490,15 @@ pub(crate) fn run_stage2_controlled_probe(
             },
         ));
     } else {
+        let err_detail = bind_result
+            .err()
+            .map(|e| format!("无法在虚拟网卡地址上绑定本地 UDP 监听端口：{e}"))
+            .unwrap_or_else(|| "无法在虚拟网卡地址上绑定本地 UDP 监听端口".into());
         steps.push(step(
             7,
             "校验本地 KCP 监听端口绑定与防火墙状态",
             SelfTestStepStatus::Failed,
-            "无法在虚拟网卡地址上绑定本地 UDP 监听端口",
+            err_detail,
         ));
     }
 
@@ -443,33 +551,67 @@ pub(crate) fn run_stage2_controlled_probe(
         }
     };
 
-    // 10. 显式释放临时虚拟接口并复核主网
+    // 10. 显式释放临时虚拟接口并复核主网（清理阶段触发主网异常必须计入失败并熔断，绝不假通过；
+    //     若仅因用户切换至仅局域网导致许可撤销，则按取消收口且不计入主网中断）
     drop(hosted);
-    let cleanup_ok = !matches!(
-        policy.poll_network_protection(&mut guard),
-        ProtectionVerdict::AbortAndRecover { .. }
-    );
-    steps.push(step(
-        10,
-        "清理临时虚拟接口与配置复核",
-        if cleanup_ok {
-            SelfTestStepStatus::Passed
-        } else {
-            SelfTestStepStatus::Warning
-        },
-        if cleanup_ok {
-            "临时虚拟接口与守卫已彻底释放，主网正常"
-        } else {
-            "临时虚拟接口已释放，主网仍在恢复稳定中"
-        },
-    ));
+    let mut cleanup_ok = true;
+    match policy.poll_network_protection(&mut guard) {
+        ProtectionVerdict::AbortAndRecover {
+            anomaly,
+            mark_unstable,
+            ..
+        } if !mark_unstable || anomaly == NetworkAnomaly::PermissionRevoked || !anomaly.marks_adapter_unstable() =>
+        {
+            steps.push(step(
+                10,
+                "清理临时虚拟接口与配置复核",
+                SelfTestStepStatus::Passed,
+                "临时虚拟接口已彻底释放；检测到直连模式已切换为仅局域网，本次自检按取消收口",
+            ));
+            return WifiSelfTestReport {
+                phase: WifiSelfTestPhase::Cancelled,
+                stage: 2,
+                steps,
+                verification_grade: WifiSelfTestGrade::Cancelled.as_str().into(),
+                primary_interruptions: 0,
+                summary: "自检期间直连模式已切换为仅局域网，已安全清理临时虚拟接口（不计入主网中断）"
+                    .into(),
+            };
+        }
+        ProtectionVerdict::AbortAndRecover {
+            anomaly,
+            mark_unstable,
+            ..
+        } => {
+            cleanup_ok = false;
+            main_healthy = false;
+            primary_interruptions = primary_interruptions.saturating_add(1);
+            if mark_unstable {
+                policy.record_concurrent_session_unstable(P2pAction::HostAutonomousGo, anomaly);
+            }
+            steps.push(step(
+                10,
+                "清理临时虚拟接口与配置复核",
+                SelfTestStepStatus::Failed,
+                format!("释放临时虚拟接口后检测到主网络异常（{}），已记录 Unstable 熔断", anomaly.as_str()),
+            ));
+        }
+        _ => {
+            steps.push(step(
+                10,
+                "清理临时虚拟接口与配置复核",
+                SelfTestStepStatus::Passed,
+                "临时虚拟接口与守卫已彻底释放，主网正常",
+            ));
+        }
+    }
 
-    if primary_interruptions > 0 || !main_healthy {
+    if primary_interruptions > 0 || !main_healthy || !cleanup_ok {
         return WifiSelfTestReport {
             phase: WifiSelfTestPhase::Failed,
             stage: 2,
             steps,
-            verification_grade: "unstable".into(),
+            verification_grade: WifiSelfTestGrade::Unstable.as_str().into(),
             primary_interruptions,
             summary: format!(
                 "并发实测触发 {primary_interruptions} 次主网络中断，已将本网卡标记为 Unstable 熔断以保护上网"
@@ -482,7 +624,7 @@ pub(crate) fn run_stage2_controlled_probe(
             phase: WifiSelfTestPhase::Failed,
             stage: 2,
             steps,
-            verification_grade: "failed".into(),
+            verification_grade: WifiSelfTestGrade::Failed.as_str().into(),
             primary_interruptions,
             summary: "虚拟网卡建组后地址或端口校验未通过，建议优先使用同局域网连接".into(),
         };
@@ -494,7 +636,7 @@ pub(crate) fn run_stage2_controlled_probe(
             phase: WifiSelfTestPhase::Completed,
             stage: 2,
             steps,
-            verification_grade: "verified".into(),
+            verification_grade: WifiSelfTestGrade::Verified.as_str().into(),
             primary_interruptions: 0,
             summary: "已完成已认证手机并发直连闭环且主网零中断，并发能力已晋升为 Verified".into(),
         }
@@ -507,7 +649,7 @@ pub(crate) fn run_stage2_controlled_probe(
                 phase: WifiSelfTestPhase::Completed,
                 stage: 2,
                 steps,
-                verification_grade: "verified".into(),
+                verification_grade: WifiSelfTestGrade::Verified.as_str().into(),
                 primary_interruptions: 0,
                 summary: "本机并发建组与主网保持正常，保留此前已认证手机闭环的 Verified 等级".into(),
             }
@@ -516,7 +658,7 @@ pub(crate) fn run_stage2_controlled_probe(
                 phase: WifiSelfTestPhase::Completed,
                 stage: 2,
                 steps,
-                verification_grade: "local_go_verified".into(),
+                verification_grade: WifiSelfTestGrade::LocalGoVerified.as_str().into(),
                 primary_interruptions: 0,
                 summary: "本机并发建组与主网保持就绪（LocalGoVerified）；需与已认证手机完成一次真实直连后晋升 Verified".into(),
             }
@@ -548,9 +690,28 @@ fn cancelled_stage2(mut steps: Vec<WifiSelfTestStep>, primary_interruptions: u32
         phase: WifiSelfTestPhase::Cancelled,
         stage: 2,
         steps,
-        verification_grade: "cancelled".into(),
+        verification_grade: WifiSelfTestGrade::Cancelled.as_str().into(),
         primary_interruptions,
         summary: "阶段 2 自检已取消，临时虚拟接口已清理".into(),
+    }
+}
+
+fn permission_revoked_stage2(
+    mut steps: Vec<WifiSelfTestStep>,
+    skip_detail: &'static str,
+    summary: &'static str,
+) -> WifiSelfTestReport {
+    let next_idx = (steps.len() as u8).saturating_add(1);
+    for idx in next_idx..=10 {
+        steps.push(step(idx, stage2_title(idx), SelfTestStepStatus::Skipped, skip_detail));
+    }
+    WifiSelfTestReport {
+        phase: WifiSelfTestPhase::Cancelled,
+        stage: 2,
+        steps,
+        verification_grade: WifiSelfTestGrade::Cancelled.as_str().into(),
+        primary_interruptions: 0,
+        summary: summary.into(),
     }
 }
 
@@ -574,7 +735,7 @@ impl Runtime {
         self: &Arc<Self>,
         include_stage2: bool,
     ) -> anyhow::Result<WifiSelfTestReport> {
-        let stop = self.wifi_self_test.begin(
+        let (generation, stop) = self.wifi_self_test.begin(
             if include_stage2 { 2 } else { 1 },
             if include_stage2 {
                 WifiSelfTestPhase::RunningStage2
@@ -589,7 +750,7 @@ impl Runtime {
             self.run_stage1_static_checks(&firewall, &stop)
         } else {
             // 本机自检不主动向在线手机发送业务请求以免触发手机弹窗，固定传 None；
-            // 若该网卡此前已通过真实并发会话晋升 Verified 则保留该等级，否则严格封顶 local_go_verified。
+            // 若该网卡此前已通过真实并发会话晋升 Verified 则保留该等级，否则严格封顶 LocalGoVerified。
             run_stage2_controlled_probe(
                 self.p2p_policy.driver(),
                 &self.p2p_policy,
@@ -599,7 +760,7 @@ impl Runtime {
             )
         };
 
-        let saved = self.wifi_self_test.finish(report);
+        let saved = self.wifi_self_test.finish(generation, report);
         self.changes.notify(Domain::Device);
         Ok(saved)
     }
@@ -752,10 +913,12 @@ impl Runtime {
         let existing_record = records
             .iter()
             .find(|r| !caps.adapter_fingerprint.is_empty() && r.adapter_fingerprint == caps.adapter_fingerprint);
-        let grade = existing_record.map_or("unverified", |rec| match rec.verification_level {
-            AdapterVerificationLevel::Verified => "verified",
-            AdapterVerificationLevel::LocalGoVerified => "local_go_verified",
-            AdapterVerificationLevel::None => "unverified",
+        let grade = existing_record.map_or(WifiSelfTestGrade::Stage1Ready, |rec| {
+            match rec.verification_level {
+                AdapterVerificationLevel::Verified => WifiSelfTestGrade::Verified,
+                AdapterVerificationLevel::LocalGoVerified => WifiSelfTestGrade::LocalGoVerified,
+                AdapterVerificationLevel::None => WifiSelfTestGrade::Stage1Ready,
+            }
         });
         let interruptions = existing_record.map_or(0, |r| r.primary_interruptions);
         steps.push(step(
@@ -764,7 +927,7 @@ impl Runtime {
             SelfTestStepStatus::Passed,
             format!(
                 "历史等级={} · 主网中断累计={} · 命中修正规则={}",
-                grade,
+                grade.as_str(),
                 interruptions,
                 if matched.disable_concurrent_go
                     || matched.disable_concurrent_gc
@@ -785,7 +948,7 @@ impl Runtime {
                 phase: WifiSelfTestPhase::Cancelled,
                 stage: 1,
                 steps,
-                verification_grade: "cancelled".into(),
+                verification_grade: WifiSelfTestGrade::Cancelled.as_str().into(),
                 primary_interruptions: interruptions,
                 summary: "阶段 1 静态检测已取消".into(),
             };
@@ -795,7 +958,7 @@ impl Runtime {
             phase: WifiSelfTestPhase::Stage1Ready,
             stage: 1,
             steps,
-            verification_grade: grade.into(),
+            verification_grade: grade.as_str().into(),
             primary_interruptions: interruptions,
             summary: "阶段 1 基础静态与环境检测完成（零断网风险）；可点击执行阶段 2 受控并发实测".into(),
         }
@@ -926,10 +1089,19 @@ mod tests {
         });
         let policy = P2pPolicy::new(driver.clone(), interconnect_core::sdk::P2pPreference::Auto);
         let fw = FirewallProfileSnapshot::default();
-        let report =
-            run_stage2_controlled_probe(driver.as_ref(), &policy, &fw, None, &StopToken::default());
+        let report = run_stage2_controlled_probe_with_binder(
+            driver.as_ref(),
+            &policy,
+            &fw,
+            None,
+            &StopToken::default(),
+            |_| Ok(()),
+        );
         assert_eq!(report.phase, WifiSelfTestPhase::Completed);
-        assert_eq!(report.verification_grade, "local_go_verified");
+        assert_eq!(
+            report.verification_grade,
+            WifiSelfTestGrade::LocalGoVerified.as_str()
+        );
         assert_eq!(report.primary_interruptions, 0);
         assert_eq!(report.steps.len(), 10);
         assert!(guard_dropped.load(Ordering::Acquire), "临时虚拟接口守卫必须释放");
@@ -951,15 +1123,19 @@ mod tests {
         });
         let policy = P2pPolicy::new(driver.clone(), interconnect_core::sdk::P2pPreference::Auto);
         let fw = FirewallProfileSnapshot::default();
-        let report = run_stage2_controlled_probe(
+        let report = run_stage2_controlled_probe_with_binder(
             driver.as_ref(),
             &policy,
             &fw,
             Some(true),
             &StopToken::default(),
+            |_| Ok(()),
         );
         assert_eq!(report.phase, WifiSelfTestPhase::Completed);
-        assert_eq!(report.verification_grade, "verified");
+        assert_eq!(
+            report.verification_grade,
+            WifiSelfTestGrade::Verified.as_str()
+        );
         assert_eq!(report.primary_interruptions, 0);
         assert_eq!(
             policy.effective_concurrency_capabilities().sta_go,
@@ -978,10 +1154,19 @@ mod tests {
         });
         let policy = P2pPolicy::new(driver.clone(), interconnect_core::sdk::P2pPreference::Auto);
         let fw = FirewallProfileSnapshot::default();
-        let report =
-            run_stage2_controlled_probe(driver.as_ref(), &policy, &fw, None, &StopToken::default());
+        let report = run_stage2_controlled_probe_with_binder(
+            driver.as_ref(),
+            &policy,
+            &fw,
+            None,
+            &StopToken::default(),
+            |_| Ok(()),
+        );
         assert_eq!(report.phase, WifiSelfTestPhase::Failed);
-        assert_eq!(report.verification_grade, "unstable");
+        assert_eq!(
+            report.verification_grade,
+            WifiSelfTestGrade::Unstable.as_str()
+        );
         assert!(report.primary_interruptions >= 1);
         assert!(guard_dropped.load(Ordering::Acquire));
         assert_eq!(
@@ -1002,10 +1187,19 @@ mod tests {
         let policy = P2pPolicy::new(driver.clone(), interconnect_core::sdk::P2pPreference::Auto);
         policy.record_concurrent_session_verified(P2pAction::HostAutonomousGo);
         let fw = FirewallProfileSnapshot::default();
-        let report =
-            run_stage2_controlled_probe(driver.as_ref(), &policy, &fw, None, &StopToken::default());
+        let report = run_stage2_controlled_probe_with_binder(
+            driver.as_ref(),
+            &policy,
+            &fw,
+            None,
+            &StopToken::default(),
+            |_| Ok(()),
+        );
         assert_eq!(report.phase, WifiSelfTestPhase::Completed);
-        assert_eq!(report.verification_grade, "verified");
+        assert_eq!(
+            report.verification_grade,
+            WifiSelfTestGrade::Verified.as_str()
+        );
         assert_eq!(report.steps[7].status, SelfTestStepStatus::Skipped);
         assert_eq!(
             policy.effective_concurrency_capabilities().sta_go,
@@ -1028,6 +1222,404 @@ mod tests {
         stop.request_stop();
         let report = run_stage2_controlled_probe(driver.as_ref(), &policy, &fw, None, &stop);
         assert_eq!(report.phase, WifiSelfTestPhase::Cancelled);
-        assert_eq!(report.verification_grade, "cancelled");
+        assert_eq!(
+            report.verification_grade,
+            WifiSelfTestGrade::Cancelled.as_str()
+        );
+    }
+
+    #[test]
+    fn stage2_real_udp_bind_fails_without_localhost_fallback_on_unassigned_virtual_ip() {
+        let guard_dropped = Arc::new(AtomicBool::new(false));
+        let driver = Arc::new(MockStage2Driver {
+            host_ok: true,
+            drop_primary_after_host: false,
+            hosted_once: AtomicBool::new(false),
+            guard_dropped: Arc::clone(&guard_dropped),
+        });
+        let policy = P2pPolicy::new(driver.clone(), interconnect_core::sdk::P2pPreference::Auto);
+        let fw = FirewallProfileSnapshot::default();
+        // 真实 UdpSocket::bind 绑定未挂载在本机的 192.168.137.1，绝不可回退 127.0.0.1 假通过。
+        let report =
+            run_stage2_controlled_probe(driver.as_ref(), &policy, &fw, None, &StopToken::default());
+        assert_eq!(report.phase, WifiSelfTestPhase::Failed);
+        assert_eq!(
+            report.verification_grade,
+            WifiSelfTestGrade::Failed.as_str()
+        );
+        assert_eq!(report.steps[6].status, SelfTestStepStatus::Failed);
+        assert!(guard_dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn stage2_cleanup_primary_loss_marks_unstable_instead_of_false_pass() {
+        struct CleanupBreakDriver {
+            guard_dropped: Arc<AtomicBool>,
+        }
+        impl WifiP2pDriver for CleanupBreakDriver {
+            fn capabilities(&self) -> P2pCapabilities {
+                P2pCapabilities {
+                    join_legacy_ap: true,
+                    discover_group: true,
+                    host_autonomous_go: true,
+                }
+            }
+            fn concurrency_capabilities(&self) -> WifiConcurrencyCapabilities {
+                WifiConcurrencyCapabilities {
+                    vendor: WifiVendor::Intel,
+                    bus_type: WifiBusType::Pcie,
+                    driver_version: Some("23.50.0.1".into()),
+                    os_version: Some("Windows 11".into()),
+                    adapter_fingerprint: "fixture-cleanup-break-fp".into(),
+                    sta_go: CapabilityState::Advertised,
+                    ..Default::default()
+                }
+            }
+            fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+                Some(WifiInterfaceInfo {
+                    state: WifiConnectionState::Connected,
+                    frequency_mhz: 5745,
+                    ..Default::default()
+                })
+            }
+            fn snapshot_primary_network(&self) -> Option<PrimaryNetworkSnapshot> {
+                let broken = self.guard_dropped.load(Ordering::Acquire);
+                Some(PrimaryNetworkSnapshot {
+                    connected: !broken,
+                    interface: NetworkInterfaceId("wlan0".into()),
+                    network_fingerprint: [0x44; 32],
+                    local_addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))],
+                    default_route: (!broken).then(|| RouteInfo {
+                        interface: NetworkInterfaceId("wlan0".into()),
+                        gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+                        metric: 20,
+                    }),
+                    frequency_mhz: Some(5745),
+                    connectivity: if broken {
+                        ConnectivityState::Disconnected
+                    } else {
+                        ConnectivityState::Online
+                    },
+                })
+            }
+            fn join_group(
+                &self,
+                _: &P2pJoinConfig,
+                _: StopToken,
+            ) -> anyhow::Result<P2pAssociation> {
+                anyhow::bail!("unused")
+            }
+            fn host_group(
+                &self,
+                _: &P2pHostConfig,
+                _: StopToken,
+            ) -> anyhow::Result<P2pHostedGroup> {
+                Ok(P2pHostedGroup {
+                    ssid: "DIRECT-fixture".into(),
+                    passphrase: "fixture-pass".into(),
+                    local_addr: Ipv4Addr::new(192, 0, 2, 1),
+                    interface: NetworkInterfaceId("p2p-virt0".into()),
+                    channel_or_freq: 5745,
+                    mac_addr: String::new(),
+                    guard: Box::new(DummyGuard(Arc::clone(&self.guard_dropped))),
+                })
+            }
+        }
+
+        let driver = Arc::new(CleanupBreakDriver {
+            guard_dropped: Arc::new(AtomicBool::new(false)),
+        });
+        let policy = P2pPolicy::new(driver.clone(), interconnect_core::sdk::P2pPreference::Auto);
+        let report = run_stage2_controlled_probe_with_binder(
+            driver.as_ref(),
+            &policy,
+            &FirewallProfileSnapshot::default(),
+            None,
+            &StopToken::default(),
+            |_| Ok(()),
+        );
+        assert_eq!(report.phase, WifiSelfTestPhase::Failed);
+        assert_eq!(
+            report.verification_grade,
+            WifiSelfTestGrade::Unstable.as_str()
+        );
+        assert_eq!(report.steps[9].status, SelfTestStepStatus::Failed);
+        assert!(report.primary_interruptions >= 1);
+        assert_eq!(
+            policy.effective_concurrency_capabilities().sta_go,
+            CapabilityState::Unstable
+        );
+    }
+
+    #[test]
+    fn self_test_manager_generation_prevents_stale_finish_from_clobbering_new_run() {
+        let mgr = WifiSelfTestManager::default();
+        let (gen1, stop1) = mgr.begin(2, WifiSelfTestPhase::RunningStage2);
+        assert!(!stop1.is_stopped());
+
+        let cancelled = mgr.cancel();
+        assert!(stop1.is_stopped());
+        assert_eq!(cancelled.phase, WifiSelfTestPhase::Cancelled);
+
+        let (gen2, stop2) = mgr.begin(2, WifiSelfTestPhase::RunningStage2);
+        assert!(gen2 > gen1);
+        assert!(!stop2.is_stopped());
+
+        // 旧任务延迟退出调用 finish(gen1, ...)：既不能覆盖 gen2 报告，也不能清除 gen2 的取消令牌。
+        let stale_report = WifiSelfTestReport {
+            phase: WifiSelfTestPhase::Failed,
+            stage: 2,
+            steps: Vec::new(),
+            verification_grade: WifiSelfTestGrade::Failed.as_str().into(),
+            primary_interruptions: 0,
+            summary: "旧任务结果".into(),
+        };
+        let after_stale = mgr.finish(gen1, stale_report);
+        assert_eq!(after_stale.phase, WifiSelfTestPhase::RunningStage2);
+        assert_eq!(mgr.report().phase, WifiSelfTestPhase::RunningStage2);
+
+        // 此时再次 cancel 仍能准确触发 stop2。
+        let _ = mgr.cancel();
+        assert!(stop2.is_stopped());
+    }
+
+    #[test]
+    fn stage2_lan_only_mode_skips_virtual_go_without_fault_or_interruption() {
+        use interconnect_core::driver_api::wifi_p2p::{
+            P2pAssociation, P2pCapabilities, P2pHostedGroup, P2pJoinConfig, P2pJoinGuard,
+            WifiConcurrencyCapabilities,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingGoDriver {
+            host_calls: AtomicUsize,
+        }
+        struct NoopGuard;
+        impl P2pJoinGuard for NoopGuard {}
+        impl WifiP2pDriver for CountingGoDriver {
+            fn capabilities(&self) -> P2pCapabilities {
+                P2pCapabilities {
+                    join_legacy_ap: true,
+                    discover_group: true,
+                    host_autonomous_go: true,
+                }
+            }
+            fn concurrency_capabilities(&self) -> WifiConcurrencyCapabilities {
+                WifiConcurrencyCapabilities {
+                    adapter_fingerprint: "fixture-lan-only-selftest".into(),
+                    sta_go: CapabilityState::Advertised,
+                    ..Default::default()
+                }
+            }
+            fn local_wifi_info(&self) -> Option<interconnect_core::driver_api::wifi_p2p::WifiInterfaceInfo> {
+                None
+            }
+            fn join_group(
+                &self,
+                _: &P2pJoinConfig,
+                _: StopToken,
+            ) -> anyhow::Result<P2pAssociation> {
+                anyhow::bail!("unused")
+            }
+            fn host_group(
+                &self,
+                _: &P2pHostConfig,
+                _: StopToken,
+            ) -> anyhow::Result<P2pHostedGroup> {
+                self.host_calls.fetch_add(1, Ordering::Release);
+                Ok(P2pHostedGroup {
+                    ssid: "DIRECT-fixture".into(),
+                    passphrase: "fixture-pass".into(),
+                    local_addr: Ipv4Addr::new(192, 0, 2, 1),
+                    interface: interconnect_core::driver_api::wifi_p2p::NetworkInterfaceId(
+                        "p2p-virt0".into(),
+                    ),
+                    channel_or_freq: 5745,
+                    mac_addr: String::new(),
+                    guard: Box::new(NoopGuard),
+                })
+            }
+        }
+
+        struct LanOnlyHost;
+        impl HostAdapter for LanOnlyHost {
+            fn snapshot(&self) -> interconnect_core::sdk::host_adapter::HostSnapshot {
+                unreachable!()
+            }
+            fn hardware_descriptor(&self) -> interconnect_core::sdk::HardwareDescriptor {
+                unreachable!()
+            }
+            fn local_interfaces(&self) -> Vec<interconnect_core::sdk::host_adapter::LocalInterfaceInfo> {
+                Vec::new()
+            }
+            fn local_network_identity(&self) -> interconnect_core::sdk::host_adapter::LocalNetworkIdentity {
+                Default::default()
+            }
+            fn wifi_direct_mode(&self) -> WifiDirectMode {
+                WifiDirectMode::LanOnly
+            }
+        }
+
+        let driver = Arc::new(CountingGoDriver {
+            host_calls: AtomicUsize::new(0),
+        });
+        let policy = P2pPolicy::new(driver.clone(), P2pPreference::Auto)
+            .with_host(Arc::new(LanOnlyHost));
+        let report = run_stage2_controlled_probe_with_binder(
+            driver.as_ref(),
+            &policy,
+            &FirewallProfileSnapshot::default(),
+            None,
+            &StopToken::default(),
+            |_| Ok(()),
+        );
+        assert_eq!(
+            driver.host_calls.load(Ordering::Acquire),
+            0,
+            "LanOnly 模式下阶段 2 自检严禁调用 driver.host_group()"
+        );
+        assert_eq!(report.phase, WifiSelfTestPhase::Cancelled);
+        assert_eq!(
+            report.verification_grade,
+            WifiSelfTestGrade::Cancelled.as_str()
+        );
+        assert_eq!(report.primary_interruptions, 0);
+        assert_eq!(policy.primary_interruption_count(), 0);
+        assert_eq!(
+            policy.effective_concurrency_capabilities().sta_go,
+            CapabilityState::Advertised
+        );
+    }
+
+    #[test]
+    fn stage2_mid_run_switch_to_lan_only_revokes_cleanly_without_counting_interruption_or_unstable() {
+        use interconnect_core::driver_api::wifi_p2p::{
+            ConnectivityState, NetworkInterfaceId, P2pAssociation, P2pCapabilities,
+            P2pHostedGroup, P2pJoinConfig, P2pJoinGuard, PrimaryNetworkSnapshot, RouteInfo,
+            WifiConcurrencyCapabilities,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SwitchableModeHost {
+            mode: Mutex<WifiDirectMode>,
+        }
+        impl HostAdapter for SwitchableModeHost {
+            fn snapshot(&self) -> interconnect_core::sdk::host_adapter::HostSnapshot {
+                unreachable!()
+            }
+            fn hardware_descriptor(&self) -> interconnect_core::sdk::HardwareDescriptor {
+                unreachable!()
+            }
+            fn local_interfaces(&self) -> Vec<interconnect_core::sdk::host_adapter::LocalInterfaceInfo> {
+                Vec::new()
+            }
+            fn local_network_identity(&self) -> interconnect_core::sdk::host_adapter::LocalNetworkIdentity {
+                Default::default()
+            }
+            fn wifi_direct_mode(&self) -> WifiDirectMode {
+                *self.mode.lock().unwrap()
+            }
+        }
+
+        struct DropFlagGuard(Arc<AtomicBool>);
+        impl P2pJoinGuard for DropFlagGuard {}
+        impl Drop for DropFlagGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        struct ModeRevokingGoDriver {
+            host: Arc<SwitchableModeHost>,
+            hosted_dropped: Arc<AtomicBool>,
+        }
+        impl WifiP2pDriver for ModeRevokingGoDriver {
+            fn capabilities(&self) -> P2pCapabilities {
+                P2pCapabilities {
+                    join_legacy_ap: true,
+                    discover_group: true,
+                    host_autonomous_go: true,
+                }
+            }
+            fn concurrency_capabilities(&self) -> WifiConcurrencyCapabilities {
+                WifiConcurrencyCapabilities {
+                    adapter_fingerprint: "fixture-midrun-lanonly".into(),
+                    sta_go: CapabilityState::Advertised,
+                    ..Default::default()
+                }
+            }
+            fn local_wifi_info(&self) -> Option<interconnect_core::driver_api::wifi_p2p::WifiInterfaceInfo> {
+                None
+            }
+            fn snapshot_primary_network(&self) -> Option<PrimaryNetworkSnapshot> {
+                Some(PrimaryNetworkSnapshot {
+                    connected: true,
+                    interface: NetworkInterfaceId("wlan0".into()),
+                    network_fingerprint: [0x66; 32],
+                    local_addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))],
+                    default_route: Some(RouteInfo {
+                        interface: NetworkInterfaceId("wlan0".into()),
+                        gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+                        metric: 20,
+                    }),
+                    frequency_mhz: Some(5745),
+                    connectivity: ConnectivityState::Online,
+                })
+            }
+            fn join_group(
+                &self,
+                _: &P2pJoinConfig,
+                _: StopToken,
+            ) -> anyhow::Result<P2pAssociation> {
+                anyhow::bail!("unused")
+            }
+            fn host_group(
+                &self,
+                _: &P2pHostConfig,
+                _: StopToken,
+            ) -> anyhow::Result<P2pHostedGroup> {
+                // 模拟建组完成后用户在设置中将直连模式切换为 LanOnly（触发 PermissionRevoked）。
+                *self.host.mode.lock().unwrap() = WifiDirectMode::LanOnly;
+                Ok(P2pHostedGroup {
+                    ssid: "DIRECT-fixture".into(),
+                    passphrase: "fixture-pass".into(),
+                    local_addr: Ipv4Addr::new(192, 0, 2, 1),
+                    interface: NetworkInterfaceId("p2p-virt0".into()),
+                    channel_or_freq: 5745,
+                    mac_addr: String::new(),
+                    guard: Box::new(DropFlagGuard(Arc::clone(&self.hosted_dropped))),
+                })
+            }
+        }
+
+        let host = Arc::new(SwitchableModeHost {
+            mode: Mutex::new(WifiDirectMode::ConcurrentOnly),
+        });
+        let dropped = Arc::new(AtomicBool::new(false));
+        let driver = Arc::new(ModeRevokingGoDriver {
+            host: Arc::clone(&host),
+            hosted_dropped: Arc::clone(&dropped),
+        });
+        let policy = P2pPolicy::new(driver.clone(), P2pPreference::Auto).with_host(host);
+        let report = run_stage2_controlled_probe_with_binder(
+            driver.as_ref(),
+            &policy,
+            &FirewallProfileSnapshot::default(),
+            None,
+            &StopToken::default(),
+            |_| Ok(()),
+        );
+        assert!(dropped.load(Ordering::Acquire), "许可撤销后必须立即释放虚拟 GO 守卫");
+        assert_eq!(report.phase, WifiSelfTestPhase::Cancelled);
+        assert_eq!(
+            report.verification_grade,
+            WifiSelfTestGrade::Cancelled.as_str()
+        );
+        assert_eq!(report.primary_interruptions, 0);
+        assert_eq!(policy.primary_interruption_count(), 0);
+        assert_eq!(
+            policy.effective_concurrency_capabilities().sta_go,
+            CapabilityState::Advertised
+        );
     }
 }

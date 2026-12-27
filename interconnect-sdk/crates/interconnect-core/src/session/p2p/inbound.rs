@@ -123,8 +123,14 @@ pub(crate) fn run_wlan_upgrade(mut run: WlanP2pUpgradeRun) -> anyhow::Result<()>
     run.client.stop.check()?;
     let endpoint = server_endpoint(&run.config)?;
     anyhow::ensure!(
-        run.client.policy.p2p_upgrade_allowed_for_service(true, run.peer_on_lan),
-        "Wi-Fi Direct 升级不可用"
+        run.client
+            .policy
+            .p2p_upgrade_allowed_for_service(true, run.peer_on_lan)
+            && run
+                .client
+                .policy
+                .allow_client_join_for_service(&run.request.service_name, run.peer_on_lan),
+        "Wi-Fi Direct 客户端升级不可用"
     );
     Upgrade {
         client: run.client,
@@ -149,8 +155,12 @@ impl Upgrade {
         self.client.stop.check()?;
         let endpoint = server_endpoint(&self.config)?;
         anyhow::ensure!(
-            self.client.policy.p2p_upgrade_allowed(false),
-            "Wi-Fi Direct 升级不可用"
+            self.client.policy.p2p_upgrade_allowed(false)
+                && self
+                    .client
+                    .policy
+                    .allow_client_join_for_service(&self.request.service_name, false),
+            "Wi-Fi Direct 客户端升级不可用"
         );
         let id = self.id;
         std::thread::Builder::new()
@@ -323,9 +333,13 @@ impl Upgrade {
         }
         let services = &self.client.services;
         let policy = &self.client.policy;
-        let shared = || {
+        let has_shared = |own_held: bool| {
             services.shared_link_active(self.peer.as_ref(), endpoint)
-                || policy.has_shared_peer_lease(self.peer.as_ref(), endpoint)
+                || policy.has_other_shared_peer_lease(
+                    self.peer.as_ref(),
+                    endpoint,
+                    usize::from(own_held),
+                )
         };
         while Instant::now() < idle && started.elapsed() < Duration::from_secs(30 * 60) {
             if let Err(err) = self.client.stop.check() {
@@ -341,7 +355,7 @@ impl Upgrade {
             if !routes.has_primary() {
                 // 主业务路由结束后先释放本会话自身的租约，再检查同对端是否仍有其他活跃业务共享物理链路。
                 drop(primary_lease.take());
-                if !shared() {
+                if !has_shared(false) {
                     break;
                 }
             }
@@ -364,7 +378,8 @@ impl Upgrade {
                         break;
                     };
                     heartbeat
-                        && (services.renew_on_keepalive(&self.request.service_name) || shared())
+                        && (services.renew_on_keepalive(&self.request.service_name)
+                            || has_shared(primary_lease.is_some()))
                 }
                 TRANS_DATA_TYPE_LOGICAL_PROTOCOL => {
                     let Some(frame) = decode_miconnect_frame(packet.payload)
@@ -381,7 +396,7 @@ impl Upgrade {
                         handled = true;
                         if !routes.has_primary() {
                             drop(primary_lease.take());
-                            if !shared() {
+                            if !has_shared(false) {
                                 return Ok(());
                             }
                         }

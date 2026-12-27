@@ -171,6 +171,36 @@ pub(super) fn parse_operstate(raw: &str) -> WifiConnectionState {
     }
 }
 
+/// 通过 `iw dev <iface> link` 实时查询无线接口的 802.11 关联状态与当前 SSID；命令不可用时返回 `None`。
+pub(super) fn query_live_iw_link(iface: &str) -> Option<(WifiConnectionState, Option<String>)> {
+    let output = Command::new("iw").args(["dev", iface, "link"]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_iw_link_association(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// 解析 `iw dev <iface> link` 输出中的实时关联状态与 SSID。
+pub(super) fn parse_iw_link_association(
+    stdout: &str,
+) -> Option<(WifiConnectionState, Option<String>)> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("Not connected") {
+        return Some((WifiConnectionState::Disconnected, None));
+    }
+    if trimmed.contains("Connected to ") {
+        let ssid = stdout.lines().find_map(|line| {
+            let rest = line.trim().strip_prefix("SSID:")?.trim();
+            (!rest.is_empty()).then(|| rest.to_owned())
+        });
+        return Some((WifiConnectionState::Connected, ssid));
+    }
+    None
+}
+
 /// 读取指定无线接口当前工作频率（MHz）；未关联或不可读时返回 `None`。
 pub(super) fn read_interface_frequency_mhz(iface: &str) -> Option<u32> {
     let output = Command::new("iw").args(["dev", iface, "link"]).output().ok()?;
@@ -622,10 +652,10 @@ pub(super) fn snapshot_primary_network(primary_iface: Option<&str>) -> Option<Pr
         .collect();
     let default_route = read_default_route();
     let frequency_mhz = read_interface_frequency_mhz(&iface);
-    let connected = state == WifiConnectionState::Connected || !local_addresses.is_empty();
+    let connected = state == WifiConnectionState::Connected
+        || (state == WifiConnectionState::Unknown && !local_addresses.is_empty());
     let token = crate::network::preferred_lan_ssid().unwrap_or_default();
-    let gateway = default_route.as_ref().and_then(|r| r.gateway);
-    let network_fingerprint = compute_network_fingerprint(&iface, &token, gateway);
+    let network_fingerprint = compute_network_fingerprint(&iface, &token);
     let connectivity = if !connected {
         ConnectivityState::Disconnected
     } else if default_route.is_some() {
@@ -702,5 +732,19 @@ mod tests {
         assert_eq!(parse_operstate("up\n"), WifiConnectionState::Connected);
         assert_eq!(parse_operstate("down"), WifiConnectionState::Disconnected);
         assert_eq!(parse_operstate("unknown"), WifiConnectionState::Unknown);
+    }
+
+    #[test]
+    fn parse_iw_link_association_distinguishes_disconnected_and_connected_ssid() {
+        assert_eq!(
+            parse_iw_link_association("Not connected.\n"),
+            Some((WifiConnectionState::Disconnected, None))
+        );
+        assert_eq!(
+            parse_iw_link_association(
+                "Connected to 02:00:00:00:00:01 (on wlan0)\n\tSSID: fixture-home\n\tfreq: 5745.0\n"
+            ),
+            Some((WifiConnectionState::Connected, Some("fixture-home".into())))
+        );
     }
 }

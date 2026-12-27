@@ -44,81 +44,7 @@ impl DiagnosticsApi<'_> {
     }
 
     pub(crate) fn p2p_summary(&self, p2p: &P2pView) -> String {
-        let mut safe = p2p.clone();
-        safe.interface.clear();
-        safe.wifi_mac.clear();
-        safe.reason.clear();
-        safe.driver_version.clear();
-        safe.self_test.summary.clear();
-        for step in &mut safe.self_test.steps {
-            step.detail.clear();
-        }
-        if !matches!(safe.state.as_str(), "unsupported" | "ready" | "failed") {
-            safe.state = "unknown".into();
-        }
-        if !matches!(
-            safe.backend.as_str(),
-            "wlanapi" | "nmcli" | "corewlan" | "nl80211"
-        ) {
-            safe.backend.clear();
-        }
-        if !matches!(safe.preference.as_str(), "auto" | "always" | "never") {
-            safe.preference.clear();
-        }
-        if !matches!(
-            safe.vendor.to_ascii_lowercase().as_str(),
-            "intel" | "realtek" | "mediatek" | "qualcomm" | "broadcom" | "apple" | "unknown"
-        ) {
-            safe.vendor = "unknown".into();
-        }
-        if !matches!(
-            safe.bus_type.to_ascii_lowercase().as_str(),
-            "pcie" | "usb" | "sdio" | "integrated" | "unknown"
-        ) {
-            safe.bus_type = "unknown".into();
-        }
-        for cap_state in [
-            &mut safe.sta_go_state,
-            &mut safe.sta_gc_state,
-            &mut safe.same_channel_state,
-            &mut safe.multi_channel_state,
-        ] {
-            if !matches!(
-                cap_state.to_ascii_lowercase().as_str(),
-                "unsupported" | "unknown" | "advertised" | "verified" | "unstable"
-            ) {
-                *cap_state = "unknown".into();
-            }
-        }
-        if !matches!(
-            safe.active_path.to_ascii_lowercase().as_str(),
-            "idle" | "none" | "lan" | "wlan" | "sta_go" | "virtual_go" | "sta_gc" | "ble"
-                | "legacy_switch" | "switch_wifi" | "concurrent_go" | "concurrent_gc"
-        ) {
-            safe.active_path = "idle".into();
-        }
-        if !matches!(
-            safe.self_test.verification_grade.as_str(),
-            "" | "Stage1Ready" | "LocalGoVerified" | "Verified" | "Unstable" | "Cancelled"
-                | "Failed"
-        ) {
-            safe.self_test.verification_grade.clear();
-        }
-        if let Some(join) = &mut safe.last_join {
-            join.ssid.clear();
-            join.error.clear();
-            if !matches!(
-                join.result.as_str(),
-                "ok" | "scan_miss"
-                    | "auth_failed"
-                    | "connect_timeout"
-                    | "no_dhcp_lease"
-                    | "aborted"
-            ) {
-                join.result = "unknown".into();
-            }
-        }
-        safe.diagnostic_line()
+        desensitize_p2p_view(p2p).diagnostic_line()
     }
 
     /// 执行无线网卡兼容性自检。`include_stage2` 为 `false` 时仅运行零风险静态检测，
@@ -229,6 +155,79 @@ impl DiagnosticsApi<'_> {
     }
 }
 
+/// 对 P2P 诊断视图执行脱敏并经由单源枚举归一化路径与自检等级。
+fn desensitize_p2p_view(p2p: &P2pView) -> P2pView {
+    let mut safe = p2p.clone();
+    safe.interface.clear();
+    safe.wifi_mac.clear();
+    safe.reason.clear();
+    safe.driver_version.clear();
+    safe.self_test.summary.clear();
+    for step in &mut safe.self_test.steps {
+        step.detail.clear();
+    }
+    if !matches!(safe.state.as_str(), "unsupported" | "ready" | "failed") {
+        safe.state = "unknown".into();
+    }
+    if !matches!(
+        safe.backend.as_str(),
+        "wlanapi" | "nmcli" | "corewlan" | "nl80211"
+    ) {
+        safe.backend.clear();
+    }
+    if !matches!(safe.preference.as_str(), "auto" | "always" | "never") {
+        safe.preference.clear();
+    }
+    if !matches!(
+        safe.vendor.to_ascii_lowercase().as_str(),
+        "intel" | "realtek" | "mediatek" | "qualcomm" | "broadcom" | "apple" | "unknown"
+    ) {
+        safe.vendor = "unknown".into();
+    }
+    if !matches!(
+        safe.bus_type.to_ascii_lowercase().as_str(),
+        "pcie" | "usb" | "sdio" | "integrated" | "unknown"
+    ) {
+        safe.bus_type = "unknown".into();
+    }
+    for cap_state in [
+        &mut safe.sta_go_state,
+        &mut safe.sta_gc_state,
+        &mut safe.same_channel_state,
+        &mut safe.multi_channel_state,
+    ] {
+        if !matches!(
+            cap_state.to_ascii_lowercase().as_str(),
+            "unsupported" | "unknown" | "advertised" | "verified" | "unstable"
+        ) {
+            *cap_state = "unknown".into();
+        }
+    }
+    safe.active_path = crate::host::device_profile::ActiveDiagnosticPath::parse(&safe.active_path)
+        .unwrap_or(crate::host::device_profile::ActiveDiagnosticPath::Idle)
+        .as_str()
+        .into();
+    safe.self_test.verification_grade =
+        crate::host::device_profile::WifiSelfTestGrade::parse(&safe.self_test.verification_grade)
+            .map(|grade| grade.as_str().to_owned())
+            .unwrap_or_default();
+    if let Some(join) = &mut safe.last_join {
+        join.ssid.clear();
+        join.error.clear();
+        if !matches!(
+            join.result.as_str(),
+            "ok" | "scan_miss"
+                | "auth_failed"
+                | "connect_timeout"
+                | "no_dhcp_lease"
+                | "aborted"
+        ) {
+            join.result = "unknown".into();
+        }
+    }
+    safe
+}
+
 #[derive(serde::Serialize)]
 struct Environment {
     captured_ms: u64,
@@ -240,4 +239,51 @@ struct Environment {
     transport_ready: bool,
     pending: u64,
     service_starts: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::device_profile::{ActiveDiagnosticPath, WifiSelfTestGrade, WifiSelfTestPhase};
+
+    #[test]
+    fn desensitize_preserves_and_normalizes_active_path_and_self_test_grade() {
+        for (raw_path, expected_path, expected_label) in [
+            ("sta_go", ActiveDiagnosticPath::StaGo.as_str(), "并发直连 (STA + GO)"),
+            ("sta_gc", ActiveDiagnosticPath::StaGc.as_str(), "并发直连 (STA + GC)"),
+            ("legacy_switch", ActiveDiagnosticPath::LegacySwitch.as_str(), "切网直连"),
+            ("wifi_p2p", ActiveDiagnosticPath::WifiP2p.as_str(), "Wi-Fi 直连"),
+            ("lan_wlan", ActiveDiagnosticPath::Lan.as_str(), "局域网"),
+            ("ble_gatt", ActiveDiagnosticPath::Ble.as_str(), "蓝牙"),
+            ("idle", ActiveDiagnosticPath::Idle.as_str(), "空闲"),
+        ] {
+            let mut p2p = P2pView::default();
+            p2p.active_path = raw_path.to_owned();
+            p2p.self_test.phase = WifiSelfTestPhase::Completed;
+            p2p.self_test.verification_grade = "local_go_verified".to_owned();
+            let safe = desensitize_p2p_view(&p2p);
+            assert_eq!(safe.active_path, expected_path);
+            assert_eq!(safe.active_path_label(), expected_label);
+            assert_eq!(
+                safe.self_test.verification_grade,
+                WifiSelfTestGrade::LocalGoVerified.as_str()
+            );
+            assert_eq!(
+                safe.self_test_grade_label(),
+                "本机并发建组就绪 (LocalGoVerified)"
+            );
+        }
+
+        let mut p2p = P2pView::default();
+        p2p.self_test.verification_grade = "verified".to_owned();
+        let safe = desensitize_p2p_view(&p2p);
+        assert_eq!(
+            safe.self_test.verification_grade,
+            WifiSelfTestGrade::Verified.as_str()
+        );
+        assert_eq!(
+            safe.self_test_grade_label(),
+            "完整业务实测通过 (Verified)"
+        );
+    }
 }
