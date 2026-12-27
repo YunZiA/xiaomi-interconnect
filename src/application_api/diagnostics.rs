@@ -1,9 +1,11 @@
 //! 日志文件由同数据目录的各进程共享。文件操作只在阻塞池执行，界面不能指定待读取的文件。
 use super::{
     client::{ClientBackend, DiagnosticsApi},
-    AppError, AppResult, AppSnapshot, BleView, FirewallView, LogReport, LogSettings, P2pView,
+    AppClient, AppError, AppResult, AppSnapshot, BleView, FirewallView, LogReport, LogSettings,
+    P2pView, WifiSelfTestReport,
 };
 use crate::host::logging;
+use crate::ipc::protocol::{RpcRequest, RpcResponse};
 use crate::runtime::control_plane::snapshot::ServiceApiSnapshot;
 use std::path::{Path, PathBuf};
 
@@ -46,14 +48,61 @@ impl DiagnosticsApi<'_> {
         safe.interface.clear();
         safe.wifi_mac.clear();
         safe.reason.clear();
+        safe.driver_version.clear();
+        safe.self_test.summary.clear();
+        for step in &mut safe.self_test.steps {
+            step.detail.clear();
+        }
         if !matches!(safe.state.as_str(), "unsupported" | "ready" | "failed") {
             safe.state = "unknown".into();
         }
-        if !matches!(safe.backend.as_str(), "wlanapi" | "nmcli" | "corewlan") {
+        if !matches!(
+            safe.backend.as_str(),
+            "wlanapi" | "nmcli" | "corewlan" | "nl80211"
+        ) {
             safe.backend.clear();
         }
         if !matches!(safe.preference.as_str(), "auto" | "always" | "never") {
             safe.preference.clear();
+        }
+        if !matches!(
+            safe.vendor.to_ascii_lowercase().as_str(),
+            "intel" | "realtek" | "mediatek" | "qualcomm" | "broadcom" | "apple" | "unknown"
+        ) {
+            safe.vendor = "unknown".into();
+        }
+        if !matches!(
+            safe.bus_type.to_ascii_lowercase().as_str(),
+            "pcie" | "usb" | "sdio" | "integrated" | "unknown"
+        ) {
+            safe.bus_type = "unknown".into();
+        }
+        for cap_state in [
+            &mut safe.sta_go_state,
+            &mut safe.sta_gc_state,
+            &mut safe.same_channel_state,
+            &mut safe.multi_channel_state,
+        ] {
+            if !matches!(
+                cap_state.to_ascii_lowercase().as_str(),
+                "unsupported" | "unknown" | "advertised" | "verified" | "unstable"
+            ) {
+                *cap_state = "unknown".into();
+            }
+        }
+        if !matches!(
+            safe.active_path.to_ascii_lowercase().as_str(),
+            "idle" | "none" | "lan" | "wlan" | "sta_go" | "virtual_go" | "sta_gc" | "ble"
+                | "legacy_switch" | "switch_wifi" | "concurrent_go" | "concurrent_gc"
+        ) {
+            safe.active_path = "idle".into();
+        }
+        if !matches!(
+            safe.self_test.verification_grade.as_str(),
+            "" | "Stage1Ready" | "LocalGoVerified" | "Verified" | "Unstable" | "Cancelled"
+                | "Failed"
+        ) {
+            safe.self_test.verification_grade.clear();
         }
         if let Some(join) = &mut safe.last_join {
             join.ssid.clear();
@@ -70,6 +119,40 @@ impl DiagnosticsApi<'_> {
             }
         }
         safe.diagnostic_line()
+    }
+
+    /// 执行无线网卡兼容性自检。`include_stage2` 为 `false` 时仅运行零风险静态检测，
+    /// 为 `true` 时在主网保护守卫下运行受控并发实测。
+    pub(crate) async fn run_wifi_self_test(
+        &self,
+        include_stage2: bool,
+    ) -> AppResult<WifiSelfTestReport> {
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc
+                .request_async(RpcRequest::DiagnosticsRunWifiSelfTest { include_stage2 })
+                .await?
+            {
+                RpcResponse::WifiSelfTestReport(report) => Ok(report),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
+        self.0
+            .run(move |rt| Ok(rt.run_wifi_self_test(include_stage2)?))
+            .await
+    }
+
+    /// 取消正在执行的无线网卡并发实测并返回最新自检报告。
+    pub(crate) async fn cancel_wifi_self_test(&self) -> AppResult<WifiSelfTestReport> {
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc
+                .request_async(RpcRequest::DiagnosticsCancelWifiSelfTest)
+                .await?
+            {
+                RpcResponse::WifiSelfTestReport(report) => Ok(report),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
+        self.0.run(|rt| Ok(rt.cancel_wifi_self_test())).await
     }
 
     async fn local<T: Send + 'static>(

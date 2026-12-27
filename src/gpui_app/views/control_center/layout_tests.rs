@@ -538,3 +538,164 @@ fn about_tab_renders_updater_controls_project_links_and_badge(cx: &mut TestAppCo
         assert!(cx.debug_bounds("update-dialog").is_none());
     }
 }
+
+#[gpui::test]
+async fn interconnect_network_modes_advanced_switches_and_diagnostics_shortcut(
+    cx: &mut TestAppContext,
+) {
+    use crate::application_api::{NetworkAdvancedSettings, WifiDirectMode};
+
+    // 设置命令使用共享阻塞池，允许停放并等待写入完成后再校验界面与后端。
+    cx.background_executor.allow_parking();
+    let backend = TestBackend::new();
+    let (view, cx) = cx.add_window_view(|_, cx| settings(backend.client.clone(), cx));
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).0);
+    cx.run_until_parked();
+    click("ctrl-nav-interconnect", cx);
+
+    let panel = cx.debug_bounds("settings-panel").unwrap();
+    let header = cx.debug_bounds("settings-title").unwrap();
+    // 先滚动到「网络与直连」三档单选区可见范围，避免滚到底部导致上方单选行被顶栏裁切。
+    cx.simulate_event(ScrollEvent {
+        position: panel.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-340.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+
+    let concurrent = cx.debug_bounds("settings-wifi-mode-concurrent").unwrap();
+    let lan_only = cx.debug_bounds("settings-wifi-mode-lan-only").unwrap();
+    let allow_switch = cx.debug_bounds("settings-wifi-mode-allow-switch").unwrap();
+    assert!(concurrent.top() >= header.bottom());
+    assert!(concurrent.bottom() <= lan_only.top());
+    assert!(lan_only.bottom() <= allow_switch.top());
+    assert!(allow_switch.bottom() <= panel.bottom());
+
+    click("settings-wifi-mode-lan-only", cx);
+    cx.condition(&view, |view, _| {
+        !view.setting_in_progress && view.pending_settings.is_empty()
+    })
+    .await;
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, cx| view.snapshot(cx).device_profile.wifi_direct_mode),
+        WifiDirectMode::LanOnly
+    );
+
+    click("settings-wifi-mode-allow-switch", cx);
+    cx.condition(&view, |view, _| {
+        !view.setting_in_progress && view.pending_settings.is_empty()
+    })
+    .await;
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, cx| view.snapshot(cx).device_profile.wifi_direct_mode),
+        WifiDirectMode::AllowSwitch
+    );
+
+    // 再继续向下滚动到「高级网络设置」卡片与诊断跳转入口可见。
+    cx.simulate_event(ScrollEvent {
+        position: panel.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-600.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+
+    // 验证正交高级开关渲染并支持独立切换。
+    let initial_adv = NetworkAdvancedSettings {
+        prefer_lan_when_concurrent: true,
+        adaptive_rate_limit: true,
+        prioritize_mirror: true,
+    };
+    view.update(cx, |view, cx| {
+        view.update_snapshot(Domain::Settings, cx, |snapshot| {
+            snapshot.device_profile.network_advanced = initial_adv;
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let adaptive = cx.debug_bounds("ctrl-adaptive-rate-limit").unwrap();
+    let mirror = cx.debug_bounds("ctrl-prioritize-mirror").unwrap();
+    let diag_entry = cx.debug_bounds("settings-open-wifi-diagnostics").unwrap();
+    assert!(adaptive.top() >= header.bottom());
+    assert!(mirror.bottom() <= diag_entry.top());
+    assert!(diag_entry.bottom() <= panel.bottom());
+
+    click("ctrl-adaptive-rate-limit", cx);
+    click("ctrl-prioritize-mirror", cx);
+    cx.condition(&view, |view, _| {
+        !view.setting_in_progress && view.pending_settings.is_empty()
+    })
+    .await;
+    cx.run_until_parked();
+    assert!(
+        !view.read_with(cx, |view, cx| {
+            view.snapshot(cx).device_profile.network_advanced.adaptive_rate_limit
+        })
+    );
+    assert!(
+        !view.read_with(cx, |view, cx| {
+            view.snapshot(cx).device_profile.network_advanced.prioritize_mirror
+        })
+    );
+
+    // 点击「无线网卡兼容性诊断」入口应切换到诊断页。
+    click("settings-open-wifi-diagnostics", cx);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.tab()),
+        ControlTab::Diagnostics
+    );
+}
+
+#[gpui::test]
+fn diagnostics_wifi_card_renders_two_stage_self_test_controls(cx: &mut TestAppContext) {
+    use crate::application_api::{SelfTestStepStatus, WifiSelfTestPhase, WifiSelfTestReport, WifiSelfTestStep};
+
+    let backend = TestBackend::new();
+    let (view, cx) = cx.add_window_view(|_, cx| settings(backend.client.clone(), cx));
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).0);
+    cx.run_until_parked();
+    click("ctrl-nav-diagnostics", cx);
+
+    let panel = cx.debug_bounds("settings-panel").unwrap();
+    cx.simulate_event(ScrollEvent {
+        position: panel.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-2000.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("diag-wifi-selftest-panel").is_some());
+    assert!(cx.debug_bounds("diag-wifi-selftest-stage1").is_some());
+    assert!(cx.debug_bounds("diag-wifi-selftest-stage2").is_some());
+    assert!(cx.debug_bounds("diag-wifi-selftest-cancel").is_none());
+
+    // 模拟阶段 2 运行中，按钮应切换为「取消实测」并展示步骤列表。
+    view.update(cx, |view, cx| {
+        view.update_snapshot(Domain::Device, cx, |snapshot| {
+            snapshot.p2p.vendor = "Intel".into();
+            snapshot.p2p.bus_type = "PCIe".into();
+            snapshot.p2p.sta_go_state = "verified".into();
+            snapshot.p2p.self_test = WifiSelfTestReport {
+                phase: WifiSelfTestPhase::RunningStage2,
+                stage: 2,
+                steps: vec![WifiSelfTestStep {
+                    index: 1,
+                    title: "主网基线快照".into(),
+                    status: SelfTestStepStatus::Passed,
+                    detail: "主网已连接".into(),
+                }],
+                verification_grade: "LocalGoVerified".into(),
+                primary_interruptions: 0,
+                summary: "正在验证虚拟接口并发建组".into(),
+            };
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("diag-wifi-selftest-cancel").is_some());
+    assert!(cx.debug_bounds("diag-wifi-selftest-stage2").is_none());
+    assert!(cx.debug_bounds("diag-wifi-selftest-grade").is_some());
+}

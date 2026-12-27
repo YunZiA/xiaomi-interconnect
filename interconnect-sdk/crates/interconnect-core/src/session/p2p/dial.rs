@@ -1,6 +1,8 @@
 //! 主动升级到 P2P 后开通独立数据通道。新建逻辑连接与延续 BLE 路由共用认证和端口协商。
 
+use super::inbound::check_network_protection;
 use super::P2pDataChannel;
+use crate::driver_api::wifi_p2p::P2pAction;
 use crate::transport::p2p::{
     client_introduction, connect_control_session_from, encode_physical_open, encode_physical_sync,
     resolve_p2p_frequency_mhz, P2pPhysicalInfo, P2pPolicy, P2P_MEDIUM_TYPE,
@@ -289,9 +291,15 @@ impl P2pDial<'_> {
             ensure!(local != 0 && id != 0, "P2P 续接缺少 BLE 路由地址");
         }
         ensure!(policy.p2p_upgrade_allowed(false), "Wi-Fi Direct 升级不可用");
+        let action = policy
+            .preferred_client_join_action()
+            .unwrap_or(P2pAction::JoinLegacySwitchSta);
+        let mut protection = policy.begin_network_protection();
+        let mut user_switched_wifi = false;
         let _handshake = policy.begin_p2p_handshake();
         let association = policy.join_for_service(&self.request.service_name, false, config, stop, &check)?;
         check()?;
+        check_network_protection(policy, &mut protection, action, &mut user_switched_wifi)?;
         let mut auth =
             BleAuthentication::new(self.identity.cloned(), self.keys, self.peer_key_index);
         let mut opening = self.prepare_control(policy, config, association.local_addr, &auth)?;
@@ -313,6 +321,7 @@ impl P2pDial<'_> {
         let mut port_request_sent = false;
         loop {
             check()?;
+            check_network_protection(policy, &mut protection, action, &mut user_switched_wifi)?;
             if start.elapsed() >= opening.port_timeout {
                 tracing::warn!(
                     elapsed_ms = start.elapsed().as_millis() as u64,
@@ -406,7 +415,7 @@ impl P2pDial<'_> {
                         id: service.id,
                         keys: auth.active_keys,
                     };
-                    return P2pDataChannel::negotiate(
+                    let channel = P2pDataChannel::negotiate(
                         control,
                         association,
                         active,
@@ -416,7 +425,17 @@ impl P2pDial<'_> {
                         port.server_channel_id,
                         opening.data_timeout,
                         check,
-                    );
+                    )?;
+                    check_network_protection(
+                        policy,
+                        &mut protection,
+                        action,
+                        &mut user_switched_wifi,
+                    )?;
+                    if !user_switched_wifi && action == P2pAction::JoinConcurrentGc {
+                        policy.record_concurrent_session_verified(action);
+                    }
+                    return Ok(channel);
                 }
             }
             if let (Some(root), Some(keys), Ok((PayloadModule::Networking, body))) =

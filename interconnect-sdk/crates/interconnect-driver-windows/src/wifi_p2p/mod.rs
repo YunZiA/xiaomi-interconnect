@@ -1,10 +1,17 @@
 //! 原生 Wi-Fi P2P 驱动，通过 SDK 通用关联契约工作。
 
 mod native;
+mod pnp;
+mod snapshot;
 mod virtual_go;
+
 use interconnect_core::driver_api::{wifi_p2p::*, StopToken};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// 并发能力画像的默认缓存有效期。
+const CONCURRENCY_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// 驱动实例持有能力快照、诊断和关联记录。
 #[derive(Default)]
@@ -12,6 +19,8 @@ pub struct WindowsWifiP2pDriver {
     diagnostics: P2pDiagnostics,
     wifi_state: Arc<Mutex<Option<(Instant, WifiConnectionState)>>>,
     mac_frequency: Arc<Mutex<Option<(Instant, String, u32)>>>,
+    concurrency_cache: Arc<Mutex<Option<(Instant, WifiConcurrencyCapabilities)>>>,
+    background_scan_suppressed: Arc<AtomicBool>,
     winrt_probe: native::WinrtP2pProbe,
 }
 
@@ -56,6 +65,10 @@ impl WindowsWifiP2pDriver {
     pub fn join_stats(&self) -> (u64, u64) {
         self.diagnostics.join_stats()
     }
+    /// 非阻塞查询 `Windows.Devices.WiFiDirect` 设备枚举是否可用（仅用于诊断展示）。
+    pub fn winrt_p2p_available(&self) -> bool {
+        self.winrt_probe.available()
+    }
 }
 
 impl WifiP2pDriver for WindowsWifiP2pDriver {
@@ -66,9 +79,70 @@ impl WifiP2pDriver for WindowsWifiP2pDriver {
         }
     }
 
+    fn concurrency_capabilities(&self) -> WifiConcurrencyCapabilities {
+        if let Ok(guard) = self.concurrency_cache.lock() {
+            if let Some((at, caps)) = guard.as_ref() {
+                if at.elapsed() < CONCURRENCY_CACHE_TTL {
+                    return caps.clone();
+                }
+            }
+        }
+        let status = self.status();
+        // WinRT 广播器可用仅映射为 Advertised，绝不在此直接置为 Verified。
+        let winrt_go_available = matches!(
+            &status,
+            P2pStatus::Ready { capabilities, .. } if capabilities.host_autonomous_go
+        );
+        let caps = pnp::probe_concurrency_capabilities(
+            status.interface(),
+            status.interface_guid(),
+            winrt_go_available,
+        );
+        if let Ok(mut guard) = self.concurrency_cache.lock() {
+            *guard = Some((Instant::now(), caps.clone()));
+        }
+        caps
+    }
+
+    fn switches_primary_wifi_for(&self, action: P2pAction) -> bool {
+        match action {
+            P2pAction::HostAutonomousGo => !matches!(
+                self.concurrency_capabilities().sta_go,
+                CapabilityState::Advertised | CapabilityState::Verified
+            ),
+            P2pAction::JoinConcurrentGc => !matches!(
+                self.concurrency_capabilities().sta_gc,
+                CapabilityState::Advertised | CapabilityState::Verified
+            ),
+            P2pAction::JoinLegacySwitchSta => self
+                .local_wifi_info()
+                .is_none_or(|info| info.state != WifiConnectionState::Disconnected),
+        }
+    }
+
     fn switches_primary_wifi(&self) -> bool {
-        // 虚拟网卡 Autonomous GO 可用时不切换主物理 Wi-Fi；仅回退到 wlanapi 客户端入组时才会切网。
-        !self.capabilities().host_autonomous_go
+        self.switches_primary_wifi_for(P2pAction::HostAutonomousGo)
+    }
+
+    fn snapshot_primary_network(&self) -> Option<PrimaryNetworkSnapshot> {
+        snapshot::snapshot_primary_network()
+    }
+
+    fn set_background_scan_suppressed(&self, suppressed: bool) {
+        self.background_scan_suppressed
+            .store(suppressed, Ordering::Release);
+    }
+
+    fn is_background_scan_suppressed(&self) -> bool {
+        self.background_scan_suppressed.load(Ordering::Acquire)
+    }
+
+    fn invalidate_probe_cache(&self) {
+        self.diagnostics.invalidate_cache();
+        clear_wifi_caches(&self.wifi_state, &self.mac_frequency);
+        if let Ok(mut guard) = self.concurrency_cache.lock() {
+            *guard = None;
+        }
     }
 
     fn host_group(
@@ -101,8 +175,9 @@ impl WifiP2pDriver for WindowsWifiP2pDriver {
     fn join_group(&self, cfg: &P2pJoinConfig, stop: StopToken) -> anyhow::Result<P2pAssociation> {
         let wifi_state = Arc::clone(&self.wifi_state);
         let mac_frequency = Arc::clone(&self.mac_frequency);
+        let suppress_scan = self.is_background_scan_suppressed();
         self.diagnostics.join_recorded(cfg, stop, |cfg, stop| {
-            let (local_addr, interface, guard) = native::join(cfg, stop)?;
+            let (local_addr, interface, guard) = native::join(cfg, stop, suppress_scan)?;
             // 入组切换 BSS 后立即清空缓存，使后续 ClientIntroduction 读取新关联 GO 的真实频率。
             clear_wifi_caches(&wifi_state, &mac_frequency);
             Ok(P2pAssociation {
@@ -129,11 +204,14 @@ mod tests {
         drop(token);
         assert!(P2pSessionToken::acquire().is_ok());
     }
-}
 
-impl WindowsWifiP2pDriver {
-    /// 非阻塞查询 `Windows.Devices.WiFiDirect` 设备枚举是否可用（仅用于诊断展示）。
-    pub fn winrt_p2p_available(&self) -> bool {
-        self.winrt_probe.available()
+    #[test]
+    fn background_scan_suppression_flag_toggles_cleanly() {
+        let driver = WindowsWifiP2pDriver::default();
+        assert!(!driver.is_background_scan_suppressed());
+        driver.set_background_scan_suppressed(true);
+        assert!(driver.is_background_scan_suppressed());
+        driver.set_background_scan_suppressed(false);
+        assert!(!driver.is_background_scan_suppressed());
     }
 }

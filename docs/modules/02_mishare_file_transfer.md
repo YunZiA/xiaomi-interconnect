@@ -128,6 +128,24 @@ NetworkManager 选项语义参考 [1.46.2 nmcli 手册](https://www.networkmanag
 |---|---|---|
 | `WIFI_CAPABILITIES_BASE` | `0x0018_B0EF` | 原生抓包值 `0x0078_BCEF` 去掉 P2P 四位后的基数 |
 | `WIFI_CAPABILITIES_P2P_BITS` | `0x0060_0C00` | `bit10` / `bit11` 使能门 + `bit21` / `bit22` 能力标志 |
+
+### 单网卡并发直连策略、闭环限速与物理链路共享
+
+完整规范见[《单网卡并发直连适配实施方案》](../single_nic_concurrent_direct_plan.md)。当前分支已完成以下策略与传输机制落地及离线单元测试覆盖（多品牌真机并发表现仍待阶段 10 实测）：
+
+1. **`WifiDirectMode` 三档单源网络策略**（替代旧版分散的切网布尔值镜像；业务服务层严禁直接读取切网偏好静态截断 `WlanChannelProfile`，由 `scripts/check_arch.sh` 静态门禁强制约束）：
+   - **`LanOnly`（仅使用局域网）**：严格只允许局域网路径（复用已认证链路与同网 WLAN / Express TCP），**零 P2P 建组/入组、零 BLE GATT 文件传输回退**；无可用局域网路由时立即快速失败并提示接入同一局域网，剪贴板/通知/响铃等轻量蓝牙业务不受影响。
+   - **`ConcurrentOnly`（智能连接 · 默认不断网）**：优先同网局域网；需直连时仅在硬件支持且未命中 `Unstable` 熔断的前提下尝试不打断主 Wi-Fi 的并发直连（`STA + GO` / `STA + 独立 P2P GC`）或按业务允许回退 BLE GATT，严禁自动切离主 Wi-Fi。
+   - **`AllowSwitch`（允许切换网络）**：在局域网与无损并发均不可用时，允许经显式授权临时切入手机 GO 并在传输结束后于安全前提下恢复原 Wi-Fi。
+2. **动作级切网门控与虚拟 GO 失败零 15 秒黑洞**：
+   - `WifiP2pDriver::switches_primary_wifi_for(P2pAction)` 按具体动作（`HostAutonomousGo`、`JoinConcurrentGc`、`JoinLegacySwitchSta`）精确判定是否打断主 Wi-Fi，避免驱动静态布尔把虚拟 GO 失败后的物理入组误判为「免切网」。
+   - `RouteStage::PreparingLocalP2pGo` 建组失败或超时准备回退时，前置校验 `allow_client_join()`；在 `ConcurrentOnly` / `LanOnly` 等未授权切网模式下，**绝不向手机回发 `can_be_client = true`**，直接释放升级路由并按策略回退或提示，消除「诱发手机建组后干等 15 秒才拒入组」的协议黑洞。
+   - 基于 `main` 的当前实现中，类型 21 副身份保持独立未混入；小米电脑/平板在禁止切网场景下如需纯局域网无切网接收，统一引导使用已验证的 MacBook（类型 14）身份。
+3. **闭环限速与入站窗口反压**：
+   - `TransferRateCoordinator` 复用 `BulkStreamController` 的双桶 `min_rtt_us`、`srtt_us` 与重传信号实施低优先级退让（类 LEDBAT 策略），在主网拥塞或妙享投屏处于 `Streaming` 时自动下调文件互传带宽配额并在恢复空闲后平滑回升。
+   - 出站（桌面 → 手机）由统一令牌桶同时覆盖 KCP 文件流（`EncryptedChannelStream::send_from_reader`）与 Express TCP（`outbound_express.rs`）；入站（手机 → 桌面）**严禁**写盘前简单 `sleep` 阻塞，而是通过动态收敛 KCP 接收通告窗口与 Express TCP 套接字读取节拍实施平滑反压，避免触发手机端 KCP 重传风暴。
+4. **同对端物理直连共享**：
+   - `P2pPolicy` 与 `src/runtime/p2p_services.rs` 按已认证对端维护活跃物理直连的引用计数租约：同一手机已通过虚拟 GO 或并发直连建立物理链路时，互传与投屏直接复用同一物理地址并各自保持独立加密逻辑通道；仅当该对端全部关联业务均结束后，才按空闲宽限期回收虚拟网卡与 P2P 租约。
 ---
 
 ## 2. 手机互传协议规范

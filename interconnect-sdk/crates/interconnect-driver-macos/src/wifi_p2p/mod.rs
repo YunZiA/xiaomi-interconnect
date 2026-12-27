@@ -1,13 +1,22 @@
 //! macOS 原生 Wi-Fi Direct（P2P）驱动，通过 SDK 通用关联契约加入手机 GO 并恢复原网络。
+//!
+//! macOS 公开 `CoreWLAN` API 不支持独立并发虚拟接口，因此本驱动坚持保守不断网与局域网优先策略。
 
 mod native;
 
 use interconnect_core::driver_api::{wifi_p2p::*, StopToken};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-/// macOS 驱动实例持有能力快照、诊断与关联记录；物理无线网卡租约在进程内互斥。
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// macOS 驱动实例持有能力快照、诊断、扫描抑制开关与关联记录；物理无线网卡租约在进程内互斥。
 #[derive(Default)]
 pub struct MacosWifiP2pDriver {
     diagnostics: P2pDiagnostics,
+    background_scan_suppressed: AtomicBool,
+    cached_concurrency: Mutex<Option<(Instant, WifiConcurrencyCapabilities)>>,
 }
 
 impl MacosWifiP2pDriver {
@@ -37,6 +46,54 @@ impl WifiP2pDriver for MacosWifiP2pDriver {
 
     fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
         native::local_wifi_info()
+    }
+
+    fn concurrency_capabilities(&self) -> WifiConcurrencyCapabilities {
+        let mut cache = self
+            .cached_concurrency
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some((at, caps)) = cache.as_ref() {
+            if at.elapsed() < PROBE_CACHE_TTL {
+                return caps.clone();
+            }
+        }
+        let status = self.status();
+        let iface = (!status.interface().is_empty()).then_some(status.interface());
+        let caps = native::concurrency_capabilities(iface);
+        *cache = Some((Instant::now(), caps.clone()));
+        caps
+    }
+
+    fn switches_primary_wifi_for(&self, action: P2pAction) -> bool {
+        match action {
+            // macOS CoreWLAN 公开接口不支持无损并发虚拟 GO / GC，固定视为会切主网。
+            P2pAction::HostAutonomousGo | P2pAction::JoinConcurrentGc => true,
+            P2pAction::JoinLegacySwitchSta => self
+                .local_wifi_info()
+                .is_none_or(|info| info.state != WifiConnectionState::Disconnected),
+        }
+    }
+
+    fn snapshot_primary_network(&self) -> Option<PrimaryNetworkSnapshot> {
+        native::snapshot_primary_network()
+    }
+
+    fn set_background_scan_suppressed(&self, suppressed: bool) {
+        self.background_scan_suppressed
+            .store(suppressed, Ordering::Release);
+        native::set_background_scan_suppressed(suppressed);
+    }
+
+    fn is_background_scan_suppressed(&self) -> bool {
+        self.background_scan_suppressed.load(Ordering::Acquire)
+    }
+
+    fn invalidate_probe_cache(&self) {
+        self.diagnostics.invalidate_cache();
+        if let Ok(mut cache) = self.cached_concurrency.lock() {
+            *cache = None;
+        }
     }
 
     fn join_group(&self, cfg: &P2pJoinConfig, stop: StopToken) -> anyhow::Result<P2pAssociation> {
@@ -78,8 +135,39 @@ mod tests {
         let driver = MacosWifiP2pDriver::default();
         let _status = driver.status();
         let _info = driver.local_wifi_info();
+        let _snap = driver.snapshot_primary_network();
         assert_eq!(driver.join_stats(), (0, 0));
         assert!(driver.last_join().is_none());
+    }
+
+    #[test]
+    fn concurrency_capabilities_report_conservative_apple_profile() {
+        let driver = MacosWifiP2pDriver::default();
+        let caps = driver.concurrency_capabilities();
+        assert_eq!(caps.vendor, WifiVendor::Apple);
+        assert!(matches!(
+            caps.bus_type,
+            WifiBusType::Integrated | WifiBusType::Usb
+        ));
+        assert_eq!(caps.sta_go, CapabilityState::Unsupported);
+        assert_eq!(caps.sta_gc, CapabilityState::Unsupported);
+        assert!(!caps.adapter_fingerprint.is_empty());
+        assert!(caps.os_version.as_deref().is_some_and(|v| v.starts_with("macOS")));
+        assert!(driver.switches_primary_wifi_for(P2pAction::HostAutonomousGo));
+        assert!(driver.switches_primary_wifi_for(P2pAction::JoinConcurrentGc));
+        driver.invalidate_probe_cache();
+    }
+
+    #[test]
+    fn background_scan_suppression_toggles_driver_and_native_state() {
+        let driver = MacosWifiP2pDriver::default();
+        assert!(!driver.is_background_scan_suppressed());
+        driver.set_background_scan_suppressed(true);
+        assert!(driver.is_background_scan_suppressed());
+        assert!(native::is_background_scan_suppressed());
+        driver.set_background_scan_suppressed(false);
+        assert!(!driver.is_background_scan_suppressed());
+        assert!(!native::is_background_scan_suppressed());
     }
 
     #[test]

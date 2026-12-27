@@ -14,7 +14,11 @@ pub(crate) use crate::host::logging::{
 };
 mod error;
 pub(crate) use crate::application_events as events;
-pub(crate) use crate::host::device_profile::{DeviceJoinCode, DeviceMode, DeviceProfileState, MacBookCredentials, TransferPreferences};
+pub(crate) use crate::host::device_profile::{
+    DeviceJoinCode, DeviceMode, DeviceProfileState, MacBookCredentials, NetworkAdvancedSettings,
+    SelfTestStepStatus, TransferPreferences, WifiDirectMode, WifiSelfTestPhase, WifiSelfTestReport,
+    WifiSelfTestStep,
+};
 mod hotspot;
 pub(crate) mod map_tiles;
 mod mirror;

@@ -1,18 +1,21 @@
 //! 身份切换需经过后台证书预检；仅偏好开关乐观更新，身份选择以后台确认结果为准。
 
 use super::{layout::card, ControlCenterModal};
-use crate::application_api::{DeviceMode, DeviceProfileState, MacBookCredentials, TransferPreferences};
+use crate::application_api::{
+    DeviceMode, DeviceProfileState, MacBookCredentials, NetworkAdvancedSettings, WifiDirectMode,
+};
 use crate::gpui_app::store::Confirmable;
 use crate::gpui_app::views::page::WorkspacePage;
+use crate::gpui_app::workspace::ControlTab;
 use crate::gpui_app::{
     components::{
         tokens::{FONT_BODY_LG, FONT_CAPTION},
-        ui_button, ui_section_label, ui_segmented_control, ui_switch_row_enabled,
-        ButtonSize, ButtonVariant, SegmentedOption, SegmentedSize,
+        ui_button, ui_section_label, ui_segmented_control, ui_switch_row_enabled, ButtonSize,
+        ButtonVariant, SegmentedOption, SegmentedSize,
     },
     theme::ThemePalette,
 };
-use gpui::{div, prelude::*, px, Context, Div};
+use gpui::{div, prelude::*, px, svg, Context, Div, InteractiveElement, StatefulInteractiveElement};
 
 fn macbook_status(state: MacBookCredentials) -> &'static str {
     match state {
@@ -31,19 +34,21 @@ pub(super) fn diagnostic_rows(state: DeviceProfileState) -> [(&'static str, Stri
         DeviceMode::XiaomiPad => "小米平板",
     };
     let ready = if state.identity_ready { "已就绪" } else { "未就绪" };
-    let network = if state.preferences.prevent_wifi_switch {
-        "禁止切网"
-    } else if !state.preferences.allow_cross_network {
-        "异网直连已关闭"
-    } else if state.confirm_network_switch {
-        "切网前确认"
-    } else {
-        "已允许直连切换网络"
+    let network = match state.wifi_direct_mode {
+        WifiDirectMode::LanOnly => "仅使用局域网",
+        WifiDirectMode::ConcurrentOnly => "智能连接（不断网）",
+        WifiDirectMode::AllowSwitch => {
+            if state.confirm_network_switch {
+                "允许切换网络（切网前确认）"
+            } else {
+                "允许切换网络（结束后恢复原网）"
+            }
+        }
     };
     [
         ("当前身份", format!("{mode_label}（{ready}）")),
         ("独立证书", macbook_status(state.macbook_credentials).into()),
-        ("切网策略", network.into()),
+        ("网络策略", network.into()),
     ]
 }
 
@@ -184,74 +189,283 @@ impl ControlCenterModal {
                 })))
     }
 
-    fn change_preferences(&mut self, change: impl FnOnce(&mut TransferPreferences), cx: &mut Context<Self>) {
+    fn change_wifi_direct_mode(&mut self, direct_mode: WifiDirectMode, cx: &mut Context<Self>) {
         let profile = self.snapshot(cx).device_profile;
-        let mut preferences = profile.preferences;
-        change(&mut preferences);
+        if profile.wifi_direct_mode == direct_mode {
+            return;
+        }
         self.update_setting(
             |snapshot| {
-                snapshot.device_profile.preferences = preferences;
-                // 显式保存偏好后以后台单源策略为准，不再乐观强置弹窗确认。
+                snapshot.device_profile.wifi_direct_mode = direct_mode;
+                snapshot.device_profile.preferences.allow_cross_network =
+                    direct_mode != WifiDirectMode::LanOnly;
+                snapshot.device_profile.preferences.prevent_wifi_switch =
+                    direct_mode != WifiDirectMode::AllowSwitch;
                 snapshot.device_profile.confirm_network_switch = false;
+                snapshot.p2p.wifi_direct_mode = direct_mode;
             },
             move |client| async move {
-                client.settings().set_transfer_preferences(profile.mode, preferences).await
+                client
+                    .settings()
+                    .set_wifi_direct_mode(profile.mode, direct_mode)
+                    .await
             },
-            None, "保存网络与直连偏好失败", cx,
+            None,
+            "保存网络连接模式失败",
+            cx,
+        );
+    }
+
+    fn change_network_advanced(
+        &mut self,
+        change: impl FnOnce(&mut NetworkAdvancedSettings),
+        cx: &mut Context<Self>,
+    ) {
+        let profile = self.snapshot(cx).device_profile;
+        let mut advanced = profile.network_advanced;
+        change(&mut advanced);
+        self.update_setting(
+            |snapshot| {
+                snapshot.device_profile.network_advanced = advanced;
+                snapshot.device_profile.preferences.prefer_lan =
+                    advanced.prefer_lan_when_concurrent;
+            },
+            move |client| async move {
+                client
+                    .settings()
+                    .set_network_advanced_settings(profile.mode, advanced)
+                    .await
+            },
+            None,
+            "保存高级网络设置失败",
+            cx,
         );
     }
 
     pub(super) fn network_preferences(&self, palette: ThemePalette, cx: &Context<Self>) -> Div {
         let state = self.snapshot(cx).device_profile;
-        let preferences = state.preferences;
-        let cross_network = if preferences.prevent_wifi_switch {
-            "需先关闭禁止自动切换 Wi-Fi"
-        } else if state.confirm_network_switch {
-            "每次切网前询问，结束后尝试恢复原网络"
-        } else if preferences.allow_cross_network {
-            "已授权按需切入手机直连网络，传输结束后自动恢复原网络"
-        } else {
-            "关闭后仅使用当前局域网，不切换 Wi-Fi"
-        };
+        let current_mode = state.wifi_direct_mode;
+        let advanced = state.network_advanced;
         let show_macbook_lan_hint =
             matches!(state.mode, DeviceMode::XiaomiPc | DeviceMode::XiaomiPad)
-                && !preferences.permits_p2p();
-        div().w_full().flex().flex_col()
-            .child(ui_section_label("网络与直连", palette))
-            .child(card(palette)
-                .child(ui_switch_row_enabled(
-                    "ctrl-prefer-lan", "优先使用局域网", None, preferences.prefer_lan,
-                    !self.setting_in_progress, false, palette, cx.listener(|this, _, _, cx| {
-                        this.change_preferences(|p| p.prefer_lan = !p.prefer_lan, cx);
-                    }),
-                ))
-                .child(ui_switch_row_enabled(
-                    "ctrl-protect-wifi", "禁止自动切换当前 Wi-Fi", Some("适用于文件互传与投屏直连，不影响手动连接个人热点"),
-                    preferences.prevent_wifi_switch, !self.setting_in_progress, false, palette,
-                    cx.listener(|this, _, _, cx| {
-                        this.change_preferences(|p| p.prevent_wifi_switch = !p.prevent_wifi_switch, cx);
-                    }),
-                ))
-                .child(ui_switch_row_enabled(
-                    "ctrl-cross-network", "允许直连切换网络", Some(cross_network),
-                    preferences.allow_cross_network && !preferences.prevent_wifi_switch,
-                    !self.setting_in_progress && !preferences.prevent_wifi_switch,
-                    !show_macbook_lan_hint, palette,
-                    cx.listener(|this, _, _, cx| {
-                        this.change_preferences(|p| p.allow_cross_network = !p.allow_cross_network, cx);
-                    }),
-                ))
-                .when(show_macbook_lan_hint, |card| {
-                    card.child(
+                && current_mode != WifiDirectMode::AllowSwitch;
+
+        let mode_options = [
+            (
+                WifiDirectMode::ConcurrentOnly,
+                "ctrl-wifi-mode-concurrent",
+                "settings-wifi-mode-concurrent",
+                "智能连接（推荐）",
+                "优先使用局域网；支持时启用不切主网的并发直连与蓝牙，严禁自动切换当前 Wi-Fi",
+            ),
+            (
+                WifiDirectMode::LanOnly,
+                "ctrl-wifi-mode-lan-only",
+                "settings-wifi-mode-lan-only",
+                "仅使用局域网",
+                "仅使用现有局域网传输，不建立 Wi-Fi Direct 也不回退蓝牙互传；剪贴板与响铃照常",
+            ),
+            (
+                WifiDirectMode::AllowSwitch,
+                "ctrl-wifi-mode-allow-switch",
+                "settings-wifi-mode-allow-switch",
+                "允许切换网络",
+                "局域网与并发直连均不可用时，允许临时切入手机直连网络并在结束后尝试恢复原网",
+            ),
+        ];
+
+        let mut mode_card = card(palette);
+        for (idx, (mode, row_id, selector, title, subtitle)) in mode_options.into_iter().enumerate()
+        {
+            let selected = current_mode == mode;
+            let is_last = idx == 2;
+            mode_card = mode_card.child(
+                div()
+                    .id(row_id)
+                    .debug_selector(move || selector.into())
+                    .w_full()
+                    .py_2p5()
+                    .flex()
+                    .items_start()
+                    .gap_3()
+                    .when(!is_last, |row| {
+                        row.border_b_1().border_color(palette.surface_hover)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.change_wifi_direct_mode(mode, cx);
+                    }))
+                    .child(
                         div()
-                            .w_full()
-                            .py_2()
-                            .text_size(px(FONT_CAPTION))
-                            .text_color(palette.text_secondary)
-                            .child(
-                                "提示：小米电脑 / 平板身份下手机发起互传仍会请求 P2P 直连；如需纯局域网无切网互传，建议在上方申请独立证书后切换为「MacBook」身份。",
-                            ),
+                            .mt(px(3.0))
+                            .size(px(16.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if selected {
+                                palette.accent
+                            } else {
+                                palette.border
+                            })
+                            .bg(if selected {
+                                palette.accent_bg
+                            } else {
+                                palette.surface
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(selected, |dot| {
+                                dot.child(div().size(px(8.0)).rounded_full().bg(palette.accent))
+                            }),
                     )
-                }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(FONT_BODY_LG))
+                                    .font_weight(if selected {
+                                        gpui::FontWeight::MEDIUM
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .text_color(if selected {
+                                        palette.accent
+                                    } else {
+                                        palette.text_primary
+                                    })
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(FONT_CAPTION))
+                                    .text_color(palette.text_secondary)
+                                    .child(subtitle),
+                            ),
+                    ),
+            );
+        }
+
+        let advanced_card = card(palette)
+            .child(ui_switch_row_enabled(
+                "ctrl-prefer-lan-concurrent",
+                "同网始终优先局域网",
+                Some("即使支持并发直连，同局域网时仍优先走现有路由器局域网"),
+                advanced.prefer_lan_when_concurrent,
+                true,
+                false,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.change_network_advanced(
+                        |adv| adv.prefer_lan_when_concurrent = !adv.prefer_lan_when_concurrent,
+                        cx,
+                    );
+                }),
+            ))
+            .child(ui_switch_row_enabled(
+                "ctrl-adaptive-rate-limit",
+                "自动调整传输速度",
+                Some("根据主网排队延迟与重传自动限速，保护日常上网体验"),
+                advanced.adaptive_rate_limit,
+                true,
+                false,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.change_network_advanced(
+                        |adv| adv.adaptive_rate_limit = !adv.adaptive_rate_limit,
+                        cx,
+                    );
+                }),
+            ))
+            .child(ui_switch_row_enabled(
+                "ctrl-prioritize-mirror",
+                "投屏播放优先",
+                Some("投屏期间优先保障流畅度，自动抑制文件互传并暂停后台扫描"),
+                advanced.prioritize_mirror,
+                true,
+                false,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.change_network_advanced(
+                        |adv| adv.prioritize_mirror = !adv.prioritize_mirror,
+                        cx,
+                    );
+                }),
+            ))
+            .when(show_macbook_lan_hint, |card| {
+                card.child(
+                    div()
+                        .w_full()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(palette.surface_hover)
+                        .text_size(px(FONT_CAPTION))
+                        .text_color(palette.text_secondary)
+                        .child(
+                            "提示：小米电脑 / 平板身份下手机发起互传仍会请求 P2P 直连；如需纯局域网无切网互传，建议在上方申请独立证书后切换为「MacBook」身份。",
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .id("ctrl-open-wifi-diagnostics")
+                    .debug_selector(|| "settings-open-wifi-diagnostics".into())
+                    .group("ctrl-wifi-diag-entry")
+                    .w_full()
+                    .h(px(44.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.select_tab(ControlTab::Diagnostics, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(FONT_BODY_LG))
+                            .text_color(palette.text_primary)
+                            .child("无线网卡兼容性诊断"),
+                    )
+                    .child(
+                        svg()
+                            .path("icons/chevron_right.svg")
+                            .size(px(16.0))
+                            .flex_shrink_0()
+                            .text_color(palette.text_muted)
+                            .group_hover("ctrl-wifi-diag-entry", move |s| {
+                                s.text_color(palette.text_primary)
+                            }),
+                    ),
+            );
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_3p5()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(ui_section_label("网络与直连", palette))
+                    .child(mode_card),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(ui_section_label("高级网络设置", palette))
+                    .child(advanced_card),
+            )
     }
 }

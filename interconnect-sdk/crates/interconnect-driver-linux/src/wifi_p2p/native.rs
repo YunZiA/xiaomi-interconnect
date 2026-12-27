@@ -111,9 +111,57 @@ struct TemporaryConnection {
     activation_attempted: bool,
 }
 
+/// 判断退出临时 P2P 连接后是否应恢复原 Wi-Fi 连接。
+///
+/// 若用户已在会话期间手动切换到其他新 Wi-Fi 连接（当前 UUID 非空且既非原连接也非本次临时 profile），
+/// 必须严格尊重用户操作，返回 `false` 绝不抢回旧连接。
+fn should_restore_previous_connection(
+    current_uuid: &str,
+    current_name: &str,
+    temp_profile: &str,
+    previous_uuid: &str,
+) -> bool {
+    let cur_uuid = current_uuid.trim();
+    let cur_name = current_name.trim();
+    if cur_uuid == previous_uuid {
+        return false;
+    }
+    if !cur_uuid.is_empty() && cur_name != temp_profile {
+        return false;
+    }
+    true
+}
+
 impl Drop for TemporaryConnection {
     fn drop(&mut self) {
-        if self.activation_attempted {
+        let current_name = self
+            .runner
+            .run(
+                &["-g", "GENERAL.CONNECTION", "device", "show", &self.iface],
+                COMMAND_TIMEOUT,
+            )
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .unwrap_or_default();
+        let current_uuid_before = self
+            .runner
+            .run(
+                &["-g", "GENERAL.CON-UUID", "device", "show", &self.iface],
+                COMMAND_TIMEOUT,
+            )
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .unwrap_or_default();
+
+        // 若用户已手动切换到其他连接，仅删除临时 profile，绝不中断用户的新连接。
+        let switched_to_other = !current_uuid_before.is_empty()
+            && !current_name.is_empty()
+            && current_name != self.profile
+            && self.previous_uuid.as_deref() != Some(current_uuid_before.as_str());
+
+        if self.activation_attempted && !switched_to_other {
             // --wait 超时只代表客户端停止等待，必须主动取消仍在进行的激活。
             let _ = self.runner.run(
                 &["--wait", "2", "connection", "down", "id", &self.profile],
@@ -124,6 +172,10 @@ impl Drop for TemporaryConnection {
             &["--wait", "2", "connection", "delete", "id", &self.profile],
             COMMAND_TIMEOUT,
         );
+        if switched_to_other {
+            tracing::info!("User manually switched to another Wi-Fi connection; skipping previous Wi-Fi restore");
+            return;
+        }
         let Some(previous) = self
             .previous_uuid
             .as_deref()
@@ -131,16 +183,32 @@ impl Drop for TemporaryConnection {
         else {
             return;
         };
-        let already_restored = self
+        let current_uuid_after = self
             .runner
             .run(
                 &["-g", "GENERAL.CON-UUID", "device", "show", &self.iface],
                 COMMAND_TIMEOUT,
             )
-            .is_ok_and(|out| {
-                out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == previous
-            });
-        if already_restored {
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .unwrap_or_default();
+        let current_name_after = self
+            .runner
+            .run(
+                &["-g", "GENERAL.CONNECTION", "device", "show", &self.iface],
+                COMMAND_TIMEOUT,
+            )
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .unwrap_or_default();
+        if !should_restore_previous_connection(
+            &current_uuid_after,
+            &current_name_after,
+            &self.profile,
+            previous,
+        ) {
             return;
         }
         match self.runner.run(
@@ -314,6 +382,8 @@ fn activate(
         "ipv4.addresses",
         &address,
         "ipv4.never-default",
+        "yes",
+        "ipv4.ignore-auto-dns",
         "yes",
         "ipv4.route-metric",
         "50",
@@ -636,5 +706,32 @@ mod tests {
         for value in [0, 18, 200, 2413, 6000] {
             assert!(band_and_channel(value).is_none());
         }
+    }
+
+    #[test]
+    fn restore_decision_respects_user_manual_wifi_switch() {
+        // 已断开：允许恢复原连接
+        assert!(should_restore_previous_connection("", "", "xiaomi-p2p-gc-1", "previous-wifi"));
+        // 仍停留在临时连接：允许恢复原连接
+        assert!(should_restore_previous_connection(
+            "temp-uuid",
+            "xiaomi-p2p-gc-1",
+            "xiaomi-p2p-gc-1",
+            "previous-wifi"
+        ));
+        // 已经自动回到原连接：无需重复拉起
+        assert!(!should_restore_previous_connection(
+            "previous-wifi",
+            "HomeWiFi",
+            "xiaomi-p2p-gc-1",
+            "previous-wifi"
+        ));
+        // 用户手动切换到其他新 Wi-Fi：绝不抢回旧连接
+        assert!(!should_restore_previous_connection(
+            "user-new-wifi-uuid",
+            "UserNewWiFi",
+            "xiaomi-p2p-gc-1",
+            "previous-wifi"
+        ));
     }
 }

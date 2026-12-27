@@ -19,6 +19,27 @@ pub(crate) const IF_TYPE_IEEE80211_CODE: u32 = 71;
 /// Windows ICS / 虚拟热点默认网关地址。
 const WINDOWS_VIRTUAL_GO_DEFAULT_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 137, 1);
 
+/// Windows ICS / 移动热点默认 `/24` 网段前缀（`192.168.137.0/24`）。
+const WINDOWS_ICS_SUBNET: [u8; 3] = [192, 168, 137];
+
+/// 判断 IPv4 地址是否落入 Windows ICS / 移动热点默认 `192.168.137.0/24` 网段。
+fn is_ics_subnet(ip: Ipv4Addr) -> bool {
+    ip.octets()[..3] == WINDOWS_ICS_SUBNET
+}
+
+/// 检查是否存在处于 Up 状态的非虚拟适配器占用 `192.168.137.0/24`（如 Hyper-V / WSL2 / ICS）。
+///
+/// 命中时说明系统 ICS 默认网段已被其他网络功能占用，强行拉起虚拟 GO 容易触发冲突或路由异常。
+pub(crate) fn has_non_virtual_ics_subnet_conflict(
+    candidates: &[VirtualAdapterCandidate],
+) -> bool {
+    candidates.iter().any(|candidate| {
+        candidate.is_up
+            && !is_virtual_direct_adapter(&candidate.friendly_name, &candidate.description)
+            && candidate.ipv4_addrs.iter().copied().any(is_ics_subnet)
+    })
+}
+
 /// 随机凭据生成计数器，避免同一纳秒内并发调用产生相同输出。
 static CREDENTIAL_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -122,10 +143,11 @@ pub(crate) fn is_virtual_direct_adapter(friendly_name: &str, description: &str) 
 ///
 /// 匹配策略：
 /// 1. 优先匹配处于 Up 状态的 Wi-Fi Direct / Hosted Network 虚拟适配器：
-///    要求其拥有通过 `is_usable_virtual_go_ipv4` 校验的 IPv4，且不在 `pre_existing_ips` 中
-///    （若该专用虚拟适配器本就持有 `192.168.137.1` 则允许复用）。
+///    要求其拥有通过 `is_usable_virtual_go_ipv4` 校验的 IPv4，且不在 `pre_existing_ips` 中；
+///    仅当非虚拟适配器未占用 `192.168.137.1` 且无非虚拟 `192.168.137.0/24` 冲突时，
+///    才允许专用虚拟适配器复用其既有 `192.168.137.1` 网关地址。
 /// 2. 其次匹配新上线且处于 Up 状态的 IEEE 802.11 接口，要求其拥有不在 `pre_existing_ips` 中的有效私网 IPv4。
-/// 3. 若虚拟适配器仅有 `169.254.x.x` APIPA 地址或未上线，必须返回 `None`，以便上层超时后回退至 `wlanapi`。
+/// 3. 若虚拟适配器仅有 `169.254.x.x` APIPA 地址或未上线，必须返回 `None`，以便上层超时后按策略处理。
 pub(crate) fn select_virtual_go_adapter_ipv4(
     candidates: &[VirtualAdapterCandidate],
     pre_existing_ips: &HashSet<Ipv4Addr>,
@@ -138,13 +160,17 @@ pub(crate) fn select_virtual_go_adapter_ipv4(
         }
     };
 
+    let non_virtual_ics_conflict = pre_existing_ips.contains(&WINDOWS_VIRTUAL_GO_DEFAULT_IP)
+        || has_non_virtual_ics_subnet_conflict(candidates);
+
     // 优先检查专用的 Wi-Fi Direct / Hosted Network 虚拟适配器。
     for candidate in candidates.iter().filter(|c| {
         c.is_up && is_virtual_direct_adapter(&c.friendly_name, &c.description)
     }) {
         if let Some(&ip) = candidate.ipv4_addrs.iter().find(|&&ip| {
             is_usable_virtual_go_ipv4(ip)
-                && (!pre_existing_ips.contains(&ip) || ip == WINDOWS_VIRTUAL_GO_DEFAULT_IP)
+                && !pre_existing_ips.contains(&ip)
+                && !(non_virtual_ics_conflict && is_ics_subnet(ip))
         }) {
             return Some((ip, interface_label(candidate), candidate.mac_addr.clone()));
         }
@@ -156,11 +182,11 @@ pub(crate) fn select_virtual_go_adapter_ipv4(
             && c.if_type == IF_TYPE_IEEE80211_CODE
             && !is_virtual_direct_adapter(&c.friendly_name, &c.description)
     }) {
-        if let Some(&ip) = candidate
-            .ipv4_addrs
-            .iter()
-            .find(|&&ip| is_usable_virtual_go_ipv4(ip) && !pre_existing_ips.contains(&ip))
-        {
+        if let Some(&ip) = candidate.ipv4_addrs.iter().find(|&&ip| {
+            is_usable_virtual_go_ipv4(ip)
+                && !pre_existing_ips.contains(&ip)
+                && !(non_virtual_ics_conflict && is_ics_subnet(ip))
+        }) {
             return Some((ip, interface_label(candidate), candidate.mac_addr.clone()));
         }
     }
@@ -175,10 +201,10 @@ pub(crate) fn select_virtual_go_adapter_ipv4(
 #[cfg(target_os = "windows")]
 mod winrt {
     use super::{
-        generate_go_credentials, is_virtual_direct_adapter, select_virtual_go_adapter_ipv4,
-        VirtualAdapterCandidate,
+        generate_go_credentials, has_non_virtual_ics_subnet_conflict, is_virtual_direct_adapter,
+        select_virtual_go_adapter_ipv4, VirtualAdapterCandidate,
     };
-    use crate::wifi_p2p::native;
+    use crate::wifi_p2p::{native, snapshot};
     use anyhow::{anyhow, bail};
     use interconnect_core::driver_api::wifi_p2p::{
         NetworkInterfaceId, P2pHostConfig, P2pHostedGroup, P2pJoinGuard, P2pSessionToken,
@@ -282,7 +308,17 @@ mod winrt {
         crate::com::ensure_com_initialized();
 
         let session = P2pSessionToken::acquire()?;
+        // 步骤 1：建组前采集主网络快照，供就绪后复核主 Wi-Fi 与默认路由未被破坏。
+        let primary_before = snapshot::snapshot_primary_network();
+
+        // 步骤 2：资源与子网冲突预检（拦截非虚拟适配器占用的 192.168.137.0/24 冲突）。
         let initial_candidates = snapshot_adapter_candidates().unwrap_or_default();
+        if has_non_virtual_ics_subnet_conflict(&initial_candidates) {
+            warn!("Detected non-virtual adapter occupying 192.168.137.0/24; aborting virtual GO");
+            bail!(
+                "检测到非虚拟网络适配器已占用 192.168.137.0/24（如 Hyper-V/WSL2/ICS/移动热点），为避免冲突拒绝拉起虚拟 GO"
+            );
+        }
         let pre_existing_ips: HashSet<Ipv4Addr> = initial_candidates
             .iter()
             .filter(|c| !is_virtual_direct_adapter(&c.friendly_name, &c.description))
@@ -422,7 +458,8 @@ mod winrt {
             .Start()
             .map_err(|err| anyhow!("启动 WiFiDirectAdvertisementPublisher 失败: {err}"))?;
 
-        let deadline = Instant::now() + VIRTUAL_GO_READY_TIMEOUT;
+        let readiness_timeout = config.readiness_timeout.unwrap_or(VIRTUAL_GO_READY_TIMEOUT);
+        let deadline = Instant::now() + readiness_timeout;
         loop {
             stop.check()?;
 
@@ -444,11 +481,29 @@ mod winrt {
                 if let Some((local_addr, iface_name, mac_addr)) =
                     select_virtual_go_adapter_ipv4(&candidates, &pre_existing_ips)
                 {
+                    // 步骤 6：反查虚拟 GO 实际工作频率；未查到时必须填 0，严禁伪填期望频率。
+                    let actual_frequency_mhz =
+                        snapshot::hosted_virtual_go_frequency_mhz(&iface_name).unwrap_or(0);
+
+                    // 步骤 7：复核主 Wi-Fi 仍处于 Connected 且默认路由出口未被虚拟网卡抢占。
+                    let primary_after = snapshot::snapshot_primary_network();
+                    let virtual_guid = snapshot::interface_guid_for_ipv4(local_addr);
+                    if let Err(reason) = snapshot::verify_primary_network_intact(
+                        primary_before.as_ref(),
+                        primary_after.as_ref(),
+                        virtual_guid.as_deref(),
+                    ) {
+                        warn!(%ssid, %local_addr, %reason, "Primary network check failed after virtual GO startup");
+                        drop(guard);
+                        bail!("{reason}");
+                    }
+
                     info!(
                         %ssid,
                         %local_addr,
                         interface = %iface_name,
                         %mac_addr,
+                        actual_frequency_mhz,
                         "Windows Wi-Fi Direct Autonomous GO virtual adapter ready"
                     );
                     return Ok(P2pHostedGroup {
@@ -456,7 +511,7 @@ mod winrt {
                         passphrase,
                         local_addr,
                         interface: NetworkInterfaceId(iface_name),
-                        channel_or_freq: config.preferred_frequency_mhz,
+                        channel_or_freq: actual_frequency_mhz,
                         mac_addr,
                         guard: Box::new(guard),
                     });
@@ -467,12 +522,12 @@ mod winrt {
             if now >= deadline {
                 warn!(
                     %ssid,
-                    timeout_ms = VIRTUAL_GO_READY_TIMEOUT.as_millis() as u64,
+                    timeout_ms = readiness_timeout.as_millis() as u64,
                     "Windows Wi-Fi Direct virtual adapter did not acquire a usable non-APIPA IPv4 gateway"
                 );
                 bail!(
-                    "Windows Wi-Fi Direct 虚拟网卡在 {:?} 内未获得有效非 APIPA IPv4 网关地址，回退至 wlanapi",
-                    VIRTUAL_GO_READY_TIMEOUT
+                    "Windows Wi-Fi Direct 虚拟网卡在 {:?} 内未获得有效非 APIPA IPv4 网关地址",
+                    readiness_timeout
                 );
             }
             let sleep_for = deadline
@@ -543,8 +598,9 @@ mod tests {
 
     #[test]
     fn allows_dedicated_virtual_adapter_holding_default_192_168_137_1() {
+        // 仅非虚拟适配器的 IP 会进入 pre_existing_ips；未发生非虚拟 192.168.137.1 冲突时允许虚拟适配器复用。
         let pre_existing: HashSet<Ipv4Addr> =
-            [Ipv4Addr::new(192, 168, 137, 1)].into_iter().collect();
+            [Ipv4Addr::new(192, 168, 1, 50)].into_iter().collect();
         let candidates = vec![candidate(
             "Local Area Connection* 11",
             "Microsoft Wi-Fi Direct Virtual Adapter",
@@ -554,6 +610,7 @@ mod tests {
             "02:00:00:00:00:03",
         )];
 
+        assert!(!has_non_virtual_ics_subnet_conflict(&candidates));
         let selected = select_virtual_go_adapter_ipv4(&candidates, &pre_existing);
         assert_eq!(
             selected,
@@ -562,6 +619,43 @@ mod tests {
                 "Local Area Connection* 11".to_owned(),
                 "02:00:00:00:00:03".to_owned(),
             ))
+        );
+    }
+
+    #[test]
+    fn rejects_non_virtual_192_168_137_1_conflict() {
+        let pre_existing: HashSet<Ipv4Addr> =
+            [Ipv4Addr::new(192, 168, 137, 1)].into_iter().collect();
+        let candidates = vec![
+            candidate(
+                "vEthernet (WSL)",
+                "Hyper-V Virtual Ethernet Adapter",
+                true,
+                6,
+                vec![Ipv4Addr::new(192, 168, 137, 1)],
+                "02:00:00:00:00:10",
+            ),
+            candidate(
+                "Local Area Connection* 11",
+                "Microsoft Wi-Fi Direct Virtual Adapter",
+                true,
+                IF_TYPE_IEEE80211_CODE,
+                vec![Ipv4Addr::new(192, 168, 137, 1)],
+                "02:00:00:00:00:03",
+            ),
+        ];
+
+        assert!(has_non_virtual_ics_subnet_conflict(&candidates));
+        assert_eq!(
+            select_virtual_go_adapter_ipv4(&candidates, &pre_existing),
+            None
+        );
+
+        // 即使候选列表中仅剩虚拟适配器，只要 pre_existing_ips 记录了非虚拟 192.168.137.1 也必须拒绝。
+        let virtual_only = vec![candidates[1].clone()];
+        assert_eq!(
+            select_virtual_go_adapter_ipv4(&virtual_only, &pre_existing),
+            None
         );
     }
 

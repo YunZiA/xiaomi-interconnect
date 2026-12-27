@@ -2503,3 +2503,210 @@ fn awaiting_ack_for_local_p2p_go_account_pair_rotates_keys_and_completes_server_
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn local_p2p_go_failure_respects_switch_policy_and_never_sends_unauthorized_client_reply() {
+    use crate::driver_api::wifi_p2p::{
+        CapabilityState, P2pAction, WifiConcurrencyCapabilities, WifiDirectMode,
+    };
+
+    struct FailingGoDriver;
+    impl WifiP2pDriver for FailingGoDriver {
+        fn capabilities(&self) -> P2pCapabilities {
+            P2pCapabilities {
+                join_legacy_ap: true,
+                discover_group: true,
+                host_autonomous_go: true,
+            }
+        }
+
+        fn concurrency_capabilities(&self) -> WifiConcurrencyCapabilities {
+            WifiConcurrencyCapabilities {
+                adapter_fingerprint: "fixture-failing-go-adapter".into(),
+                sta_go: CapabilityState::Advertised,
+                sta_gc: CapabilityState::Unsupported,
+                ..Default::default()
+            }
+        }
+
+        fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+            Some(WifiInterfaceInfo {
+                state: WifiConnectionState::Connected,
+                mac_addr: "02:00:00:00:00:11".into(),
+                frequency_mhz: 5180,
+                interface: Some(NetworkInterfaceId("wfd0".into())),
+            })
+        }
+
+        fn join_group(&self, _: &P2pJoinConfig, _: StopToken) -> Result<P2pAssociation> {
+            anyhow::bail!("不应在本单测直接执行物理入组")
+        }
+
+        fn host_group(&self, _: &P2pHostConfig, _: StopToken) -> Result<P2pHostedGroup> {
+            anyhow::bail!("模拟虚拟 GO 建组失败")
+        }
+    }
+
+    struct PolicyModeHost {
+        mode: WifiDirectMode,
+    }
+    impl HostAdapter for PolicyModeHost {
+        fn snapshot(&self) -> HostSnapshot {
+            MockLanHost {
+                interfaces: Vec::new(),
+            }
+            .snapshot()
+        }
+
+        fn hardware_descriptor(&self) -> HardwareDescriptor {
+            MockLanHost {
+                interfaces: Vec::new(),
+            }
+            .hardware_descriptor()
+        }
+
+        fn local_interfaces(&self) -> Vec<LocalInterfaceInfo> {
+            Vec::new()
+        }
+
+        fn local_network_identity(&self) -> LocalNetworkIdentity {
+            LocalNetworkIdentity::default()
+        }
+
+        fn wifi_direct_mode(&self) -> WifiDirectMode {
+            self.mode
+        }
+
+        fn allow_p2p_action(&self, _service: &str, _peer_on_lan: bool, action: P2pAction) -> bool {
+            match self.mode {
+                WifiDirectMode::LanOnly => false,
+                WifiDirectMode::ConcurrentOnly => matches!(
+                    action,
+                    P2pAction::HostAutonomousGo | P2pAction::JoinConcurrentGc
+                ),
+                WifiDirectMode::AllowSwitch => true,
+            }
+        }
+    }
+
+    for (mode, expect_client_reply) in [
+        (WifiDirectMode::ConcurrentOnly, false),
+        (WifiDirectMode::AllowSwitch, true),
+    ] {
+        let host: Arc<dyn HostAdapter> = Arc::new(PolicyModeHost { mode });
+        let p2p = Arc::new(
+            P2pPolicy::new(Arc::new(FailingGoDriver), P2pPreference::Auto).with_host(host.clone()),
+        );
+        let (root, server_identity, client_identity, mut server_auth, mut client_auth, mut router) =
+            setup_wlan_pair(p2p, host);
+        let registry = mishare_registry();
+        let stop = StopToken::default();
+        let mut server_info = local_info(&server_identity);
+        server_info.ip = "192.0.2.10".into();
+        server_info.kcp_port = 52117;
+        server_info.device_type = 4;
+
+        let [conn_id] = test_subroute_conn_ids(&client_auth, 77_301);
+        let [client_local_id] = test_subroute_local_ids(&client_auth);
+        let sync = sync_info_inner_frame(LogiConnSyncInfoFrame {
+            timeout: 15_000,
+            trust_level: 0x30,
+            device_key: server_auth.key_indices().0,
+            service_name: PCMANAGER_MISHARE.into(),
+            uid_feature: Some(UidFeatureInfo::for_account_uid(&client_identity.uid).unwrap()),
+            ..Default::default()
+        });
+        let sync_outer =
+            encode_protocol_miconnect_frame(client_local_id, 0, conn_id, &sync, None).unwrap();
+        send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &sync_outer).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !router.routes.contains_key(&conn_id) {
+            router
+                .poll(
+                    &mut server_auth,
+                    &server_identity.uid,
+                    &server_info,
+                    &registry,
+                    Vec::new(),
+                    &stop,
+                )
+                .unwrap();
+            assert!(Instant::now() < deadline, "等待 SyncInfo 受理超时");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let reciprocal = recv_logical(&mut client_auth);
+        let server_local_id = u8::try_from(reciprocal.local_id).unwrap();
+
+        let mut req_inner = request_inner_frame(LogiConnRequestFrame {
+            further_confirm: true,
+            service_name: PCMANAGER_MISHARE.into(),
+            private_data: br#"{"protocol":"nfc"}"#.to_vec(),
+            trust_level: 0x30,
+            timeout: 15_000,
+            request_conn_type: P2P_MEDIUM_TYPE,
+            field7_enabled: true,
+            options: Vec::new(),
+        });
+        req_inner.upgrade = Some(sample_server_query());
+        let req_outer = encode_protocol_miconnect_frame(
+            client_local_id,
+            server_local_id,
+            conn_id,
+            &req_inner,
+            Some(client_auth.keys()),
+        )
+        .unwrap();
+        send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &req_outer).unwrap();
+
+        // 驱动轮询直至后台失败的 GO 建组线程回报并完成路由裁决。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            router
+                .poll(
+                    &mut server_auth,
+                    &server_identity.uid,
+                    &server_info,
+                    &registry,
+                    Vec::new(),
+                    &stop,
+                )
+                .unwrap();
+            let stage = router.routes.get(&conn_id).map(|r| stage_name(&r.stage));
+            if expect_client_reply {
+                if stage == Some("AwaitingP2pServerAvailable") {
+                    break;
+                }
+            } else if stage.is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "等待失败 GO 回退裁决超时 (stage={stage:?})");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        if expect_client_reply {
+            let reply_frame = recv_logical(&mut client_auth);
+            let inner =
+                decode_protocol_logical_frame(&reply_frame, Some(client_auth.keys())).unwrap();
+            assert!(matches!(inner.frame, Some(Frame::Response(ref r)) if r.status == 0));
+            let query = inner
+                .upgrade
+                .and_then(|u| u.server_query)
+                .expect("允许切网模式回落时应返回客户端能力应答");
+            assert!(query.can_be_client);
+        } else {
+            assert!(
+                !router.routes.contains_key(&conn_id),
+                "禁止切网时虚拟 GO 失败必须立即丢弃升级路由"
+            );
+            assert!(
+                client_auth
+                    .transport()
+                    .receive_message(Duration::from_millis(120))
+                    .is_err(),
+                "禁止切网时绝不能回发 can_be_client = true 诱发手机 15 秒等待黑洞"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

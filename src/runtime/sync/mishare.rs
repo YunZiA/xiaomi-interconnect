@@ -160,13 +160,19 @@ impl Runtime {
             }
         }
 
-        // Mac 同网互传只使用已认证 WLAN。缺少局域网路由时，仅显式许可异网才能进入 BLE 协商。
-        if native && !self.transfer_preferences().permits_p2p() {
+        let direct_mode = self.wifi_direct_mode();
+        let express_ip = target.parse::<std::net::IpAddr>().ok().filter(|_| !native);
+        // `LanOnly`（仅使用局域网）模式下严格零 P2P、零 BLE GATT 文件回退；无同网路由立即快速失败。
+        if direct_mode == crate::host::device_profile::WifiDirectMode::LanOnly && express_ip.is_none() {
+            return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("未找到可用的局域网连接")))
+                .context("当前为「仅使用局域网」模式，请将手机和电脑接入同一局域网后重试");
+        }
+        // Mac 同网互传只使用已认证 WLAN；异网场景由 P2pPolicy 动作级门控判定是否允许非切网路径或已授权切网。
+        if native && !self.p2p_policy.service_upgrade_allowed(mode.mishare().target, false) {
             return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("未找到可用的局域网连接")))
                 .context("请接入同一局域网，或在设备详情中开启并连接手机个人热点后重试");
         }
         // 2. 电脑兼容模式对明确 IP 地址保留 ExpressChannel TCP 直连通道。
-        let express_ip = target.parse::<std::net::IpAddr>().ok().filter(|_| !native);
         if self.file_transfer.is_cancelled(transfer_id) || self.account_session_generation() != account_generation
             || self.device_mode() != mode || !self.cross_device_flow_enabled()
             || stop.as_ref().is_some_and(|token| token.is_stopped())
@@ -203,6 +209,11 @@ impl Runtime {
         }
 
         // 3. 回退尝试 BLE GATT 互联通道（`com.miui.mishare.connectivity:miShareBasic`）
+        // `LanOnly` 模式下即使显式 IP Express TCP 失败，亦严禁回退 BLE GATT 传文件。
+        if direct_mode == crate::host::device_profile::WifiDirectMode::LanOnly {
+            return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("未找到可用的局域网连接")))
+                .context("当前为「仅使用局域网」模式，请将手机和电脑接入同一局域网后重试");
+        }
         if let Some(dev) = matched_device.as_ref() {
             let ble_endpoint = self.admitted_ble_route_endpoint(&dev.device_id);
             let adapter = self.ble_central();

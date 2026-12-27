@@ -1,6 +1,7 @@
 //! 蓝牙与 P2P 诊断。
 
 use super::*;
+use crate::host::device_profile::{WifiDirectMode, WifiSelfTestPhase, WifiSelfTestReport};
 
 /// 一个被 BLE 扫描观测到的设备（诊断页「绑定」用）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -329,6 +330,32 @@ pub struct P2pView {
     pub joins: u64,
     pub failures: u64,
     pub last_join: Option<P2pJoinView>,
+    /// 无线网卡芯片厂商标识。
+    pub vendor: String,
+    /// 无线网卡总线类型（如 PCIe / USB）。
+    pub bus_type: String,
+    /// 无线网卡驱动版本号。
+    pub driver_version: String,
+    /// `STA + GO` 并发五态能力标识。
+    pub sta_go_state: String,
+    /// `STA + GC` 并发五态能力标识。
+    pub sta_gc_state: String,
+    /// 同信道并发（SCC）五态能力标识。
+    pub same_channel_state: String,
+    /// 跨信道并发（MCC）五态能力标识。
+    pub multi_channel_state: String,
+    /// 当前活跃通信路径标识。
+    pub active_path: String,
+    /// 当前生效的网络与直连模式。
+    pub wifi_direct_mode: WifiDirectMode,
+    /// 主网络保护守卫当前是否健康。
+    pub protection_healthy: bool,
+    /// 运行期观测到的主网中断次数。
+    pub primary_interruptions: u64,
+    /// 投屏播放期间是否处于后台无线扫描抑制态。
+    pub scan_suppressed: bool,
+    /// 最近一次无线网卡两阶段兼容性自检报告。
+    pub self_test: WifiSelfTestReport,
 }
 
 impl Default for P2pView {
@@ -347,6 +374,26 @@ impl Default for P2pView {
             joins: 0,
             failures: 0,
             last_join: None,
+            vendor: "unknown".to_owned(),
+            bus_type: "unknown".to_owned(),
+            driver_version: String::new(),
+            sta_go_state: "unknown".to_owned(),
+            sta_gc_state: "unknown".to_owned(),
+            same_channel_state: "unknown".to_owned(),
+            multi_channel_state: "unknown".to_owned(),
+            active_path: "idle".to_owned(),
+            wifi_direct_mode: WifiDirectMode::default(),
+            protection_healthy: true,
+            primary_interruptions: 0,
+            scan_suppressed: false,
+            self_test: WifiSelfTestReport {
+                phase: WifiSelfTestPhase::Idle,
+                stage: 0,
+                steps: Vec::new(),
+                verification_grade: String::new(),
+                primary_interruptions: 0,
+                summary: String::new(),
+            },
         }
     }
 }
@@ -368,6 +415,19 @@ impl P2pView {
             joins: p2p.joins,
             failures: p2p.failures,
             last_join: p2p.last_join.as_ref().map(P2pJoinView::from_typed_snapshot),
+            vendor: p2p.vendor.to_owned(),
+            bus_type: p2p.bus_type.to_owned(),
+            driver_version: p2p.driver_version.clone(),
+            sta_go_state: p2p.sta_go_state.to_owned(),
+            sta_gc_state: p2p.sta_gc_state.to_owned(),
+            same_channel_state: p2p.same_channel_state.to_owned(),
+            multi_channel_state: p2p.multi_channel_state.to_owned(),
+            active_path: p2p.active_path.to_owned(),
+            wifi_direct_mode: p2p.wifi_direct_mode,
+            protection_healthy: p2p.protection_healthy,
+            primary_interruptions: p2p.primary_interruptions,
+            scan_suppressed: p2p.scan_suppressed,
+            self_test: p2p.self_test.clone(),
         }
     }
 
@@ -383,12 +443,14 @@ impl P2pView {
                 .unwrap_or("")
                 .to_owned()
         };
-        Self {
-            state: p2p
-                .get("state")
+        let string_or = |key: &str, fallback: &str| {
+            p2p.get(key)
                 .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned(),
+                .unwrap_or(fallback)
+                .to_owned()
+        };
+        Self {
+            state: string_or("state", "unknown"),
             reason: string("reason"),
             backend: string("backend"),
             interface: string("interface"),
@@ -396,11 +458,7 @@ impl P2pView {
                 .get("advertised_medium")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            preference: p2p
-                .get("preference")
-                .and_then(Value::as_str)
-                .unwrap_or("auto")
-                .to_owned(),
+            preference: string_or("preference", "auto"),
             wifi_mac: string("wifi_mac"),
             wifi_frequency: p2p
                 .get("wifi_frequency")
@@ -418,6 +476,122 @@ impl P2pView {
             joins: p2p.get("joins").and_then(Value::as_u64).unwrap_or(0),
             failures: p2p.get("failures").and_then(Value::as_u64).unwrap_or(0),
             last_join: p2p.get("last_join").and_then(P2pJoinView::from_json),
+            vendor: string_or("vendor", "unknown"),
+            bus_type: string_or("bus_type", "unknown"),
+            driver_version: string("driver_version"),
+            sta_go_state: string_or("sta_go_state", "unknown"),
+            sta_gc_state: string_or("sta_gc_state", "unknown"),
+            same_channel_state: string_or("same_channel_state", "unknown"),
+            multi_channel_state: string_or("multi_channel_state", "unknown"),
+            active_path: string_or("active_path", "idle"),
+            wifi_direct_mode: p2p
+                .get("wifi_direct_mode")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .unwrap_or_default(),
+            protection_healthy: p2p
+                .get("protection_healthy")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            primary_interruptions: p2p
+                .get("primary_interruptions")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            scan_suppressed: p2p
+                .get("scan_suppressed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            self_test: p2p
+                .get("self_test")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .unwrap_or_else(|| WifiSelfTestReport {
+                    phase: WifiSelfTestPhase::Idle,
+                    stage: 0,
+                    steps: Vec::new(),
+                    verification_grade: String::new(),
+                    primary_interruptions: 0,
+                    summary: String::new(),
+                }),
+        }
+    }
+
+    /// 五态无线并发能力中文标签。
+    pub fn capability_state_label(state: &str) -> &'static str {
+        match state.trim().to_ascii_lowercase().as_str() {
+            "verified" => "实测可用",
+            "advertised" => "驱动声明支持",
+            "unstable" => "不稳定（已降级）",
+            "unsupported" => "不支持",
+            _ => "未探测",
+        }
+    }
+
+    /// 核心网络与直连模式的中文标签。
+    pub fn direct_mode_label(mode: WifiDirectMode) -> &'static str {
+        match mode {
+            WifiDirectMode::LanOnly => "仅使用局域网",
+            WifiDirectMode::ConcurrentOnly => "智能连接（不断网）",
+            WifiDirectMode::AllowSwitch => "允许切换网络",
+        }
+    }
+
+    /// 芯片厂商与总线类型组合标签（如 `Intel (PCIe)`，不含中点符号）。
+    pub fn vendor_bus_label(&self) -> Option<String> {
+        let vendor = match self.vendor.trim().to_ascii_lowercase().as_str() {
+            "" | "unknown" => None,
+            "intel" => Some("Intel"),
+            "realtek" => Some("Realtek"),
+            "mediatek" => Some("MediaTek"),
+            "qualcomm" => Some("Qualcomm"),
+            "broadcom" => Some("Broadcom"),
+            "apple" => Some("Apple"),
+            _ => Some(self.vendor.trim()),
+        };
+        let bus = match self.bus_type.trim().to_ascii_lowercase().as_str() {
+            "" | "unknown" => None,
+            "pcie" => Some("PCIe"),
+            "usb" => Some("USB"),
+            "sdio" => Some("SDIO"),
+            "integrated" => Some("集成"),
+            _ => Some(self.bus_type.trim()),
+        };
+        match (vendor, bus) {
+            (Some(v), Some(b)) => Some(format!("{v} ({b})")),
+            (Some(v), None) => Some(v.to_owned()),
+            (None, Some(b)) => Some(b.to_owned()),
+            (None, None) => None,
+        }
+    }
+
+    /// 当前通信路径的中文标签。
+    pub fn active_path_label(&self) -> &'static str {
+        match self.active_path.trim().to_ascii_lowercase().as_str() {
+            "lan" | "wlan" => "局域网",
+            "sta_go" | "virtual_go" | "concurrent_go" => "并发直连 (STA + GO)",
+            "sta_gc" | "concurrent_gc" => "并发直连 (STA + GC)",
+            "ble" => "蓝牙",
+            "legacy_switch" | "switch_wifi" => "切网直连",
+            _ => "空闲",
+        }
+    }
+
+    /// 两阶段自检验证分级中文标签（区分 `LocalGoVerified` 与 `Verified`）。
+    pub fn self_test_grade_label(&self) -> &'static str {
+        match self.self_test.verification_grade.as_str() {
+            "Verified" => "完整业务实测通过 (Verified)",
+            "LocalGoVerified" => "本机并发建组就绪 (LocalGoVerified)",
+            "Stage1Ready" => "静态环境检查通过",
+            "Unstable" => "主网异常已降级 (Unstable)",
+            "Cancelled" => "已取消",
+            "Failed" => "检测未通过",
+            _ => match self.self_test.phase {
+                WifiSelfTestPhase::Idle => "未执行",
+                WifiSelfTestPhase::RunningStage1 => "正在执行基础静态检测",
+                WifiSelfTestPhase::Stage1Ready => "静态环境检查通过",
+                WifiSelfTestPhase::RunningStage2 => "正在执行受控并发实测",
+                WifiSelfTestPhase::Completed => "已完成",
+                WifiSelfTestPhase::Cancelled => "已取消",
+                WifiSelfTestPhase::Failed => "检测未通过",
+            },
         }
     }
 
@@ -438,6 +612,7 @@ impl P2pView {
         match self.backend.as_str() {
             "wlanapi" => "wlanapi".to_owned(),
             "nmcli" => "NetworkManager".to_owned(),
+            "nl80211" => "nl80211".to_owned(),
             "corewlan" => "CoreWLAN".to_owned(),
             _ => "—".to_owned(),
         }
@@ -534,9 +709,22 @@ impl P2pView {
             .map(|join| join.error.as_str())
             .unwrap_or("")
             .trim();
+        let mode = match self.wifi_direct_mode {
+            WifiDirectMode::LanOnly => "lan_only",
+            WifiDirectMode::ConcurrentOnly => "concurrent_only",
+            WifiDirectMode::AllowSwitch => "allow_switch",
+        };
+        let self_test_grade = if self.self_test.verification_grade.is_empty() {
+            "-"
+        } else {
+            self.self_test.verification_grade.as_str()
+        };
         format!(
             "p2p.state={} p2p.reason=\"{}\" p2p.backend={} p2p.interface=\"{}\" p2p.advertised_medium={} \
-             p2p.preference={} p2p.lan_peer={} p2p.wifi_mac={} p2p.freq={} p2p.winrt_p2p={} \
+             p2p.preference={} p2p.mode={} p2p.vendor={} p2p.bus={} p2p.sta_go={} p2p.sta_gc={} \
+             p2p.scc={} p2p.mcc={} p2p.active_path={} p2p.protection_healthy={} \
+             p2p.primary_interruptions={} p2p.scan_suppressed={} p2p.self_test_grade={} \
+             p2p.lan_peer={} p2p.wifi_mac={} p2p.freq={} p2p.winrt_p2p={} \
              p2p.joins={} p2p.failures={} p2p.last_join={} p2p.last_ssid=\"{}\" p2p.error=\"{}\"",
             self.state,
             if self.reason.is_empty() {
@@ -556,6 +744,46 @@ impl P2pView {
             },
             self.advertised_medium,
             self.preference,
+            mode,
+            if self.vendor.is_empty() {
+                "-"
+            } else {
+                &self.vendor
+            },
+            if self.bus_type.is_empty() {
+                "-"
+            } else {
+                &self.bus_type
+            },
+            if self.sta_go_state.is_empty() {
+                "-"
+            } else {
+                &self.sta_go_state
+            },
+            if self.sta_gc_state.is_empty() {
+                "-"
+            } else {
+                &self.sta_gc_state
+            },
+            if self.same_channel_state.is_empty() {
+                "-"
+            } else {
+                &self.same_channel_state
+            },
+            if self.multi_channel_state.is_empty() {
+                "-"
+            } else {
+                &self.multi_channel_state
+            },
+            if self.active_path.is_empty() {
+                "-"
+            } else {
+                &self.active_path
+            },
+            self.protection_healthy,
+            self.primary_interruptions,
+            self.scan_suppressed,
+            self_test_grade,
             self.lan_peer,
             if self.wifi_mac.is_empty() {
                 "-"

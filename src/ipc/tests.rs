@@ -80,11 +80,14 @@ mod diagnostics;
 
 #[tokio::test]
 async fn device_profile_ipc_keeps_network_consent_scoped_and_never_enrols_on_switch() {
-    use crate::application_api::{DeviceMode, MacBookCredentials, TransferPreferences};
+    use crate::application_api::{
+        DeviceMode, MacBookCredentials, TransferPreferences, WifiDirectMode,
+    };
     let harness = IpcTestHarness::start().await;
     let settings = harness.client.settings();
     let initial = settings.snapshot().device_profile;
     assert_eq!(initial.mode, DeviceMode::XiaomiPc);
+    assert_eq!(initial.wifi_direct_mode, WifiDirectMode::ConcurrentOnly);
     assert_eq!(initial.macbook_credentials, MacBookCredentials::SignedOut);
     assert!(settings.set_device_mode(DeviceMode::MacBook).await.is_err());
     assert!(settings.device_join_code().await.is_err());
@@ -95,11 +98,17 @@ async fn device_profile_ipc_keeps_network_consent_scoped_and_never_enrols_on_swi
     settings.set_transfer_preferences(initial.mode, protected).await.unwrap();
     settings.set_device_mode(DeviceMode::XiaomiPad).await.unwrap();
     let pad = settings.snapshot();
-    assert!(pad.spoof_as_pad && pad.device_profile.preferences.permits_p2p());
+    // 切换至平板身份后沿用其独立默认不断网策略（ConcurrentOnly），不受电脑身份 LanOnly 覆盖，且不隐式授予切网许可。
+    assert!(pad.spoof_as_pad);
+    assert_eq!(pad.device_profile.wifi_direct_mode, WifiDirectMode::ConcurrentOnly);
+    assert!(pad.device_profile.preferences.allow_cross_network);
+    assert!(pad.device_profile.preferences.prevent_wifi_switch);
+    assert!(!pad.device_profile.preferences.permits_p2p());
     assert!(settings.set_transfer_preferences(initial.mode, initial.preferences).await.is_err());
     settings.set_spoof_as_pad(false).await.unwrap();
     let restored = settings.snapshot().device_profile;
     assert_eq!(restored.mode, initial.mode);
+    assert_eq!(restored.wifi_direct_mode, WifiDirectMode::LanOnly);
     assert_eq!(restored.preferences, protected);
     assert!(!restored.confirm_network_switch);
     assert!(!harness.dir.join("identities").exists());
@@ -1083,4 +1092,77 @@ async fn open_mishare_send_rpc_broadcasts_to_connected_ui_and_activates() {
         harness.activated.load(Ordering::SeqCst),
         "OpenMiShareSend RPC 应触发唤醒主界面回调"
     );
+}
+
+#[tokio::test]
+async fn wifi_direct_mode_advanced_settings_and_self_test_roundtrip_over_ipc() {
+    use crate::application_api::{
+        DeviceMode, NetworkAdvancedSettings, WifiDirectMode, WifiSelfTestPhase,
+    };
+
+    let harness = IpcTestHarness::start().await;
+    let settings = harness.client.settings();
+    let initial = settings.snapshot().device_profile;
+    assert_eq!(initial.mode, DeviceMode::XiaomiPc);
+
+    settings
+        .set_wifi_direct_mode(DeviceMode::XiaomiPc, WifiDirectMode::LanOnly)
+        .await
+        .expect("切换为仅使用局域网模式应成功");
+    assert_eq!(
+        settings.snapshot().device_profile.wifi_direct_mode,
+        WifiDirectMode::LanOnly
+    );
+
+    settings
+        .set_wifi_direct_mode(DeviceMode::XiaomiPc, WifiDirectMode::AllowSwitch)
+        .await
+        .expect("切换为允许切换网络模式应成功");
+    assert_eq!(
+        settings.snapshot().device_profile.wifi_direct_mode,
+        WifiDirectMode::AllowSwitch
+    );
+
+    // 非当前激活身份的写入必须被服务端拒绝，防止串写其他身份策略。
+    assert!(
+        settings
+            .set_wifi_direct_mode(DeviceMode::XiaomiPad, WifiDirectMode::LanOnly)
+            .await
+            .is_err()
+    );
+
+    let custom_advanced = NetworkAdvancedSettings {
+        prefer_lan_when_concurrent: false,
+        adaptive_rate_limit: false,
+        prioritize_mirror: true,
+    };
+    settings
+        .set_network_advanced_settings(DeviceMode::XiaomiPc, custom_advanced)
+        .await
+        .expect("保存高级网络设置应成功");
+    assert_eq!(
+        settings.snapshot().device_profile.network_advanced,
+        custom_advanced
+    );
+
+    // 阶段 1 静态自检与取消接口通过强类型 IPC 往返。
+    let stage1 = harness
+        .client
+        .diagnostics()
+        .run_wifi_self_test(false)
+        .await
+        .expect("执行阶段 1 静态自检应成功");
+    assert!(stage1.stage >= 1);
+    assert!(!stage1.steps.is_empty());
+
+    let cancelled = harness
+        .client
+        .diagnostics()
+        .cancel_wifi_self_test()
+        .await
+        .expect("取消无线网卡自检应成功");
+    assert!(matches!(
+        cancelled.phase,
+        WifiSelfTestPhase::Cancelled | WifiSelfTestPhase::Idle | WifiSelfTestPhase::Stage1Ready
+    ));
 }

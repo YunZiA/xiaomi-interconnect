@@ -14,6 +14,7 @@ use crate::services::file_transfer::engine::TransferProgress;
 use crate::services::hotspot::HotspotDeviceState;
 use crate::services::mirror::session::MiPlayStreamStats;
 use crate::services::notify_trans::{ClientStatus, NotificationHistoryItem};
+use interconnect_core::driver_api::wifi_p2p::WifiP2pDriver;
 use interconnect_core::sdk::host_adapter::HostAdapter;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -65,6 +66,19 @@ pub(crate) struct UiP2pSnapshot {
     pub joins: u64,
     pub failures: u64,
     pub last_join: Option<UiP2pLastJoin>,
+    pub vendor: &'static str,
+    pub bus_type: &'static str,
+    pub driver_version: String,
+    pub sta_go_state: &'static str,
+    pub sta_gc_state: &'static str,
+    pub same_channel_state: &'static str,
+    pub multi_channel_state: &'static str,
+    pub active_path: &'static str,
+    pub wifi_direct_mode: crate::host::device_profile::WifiDirectMode,
+    pub protection_healthy: bool,
+    pub primary_interruptions: u64,
+    pub scan_suppressed: bool,
+    pub self_test: crate::host::device_profile::WifiSelfTestReport,
 }
 
 /// 强类型跨端通知历史条目（附带解析后的应用图标路径）。
@@ -294,6 +308,17 @@ impl Runtime {
                 error: record.error,
                 at_ms: record.at_ms,
             });
+            let caps = self.p2p_policy.effective_concurrency_capabilities();
+            let primary_interruptions = self.p2p_policy.primary_interruption_count();
+            let active_path = if self.p2p_policy.has_active_p2p_association() {
+                "wifi_p2p"
+            } else if has_active_lan_wlan_peer {
+                "lan_wlan"
+            } else if ble_authenticated_peers > 0 {
+                "ble_gatt"
+            } else {
+                "idle"
+            };
             UiP2pSnapshot {
                 state: status.state_str(),
                 reason: status.reason().to_owned(),
@@ -310,6 +335,19 @@ impl Runtime {
                 joins,
                 failures,
                 last_join,
+                vendor: caps.vendor.display_name(),
+                bus_type: caps.bus_type.display_name(),
+                driver_version: caps.driver_version.unwrap_or_default(),
+                sta_go_state: caps.sta_go.as_str(),
+                sta_gc_state: caps.sta_gc.as_str(),
+                same_channel_state: caps.same_channel.as_str(),
+                multi_channel_state: caps.multi_channel.as_str(),
+                active_path,
+                wifi_direct_mode: self.wifi_direct_mode(),
+                protection_healthy: primary_interruptions == 0,
+                primary_interruptions,
+                scan_suppressed: self.p2p_driver.is_background_scan_suppressed(),
+                self_test: self.wifi_self_test_report(),
             }
         };
         let firewall = crate::platform::firewall::inspect_current_exe_firewall();

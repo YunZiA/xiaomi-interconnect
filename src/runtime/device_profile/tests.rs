@@ -285,11 +285,12 @@ fn transfer_switch_requires_separate_confirmation_and_honors_revocation() {
     let host = &runtime.sdk_host;
     let transfer = "com.xiaomi.hyperConnect:miLyraShareTransfer";
     let cast = crate::services::mirror::protocol::MIRROR_CAST_FULL_SERVICE_NAME;
-    assert_eq!(host.allow_p2p_upgrade(transfer, true), !cfg!(target_os = "macos"));
-    assert!(host.allow_p2p_upgrade(transfer, false));
+    // 默认模式为 ConcurrentOnly + prefer_lan_when_concurrent = true，同网拒绝非强制 P2P 升级。
+    assert!(!host.allow_p2p_upgrade(transfer, true));
+    assert!(!host.allow_p2p_upgrade(cast, true));
 
     // 1. 显式开启「允许直连切换网络」（allow_cross_network && !prevent_wifi_switch）后，
-    // 入组应立即放行且触发 0 次阻塞确认弹窗；撤销任一开关则立即拒绝升级与入组。
+    // 入组应立即放行且触发 0 次阻塞确认弹窗；撤销至 ConcurrentOnly / LanOnly 后按动作级门控生效。
     runtime.set_mirror_relay_enabled(true).unwrap();
     let allow_all = TransferPreferences {
         prefer_lan: false,
@@ -312,7 +313,13 @@ fn transfer_switch_requires_separate_confirmation_and_honors_revocation() {
     assert!(host.authorize_p2p_join(cast, &cast_active));
     assert_eq!(cast_prompts.load(Ordering::SeqCst), 0);
 
-    // 撤销 prevent_wifi_switch（置为 true）立即拒绝。
+    // 撤销 prevent_wifi_switch（置为 true -> ConcurrentOnly）：在已连主网的无并发驱动上立即拒绝切网动作。
+    let connected_host = ApplicationHostAdapter::new(
+        &runtime.settings.read().unwrap(),
+        None,
+        Arc::new(MockWifiStateDriver(WifiConnectionState::Connected)),
+    )
+    .with_transfer(runtime.settings.clone(), &runtime.file_transfer);
     runtime
         .set_transfer_preferences(
             DeviceMode::XiaomiPc,
@@ -323,11 +330,11 @@ fn transfer_switch_requires_separate_confirmation_and_honors_revocation() {
             },
         )
         .unwrap();
-    assert!(!host.allow_p2p_upgrade(cast, true));
-    assert!(!host.allow_p2p_upgrade(cast, false));
-    assert!(!host.authorize_p2p_join(cast, &|| true));
+    assert!(!connected_host.allow_p2p_upgrade(cast, true));
+    assert!(!connected_host.allow_p2p_upgrade(cast, false));
+    assert!(!connected_host.authorize_p2p_join(cast, &|| true));
 
-    // 撤销 allow_cross_network（置为 false）同样立即拒绝。
+    // 撤销 allow_cross_network（置为 false -> LanOnly）全路径拒绝。
     runtime
         .set_transfer_preferences(
             DeviceMode::XiaomiPc,
@@ -343,14 +350,20 @@ fn transfer_switch_requires_separate_confirmation_and_honors_revocation() {
     assert!(!host.authorize_p2p_join(cast, &|| true));
 
     runtime.set_device_mode(DeviceMode::MacBook).unwrap();
+    let mac_connected_host = ApplicationHostAdapter::new(
+        &runtime.settings.read().unwrap(),
+        None,
+        Arc::new(MockWifiStateDriver(WifiConnectionState::Connected)),
+    )
+    .with_transfer(runtime.settings.clone(), &runtime.file_transfer);
     for alias in [
         transfer, "com.miui.mishare.connectivity:miShareBasic",
         "com.xiaomi.mirror:CrossFileShare", "pcmanager:miLyraShareTransfer",
         "miShareBasic", "miLyraShare", "miOneHopShareAdvance", "ExpressChannel", "00270525",
         "Transfer", "Share",
     ] {
-        assert!(!host.allow_p2p_upgrade(alias, true));
-        assert!(!host.allow_p2p_upgrade(alias, false));
+        assert!(!mac_connected_host.allow_p2p_upgrade(alias, true));
+        assert!(!mac_connected_host.allow_p2p_upgrade(alias, false));
     }
     for aux in [
         "com.xiaomi.hyperConnect:LyraAccountApService",
@@ -365,7 +378,7 @@ fn transfer_switch_requires_separate_confirmation_and_honors_revocation() {
     let mut preferences = TransferPreferences::defaults(DeviceMode::MacBook);
     preferences.allow_cross_network = true;
     runtime.set_transfer_preferences(DeviceMode::MacBook, preferences).unwrap();
-    assert!(!host.allow_p2p_upgrade(transfer, false));
+    assert!(!mac_connected_host.allow_p2p_upgrade(transfer, false));
     preferences.prevent_wifi_switch = false;
     runtime.set_transfer_preferences(DeviceMode::MacBook, preferences).unwrap();
     assert!(!runtime.device_profile_state().confirm_network_switch);
@@ -677,21 +690,50 @@ fn autonomous_go_driver_allows_non_disruptive_p2p_on_xiaomi_pc_without_confirmat
     .with_transfer(runtime.settings.clone(), &runtime.file_transfer);
     assert!(!host.p2p_switches_primary_wifi());
 
-    // XiaomiPc 开启防止切网（prevent_wifi_switch: true）且允许跨网（allow_cross_network: true）时，
-    // 仍应放行 P2P 升级与建组授权，且触发 0 次确认弹窗。
+    // XiaomiPc 开启防止切网（ConcurrentOnly）且允许跨网时，
+    // 无损 HostAutonomousGo 放行，而破坏性 JoinLegacySwitchSta 严禁放行（§5.4 动作级门控）。
+    use interconnect_core::driver_api::wifi_p2p::P2pAction;
+    let pcmanager = "pcmanager:miLyraShareTransfer";
+    let cast = crate::services::mirror::protocol::MIRROR_CAST_FULL_SERVICE_NAME;
     runtime
-        .set_transfer_preferences(
+        .set_wifi_direct_mode(DeviceMode::XiaomiPc, WifiDirectMode::ConcurrentOnly)
+        .unwrap();
+    runtime
+        .set_network_advanced_settings(
             DeviceMode::XiaomiPc,
-            TransferPreferences {
-                prefer_lan: false,
-                prevent_wifi_switch: true,
-                allow_cross_network: true,
+            NetworkAdvancedSettings {
+                prefer_lan_when_concurrent: true,
+                ..NetworkAdvancedSettings::default()
             },
         )
         .unwrap();
+    // 同网 pcmanager:miLyraShareTransfer：允许无损 HostAutonomousGo，严禁 JoinLegacySwitchSta。
+    assert!(host.allow_p2p_action(pcmanager, true, P2pAction::HostAutonomousGo));
+    assert!(!host.allow_p2p_action(pcmanager, true, P2pAction::JoinLegacySwitchSta));
+    assert!(host.authorize_p2p_action(pcmanager, P2pAction::HostAutonomousGo, &|| true));
+    assert!(!host.authorize_p2p_action(pcmanager, P2pAction::JoinLegacySwitchSta, &|| true));
+    // 同网 com.xiaomi.mirror:cast：prefer_lan_when_concurrent=true 时拒绝 P2P 升级以便 52020 反向 WLAN 接管。
+    assert!(!host.allow_p2p_action(cast, true, P2pAction::HostAutonomousGo));
+    assert!(host.allow_p2p_action(cast, false, P2pAction::HostAutonomousGo));
+    assert!(!host.allow_p2p_action(cast, false, P2pAction::JoinLegacySwitchSta));
     assert!(host.allow_p2p_upgrade(transfer, false));
     assert!(host.authorize_p2p_join(transfer, &|| true));
     assert_eq!(prompts.load(Ordering::SeqCst), 0);
+
+    // 切换至 LanOnly 后，即使是无损虚拟 GO 也必须全路径拒绝。
+    runtime
+        .set_wifi_direct_mode(DeviceMode::XiaomiPc, WifiDirectMode::LanOnly)
+        .unwrap();
+    assert!(!host.allow_p2p_action(pcmanager, true, P2pAction::HostAutonomousGo));
+    assert!(!host.allow_p2p_action(cast, false, P2pAction::HostAutonomousGo));
+    assert!(!host.authorize_p2p_action(pcmanager, P2pAction::HostAutonomousGo, &|| true));
+
+    // 切换至 AllowSwitch 后，放行物理切网动作。
+    runtime
+        .set_wifi_direct_mode(DeviceMode::XiaomiPc, WifiDirectMode::AllowSwitch)
+        .unwrap();
+    assert!(host.allow_p2p_action(pcmanager, true, P2pAction::JoinLegacySwitchSta));
+    assert!(host.authorize_p2p_action(pcmanager, P2pAction::JoinLegacySwitchSta, &|| true));
 
     runtime.shutdown_daemon_runtime();
 }

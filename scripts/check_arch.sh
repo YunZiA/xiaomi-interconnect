@@ -573,6 +573,17 @@ then
     FAILED=1
 fi
 
+# 单网卡并发直连防回退门禁（docs/single_nic_concurrent_direct_plan.md §13.2）
+check_absent \
+    "业务服务层禁止绕过 P2pPolicy/HostAdapter 直接读取切网偏好静态截断 WlanChannelProfile" \
+    '\b(permits_p2p|permits_p2p_for_path|prevent_wifi_switch|allow_cross_network|WifiDirectMode)\b' \
+    src/services/ --glob '*.rs'
+
+check_absent \
+    "SDK Core 禁止直接落盘无线网卡兼容性缓存，须经 HostAdapter 回调持久化" \
+    'wifi_compatibility\.json' \
+    "$CORE_SRC" --glob '*.rs'
+
 if [[ "$FAILED" -ne 0 ]]; then
     echo "架构防回退门禁检查未通过。" >&2
     exit 1

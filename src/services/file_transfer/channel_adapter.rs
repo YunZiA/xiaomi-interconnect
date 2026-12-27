@@ -1,7 +1,7 @@
 //! 已认证互传数据通道登记。控制、ExpressDataSocket 和落盘仍由文件传输业务处理。
 
 use super::FileTransferEngine;
-use crate::host::device_profile::{DeviceMode, TransferPreferences};
+use crate::host::device_profile::DeviceMode;
 use interconnect_core::sdk::{
     InlineBusinessHandler, InlineBusinessRegistry, InlineRouteContext, InlineTrustPolicy,
 };
@@ -115,35 +115,28 @@ fn mishare_wlan_profile() -> WlanChannelProfile {
 }
 
 /// 注册表按裸服务名归并别名，处理器和租约一直归属 miShareBasic。线路目标由当前身份独立选择。
+///
+/// `WlanChannelProfile.allow_p2p_upgrade` 仅表达业务协议契约能力（固定为 `true`），
+/// 运行时是否准许并发或切网由 `P2pPolicy` 与 `HostAdapter` 单源动态裁决。
 pub(crate) fn configure(
     registry: &ServiceRegistry,
     mode: DeviceMode,
-    preferences: TransferPreferences,
     pcmanager_lan_probe: bool,
 ) -> anyhow::Result<()> {
     let mut share = mishare_wlan_profile();
-    let mut cross_file = mishare_wlan_profile();
-    for profile in [&mut share, &mut cross_file] {
-        profile.allow_p2p_upgrade = preferences.permits_p2p();
-        if !profile.allow_p2p_upgrade && mode == DeviceMode::MacBook {
-            profile.accept_p2p_upgrade_fallback = false;
-            profile.lan_fallback_wire_service = None;
-        }
-    }
+    let cross_file = mishare_wlan_profile();
     if mode == DeviceMode::MacBook {
         let wire = mode.mishare();
         share.app_id = Some(wire.app_id.into());
         share.platform_type = wire.platform_type;
         share.outbound_open_timeout = std::time::Duration::from_millis(share.wire_timeout_ms.into());
+        share.accept_p2p_upgrade_fallback = false;
         share.lan_fallback_wire_service = None;
-    } else if mode == DeviceMode::XiaomiPc {
-        // 仅显式开启实验性 `pcmanager_lan_probe` 时才启用 `pcmanager` 52020 探测；
-        // 不得因 `!preferences.permits_p2p()` 自动启用，避免手机端无 `wlanConnect()` 回退时循环 7 次 P2P 失败。
-        let lan_probe = pcmanager_lan_probe;
-        if lan_probe {
-            share.accept_p2p_upgrade_fallback = true;
-            share.lan_fallback_probe_wire_service = Some(PCMANAGER_TRANSFER.into());
-        }
+    } else if mode == DeviceMode::XiaomiPc && pcmanager_lan_probe {
+        // 仅显式开启实验性 `pcmanager_lan_probe` 时才启用 `pcmanager` 52020 探测，
+        // 避免手机端无 `wlanConnect()` 回退时循环 7 次 P2P 失败。
+        share.accept_p2p_upgrade_fallback = true;
+        share.lan_fallback_probe_wire_service = Some(PCMANAGER_TRANSFER.into());
     }
     registry.set_wlan_profile(MISHARE_SERVICE_NAME, share)?;
     registry.set_wlan_profile(CROSS_FILE_SERVICE_NAME, cross_file)
@@ -183,7 +176,7 @@ pub(crate) fn register(
         },
         handler,
     )?;
-    configure(registry, DeviceMode::XiaomiPc, TransferPreferences::defaults(DeviceMode::XiaomiPc), pcmanager_lan_probe)
+    configure(registry, DeviceMode::XiaomiPc, pcmanager_lan_probe)
 }
 
 #[cfg(test)]
@@ -333,32 +326,34 @@ mod inline_tests {
     }
 
     #[test]
-    fn xiaomi_pc_wifi_protection_keeps_pcmanager_lan_fallback_without_p2p_upgrade() {
+    fn configure_preserves_protocol_p2p_contract_and_identity_profile_separation() {
         let services = Arc::new(ServiceRegistry::default());
-        let root = std::env::temp_dir().join(format!("mishare-wifi-protection-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!(
+            "mishare-protocol-contract-{}",
+            uuid::Uuid::new_v4()
+        ));
         let transfer = Arc::new(FileTransferEngine::new(&root, &root));
         register(&services, transfer, false).unwrap();
-        configure(
-            &services,
-            DeviceMode::XiaomiPc,
-            TransferPreferences {
-                prefer_lan: true,
-                prevent_wifi_switch: true,
-                allow_cross_network: false,
-            },
-            false,
-        )
-        .unwrap();
-        let profile = services
+
+        configure(&services, DeviceMode::XiaomiPc, false).unwrap();
+        let pc_profile = services
             .wlan_profile(MISHARE_SERVICE_NAME)
             .expect("应登记电脑互传 WLAN 线路");
-        assert!(!profile.allow_p2p_upgrade);
-        assert!(profile.accept_p2p_upgrade_fallback);
+        assert!(pc_profile.allow_p2p_upgrade);
+        assert!(pc_profile.accept_p2p_upgrade_fallback);
         assert_eq!(
-            profile.lan_fallback_wire_service.as_deref(),
+            pc_profile.lan_fallback_wire_service.as_deref(),
             Some("com.miui.mishare.connectivity:miLyraShareTransfer")
         );
-        assert!(profile.lan_fallback_probe_wire_service.is_none());
+        assert!(pc_profile.lan_fallback_probe_wire_service.is_none());
+
+        configure(&services, DeviceMode::MacBook, false).unwrap();
+        let mac_profile = services
+            .wlan_profile(MISHARE_SERVICE_NAME)
+            .expect("应登记 MacBook 互传 WLAN 线路");
+        assert!(mac_profile.allow_p2p_upgrade);
+        assert!(!mac_profile.accept_p2p_upgrade_fallback);
+        assert!(mac_profile.lan_fallback_wire_service.is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 }

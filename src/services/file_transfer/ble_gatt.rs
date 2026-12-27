@@ -164,7 +164,11 @@ impl MiShareGattSession {
             wire.app_id, wire.platform_type, 2, mode.certificate_type().try_into()?,
         );
         // MacBook 先打开 BLE Basic 通道，文件获准后再查询手机的临时网络。
-        let mut request_p2p = p2p.service_upgrade_allowed(&service_name, false) && p2p.p2p_upgrade_allowed(false);
+        // 统一经 P2pPolicy 动作级门控判定是否允许直连升级，避免未授权时触发切网。
+        let mut request_p2p = p2p.service_upgrade_allowed(&service_name, false)
+            && p2p.p2p_upgrade_allowed(false)
+            && (p2p.allow_host_autonomous_go(&service_name, false)
+                || p2p.allow_client_join_for_service(&service_name, false));
         anyhow::ensure!(!native || request_p2p, "异网直连不可用，请将手机和 Mac 连接到同一局域网");
         let p2p_upgrade = (request_p2p && !native)
             .then(|| p2p.build_p2p_upgrade_query_frame());
@@ -498,9 +502,14 @@ impl MiShareGattSession {
                                     }
                                     if let Some(transfer) = upgrade.accepted(resp.request_id, logi_conn_id, peer_task_id.clone())? {
                                         let keys = auth_state.active_keys.as_ref().context("互传基础通道尚未认证")?;
-                                        anyhow::ensure!(p2p.service_upgrade_allowed(&service_name, false)
-                                            && p2p.p2p_upgrade_allowed(false) && !cancel(),
-                                            "异网许可已撤销，请在同一局域网重试");
+                                        anyhow::ensure!(
+                                            p2p.service_upgrade_allowed(&service_name, false)
+                                                && p2p.p2p_upgrade_allowed(false)
+                                                && (p2p.allow_host_autonomous_go(&service_name, false)
+                                                    || p2p.allow_client_join_for_service(&service_name, false))
+                                                && !cancel(),
+                                            "异网许可已撤销，请在同一局域网重试"
+                                        );
                                         let credential = local_cred.context("缺少互传数据通道认证材料")?;
                                         let packet = transfer.packet(p2p, keys, auth_state.peer_key_index, credential)?;
                                         self.write_payload(&packet).await?;
@@ -589,6 +598,7 @@ impl MiShareGattSession {
                                         if !request_p2p || is_mc_frame
                                             || !logi.encrypt || auth_state.active_keys.is_none()
                                             || !p2p.service_upgrade_allowed(&service_name, false)
+                                            || !p2p.allow_client_join_for_service(&service_name, false)
                                         {
                                             bail!("未授权的互传直连请求，请在同一局域网下重试");
                                         }

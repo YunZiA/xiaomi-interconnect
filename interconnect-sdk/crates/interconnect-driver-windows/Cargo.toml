@@ -27,6 +27,8 @@ windows = { version = "0.62", features = [
     "Storage_Streams",
     "Win32_System_Com",
     "Win32_Foundation",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
     "Win32_NetworkManagement_WiFi",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",

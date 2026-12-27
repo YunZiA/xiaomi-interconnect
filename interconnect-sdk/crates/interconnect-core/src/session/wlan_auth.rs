@@ -610,8 +610,10 @@ fn accept_authenticated_inner(
                     }
                     let upgrade_reply = registry
                         .and_then(|reg| reg.wlan_profile(&request.service_name))
-                        .filter(|profile| profile.allow_p2p_upgrade
-                            && p2p.service_upgrade_allowed(&request.service_name, peer_on_lan))
+                        .filter(|profile| {
+                            profile.allow_p2p_upgrade
+                                && p2p.allow_client_join_for_service(&request.service_name, peer_on_lan)
+                        })
                         .and_then(|_| {
                             let query = root_upgrade.as_ref().and_then(|u| u.server_query.as_ref());
                             let needs_p2p = request.request_conn_type == crate::transport::p2p::P2P_MEDIUM_TYPE

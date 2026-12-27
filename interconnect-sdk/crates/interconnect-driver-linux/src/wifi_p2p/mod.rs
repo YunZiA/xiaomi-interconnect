@@ -1,14 +1,25 @@
-//! 原生 Wi-Fi P2P 驱动，通过 SDK 通用关联契约工作。
+//! Linux 原生 Wi-Fi P2P 驱动，组合 `nl80211` 并发后端与 `nmcli` 传统入组后端。
 
+mod concurrent_go;
 mod native;
+mod nl80211;
+
 use interconnect_core::driver_api::{wifi_p2p::*, StopToken};
 use std::net::Ipv4Addr;
-const DEFAULT_P2P_CLIENT_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 49, 2);
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-/// 驱动实例持有能力快照、诊断和关联记录。
+const DEFAULT_P2P_CLIENT_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 49, 2);
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// 驱动实例持有并发后端、能力快照、扫描抑制开关与诊断记录。
 #[derive(Default)]
 pub struct LinuxWifiP2pDriver {
     diagnostics: P2pDiagnostics,
+    concurrent: concurrent_go::ConcurrentP2pBackend,
+    background_scan_suppressed: AtomicBool,
+    cached_concurrency: Mutex<Option<(Instant, WifiConcurrencyCapabilities)>>,
 }
 
 impl LinuxWifiP2pDriver {
@@ -16,10 +27,12 @@ impl LinuxWifiP2pDriver {
     pub fn status(&self) -> P2pStatus {
         self.diagnostics.status(linux_probe)
     }
+
     /// 返回最近一次加入 P2P 组的诊断记录。
     pub fn last_join(&self) -> Option<P2pJoinRecord> {
         self.diagnostics.last_join()
     }
+
     /// 返回 `(累计加入尝试次数, 累计失败次数)`。
     pub fn join_stats(&self) -> (u64, u64) {
         self.diagnostics.join_stats()
@@ -28,28 +41,118 @@ impl LinuxWifiP2pDriver {
 
 impl WifiP2pDriver for LinuxWifiP2pDriver {
     fn capabilities(&self) -> P2pCapabilities {
-        match self.status() {
+        let mut caps = match self.status() {
             P2pStatus::Ready { capabilities, .. } => capabilities,
             _ => P2pCapabilities::default(),
+        };
+        if caps.join_legacy_ap && self.concurrency_capabilities().sta_go.is_usable_for_concurrent() {
+            caps.host_autonomous_go = true;
         }
+        caps
     }
 
     fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
-        let (mac_addr, frequency_mhz) = linux_wifi_mac_and_freq();
-        let state = WifiConnectionState::Unknown;
+        let (mac_addr, frequency_mhz, detected_iface) = linux_wifi_mac_and_freq();
         let status = self.status();
-        let interface = if !status.interface_guid().is_empty() {
-            Some(NetworkInterfaceId(status.interface_guid().to_string()))
-        } else if !status.interface().is_empty() {
-            Some(NetworkInterfaceId(status.interface().to_string()))
+        let iface_name = if !status.interface().is_empty() {
+            Some(status.interface().to_owned())
+        } else if !detected_iface.is_empty() {
+            Some(detected_iface)
         } else {
             None
+        };
+        let state = iface_name
+            .as_deref()
+            .map(nl80211::query_interface_connection_state)
+            .unwrap_or(WifiConnectionState::Unknown);
+        let interface = if !status.interface_guid().is_empty() {
+            Some(NetworkInterfaceId(status.interface_guid().to_string()))
+        } else {
+            iface_name.map(NetworkInterfaceId)
         };
         Some(WifiInterfaceInfo {
             state,
             mac_addr,
             frequency_mhz,
             interface,
+        })
+    }
+
+    fn concurrency_capabilities(&self) -> WifiConcurrencyCapabilities {
+        let mut cache = self
+            .cached_concurrency
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some((at, caps)) = cache.as_ref() {
+            if at.elapsed() < PROBE_CACHE_TTL {
+                return caps.clone();
+            }
+        }
+        let status = self.status();
+        let iface = (!status.interface().is_empty()).then_some(status.interface());
+        let caps = nl80211::probe_concurrency_capabilities(iface);
+        *cache = Some((Instant::now(), caps.clone()));
+        caps
+    }
+
+    fn switches_primary_wifi_for(&self, action: P2pAction) -> bool {
+        match action {
+            P2pAction::HostAutonomousGo => {
+                !self.concurrency_capabilities().sta_go.is_usable_for_concurrent()
+            }
+            P2pAction::JoinConcurrentGc => {
+                !self.concurrency_capabilities().sta_gc.is_usable_for_concurrent()
+            }
+            P2pAction::JoinLegacySwitchSta => self
+                .local_wifi_info()
+                .is_none_or(|info| info.state != WifiConnectionState::Disconnected),
+        }
+    }
+
+    fn snapshot_primary_network(&self) -> Option<PrimaryNetworkSnapshot> {
+        let status = self.status();
+        let iface = (!status.interface().is_empty()).then_some(status.interface());
+        nl80211::snapshot_primary_network(iface)
+    }
+
+    fn set_background_scan_suppressed(&self, suppressed: bool) {
+        self.background_scan_suppressed
+            .store(suppressed, Ordering::Release);
+    }
+
+    fn is_background_scan_suppressed(&self) -> bool {
+        self.background_scan_suppressed.load(Ordering::Acquire)
+    }
+
+    fn invalidate_probe_cache(&self) {
+        self.diagnostics.invalidate_cache();
+        if let Ok(mut cache) = self.cached_concurrency.lock() {
+            *cache = None;
+        }
+    }
+
+    fn host_group(
+        &self,
+        cfg: &P2pHostConfig,
+        stop: StopToken,
+    ) -> anyhow::Result<P2pHostedGroup> {
+        let caps = self.concurrency_capabilities();
+        self.diagnostics.host_recorded(cfg, stop, |cfg, stop| {
+            self.concurrent.host_group(cfg, &caps, stop.clone())
+        })
+    }
+
+    fn join_concurrent_group(
+        &self,
+        cfg: &P2pJoinConfig,
+        stop: StopToken,
+        active: &dyn Fn() -> bool,
+    ) -> anyhow::Result<P2pAssociation> {
+        anyhow::ensure!(active(), "并发入组许可已撤销");
+        let caps = self.concurrency_capabilities();
+        self.diagnostics.join_recorded(cfg, stop, |cfg, stop| {
+            anyhow::ensure!(active(), "并发入组许可已撤销");
+            self.concurrent.join_concurrent_group(cfg, &caps, stop.clone())
         })
     }
 
@@ -65,16 +168,33 @@ impl WifiP2pDriver for LinuxWifiP2pDriver {
     }
 }
 
+/// 串行化本 crate 内涉及全局 `P2pSessionToken` 的单测，避免并行执行互相撞锁。
+#[cfg(test)]
+pub(super) static TEST_SESSION_TOKEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn physical_interface_lease_is_exclusive_and_released() {
+        let _lock = super::TEST_SESSION_TOKEN_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let token = P2pSessionToken::acquire().unwrap();
         assert!(P2pSessionToken::acquire().is_err());
         drop(token);
         assert!(P2pSessionToken::acquire().is_ok());
+    }
+
+    #[test]
+    fn background_scan_suppression_flag_toggles_cleanly() {
+        let driver = LinuxWifiP2pDriver::default();
+        assert!(!driver.is_background_scan_suppressed());
+        driver.set_background_scan_suppressed(true);
+        assert!(driver.is_background_scan_suppressed());
+        driver.set_background_scan_suppressed(false);
+        assert!(!driver.is_background_scan_suppressed());
     }
 }
 
@@ -90,14 +210,7 @@ fn linux_probe() -> P2pStatus {
             reason: "未找到 nmcli（NetworkManager），无法加入 Wi-Fi Direct 组".to_owned(),
         };
     }
-    let interface = std::fs::read_dir("/sys/class/net")
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().to_string())
-        .find(|name| name.starts_with("wl") || name.starts_with("p2p"))
-        .unwrap_or_default();
+    let interface = nl80211::find_primary_wireless_interface().unwrap_or_default();
     if interface.is_empty() {
         return P2pStatus::Unsupported {
             reason: "未找到无线网卡（只有有线网络时无法加入 Wi-Fi Direct 组）".to_owned(),
@@ -115,46 +228,21 @@ fn linux_probe() -> P2pStatus {
     }
 }
 
-fn linux_wifi_mac_and_freq() -> (String, u32) {
+fn linux_wifi_mac_and_freq() -> (String, u32, String) {
     let mut wifi_mac = String::new();
     let mut wifi_iface = String::new();
-    if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("wl") || name.starts_with("p2p") {
-                if let Ok(addr) = std::fs::read_to_string(entry.path().join("address")) {
-                    let trimmed = addr.trim().to_ascii_uppercase();
-                    if !trimmed.is_empty() && trimmed != "00:00:00:00:00:00" {
-                        wifi_mac = trimmed;
-                        wifi_iface = name;
-                        break;
-                    }
-                }
+    if let Some(iface) = nl80211::find_primary_wireless_interface() {
+        if let Ok(addr) = std::fs::read_to_string(format!("/sys/class/net/{iface}/address")) {
+            let trimmed = addr.trim().to_ascii_uppercase();
+            if !trimmed.is_empty() && trimmed != "00:00:00:00:00:00" {
+                wifi_mac = trimmed;
             }
         }
+        wifi_iface = iface;
     }
-    let mut freq_mhz = 2437_u32;
-    if !wifi_iface.is_empty() {
-        if let Ok(out) = std::process::Command::new("iw")
-            .args(["dev", &wifi_iface, "link"])
-            .output()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed.strip_prefix("freq:") {
-                    if let Some(tok) = rest.split_whitespace().next() {
-                        if let Ok(parsed) = tok.parse::<f64>() {
-                            let mhz = parsed as u32;
-                            if mhz >= 2400 {
-                                freq_mhz = mhz;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    (wifi_mac, freq_mhz)
+    let freq_mhz = (!wifi_iface.is_empty())
+        .then(|| nl80211::read_interface_frequency_mhz(&wifi_iface))
+        .flatten()
+        .unwrap_or(2437);
+    (wifi_mac, freq_mhz, wifi_iface)
 }

@@ -3,11 +3,12 @@
 //! 持有本地建组守卫与 KCP 监听器，完成对端入站控制连接、物理同步与 `ClientIntroduction`
 //! 握手后，直接复用 `inbound::Upgrade::serve_introduced` 承接数据通道协商；退出时释放 GO 守卫。
 
-use super::inbound::{physical, receive, P2pClient, Upgrade};
+use super::inbound::{check_network_protection, physical, receive, P2pClient, Upgrade};
 use crate::{
     auth::d2d_cipher::DirectionalD2dKeys,
     domain::peer::PeerIdentity,
-    transport::p2p::P2P_MEDIUM_TYPE,
+    driver_api::wifi_p2p::P2pAction,
+    transport::p2p::{NetworkProtectionGuard, P2P_MEDIUM_TYPE},
     util::clock::unix_ms,
     wire::{
         kcp::{XiaomiKcpListener, XiaomiKcpSession},
@@ -114,20 +115,60 @@ pub(crate) fn run_wlan_server_upgrade(run: WlanP2pServerUpgradeRun) -> anyhow::R
 impl P2pServerSession {
     fn run(mut self) -> anyhow::Result<()> {
         anyhow::ensure!(self.upgrade.local_device_type != 0, "直连缺少本机认证设备类型");
+        let mut protection = self.upgrade.client.policy.begin_network_protection();
+        let mut user_switched_wifi = false;
         let handshake = self.upgrade.client.policy.begin_p2p_handshake();
-        let mut session = self.accept_control_session()?;
+        let mut session = self.accept_control_session(&mut protection, &mut user_switched_wifi)?;
         let peer_p2p_endpoint = session.peer_addr()?;
-        self.complete_client_introduction(&mut session)?;
+        let primary_lease = self.upgrade.peer.as_ref().map(|peer| {
+            self.upgrade
+                .client
+                .policy
+                .acquire_peer_link_lease(peer.short_id, peer_p2p_endpoint)
+        });
+        self.complete_client_introduction(&mut session, &mut protection, &mut user_switched_wifi)?;
         drop(handshake);
-        self.upgrade
-            .serve_introduced(&mut session, peer_p2p_endpoint, true)
+        let result = self.upgrade.serve_introduced_protected(
+            &mut session,
+            peer_p2p_endpoint,
+            true,
+            P2pAction::HostAutonomousGo,
+            &mut protection,
+            &mut user_switched_wifi,
+            primary_lease,
+        );
+        if result.is_ok() {
+            check_network_protection(
+                &self.upgrade.client.policy,
+                &mut protection,
+                P2pAction::HostAutonomousGo,
+                &mut user_switched_wifi,
+            )?;
+            if !user_switched_wifi {
+                self.upgrade
+                    .client
+                    .policy
+                    .record_concurrent_session_verified(P2pAction::HostAutonomousGo);
+            }
+        }
+        result
     }
 
-    fn accept_control_session(&mut self) -> anyhow::Result<XiaomiKcpSession> {
+    fn accept_control_session(
+        &mut self,
+        protection: &mut NetworkProtectionGuard,
+        user_switched_wifi: &mut bool,
+    ) -> anyhow::Result<XiaomiKcpSession> {
         let stop = &self.upgrade.client.stop;
         let deadline = Instant::now() + ACCEPT_TIMEOUT;
         while Instant::now() < deadline {
             stop.check()?;
+            check_network_protection(
+                &self.upgrade.client.policy,
+                protection,
+                P2pAction::HostAutonomousGo,
+                user_switched_wifi,
+            )?;
             let slice = deadline
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(250));
@@ -146,10 +187,18 @@ impl P2pServerSession {
     fn complete_client_introduction(
         &mut self,
         session: &mut XiaomiKcpSession,
+        protection: &mut NetworkProtectionGuard,
+        user_switched_wifi: &mut bool,
     ) -> anyhow::Result<()> {
         let stop = &self.upgrade.client.stop;
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         while Instant::now() < deadline {
+            check_network_protection(
+                &self.upgrade.client.policy,
+                protection,
+                P2pAction::HostAutonomousGo,
+                user_switched_wifi,
+            )?;
             let Some(msg) = receive(session, stop)? else {
                 continue;
             };

@@ -24,6 +24,30 @@ fn tcp_confirmation_alive(stream: &tokio::net::TcpStream) -> bool {
 }
 
 impl FileTransferEngine {
+    /// 根据共享速率协调器建议动态调整 TCP 套接字接收缓冲（`SO_RCVBUF`）与读取节拍，
+    /// 在投屏播放或主网拥塞期间对入站 TCP 文件流实施平滑反压。
+    async fn apply_inbound_tcp_backpressure(
+        &self,
+        stream: &tokio::net::TcpStream,
+        last_recv_buf: &mut Option<usize>,
+        stop: &interconnect_core::driver_api::StopToken,
+    ) {
+        let Some(coordinator) = self.rate_coordinator() else {
+            return;
+        };
+        let (recv_buf, delay) = coordinator.recommended_tcp_recv_window_and_delay();
+        if *last_recv_buf != Some(recv_buf) {
+            let _ = socket2::SockRef::from(stream).set_recv_buffer_size(recv_buf);
+            *last_recv_buf = Some(recv_buf);
+        }
+        if !delay.is_zero() {
+            tokio::select! {
+                _ = stop.cancelled() => {},
+                _ = tokio::time::sleep(delay) => {},
+            }
+        }
+    }
+
     /// 在指定地址启动异步 TCP 监听以接收入站 MiShare 文件。
     pub async fn start_tcp_listener(
         self: Arc<Self>,
@@ -138,7 +162,10 @@ impl FileTransferEngine {
         let resp_bytes = resp.encode_to_vec();
         super::protocol::write_framed_message(stream, super::protocol::MSG_TYPE_META_RESPONSE, &resp_bytes).await?;
         // 2. 循环读取文件分块
+        let mut last_recv_buf = None;
         loop {
+            self.apply_inbound_tcp_backpressure(stream, &mut last_recv_buf, stop)
+                .await;
             let next = tokio::select! {
                 _ = stop.cancelled() => break,
                 result = super::protocol::read_framed_message(stream) => result,
@@ -208,6 +235,7 @@ impl FileTransferEngine {
 
         let mut streams: HashMap<i32, ExpressInboundState> = HashMap::new();
         let mut control = MishareControlSession::default();
+        let mut last_recv_buf = None;
 
         loop {
             let next = tokio::select! {
@@ -395,6 +423,10 @@ impl FileTransferEngine {
                     }
 
                     self.progress_changed(&st.transfer_id);
+                    if !is_done {
+                        self.apply_inbound_tcp_backpressure(stream, &mut last_recv_buf, stop)
+                            .await;
+                    }
                     if is_done {
                         st.file.flush()?;
                         if !st.expected_sha256.trim().is_empty() {

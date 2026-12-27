@@ -145,6 +145,7 @@ impl SocketBusinessDispatch for GenerationDispatch {
 struct P2pAdapter {
     dispatch: Arc<GenerationDispatch>,
     worker: ChannelSocketWorker,
+    p2p_policy: Arc<interconnect_core::sdk::P2pPolicy>,
 }
 
 impl P2pServices for P2pAdapter {
@@ -171,6 +172,9 @@ impl P2pServices for P2pAdapter {
         let host = &self.dispatch.host;
         if !self.dispatch.sessions.is_active() {
             return false;
+        }
+        if self.p2p_policy.has_shared_peer_lease(peer, endpoint) {
+            return true;
         }
         let active = |target: &str| {
             host.cast.is_device_active(target) || host.mirror_cast.has_session_for(target)
@@ -230,6 +234,7 @@ impl Runtime {
             Arc::new(P2pAdapter {
                 dispatch,
                 worker: socket_worker,
+                p2p_policy: self.p2p_policy.clone(),
             }),
             inline_business,
         )
@@ -259,12 +264,14 @@ mod clipboard_stream_tests {
     fn transfer_keepalive_requires_a_cast_on_the_same_peer_and_generation() {
         let host = PluginHost::new("fixture-host");
         let sessions = host.begin_session_generation();
+        let p2p_policy = Arc::new(interconnect_core::sdk::P2pPolicy::default());
         let adapter = P2pAdapter {
             dispatch: Arc::new(GenerationDispatch {
                 host: host.clone(),
                 sessions: sessions.clone(),
             }),
             worker: Arc::new(|_| panic!("不应打开数据通道")),
+            p2p_policy: p2p_policy.clone(),
         };
         let endpoint = "192.0.2.1:12345".parse().unwrap();
         let peer =
@@ -274,6 +281,12 @@ mod clipboard_stream_tests {
         assert!(!adapter.renew_on_keepalive("pcmanager:miLyraShareTransfer"));
         assert!(!adapter.renew_on_keepalive("fixture:CrossFileShare"));
         assert!(adapter.renew_on_keepalive("fixture:cast"));
+        assert!(!adapter.shared_link_active(Some(&peer), endpoint));
+        // 同对端物理直连共享租约有效时，即使尚未启动投屏会话也应保持共享链路活跃。
+        let lease = p2p_policy.acquire_peer_link_lease(peer.short_id, endpoint);
+        assert!(adapter.shared_link_active(Some(&peer), endpoint));
+        assert!(!adapter.shared_link_active(Some(&other), "192.0.2.2:12345".parse().unwrap()));
+        drop(lease);
         assert!(!adapter.shared_link_active(Some(&peer), endpoint));
         let operation = host
             .cast

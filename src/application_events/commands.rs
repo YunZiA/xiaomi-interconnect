@@ -26,12 +26,14 @@ macro_rules! command_names {
             Cloud => [CloudLoadSnapshot, CloudSaveSnapshot, CloudSync, CloudSendFindCommand, CloudRefreshFindDevice,
                 CloudSaveNote, CloudUpdateTodo, CloudDownloadMedia, CloudUploadMedia, CloudSimpleCommand],
             Settings => [SettingsSnapshot, SettingsDeviceJoinCode, SettingsEnrolNewMacbook, SettingsCheckJoinCode,
-                SettingsSetDeviceMode, SettingsSetTransferPreferences, SettingsSetBool, SettingsSetHistoryTtl,
+                SettingsSetDeviceMode, SettingsSetTransferPreferences, SettingsSetWifiDirectMode,
+                SettingsSetNetworkAdvanced, SettingsSetBool, SettingsSetHistoryTtl,
                 SettingsSetDeviceName, SettingsSetMishareSaveDir],
             Updater => [UpdaterSnapshot, UpdaterSetChannel, UpdaterSetAutoCheck, UpdaterSetAutoDownload,
                 UpdaterIgnoreBuild, UpdaterCheckNow, UpdaterStartDownload, UpdaterCancelDownload,
                 UpdaterApplyReady],
-            System => [ActivateUi, SystemShutdown, SystemRefreshFirewallCache]
+            System => [ActivateUi, SystemShutdown, SystemRefreshFirewallCache,
+                DiagnosticsRunWifiSelfTest, DiagnosticsCancelWifiSelfTest]
         }
     };
 }

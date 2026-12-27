@@ -170,6 +170,9 @@ fn macbook_prefers_authenticated_wlan_over_ble_and_never_sends_to_a_stale_identi
     let path = fixture.root.join("fixture.bin");
     std::fs::write(&path, b"fixture").unwrap();
     let meta = FileTransferEngine::prepare_outbound_meta(&path, "fixture-task").unwrap();
+    runtime
+        .set_wifi_direct_mode(DeviceMode::MacBook, WifiDirectMode::LanOnly)
+        .unwrap();
     let error = runtime.send_mishare_to_device(&path, &meta, &id).unwrap_err();
     assert!(error.to_string().contains("同一局域网"), "{error:#}");
     assert_eq!(runtime.p2p_driver.join_stats(), (0, 0));
@@ -818,5 +821,41 @@ fn type4_lan_p2p_cast_takeover_recovers_after_peer_aborts_first_attempt_during_p
 
     runtime.plugin_host.cast.stop_device(&phone_id.to_string());
     phone_engine.stop().unwrap();
+    runtime.shutdown_daemon_runtime();
+}
+
+#[test]
+fn lan_only_mode_blocks_p2p_and_ble_fallback_for_xiaomi_pc_outbound() {
+    use crate::continuity::discovery::mdns::DiscoveredXiaomiDevice;
+    use interconnect_core::sdk::ble::{build_fcc0_service_data, XiaomiBleAdvertisement};
+
+    let fixture = Fixture::new();
+    fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
+    let runtime = fixture.open();
+    runtime
+        .set_wifi_direct_mode(DeviceMode::XiaomiPc, WifiDirectMode::LanOnly)
+        .unwrap();
+    runtime.start_unified_service().unwrap();
+
+    let (_, _, phone_id, _) = phone(&fixture);
+    let id = phone_id.to_string();
+    let discovery = runtime.engine.discovery().unwrap();
+    let mut data = build_fcc0_service_data(
+        phone_id.to_bytes(),
+        account_hash_for_uid(ACCOUNT),
+        "示例手机",
+        &[],
+    );
+    data[2] = 1;
+    let advert = XiaomiBleAdvertisement::parse_fcc0(Default::default(), None, &data).unwrap();
+    discovery.record_ble_device(DiscoveredXiaomiDevice::from_ble_advertisement(&advert).unwrap());
+
+    let path = fixture.root.join("lan-only.bin");
+    std::fs::write(&path, b"fixture-lan-only").unwrap();
+    let meta = FileTransferEngine::prepare_outbound_meta(&path, "fixture-lan-only").unwrap();
+    let err = runtime.send_mishare_to_device(&path, &meta, &id).unwrap_err();
+    assert!(err.to_string().contains("仅使用局域网"), "{err:#}");
+    assert_eq!(runtime.p2p_driver.join_stats(), (0, 0));
+
     runtime.shutdown_daemon_runtime();
 }

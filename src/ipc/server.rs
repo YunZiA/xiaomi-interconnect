@@ -1307,6 +1307,20 @@ async fn dispatch_request(
             client.settings().set_transfer_preferences(mode, preferences).await?;
             Ok(RpcResponse::Unit)
         }
+        RpcRequest::SettingsSetWifiDirectMode { mode, direct_mode } => {
+            client
+                .settings()
+                .set_wifi_direct_mode(mode, direct_mode)
+                .await?;
+            Ok(RpcResponse::Unit)
+        }
+        RpcRequest::SettingsSetNetworkAdvanced { mode, advanced } => {
+            client
+                .settings()
+                .set_network_advanced_settings(mode, advanced)
+                .await?;
+            Ok(RpcResponse::Unit)
+        }
         RpcRequest::SettingsSetBool { key, value } => {
             let settings = client.settings();
             match key {
@@ -1405,6 +1419,17 @@ async fn dispatch_request(
             crate::platform::firewall::invalidate_firewall_cache();
             state.runtime.changes.notify(Domain::Device);
             Ok(RpcResponse::Unit)
+        }
+        RpcRequest::DiagnosticsRunWifiSelfTest { include_stage2 } => {
+            let report = client
+                .diagnostics()
+                .run_wifi_self_test(include_stage2)
+                .await?;
+            Ok(RpcResponse::WifiSelfTestReport(report))
+        }
+        RpcRequest::DiagnosticsCancelWifiSelfTest => {
+            let report = client.diagnostics().cancel_wifi_self_test().await?;
+            Ok(RpcResponse::WifiSelfTestReport(report))
         }
     }
 }

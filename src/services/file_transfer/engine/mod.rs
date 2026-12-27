@@ -180,6 +180,8 @@ pub struct FileTransferEngine {
     inbound_enabled: std::sync::atomic::AtomicBool,
     /// 允许旧版 Express 兼容入口。关闭时仍可在已认证的 WLAN 通道内协商一次性数据连接。
     pub(super) express_enabled: std::sync::atomic::AtomicBool,
+    /// 与投屏与主网保护共用的闭环速率与入站反压协调器。
+    rate_coordinator: RwLock<Option<Arc<interconnect_core::sdk::TransferRateCoordinator>>>,
 }
 
 impl FileTransferEngine {
@@ -266,7 +268,23 @@ impl FileTransferEngine {
             pc_thumbnails: std::sync::Mutex::new(HashMap::new()),
             inbound_enabled: std::sync::atomic::AtomicBool::new(true),
             express_enabled: std::sync::atomic::AtomicBool::new(true),
+            rate_coordinator: RwLock::new(None),
         }
+    }
+
+    /// 注入共享的闭环速率协调器，供 Express TCP 出站平滑限速与入站窗口反压使用。
+    pub fn set_rate_coordinator(
+        &self,
+        coordinator: Arc<interconnect_core::sdk::TransferRateCoordinator>,
+    ) {
+        *self.rate_coordinator.write().unwrap() = Some(coordinator);
+    }
+
+    /// 读取已注入的速率协调器。
+    pub(super) fn rate_coordinator(
+        &self,
+    ) -> Option<Arc<interconnect_core::sdk::TransferRateCoordinator>> {
+        self.rate_coordinator.read().unwrap().clone()
     }
 
     /// 只控制兼容入口，保留认证后的 KCP 文件流。

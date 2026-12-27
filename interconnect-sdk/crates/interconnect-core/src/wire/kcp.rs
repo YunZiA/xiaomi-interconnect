@@ -6,6 +6,7 @@
 //! 本模块刻意止步于可靠 KCP 消息交付。活跃的 KCP 套接字**不**等同于已认证的小米连接：
 //! 应用载荷在获得信任前，仍须完成物理 NetBus 握手、逻辑通道握手与设备身份校验。
 
+use crate::transport::p2p::TransferRateCoordinator;
 use anyhow::{bail, Context};
 use kcp::{get_conv, get_sn, Error as KcpError, Kcp, KCP_OVERHEAD};
 use std::collections::VecDeque;
@@ -323,6 +324,8 @@ pub struct XiaomiKcpSession {
     received_datagrams: u64,
     received_udp_bytes: u64,
     bulk_controller: Option<BulkStreamController>,
+    rate_coordinator: Option<Arc<TransferRateCoordinator>>,
+    receive_window: u16,
     // 在 UDP 套接字及分用路由守卫释放后才归还物理端口租约，移动业务会话也不会提前归还端口。
     _channel_port_lease: Option<Arc<ChannelPortLease>>,
 }
@@ -764,6 +767,8 @@ impl XiaomiKcpSession {
             received_datagrams,
             received_udp_bytes,
             bulk_controller: None,
+            rate_coordinator: None,
+            receive_window: XIAOMI_KCP_RECEIVE_WINDOW,
             _channel_port_lease: None,
         })
     }
@@ -806,10 +811,32 @@ impl XiaomiKcpSession {
             .transport_counters
             .sent_push_segments
             .load(Ordering::Relaxed);
-        self.bulk_controller = Some(BulkStreamController::new(
-            baseline_push,
-            self.kcp.wait_snd(),
-        ));
+        let mut controller = BulkStreamController::new(baseline_push, self.kcp.wait_snd());
+        controller.set_rate_coordinator(self.rate_coordinator.clone());
+        self.bulk_controller = Some(controller);
+    }
+
+    /// 绑定或解除跨业务速率协调器，供大块传输在 `on_poll` 中上报 RTT/重传并受推荐水位上限约束。
+    pub fn set_rate_coordinator(&mut self, coordinator: Option<Arc<TransferRateCoordinator>>) {
+        self.rate_coordinator = coordinator.clone();
+        if let Some(ctrl) = &mut self.bulk_controller {
+            ctrl.set_rate_coordinator(coordinator);
+        }
+    }
+
+    /// 动态调整 KCP 协议层通告接收窗口（钳位至 `64..=XIAOMI_KCP_RECEIVE_WINDOW`），
+    /// 在入站传输期间通过协议层窗口实施平滑反压，避免写盘前阻塞导致内核 UDP 丢包。
+    pub fn update_receive_window(&mut self, receive_window: u16) {
+        let clamped = receive_window.clamp(64, XIAOMI_KCP_RECEIVE_WINDOW);
+        if self.receive_window != clamped {
+            self.receive_window = clamped;
+            self.kcp.set_wndsize(XIAOMI_KCP_SEND_WINDOW, clamped);
+        }
+    }
+
+    /// 返回当前 KCP 协议层生效的接收通告窗口大小。
+    pub fn receive_window(&self) -> u16 {
+        self.receive_window
     }
 
     /// 入队一条消息模式 KCP 载荷并立即刷新发送，使首个 PUSH 数据报无需等待周期性 tick。

@@ -2,6 +2,9 @@
 
 use crate::domain::{peer::{PeerIdentity, ShortDeviceId}, hardware::HardwareDescriptor, service::BusinessServiceInfo};
 pub use crate::driver_api::network::{LocalInterfaceInfo, NetworkInterfaceInfo};
+use crate::driver_api::wifi_p2p::{
+    AdapterCompatibilityRecord, NetworkAdvancedSettings, P2pAction, WifiDirectMode,
+};
 
 /// 本机业务能力与 mDNS 广播扩展声明。
 #[derive(Clone, PartialEq)]
@@ -80,15 +83,54 @@ pub trait HostAdapter: Send + Sync + 'static {
     /// 返回当前本机蓝牙 MAC、Wi-Fi MAC、IP 与 SSID 等线路同步属性。
     fn local_network_identity(&self) -> LocalNetworkIdentity;
 
+    /// 返回宿主当前生效的直连网络模式（单一事实源），默认 `ConcurrentOnly`。
+    fn wifi_direct_mode(&self) -> WifiDirectMode {
+        WifiDirectMode::default()
+    }
+
+    /// 返回与 `WifiDirectMode` 正交的高级网络体验调节项，默认全开启。
+    fn network_advanced_settings(&self) -> NetworkAdvancedSettings {
+        NetworkAdvancedSettings::default()
+    }
+
     /// 无阻塞的业务升级判定。协商与实际入组前均检查，宿主禁令优先于介质偏好。
     fn allow_p2p_upgrade(&self, _service: &str, _peer_on_lan: bool) -> bool {
         true
+    }
+
+    /// 按具体 P2P 物理动作进行无阻塞准入判定；`LanOnly` 模式下强制拒绝一切 P2P 动作。
+    fn allow_p2p_action(&self, service: &str, peer_on_lan: bool, _action: P2pAction) -> bool {
+        if self.wifi_direct_mode() == WifiDirectMode::LanOnly {
+            return false;
+        }
+        self.allow_p2p_upgrade(service, peer_on_lan)
     }
 
     /// 仅在工作线程即将入组时调用。需确认的宿主必须在取消、超时或未获同意时拒绝。
     fn authorize_p2p_join(&self, _service: &str, _active: &dyn Fn() -> bool) -> bool {
         true
     }
+
+    /// 按具体 P2P 物理动作在工作线程执行二次确认授权；默认转发至 `authorize_p2p_join`。
+    fn authorize_p2p_action(
+        &self,
+        service: &str,
+        _action: P2pAction,
+        active: &dyn Fn() -> bool,
+    ) -> bool {
+        if self.wifi_direct_mode() == WifiDirectMode::LanOnly {
+            return false;
+        }
+        self.authorize_p2p_join(service, active)
+    }
+
+    /// 加载脱敏的本机无线网卡兼容性运行记录；不支持持久化时返回空列表。
+    fn load_wifi_compatibility_records(&self) -> Vec<AdapterCompatibilityRecord> {
+        Vec::new()
+    }
+
+    /// 保存脱敏的本机无线网卡兼容性运行记录；不支持持久化时为空操作。
+    fn save_wifi_compatibility_records(&self, _records: &[AdapterCompatibilityRecord]) {}
 
     /// 在 Core 验证完整证书身份后，宿主可进一步限制允许连接的对端；返回 `false` 将拒绝会话建立。
     fn allow_peer_connect(&self, _peer: &PeerIdentity) -> bool {

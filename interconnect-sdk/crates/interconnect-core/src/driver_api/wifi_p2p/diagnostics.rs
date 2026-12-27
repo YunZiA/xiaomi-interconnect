@@ -1,6 +1,6 @@
 //! 驱动实例的可诊断状态；不包含平台探测、硬件句柄或应用对象。
 
-use super::{P2pAssociation, P2pCapabilities, P2pJoinConfig};
+use super::{P2pAssociation, P2pCapabilities, P2pHostConfig, P2pHostedGroup, P2pJoinConfig};
 use crate::driver_api::StopToken;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -156,13 +156,28 @@ pub struct P2pJoinRecord {
     pub at_ms: u64,
 }
 
+/// 最近一次本地 Autonomous GO 建组尝试的记录（进程内，不落盘）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct P2pHostRecord {
+    pub interface: String,
+    pub channel_or_freq: u32,
+    pub ok: bool,
+    pub elapsed_ms: u64,
+    pub error: String,
+    pub at_ms: u64,
+}
+
 /// 各驱动实例分别持有诊断记录与探测缓存；物理网卡互斥由原生驱动管理。
 #[derive(Default)]
 pub struct P2pDiagnostics {
     status: Mutex<Option<(Instant, P2pStatus)>>,
     last_join: Mutex<Option<P2pJoinRecord>>,
+    last_host: Mutex<Option<P2pHostRecord>>,
     join_attempts: AtomicU64,
     join_failures: AtomicU64,
+    host_attempts: AtomicU64,
+    host_failures: AtomicU64,
+    primary_interruptions: AtomicU64,
 }
 
 impl P2pDiagnostics {
@@ -189,6 +204,98 @@ impl P2pDiagnostics {
         }
         *cache = Some((Instant::now(), status.clone()));
         status
+    }
+
+    /// 主动失效能力探测缓存（网络切换、休眠唤醒或手动自检时调用）。
+    pub fn invalidate_cache(&self) {
+        if let Ok(mut cache) = self.status.lock() {
+            *cache = None;
+        }
+    }
+
+    /// 记录一次主网络意外中断事件。
+    pub fn record_primary_interruption(&self) {
+        self.primary_interruptions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 返回本驱动实例累计观测到的主网络中断次数。
+    pub fn primary_interruptions(&self) -> u64 {
+        self.primary_interruptions.load(Ordering::Relaxed)
+    }
+
+    /// 返回最近一次 `host_recorded` 记录；尚未尝试时返回 `None`。
+    pub fn last_host(&self) -> Option<P2pHostRecord> {
+        self.last_host.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    /// 返回 `(累计建组尝试次数, 累计建组失败次数)`。
+    pub fn host_stats(&self) -> (u64, u64) {
+        (
+            self.host_attempts.load(Ordering::Relaxed),
+            self.host_failures.load(Ordering::Relaxed),
+        )
+    }
+
+    /// 将取消判定与本地 Autonomous GO 建组结果一并记录；不保留明文口令。
+    pub fn host_recorded(
+        &self,
+        cfg: &P2pHostConfig,
+        stop: StopToken,
+        host: impl FnOnce(&P2pHostConfig, &StopToken) -> anyhow::Result<P2pHostedGroup>,
+    ) -> anyhow::Result<P2pHostedGroup> {
+        let started = Instant::now();
+        self.host_attempts.fetch_add(1, Ordering::Relaxed);
+        let outcome = stop
+            .check()
+            .and_then(|_| host(cfg, &stop))
+            .and_then(|hosted| {
+                stop.check()?;
+                Ok(hosted)
+            });
+        let record = match &outcome {
+            Ok(hosted) => {
+                info!(
+                    local_ip = %hosted.local_addr,
+                    channel_or_freq = hosted.channel_or_freq,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "Hosted local Wi-Fi Direct Autonomous GO"
+                );
+                P2pHostRecord {
+                    interface: hosted.interface.0.clone(),
+                    channel_or_freq: hosted.channel_or_freq,
+                    ok: true,
+                    elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    error: String::new(),
+                    at_ms: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or_default(),
+                }
+            }
+            Err(err) => {
+                self.host_failures.fetch_add(1, Ordering::Relaxed);
+                let mut message = format!("{err:#}");
+                if !cfg.preferred_passphrase.is_empty() {
+                    message = message.replace(&cfg.preferred_passphrase, "[redacted]");
+                }
+                warn!(error = %message, "Failed to host local Wi-Fi Direct Autonomous GO");
+                P2pHostRecord {
+                    interface: String::new(),
+                    channel_or_freq: 0,
+                    ok: false,
+                    elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    error: message,
+                    at_ms: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or_default(),
+                }
+            }
+        };
+        if let Ok(mut slot) = self.last_host.lock() {
+            *slot = Some(record);
+        }
+        outcome
     }
 
     /// 返回最近一次 `join_recorded` 记录；尚未尝试时返回 `None`。
@@ -280,5 +387,43 @@ mod tests {
         assert_eq!(first.last_join().unwrap().result, P2pJoinResult::Aborted);
         assert_eq!(second.join_stats(), (0, 0));
         assert!(second.last_join().is_none());
+    }
+
+    #[test]
+    fn diagnostics_tracks_cache_invalidation_host_stats_and_primary_interruptions() {
+        let diag = P2pDiagnostics::default();
+        let probes = AtomicU64::new(0);
+        let probe = || {
+            probes.fetch_add(1, Ordering::Relaxed);
+            P2pStatus::Unsupported {
+                reason: "fixture".into(),
+            }
+        };
+        let _ = diag.status(probe);
+        let _ = diag.status(probe);
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+
+        diag.invalidate_cache();
+        let _ = diag.status(probe);
+        assert_eq!(probes.load(Ordering::Relaxed), 2);
+
+        assert_eq!(diag.primary_interruptions(), 0);
+        diag.record_primary_interruption();
+        diag.record_primary_interruption();
+        assert_eq!(diag.primary_interruptions(), 2);
+
+        let cfg = P2pHostConfig {
+            preferred_passphrase: "fixture-secret-pass".into(),
+            ..Default::default()
+        };
+        let err = diag.host_recorded(&cfg, StopToken::default(), |_, _| {
+            anyhow::bail!("host failed with fixture-secret-pass")
+        });
+        assert!(err.is_err());
+        assert_eq!(diag.host_stats(), (1, 1));
+        let last = diag.last_host().unwrap();
+        assert!(!last.ok);
+        assert!(!last.error.contains("fixture-secret-pass"));
+        assert!(last.error.contains("[redacted]"));
     }
 }

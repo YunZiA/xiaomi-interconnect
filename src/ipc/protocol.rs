@@ -9,12 +9,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::application_api::{
     AccountState, AppResult, ClipboardItemView, ClipboardState, CloudFindDeviceView,
-    CloudMediaView, CloudNoteView, CloudSnapshot, CloudTodoView, DeviceState, FindCommand,
-    HistoryRead, HotspotState, LoginAction, LoginOutcome, MiShareTransferView, MirrorNavigation,
-    MirrorSnapshot, NotificationState, QrImageFormat, QrWaitOutcome, RelayState,
-    RemoteDeviceFileState, RemoteFileCategory, RemoteFileEntry, RingState, SessionId,
-    SettingsState, Update, UpdateChannel, UpdaterState, DeviceMode, TransferPreferences,
-    CloudPeerOptions,
+    CloudMediaView, CloudNoteView, CloudPeerOptions, CloudSnapshot, CloudTodoView, DeviceMode,
+    DeviceState, FindCommand, HistoryRead, HotspotState, LoginAction, LoginOutcome,
+    MiShareTransferView, MirrorNavigation, MirrorSnapshot, NetworkAdvancedSettings,
+    NotificationState, QrImageFormat, QrWaitOutcome, RelayState, RemoteDeviceFileState,
+    RemoteFileCategory, RemoteFileEntry, RingState, SessionId, SettingsState,
+    TransferPreferences, Update, UpdateChannel, UpdaterState, WifiDirectMode, WifiSelfTestReport,
 };
 use crate::application_events::Domain;
 use crate::services::micloud::{CloudAlbumView, CloudNoteFolderView, CloudTransferTaskView};
@@ -389,6 +389,16 @@ pub(crate) enum RpcRequest {
         mode: DeviceMode,
         preferences: TransferPreferences,
     },
+    /// 设置指定设备身份下的核心网络与 Wi-Fi Direct 连接模式。
+    SettingsSetWifiDirectMode {
+        mode: DeviceMode,
+        direct_mode: WifiDirectMode,
+    },
+    /// 设置指定设备身份下与连接模式正交的高级网络体验选项。
+    SettingsSetNetworkAdvanced {
+        mode: DeviceMode,
+        advanced: NetworkAdvancedSettings,
+    },
     SettingsSetBool {
         key: BoolSettingKey,
         value: bool,
@@ -432,6 +442,12 @@ pub(crate) enum RpcRequest {
     SystemShutdown,
     /// 失效守护进程侧防火墙只读探测缓存并推送设备/诊断域刷新。
     SystemRefreshFirewallCache,
+    /// 启动无线网卡兼容性自检（阶段 1 静态检查或阶段 2 受控并发实测）。
+    DiagnosticsRunWifiSelfTest {
+        include_stage2: bool,
+    },
+    /// 取消正在进行的无线网卡并发实测。
+    DiagnosticsCancelWifiSelfTest,
     /// 仅读取已有远程文件连接的状态，避免跟进进度时启动新的连接。
     RemoteFileStatusSnapshot,
 }
@@ -519,4 +535,6 @@ pub(crate) enum RpcResponse {
         restarting: bool,
         opened_path: Option<PathBuf>,
     },
+    /// 无线网卡兼容性两阶段自检报告。
+    WifiSelfTestReport(WifiSelfTestReport),
 }

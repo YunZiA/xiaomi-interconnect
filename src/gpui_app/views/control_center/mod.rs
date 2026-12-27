@@ -43,6 +43,8 @@ pub(crate) struct ControlCenterModal {
     device_name_saving: bool,
     pending_settings: VecDeque<SettingCommand>,
     setting_in_progress: bool,
+    /// 无线网卡兼容性自检是否正在执行（用于控制按钮禁用与取消态）。
+    wifi_self_test_running: bool,
     join_code: join_code::JoinPanel,
     logs: logs::LogPanel,
 }
@@ -211,6 +213,7 @@ impl ControlCenterModal {
             device_name_saving: false,
             pending_settings: VecDeque::new(),
             setting_in_progress: false,
+            wifi_self_test_running: false,
             join_code: Default::default(),
             logs: logs::LogPanel::new(cx),
         }

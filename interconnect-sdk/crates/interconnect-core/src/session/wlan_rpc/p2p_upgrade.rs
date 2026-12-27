@@ -241,18 +241,18 @@ pub(super) fn decide_inbound_p2p_upgrade(
     }
     let interfaces = host.map(HostAdapter::local_interfaces).unwrap_or_default();
     let peer_on_lan = session_peer_on_local_lan(auth.transport(), &interfaces);
-    if !p2p.service_upgrade_allowed(&request.service_name, peer_on_lan)
-        || !p2p.p2p_upgrade_allowed_for_service(true, peer_on_lan)
-    {
+    if !p2p.p2p_upgrade_allowed_for_service(true, peer_on_lan) {
         return InboundP2pDecision::None;
     }
-    if p2p.autonomous_go_supported() && server_query.is_some_and(|q| q.can_be_client) {
+    if p2p.allow_host_autonomous_go(&request.service_name, peer_on_lan)
+        && server_query.is_some_and(|q| q.can_be_client)
+    {
         return InboundP2pDecision::PrepareLocalGo {
             peer_on_lan,
             server_query: server_query.cloned(),
         };
     }
-    if p2p.driver().capabilities().join_legacy_ap {
+    if p2p.allow_client_join_for_service(&request.service_name, peer_on_lan) {
         return InboundP2pDecision::ClientReply(
             p2p.build_p2p_upgrade_reply_for_query(server_query, &local_info.ip),
         );
@@ -276,12 +276,11 @@ pub(super) fn spawn_local_p2p_go_prep(
     JoinHandle<()>,
 )> {
     let (tx, rx) = mpsc::channel();
-    let preferred_frequency_mhz = server_query
+    let peer_freq = server_query
         .as_ref()
         .and_then(|q| q.client_config.as_ref())
         .map(|c| c.frequency)
-        .filter(|&f| f >= 2400)
-        .unwrap_or(0);
+        .filter(|&f| f >= 2400);
     let holder = std::thread::Builder::new()
         .name("xiaomi-p2p-go-prep".into())
         .spawn(move || {
@@ -290,12 +289,20 @@ pub(super) fn spawn_local_p2p_go_prep(
                 PreparedLocalP2pGo,
                 mpsc::Receiver<()>,
             )> {
+                let mut plan = p2p
+                    .plan_go_channel(peer_freq)
+                    .map_err(|reason| anyhow::anyhow!("本地 Autonomous GO 信道规划被拒绝: {reason:?}"))?;
                 let config = P2pHostConfig {
-                    preferred_frequency_mhz,
+                    preferred_frequency_mhz: plan.preferred_frequency_mhz.unwrap_or(0),
+                    readiness_timeout: p2p.effective_readiness_timeout(),
                     ..Default::default()
                 };
                 let hosted =
                     p2p.host_for_service(&service_name, peer_on_lan, &config, &prep_stop)?;
+                // 仅写入系统实测的 GO 工作频率，未观测到时传 None，绝不伪填期望频率。
+                let observed_freq =
+                    (hosted.channel_or_freq >= 2400).then_some(hosted.channel_or_freq);
+                p2p.finalize_go_channel(&mut plan, observed_freq);
                 anyhow::ensure!(
                     !hosted.local_addr.is_unspecified()
                         && !hosted.local_addr.is_link_local()

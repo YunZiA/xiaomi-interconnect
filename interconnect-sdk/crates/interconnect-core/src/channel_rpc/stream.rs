@@ -5,7 +5,8 @@ use crate::{
     domain::channel::CloseReason,
     driver_api::StopToken,
     netbus::session_registry::ChannelSender,
-    wire::kcp::KcpSendWaitOutcome,
+    transport::p2p::TransferRateCoordinator,
+    wire::kcp::{KcpSendWaitOutcome, XIAOMI_KCP_RECEIVE_WINDOW},
 };
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +33,7 @@ pub struct EncryptedChannelStream<'a> {
     admission: Option<StreamAdmission>,
     fallback_key: Option<[u8; 32]>,
     max_fragment_plaintext_len: usize,
+    rate_coordinator: Option<Arc<TransferRateCoordinator>>,
 }
 
 #[derive(Clone)]
@@ -93,7 +95,17 @@ impl<'a> EncryptedChannelStream<'a> {
             admission: None,
             fallback_key: None,
             max_fragment_plaintext_len: CHANNEL_FRAGMENT_PLAINTEXT_LEN,
+            rate_coordinator: None,
         }
+    }
+
+    /// 注入跨业务传输速率协调器，用于出站令牌桶微等待与入站 KCP 协议层通告窗口反压。
+    pub fn with_rate_coordinator(
+        mut self,
+        coordinator: Option<Arc<TransferRateCoordinator>>,
+    ) -> Self {
+        self.rate_coordinator = coordinator;
+        self
     }
 
     /// 按通道协商结果设置加密分片的最大明文长度（钳位到 `1..=CHANNEL_FRAGMENT_PLAINTEXT_LEN`）。
@@ -318,6 +330,8 @@ impl<'a> EncryptedChannelStream<'a> {
             expected_len > 0 && (expected_len as u64) <= MAX_STREAM_FILE_LEN,
             "invalid Channel file length"
         );
+        self.session
+            .set_rate_coordinator(self.rate_coordinator.clone());
         self.session.enable_bulk_stream_mode();
         let started_at = std::time::Instant::now();
         let cipher = new_channel_cipher(&self.key);
@@ -363,6 +377,37 @@ impl<'a> EncryptedChannelStream<'a> {
                 "Channel file grew after metadata negotiation"
             );
             let frame = wrap_file_stream_data(0, offset, &buf[..count])?;
+            if let Some(coordinator) = &self.rate_coordinator {
+                let delay = coordinator.acquire_outbound_budget(frame.len());
+                if !delay.is_zero() {
+                    let wait_deadline = std::time::Instant::now() + delay;
+                    loop {
+                        if !progress(offset, expected_len) {
+                            return Err(ChannelStreamCancelled.into());
+                        }
+                        let remaining =
+                            wait_deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let _ = self.session.pump_keepalive();
+                        if self.session.has_pending_messages() {
+                            drain_pending_inbound_control(
+                                self.session,
+                                &cipher,
+                                max_frag_len,
+                                Duration::from_millis(500).min(block_timeout),
+                                &reject_frame,
+                                false,
+                                &mut peer_completed,
+                                &mut on_control,
+                                &mut || progress(offset, expected_len),
+                            )?;
+                        }
+                        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+                    }
+                }
+            }
             send_bulk_frame_with_control(
                 self.session,
                 &frame,
@@ -512,17 +557,129 @@ impl<'a> EncryptedChannelStream<'a> {
         let idle_timeout = admission.map_or(BUSINESS_PACKET_TIMEOUT, |guard| {
             guard.idle_timeout.min(BUSINESS_PACKET_TIMEOUT)
         });
-        receive_file_stream_to_writer_with_timeout(
+        let Some(coordinator) = self.rate_coordinator.clone() else {
+            return receive_file_stream_to_writer_with_timeout(
+                self.session,
+                &self.key,
+                packet_id,
+                expected_len,
+                writer,
+                idle_timeout,
+                |done, total| {
+                    admission.is_none_or(StreamAdmission::is_open) && progress(done, total)
+                },
+                commit,
+            );
+        };
+        // 入站严禁在写盘前 sleep（否则内核 UDP 缓冲溢出触发对端重传风暴），
+        // 统一通过 KCP 协议层通告接收窗口（wnd）实施平滑反压。
+        let result = receive_file_stream_with_window_backpressure(
             self.session,
             &self.key,
             packet_id,
             expected_len,
             writer,
             idle_timeout,
+            &coordinator,
             |done, total| admission.is_none_or(StreamAdmission::is_open) && progress(done, total),
             commit,
-        )
+        );
+        self.session
+            .update_receive_window(XIAOMI_KCP_RECEIVE_WINDOW);
+        result
     }
+}
+
+/// 带 KCP 协议层通告接收窗口动态反压的流式接收实现，不在写盘路径上做任何 sleep。
+#[allow(clippy::too_many_arguments)]
+fn receive_file_stream_with_window_backpressure<W: Write>(
+    session: &mut XiaomiKcpSession,
+    key: &[u8; 32],
+    packet_id: u32,
+    expected_len: usize,
+    mut writer: W,
+    idle_timeout: Duration,
+    coordinator: &TransferRateCoordinator,
+    mut on_progress: impl FnMut(usize, usize) -> bool,
+    commit: impl FnOnce(W) -> anyhow::Result<()>,
+) -> anyhow::Result<usize> {
+    let cipher = new_channel_cipher(key);
+    let mut written_len = 0_usize;
+    let mut empty_blocks = 0_u8;
+    let terminal_state = wrap_file_stream_state(packet_id, 3, 0xffff);
+    session.update_receive_window(coordinator.recommended_kcp_receive_window());
+    loop {
+        if !on_progress(written_len, expected_len) {
+            return Err(ChannelStreamCancelled.into());
+        }
+        session.update_receive_window(coordinator.recommended_kcp_receive_window());
+        let frame = receive_encrypted_business_packet_with_cipher_while(
+            session,
+            &cipher,
+            None,
+            idle_timeout,
+            || on_progress(written_len, expected_len),
+        )?;
+        if frame == terminal_state {
+            if written_len != expected_len {
+                anyhow::bail!("Xiaomi Channel file stream completed before all bytes arrived");
+            }
+            break;
+        }
+        let block = parse_file_stream_data(&frame)?;
+        if block.packet_id != packet_id {
+            anyhow::bail!("Xiaomi Channel file stream packet id mismatch");
+        }
+        if block.data.is_empty() {
+            if written_len == expected_len && block.offset == expected_len {
+                break;
+            }
+            if written_len != 0 || (block.offset != 0 && block.offset != expected_len) {
+                anyhow::bail!("invalid Xiaomi Channel empty file stream preamble");
+            }
+            empty_blocks = empty_blocks.saturating_add(1);
+            if empty_blocks > 4 {
+                anyhow::bail!("too many empty Xiaomi Channel file stream frames");
+            }
+            continue;
+        }
+        if block.offset != written_len {
+            anyhow::bail!("Xiaomi Channel file stream offset mismatch");
+        }
+        let new_len = written_len
+            .checked_add(block.data.len())
+            .context("Xiaomi Channel received file length overflow")?;
+        if new_len > expected_len || (new_len as u64) > MAX_STREAM_FILE_LEN {
+            anyhow::bail!("Xiaomi Channel file stream exceeds advertised size");
+        }
+        writer
+            .write_all(block.data)
+            .context("write Xiaomi Channel file stream chunk")?;
+        written_len = new_len;
+        let _ = on_progress(written_len, expected_len);
+    }
+    let stored = writer.flush().context("刷新接收文件失败").and_then(|()| {
+        if !on_progress(written_len, expected_len) {
+            return Err(ChannelStreamCancelled.into());
+        }
+        commit(writer)
+    });
+    if let Err(error) = stored {
+        let reject = wrap_file_stream_state(packet_id, 4, 0xffff);
+        let _ = send_encrypted_packet_with_cipher(session, &cipher, &reject);
+        let _ = session.wait_send_below_while(0, Duration::from_millis(500).min(idle_timeout), || true);
+        return Err(error);
+    }
+    send_encrypted_packet_with_cipher(session, &cipher, &terminal_state)?;
+    if !session.wait_send_below_while(
+        0,
+        CHANNEL_FILE_BLOCK_TIMEOUT.min(idle_timeout),
+        || on_progress(written_len, expected_len),
+    )? {
+        return Err(ChannelStreamCancelled.into());
+    }
+    let _ = on_progress(written_len, expected_len);
+    Ok(written_len)
 }
 
 #[allow(clippy::too_many_arguments)]

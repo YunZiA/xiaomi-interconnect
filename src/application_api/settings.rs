@@ -1,5 +1,8 @@
 use super::{client::SettingsApi, AppClient, AppResult, SettingsState};
-use super::{AppError, DeviceJoinCode, DeviceMode, TransferPreferences};
+use super::{
+    AppError, DeviceJoinCode, DeviceMode, NetworkAdvancedSettings, TransferPreferences,
+    WifiDirectMode,
+};
 use crate::ipc::protocol::{BoolSettingKey, RpcRequest, RpcResponse};
 use std::path::PathBuf;
 
@@ -167,6 +170,46 @@ impl SettingsApi<'_> {
             };
         }
         self.0.run(move |rt| Ok(rt.set_transfer_preferences(mode, preferences)?)).await
+    }
+
+    /// 设置指定设备身份下的核心网络与 Wi-Fi Direct 连接模式（单一事实源）。
+    pub(crate) async fn set_wifi_direct_mode(
+        &self,
+        mode: DeviceMode,
+        direct_mode: WifiDirectMode,
+    ) -> AppResult<()> {
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc
+                .request_async(RpcRequest::SettingsSetWifiDirectMode { mode, direct_mode })
+                .await?
+            {
+                RpcResponse::Unit => Ok(()),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
+        self.0
+            .run(move |rt| Ok(rt.set_wifi_direct_mode(mode, direct_mode)?))
+            .await
+    }
+
+    /// 设置指定设备身份下与连接模式正交的高级网络体验调节项。
+    pub(crate) async fn set_network_advanced_settings(
+        &self,
+        mode: DeviceMode,
+        advanced: NetworkAdvancedSettings,
+    ) -> AppResult<()> {
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc
+                .request_async(RpcRequest::SettingsSetNetworkAdvanced { mode, advanced })
+                .await?
+            {
+                RpcResponse::Unit => Ok(()),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
+        self.0
+            .run(move |rt| Ok(rt.set_network_advanced_settings(mode, advanced)?))
+            .await
     }
 
     pub(crate) async fn set_history_ttl(&self, value: i32) -> AppResult<()> {

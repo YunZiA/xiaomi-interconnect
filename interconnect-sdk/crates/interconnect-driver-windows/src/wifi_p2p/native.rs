@@ -114,9 +114,13 @@ pub fn probe() -> P2pStatus {
 }
 
 /// 按平台入组参数加入 GO 组；成功返回本机 P2P IPv4 与清理守卫，失败返回带分类的错误。
+///
+/// `suppress_background_scan` 为 `true` 时，诊断扫描窗口跳过主动 `WlanScan`（仅读缓存列表），
+/// 避免投屏播放期触发单网卡离信道卡顿。
 pub fn join(
     cfg: &P2pJoinConfig,
     stop: &StopToken,
+    suppress_background_scan: bool,
 ) -> anyhow::Result<(Ipv4Addr, String, P2pWlanGuard)> {
     stop.check()?;
     let ssid = cfg.ssid.trim().to_owned();
@@ -185,7 +189,13 @@ pub fn join(
     debug!(interface = %interface.description, "Selected WLAN interface for P2P join");
 
     // 1) 扫描窗口：只用于诊断与失败分类，profile 本身可以连隐藏 SSID。
-    let saw_ssid = survey_network(&guard, &ssid, remaining(deadline, SURVEY_BUDGET), stop);
+    let saw_ssid = survey_network(
+        &guard,
+        &ssid,
+        remaining(deadline, SURVEY_BUDGET),
+        stop,
+        suppress_background_scan,
+    );
     stop.check()?;
     debug!(%ssid, saw_ssid, "Wi-Fi Direct SSID survey finished");
 
@@ -361,7 +371,7 @@ fn compute_wifi_mac_and_freq() -> (String, u32) {
 }
 
 /// 按当前连接的 BSSID 从 WLAN BSS 列表读取中心频率；接口未连接或 API 无匹配时返回 `None`。
-fn bss_frequency_mhz(handle: HANDLE, guid: &GUID) -> Option<u32> {
+pub(super) fn bss_frequency_mhz(handle: HANDLE, guid: &GUID) -> Option<u32> {
     let (state, _, bssid, security_enabled, _) = current_state(handle, guid)?;
     if state != wlan_interface_state_connected || bssid == [0; 6] {
         return None;
@@ -407,7 +417,7 @@ fn frequency_mhz_from_khz(frequency_khz: u32) -> Option<u32> {
 // ---------------------------------------------------------------------------
 
 /// 打开 WLAN API 客户端句柄；系统 WLAN 服务不可用时返回错误。
-fn open_handle() -> anyhow::Result<HANDLE> {
+pub(super) fn open_handle() -> anyhow::Result<HANDLE> {
     let mut negotiated = 0u32;
     let mut handle = HANDLE::default();
     // 2 = 客户端支持的最高版本（Windows Vista+）。
@@ -420,19 +430,19 @@ fn open_handle() -> anyhow::Result<HANDLE> {
 
 #[derive(Debug, Clone)]
 /// WLAN API 枚举到的接口及其当前连接状态。
-struct WlanInterface {
+pub(super) struct WlanInterface {
     /// 标识此 WLAN 接口的 Windows GUID。
-    guid: GUID,
+    pub(super) guid: GUID,
     /// 系统报告的网卡描述。
-    description: String,
+    pub(super) description: String,
     /// 接口当前是否已连接网络。
-    connected: bool,
+    pub(super) connected: bool,
     /// 接口是否就绪；`false` 表示驱动未就绪或接口被禁用。
-    ready: bool,
+    pub(super) ready: bool,
 }
 
 /// 枚举 WLAN 接口；API 调用失败时返回错误，空指针列表表示没有接口。
-fn enumerate_interfaces(handle: HANDLE) -> anyhow::Result<Vec<WlanInterface>> {
+pub(super) fn enumerate_interfaces(handle: HANDLE) -> anyhow::Result<Vec<WlanInterface>> {
     let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
     let code = unsafe { WlanEnumInterfaces(handle, None, &mut list) };
     if code != ERROR_SUCCESS.0 {
@@ -459,7 +469,7 @@ fn enumerate_interfaces(handle: HANDLE) -> anyhow::Result<Vec<WlanInterface>> {
 
 /// 选一张真实无线网卡：排除虚拟适配器与未就绪网卡，优先空闲接口；无候选时返回 `None`。
 /// 空闲接口可避免把原 AP 的主网卡摘下。
-fn pick_interface(interfaces: &[WlanInterface]) -> Option<WlanInterface> {
+pub(super) fn pick_interface(interfaces: &[WlanInterface]) -> Option<WlanInterface> {
     let usable: Vec<&WlanInterface> = interfaces
         .iter()
         .filter(|interface| interface.ready && !is_virtual_interface(&interface.description))
@@ -474,7 +484,7 @@ fn pick_interface(interfaces: &[WlanInterface]) -> Option<WlanInterface> {
 }
 
 /// 根据网卡描述判断它是否为虚拟或 Wi-Fi Direct 虚拟接口。
-fn is_virtual_interface(description: &str) -> bool {
+pub(super) fn is_virtual_interface(description: &str) -> bool {
     let lower = description.to_ascii_lowercase();
     lower.contains("wi-fi direct")
         || lower.contains("virtual")
@@ -483,7 +493,21 @@ fn is_virtual_interface(description: &str) -> bool {
 }
 
 /// 扫描窗口：轮询 `WlanScan` + 可用网络列表，返回是否见过目标 SSID。
-fn survey_network(guard: &P2pWlanGuard, ssid: &str, budget: Duration, stop: &StopToken) -> bool {
+///
+/// 当 `suppress_background_scan` 为 `true` 时，跳过主动 `WlanScan`，仅读取系统缓存的可用网络列表。
+fn survey_network(
+    guard: &P2pWlanGuard,
+    ssid: &str,
+    budget: Duration,
+    stop: &StopToken,
+    suppress_background_scan: bool,
+) -> bool {
+    if suppress_background_scan {
+        debug!(ssid, "Background Wi-Fi scan suppressed; checking cached network list only");
+        return available_networks(guard)
+            .ok()
+            .is_some_and(|networks| networks.iter().any(|network| network.0 == ssid));
+    }
     let deadline = Instant::now() + budget;
     let mut saw = false;
     while Instant::now() < deadline && !stop.is_stopped() {
@@ -677,7 +701,7 @@ fn wait_associated(
 }
 
 /// 查询当前 WLAN 接口状态、SSID、BSSID、安全标记与 profile 名；API 查询失败时返回 `None`。
-fn current_state(
+pub(super) fn current_state(
     handle: HANDLE,
     guid: &GUID,
 ) -> Option<(WLAN_INTERFACE_STATE, String, [u8; 6], bool, String)> {
@@ -715,7 +739,7 @@ fn current_state(
 }
 
 /// 将 WLAN 接口 GUID 转换为 IP Helper 使用的接口 LUID；Windows 转换失败时返回 `None`。
-fn interface_luid_value(guid: &GUID) -> Option<u64> {
+pub(super) fn interface_luid_value(guid: &GUID) -> Option<u64> {
     let mut luid = NET_LUID_LH::default();
     let code = unsafe { ConvertInterfaceGuidToLuid(guid, &mut luid) };
     if code != ERROR_SUCCESS {

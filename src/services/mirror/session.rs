@@ -133,6 +133,9 @@ pub struct CastSession {
     sink: RwLock<Option<Arc<dyn CastSink>>>,
     miplay_sink: RwLock<Option<Arc<MiPlayCastSink>>>,
     operations: Mutex<OperationBook>,
+    /// 投屏播放态（`Streaming`）进入/全部退出时的回调，供运行时联动禁后台无线扫描与限速退让。
+    streaming_observer: RwLock<Option<Arc<dyn Fn(bool) + Send + Sync>>>,
+    last_streaming: AtomicBool,
 }
 
 impl Default for CastSession {
@@ -147,7 +150,39 @@ impl CastSession {
             sink: RwLock::new(None),
             miplay_sink: RwLock::new(None),
             operations: Mutex::new(OperationBook::default()),
+            streaming_observer: RwLock::new(None),
+            last_streaming: AtomicBool::new(false),
         }
+    }
+
+    /// 注册投屏播放态（任一会话处于 `Streaming`）切换监听器。
+    pub(crate) fn set_streaming_observer(&self, callback: impl Fn(bool) + Send + Sync + 'static) {
+        *self.streaming_observer.write().unwrap() = Some(Arc::new(callback));
+    }
+
+    fn emit_streaming_state(&self, streaming: bool) {
+        let prev = self.last_streaming.swap(streaming, Ordering::AcqRel);
+        if prev != streaming {
+            if let Some(observer) = self.streaming_observer.read().unwrap().clone() {
+                observer(streaming);
+            }
+        }
+    }
+
+    /// 同步计算并分发当前是否存在 `Streaming` 投屏会话（调用方不得持有 `operations` 锁）。
+    pub(crate) fn notify_streaming_state(&self) {
+        let streaming = self.current_state() == CastSessionState::Streaming;
+        self.emit_streaming_state(streaming);
+    }
+
+    /// 非阻塞同步当前投屏播放态；若调用点正持有 `operations` 锁则跳过，由外层解锁后补齐，避免重入死锁。
+    pub(crate) fn try_notify_streaming_state(&self) {
+        let Ok(book) = self.operations.try_lock() else {
+            return;
+        };
+        let streaming = book.aggregate() == CastSessionState::Streaming;
+        drop(book);
+        self.emit_streaming_state(streaming);
     }
 
     /// 构造预绑定内置 [`MiPlayCastSink`] 的 [`CastSession`]。
@@ -262,6 +297,8 @@ impl CastSession {
         if let Some(sink) = self.miplay_sink() {
             sink.stop_operation(operation);
         }
+        drop(operations);
+        self.notify_streaming_state();
     }
 
     pub(crate) fn finish_current_operation(
@@ -415,6 +452,7 @@ impl CastSession {
         } else if let Some(endpoint) = record.endpoint() {
             self.operations.lock().unwrap().bind(&record, &endpoint);
         }
+        self.notify_streaming_state();
         start_res
     }
 
@@ -442,6 +480,8 @@ impl CastSession {
         } else if let Some(sink) = self.sink() {
             let _ = sink.stop();
         }
+        drop(operations);
+        self.notify_streaming_state();
     }
 
     pub fn stop(&self) {
@@ -454,6 +494,8 @@ impl CastSession {
         if let Some(sink) = self.sink() {
             let _ = sink.stop();
         }
+        drop(operations);
+        self.notify_streaming_state();
     }
 
     /// 上一运行代次已关闭，允许新认证通道发起投屏；旧操作令牌仍保持撤销。
@@ -468,6 +510,8 @@ impl CastSession {
         }
         operations.aliases.clear();
         operations.admission_closed = false;
+        drop(operations);
+        self.notify_streaming_state();
     }
 
     pub fn current_state(&self) -> CastSessionState {

@@ -6,8 +6,10 @@
 //! 2. HyperOS KCP / Wi-Fi AMPDU 每 10–15 ms 批量回发 ACK 时，旧版固定小令牌桶丢弃批量 ACK 导致吞吐锁死；
 //! 3. 无线空口偶发 0.5%–1% 随机单包丢失误触发窗口腰斩。
 
+use crate::transport::p2p::TransferRateCoordinator;
 use kcp::KCP_OVERHEAD;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// 流式大块传输的初始安全水位与单次突发门控基线（分段数）。
 ///
@@ -50,7 +52,7 @@ pub struct XiaomiKcpBulkStats {
     pub remote_window: u16,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(super) struct BulkStreamController {
     pub(super) watermark: usize,
     send_budget: usize,
@@ -85,6 +87,8 @@ pub(super) struct BulkStreamController {
     /// 单次 `poll` 内观测到的最小/最大 ACK RTT（微秒），在 `on_poll` 中统一结算。
     poll_min_rtt_us: Option<u64>,
     poll_max_rtt_us: Option<u64>,
+    /// 可选跨业务传输速率协调器：接收 RTT/重传闭环统计并约束最大在途水位上限。
+    rate_coordinator: Option<Arc<TransferRateCoordinator>>,
 }
 
 impl BulkStreamController {
@@ -115,7 +119,15 @@ impl BulkStreamController {
             peak_watermark: XIAOMI_KCP_STREAM_HIGH_WATERMARK,
             poll_min_rtt_us: None,
             poll_max_rtt_us: None,
+            rate_coordinator: None,
         }
+    }
+
+    pub(super) fn set_rate_coordinator(
+        &mut self,
+        coordinator: Option<Arc<TransferRateCoordinator>>,
+    ) {
+        self.rate_coordinator = coordinator;
     }
 
     pub(super) fn stats(&self, current_sent_push: u64, remote_window: u16) -> XiaomiKcpBulkStats {
@@ -198,7 +210,14 @@ impl BulkStreamController {
         let peer_cap = usize::from(rmt_wnd)
             .saturating_sub(BULK_CHUNK_SEGMENTS)
             .clamp(XIAOMI_KCP_STREAM_HIGH_WATERMARK, MAX_BULK_STREAM_WATERMARK);
-        self.watermark.min(peer_cap)
+        let mut effective = self.watermark.min(peer_cap);
+        if let Some(coordinator) = &self.rate_coordinator {
+            let coord_cap = coordinator
+                .recommended_kcp_watermark_cap()
+                .clamp(1, MAX_BULK_STREAM_WATERMARK);
+            effective = effective.min(coord_cap);
+        }
+        effective
     }
 
     pub(super) fn can_send(&self, now_us: u64, current_pending: usize, rmt_wnd: u16) -> bool {
@@ -356,6 +375,11 @@ impl BulkStreamController {
         self.commit_poll_rtt(now_us, acked_delta);
 
         let min_rtt = self.min_rtt_us();
+        if let Some(coordinator) = &self.rate_coordinator {
+            if acked_delta > 0 || rtx_delta > 0 {
+                coordinator.observe_kcp_stats(min_rtt, self.srtt_us, rtx_delta, acked_delta);
+            }
+        }
         let srtt = if self.srtt_us > 0 {
             self.srtt_us
         } else if min_rtt > 0 {
