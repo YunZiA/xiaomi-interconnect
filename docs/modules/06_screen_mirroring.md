@@ -213,7 +213,7 @@ sequenceDiagram
 
 ### 4.2 跨平台低延迟解码、`wgpu` 渲染与声音流转 (`media/decoder/` / `wgpu_window/` / `audio_sink.rs`)
 - **视频解码器选型**：
-  - **Linux**：运行期通过 `dlopen` 动态加载系统 `libavcodec.so` + `libavutil.so`，按 FFmpeg 4–9 的 ABI 版本依次尝试 `libavcodec.so.58`–`.63` 与 `libavutil.so.56`–`.61`，启用 `AV_CODEC_FLAG_LOW_DELAY`、`flags2 = +fast` 及零帧缓冲的条带级多线程并行（`thread_type = slice`、`threads = 4`），零子进程管道开销；突发追赶时中间非关键帧仅推进 DPB 参考帧而不重复分配/拷贝 YUV 平面。若未安装对应动态库则自动回退至带 `AUD + 1024B` 即时冲刷填充的 `ffmpeg` 管道。
+  - **Linux**：运行期通过 `dlopen` 动态加载系统 `libavcodec.so` + `libavutil.so`，按 FFmpeg 4–9 的 ABI 版本成对依次尝试 `libavcodec.so.63`–`.58` 与 `libavutil.so.61`–`.56`（其中 H.264 按 `AV_CODEC_ID_H264 (27)` 查找以兼容 `libopenh264`，HEVC 通过 `avcodec_find_decoder_by_name("hevc")` 查找以规避跨主版本的枚举值漂移），启用 `AV_CODEC_FLAG_LOW_DELAY`、`flags2 = +fast` 及零帧缓冲的条带级多线程并行（`thread_type = slice`、`threads = 4`），零子进程管道开销；突发追赶时中间非关键帧仅推进 DPB 参考帧而不重复分配/拷贝 YUV 平面。若未安装对应动态库则自动回退至带 `AUD + 1024B` 即时冲刷填充的 `ffmpeg` 管道。
   - **Windows**：原生调用 Media Foundation `IMFTransform` 硬件/低延迟解码器（设置 `CODECAPI_AVLowLatencyMode`）；不可用时回退至 `ffmpeg`。
 - **帧投递与渲染**：解码线程将每轮批次最新的 `DecodedYuvFrame`（Y/U/V 三平面）写入 `LatestFrameMailbox`，并通过 Linux `eventfd`（配合 `poll(2)` 同时监听 X11 连接文件描述符）或跨平台 `Condvar` 在微秒级唤醒渲染线程，消除固定休眠轮询抖动；`wgpu` 表面优先选用 `PresentMode::Immediate`（次选 `Mailbox`，`desired_maximum_frame_latency = 1`），上传至三张 `R8Unorm` 纹理后由 WGSL 片段着色器按 BT.709 矩阵合成为 RGB 画面，并绘制顶部状态栏与底部 Android 三大金刚键。画面圆角优先读取手机通过 `ProtoScreenConfigurationChanged.rounded_corner_radius`（`ScreenCornerRect`）上报的四角物理半径，按参考分辨率与窗口 `video_rect` 等比缩放（并随横竖屏旋转自动映射四角）后传入 `sd_rounded_box4` 裁剪；若对端未上报有效圆角则回退至按短边 `8.2%` 估算值。
 - **音频流转解码与电脑/手机发声切换 (`audio_sink.rs` + `EVENT_PAD_SOUND_ON = 32`)**：

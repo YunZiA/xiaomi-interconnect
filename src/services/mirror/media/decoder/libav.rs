@@ -48,43 +48,41 @@ pub struct LinuxAvCodecDecoder {
 unsafe impl Send for LinuxAvCodecDecoder {}
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+const LIBRARY_CANDIDATE_PAIRS: [(&str, &str); 10] = [
+    ("libavcodec.so.63", "libavutil.so.61"),
+    ("libavcodec.so.62", "libavutil.so.60"),
+    ("libavcodec.so.61", "libavutil.so.59"),
+    ("libavcodec.so.60", "libavutil.so.58"),
+    ("libavcodec.so.59", "libavutil.so.57"),
+    ("libavcodec.so.58", "libavutil.so.56"),
+    ("libavcodec.so", "libavutil.so"),
+    (
+        "/opt/homebrew/lib/libavcodec.dylib",
+        "/opt/homebrew/lib/libavutil.dylib",
+    ),
+    (
+        "/usr/local/lib/libavcodec.dylib",
+        "/usr/local/lib/libavutil.dylib",
+    ),
+    ("libavcodec.dylib", "libavutil.dylib"),
+];
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl LinuxAvCodecDecoder {
     pub fn new(codec: VideoCodec) -> Option<Self> {
-        use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_LAZY};
-        unsafe {
-            let avcodec_candidates = [
-                "libavcodec.so.63",
-                "libavcodec.so.62",
-                "libavcodec.so.61",
-                "libavcodec.so.60",
-                "libavcodec.so.59",
-                "libavcodec.so.58",
-                "libavcodec.so",
-                "/opt/homebrew/lib/libavcodec.dylib",
-                "/usr/local/lib/libavcodec.dylib",
-                "libavcodec.dylib",
-            ];
-            let avutil_candidates = [
-                "libavutil.so.61",
-                "libavutil.so.60",
-                "libavutil.so.59",
-                "libavutil.so.58",
-                "libavutil.so.57",
-                "libavutil.so.56",
-                "libavutil.so",
-                "/opt/homebrew/lib/libavutil.dylib",
-                "/usr/local/lib/libavutil.dylib",
-                "libavutil.dylib",
-            ];
+        Self::open_from_candidates(codec, &LIBRARY_CANDIDATE_PAIRS)
+    }
 
-            let avutil_lib = avutil_candidates
-                .iter()
-                .find_map(|name| Library::open(Some(name), RTLD_LAZY | RTLD_GLOBAL).ok())?;
-            let avcodec_lib = avcodec_candidates
-                .iter()
-                .find_map(|name| Library::open(Some(name), RTLD_LAZY).ok())?;
-            Self::from_libraries(codec, avcodec_lib, avutil_lib)
-        }
+    fn open_from_candidates(codec: VideoCodec, candidates: &[(&str, &str)]) -> Option<Self> {
+        use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_LAZY};
+        candidates
+            .iter()
+            .find_map(|(avcodec_name, avutil_name)| unsafe {
+                // 按同一 FFmpeg ABI 主版本成对加载，且当前库缺少目标解码器时继续尝试后续候选对。
+                let avutil_lib = Library::open(Some(avutil_name), RTLD_LAZY | RTLD_GLOBAL).ok()?;
+                let avcodec_lib = Library::open(Some(avcodec_name), RTLD_LAZY).ok()?;
+                Self::from_libraries(codec, avcodec_lib, avutil_lib)
+            })
     }
 
     fn from_libraries(
@@ -94,6 +92,8 @@ impl LinuxAvCodecDecoder {
     ) -> Option<Self> {
         unsafe {
             type FindDecoderFn = unsafe extern "C" fn(libc::c_int) -> *const libc::c_void;
+            type FindDecoderByNameFn =
+                unsafe extern "C" fn(*const libc::c_char) -> *const libc::c_void;
             type AllocContext3Fn = unsafe extern "C" fn(*const libc::c_void) -> *mut libc::c_void;
             type Open2Fn = unsafe extern "C" fn(
                 *mut libc::c_void,
@@ -120,9 +120,6 @@ impl LinuxAvCodecDecoder {
             type DictFreeFn = unsafe extern "C" fn(*mut *mut libc::c_void);
 
             // 必需符号全部解析成功后才创建解码上下文；缺失时由上层选择回退解码器。
-            let find_decoder = (*avcodec_lib
-                .get::<Option<FindDecoderFn>>(b"avcodec_find_decoder\0")
-                .ok()?)?;
             let alloc_context3 = (*avcodec_lib
                 .get::<Option<AllocContext3Fn>>(b"avcodec_alloc_context3\0")
                 .ok()?)?;
@@ -166,12 +163,22 @@ impl LinuxAvCodecDecoder {
                 .ok()
                 .and_then(|symbol| *symbol);
 
-            // 编解码器枚举值：H264 为 27，HEVC 为 173。
-            let codec_id = match codec {
-                VideoCodec::H264 => 27,
-                VideoCodec::Hevc => 173,
+            let av_codec = match codec {
+                VideoCodec::H264 => {
+                    // H.264 枚举值 27 在 FFmpeg 4–9 保持稳定，按 ID 查找可兼容 Fedora 的 libopenh264 实现。
+                    let find_decoder = (*avcodec_lib
+                        .get::<Option<FindDecoderFn>>(b"avcodec_find_decoder\0")
+                        .ok()?)?;
+                    find_decoder(27)
+                }
+                VideoCodec::Hevc => {
+                    // FFmpeg 9 删除前序编码项后 HEVC 枚举值发生漂移，沿用旧编号会误选 FIC 解码器，故按名称查找。
+                    let find_by_name = (*avcodec_lib
+                        .get::<Option<FindDecoderByNameFn>>(b"avcodec_find_decoder_by_name\0")
+                        .ok()?)?;
+                    find_by_name(b"hevc\0".as_ptr().cast())
+                }
             };
-            let av_codec = find_decoder(codec_id);
             if av_codec.is_null() {
                 return None;
             }
@@ -354,16 +361,96 @@ impl Drop for LinuxAvCodecDecoder {
     }
 }
 
-#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
 
+    // 最小合法 64x64 H.264（Constrained Baseline）Annex-B IDR 访问单元（SPS + PPS + IDR）。
+    const MINIMAL_H264_64X64_IDR: &[u8] = &[
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0xdc, 0x42, 0x6c, 0x04, 0x40, 0x00, 0x00,
+        0x03, 0x00, 0x40, 0x00, 0x00, 0x03, 0x00, 0x83, 0xc4, 0x89, 0xe0, 0x00, 0x00, 0x00, 0x01,
+        0x68, 0xce, 0x0f, 0x2c, 0x80, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x04, 0xbc, 0x46, 0x28,
+        0x00, 0x0a, 0x8b, 0xc7, 0x00, 0x01, 0x27, 0xb8, 0xe0, 0x00, 0x26, 0x67, 0x27, 0x27, 0x27,
+        0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x80,
+    ];
+
+    // 最小合法 64x64 HEVC（Main Profile）Annex-B IDR 访问单元（VPS + SPS + PPS + IDR）。
+    const MINIMAL_HEVC_64X64_IDR: &[u8] = &[
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x04, 0x08, 0x00, 0x00, 0x03,
+        0x00, 0x9f, 0xa8, 0x00, 0x00, 0x03, 0x00, 0x00, 0x1e, 0xba, 0x02, 0x40, 0x00, 0x00, 0x00,
+        0x01, 0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0x9f, 0xa8, 0x00, 0x00, 0x03,
+        0x00, 0x00, 0x1e, 0xa0, 0x20, 0x81, 0x05, 0x96, 0xea, 0x49, 0x32, 0xbc, 0x05, 0xa0, 0x20,
+        0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x03, 0x00, 0x21, 0x00, 0x00, 0x00, 0x01, 0x44,
+        0x01, 0xc1, 0x72, 0xb0, 0x22, 0x40, 0x00, 0x00, 0x01, 0x28, 0x01, 0xaf, 0x78, 0xeb, 0x02,
+        0x01, 0xff, 0xed, 0xd1, 0xff, 0xf6, 0x64, 0x8f, 0xf4, 0x37, 0x54, 0x54, 0x79, 0xc0,
+    ];
+
+    fn system_non_ffmpeg_library() -> Option<&'static str> {
+        #[cfg(target_os = "macos")]
+        {
+            Some("/usr/lib/libSystem.B.dylib")
+        }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            Some("libc.so.6")
+        }
+        #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+        {
+            None
+        }
+    }
+
     #[test]
     fn decoder_rejects_library_without_required_symbols() {
-        // libc 可加载但不提供 libavcodec 所需符号，覆盖缺符号而非缺库的回退路径。
-        let codec = unsafe { Library::open(Some("libc.so.6"), RTLD_NOW | RTLD_LOCAL) }.unwrap();
-        let util = unsafe { Library::open(Some("libc.so.6"), RTLD_NOW | RTLD_LOCAL) }.unwrap();
-        assert!(LinuxAvCodecDecoder::from_libraries(VideoCodec::H264, codec, util).is_none());
+        let Some(sys_lib) = system_non_ffmpeg_library() else {
+            return;
+        };
+        // 系统基础库可加载但不提供 libavcodec 所需符号，覆盖缺符号而非缺库的回退路径。
+        for codec_kind in [VideoCodec::H264, VideoCodec::Hevc] {
+            let codec = unsafe { Library::open(Some(sys_lib), RTLD_NOW | RTLD_LOCAL) }.unwrap();
+            let util = unsafe { Library::open(Some(sys_lib), RTLD_NOW | RTLD_LOCAL) }.unwrap();
+            assert!(LinuxAvCodecDecoder::from_libraries(codec_kind, codec, util).is_none());
+        }
+    }
+
+    #[test]
+    fn open_from_candidates_skips_unusable_pair_and_falls_back() {
+        let Some(sys_lib) = system_non_ffmpeg_library() else {
+            return;
+        };
+        let mut candidates = Vec::with_capacity(LIBRARY_CANDIDATE_PAIRS.len() + 1);
+        candidates.push((sys_lib, sys_lib));
+        candidates.extend_from_slice(&LIBRARY_CANDIDATE_PAIRS);
+
+        let expected = LinuxAvCodecDecoder::new(VideoCodec::H264).is_some();
+        let actual =
+            LinuxAvCodecDecoder::open_from_candidates(VideoCodec::H264, &candidates).is_some();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn libav_decodes_minimal_h264_and_hevc_idr_frames() {
+        if let Some(mut dec) = LinuxAvCodecDecoder::new(VideoCodec::H264) {
+            let mut frames = Vec::new();
+            assert!(
+                dec.decode(MINIMAL_H264_64X64_IDR, &mut frames),
+                "H.264 libavcodec 解码器应能成功解码最小 64x64 IDR 帧"
+            );
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].width, 64);
+            assert_eq!(frames[0].height, 64);
+        }
+
+        if let Some(mut dec) = LinuxAvCodecDecoder::new(VideoCodec::Hevc) {
+            let mut frames = Vec::new();
+            assert!(
+                dec.decode(MINIMAL_HEVC_64X64_IDR, &mut frames),
+                "HEVC libavcodec 解码器应能成功解码最小 64x64 IDR 帧（防止 FFmpeg 9 误选 FIC 解码器）"
+            );
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].width, 64);
+            assert_eq!(frames[0].height, 64);
+        }
     }
 }

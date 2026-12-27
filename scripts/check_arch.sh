@@ -193,7 +193,19 @@ check_absent \
 check_absent \
     "libav 解码和 X11 投屏窗口使用可空类型的动态符号查询" \
     'libc::dlsym\(' \
-    src/services/mirror/media/decoder/libav.rs src/services/mirror/wgpu_window/linux.rs
+    src/services/mirror/media/decoder/libav.rs src/services/mirror/audio_sink/avcodec.rs src/services/mirror/wgpu_window/linux.rs
+
+check_absent \
+    "libav 动态解码禁止硬编码跨 FFmpeg 主版本漂移的 HEVC AVCodecID" \
+    'VideoCodec::Hevc\s*=>\s*17[23]\b|AV_CODEC_ID_HEVC' \
+    src/services/mirror/media/decoder/libav.rs
+
+if ! rg -q 'avcodec_find_decoder_by_name' src/services/mirror/media/decoder/libav.rs; then
+    echo "[门禁失败] libav.rs 必须通过 avcodec_find_decoder_by_name 查找 HEVC 解码器以兼容 FFmpeg 4–9"
+    echo "src/services/mirror/media/decoder/libav.rs"
+    echo
+    FAILED=1
+fi
 
 check_absent \
     "Linux uptime 只由 SDK 公共时间模块读取" \
