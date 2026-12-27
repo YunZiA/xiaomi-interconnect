@@ -57,18 +57,28 @@ const BLUETOOTH_BASE_UUID_SUFFIX: &str = "-0000-1000-8000-00805F9B34FB";
 
 /// 跨线程持有已 retain 的 CoreBluetooth/Foundation 对象指针。
 ///
-/// 安全性不变量：所有对底层 CoreBluetooth 对象的访问均须串行调度到其专属 GCD 串行队列执行。
+/// 安全性不变量：所有对底层 CoreBluetooth 对象的访问均须串行调度到其专属 GCD 串行队列执行；
+/// 析构时自动包裹 `autoreleasepool`，避免在 Tokio worker 或无 RunLoop 裸线程释放最后引用时
+/// 因 `-dealloc` 内部 KVO/XPC 自动释放对象而导致 `AutoreleasePoolPage` 单调累积。
 #[derive(Clone)]
-pub(crate) struct SendObj(Retained<AnyObject>);
+pub(crate) struct SendObj(std::mem::ManuallyDrop<Retained<AnyObject>>);
 
 // 安全性：CoreBluetooth 对象引用计数操作为原子操作，且本驱动保证所有可变调用都在对应 GCD 串行队列执行。
 unsafe impl Send for SendObj {}
 unsafe impl Sync for SendObj {}
 
+impl Drop for SendObj {
+    fn drop(&mut self) {
+        objc2::rc::autoreleasepool(|_| unsafe {
+            std::mem::ManuallyDrop::drop(&mut self.0);
+        });
+    }
+}
+
 impl SendObj {
     /// 接管一个已 retain 的 Objective-C 对象。
     pub(crate) fn new(obj: Retained<AnyObject>) -> Self {
-        Self(obj)
+        Self(std::mem::ManuallyDrop::new(obj))
     }
 
     /// 对裸指针执行 retain 并封装；指针为空时返回 `None`。
@@ -77,7 +87,7 @@ impl SendObj {
     /// 调用方须保证 `ptr` 为空或指向有效的 Objective-C 对象。
     pub(crate) unsafe fn retain_ptr(ptr: *mut AnyObject) -> Option<Self> {
         let obj = unsafe { Retained::retain(ptr)? };
-        Some(Self(obj))
+        Some(Self(std::mem::ManuallyDrop::new(obj)))
     }
 
     /// 获取底层不可变引用（供 `msg_send!` 调用）。
@@ -324,6 +334,71 @@ pub(crate) fn gatt_error_to_cb_att_status(error: GattRequestError) -> isize {
 mod tests {
     use super::*;
     use objc2::rc::autoreleasepool;
+    use objc2::runtime::NSObject;
+    use objc2::{AnyThread, DefinedClass, define_class};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[ivars = Arc<AtomicUsize>]
+        struct AutoreleasedChildProbe;
+
+        impl AutoreleasedChildProbe {}
+    );
+
+    impl Drop for AutoreleasedChildProbe {
+        fn drop(&mut self) {
+            self.ivars().fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[ivars = Arc<AtomicUsize>]
+        struct DeallocAutoreleaseParentProbe;
+
+        impl DeallocAutoreleaseParentProbe {}
+    );
+
+    impl Drop for DeallocAutoreleaseParentProbe {
+        fn drop(&mut self) {
+            // 模拟 CoreBluetooth `-dealloc` 在析构时向当前线程自动释放池投递临时对象。
+            let counter = Arc::clone(self.ivars());
+            counter.fetch_add(1, Ordering::AcqRel);
+            let this = AutoreleasedChildProbe::alloc().set_ivars(counter);
+            let child: Retained<AutoreleasedChildProbe> = unsafe { msg_send![super(this), init] };
+            let raw = Retained::into_raw(child);
+            let _: *mut AnyObject = unsafe { msg_send![raw, autorelease] };
+        }
+    }
+
+    #[test]
+    fn send_obj_drop_drains_autorelease_pool_on_bare_thread() {
+        let alive_children = Arc::new(AtomicUsize::new(0));
+        let counter_for_thread = Arc::clone(&alive_children);
+
+        // 在无 NSRunLoop、无外层 autoreleasepool 的裸线程上释放 SendObj，
+        // 并在线程退出前当场断言子探针已随 SendObj::drop 内置池弹出而立即销毁。
+        let alive_immediately_after_drop = std::thread::spawn(move || {
+            let parent_obj = {
+                let this = DeallocAutoreleaseParentProbe::alloc().set_ivars(Arc::clone(&counter_for_thread));
+                let parent: Retained<DeallocAutoreleaseParentProbe> =
+                    unsafe { msg_send![super(this), init] };
+                SendObj::new(unsafe { Retained::cast_unchecked(parent) })
+            };
+            drop(parent_obj);
+            counter_for_thread.load(Ordering::Acquire)
+        })
+        .join()
+        .expect("裸线程测试执行失败");
+
+        assert_eq!(
+            alive_immediately_after_drop, 0,
+            "SendObj::drop 必须在返回前即时排空 -dealloc 产生的自动释放对象"
+        );
+        assert_eq!(alive_children.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn foundation_and_cbuuid_msg_send_encodings_round_trip() {

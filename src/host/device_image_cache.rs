@@ -715,6 +715,7 @@ impl DeviceImageCache {
             let worker = cache.clone();
             let candidates = actionable.clone();
             let _ = tokio::task::spawn_blocking(move || {
+                let _heavy = crate::host::memory::begin_heavy_work("device_image_cache_fetch");
                 if lookup_cached_device_model(&worker, &candidates).is_none() {
                     let _ = fetch_and_cache_from_cloud(worker, &candidates);
                 }

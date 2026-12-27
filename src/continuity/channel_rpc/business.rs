@@ -1,6 +1,6 @@
 //! Socket-Proxy 的业务注入契约：通道不拥有剪贴板历史或具体服务实现。
 
-use super::ChannelResponse;
+use super::{ChannelResponse, ChannelStreamSource};
 use crate::continuity::netbus::session_registry::PluginRouteGuard;
 
 /// 过渡应用会话只保留业务解析后的拉取参数，不拥有 MIME 表或 Topic 载荷模型。
@@ -36,18 +36,10 @@ pub(crate) enum ClipboardTopicAction {
 pub(crate) trait ClipboardSessionSink: Send + Sync {
     /// 业务负责生成完整 MessageCenter 同步帧，协议会话只发送原始字节。
     fn prepare_text_for_command(&self, command_seq: u64, text: &str) -> anyhow::Result<Vec<u8>>;
-    fn prepare_file_for_command(
+    fn prepare_stream_files_for_command(
         &self,
         command_seq: u64,
-        mime_type: &str,
-        file_name: &str,
-        data: Vec<u8>,
-        thumbnail: Vec<u8>,
-    ) -> anyhow::Result<Vec<u8>>;
-    fn prepare_files_for_command(
-        &self,
-        command_seq: u64,
-        files: Vec<(String, String, Vec<u8>, Vec<u8>)>,
+        files: Vec<(String, String, ChannelStreamSource, Vec<u8>)>,
     ) -> anyhow::Result<Vec<u8>>;
     fn handle_channel_request(&self, bytes: &[u8]) -> anyhow::Result<Option<ChannelResponse>>;
 }
@@ -100,20 +92,10 @@ impl ClipboardSessionSink for () {
     fn prepare_text_for_command(&self, _command_seq: u64, _text: &str) -> anyhow::Result<Vec<u8>> {
         anyhow::bail!("clipboard topic provider unavailable")
     }
-    fn prepare_file_for_command(
+    fn prepare_stream_files_for_command(
         &self,
         _command_seq: u64,
-        _mime_type: &str,
-        _file_name: &str,
-        _data: Vec<u8>,
-        _thumbnail: Vec<u8>,
-    ) -> anyhow::Result<Vec<u8>> {
-        anyhow::bail!("clipboard history provider unavailable")
-    }
-    fn prepare_files_for_command(
-        &self,
-        _command_seq: u64,
-        _files: Vec<(String, String, Vec<u8>, Vec<u8>)>,
+        _files: Vec<(String, String, ChannelStreamSource, Vec<u8>)>,
     ) -> anyhow::Result<Vec<u8>> {
         anyhow::bail!("clipboard history provider unavailable")
     }

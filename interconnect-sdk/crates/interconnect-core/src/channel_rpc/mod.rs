@@ -50,12 +50,96 @@ pub const MAX_CHANNEL_FILE_LEN: usize = 64 * 1024 * 1024;
 pub const MAX_STREAM_FILE_LEN: u64 = 64 * 1024 * 1024 * 1024;
 pub const CHANNEL_PACKET_FLAGS: u16 = 0x5882;
 
+struct ArcBytesCursor(Arc<[u8]>);
+
+impl AsRef<[u8]> for ArcBytesCursor {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// 绑定快照生命周期守卫的文件流读取器。
+///
+/// 字段顺序不变量：`reader` 必须声明在 `_keep_alive` 之前，
+/// 确保析构时先关闭底层文件描述符，再释放快照守卫删除暂存文件（兼容 Windows 共享锁语义）。
+struct GuardedFileReader {
+    reader: std::io::Take<std::fs::File>,
+    _keep_alive: Option<Arc<dyn Send + Sync>>,
+}
+
+impl std::io::Read for GuardedFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reader.read(buf)
+    }
+}
+
+/// 数据流载荷来源：支持纯内存切片（无数据目录的单测兼容）与带生命周期守卫的不可变磁盘快照。
+#[derive(Clone)]
+pub enum ChannelStreamSource {
+    Bytes(Arc<[u8]>),
+    File {
+        path: std::path::PathBuf,
+        len: usize,
+        keep_alive: Option<Arc<dyn Send + Sync>>,
+    },
+}
+
+impl ChannelStreamSource {
+    /// 返回快照承诺的精确字节长度。
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Bytes(bytes) => bytes.len(),
+            Self::File { len, .. } => *len,
+        }
+    }
+
+    /// 按需打开严格定长的只读流；文件来源在读取完毕并释放读取器前持续保活快照守卫。
+    pub fn open_reader(&self) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        match self {
+            Self::Bytes(bytes) => Ok(Box::new(std::io::Cursor::new(ArcBytesCursor(Arc::clone(
+                bytes,
+            ))))),
+            Self::File {
+                path,
+                len,
+                keep_alive,
+            } => {
+                use std::io::Read;
+                let file = std::fs::File::open(path)?;
+                let meta = file.metadata()?;
+                if !meta.is_file() || meta.len() < *len as u64 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "暂存流文件已被截断或类型无效",
+                    ));
+                }
+                Ok(Box::new(GuardedFileReader {
+                    reader: file.take(*len as u64),
+                    _keep_alive: keep_alive.clone(),
+                }))
+            }
+        }
+    }
+}
+
 /// 通用数据流响应。关联标识由应用解释，SDK 只处理元数据和可靠传输。
 pub struct ChannelStreamPayload {
     pub item_id: i32,
     pub mime_type: String,
     pub file_name: String,
-    pub data: Arc<[u8]>,
+    pub source: ChannelStreamSource,
+}
+
+impl ChannelStreamPayload {
+    /// 返回流载荷总字节长度。
+    pub fn byte_len(&self) -> usize {
+        self.source.byte_len()
+    }
+
+    /// 打开按需流式读取器。
+    pub fn open_reader(&self) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        self.source.open_reader()
+    }
 }
 
 pub enum ChannelResponse {

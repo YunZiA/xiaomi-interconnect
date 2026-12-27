@@ -137,10 +137,11 @@ xiaomi-interconnect/
 
 ### 1. 系统依赖（首次准备）
 
-Linux（Debian / Ubuntu）：
+Linux（Debian / Ubuntu，x86_64 和 ARM64 原生构建）：
 
 ```bash
-sudo apt install -y libx11-dev libxfixes-dev libxrandr-dev libxtst-dev \
+sudo apt install -y build-essential binutils dpkg-dev ca-certificates curl \
+  libx11-dev libxfixes-dev libxrandr-dev libxtst-dev \
   libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev \
   libsecret-1-dev libsqlite3-dev libdbus-1-dev cmake clang pkg-config \
   libgtk-3-dev libavahi-client-dev file
@@ -175,7 +176,8 @@ rustup default stable
 | `./scripts/check_arch.sh` | 执行全仓架构防回退静态门禁检查 |
 | `bash interconnect-sdk/scripts/verify.sh` | 验证互联 SDK 的 Core 编译、可选 feature、依赖图与平台驱动 |
 | `cargo clean` | 清理编译产物 |
-| `./scripts/package_release.sh` | Linux 发布流水线 → `dist/`（tar.gz / deb / AppImage） |
+| `./scripts/package_release.sh` | Linux x86_64 / ARM64 原生打包，自动选择宿主架构 |
+| `bash scripts/packaging/test_linux_target.sh` | 检查 Linux 原生与交叉打包的架构、工具选择及 ELF 校验 |
 | `scripts/package_release.ps1` | Windows 原生发布流水线 → `dist/*.zip` |
 | `./scripts/package_release_win.sh` | Unix 宿主机交叉编译 Windows 发布流水线 → `dist/*.zip`（含 PE 图标校验） |
 | `./scripts/package_release_macos.sh` | macOS 发布流水线 → `dist/`（`.app` / `.dmg` / `.zip`，支持 `--arch arm64 \| x86_64`） |
@@ -188,9 +190,30 @@ rustup default stable
 - **macOS**：`dist/xiaomi-interconnect-<版本>-macos-<arm64|x86_64>.dmg` 与 `.zip`（内置 Finder Sync 访达扩展）。
 - **Windows**：`dist/xiaomi-interconnect-<版本>-windows-x64.zip`（单文件 `xiaomi_interconnect.exe`，图片资源与 PE 图标均已内嵌）。
 - **Linux**：
-  - `dist/xiaomi-interconnect-*.AppImage`：单文件便携版，`chmod +x` 后运行；
-  - `dist/xiaomi-interconnect-*.deb`：`sudo dpkg -i dist/xiaomi-interconnect-*.deb` 系统级安装；
+  - `dist/xiaomi-interconnect-*.AppImage` 为可选单文件便携版，`chmod +x` 后运行。打包脚本优先使用 `PATH` 中的 `appimagetool`，否则按宿主架构下载并缓存。工具或目标运行时不可用时仍可获得下列两种包。
+  - `dist/xiaomi-interconnect-*.deb` 用于系统级安装。在 `dist/` 中选择与本机架构匹配的文件，用 `sudo apt install ./文件名.deb` 安装。
   - `dist/xiaomi-interconnect-*.tar.gz`：解压后执行 `./install.sh`（单用户安装至 `~/.local/opt/xiaomi-interconnect`），卸载执行 `~/.local/opt/xiaomi-interconnect/uninstall.sh`。
+
+#### Linux ARM64 交叉打包
+
+在 x86_64 Linux 上，先按 [Release 工作流的 Linux 交叉构建步骤](.github/workflows/release.yml) 准备 `gcc-aarch64-linux-gnu`、对应的 binutils 和包含 ARM64 开发库的 Debian 目标根目录。交叉工具链和目标库都要配置，单独添加 Rust 目标不足以链接桌面依赖。
+
+```bash
+rustup target add aarch64-unknown-linux-gnu
+# 按实际位置设置，目录内应包含 usr/include 和 usr/lib/aarch64-linux-gnu
+sysroot=/opt/sysroots/arm64
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-Clink-arg=--sysroot=$sysroot"
+export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
+export CFLAGS_aarch64_unknown_linux_gnu="--sysroot=$sysroot"
+export PKG_CONFIG_ALLOW_CROSS_aarch64_unknown_linux_gnu=1
+export PKG_CONFIG_SYSROOT_DIR_aarch64_unknown_linux_gnu="$sysroot"
+export PKG_CONFIG_LIBDIR_aarch64_unknown_linux_gnu="$sysroot/usr/lib/aarch64-linux-gnu/pkgconfig:$sysroot/usr/share/pkgconfig"
+./scripts/package_release.sh --target aarch64-unknown-linux-gnu
+```
+
+两种构建方式产物同名。需要并排验证时，分别指定不同的 `DIST_DIR`。在对应输出目录运行 `sha256sum -c *-linux-arm64.sha256`，并用 `dpkg-deb -f *-linux-arm64.deb Architecture` 确认结果为 `arm64`。
 
 ---
 

@@ -32,7 +32,7 @@ use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use std::collections::{HashMap, HashSet};
 use std::ptr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -375,6 +375,8 @@ struct PeripheralManagerShared {
     ready_to_update: Arc<Notify>,
     /// 订阅集合或活跃连接变化时唤醒等待中的背压重试与分片延时。
     subscription_changed: Arc<Notify>,
+    /// 反向弱引用外设上下文，供异步写应答派发回外设串行 GCD 队列而不形成 `Arc` 引用环。
+    context: OnceLock<Weak<PeripheralManagerContext>>,
     inner: Mutex<PeripheralManagerInner>,
 }
 
@@ -385,6 +387,7 @@ impl PeripheralManagerShared {
             state_tx,
             ready_to_update: Arc::new(Notify::new()),
             subscription_changed: Arc::new(Notify::new()),
+            context: OnceLock::new(),
             inner: Mutex::new(PeripheralManagerInner {
                 add_service_waiter: None,
                 adv_waiter: None,
@@ -559,9 +562,7 @@ define_class!(
                 let Some(first_req_obj) = (unsafe { SendObj::retain_ptr(first_request) }) else {
                     return;
                 };
-                let Some(pm_obj) = (unsafe { SendObj::retain_ptr(peripheral) }) else {
-                    return;
-                };
+                let pm_weak = self.ivars().context.get().cloned();
 
                 let server_arc = self
                     .ivars()
@@ -661,19 +662,23 @@ define_class!(
                     return;
                 };
 
-                // 投递至该连接专属的有界串行写队列；队列满时立即回复背压错误，避免无界并发 spawn。
+                // 投递至该连接专属的有界串行写队列；应答统一经外设串行 GCD 队列派发，
+                // 避免在 Tokio worker 上直接调用 CoreBluetooth 对象或在池外析构 `CBATTRequest`。
                 let task = WriteBatchTask {
                     items: parsed,
                     respond: Box::new(move |status| {
-                        autoreleasepool(|_| {
-                            let _: () = unsafe {
-                                msg_send![
-                                    pm_obj.as_ref(),
-                                    respondToRequest: first_req_obj.as_ref(),
-                                    withResult: status
-                                ]
-                            };
-                        });
+                        if let Some(pm) = pm_weak.and_then(|weak| weak.upgrade()) {
+                            pm.exec_async_on_queue(move |manager| {
+                                let _: () = unsafe {
+                                    msg_send![
+                                        manager,
+                                        respondToRequest: first_req_obj.as_ref(),
+                                        withResult: status
+                                    ]
+                                };
+                                drop(first_req_obj);
+                            });
+                        }
                     }),
                 };
                 if let Err(task) = enqueue_write_batch(&write_tx, task) {
@@ -877,12 +882,14 @@ impl PeripheralManagerContext {
             Ok((SendObj::new(manager), delegate_obj))
         })?;
 
-        Ok(Arc::new(Self {
+        let ctx = Arc::new(Self {
             queue,
             manager,
             _delegate: delegate,
             shared,
-        }))
+        });
+        let _ = ctx.shared.context.set(Arc::downgrade(&ctx));
+        Ok(ctx)
     }
 
     /// 等待 `CBPeripheralManager` 进入 `PoweredOn` 状态。
@@ -915,6 +922,14 @@ impl PeripheralManagerContext {
             out = Some(autoreleasepool(|_| f(manager.as_ref())));
         });
         out.expect("GCD 同步队列回调应执行完成")
+    }
+
+    /// 在外设角色专属 GCD 串行队列上异步派发闭包，避免在 Tokio worker 上直接操作 CoreBluetooth 对象。
+    pub(crate) fn exec_async_on_queue(&self, f: impl FnOnce(&AnyObject) + Send + 'static) {
+        let manager = self.manager.clone();
+        self.queue.exec_async(move || {
+            autoreleasepool(|_| f(manager.as_ref()));
+        });
     }
 
     /// 启动仅包含服务 UUID（与可选本地名）的可连接广播。
@@ -978,6 +993,19 @@ impl PeripheralManagerContext {
             Ok(Err(_)) => bail!("CoreBluetooth 注册 GATT 服务等待通道已关闭"),
             Err(_) => bail!("CoreBluetooth 注册 GATT 服务超时"),
         }
+    }
+}
+
+impl Drop for PeripheralManagerContext {
+    fn drop(&mut self) {
+        // 析构前在外设专属串行队列内先摘除委托，消除销毁窗口期的回调竞态。
+        let manager = self.manager.clone();
+        self.queue.exec_sync(move || {
+            autoreleasepool(|_| {
+                let nil: *const AnyObject = ptr::null();
+                let _: () = unsafe { msg_send![manager.as_ref(), setDelegate: nil] };
+            });
+        });
     }
 }
 

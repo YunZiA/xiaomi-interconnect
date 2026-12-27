@@ -254,6 +254,7 @@ pub(super) fn run_rtsp_sink_loop(
     context: Arc<MirrorSessionContext>,
     media_ticket: Option<&super::operation::MediaTicket>,
 ) {
+    let _heavy = crate::host::memory::begin_heavy_work("mirror_rtsp_session_ended");
     let mut deframer = RtspStreamDeframer::new();
     let udp_pair: Option<(UdpSocket, Option<UdpSocket>, u16)> = None;
     let transport_mode = RtpTransportMode::TcpInterleaved;

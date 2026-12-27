@@ -6,12 +6,17 @@ use crate::{
     driver_api::StopToken,
     netbus::session_registry::ChannelSender,
     transport::p2p::TransferRateCoordinator,
-    wire::kcp::{KcpSendWaitOutcome, XIAOMI_KCP_RECEIVE_WINDOW},
+    wire::kcp::XIAOMI_KCP_RECEIVE_WINDOW,
 };
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use crate::domain::failure::ChannelStreamCancelled;
+
+mod outbound;
+
+#[cfg(test)]
+mod confirmation_tests;
 
 /// 出站文件流传输或等待终态确认期间，收到对端穿插业务控制帧时的上层裁决。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -313,6 +318,7 @@ impl<'a> EncryptedChannelStream<'a> {
     /// 带中继控制帧裁决与提交前校验钩子的流式发送：
     /// - 发送数据块、排空 ACK 与等待 `state=3` 期间都会即时消费对端发来的入站控制帧，
     ///   由 `on_control` 决定忽略、回复或立即中止；
+    /// - 最后一个数据块的所有分片入队后即可记录对端的流确认，仍须完成本地校验、提交和 ACK 排空；
     /// - 在全部字节发完后、发出 `state=3` 提交帧前执行 `before_commit`（如校验实际发送字节的 SHA-256），
     ///   若失败则立即向对端发送 `state=4` 中止帧并拒绝提交。
     #[allow(clippy::too_many_arguments)]
@@ -323,7 +329,7 @@ impl<'a> EncryptedChannelStream<'a> {
         control: &[u8],
         finish_timeout: Duration,
         mut progress: impl FnMut(usize, usize) -> bool,
-        mut on_control: impl FnMut(&[u8]) -> OutboundStreamControlAction,
+        on_control: impl FnMut(&[u8]) -> OutboundStreamControlAction,
         before_commit: impl FnOnce(&mut R) -> anyhow::Result<()>,
     ) -> anyhow::Result<usize> {
         let admission = self.admission.clone();
@@ -347,9 +353,14 @@ impl<'a> EncryptedChannelStream<'a> {
             .set_rate_coordinator(self.rate_coordinator.clone());
         self.session.enable_bulk_stream_mode();
         let started_at = std::time::Instant::now();
-        let cipher = new_channel_cipher(&self.key);
-        let reject_frame = wrap_file_stream_state(0, 4, 0xffff);
         let max_frag_len = self.max_fragment_plaintext_len;
+        let mut sender = outbound::FileSender::new(
+            self.session,
+            &self.key,
+            max_frag_len,
+            block_timeout,
+            on_control,
+        );
         // 单个文件数据帧额外携带 66 字节 TLV 头；当对端协商 MTU 极小时缩小读块，
         // 确保每帧分片数不超过 MAX_CHANNEL_FRAGMENT_COUNT。
         let max_frame_for_mtu = max_frag_len
@@ -359,24 +370,11 @@ impl<'a> EncryptedChannelStream<'a> {
         let chunk_len = CHANNEL_FILE_DATA_CHUNK_LEN.min(max_frame_for_mtu);
         let mut buf = vec![0u8; chunk_len];
         let mut offset = 0usize;
-        let mut peer_completed = false;
         loop {
             if !progress(offset, expected_len) {
                 return Err(ChannelStreamCancelled.into());
             }
-            if self.session.has_pending_messages() {
-                drain_pending_inbound_control(
-                    self.session,
-                    &cipher,
-                    max_frag_len,
-                    Duration::from_millis(500).min(block_timeout),
-                    &reject_frame,
-                    false,
-                    &mut peer_completed,
-                    &mut on_control,
-                    &mut || progress(offset, expected_len),
-                )?;
-            }
+            sender.drain_pending(&mut || progress(offset, expected_len))?;
             let count =
                 read_full_chunk(reader, &mut buf).context("read Channel outbound stream")?;
             if count == 0 {
@@ -403,34 +401,15 @@ impl<'a> EncryptedChannelStream<'a> {
                         if remaining.is_zero() {
                             break;
                         }
-                        let _ = self.session.pump_keepalive();
-                        if self.session.has_pending_messages() {
-                            drain_pending_inbound_control(
-                                self.session,
-                                &cipher,
-                                max_frag_len,
-                                Duration::from_millis(500).min(block_timeout),
-                                &reject_frame,
-                                false,
-                                &mut peer_completed,
-                                &mut on_control,
-                                &mut || progress(offset, expected_len),
-                            )?;
-                        }
+                        sender.pump_keepalive();
+                        sender.drain_pending(&mut || progress(offset, expected_len))?;
                         std::thread::sleep(remaining.min(Duration::from_millis(5)));
                     }
                 }
             }
-            send_bulk_frame_with_control(
-                self.session,
-                &frame,
-                &cipher,
-                max_frag_len,
-                block_timeout,
-                &reject_frame,
-                &mut on_control,
-                &mut || progress(offset, expected_len),
-            )?;
+            sender.send_data(&frame, next == expected_len, &mut || {
+                progress(offset, expected_len)
+            })?;
             offset = next;
             if !progress(offset, expected_len) {
                 return Err(ChannelStreamCancelled.into());
@@ -444,86 +423,10 @@ impl<'a> EncryptedChannelStream<'a> {
             return Err(ChannelStreamCancelled.into());
         }
         if let Err(err) = before_commit(reader) {
-            // 提交前校验失败时向对端补发 state=4 中止流，避免接收端保留半截文件或长时间等待。
-            if let Ok(fragments) =
-                encode_encrypted_fragments_with_cipher(&reject_frame, &cipher, max_frag_len)
-            {
-                for fragment in fragments {
-                    let _ = self.session.send_message(&fragment);
-                }
-                let _ = self.session.wait_send_below_while(
-                    0,
-                    Duration::from_millis(300),
-                    || progress(offset, expected_len),
-                );
-            }
+            sender.abort(&mut || progress(offset, expected_len));
             return Err(err);
         }
-        // 只有显式 type 2 / state 3 终态帧才能使对端提交完整流。
-        send_bulk_frame_with_control(
-            self.session,
-            &wrap_file_stream_state(0, 3, 0xffff),
-            &cipher,
-            max_frag_len,
-            block_timeout,
-            &reject_frame,
-            &mut on_control,
-            &mut || progress(offset, expected_len),
-        )?;
-        loop {
-            match self
-                .session
-                .wait_send_below_or_inbound_while(0, block_timeout, || {
-                    progress(offset, expected_len)
-                })? {
-                KcpSendWaitOutcome::Ready => break,
-                KcpSendWaitOutcome::Cancelled => return Err(ChannelStreamCancelled.into()),
-                KcpSendWaitOutcome::InboundPending => {
-                    drain_pending_inbound_control(
-                        self.session,
-                        &cipher,
-                        max_frag_len,
-                        Duration::from_millis(500).min(block_timeout),
-                        &reject_frame,
-                        true,
-                        &mut peer_completed,
-                        &mut on_control,
-                        &mut || progress(offset, expected_len),
-                    )?;
-                }
-            }
-        }
-        let finish_deadline = std::time::Instant::now() + finish_timeout;
-        while !peer_completed {
-            if !progress(offset, expected_len) {
-                return Err(ChannelStreamCancelled.into());
-            }
-            let remaining = finish_deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                anyhow::bail!(
-                    "timed out waiting for Xiaomi Channel file stream completion frame after {finish_timeout:?}"
-                );
-            }
-            let packet = receive_encrypted_business_packet_with_cipher_while(
-                self.session,
-                &cipher,
-                None,
-                remaining,
-                || progress(offset, expected_len),
-            )?;
-            peer_completed = parse_file_stream_success(&packet).is_ok();
-            if !peer_completed {
-                handle_inbound_control_packet(
-                    self.session,
-                    &cipher,
-                    max_frag_len,
-                    &packet,
-                    &reject_frame,
-                    &mut on_control,
-                    &mut || progress(offset, expected_len),
-                )?;
-            }
-        }
+        sender.finish(finish_timeout, &mut || progress(offset, expected_len))?;
         let elapsed = started_at.elapsed();
         let elapsed_secs = elapsed.as_secs_f64().max(1e-6);
         let throughput_mb_s = (offset as f64 / (1024.0 * 1024.0)) / elapsed_secs;
@@ -694,150 +597,6 @@ fn receive_file_stream_with_window_backpressure<W: Write>(
     let _ = on_progress(written_len, expected_len);
     Ok(written_len)
 }
-
-#[allow(clippy::too_many_arguments)]
-fn send_bulk_frame_with_control(
-    session: &mut XiaomiKcpSession,
-    frame: &[u8],
-    cipher: &Aes256Gcm,
-    max_fragment_plaintext_len: usize,
-    timeout: Duration,
-    reject_frame: &[u8],
-    on_control: &mut impl FnMut(&[u8]) -> OutboundStreamControlAction,
-    alive: &mut impl FnMut() -> bool,
-) -> anyhow::Result<()> {
-    let mut ignored_completed = false;
-    for fragment in encode_encrypted_fragments_with_cipher(
-        frame,
-        cipher,
-        max_fragment_plaintext_len,
-    )? {
-        loop {
-            match session.wait_for_bulk_send_slot_or_inbound_while(timeout, &mut *alive)? {
-                KcpSendWaitOutcome::Ready => break,
-                KcpSendWaitOutcome::Cancelled => return Err(ChannelStreamCancelled.into()),
-                KcpSendWaitOutcome::InboundPending => {
-                    drain_pending_inbound_control(
-                        session,
-                        cipher,
-                        max_fragment_plaintext_len,
-                        Duration::from_millis(500).min(timeout),
-                        reject_frame,
-                        false,
-                        &mut ignored_completed,
-                        on_control,
-                        alive,
-                    )?;
-                }
-            }
-        }
-        session.send_message(&fragment)?;
-    }
-    if session.has_pending_messages() {
-        drain_pending_inbound_control(
-            session,
-            cipher,
-            max_fragment_plaintext_len,
-            Duration::from_millis(500).min(timeout),
-            reject_frame,
-            false,
-            &mut ignored_completed,
-            on_control,
-            alive,
-        )?;
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn drain_pending_inbound_control(
-    session: &mut XiaomiKcpSession,
-    cipher: &Aes256Gcm,
-    max_fragment_plaintext_len: usize,
-    read_timeout: Duration,
-    reject_frame: &[u8],
-    accept_success: bool,
-    peer_completed: &mut bool,
-    on_control: &mut impl FnMut(&[u8]) -> OutboundStreamControlAction,
-    alive: &mut impl FnMut() -> bool,
-) -> anyhow::Result<()> {
-    while session.has_pending_messages() {
-        let packet = receive_encrypted_business_packet_with_cipher_while(
-            session,
-            cipher,
-            None,
-            read_timeout,
-            &mut *alive,
-        )?;
-        if accept_success && parse_file_stream_success(&packet).is_ok() {
-            *peer_completed = true;
-            continue;
-        }
-        handle_inbound_control_packet(
-            session,
-            cipher,
-            max_fragment_plaintext_len,
-            &packet,
-            reject_frame,
-            on_control,
-            alive,
-        )?;
-    }
-    Ok(())
-}
-
-fn handle_inbound_control_packet(
-    session: &mut XiaomiKcpSession,
-    cipher: &Aes256Gcm,
-    max_fragment_plaintext_len: usize,
-    packet: &[u8],
-    reject_frame: &[u8],
-    on_control: &mut impl FnMut(&[u8]) -> OutboundStreamControlAction,
-    alive: &mut impl FnMut() -> bool,
-) -> anyhow::Result<()> {
-    if packet == reject_frame {
-        anyhow::bail!("peer aborted Xiaomi Channel file stream (state=4)");
-    }
-    match on_control(packet) {
-        OutboundStreamControlAction::Ignore => {
-            tracing::debug!(
-                packet_len = packet.len(),
-                "ignoring non-terminal inbound control frame during Xiaomi Channel file stream"
-            );
-            Ok(())
-        }
-        OutboundStreamControlAction::Reply(reply) => {
-            for fragment in encode_encrypted_fragments_with_cipher(
-                &reply,
-                cipher,
-                max_fragment_plaintext_len,
-            )? {
-                session.send_message(&fragment)?;
-            }
-            Ok(())
-        }
-        OutboundStreamControlAction::Abort { reply, reason } => {
-            if let Some(reply) = reply {
-                if let Ok(fragments) = encode_encrypted_fragments_with_cipher(
-                    &reply,
-                    cipher,
-                    max_fragment_plaintext_len,
-                ) {
-                    for fragment in fragments {
-                        let _ = session.send_message(&fragment);
-                    }
-                    let _ = session.wait_send_below_while(
-                        0,
-                        Duration::from_millis(300),
-                        &mut *alive,
-                    );
-                }
-            }
-            anyhow::bail!("{reason}");
-        }
-    }
-}
-
 /// 跨 Reader 短读继续填满同一个原生块，仅在 EOF 返回不足一块的数据。
 pub fn read_full_chunk<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut filled = 0;

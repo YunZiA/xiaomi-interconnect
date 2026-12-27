@@ -211,16 +211,6 @@ impl ServerState {
             mishare_save_dir,
         }
     }
-    fn has_interactive_client(&self) -> bool {
-        let guard = self
-            .connections
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.values().any(|conn| {
-            matches!(conn.role, ClientRole::Ui | ClientRole::ConfirmWindow) && !conn.tx.is_closed()
-        })
-    }
-
     fn enqueue_or_broadcast_open_mishare_send(&self, paths: Vec<PathBuf>) {
         // 固定加锁顺序：先 `connections` 后 `pending_mishare_send`，避免与新 UI 连接竞争导致丢失投递。
         let guard = self
@@ -510,6 +500,9 @@ async fn handle_connection(
         }
     });
 
+    let _interactive_lease = matches!(hello, ClientRole::Ui | ClientRole::ConfirmWindow)
+        .then(|| state.runtime.enter_interactive_client());
+
     // 主界面与确认弹窗角色订阅全部领域变更；断开时随 `conn_closed_tx` 自动退出。
     let pusher_task = matches!(hello, ClientRole::Ui | ClientRole::ConfirmWindow).then(|| {
         let push_state = Arc::clone(&state);
@@ -593,29 +586,8 @@ async fn handle_connection(
         task.abort();
     }
     let _ = writer_task.await;
-
-    // 最后一个交互窗口（主界面或确认弹窗）关闭后立即收紧后台缓存并归还空闲堆页，
-    // 并在共享运行时突发阻塞线程空闲回收（3 秒）后再做一次一次性尾部归还。
-    if matches!(hello, ClientRole::Ui | ClientRole::ConfirmWindow)
-        && !state.has_interactive_client()
-    {
-        state.runtime.trim_idle_memory();
-        crate::host::memory::release_free_memory_to_os();
-
-        let settle_state = Arc::clone(&state);
-        let mut settle_shutdown = server_shutdown_rx.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = settle_shutdown.changed() => {}
-                _ = tokio::time::sleep(Duration::from_secs(4)) => {
-                    if !*settle_shutdown.borrow() && !settle_state.has_interactive_client() {
-                        crate::host::memory::release_free_memory_to_os();
-                    }
-                }
-            }
-        });
-    }
+    // `_interactive_lease` 在函数退出时自动释放，最后一个交互窗口断开后由 `IdleMemoryCoordinator`
+    // 统一执行缓存收缩、空闲页归还及 4 秒尾部补回收。
 }
 
 async fn run_domain_pusher(

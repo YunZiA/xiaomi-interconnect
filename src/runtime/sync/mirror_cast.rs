@@ -408,6 +408,7 @@ impl Runtime {
             runtime: self,
             peer: dev_id,
             lease,
+            _heavy: crate::host::memory::begin_heavy_work("mirror_session_ended"),
         };
         let submit = |channel: &mut P2pDataChannel, bytes: &[u8]| {
             use crate::services::mirror::protocol::trace;
@@ -509,6 +510,7 @@ struct MirrorDataLease<'a> {
     runtime: &'a Runtime,
     peer: &'a str,
     lease: interconnect_core::sdk::ChannelLeaseKey,
+    _heavy: crate::host::memory::HeavyWorkGuard,
 }
 
 impl Drop for MirrorDataLease<'_> {

@@ -176,7 +176,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
           CLIPBOARD_SYNC_BUILD_ID: ${{ needs.prepare.outputs.build_id }}
         run: |
-          # 仅清理历史产物文件，保留可能缓存的 dist/appimagetool。
+          # 仅清理历史产物文件，保留按宿主架构缓存的 appimagetool。
           rm -f dist/xiaomi-interconnect-*
           chmod +x scripts/package_release.sh
           ./scripts/package_release.sh
@@ -612,7 +612,7 @@ jobs:
               f"- **Linux AppImage**：`xiaomi-interconnect-{release_version}-linux-amd64.AppImage`（单文件免安装，赋予执行权限直接运行）",
               f"- **Debian / Ubuntu**：`xiaomi-interconnect-{release_version}-linux-amd64.deb`（`sudo dpkg -i` 系统级安装）",
               f"- **Linux 便携归档**：`xiaomi-interconnect-{release_version}-linux-amd64.tar.gz`（含 `install.sh` 单用户安装脚本）",
-              "- **Linux ARM64、LoongArch64 和 RISC-V 64** 提供后缀分别为 `linux-arm64`、`linux-loong64` 和 `linux-riscv64` 的 `.tar.gz` 和 `.deb`，ARM64 还支持 AppImage",
+              "- **Linux ARM64、LoongArch64 和 RISC-V 64** 提供后缀分别为 `linux-arm64`、`linux-loong64` 和 `linux-riscv64` 的 `.tar.gz` 和 `.deb`。ARM64 的 AppImage 以本次发布附件为准。",
               f"- **Windows x64**：`xiaomi-interconnect-{release_version}-windows-x64.zip`（解压后直接运行 `xiaomi_interconnect.exe`）",
               f"- **macOS Apple Silicon (M 系列)**：`xiaomi-interconnect-{release_version}-macos-arm64.dmg` / `.zip`（拖入「应用程序」后运行；未公证版本首次打开如遇提示请在系统设置「隐私与安全性」中放行）",
               f"- **macOS Intel**：`xiaomi-interconnect-{release_version}-macos-x86_64.dmg` / `.zip`",

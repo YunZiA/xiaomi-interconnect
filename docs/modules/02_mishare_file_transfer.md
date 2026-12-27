@@ -266,6 +266,7 @@ sequenceDiagram
     end
 ```
 
+- KCP 文件流在最后一个数据块的全部分片入队后，保留本次流的首个有效 `state=3` 确认。即使确认先于本地提交到达，发送端仍要校验 SHA-256、发送提交帧并等待 KCP 确认全部分段。排空期间的取消、错误或 `state=4` 仍会中止发送。只有缺少流确认时才继续等待，最长 60 秒。相关时序由[回环测试](../../interconnect-sdk/crates/interconnect-core/src/channel_rpc/stream/confirmation_tests.rs)覆盖。
 - 进度通过 `mishare.transfers` 的 `TransferProgress` 暴露（`total_bytes`/`transferred_bytes`/
   `total_chunks`/`received_chunks`/`is_complete`/`phase`/`transport_channel`）。同一个任务 ID 贯穿 WLAN、Express 或 BLE 介质选择，`phase` 区分连接、等待许可、传输、等待完成确认、完成、失败、取消和结果未知。出站完成必须基于对端明确的流级接收确认（`Packet::FromFile state=3` / `STREAM_RCV_END(status=0)`）并在发送且刷出 `FileSendComplete` 后收到匹配的 `FileSendCompleteResponse`（10 秒超时），或明确观测到对端主动关闭连接/路由（`CloseReason::PeerClosed` 或底层传输 EOF/Reset）；通道仍打开但超时未回、或本地取消/运行时停止/账号切换/路由撤销均不得宣布成功，进入 `AwaitingConfirmation` → `OutcomeUnknown` 或失败态。
 - 手机明确拒绝接收时，任务保持 `phase=failed` 并携带 `rejected=true`。旧记录缺少该字段时按普通失败处理。桌面通过 [Application API](12_application_api.md) 订阅任务变更，按任务 ID 合并进度，拒收对应 `AppError::TransferRejected`。

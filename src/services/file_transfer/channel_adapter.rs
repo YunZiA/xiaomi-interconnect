@@ -78,6 +78,7 @@ impl StreamChannelHandler for MiShareStreamHandler {
         ctx: StreamContext,
         stream: EncryptedChannelStream<'_>,
     ) -> anyhow::Result<()> {
+        let _heavy = crate::host::memory::begin_heavy_work("mishare_file_stream");
         let stream = if stream.rate_coordinator().is_none() {
             stream.with_rate_coordinator(self.0.rate_coordinator())
         } else {

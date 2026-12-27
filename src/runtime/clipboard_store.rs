@@ -207,6 +207,7 @@ pub(super) fn local_clipboard_file_record(path: &Path) -> anyhow::Result<Clipboa
 
 pub(super) fn decode_clipboard_image_path(path: &Path) -> anyhow::Result<image::RgbaImage> {
     const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+    let _heavy = crate::host::memory::begin_heavy_work("clipboard_inbound_image_decode");
     let canonical = path
         .canonicalize()
         .context("clipboard image does not exist")?;
@@ -463,17 +464,38 @@ impl Runtime {
                 return self.record_local_clipboard_paths(&paths);
             }
         }
-        let content = match (event.text, event.image) {
-            (Some(text), None) if !text.is_empty() => {
+        let (content, precomputed_thumbnail) = match (event.text, event.png_bytes, event.image) {
+            (Some(text), None, None) if !text.is_empty() => {
                 self.record_local_clipboard_backup(LocalClipboardBackup::Text(text.clone()));
-                text
+                (text, None)
             }
-            (None, Some(image)) => {
-                let path = self
-                    .history.persist_local_clipboard_image(&image)
+            (None, Some(png_bytes), None) => {
+                let persisted = self
+                    .history
+                    .persist_local_clipboard_png(&png_bytes)
+                    .context("store local clipboard PNG")?;
+                drop(png_bytes);
+                self.record_local_clipboard_backup(LocalClipboardBackup::ImagePath(
+                    persisted.path.clone(),
+                ));
+                (
+                    persisted.path.to_string_lossy().into_owned(),
+                    Some(persisted.thumbnail),
+                )
+            }
+            (None, None, Some(image)) => {
+                let persisted = self
+                    .history
+                    .persist_local_clipboard_image(&image)
                     .context("store local clipboard image")?;
-                self.record_local_clipboard_backup(LocalClipboardBackup::ImagePath(path.clone()));
-                path.to_string_lossy().into_owned()
+                drop(image);
+                self.record_local_clipboard_backup(LocalClipboardBackup::ImagePath(
+                    persisted.path.clone(),
+                ));
+                (
+                    persisted.path.to_string_lossy().into_owned(),
+                    Some(persisted.thumbnail),
+                )
             }
             _ => return Ok(None),
         };
@@ -488,12 +510,20 @@ impl Runtime {
             created_at_ms: event.timestamp_ms,
             is_favorite: false,
         })?;
-        self.forward_local_clipboard_record(&record);
+        self.forward_local_clipboard_record_with_thumbnail(&record, precomputed_thumbnail);
         Ok(Some(content))
     }
 
     /// 由运行时而非前端 UI 负责自动转发本机剪贴板变更，保证主窗口关闭常驻托盘时出站同步仍持续生效。
     pub(crate) fn forward_local_clipboard_record(self: &Arc<Self>, record: &ClipboardRecord) {
+        self.forward_local_clipboard_record_with_thumbnail(record, None);
+    }
+
+    fn forward_local_clipboard_record_with_thumbnail(
+        self: &Arc<Self>,
+        record: &ClipboardRecord,
+        precomputed_thumbnail: Option<Vec<u8>>,
+    ) {
         let message_center_ready = matches!(
             self.transport.client.state(),
             crate::runtime::sync_state::SyncState::MessageCenterReady { .. }
@@ -511,7 +541,11 @@ impl Runtime {
         }
         // 发送失败时仅记录有界诊断信息；即使对端断开，本机剪贴板事件仍须正常落库记录。
         let _ = if local_clipboard_record_uses_file_transport(record) {
-            self.send_xiaomi_file(&record.content, Some(&record.mime_type))
+            self.send_xiaomi_file_with_thumbnail(
+                &record.content,
+                Some(&record.mime_type),
+                precomputed_thumbnail,
+            )
         } else {
             self.send_xiaomi_text(&record.content)
         };

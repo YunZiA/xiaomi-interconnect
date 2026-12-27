@@ -176,7 +176,7 @@ fn run_daemon(
     } else {
         // 静默后台冷启动完成后立即释放初始化阶段的临时堆碎片与 SQLite 页缓存。
         runtime.trim_idle_memory();
-        crate::host::memory::release_free_memory_to_os();
+        let _ = crate::host::memory::release_free_memory_to_os("daemon_cold_start_idle");
     }
 
     let open_mishare_cb: Arc<dyn Fn(Vec<PathBuf>) + Send + Sync> = {

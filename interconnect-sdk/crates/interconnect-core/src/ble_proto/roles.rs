@@ -187,24 +187,31 @@ impl BleRoles {
         state.generation == Some(generation) && state.extended_advertising()
     }
 
-    pub fn update_info(&self, expected_generation: Option<u64>, info: Option<BleAdapterInfo>) {
+    pub fn update_info(&self, expected_generation: Option<u64>, info: Option<BleAdapterInfo>) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.generation == expected_generation && state.info != info {
             tracing::debug!("BLE 适配器诊断信息已更新");
             state.info = info;
+            return true;
         }
+        false
     }
 
     pub fn snapshot(&self) -> (BleStatus, Option<BleAdapterInfo>) {
         let state = self.state.lock().unwrap();
         let capabilities = state.current_capabilities();
+        // 驱动存活时实时读取其当前适配器状态，避免开关蓝牙后继续返回安装时刻的静态快照。
+        let info = state
+            .driver
+            .as_ref()
+            .and_then(|driver| driver.local_adapter_info())
+            .or_else(|| state.info.clone());
         let status = if let Some(failure) = state.failure.as_ref() {
             failure.clone()
         } else if capabilities.observe || capabilities.connect || capabilities.serve || capabilities.advertise_manufacturer {
             BleStatus::Running {
                 capabilities,
-                adapter: state
-                    .info
+                adapter: info
                     .as_ref()
                     .map(|i| i.name.clone())
                     .filter(|n| !n.is_empty()),
@@ -218,7 +225,7 @@ impl BleRoles {
                 },
             }
         };
-        (status, state.info.clone())
+        (status, info)
     }
 
     pub async fn peripheral(
@@ -346,6 +353,90 @@ impl BleRoles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver_api::{
+        BleAddress, BleAdvConfig, BleEndpoint, BlePeerPolicy, BoxFuture, ConnectionAdmission,
+        GattConnection, GattConnector,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct DynamicInfoDriver {
+        powered: Arc<AtomicBool>,
+    }
+
+    impl GattConnector for DynamicInfoDriver {
+        fn endpoint_for_address(&self, _address: BleAddress) -> Option<BleEndpoint> {
+            None
+        }
+        fn owns_endpoint(&self, _endpoint: &BleEndpoint) -> bool {
+            false
+        }
+        fn is_connected<'a>(&'a self, _endpoint: &'a BleEndpoint) -> BoxFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+        fn open<'a>(
+            &'a self,
+            _endpoint: BleEndpoint,
+            _admission: ConnectionAdmission<'a>,
+            _policy: &'a dyn BlePeerPolicy,
+        ) -> BoxFuture<'a, anyhow::Result<GattConnection>> {
+            Box::pin(async { anyhow::bail!("fixture") })
+        }
+    }
+
+    impl BleDriver for DynamicInfoDriver {
+        fn capabilities(&self) -> BleCapabilities {
+            BleCapabilities {
+                connect: true,
+                ..Default::default()
+            }
+        }
+        fn local_adapter_info(&self) -> Option<BleAdapterInfo> {
+            Some(BleAdapterInfo {
+                name: "FixtureAdapter".into(),
+                address: None,
+                powered: self.powered.load(Ordering::Acquire),
+                discoverable: false,
+                pairable: false,
+            })
+        }
+        fn start_scanner(
+            &self,
+            _config: BleScanConfig,
+        ) -> BoxFuture<'_, anyhow::Result<Box<dyn BleScanSession>>> {
+            Box::pin(async { anyhow::bail!("fixture") })
+        }
+        fn start_advertiser(
+            &self,
+            _config: BleAdvConfig,
+        ) -> BoxFuture<'_, anyhow::Result<Box<dyn BleAdvertiseSession>>> {
+            Box::pin(async { anyhow::bail!("fixture") })
+        }
+        fn start_peripheral(
+            &self,
+            _config: GattServiceConfig,
+        ) -> BoxFuture<'_, anyhow::Result<Box<dyn GattPeripheralSession>>> {
+            Box::pin(async { anyhow::bail!("fixture") })
+        }
+    }
+
+    #[test]
+    fn snapshot_reads_live_adapter_info_from_active_driver() {
+        let powered = Arc::new(AtomicBool::new(true));
+        let roles = BleRoles::default();
+        roles.begin(1);
+        roles
+            .install_driver(
+                1,
+                Arc::new(DynamicInfoDriver {
+                    powered: Arc::clone(&powered),
+                }),
+            )
+            .expect("应成功安装测试驱动");
+
+        assert_eq!(roles.snapshot().1.map(|info| info.powered), Some(true));
+        powered.store(false, Ordering::Release);
+        assert_eq!(roles.snapshot().1.map(|info| info.powered), Some(false));
+    }
 
     #[test]
     fn stale_generation_cannot_finish_or_replace_current_roles() {

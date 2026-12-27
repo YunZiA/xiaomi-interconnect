@@ -62,6 +62,13 @@ pub(super) async fn open_ble_driver() -> anyhow::Result<Arc<dyn BleDriver>> {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(super) async fn subscribe_ble_adapter_info()
+-> anyhow::Result<(BleAdapterInfo, tokio::sync::watch::Receiver<BleAdapterInfo>)> {
+    interconnect_driver_macos::ble::subscribe_adapter_info().await
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) async fn probe_ble_adapter() -> anyhow::Result<BleAdapterInfo> {
     #[cfg(target_os = "linux")]
     {

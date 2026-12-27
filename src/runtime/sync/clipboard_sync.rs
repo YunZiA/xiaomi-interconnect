@@ -73,6 +73,15 @@ impl Runtime {
         path: &str,
         requested_mime: Option<&str>,
     ) -> Result<(), i32> {
+        self.send_xiaomi_file_with_thumbnail(path, requested_mime, None)
+    }
+
+    pub(crate) fn send_xiaomi_file_with_thumbnail(
+        self: &Arc<Self>,
+        path: &str,
+        requested_mime: Option<&str>,
+        precomputed_thumbnail: Option<Vec<u8>>,
+    ) -> Result<(), i32> {
         if !self.cross_device_flow_enabled()
             || !self.clipboard_sync_enabled()
         {
@@ -123,7 +132,10 @@ impl Runtime {
         }
         let mime_type = mime_code.to_mime_str();
         let accepted = self.publish_clipboard_files(vec![ClipboardFilePublication {
-            path: canonical.clone(), file_name: file_name.to_string(), mime_type: mime_type.to_string(),
+            path: canonical.clone(),
+            file_name: file_name.to_string(),
+            mime_type: mime_type.to_string(),
+            precomputed_thumbnail,
         }], Some((file_name, mime_code)));
 
         if accepted {
@@ -207,6 +219,7 @@ impl Runtime {
                 path: canonical.clone(),
                 file_name: file_name.to_string(),
                 mime_type: mime_code.to_mime_str().to_string(),
+                precomputed_thumbnail: None,
             });
         }
 

@@ -3,7 +3,7 @@
 use super::configuration::Configuration;
 use crate::host::lock_policy::lock_required;
 use crate::services::clipboard::{
-    history::OutboundClipboardHistory,
+    history::{OUTBOUND_STAGING_DIR_NAME, OutboundClipboardHistory},
     publication::{self, ClipboardFilePublication},
     topic_payload::{
         BaseMessage, ExtendMessage, INLINE_TEXT_LIMIT_BYTES, MessageDataPayload, MimeCode,
@@ -22,7 +22,7 @@ use interconnect_core::{
 };
 use std::{
     collections::VecDeque,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -43,11 +43,57 @@ pub(crate) struct ClipboardPublicationSnapshot {
 }
 
 struct Generation {
+    data_dir: PathBuf,
     sdk_generation: u64,
     identity_revision: u64,
     stop: StopToken,
     history: Arc<OutboundClipboardHistory>,
     publications: Mutex<VecDeque<Publication>>,
+    thumbnail_trim_timer: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+impl Drop for Generation {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.thumbnail_trim_timer.lock() {
+            if let Some(handle) = slot.take() {
+                handle.abort();
+            }
+        }
+    }
+}
+
+impl Generation {
+    /// 仅当出站历史中存在非空缩略图时挂载单个到期定时任务，在 10 分钟窗口过期后清理并归还空闲页。
+    fn schedule_thumbnail_expiry_cleanup(self: &Arc<Self>) {
+        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        let delay = self.history.next_thumbnail_expiry_delay(now_ms);
+        let mut slot = self
+            .thumbnail_trim_timer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(old) = slot.take() {
+            old.abort();
+        }
+        let Some(delay) = delay else {
+            return;
+        };
+        let weak_gen = Arc::downgrade(self);
+        let handle = crate::host::async_rt::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let Some(generation) = weak_gen.upgrade() else {
+                return;
+            };
+            if generation.stop.is_stopped() {
+                return;
+            }
+            generation.history.trim_idle_memory();
+            if let Ok(mut publications) = generation.publications.lock() {
+                publications.shrink_to_fit();
+            }
+            crate::host::memory::request_background_idle_relief("thumbnail_window_expired");
+        });
+        *slot = Some(handle.abort_handle());
+    }
 }
 
 pub(super) struct ClipboardPublisher {
@@ -78,11 +124,13 @@ impl ClipboardPublisher {
             .generation
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(Generation {
+            data_dir: data_dir.to_path_buf(),
             sdk_generation,
             identity_revision,
             stop,
             history: history.clone(),
             publications: Default::default(),
+            thumbnail_trim_timer: Mutex::new(None),
         }));
         history
     }
@@ -92,6 +140,21 @@ impl ClipboardPublisher {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
+    }
+
+    /// 收缩当前出站代次的过期/超预算缩略图与内部队列容量。
+    pub(super) fn trim_idle_memory(&self) {
+        let generation = self
+            .generation
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(generation) = generation {
+            generation.history.trim_idle_memory();
+            if let Ok(mut publications) = generation.publications.lock() {
+                publications.shrink_to_fit();
+            }
+        }
     }
 
     fn generation(&self) -> Result<Arc<Generation>> {
@@ -208,8 +271,20 @@ impl ClipboardPublisher {
                 "剪贴板发布权限已变更"
             );
         }
-        let files = publication::read_files(files)?;
-        self.publish(
+        // 前置可达性快速预检：无可用流式对端或 BLE A2 广播能力时直接返回，
+        // 避免无谓地创建最多 7 个磁盘快照并触发缩略图解码峰值。
+        if !generation.stop.with_running(|| {
+            self.has_reachable_target(&generation, TopicAudience::StreamCapable, false)
+        })? {
+            return Ok(false);
+        }
+        let staging_dir = generation.data_dir.join(OUTBOUND_STAGING_DIR_NAME);
+        let immutable_roots = [
+            generation.data_dir.join("clipboard_images"),
+            generation.data_dir.join("clipboard_runtime_images"),
+        ];
+        let files = publication::stage_files(Some(&staging_dir), &immutable_roots, files)?;
+        let accepted = self.publish(
             &generation,
             allowed,
             TopicAudience::StreamCapable,
@@ -219,7 +294,37 @@ impl ClipboardPublisher {
                 let (name, mime) = ble_single?;
                 TopicMessage::new_file(sequence, &shortened_name(name), mime).ok()
             },
-        )
+        )?;
+        generation.schedule_thumbnail_expiry_cleanup();
+        Ok(accepted)
+    }
+
+    /// 检查当前代次是否存在可接收本次发布的 BLE A2 广播能力或在线目标对端。
+    fn has_reachable_target(
+        &self,
+        generation: &Generation,
+        audience: TopicAudience,
+        inline_a2: bool,
+    ) -> Result<bool> {
+        let snapshot = self.engine.snapshot();
+        ensure!(
+            snapshot.generation == generation.sdk_generation && snapshot.local_identity_ready,
+            "剪贴板发布身份未就绪"
+        );
+        let can_reverse_pull = snapshot.wlan_endpoint.is_some();
+        let has_ble_a2 = self
+            .engine
+            .ble_advertisement_publisher()
+            .is_some_and(|publisher| {
+                publisher.generation() == generation.sdk_generation
+                    && publisher.can_publish_a2()
+                    && (inline_a2 || can_reverse_pull)
+            });
+        let has_peer = snapshot.message_center_peers.iter().any(|peer| {
+            audience == TopicAudience::All
+                || peer.medium == interconnect_core::sdk::MediumKind::Wlan
+        });
+        Ok(has_ble_a2 || has_peer)
     }
 
     fn publish(

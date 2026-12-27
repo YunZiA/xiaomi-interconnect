@@ -17,6 +17,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// 在 macOS 上为 `arboard` 的 AppKit / `NSPasteboard` 读写调用统一包裹 `autoreleasepool`，
+/// 避免在无 RunLoop 的后台工作线程上产生未释放的 `NSData` / `NSArray` 临时对象。
+#[inline]
+fn with_clipboard_pool<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_os = "macos")]
+    {
+        objc2::rc::autoreleasepool(|_| f())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        f()
+    }
+}
+
 /// 剪贴板管理器二次接管与延迟渲染的滑动防抖窗口。
 const SELECTION_DEBOUNCE_WINDOW: Duration = Duration::from_millis(50);
 
@@ -33,6 +47,8 @@ pub struct ClipboardImage {
 pub struct ClipboardEvent {
     pub text: Option<String>,
     pub image: Option<ClipboardImage>,
+    /// macOS `public.png` 直通快路径原始 PNG 字节（零 TIFF 合成、零二次重编码）。
+    pub png_bytes: Option<Vec<u8>>,
     pub files: Vec<PathBuf>,
     pub mime_type: String,
     pub timestamp_ms: i64,
@@ -150,6 +166,8 @@ pub struct ClipboardMonitor {
     image_hash: Mutex<Option<u64>>,
     files_hash: Mutex<Option<u64>>,
     image_suppression_until: Mutex<Option<Instant>>,
+    #[cfg(target_os = "macos")]
+    suppressed_image_change_count: Mutex<Option<isize>>,
     backend: Mutex<Option<arboard::Clipboard>>,
     suppression_until: Mutex<Option<Instant>>,
     suppressed_hash: Mutex<Option<u64>>,
@@ -165,6 +183,8 @@ impl ClipboardMonitor {
             image_hash: Mutex::new(None),
             files_hash: Mutex::new(None),
             image_suppression_until: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            suppressed_image_change_count: Mutex::new(None),
             backend: Mutex::new(None),
             suppression_until: Mutex::new(None),
             suppressed_hash: Mutex::new(None),
@@ -187,41 +207,64 @@ impl ClipboardMonitor {
     pub fn prime(&self) {
         self.ensure_platform_watcher();
 
-        let Ok(mut backend_guard) = self.backend.lock() else {
-            return;
-        };
-        if backend_guard.is_none() {
-            *backend_guard = arboard::Clipboard::new().ok();
-        }
-        let Some(backend) = backend_guard.as_mut() else {
-            return;
-        };
+        with_clipboard_pool(|| {
+            let Ok(mut backend_guard) = self.backend.lock() else {
+                return;
+            };
+            if backend_guard.is_none() {
+                *backend_guard = arboard::Clipboard::new().ok();
+            }
+            let Some(backend) = backend_guard.as_mut() else {
+                return;
+            };
 
-        if let Ok(files) = backend.get().file_list() {
-            if !files.is_empty() {
-                *self.files_hash.lock().unwrap() = Some(file_list_hash(&files));
-            }
-        }
-        if let Ok(text) = backend.get_text() {
-            if !text.is_empty() {
-                *self.text_hash.lock().unwrap() = Some(truncated_sha256(text.as_bytes()));
-            }
-        }
-        if let Ok(image) = backend.get_image() {
-            let expected_len = image
-                .width
-                .checked_mul(image.height)
-                .and_then(|pixels| pixels.checked_mul(4));
-            if image.width > 0
-                && image.height > 0
-                && expected_len == Some(image.bytes.len())
-                && image.bytes.len() <= 64 * 1024 * 1024
-            {
-                if let Ok(mut g) = self.image_hash.lock() {
-                    *g = Some(truncated_sha256(&image.bytes));
+            if let Ok(files) = backend.get().file_list() {
+                if !files.is_empty() {
+                    *self.files_hash.lock().unwrap() = Some(file_list_hash(&files));
                 }
             }
-        }
+            if let Ok(text) = backend.get_text() {
+                if !text.is_empty() {
+                    *self.text_hash.lock().unwrap() = Some(truncated_sha256(text.as_bytes()));
+                }
+            }
+            #[cfg(target_os = "macos")]
+            let primed_fast_png = match macos::read_pasteboard_png_fast() {
+                macos::FastPngProbe::Accepted(png_bytes) => {
+                    if let Ok(mut g) = self.image_hash.lock() {
+                        *g = Some(truncated_sha256(&png_bytes));
+                    }
+                    true
+                }
+                macos::FastPngProbe::Rejected => {
+                    if let Ok(mut g) = self.image_hash.lock() {
+                        *g = None;
+                    }
+                    true
+                }
+                macos::FastPngProbe::NoNativePng => false,
+            };
+            #[cfg(not(target_os = "macos"))]
+            let primed_fast_png = false;
+
+            if !primed_fast_png {
+                if let Ok(image) = backend.get_image() {
+                    let expected_len = image
+                        .width
+                        .checked_mul(image.height)
+                        .and_then(|pixels| pixels.checked_mul(4));
+                    if image.width > 0
+                        && image.height > 0
+                        && expected_len == Some(image.bytes.len())
+                        && image.bytes.len() <= 64 * 1024 * 1024
+                    {
+                        if let Ok(mut g) = self.image_hash.lock() {
+                            *g = Some(truncated_sha256(&image.bytes));
+                        }
+                    }
+                }
+            }
+        });
         let current_epoch = self.signal.epoch.load(Ordering::Acquire);
         self.last_consumed_epoch
             .store(current_epoch, Ordering::Release);
@@ -274,76 +317,86 @@ impl ClipboardMonitor {
             }
         }
 
-        let mut backend_guard = self.backend.lock().ok()?;
-        if backend_guard.is_none() {
-            *backend_guard = arboard::Clipboard::new().ok();
-        }
-        let backend = backend_guard.as_mut()?;
-
-        // 1. Windows 事件可直接带 CF_HDROP；Linux MIME 提示则需读取实际 text/uri-list。
-        let mut files = if !hint.files.is_empty() {
-            hint.files
-        } else if hint.has_files {
-            backend.get().file_list().unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        files.retain(|path| !is_virtual_remote_desktop_fuse_path(path));
-        if !files.is_empty() {
-            let hash = file_list_hash(&files);
-            let mut last = self.files_hash.lock().ok()?;
-            if *last == Some(hash) {
-                return None;
+        with_clipboard_pool(|| {
+            let mut backend_guard = self.backend.lock().ok()?;
+            if backend_guard.is_none() {
+                *backend_guard = arboard::Clipboard::new().ok();
             }
-            *last = Some(hash);
-            *self.text_hash.lock().unwrap() = None;
-            *self.image_hash.lock().unwrap() = None;
-            return Some(ClipboardEvent {
-                text: None,
-                image: None,
-                files,
-                mime_type: "text/uri-list".into(),
-                timestamp_ms: chrono::Utc::now().timestamp_millis(),
-            });
-        }
-        *self.files_hash.lock().unwrap() = None;
+            let backend = backend_guard.as_mut()?;
 
-        // 2. 图片（仅当元数据提示存在图像格式时才读取解码 RGBA）
-        if hint.has_image {
-            let image_probe_time = Instant::now();
-            if let Ok(image) = backend.get_image() {
-                let expected_len = image
-                    .width
-                    .checked_mul(image.height)
-                    .and_then(|p| p.checked_mul(4));
-                if let Some(expected_len) = expected_len {
-                    if image.width > 0
-                        && image.height > 0
-                        && expected_len > 0
-                        && expected_len <= 64 * 1024 * 1024
-                        && image.bytes.len() == expected_len
-                    {
-                        let hash = truncated_sha256(&image.bytes);
-                        let suppression_until =
-                            self.image_suppression_until.lock().ok().and_then(|g| *g);
-                        let companion_text_hash = if hint.has_text {
-                            backend
-                                .get_text()
-                                .ok()
-                                .filter(|t| !t.is_empty())
-                                .map(|t| truncated_sha256(t.as_bytes()))
-                        } else {
-                            None
-                        };
-                        if suppression_until.is_some_and(|deadline| image_probe_time < deadline) {
-                            if let Ok(mut g) = self.image_hash.lock() {
-                                *g = Some(hash);
+            // 1. Windows 事件可直接带 CF_HDROP；Linux MIME 提示则需读取实际 text/uri-list。
+            let mut files = if !hint.files.is_empty() {
+                hint.files
+            } else if hint.has_files {
+                backend.get().file_list().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            files.retain(|path| !is_virtual_remote_desktop_fuse_path(path));
+            if !files.is_empty() {
+                let hash = file_list_hash(&files);
+                let mut last = self.files_hash.lock().ok()?;
+                if *last == Some(hash) {
+                    return None;
+                }
+                *last = Some(hash);
+                *self.text_hash.lock().unwrap() = None;
+                *self.image_hash.lock().unwrap() = None;
+                return Some(ClipboardEvent {
+                    text: None,
+                    image: None,
+                    png_bytes: None,
+                    files,
+                    mime_type: "text/uri-list".into(),
+                    timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                });
+            }
+            *self.files_hash.lock().unwrap() = None;
+
+            // 2. 图片（macOS 优先直通读取 `public.png` 原始字节，跳过 AppKit TIFF 合成；其余回退 RGBA）
+            if hint.has_image {
+                let image_probe_time = Instant::now();
+                let suppression_until = self.image_suppression_until.lock().ok().and_then(|g| *g);
+
+                #[cfg(target_os = "macos")]
+                let skip_fallback_get_image = {
+                    let current_change_count = macos::current_pasteboard_change_count();
+                    let suppressed_count = self
+                        .suppressed_image_change_count
+                        .lock()
+                        .ok()
+                        .and_then(|g| *g);
+                    if suppressed_count == Some(current_change_count) {
+                        return None;
+                    }
+                    if suppressed_count.is_some() {
+                        if let Ok(mut g) = self.suppressed_image_change_count.lock() {
+                            *g = None;
+                        }
+                    }
+
+                    match macos::read_pasteboard_png_fast() {
+                        macos::FastPngProbe::Accepted(png_bytes) => {
+                            let hash = truncated_sha256(&png_bytes);
+                            let companion_text_hash = if hint.has_text {
+                                backend
+                                    .get_text()
+                                    .ok()
+                                    .filter(|t| !t.is_empty())
+                                    .map(|t| truncated_sha256(t.as_bytes()))
+                            } else {
+                                None
+                            };
+                            if suppression_until.is_some_and(|deadline| image_probe_time < deadline)
+                            {
+                                if let Ok(mut g) = self.image_hash.lock() {
+                                    *g = Some(hash);
+                                }
+                                if let Ok(mut g) = self.text_hash.lock() {
+                                    *g = companion_text_hash;
+                                }
+                                return None;
                             }
-                            if let Ok(mut g) = self.text_hash.lock() {
-                                *g = companion_text_hash;
-                            }
-                            return None;
-                        } else {
                             if suppression_until.is_some() {
                                 if let Ok(mut g) = self.image_suppression_until.lock() {
                                     *g = None;
@@ -357,11 +410,8 @@ impl ClipboardMonitor {
                                 }
                                 return Some(ClipboardEvent {
                                     text: None,
-                                    image: Some(ClipboardImage {
-                                        width: image.width,
-                                        height: image.height,
-                                        rgba: image.bytes.into_owned(),
-                                    }),
+                                    image: None,
+                                    png_bytes: Some(png_bytes),
                                     files: Vec::new(),
                                     mime_type: "image/png".into(),
                                     timestamp_ms: chrono::Utc::now().timestamp_millis(),
@@ -375,55 +425,139 @@ impl ClipboardMonitor {
                             if text_unchanged {
                                 return None;
                             }
+                            true
+                        }
+                        macos::FastPngProbe::Rejected => {
+                            if let Ok(mut g) = self.image_hash.lock() {
+                                *g = None;
+                            }
+                            true
+                        }
+                        macos::FastPngProbe::NoNativePng => false,
+                    }
+                };
+                #[cfg(not(target_os = "macos"))]
+                let skip_fallback_get_image = false;
+
+                if !skip_fallback_get_image {
+                if let Ok(image) = backend.get_image() {
+                    let expected_len = image
+                        .width
+                        .checked_mul(image.height)
+                        .and_then(|p| p.checked_mul(4));
+                    if let Some(expected_len) = expected_len {
+                        if image.width > 0
+                            && image.height > 0
+                            && expected_len > 0
+                            && expected_len <= 64 * 1024 * 1024
+                            && image.bytes.len() == expected_len
+                        {
+                            let hash = truncated_sha256(&image.bytes);
+                            let companion_text_hash = if hint.has_text {
+                                backend
+                                    .get_text()
+                                    .ok()
+                                    .filter(|t| !t.is_empty())
+                                    .map(|t| truncated_sha256(t.as_bytes()))
+                            } else {
+                                None
+                            };
+                            if suppression_until.is_some_and(|deadline| image_probe_time < deadline)
+                            {
+                                if let Ok(mut g) = self.image_hash.lock() {
+                                    *g = Some(hash);
+                                }
+                                if let Ok(mut g) = self.text_hash.lock() {
+                                    *g = companion_text_hash;
+                                }
+                                return None;
+                            } else {
+                                if suppression_until.is_some() {
+                                    if let Ok(mut g) = self.image_suppression_until.lock() {
+                                        *g = None;
+                                    }
+                                }
+                                let mut last = self.image_hash.lock().ok()?;
+                                if *last != Some(hash) {
+                                    *last = Some(hash);
+                                    if let Ok(mut g) = self.text_hash.lock() {
+                                        *g = companion_text_hash;
+                                    }
+                                    return Some(ClipboardEvent {
+                                        text: None,
+                                        image: Some(ClipboardImage {
+                                            width: image.width,
+                                            height: image.height,
+                                            rgba: image.bytes.into_owned(),
+                                        }),
+                                        png_bytes: None,
+                                        files: Vec::new(),
+                                        mime_type: "image/png".into(),
+                                        timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                                    });
+                                }
+                                let text_unchanged = self
+                                    .text_hash
+                                    .lock()
+                                    .map(|g| {
+                                        *g == companion_text_hash || companion_text_hash.is_none()
+                                    })
+                                    .unwrap_or(true);
+                                if text_unchanged {
+                                    return None;
+                                }
+                            }
                         }
                     }
+                } else if let Ok(mut g) = self.image_hash.lock() {
+                    *g = None;
+                }
                 }
             } else if let Ok(mut g) = self.image_hash.lock() {
                 *g = None;
             }
-        } else if let Ok(mut g) = self.image_hash.lock() {
-            *g = None;
-        }
 
-        // 3. 文本（仅当元数据提示包含文本/URI 时读取）
-        if hint.has_text {
-            if let Ok(text) = backend.get_text() {
-                if text.is_empty() {
-                    return None;
-                }
-                let hash = truncated_sha256(text.as_bytes());
-
-                {
-                    let suppressed = *self.suppressed_hash.lock().unwrap();
-                    let until = *self.suppression_until.lock().unwrap();
-                    if let (Some(suppressed_hash), Some(deadline)) = (suppressed, until) {
-                        if suppressed_hash == hash && Instant::now() < deadline {
-                            return None;
-                        }
-                    }
-                }
-
-                {
-                    let mut last = self.text_hash.lock().unwrap();
-                    if *last == Some(hash) {
+            // 3. 文本（仅当元数据提示包含文本/URI 时读取）
+            if hint.has_text {
+                if let Ok(text) = backend.get_text() {
+                    if text.is_empty() {
                         return None;
                     }
-                    *last = Some(hash);
-                    *self.image_hash.lock().unwrap() = None;
-                    *self.files_hash.lock().unwrap() = None;
+                    let hash = truncated_sha256(text.as_bytes());
+
+                    {
+                        let suppressed = *self.suppressed_hash.lock().unwrap();
+                        let until = *self.suppression_until.lock().unwrap();
+                        if let (Some(suppressed_hash), Some(deadline)) = (suppressed, until) {
+                            if suppressed_hash == hash && Instant::now() < deadline {
+                                return None;
+                            }
+                        }
+                    }
+
+                    {
+                        let mut last = self.text_hash.lock().unwrap();
+                        if *last == Some(hash) {
+                            return None;
+                        }
+                        *last = Some(hash);
+                        *self.image_hash.lock().unwrap() = None;
+                        *self.files_hash.lock().unwrap() = None;
+                    }
+
+                    return Some(ClipboardEvent {
+                        text: Some(text),
+                        image: None,
+                        png_bytes: None,
+                        files: Vec::new(),
+                        mime_type: "text/plain".into(),
+                        timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                    });
                 }
-
-                return Some(ClipboardEvent {
-                    text: Some(text),
-                    image: None,
-                    files: Vec::new(),
-                    mime_type: "text/plain".into(),
-                    timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                });
             }
-        }
 
-        None
+            None
+        })
     }
 
     /// 将远端接收到的文本写入系统剪贴板，并注册抑制窗口防止自写回环。
@@ -441,18 +575,25 @@ impl ClipboardMonitor {
         *self.suppression_until.lock().unwrap() = Some(deadline);
         *self.text_hash.lock().unwrap() = Some(hash);
 
-        let mut backend = self
-            .backend
-            .lock()
-            .map_err(|_| anyhow::anyhow!("clipboard backend lock is poisoned"))?;
-        if backend.is_none() {
-            *backend = Some(arboard::Clipboard::new()?);
-        }
-        backend
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("clipboard backend is unavailable"))?
-            .set_text(text)?;
+        with_clipboard_pool(|| -> anyhow::Result<()> {
+            let mut backend = self
+                .backend
+                .lock()
+                .map_err(|_| anyhow::anyhow!("clipboard backend lock is poisoned"))?;
+            if backend.is_none() {
+                *backend = Some(arboard::Clipboard::new()?);
+            }
+            backend
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("clipboard backend is unavailable"))?
+                .set_text(text)?;
+            Ok(())
+        })?;
         *self.files_hash.lock().unwrap() = None;
+        #[cfg(target_os = "macos")]
+        {
+            *self.suppressed_image_change_count.lock().unwrap() = None;
+        }
 
         Ok(())
     }
@@ -481,17 +622,25 @@ impl ClipboardMonitor {
             height,
             bytes: Cow::Borrowed(rgba),
         };
-        let mut backend = self
-            .backend
-            .lock()
-            .map_err(|_| anyhow::anyhow!("clipboard backend lock is poisoned"))?;
-        if backend.is_none() {
-            *backend = Some(arboard::Clipboard::new()?);
+        with_clipboard_pool(|| -> anyhow::Result<()> {
+            let mut backend = self
+                .backend
+                .lock()
+                .map_err(|_| anyhow::anyhow!("clipboard backend lock is poisoned"))?;
+            if backend.is_none() {
+                *backend = Some(arboard::Clipboard::new()?);
+            }
+            backend
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("clipboard backend is unavailable"))?
+                .set_image(img)?;
+            Ok(())
+        })?;
+        #[cfg(target_os = "macos")]
+        {
+            *self.suppressed_image_change_count.lock().unwrap() =
+                Some(macos::current_pasteboard_change_count());
         }
-        backend
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("clipboard backend is unavailable"))?
-            .set_image(img)?;
         *self.files_hash.lock().unwrap() = None;
         Ok(())
     }
@@ -499,16 +648,23 @@ impl ClipboardMonitor {
     /// 写入系统文件剪贴板并记录同一文件列表的指纹，不暂停后续监听。
     pub fn write_files_and_suppress(&self, files: &[PathBuf]) -> anyhow::Result<()> {
         anyhow::ensure!(!files.is_empty() && files.iter().all(|p| p.is_file()), "剪贴板文件不存在");
-        let mut backend = self.backend.lock()
-            .map_err(|_| anyhow::anyhow!("clipboard backend lock is poisoned"))?;
-        if backend.is_none() {
-            *backend = Some(arboard::Clipboard::new()?);
-        }
-        backend.as_mut().unwrap().set().file_list(files)?;
+        with_clipboard_pool(|| -> anyhow::Result<()> {
+            let mut backend = self.backend.lock()
+                .map_err(|_| anyhow::anyhow!("clipboard backend lock is poisoned"))?;
+            if backend.is_none() {
+                *backend = Some(arboard::Clipboard::new()?);
+            }
+            backend.as_mut().unwrap().set().file_list(files)?;
+            Ok(())
+        })?;
         *self.files_hash.lock().unwrap() = Some(file_list_hash(files));
         *self.text_hash.lock().unwrap() = None;
         *self.image_hash.lock().unwrap() = None;
         *self.image_suppression_until.lock().unwrap() = None;
+        #[cfg(target_os = "macos")]
+        {
+            *self.suppressed_image_change_count.lock().unwrap() = None;
+        }
         *self.suppressed_hash.lock().unwrap() = None;
         *self.suppression_until.lock().unwrap() = None;
         Ok(())

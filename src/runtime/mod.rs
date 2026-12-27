@@ -112,6 +112,8 @@ pub(crate) struct Runtime {
     device_images: Arc<crate::host::device_image_cache::DeviceImageCache>,
     updater: Arc<updater::RuntimeUpdater>,
     wifi_self_test: Arc<wifi_self_test::WifiSelfTestManager>,
+    idle_memory: Arc<crate::host::memory::IdleMemoryCoordinator>,
+    _idle_trim_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     closed: AtomicBool,
     pub(crate) changes: Arc<Changes>,
 }
@@ -164,6 +166,7 @@ impl Runtime {
 
     fn open_internal(data_dir: &Path, test_isolation: bool) -> anyhow::Result<Arc<Self>> {
         let config = AppConfig::load_or_default(data_dir.to_path_buf());
+        let _ = crate::services::clipboard::history::clear_outbound_staging_dir(&config.data_dir);
         let db = Arc::new(Database::open(&config.db_path())?);
         if !config.persist_clipboard_history {
             db.clear_all_history()?;
@@ -372,6 +375,17 @@ impl Runtime {
             }
             recent_changes.notify(Domain::Mirror);
         });
+        #[cfg(test)]
+        let idle_memory = if test_isolation {
+            crate::host::memory::IdleMemoryCoordinator::new_isolated()
+        } else {
+            Arc::clone(crate::host::memory::IdleMemoryCoordinator::global())
+        };
+        #[cfg(not(test))]
+        let idle_memory = {
+            let _ = test_isolation;
+            Arc::clone(crate::host::memory::IdleMemoryCoordinator::global())
+        };
         let runtime = Arc::new(Self {
             service_bus,
             p2p_client: Mutex::new(None),
@@ -383,6 +397,8 @@ impl Runtime {
             device_images: crate::host::device_image_cache::DeviceImageCache::new(&config.data_dir),
             updater: Arc::new(updater::RuntimeUpdater::new(&config.data_dir)),
             wifi_self_test: Arc::new(wifi_self_test::WifiSelfTestManager::default()),
+            idle_memory: Arc::clone(&idle_memory),
+            _idle_trim_hook: Mutex::new(None),
             config: RuntimeStaticConfig::from(&config),
             settings: settings.clone(),
             sdk_host,
@@ -441,6 +457,16 @@ impl Runtime {
             runtime.replace_plugin_identity();
         }
         runtime.register_native_clipboard()?;
+        let weak_runtime = Arc::downgrade(&runtime);
+        let trim_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(owner) = weak_runtime.upgrade() {
+                if !owner.is_closed() {
+                    owner.trim_idle_memory();
+                }
+            }
+        });
+        idle_memory.register_trim_hook(Arc::downgrade(&trim_hook));
+        *runtime._idle_trim_hook.lock().unwrap() = Some(trim_hook);
         runtime.plugin_host.notify_trans.set_notification_sink(Arc::new(plugins::DesktopNotificationSink(Arc::downgrade(&runtime))));
         Ok(runtime)
     }
@@ -680,9 +706,23 @@ impl Runtime {
         self.set_device_mode(if enabled { DeviceMode::XiaomiPad } else { DeviceMode::XiaomiPc })
     }
 
+    /// 订阅当前活跃交互客户端（主窗口与确认弹窗）数量变化。
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub(crate) fn subscribe_interactive_clients(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.idle_memory.subscribe_interactive_clients()
+    }
+
+    /// 登记一个活跃交互客户端连接，返回 RAII 守卫在连接断开时自动递减计数并协调空闲回收。
+    pub(crate) fn enter_interactive_client(
+        &self,
+    ) -> crate::host::memory::InteractiveClientGuard {
+        self.idle_memory.enter_interactive_client()
+    }
+
     /// 在无交互界面连接时主动收紧后台运行时的非必要缓存占用。
     pub(crate) fn trim_idle_memory(&self) {
         self.history.trim_idle_memory();
+        self.clipboard.outbound.trim_idle_memory();
     }
 
     pub(crate) fn shutdown_daemon_runtime(self: &Arc<Self>) {

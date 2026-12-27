@@ -9047,6 +9047,7 @@ dependencies = [
  "sha1",
  "sha2",
  "socket2",
+ "tauri-winrt-notification",
  "tempfile",
  "tokio",
  "tracing",

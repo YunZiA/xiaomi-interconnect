@@ -193,7 +193,19 @@ check_absent \
 check_absent \
     "libav 解码和 X11 投屏窗口使用可空类型的动态符号查询" \
     'libc::dlsym\(' \
-    src/services/mirror/media/decoder/libav.rs src/services/mirror/wgpu_window/linux.rs
+    src/services/mirror/media/decoder/libav.rs src/services/mirror/audio_sink/avcodec.rs src/services/mirror/wgpu_window/linux.rs
+
+check_absent \
+    "libav 动态解码禁止硬编码跨 FFmpeg 主版本漂移的 HEVC AVCodecID" \
+    'VideoCodec::Hevc\s*=>\s*17[23]\b|AV_CODEC_ID_HEVC' \
+    src/services/mirror/media/decoder/libav.rs
+
+if ! rg -q 'avcodec_find_decoder_by_name' src/services/mirror/media/decoder/libav.rs; then
+    echo "[门禁失败] libav.rs 必须通过 avcodec_find_decoder_by_name 查找 HEVC 解码器以兼容 FFmpeg 4–9"
+    echo "src/services/mirror/media/decoder/libav.rs"
+    echo
+    FAILED=1
+fi
 
 check_absent \
     "Linux uptime 只由 SDK 公共时间模块读取" \
@@ -583,6 +595,48 @@ check_absent \
     "SDK Core 禁止直接落盘无线网卡兼容性缓存，须经 HostAdapter 回调持久化" \
     'wifi_compatibility\.json' \
     "$CORE_SRC" --glob '*.rs'
+
+# 内存与唤醒防回退门禁：
+# 1. macOS BLE 驱动结构体必须经由自带 autoreleasepool 析构保护的 SendObj 持有 ObjC 对象；
+# 2. src/runtime/ 禁止在无交互门控的 loop + sleep/interval 中周期调用 probe_ble_adapter / probe_adapter_info。
+check_absent \
+    "macOS BLE 驱动（除 objc_util.rs 外）禁止结构体字段直接持有裸 Retained<，须统一使用 SendObj" \
+    -U 'struct\s+[A-Za-z0-9_]+[^{;]*\{[^}]*\bRetained\s*<|struct\s+[A-Za-z0-9_]+[^;{]*\([^)]*\bRetained\s*<' \
+    "$MACOS_DRIVER_SRC/ble/" --glob '*.rs' --glob '!objc_util.rs'
+
+check_absent \
+    "src/runtime/ 除 driver_factory.rs 外禁止直接调用底层 probe_adapter_info" \
+    '\bprobe_adapter_info\b' \
+    src/runtime/ --glob '*.rs' --glob '!driver_factory.rs'
+
+check_absent \
+    "src/runtime/ 除 driver_factory.rs 与 ble_inbound/mod.rs 外禁止调用 probe_ble_adapter" \
+    '\bprobe_ble_adapter\b' \
+    src/runtime/ --glob '*.rs' --glob '!driver_factory.rs' --glob '!**/ble_inbound/mod.rs'
+
+if ! python3 - <<'PY'
+import pathlib, re, sys
+
+path = pathlib.Path("src/runtime/sync/ble_inbound/mod.rs")
+text = path.read_text(encoding="utf-8")
+m = re.search(r"fn\s+spawn_adapter_info_refresher\b.*?(?=\n    pub\(crate\)\s+fn\s+start_ble_discovery\b)", text, re.S)
+if not m:
+    print("[门禁失败] 未找到 spawn_adapter_info_refresher 定义", file=sys.stderr)
+    sys.exit(1)
+body = m.group(0)
+if "subscribe_ble_adapter_info" not in body:
+    print("[门禁失败] macOS 适配器刷新器必须使用 subscribe_ble_adapter_info 事件流，禁止轮询重建", file=sys.stderr)
+    sys.exit(1)
+if "probe_ble_adapter" in body:
+    has_loop_sleep = ("loop" in body) and ("sleep(" in body or "interval(" in body)
+    has_interactive_gate = "subscribe_interactive_clients" in body and "wait_for(" in body
+    if has_loop_sleep and not has_interactive_gate:
+        print("[门禁失败] src/runtime/ 禁止在无交互门控的 loop + sleep/interval 中周期调用 probe_ble_adapter", file=sys.stderr)
+        sys.exit(1)
+PY
+then
+    FAILED=1
+fi
 
 if [[ "$FAILED" -ne 0 ]]; then
     echo "架构防回退门禁检查未通过。" >&2

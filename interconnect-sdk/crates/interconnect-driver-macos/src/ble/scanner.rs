@@ -185,7 +185,15 @@ define_class!(
                 return;
             }
             let state: isize = unsafe { msg_send![central, state] };
-            self.ivars().state_tx.send_replace(state);
+            self.ivars().state_tx.send_if_modified(|current| {
+                if *current != state {
+                    *current = state;
+                    true
+                } else {
+                    false
+                }
+            });
+            super::notify_shared_adapter_state_if_initialized(state);
         }
 
         #[unsafe(method(centralManager:didDiscoverPeripheral:advertisementData:RSSI:))]
@@ -435,6 +443,17 @@ impl CentralContext {
         }))
     }
 
+    /// O(1) 读取最近一次回调上报的 `CBManagerState`，不触发 XPC 或队列切换。
+    pub(crate) fn current_state(&self) -> isize {
+        *self.shared.state_tx.borrow()
+    }
+
+    /// 订阅 `CBManagerState` 变更通知通道。
+    #[allow(dead_code)]
+    pub(crate) fn subscribe_state(&self) -> watch::Receiver<isize> {
+        self.shared.state_tx.subscribe()
+    }
+
     /// 等待 `CBManagerState` 离开 `Unknown`/`Resetting` 瞬态，超时后返回当前状态。
     pub(crate) async fn wait_for_settled_state(&self, timeout: Duration) -> isize {
         let mut rx = self.shared.state_tx.subscribe();
@@ -582,6 +601,19 @@ impl CentralContext {
                 guard.links.remove(&uuid_bytes);
             }
         }
+    }
+}
+
+impl Drop for CentralContext {
+    fn drop(&mut self) {
+        // 析构前在中心角色专属串行队列内先摘除委托，消除销毁窗口期的回调竞态。
+        let manager = self.manager.clone();
+        self.queue.exec_sync(move || {
+            autoreleasepool(|_| {
+                let nil: *const AnyObject = ptr::null();
+                let _: () = unsafe { msg_send![manager.as_ref(), setDelegate: nil] };
+            });
+        });
     }
 }
 

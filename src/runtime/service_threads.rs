@@ -193,6 +193,7 @@ impl Runtime {
         self.clipboard.recent_xiaomi_events.lock().unwrap().clear();
         self.clipboard.outbound.clear();
         self.plugin_host.clipboard_stream.clear_generation();
+        let _ = crate::services::clipboard::history::clear_outbound_staging_dir(&self.config.data_dir);
         self.transport.discovery.lock().unwrap().take();
         *self.transport.ble_native_fetch_tx.lock().unwrap() = None;
         *self.transport.ble_refresh_tx.lock().unwrap() = None;

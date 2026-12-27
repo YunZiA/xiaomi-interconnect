@@ -126,6 +126,7 @@ winresource = "0.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 interconnect-driver-windows = { path = "interconnect-sdk/crates/interconnect-driver-windows", version = "=0.1.0" }
+tauri-winrt-notification = "0.8.1" # 手机通知使用 appLogoOverride 小图标（notify-rust 未暴露该接口）
 # 应用的 Win32 单实例、宿主与窗口 API；BLE 和 P2P 由 SDK 驱动 crate 负责。
 windows = { version = "0.62", features = [
     "Win32_Foundation",

@@ -132,26 +132,91 @@ impl Runtime {
             .collect()
     }
 
-    /// 诊断页的适配器 / 无线电状态会随用户开关蓝牙、插拔适配器变化，
-    /// 而 `start_ble_discovery` 只在启动时写一次，页面会永久停在旧值。
-    /// 这里复用进程级共享异步运行时按固定间隔重读，只在结果变化时写槽位。
+    /// 跟踪本机蓝牙适配器开关与就绪状态变化，只在状态真发生变更时写槽位并通知界面刷新。
+    ///
+    /// - macOS：通过进程级只读 `AdapterStateObserver` 纯异步事件流驱动，不开关蓝牙时零唤醒、零 XPC；
+    /// - Linux / Windows：启动时做一次初始探测，静默后台零定时轮询，仅在存在活跃交互客户端连接时按需刷新。
     pub(crate) fn spawn_adapter_info_refresher(self: &Arc<Self>) {
-        const INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
         let runtime = Arc::downgrade(self);
         crate::host::async_rt::spawn(async move {
-            loop {
-                let generation = match runtime.upgrade() {
-                    Some(owner) if !owner.is_closed() => owner.transport.ble_roles.generation(),
-                    _ => return,
+            #[cfg(target_os = "macos")]
+            {
+                let Ok((initial, mut state_rx)) =
+                    crate::runtime::driver_factory::subscribe_ble_adapter_info().await
+                else {
+                    return;
                 };
-                let probed = crate::runtime::driver_factory::probe_ble_adapter()
-                    .await
-                    .ok();
                 match runtime.upgrade() {
-                    Some(owner) if !owner.is_closed() => owner.transport.ble_roles.update_info(generation, probed),
+                    Some(owner) if !owner.is_closed() => {
+                        let generation = owner.transport.ble_roles.generation();
+                        if owner.transport.ble_roles.update_info(generation, Some(initial)) {
+                            owner.changes.notify(crate::application_events::Domain::Device);
+                        }
+                    }
+                    _ => return,
+                }
+                while state_rx.changed().await.is_ok() {
+                    let info = state_rx.borrow_and_update().clone();
+                    match runtime.upgrade() {
+                        Some(owner) if !owner.is_closed() => {
+                            let generation = owner.transport.ble_roles.generation();
+                            if owner.transport.ble_roles.update_info(generation, Some(info)) {
+                                owner.changes.notify(crate::application_events::Domain::Device);
+                            }
+                        }
+                        _ => return,
+                    }
+                }
+            }
+
+            #[cfg(not(target_os = "macos"))]
+            {
+                const INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+                let mut interactive_rx = match runtime.upgrade() {
+                    Some(owner) if !owner.is_closed() => {
+                        let generation = owner.transport.ble_roles.generation();
+                        let probed = crate::runtime::driver_factory::probe_ble_adapter()
+                            .await
+                            .ok();
+                        if owner.transport.ble_roles.update_info(generation, probed) {
+                            owner.changes.notify(crate::application_events::Domain::Device);
+                        }
+                        owner.subscribe_interactive_clients()
+                    }
                     _ => return,
                 };
-                tokio::time::sleep(INTERVAL).await;
+
+                loop {
+                    if *interactive_rx.borrow_and_update() == 0 {
+                        if interactive_rx.wait_for(|&count| count > 0).await.is_err() {
+                            return;
+                        }
+                    }
+                    let generation = match runtime.upgrade() {
+                        Some(owner) if !owner.is_closed() => owner.transport.ble_roles.generation(),
+                        _ => return,
+                    };
+                    let probed = crate::runtime::driver_factory::probe_ble_adapter()
+                        .await
+                        .ok();
+                    match runtime.upgrade() {
+                        Some(owner) if !owner.is_closed() => {
+                            if owner.transport.ble_roles.update_info(generation, probed) {
+                                owner.changes.notify(crate::application_events::Domain::Device);
+                            }
+                        }
+                        _ => return,
+                    }
+                    tokio::select! {
+                        biased;
+                        res = interactive_rx.wait_for(|&count| count == 0) => {
+                            if res.is_err() {
+                                return;
+                            }
+                        }
+                        _ = tokio::time::sleep(INTERVAL) => {}
+                    }
+                }
             }
         });
     }

@@ -6,7 +6,7 @@ use notify_rust::Notification;
 
 use super::{
     desktop_notification, desktop_notifications_allowed, session_has_desktop,
-    show_desktop_notification, summarize_text,
+    show_phone_desktop_notification, summarize_text,
 };
 
 /// 已知应用使用常用名称；未知应用保留完整包名，避免末段重名造成误认。
@@ -42,7 +42,7 @@ pub fn phone_notification_received(
     if !session_has_desktop() || !desktop_notifications_allowed() {
         return;
     }
-    show_desktop_notification(&notification(
+    show_phone_desktop_notification(&notification(
         package_name,
         title,
         content,
@@ -84,9 +84,12 @@ fn notification(
     if let Some(path) = app_icon.filter(|path| path.is_file()) {
         let rounded = crate::host::app_icon_cache::rounded_notification_icon(path).ok();
         let path = rounded.as_deref().unwrap_or(path).to_string_lossy();
+        notification.icon(&path);
         // GNOME 46 从 desktop-entry 识别发送者后，内容图标只读 image-path/image-data。
         // 同时设置标准 app_icon 与 image-path，兼容其他 freedesktop 通知实现。
-        notification.icon(&path).image_path(&path);
+        // Windows 不使用 image_path，避免 notify-rust 将其渲染为正文下方的大图。
+        #[cfg(not(target_os = "windows"))]
+        notification.image_path(&path);
     }
     notification
 }

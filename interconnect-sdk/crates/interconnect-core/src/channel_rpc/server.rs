@@ -599,8 +599,9 @@ pub fn serve_rpc_socket_while(
                     max_fragment_plaintext_len,
                 )?,
                 ChannelResponse::File(file) => {
+                    let byte_len = file.byte_len();
                     let metadata = wrap_packet_file_metadata(
-                        file.data.len(),
+                        byte_len,
                         &file.mime_type,
                         &file.file_name,
                     )?;
@@ -617,11 +618,12 @@ pub fn serve_rpc_socket_while(
                         BUSINESS_PACKET_TIMEOUT,
                         &mut alive,
                     )?;
+                    let mut reader = file.open_reader().context("打开剪贴板出站文件流")?;
                     EncryptedChannelStream::new(&mut connection.session, connection.transport_key)
                         .with_max_fragment_plaintext_len(max_fragment_plaintext_len)
                         .send_from_reader(
-                            &mut std::io::Cursor::new(file.data.as_ref()),
-                            file.data.len(),
+                            &mut reader,
+                            byte_len,
                             &control,
                             CHANNEL_FILE_BLOCK_TIMEOUT,
                             |_, _| alive(),
@@ -647,9 +649,10 @@ pub fn send_file_after_control(
     file: &ChannelStreamPayload,
     control: &[u8],
 ) -> anyhow::Result<()> {
+    let mut reader = file.open_reader().context("打开出站数据流")?;
     EncryptedChannelStream::new(session, *transport_key).send_from_reader(
-        &mut std::io::Cursor::new(file.data.as_ref()),
-        file.data.len(),
+        &mut reader,
+        file.byte_len(),
         control,
         CHANNEL_FILE_BLOCK_TIMEOUT,
         |_, _| true,

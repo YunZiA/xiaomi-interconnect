@@ -54,6 +54,7 @@ impl AppIconCache {
 
     /// 将手机直接回传的应用图标字节（例如最近任务响应）解码并原子落盘到本地图标缓存。
     pub fn store_bytes(self: &Arc<Self>, package: &str, bytes: &[u8]) -> Option<PathBuf> {
+        let _heavy = crate::host::memory::begin_heavy_work("app_icon_store_bytes");
         if bytes.is_empty() || bytes.len() > MAX_DOWNLOAD {
             return None;
         }
@@ -107,6 +108,7 @@ impl AppIconCache {
         let package = package.to_owned();
         let worker_package = package.clone();
         if std::thread::Builder::new().name("notification-app-icon".into()).spawn(move || {
+            let _heavy = crate::host::memory::begin_heavy_work("app_icon_cache_fetch");
             let result = download_icon(&worker_package).and_then(|bytes| write_icon(&path, &bytes));
             if result.is_err() {
                 tracing::debug!(package = %worker_package, "Source application icon unavailable; retaining fallback");

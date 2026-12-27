@@ -11,14 +11,6 @@ on:
       - 'Cargo.lock'
       - '.github/workflows/sdk-core-ci.yml'
   pull_request:
-    paths:
-      - 'interconnect-sdk/**'
-      - '.cargo/config.toml'
-      - 'scripts/verify.sh'
-      - 'scripts/check_arch.sh'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/sdk-core-ci.yml'
   workflow_dispatch:
 
 permissions:
@@ -29,7 +21,37 @@ env:
   PYTHONIOENCODING: 'utf-8'
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      run_sdk: ${{ steps.detect.outputs.run_sdk }}
+    steps:
+      - name: Checkout merge commit
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - name: 检测是否涉及互联 SDK 或公共依赖门禁路径
+        id: detect
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" != "pull_request" ]]; then
+            echo "run_sdk=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if ! git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            echo "run_sdk=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if git diff --name-only HEAD^1 HEAD | grep -Eq '^(interconnect-sdk/|\.cargo/config\.toml$|scripts/(verify|check_arch)\.sh$|Cargo\.(toml|lock)$|\.github/workflows/sdk-core-ci\.yml$)'; then
+            echo "run_sdk=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "run_sdk=false" >> "${GITHUB_OUTPUT}"
+          fi
+
   sdk:
+    needs: changes
+    if: needs.changes.outputs.run_sdk == 'true'
     # PR 只在 GitHub 托管运行器执行，不访问应用的本机自托管运行器。
     strategy:
       fail-fast: false
@@ -57,3 +79,31 @@ jobs:
       - name: 独立构建测试
         shell: bash
         run: bash interconnect-sdk/scripts/verify.sh
+
+  sdk-gate:
+    needs: [changes, sdk]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: 汇总互联 SDK 门禁结果
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUN_SDK: ${{ needs.changes.outputs.run_sdk }}
+          SDK_RESULT: ${{ needs.sdk.result }}
+        run: |
+          set -euo pipefail
+          echo "changes=${CHANGES_RESULT}, run_sdk=${RUN_SDK}, sdk=${SDK_RESULT}"
+          if [[ "${CHANGES_RESULT}" != "success" ]]; then
+            echo "::error::变更路径检测任务未成功完成 (${CHANGES_RESULT})"
+            exit 1
+          fi
+          if [[ "${RUN_SDK}" == "false" && "${SDK_RESULT}" == "skipped" ]]; then
+            echo "本次 PR 未涉及互联 SDK 或公共依赖路径，跳过三端 SDK 构建。"
+            exit 0
+          fi
+          if [[ "${SDK_RESULT}" == "success" ]]; then
+            echo "三端互联 SDK 构建与测试全部通过。"
+            exit 0
+          fi
+          echo "::error::互联 SDK 三端构建门禁未通过 (${SDK_RESULT})"
+          exit 1
