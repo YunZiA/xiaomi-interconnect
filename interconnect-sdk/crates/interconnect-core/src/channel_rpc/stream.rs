@@ -108,6 +108,19 @@ impl<'a> EncryptedChannelStream<'a> {
         self
     }
 
+    /// 返回当前流已绑定的跨业务传输速率协调器句柄。
+    pub fn rate_coordinator(&self) -> Option<&Arc<TransferRateCoordinator>> {
+        self.rate_coordinator.as_ref()
+    }
+
+    /// 在已借用的通道流上动态绑定或替换跨业务传输速率协调器。
+    pub fn set_rate_coordinator(
+        &mut self,
+        coordinator: Option<Arc<TransferRateCoordinator>>,
+    ) {
+        self.rate_coordinator = coordinator;
+    }
+
     /// 按通道协商结果设置加密分片的最大明文长度（钳位到 `1..=CHANNEL_FRAGMENT_PLAINTEXT_LEN`）。
     pub fn with_max_fragment_plaintext_len(mut self, max_plaintext_len: usize) -> Self {
         self.max_fragment_plaintext_len = max_plaintext_len.clamp(1, CHANNEL_FRAGMENT_PLAINTEXT_LEN);

@@ -78,6 +78,11 @@ impl StreamChannelHandler for MiShareStreamHandler {
         ctx: StreamContext,
         stream: EncryptedChannelStream<'_>,
     ) -> anyhow::Result<()> {
+        let stream = if stream.rate_coordinator().is_none() {
+            stream.with_rate_coordinator(self.0.rate_coordinator())
+        } else {
+            stream
+        };
         if ctx.direction == interconnect_core::sdk::ChannelDirection::Outbound {
             return self.0.serve_native_mishare(ctx, stream);
         }

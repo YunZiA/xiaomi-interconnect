@@ -629,6 +629,7 @@ impl Runtime {
                 self.set_last_error(format!("启动跨设备流转服务失败：{error}"));
             }
         } else {
+            self.p2p_policy.revoke_active_p2p_sessions();
             self.stop_all_mirror_sessions();
             let _ = self.plugin_host.ringfind.impl_handle().stop_ring();
             self.stop_unified_service();

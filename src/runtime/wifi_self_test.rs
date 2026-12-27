@@ -21,7 +21,7 @@ use interconnect_core::driver_api::{
 use interconnect_core::sdk::{
     host_adapter::HostAdapter,
     protocol::p2p::{builtin_compatibility_rules, evaluate_compatibility_rules, ProtectionVerdict},
-    MediumKind, P2pPolicy,
+    P2pPolicy,
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
@@ -431,13 +431,13 @@ pub(crate) fn run_stage2_controlled_probe(
                 8,
                 "已认证在线手机直连握手探测（可选）",
                 SelfTestStepStatus::Skipped,
-                "未检测到参与直连闭环的已认证手机，跳过对端直连握手",
+                "本机自检不主动发起手机业务弹窗；首次与已认证手机完成并发互传或投屏后将自动晋升 Verified",
             ));
             steps.push(step(
                 9,
                 "小样本往返与投屏稳定性探测（可选）",
                 SelfTestStepStatus::Skipped,
-                "无对端直连会话，跳过往返与稳定性探测",
+                "本机自检不打扰手机业务，跳过对端往返与投屏探测",
             ));
             false
         }
@@ -500,13 +500,26 @@ pub(crate) fn run_stage2_controlled_probe(
         }
     } else {
         policy.record_local_go_self_test_verified();
-        WifiSelfTestReport {
-            phase: WifiSelfTestPhase::Completed,
-            stage: 2,
-            steps,
-            verification_grade: "local_go_verified".into(),
-            primary_interruptions: 0,
-            summary: "本机并发建组与主网保持就绪（LocalGoVerified）；需与已认证手机完成一次真实直连后晋升 Verified".into(),
+        let already_verified =
+            policy.effective_concurrency_capabilities().sta_go == CapabilityState::Verified;
+        if already_verified {
+            WifiSelfTestReport {
+                phase: WifiSelfTestPhase::Completed,
+                stage: 2,
+                steps,
+                verification_grade: "verified".into(),
+                primary_interruptions: 0,
+                summary: "本机并发建组与主网保持正常，保留此前已认证手机闭环的 Verified 等级".into(),
+            }
+        } else {
+            WifiSelfTestReport {
+                phase: WifiSelfTestPhase::Completed,
+                stage: 2,
+                steps,
+                verification_grade: "local_go_verified".into(),
+                primary_interruptions: 0,
+                summary: "本机并发建组与主网保持就绪（LocalGoVerified）；需与已认证手机完成一次真实直连后晋升 Verified".into(),
+            }
         }
     }
 }
@@ -575,20 +588,13 @@ impl Runtime {
         let report = if !include_stage2 {
             self.run_stage1_static_checks(&firewall, &stop)
         } else {
-            // 仅在存在已认证在线手机且驱动实测未中断时才可进入可选对端验证；
-            // 当前离线/本机自检默认无真实手机入组闭环，传入 `None` 严格封顶 `local_go_verified`。
-            let has_online_peer = self
-                .engine
-                .snapshot()
-                .message_center_peers
-                .iter()
-                .any(|entry| entry.medium == MediumKind::Wlan);
-            let peer_probe = if has_online_peer { Some(false) } else { None };
+            // 本机自检不主动向在线手机发送业务请求以免触发手机弹窗，固定传 None；
+            // 若该网卡此前已通过真实并发会话晋升 Verified 则保留该等级，否则严格封顶 local_go_verified。
             run_stage2_controlled_probe(
                 self.p2p_policy.driver(),
                 &self.p2p_policy,
                 &firewall,
-                peer_probe,
+                None,
                 &stop,
             )
         };
@@ -981,6 +987,29 @@ mod tests {
         assert_eq!(
             policy.effective_concurrency_capabilities().sta_go,
             CapabilityState::Unstable
+        );
+    }
+
+    #[test]
+    fn stage2_preserves_existing_verified_grade_and_skips_phone_probe_without_warning() {
+        let guard_dropped = Arc::new(AtomicBool::new(false));
+        let driver = Arc::new(MockStage2Driver {
+            host_ok: true,
+            drop_primary_after_host: false,
+            hosted_once: AtomicBool::new(false),
+            guard_dropped: Arc::clone(&guard_dropped),
+        });
+        let policy = P2pPolicy::new(driver.clone(), interconnect_core::sdk::P2pPreference::Auto);
+        policy.record_concurrent_session_verified(P2pAction::HostAutonomousGo);
+        let fw = FirewallProfileSnapshot::default();
+        let report =
+            run_stage2_controlled_probe(driver.as_ref(), &policy, &fw, None, &StopToken::default());
+        assert_eq!(report.phase, WifiSelfTestPhase::Completed);
+        assert_eq!(report.verification_grade, "verified");
+        assert_eq!(report.steps[7].status, SelfTestStepStatus::Skipped);
+        assert_eq!(
+            policy.effective_concurrency_capabilities().sta_go,
+            CapabilityState::Verified
         );
     }
 

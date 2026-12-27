@@ -36,7 +36,8 @@ pub(crate) fn serve_mishare_socket(
     } = socket.connection;
     let stream = EncryptedChannelStream::new(&mut session, transport_key)
         .with_max_fragment_plaintext_len(max_fragment_plaintext_len)
-        .with_transport_liveness(stop, socket.route_alive);
+        .with_transport_liveness(stop, socket.route_alive)
+        .with_rate_coordinator(transfer.rate_coordinator());
     // 没有完整证书证明的历史独立互传入口只能人工确认。
     serve_mishare_stream(stream, server_channel_id, transfer, None, false)
 }
@@ -49,6 +50,9 @@ pub(crate) fn serve_mishare_stream(
     allow_negotiated: bool,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(stream.is_open() && transfer.is_inbound_enabled(), "互传接收已关闭");
+    if stream.rate_coordinator().is_none() {
+        stream.set_rate_coordinator(transfer.rate_coordinator());
+    }
     let liveness = stream.liveness();
     let alive = || liveness.is_open();
     let transport_key = stream.compatibility_data_key();

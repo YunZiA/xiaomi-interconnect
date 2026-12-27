@@ -11,6 +11,7 @@ use crate::driver_api::wifi_p2p::{
     CapabilityState, NetworkAnomaly, NoWifiP2pDriver, P2pAction, P2pHostedGroup, P2pJoinGuard,
     WifiBand, WifiConcurrencyCapabilities, WifiDirectMode, WifiInterfaceInfo, WifiP2pDriver,
 };
+use crate::driver_api::StopToken;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{
@@ -54,11 +55,78 @@ pub struct P2pPolicy {
     last_advertised: Mutex<Option<bool>>,
     active_associations: Arc<AtomicUsize>,
     handshaking: Arc<AtomicUsize>,
-    history: Mutex<CompatibilityHistoryStore>,
+    history: Arc<Mutex<CompatibilityHistoryStore>>,
     last_channel_plan: Mutex<Option<WifiChannelPlan>>,
-    primary_interruptions: AtomicU64,
+    primary_interruptions: Arc<AtomicU64>,
     rate_coordinator: Arc<TransferRateCoordinator>,
     shared_peer_leases: Arc<Mutex<HashMap<ShortDeviceId, (SocketAddr, usize)>>>,
+    active_session_stops: Arc<Mutex<Vec<StopToken>>>,
+}
+
+/// 绑定在长生命周期出站 `P2pDataChannel` 上的后台主网保护巡检守卫。
+///
+/// 在大文件持续发送/接收期间定期比对主网络快照并复核 `LanOnly` 许可；
+/// 一旦触发 `AbortAndRecover`，立即登记 `Unstable`（若适用）并通过会话子 `StopToken` 中断数据流。
+/// `Drop` 时断开通道立即唤醒巡检线程退出，零阻塞等待。
+pub(crate) struct P2pProtectionWatchdog {
+    shutdown_tx: Option<std::sync::mpsc::Sender<()>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for P2pProtectionWatchdog {
+    fn drop(&mut self) {
+        drop(self.shutdown_tx.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn record_unstable_inner(
+    driver: &dyn WifiP2pDriver,
+    host: Option<&dyn crate::host_api::HostAdapter>,
+    history: &Mutex<CompatibilityHistoryStore>,
+    primary_interruptions: &AtomicU64,
+    action: P2pAction,
+    anomaly: NetworkAnomaly,
+) {
+    let primary_interrupted = matches!(
+        anomaly,
+        NetworkAnomaly::PrimaryWifiDisconnected
+            | NetworkAnomaly::DefaultRouteHijacked
+            | NetworkAnomaly::PrimaryIpv4Lost
+    );
+    if primary_interrupted {
+        primary_interruptions.fetch_add(1, Ordering::Relaxed);
+    }
+    if !anomaly.marks_adapter_unstable() {
+        return;
+    }
+    let caps = driver.concurrency_capabilities();
+    if caps.adapter_fingerprint.is_empty() {
+        return;
+    }
+    let band = driver
+        .local_wifi_info()
+        .and_then(|info| WifiBand::from_frequency_mhz(info.frequency_mhz))
+        .or_else(|| {
+            driver
+                .snapshot_primary_network()
+                .and_then(|snap| snap.frequency_mhz)
+                .and_then(WifiBand::from_frequency_mhz)
+        });
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let records = {
+        let mut store = history.lock().unwrap_or_else(|e| e.into_inner());
+        store.record_unstable(&caps, action, band, primary_interrupted, now_ms);
+        store.records()
+    };
+    if let Some(host) = host {
+        host.save_wifi_compatibility_records(&records);
+    }
 }
 
 /// 同对端互传与投屏共享物理直连的引用计数租约守卫；全部业务释放后自动回收记录。
@@ -121,11 +189,12 @@ impl P2pPolicy {
             last_advertised: Mutex::new(None),
             active_associations: Arc::new(AtomicUsize::new(0)),
             handshaking: Arc::new(AtomicUsize::new(0)),
-            history: Mutex::new(CompatibilityHistoryStore::default()),
+            history: Arc::new(Mutex::new(CompatibilityHistoryStore::default())),
             last_channel_plan: Mutex::new(None),
-            primary_interruptions: AtomicU64::new(0),
+            primary_interruptions: Arc::new(AtomicU64::new(0)),
             rate_coordinator: Arc::new(TransferRateCoordinator::default()),
             shared_peer_leases: Arc::new(Mutex::new(HashMap::new())),
+            active_session_stops: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -364,6 +433,134 @@ impl P2pPolicy {
         NetworkProtectionGuard::new(baseline)
     }
 
+    /// 按具体 P2P 动作构造主网络保护守卫：
+    /// - 无损并发动作（`HostAutonomousGo` / `JoinConcurrentGc`）采集当前主网基线快照，全程监控断网与路由抢占；
+    /// - 经用户显式授权的物理切网动作（`JoinLegacySwitchSta`）不设原网保持基线（避免将合法切入手机 GO 误判为意外断网），
+    ///   但仍监控 `LanOnly` 许可撤销与空口拥塞降速。
+    pub fn begin_network_protection_for(&self, action: P2pAction) -> NetworkProtectionGuard {
+        match action {
+            P2pAction::HostAutonomousGo | P2pAction::JoinConcurrentGc => {
+                self.begin_network_protection()
+            }
+            P2pAction::JoinLegacySwitchSta => NetworkProtectionGuard::new(None),
+        }
+    }
+
+    /// 为单次活跃 P2P 建组/升级/数据会话派生独立子 `StopToken` 并纳入活跃表；
+    /// 若当前宿主模式已处于 `LanOnly`，立即标记该子令牌停止。
+    pub fn register_active_p2p_session(&self, parent: &StopToken) -> StopToken {
+        let child = parent.child();
+        if self
+            .host
+            .as_ref()
+            .is_some_and(|host| host.wifi_direct_mode() == WifiDirectMode::LanOnly)
+        {
+            child.signal_stop();
+            return child;
+        }
+        let mut list = self
+            .active_session_stops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        list.retain(|token| !token.is_stopped());
+        list.push(child.clone());
+        child
+    }
+
+    /// 立即撤销本实例登记的全部活跃 P2P 会话子令牌（例如用户中途切换至 `LanOnly` 或关闭跨设备流转），
+    /// 不影响宿主主引擎的局域网/蓝牙运行代次。
+    pub fn revoke_active_p2p_sessions(&self) {
+        let tokens: Vec<StopToken> = {
+            let mut list = self
+                .active_session_stops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *list)
+        };
+        for token in tokens {
+            token.signal_stop();
+        }
+    }
+
+    /// 为长生命周期出站 `P2pDataChannel` 启动轻量后台主网巡检看门狗。
+    pub(crate) fn spawn_protection_watchdog(
+        &self,
+        mut guard: NetworkProtectionGuard,
+        action: P2pAction,
+        session_stop: StopToken,
+        interval: Duration,
+    ) -> P2pProtectionWatchdog {
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
+        let driver = Arc::clone(&self.driver);
+        let host = self.host.clone();
+        let history = Arc::clone(&self.history);
+        let primary_interruptions = Arc::clone(&self.primary_interruptions);
+        let rate_coordinator = Arc::clone(&self.rate_coordinator);
+        let worker = std::thread::Builder::new()
+            .name("xiaomi-p2p-watchdog".into())
+            .spawn(move || {
+                let mut user_switched_logged = false;
+                loop {
+                    match shutdown_rx.recv_timeout(interval) {
+                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if session_stop.is_stopped() {
+                                break;
+                            }
+                            if host
+                                .as_ref()
+                                .is_some_and(|h| h.wifi_direct_mode() == WifiDirectMode::LanOnly)
+                            {
+                                guard.revoke_permission();
+                            }
+                            let current = driver.snapshot_primary_network();
+                            match guard.evaluate(current.as_ref(), Instant::now()) {
+                                ProtectionVerdict::Healthy => {}
+                                ProtectionVerdict::ThrottleTransfer { factor_pct } => {
+                                    rate_coordinator.notify_primary_quality_degraded(factor_pct);
+                                }
+                                ProtectionVerdict::RespectUserWifiSwitch { .. } => {
+                                    if !user_switched_logged {
+                                        user_switched_logged = true;
+                                        info!("后台主网巡检观测到用户手动切换 Wi-Fi，尊重用户换网并不抢回旧网");
+                                    }
+                                }
+                                ProtectionVerdict::AbortAndRecover {
+                                    anomaly,
+                                    mark_unstable,
+                                    ..
+                                } => {
+                                    tracing::warn!(
+                                        ?action,
+                                        ?anomaly,
+                                        mark_unstable,
+                                        "后台主网保护巡检触发止损，立即中止活跃 P2P 数据会话"
+                                    );
+                                    if mark_unstable {
+                                        record_unstable_inner(
+                                            driver.as_ref(),
+                                            host.as_deref(),
+                                            &history,
+                                            &primary_interruptions,
+                                            action,
+                                            anomaly,
+                                        );
+                                    }
+                                    session_stop.signal_stop();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+        P2pProtectionWatchdog {
+            shutdown_tx: Some(shutdown_tx),
+            worker,
+        }
+    }
+
     /// 在并发直连运行期复核当前主网络快照，联动速率退让与许可撤销检查。
     pub fn poll_network_protection(
         &self,
@@ -428,32 +625,14 @@ impl P2pPolicy {
 
     /// 记录并发直连触发主网异常并进入 `Unstable` 短期熔断，同时通知宿主持久化。
     pub fn record_concurrent_session_unstable(&self, action: P2pAction, anomaly: NetworkAnomaly) {
-        let primary_interrupted = matches!(
+        record_unstable_inner(
+            self.driver.as_ref(),
+            self.host.as_deref(),
+            &self.history,
+            &self.primary_interruptions,
+            action,
             anomaly,
-            NetworkAnomaly::PrimaryWifiDisconnected
-                | NetworkAnomaly::DefaultRouteHijacked
-                | NetworkAnomaly::PrimaryIpv4Lost
         );
-        if primary_interrupted {
-            self.primary_interruptions.fetch_add(1, Ordering::Relaxed);
-        }
-        if !anomaly.marks_adapter_unstable() {
-            return;
-        }
-        let caps = self.driver.concurrency_capabilities();
-        if caps.adapter_fingerprint.is_empty() {
-            return;
-        }
-        let band = self.current_band();
-        let now_ms = Self::current_unix_ms();
-        let records = {
-            let mut store = self.history.lock().unwrap_or_else(|e| e.into_inner());
-            store.record_unstable(&caps, action, band, primary_interrupted, now_ms);
-            store.records()
-        };
-        if let Some(host) = &self.host {
-            host.save_wifi_compatibility_records(&records);
-        }
     }
 
     /// 返回共享的闭环速率与投屏优先调度器句柄。

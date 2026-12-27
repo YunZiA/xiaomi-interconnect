@@ -281,7 +281,7 @@ impl FileTransferEngine {
     }
 
     /// 读取已注入的速率协调器。
-    pub(super) fn rate_coordinator(
+    pub(in crate::services::file_transfer) fn rate_coordinator(
         &self,
     ) -> Option<Arc<interconnect_core::sdk::TransferRateCoordinator>> {
         self.rate_coordinator.read().unwrap().clone()

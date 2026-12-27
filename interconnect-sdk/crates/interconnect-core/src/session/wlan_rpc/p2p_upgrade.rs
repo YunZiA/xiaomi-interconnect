@@ -276,6 +276,7 @@ pub(super) fn spawn_local_p2p_go_prep(
     JoinHandle<()>,
 )> {
     let (tx, rx) = mpsc::channel();
+    let prep_stop = p2p.register_active_p2p_session(&prep_stop);
     let peer_freq = server_query
         .as_ref()
         .and_then(|q| q.client_config.as_ref())

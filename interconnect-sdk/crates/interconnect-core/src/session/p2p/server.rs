@@ -88,7 +88,8 @@ pub(crate) struct P2pServerSession {
 }
 
 /// 同步执行由已认证 WLAN 会话移交的本地 Autonomous GO 服务端升级，退出时自动释放 GO 守卫。
-pub(crate) fn run_wlan_server_upgrade(run: WlanP2pServerUpgradeRun) -> anyhow::Result<()> {
+pub(crate) fn run_wlan_server_upgrade(mut run: WlanP2pServerUpgradeRun) -> anyhow::Result<()> {
+    run.client.stop = run.client.policy.register_active_p2p_session(&run.client.stop);
     run.client.stop.check()?;
     let session = P2pServerSession {
         upgrade: Upgrade {
@@ -115,7 +116,11 @@ pub(crate) fn run_wlan_server_upgrade(run: WlanP2pServerUpgradeRun) -> anyhow::R
 impl P2pServerSession {
     fn run(mut self) -> anyhow::Result<()> {
         anyhow::ensure!(self.upgrade.local_device_type != 0, "直连缺少本机认证设备类型");
-        let mut protection = self.upgrade.client.policy.begin_network_protection();
+        let mut protection = self
+            .upgrade
+            .client
+            .policy
+            .begin_network_protection_for(P2pAction::HostAutonomousGo);
         let mut user_switched_wifi = false;
         let handshake = self.upgrade.client.policy.begin_p2p_handshake();
         let mut session = self.accept_control_session(&mut protection, &mut user_switched_wifi)?;

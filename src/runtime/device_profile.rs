@@ -269,6 +269,9 @@ impl Runtime {
         )?;
         let direct_mode = self.wifi_direct_mode();
         let advanced = self.network_advanced_settings();
+        if direct_mode == WifiDirectMode::LanOnly {
+            self.p2p_policy.revoke_active_p2p_sessions();
+        }
         self.p2p_policy.rate_coordinator().set_settings(advanced);
         let prefer_lan_on_same_subnet =
             direct_mode == WifiDirectMode::LanOnly || advanced.prefer_lan_when_concurrent;

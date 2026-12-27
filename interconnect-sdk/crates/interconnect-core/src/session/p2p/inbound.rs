@@ -118,7 +118,8 @@ pub(crate) struct WlanP2pUpgradeRun {
 }
 
 /// 同步执行由已认证 WLAN 会话移交的 Wi-Fi Direct 升级，复用统一 P2P 协议状态机与入组守卫。
-pub(crate) fn run_wlan_upgrade(run: WlanP2pUpgradeRun) -> anyhow::Result<()> {
+pub(crate) fn run_wlan_upgrade(mut run: WlanP2pUpgradeRun) -> anyhow::Result<()> {
+    run.client.stop = run.client.policy.register_active_p2p_session(&run.client.stop);
     run.client.stop.check()?;
     let endpoint = server_endpoint(&run.config)?;
     anyhow::ensure!(
@@ -170,7 +171,7 @@ impl Upgrade {
         let action = policy
             .preferred_client_join_action()
             .unwrap_or(P2pAction::JoinLegacySwitchSta);
-        let mut protection = policy.begin_network_protection();
+        let mut protection = policy.begin_network_protection_for(action);
         let mut user_switched_wifi = false;
         let handshake = policy.begin_p2p_handshake();
         let association = policy.join_for_service(
@@ -282,7 +283,7 @@ impl Upgrade {
                 .preferred_client_join_action()
                 .unwrap_or(P2pAction::JoinLegacySwitchSta)
         };
-        let mut protection = self.client.policy.begin_network_protection();
+        let mut protection = self.client.policy.begin_network_protection_for(action);
         let mut user_switched_wifi = false;
         let primary_lease = self
             .peer
@@ -327,8 +328,16 @@ impl Upgrade {
                 || policy.has_shared_peer_lease(self.peer.as_ref(), endpoint)
         };
         while Instant::now() < idle && started.elapsed() < Duration::from_secs(30 * 60) {
-            self.client.stop.check()?;
-            check_network_protection(policy, protection, action, user_switched_wifi)?;
+            if let Err(err) = self.client.stop.check() {
+                self.client.stop.signal_stop();
+                return Err(err);
+            }
+            if let Err(err) =
+                check_network_protection(policy, protection, action, user_switched_wifi)
+            {
+                self.client.stop.signal_stop();
+                return Err(err);
+            }
             if !routes.has_primary() {
                 // 主业务路由结束后先释放本会话自身的租约，再检查同对端是否仍有其他活跃业务共享物理链路。
                 drop(primary_lease.take());

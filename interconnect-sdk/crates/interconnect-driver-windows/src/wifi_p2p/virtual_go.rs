@@ -16,9 +16,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// IEEE 802.11 无线接口类型码（与 Win32 `IF_TYPE_IEEE80211` 一致，供跨平台纯逻辑使用）。
 pub(crate) const IF_TYPE_IEEE80211_CODE: u32 = 71;
 
-/// Windows ICS / 虚拟热点默认网关地址。
-const WINDOWS_VIRTUAL_GO_DEFAULT_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 137, 1);
-
 /// Windows ICS / 移动热点默认 `/24` 网段前缀（`192.168.137.0/24`）。
 const WINDOWS_ICS_SUBNET: [u8; 3] = [192, 168, 137];
 
@@ -160,8 +157,16 @@ pub(crate) fn select_virtual_go_adapter_ipv4(
         }
     };
 
-    let non_virtual_ics_conflict = pre_existing_ips.contains(&WINDOWS_VIRTUAL_GO_DEFAULT_IP)
-        || has_non_virtual_ics_subnet_conflict(candidates);
+    // 建组前已存在的非虚拟网卡若占用了 192.168.137.0/24（已记录在 pre_existing_ips），
+    // 或轮询期间存在处于 Up 状态的非无线（if_type != 71）非虚拟网卡占用 192.168.137.0/24（如 Hyper-V/WSL），
+    // 均判定为 ICS 子网冲突；但不得将建组后新上线、采用本地化描述的无线虚拟网卡（if_type == 71 且 IP 不在 pre_existing_ips）误判为自身冲突。
+    let non_virtual_ics_conflict = pre_existing_ips.iter().copied().any(is_ics_subnet)
+        || candidates.iter().any(|candidate| {
+            candidate.is_up
+                && candidate.if_type != IF_TYPE_IEEE80211_CODE
+                && !is_virtual_direct_adapter(&candidate.friendly_name, &candidate.description)
+                && candidate.ipv4_addrs.iter().copied().any(is_ics_subnet)
+        });
 
     // 优先检查专用的 Wi-Fi Direct / Hosted Network 虚拟适配器。
     for candidate in candidates.iter().filter(|c| {
@@ -651,10 +656,16 @@ mod tests {
             None
         );
 
-        // 即使候选列表中仅剩虚拟适配器，只要 pre_existing_ips 记录了非虚拟 192.168.137.1 也必须拒绝。
+        // 即使候选列表中仅剩虚拟适配器，只要 pre_existing_ips 记录了非虚拟 192.168.137.0/24 地址也必须拒绝。
         let virtual_only = vec![candidates[1].clone()];
         assert_eq!(
             select_virtual_go_adapter_ipv4(&virtual_only, &pre_existing),
+            None
+        );
+        let other_ics_pre_existing: HashSet<Ipv4Addr> =
+            [Ipv4Addr::new(192, 168, 137, 42)].into_iter().collect();
+        assert_eq!(
+            select_virtual_go_adapter_ipv4(&virtual_only, &other_ics_pre_existing),
             None
         );
     }

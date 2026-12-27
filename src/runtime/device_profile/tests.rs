@@ -735,5 +735,15 @@ fn autonomous_go_driver_allows_non_disruptive_p2p_on_xiaomi_pc_without_confirmat
     assert!(host.allow_p2p_action(pcmanager, true, P2pAction::JoinLegacySwitchSta));
     assert!(host.authorize_p2p_action(pcmanager, P2pAction::JoinLegacySwitchSta, &|| true));
 
+    // 正在进行的 P2P 会话子令牌在用户切换至 LanOnly 时必须立即撤销，且不影响宿主主代次 StopToken。
+    let parent_stop = interconnect_core::driver_api::StopToken::default();
+    let active_p2p_session = runtime.p2p_policy.register_active_p2p_session(&parent_stop);
+    assert!(!active_p2p_session.is_stopped());
+    runtime
+        .set_wifi_direct_mode(DeviceMode::XiaomiPc, WifiDirectMode::LanOnly)
+        .unwrap();
+    assert!(active_p2p_session.is_stopped());
+    assert!(!parent_stop.is_stopped());
+
     runtime.shutdown_daemon_runtime();
 }

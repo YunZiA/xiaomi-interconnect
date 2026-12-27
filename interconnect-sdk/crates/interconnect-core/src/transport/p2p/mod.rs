@@ -19,6 +19,7 @@ pub use control::*;
 pub(crate) use control::{confirmation_message_keeps_route_alive, encode_physical_open};
 pub use history::*;
 pub use negotiation::*;
+pub(crate) use negotiation::P2pProtectionWatchdog;
 pub use protection::*;
 pub use quality::*;
 pub use strategy::*;

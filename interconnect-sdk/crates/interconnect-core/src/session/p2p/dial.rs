@@ -279,11 +279,13 @@ impl P2pDial<'_> {
         check: impl Fn() -> Result<()>,
         mut learned: impl FnMut(([u8; 32], u32)) -> Result<()>,
     ) -> Result<P2pDataChannel> {
+        stop.check()?;
+        let session_stop = policy.register_active_p2p_session(stop);
         let check = || {
-            stop.check()?;
+            session_stop.check()?;
             check()
         };
-        stop.check()?;
+        session_stop.check()?;
         ensure!(endpoint.port() != 0, "P2P KCP 端口为零");
         ensure!(self.device_type != 0 && self.identity.is_none_or(|id| id.device_type == self.device_type),
             "直连设备类型缺失或与认证身份不匹配");
@@ -294,10 +296,10 @@ impl P2pDial<'_> {
         let action = policy
             .preferred_client_join_action()
             .unwrap_or(P2pAction::JoinLegacySwitchSta);
-        let mut protection = policy.begin_network_protection();
+        let mut protection = policy.begin_network_protection_for(action);
         let mut user_switched_wifi = false;
         let _handshake = policy.begin_p2p_handshake();
-        let association = policy.join_for_service(&self.request.service_name, false, config, stop, &check)?;
+        let association = policy.join_for_service(&self.request.service_name, false, config, &session_stop, &check)?;
         check()?;
         check_network_protection(policy, &mut protection, action, &mut user_switched_wifi)?;
         let mut auth =
@@ -415,11 +417,11 @@ impl P2pDial<'_> {
                         id: service.id,
                         keys: auth.active_keys,
                     };
-                    let channel = P2pDataChannel::negotiate(
+                    let mut channel = P2pDataChannel::negotiate(
                         control,
                         association,
                         active,
-                        stop.clone(),
+                        session_stop.clone(),
                         self.channel,
                         address,
                         port.server_channel_id,
@@ -435,6 +437,15 @@ impl P2pDial<'_> {
                     if !user_switched_wifi && action == P2pAction::JoinConcurrentGc {
                         policy.record_concurrent_session_verified(action);
                     }
+                    channel.attach_protection(
+                        policy.spawn_protection_watchdog(
+                            protection,
+                            action,
+                            session_stop,
+                            Duration::from_millis(250),
+                        ),
+                        std::sync::Arc::clone(policy.rate_coordinator()),
+                    );
                     return Ok(channel);
                 }
             }
