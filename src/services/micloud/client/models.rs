@@ -133,6 +133,12 @@ pub struct CloudMediaView {
     pub small_thumb_url: String,
     pub large_thumb_url: String,
     pub local_thumb_path: Option<PathBuf>,
+    /// 仅供当前同步预取使用，封装信息不经 IPC 传递。
+    #[serde(skip)]
+    pub(crate) thumb_info: Value,
+    /// 受保护的缩略图只在当前会话传递，使用 Base64 限制 JSON 帧开销。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) session_thumb: Option<String>,
     pub local_download_path: Option<PathBuf>,
 }
 
@@ -147,10 +153,23 @@ pub struct CloudTransferTaskView {
     pub local_path: Option<PathBuf>,
 }
 
+/// 仅描述本轮同步。沿用旧快照的 `sync_errors` 模块名列表，新增字段缺失时不推断失败原因。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudSyncErrors {
+    #[serde(rename = "sync_errors")]
+    pub modules: Vec<String>,
+    /// 需要可信设备验证的模块，不包含仅要求调整请求头的模块。
+    pub e2ee_modules: Vec<String>,
+    /// 至少一个失败模块沿用了当前账号的非空数据。
+    pub retained_cache: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CloudSnapshot {
     pub user_id: String,
     pub synced_at_ms: i64,
+    /// 受保护快照仅供当前会话展示，禁止序列化到普通磁盘缓存。
     pub e2ee_enabled: bool,
     pub quota: CloudQuotaView,
     pub find_devices: Vec<CloudFindDeviceView>,
@@ -165,7 +184,20 @@ pub struct CloudSnapshot {
     pub deleted_medias: Vec<CloudMediaView>,
     #[serde(default)]
     pub transfers: Vec<CloudTransferTaskView>,
-    /// 本次同步未成功的模块；这些模块的数据仍沿用旧快照。
-    #[serde(default)]
-    pub sync_errors: Vec<String>,
+    #[serde(flatten)]
+    pub sync_errors: CloudSyncErrors,
+}
+
+impl CloudSnapshot {
+    /// 授权失效时，独立的配额与查找设备仍可使用。
+    pub(crate) fn clear_content(&mut self) {
+        self.todos.clear();
+        self.note_folders.clear();
+        self.notes.clear();
+        self.deleted_notes.clear();
+        self.albums.clear();
+        self.medias.clear();
+        self.deleted_medias.clear();
+        self.transfers.clear();
+    }
 }

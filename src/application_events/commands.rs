@@ -23,7 +23,7 @@ macro_rules! command_names {
             Notification => [NotificationHistoryPage, NotificationRelay, NotificationDelete, NotificationClear],
             Ring => [RingSnapshot, RingStart, RingStop],
             Hotspot => [HotspotSnapshot, HotspotSetEnabled, HotspotConnectWifi],
-            Cloud => [CloudLoadSnapshot, CloudSaveSnapshot, CloudSync, CloudSendFindCommand, CloudRefreshFindDevice,
+            Cloud => [CloudLoadSnapshot, CloudSaveSnapshot, CloudSync, CloudAuthorize, CloudSendFindCommand, CloudRefreshFindDevice,
                 CloudSaveNote, CloudUpdateTodo, CloudDownloadMedia, CloudUploadMedia, CloudSimpleCommand],
             Settings => [SettingsSnapshot, SettingsDeviceJoinCode, SettingsEnrolNewMacbook, SettingsCheckJoinCode,
                 SettingsSetDeviceMode, SettingsSetTransferPreferences, SettingsSetBool, SettingsSetHistoryTtl,

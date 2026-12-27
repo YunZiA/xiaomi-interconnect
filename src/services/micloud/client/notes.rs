@@ -60,7 +60,10 @@ impl MiCloudAccountClient {
                             notes_map.remove(&id);
                             continue;
                         }
-                        notes_map.insert(id.clone(), parse_note_entry(entry, &id, &tag));
+                        notes_map.insert(
+                            id.clone(),
+                            parse_note_entry(&self.open_note(entry)?, &id, &tag),
+                        );
                     }
                 }
             }
@@ -111,7 +114,7 @@ impl MiCloudAccountClient {
         let data = self
             .micloud_request("GET", HOST_NOTE, &path, &BTreeMap::new())
             .await?;
-        let entry = data.get("entry").unwrap_or(&data);
+        let entry = &self.open_note(data.get("entry").unwrap_or(&data))?;
         let id = json_val_to_string(
             entry
                 .get("id")
@@ -144,7 +147,7 @@ impl MiCloudAccountClient {
             "clientUuid": uuid,
         })
         .to_string();
-        let entry = json!({
+        let mut entry = json!({
             "type": "mdNote",
             "subject": subject,
             "content": content,
@@ -161,6 +164,7 @@ impl MiCloudAccountClient {
             },
             "extraInfo": extra_info,
         });
+        self.seal_entry(&mut entry, false).await?;
         let mut params = BTreeMap::new();
         params.insert("entry".to_string(), entry.to_string());
         params.insert("ckey".to_string(), Uuid::new_v4().to_string());
@@ -171,7 +175,7 @@ impl MiCloudAccountClient {
         let sync_id = json_val_to_string(srv_entry.get("id"));
         let sync_tag = json_val_to_string(srv_entry.get("tag"));
         anyhow::ensure!(!sync_id.is_empty(), "云端未返回新笔记 ID");
-        let merged = record_with_server_metadata(entry, srv_entry);
+        let merged = self.open_note(&record_with_server_metadata(entry, srv_entry))?;
         let mut created = parse_note_entry(&merged, &sync_id, &sync_tag);
         created.content = merged
             .get("content")
@@ -190,7 +194,8 @@ impl MiCloudAccountClient {
         folder_id: &str,
     ) -> anyhow::Result<CloudNoteView> {
         let now = now_ms();
-        let entry = build_note_update(note, subject, content, folder_id, now)?;
+        let mut entry = build_note_update(note, subject, content, folder_id, now)?;
+        self.seal_entry(&mut entry, false).await?;
         let mut params = BTreeMap::new();
         params.insert("entry".to_string(), entry.to_string());
         params.insert("ckey".to_string(), Uuid::new_v4().to_string());
@@ -200,7 +205,7 @@ impl MiCloudAccountClient {
             .await?;
         let srv_entry = checked_write_response(&data, "entry", "conflictEntry", "tag")?;
         let new_tag = json_val_to_string(srv_entry.get("tag"));
-        let merged = record_with_server_metadata(entry, srv_entry);
+        let merged = self.open_note(&record_with_server_metadata(entry, srv_entry))?;
         anyhow::ensure!(
             json_val_to_string(merged.get("id")) == note.sync_id,
             "云笔记保存响应 ID 不匹配"
@@ -274,7 +279,7 @@ impl MiCloudAccountClient {
                 if id.is_empty() {
                     continue;
                 }
-                let mut note = parse_note_entry(entry, &id, &tag);
+                let mut note = parse_note_entry(&self.open_note(entry)?, &id, &tag);
                 note.deleted_at = entry
                     .get("deleteTime")
                     .or_else(|| entry.get("modifyDate"))

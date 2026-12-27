@@ -1,6 +1,7 @@
 //! 云相册、媒体缩略图及 KSS 传输。
 
 use super::*;
+use e2ee::Business;
 
 impl MiCloudAccountClient {
     pub async fn list_gallery(
@@ -138,7 +139,11 @@ impl MiCloudAccountClient {
                             .unwrap_or("")
                             .to_string();
                         let candidate_thumb = thumbs_dir.join(format!("{id}_small.jpg"));
-                        let local_thumb_path = candidate_thumb.is_file().then_some(candidate_thumb);
+                        let thumb_info = thumbnails::metadata(item);
+                        let local_thumb_path = (!self.content_access.protected()
+                            && thumb_info.is_null()
+                            && candidate_thumb.is_file())
+                        .then_some(candidate_thumb);
 
                         medias_map.insert(
                             id.clone(),
@@ -159,6 +164,8 @@ impl MiCloudAccountClient {
                                 small_thumb_url,
                                 large_thumb_url,
                                 local_thumb_path,
+                                thumb_info,
+                                session_thumb: None,
                                 local_download_path: None,
                             },
                         );
@@ -212,50 +219,10 @@ impl MiCloudAccountClient {
         Ok((albums, medias))
     }
 
-    /// 拉取并缓存前 N 张云相册缩略图到本地磁盘，供 GPUI 直接渲染图片预览
-    pub async fn prefetch_media_thumbnails(&self, medias: &mut [CloudMediaView], max_fetch: usize) {
-        let Ok(http) = Self::build_http_client(12) else {
-            return;
-        };
-        let thumbs_dir = micloud_thumbs_dir(&self.data_dir);
-        let mut fetched = 0usize;
-        for media in medias.iter_mut() {
-            if media.local_thumb_path.as_ref().is_some_and(|p| p.is_file()) {
-                continue;
-            }
-            if fetched >= max_fetch {
-                break;
-            }
-            let mut url = if !media.small_thumb_url.is_empty() {
-                media.small_thumb_url.clone()
-            } else {
-                media.large_thumb_url.clone()
-            };
-            if url.is_empty() {
-                if let Ok(fresh) = self.fetch_fresh_thumb_url(&media.file_id).await {
-                    url = fresh;
-                }
-            }
-            if url.is_empty() {
-                continue;
-            }
-            if let Ok(resp) = http.get(&url).send().await {
-                if resp.status().is_success() {
-                    if let Ok(bytes) = resp.bytes().await {
-                        if !bytes.is_empty() {
-                            let dest = thumbs_dir.join(format!("{}_small.jpg", media.file_id));
-                            if fs::write(&dest, &bytes).is_ok() {
-                                media.local_thumb_path = Some(dest);
-                                fetched += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    pub async fn fetch_fresh_thumb_url(&self, file_id: &str) -> anyhow::Result<String> {
+    pub(super) async fn fetch_fresh_thumb_url(
+        &self,
+        file_id: &str,
+    ) -> anyhow::Result<(String, Value)> {
         let mut params = BTreeMap::new();
         params.insert("ids".to_string(), file_id.to_string());
         let data = self
@@ -271,17 +238,14 @@ impl MiCloudAccountClient {
             .and_then(Value::as_array)
             .and_then(|a| a.first())
             .context("未找到媒体缩略图信息")?;
-        let url = first
-            .get("thumbnailInfo")
-            .or_else(|| first.get("bigThumbnailInfo"))
-            .and_then(|t| t.get("data"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
+        let url = thumbnails::preferred(first)["data"]
+            .as_str()
+            .unwrap_or_default()
             .to_string();
         if url.is_empty() {
             bail!("缩略图地址为空");
         }
-        Ok(url)
+        Ok((url, thumbnails::metadata(first)))
     }
 
     pub async fn create_album(&self, name: &str) -> anyhow::Result<CloudAlbumView> {
@@ -473,7 +437,11 @@ impl MiCloudAccountClient {
                     .unwrap_or("")
                     .to_string();
                 let candidate_thumb = thumbs_dir.join(format!("{id}_small.jpg"));
-                let local_thumb_path = candidate_thumb.is_file().then_some(candidate_thumb);
+                let thumb_info = thumbnails::metadata(item);
+                let local_thumb_path = (!self.content_access.protected()
+                    && thumb_info.is_null()
+                    && candidate_thumb.is_file())
+                .then_some(candidate_thumb);
 
                 out.push(CloudMediaView {
                     file_id: id,
@@ -492,6 +460,8 @@ impl MiCloudAccountClient {
                     small_thumb_url,
                     large_thumb_url,
                     local_thumb_path,
+                    thumb_info,
+                    session_thumb: None,
                     local_download_path: None,
                 });
             }
@@ -517,64 +487,40 @@ impl MiCloudAccountClient {
         let data = self
             .micloud_request("GET", HOST_GALLERY, &path, &BTreeMap::new())
             .await?;
-        let blocks = data
-            .get("kss")
-            .and_then(|k| k.get("blocks"))
-            .and_then(Value::as_array)
-            .context("云相册未返回 KSS 下载分块 (kss.blocks)")?;
-        if blocks.is_empty() {
-            bail!("云相册 KSS 分块列表为空");
-        }
-
+        let sha1 = data["content"]["sha1"].as_str().unwrap_or(&media.sha1);
+        let limit = if media.size == 0 {
+            usize::MAX
+        } else {
+            usize::try_from(media.size)?
+        };
+        let combined = self
+            .download_blocks(Business::Gallery, &data, sha1, limit)
+            .await?;
+        anyhow::ensure!(
+            media.size == 0 || combined.len() as u64 == media.size,
+            "云相册文件长度不匹配"
+        );
+        anyhow::ensure!(
+            Path::new(&media.file_name)
+                .file_name()
+                .is_some_and(|n| n == media.file_name.as_str()),
+            "无效的云相册文件名"
+        );
         fs::create_dir_all(target_dir).context("创建下载目录失败")?;
         let dest_path = unique_dest_path(target_dir, &media.file_name);
-        let http = Self::build_http_client(60)?;
-        let mut combined = Vec::with_capacity(media.size as usize);
-
-        for (idx, block) in blocks.iter().enumerate() {
-            let block_url = block
-                .get("url")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    block
-                        .get("urls")
-                        .and_then(Value::as_array)
-                        .and_then(|a| a.first())
-                        .and_then(Value::as_str)
-                })
-                .filter(|s| !s.is_empty())
-                .with_context(|| format!("KSS 分块 #{idx} 缺少下载 URL"))?;
-            let resp = http
-                .get(block_url)
-                .send()
-                .await
-                .with_context(|| format!("下载 KSS 分块 #{idx} 失败"))?;
-            if !resp.status().is_success() {
-                bail!("KSS 分块 #{idx} 返回 HTTP {}", resp.status().as_u16());
-            }
-            let bytes = resp.bytes().await?;
-            if let Some(expected_sha1) = block
-                .get("sha1")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                let actual_sha1 = hex::encode(Sha1::digest(&bytes));
-                if !actual_sha1.eq_ignore_ascii_case(expected_sha1) {
-                    bail!(
-                        "KSS 分块 #{idx} SHA1 校验失败 (expected={expected_sha1}, actual={actual_sha1})"
-                    );
-                }
-            }
-            combined.extend_from_slice(&bytes);
-        }
-
-        fs::write(&dest_path, &combined).context("写入下载文件失败")?;
+        self.checked_keys()?;
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new_in(target_dir)?;
+        tmp.write_all(&combined)?;
+        tmp.persist_noclobber(&dest_path)
+            .context("写入下载文件失败")?;
         Ok(dest_path)
     }
 
     /// KSS 4MB 分块上传本地图片/视频到指定云相册 (`createUploadTask` -> `upload_block_chunk` -> `confirmUploadComplete`)
     pub async fn upload_media(&self, local_path: &Path, group_id: &str) -> anyhow::Result<String> {
-        let bytes = fs::read(local_path)
+        let protected = self.prepare_upload(Business::Gallery).await?;
+        let mut bytes = fs::read(local_path)
             .with_context(|| format!("读取待上传文件失败: {}", local_path.display()))?;
         if bytes.is_empty() {
             bail!("待上传文件为空");
@@ -611,6 +557,12 @@ impl MiCloudAccountClient {
             }));
         }
 
+        let thumbs = if protected && media_type == "image" {
+            thumbnails::generate(&bytes).ok()
+        } else {
+            None
+        };
+        let info = self.protect_file(Business::Gallery, &mut bytes, &mut block_infos)?;
         let now = now_ms();
         let target_group = if group_id.is_empty() || group_id == "100" {
             "1"
@@ -636,7 +588,10 @@ impl MiCloudAccountClient {
 
         let mut create_params = BTreeMap::new();
         create_params.insert("data".to_string(), data_json.clone());
-        create_params.insert("isClientUploadThumbnail".to_string(), "false".to_string());
+        create_params.insert("isClientUploadThumbnail".to_string(), protected.to_string());
+        if let Some(info) = &info {
+            create_params.insert("encryptInfo".into(), info.to_string());
+        }
         if media_type == "image" {
             create_params.insert("withThumbnail".to_string(), "true".to_string());
         }
@@ -674,66 +629,8 @@ impl MiCloudAccountClient {
         let kss = create_resp
             .get("kss")
             .context("创建上传任务响应缺少 kss 字段")?;
-        let node_url = kss
-            .get("node_urls")
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .context("KSS 响应缺少 node_urls")?;
         let file_meta = kss.get("file_meta").and_then(Value::as_str).unwrap_or("");
-        let block_metas = kss
-            .get("block_metas")
-            .and_then(Value::as_array)
-            .context("KSS 响应缺少 block_metas")?;
-
-        let http = Self::build_http_client(60)?;
-        let mut commit_metas = Vec::with_capacity(block_metas.len());
-        let chunks: Vec<&[u8]> = bytes.chunks(KSS_BLOCK_SIZE).collect();
-
-        for (idx, bm) in block_metas.iter().enumerate() {
-            let is_existed = bm
-                .get("is_existed")
-                .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)))
-                .unwrap_or(false);
-            let block_meta_str = bm.get("block_meta").and_then(Value::as_str).unwrap_or("");
-            if is_existed {
-                commit_metas.push(json!({ "commit_meta": block_meta_str }));
-                continue;
-            }
-            let chunk = chunks
-                .get(idx)
-                .copied()
-                .context("KSS 分块索引超出本地文件范围")?;
-            let mut upload_url = reqwest::Url::parse(&format!("{node_url}/upload_block_chunk"))
-                .context("解析 KSS upload_block_chunk URL 失败")?;
-            upload_url
-                .query_pairs_mut()
-                .append_pair("chunk_pos", "0")
-                .append_pair("file_meta", file_meta)
-                .append_pair("block_meta", block_meta_str);
-
-            let resp = http
-                .post(upload_url)
-                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(chunk.to_vec())
-                .send()
-                .await
-                .with_context(|| format!("上传 KSS 分块 #{idx} 失败"))?;
-            if !resp.status().is_success() {
-                bail!(
-                    "KSS upload_block_chunk 返回 HTTP {}",
-                    resp.status().as_u16()
-                );
-            }
-            let chunk_json: Value = resp.json().await.context("解析 KSS 分块响应失败")?;
-            let commit_meta = chunk_json
-                .get("commit_meta")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .context("KSS 分块响应缺少 commit_meta")?;
-            commit_metas.push(json!({ "commit_meta": commit_meta }));
-        }
+        let commit_metas = self.upload_blocks(Business::Gallery, kss, &bytes).await?;
 
         let confirm_data = json!({
             "content": content_meta,
@@ -746,6 +643,9 @@ impl MiCloudAccountClient {
         .to_string();
 
         let mut confirm_params = BTreeMap::new();
+        if let Some(info) = &info {
+            confirm_params.insert("encryptInfo".into(), info.to_string());
+        }
         confirm_params.insert("data".to_string(), confirm_data);
         confirm_params.insert("withThumbnail".to_string(), "true".to_string());
         if media_type == "image" {
@@ -761,6 +661,10 @@ impl MiCloudAccountClient {
             .micloud_request("POST", HOST_GALLERY, &confirm_endpoint, &confirm_params)
             .await?;
 
+        if let Some(thumbs) = thumbs {
+            // 原图已提交成功，缩略图失败不能触发原图重传。
+            let _ = self.upload_thumbnails(&file_id, thumbs).await;
+        }
         Ok(file_id)
     }
 }

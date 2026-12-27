@@ -1100,6 +1100,10 @@ async fn dispatch_request(
             .await?;
             Ok(RpcResponse::Unit)
         }
+        RpcRequest::CloudAuthorize { uid, generation, action } => {
+            let models = client.cloud().session_with_generation(&uid, generation).authorize(action).await?;
+            Ok(RpcResponse::CloudAuthorized(models))
+        }
         RpcRequest::CloudSync {
             uid,
             generation,

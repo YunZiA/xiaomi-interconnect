@@ -118,8 +118,8 @@ impl CloudGalleryView {
                 window.focus(&this.focus_handle(cx), cx);
                 cx.notify();
             }))
-            .child(if let Some(ref thumb_path) = media.local_thumb_path {
-                img(thumb_path.clone())
+            .child(if let Some(thumb) = super::thumbnail(media) {
+                img(thumb)
                     .w(px(tile_px))
                     .h(px(tile_px))
                     .object_fit(gpui::ObjectFit::Cover)
@@ -269,7 +269,7 @@ impl CloudGalleryView {
 
                                     let cover_thumb = this.index.covers.get(&aid)
                                         .and_then(|&i| snapshot.medias.get(i))
-                                        .and_then(|m| m.local_thumb_path.clone());
+                                        .and_then(super::thumbnail);
 
                                     div()
                                         .id(("gal-album-card", idx))
@@ -464,8 +464,8 @@ impl CloudGalleryView {
                                             window.focus(&this.focus_handle(cx), cx);
                                             cx.notify();
                                         }))
-                                        .child(if let Some(ref thumb) = media.local_thumb_path {
-                                            img(thumb.clone())
+                                        .child(if let Some(thumb) = super::thumbnail(media) {
+                                            img(thumb)
                                                 .w(px(thumb_w))
                                                 .h(px(thumb_w))
                                                 .object_fit(gpui::ObjectFit::Cover)

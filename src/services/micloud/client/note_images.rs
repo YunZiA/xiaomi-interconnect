@@ -1,10 +1,11 @@
-//! 笔记附件走 i.mi.com 的 note_img 接口，不写入相册。请求字段参考
-//! LaelLuo/mi_note_mcp 的 src/client.ts，读取路径参考 Maple2085/miNotes。
+//! 普通笔记图片沿用 i.mi.com 的 note_img 接口，参考 mi_note_mcp、miNotes。
+//! 高级数据保护按小米互联服务 4.0.5 使用文件服务 v3，业务域为 micloud。
 
 use super::*;
 use crate::note_document::MAX_IMAGE_BYTES;
 use anyhow::ensure;
 use base64::engine::general_purpose::STANDARD;
+use e2ee::Business;
 
 fn upload_data(bytes: &[u8]) -> anyhow::Result<Value> {
     ensure!(
@@ -54,90 +55,83 @@ fn note_upload_uses_image_type_and_splits_at_block_boundaries() {
 
 impl MiCloudAccountClient {
     pub(crate) async fn upload_note_image(&self, data: &str) -> anyhow::Result<String> {
+        let protected = self.prepare_upload(Business::Micloud).await?;
         ensure!(
             data.len() <= MAX_IMAGE_BYTES.div_ceil(3) * 4,
             "笔记图片过大"
         );
-        let bytes = STANDARD.decode(data)?;
-        let payload = upload_data(&bytes)?;
-        let request = BTreeMap::from([("data".into(), payload.to_string())]);
-        let ticket = self
-            .imicom_request(
+        let mut bytes = STANDARD.decode(data)?;
+        let mut payload = upload_data(&bytes)?;
+        let mut blocks = payload["storage"]["kss"].take();
+        let info = self.protect_file(
+            Business::Micloud,
+            &mut bytes,
+            blocks["block_infos"]
+                .as_array_mut()
+                .context("缺少笔记分块")?,
+        )?;
+        let ticket = if let Some(info) = &info {
+            payload["storage"].as_object_mut().unwrap().remove("kss");
+            let request = BTreeMap::from([
+                ("request".into(), payload.to_string()),
+                ("kss".into(), blocks.to_string()),
+                ("encryptInfo".into(), info.to_string()),
+            ]);
+            self.micloud_request(
+                "POST",
+                HOST_FILE,
+                "/mic/file/v3/user/request_upload",
+                &request,
+            )
+            .await?
+        } else {
+            payload["storage"]["kss"] = blocks;
+            let request = BTreeMap::from([("data".into(), payload.to_string())]);
+            self.imicom_request(
                 "POST",
                 "/file/v2/user/request_upload_file",
                 &BTreeMap::new(),
                 Some(&request),
             )
-            .await?;
-        let storage = &ticket["storage"];
+            .await?
+        };
+        let existing = json_val_to_string(ticket.get("fileId"));
+        if !existing.is_empty() {
+            return Ok(existing);
+        }
+        let storage = ticket.get("storage").unwrap_or(&ticket);
         let kss = &storage["kss"];
         let upload_id = storage
             .get("uploadId")
             .filter(|v| !v.is_null())
             .context("笔记图片缺少上传凭据")?;
         let file_meta = kss["file_meta"].as_str().context("笔记图片缺少文件信息")?;
-        let mut commits = Vec::new();
-        if storage["exists"] != true {
-            let node = kss["node_urls"][0]
-                .as_str()
-                .context("笔记图片缺少上传节点")?;
-            let mut url = reqwest::Url::parse(&format!(
-                "{}/upload_block_chunk",
-                node.trim_end_matches('/')
-            ))?;
-            ensure!(url.scheme() == "https", "笔记图片上传节点不支持 HTTPS");
-            let blocks = kss["block_metas"].as_array().context("缺少图片分块信息")?;
-            ensure!(
-                blocks.len() == bytes.chunks(KSS_BLOCK_SIZE).len(),
-                "图片分块数量不匹配"
-            );
-            // 存储节点仅接收分块凭据，不能携带账号 Cookie。
-            let http = crate::tls::client_builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(60))
-                .build()?;
-            for (meta, block) in blocks.iter().zip(bytes.chunks(KSS_BLOCK_SIZE)) {
-                let block_meta = meta["block_meta"].as_str().context("缺少图片分块凭据")?;
-                if meta["is_existed"] == true || meta["is_existed"] == 1 {
-                    commits.push(json!({"commit_meta": block_meta}));
-                    continue;
-                }
-                url.query_pairs_mut()
-                    .clear()
-                    .append_pair("chunk_pos", "0")
-                    .append_pair("file_meta", file_meta)
-                    .append_pair("block_meta", block_meta);
-                let result: Value = http
-                    .post(url.clone())
-                    .header(CONTENT_TYPE, "application/octet-stream")
-                    .body(block.to_vec())
-                    .send()
-                    .await
-                    .context("上传笔记图片失败")?
-                    .error_for_status()
-                    .context("笔记图片上传节点返回错误")?
-                    .json()
-                    .await?;
-                let commit = result["commit_meta"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .context("上传节点缺少确认信息")?;
-                commits.push(json!({"commit_meta":commit}));
-            }
-        }
+        let commits = if storage["exists"] == true {
+            Vec::new()
+        } else {
+            self.upload_blocks(Business::Micloud, kss, &bytes).await?
+        };
         let confirm = json!({"storage": {
             "uploadId": upload_id, "size": bytes.len(), "sha1": payload["storage"]["sha1"],
             "kss": {"file_meta": file_meta, "commit_metas": commits}
         }});
-        let form = BTreeMap::from([("commit".into(), confirm.to_string())]);
-        let saved = self
-            .imicom_request(
+        let mut form = BTreeMap::from([("commit".into(), confirm.to_string())]);
+        let saved = if protected {
+            form.insert(
+                "encryptInfo".into(),
+                info.context("附件加密信息缺失")?.to_string(),
+            );
+            self.micloud_request("POST", HOST_FILE, "/mic/file/v3/user/commit", &form)
+                .await?
+        } else {
+            self.imicom_request(
                 "POST",
                 "/file/v2/user/commit",
                 &BTreeMap::new(),
                 Some(&form),
             )
-            .await?;
+            .await?
+        };
         let id = json_val_to_string(saved.get("fileId"));
         ensure!(!id.is_empty(), "笔记图片缺少文件编号");
         Ok(id)
@@ -145,6 +139,27 @@ impl MiCloudAccountClient {
 
     pub(crate) async fn get_note_image(&self, id: &str) -> anyhow::Result<String> {
         ensure!(!id.is_empty() && id.len() <= 512, "笔记图片编号无效");
+        if self.content_keys().await?.is_some() {
+            let params = BTreeMap::from([
+                ("type".into(), "note_img".into()),
+                ("fileId".into(), id.into()),
+            ]);
+            let result = self
+                .micloud_request(
+                    "GET",
+                    HOST_FILE,
+                    "/mic/file/v3/user/request_download",
+                    &params,
+                )
+                .await?;
+            let storage = &result["storage"];
+            let digest = storage["sha1"].as_str().unwrap_or_default();
+            let data = self
+                .download_blocks(Business::Micloud, storage, digest, MAX_IMAGE_BYTES)
+                .await?;
+            image::guess_format(&data).context("笔记图片内容无效")?;
+            return Ok(STANDARD.encode(data));
+        }
         let http = Self::build_http_client(30)?;
         for refresh in [false, true] {
             let tok = exchange_pass_token_for_sid_async(

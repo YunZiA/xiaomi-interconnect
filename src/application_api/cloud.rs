@@ -12,6 +12,47 @@ use crate::services::micloud::{
 };
 use std::{future::Future, path::PathBuf, sync::Arc};
 
+/// 仅在当前账号代次内处理，禁止在 IPC 调试信息中展开验证码。
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) enum CloudAuthorization {
+    Send,
+    Verify(String),
+}
+
+impl std::fmt::Debug for CloudAuthorization {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Send => "Send",
+            Self::Verify(_) => "Verify(***)",
+        })
+    }
+}
+
+impl Drop for CloudAuthorization {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Self::Verify(code) = self {
+            code.zeroize();
+        }
+    }
+}
+
+#[test]
+fn verification_code_is_redacted_in_ipc_debug_output() {
+    let request = RpcRequest::CloudAuthorize {
+        uid: "fixture-user".into(),
+        generation: 1,
+        action: CloudAuthorization::Verify("012345".into()),
+    };
+    assert!(!format!("{request:?}").contains("012345"));
+    let data = serde_json::to_vec(&request).unwrap();
+    let decoded: RpcRequest = serde_json::from_slice(&data).unwrap();
+    let RpcRequest::CloudAuthorize { action, .. } = decoded else {
+        panic!()
+    };
+    assert!(matches!(&action, CloudAuthorization::Verify(code) if code == "012345"));
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum FindCommand {
     Ring,
@@ -92,6 +133,16 @@ impl CloudSession {
         if snapshot.user_id != self.uid || !self.is_current() {
             return;
         }
+        // 受保护快照只需通知后台清理旧缓存，无需为落盘回传解密后的正文和缩略图。
+        let snapshot = if snapshot.e2ee_enabled || !snapshot.sync_errors.e2ee_modules.is_empty() {
+            Arc::new(CloudSnapshot {
+                user_id: self.uid.clone(),
+                e2ee_enabled: true,
+                ..Default::default()
+            })
+        } else {
+            snapshot
+        };
         let write_seq = self
             .client
             .cloud_write
@@ -158,7 +209,40 @@ impl CloudSession {
         if !self.is_current() {
             return Err(AppError::Cancelled);
         }
+        if let Err(error) = &result {
+            if let Some(message) = micloud::cloud_e2ee_notice(error) {
+                return Err(AppError::PreconditionFailed(message.to_owned()));
+            }
+        }
         Ok(result?)
+    }
+
+    /// 发码时返回可提示用户查看的可信设备机型，验证成功后返回空列表。
+    pub(crate) async fn authorize(&self, mut action: CloudAuthorization) -> AppResult<Vec<String>> {
+        if let Some(ipc) = self.client.ipc_client() {
+            return match ipc
+                .request_async(RpcRequest::CloudAuthorize {
+                    uid: self.uid.clone(),
+                    generation: self.generation,
+                    action,
+                })
+                .await?
+            {
+                RpcResponse::CloudAuthorized(models) => Ok(models),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
+        self.run(|mc| async move {
+            match &mut action {
+                CloudAuthorization::Send => mc.send_cloud_code().await,
+                CloudAuthorization::Verify(code) => {
+                    mc.verify_cloud_code(zeroize::Zeroizing::new(std::mem::take(code)))
+                        .await?;
+                    Ok(Vec::new())
+                }
+            }
+        })
+        .await
     }
 
     pub(crate) async fn sync(&self, previous: CloudSnapshot) -> AppResult<CloudSnapshot> {

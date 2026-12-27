@@ -61,7 +61,8 @@ impl CloudGalleryView {
             .local_download_path
             .clone()
             .filter(|p| p.is_file() && !is_video)
-            .or_else(|| media.local_thumb_path.clone());
+            .map(gpui::ImageSource::from)
+            .or_else(|| super::thumbnail(&media));
 
         let nav_circle_bg = palette.nav_circle_bg;
 

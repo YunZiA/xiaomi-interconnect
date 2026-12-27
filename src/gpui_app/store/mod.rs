@@ -71,7 +71,7 @@ impl ViewServices {
     pub(crate) fn cloud_syncing(&self, cx: &App) -> bool {
         self.cloud.read(cx).syncing()
     }
-    pub(crate) fn cloud_error(&self, cx: &App) -> Option<String> {
+    pub(crate) fn cloud_error(&self, cx: &App) -> Option<cloud_store::CloudSyncNotice> {
         self.cloud.read(cx).error()
     }
     pub(crate) fn cloud_session(&self, cx: &App) -> CloudSession {

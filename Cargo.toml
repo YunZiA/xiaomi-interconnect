@@ -27,6 +27,10 @@ rusqlite = { version = "0.41", features = ["bundled"] }  # SQLite 历史与状�
 
 # 加密
 aes-gcm = "0.11"  # 标准 AES-GCM（D2D/通道/通知）
+ctr = "0.10"  # 小米云文件分块计数器
+crc32fast = "1"  # 小米云记录密钥封装的校验尾部
+rsa = "=0.10.0-rc.19"  # 可信设备授权的临时 RSA-OAEP 密钥交换
+zeroize = "1"  # 授权会话密钥释放时清零
 # 手工 GCM (小米封套用 2 字节 IV + 4 字节截断 tag, aes-gcm 高层 API 不支持)
 aes = "0.9"  # AES 块加密；小米 2 字节 IV GCM 与 MiPush CBC
 p256 = { version = "0.14", features = ["ecdh"] }  # P-256 ECDH/ECDSA；证书与握手

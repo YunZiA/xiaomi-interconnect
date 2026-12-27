@@ -13,11 +13,11 @@ pub(crate) use self::{
 use crate::gpui_app::components::tokens::{FONT_CAPTION, RADIUS_CARD_SM};
 use chrono::{Datelike, Local, TimeZone, Timelike};
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, Svg, div, px, svg,
+    div, px, svg, AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, Svg,
 };
 
-use crate::gpui_app::components::{ButtonSize, ButtonVariant, ui_button};
+use crate::gpui_app::components::{ui_button, ButtonSize, ButtonVariant};
 use crate::gpui_app::store::ViewServices;
 use crate::gpui_app::theme::ThemePalette;
 
@@ -102,14 +102,66 @@ pub(super) fn remain_days_from_delete_time(delete_time_ms: i64) -> i64 {
     (30 - elapsed_days).clamp(1, 30)
 }
 
-/// 云服务同步异常内联横幅（支持立即重试或关闭提示）。
+/// 验证入口共用账号会话，不改变当前笔记、待办或相册的导航栈。
 pub(super) fn render_cloud_error_banner<T: 'static>(
     services: &ViewServices,
     id_prefix: &'static str,
     palette: ThemePalette,
     cx: &mut Context<T>,
 ) -> Option<AnyElement> {
-    let err_msg = services.cloud_error(cx)?;
+    let notice = services.cloud_error(cx)?;
+    let authorization = notice.needs_authorization.then(|| {
+        use crate::gpui_app::components::{ui_input_frame, FocusScopeExt, InputFrameStyle};
+        let send = services.cloud.clone();
+        let verify = send.clone();
+        let busy = send.read(cx).verifying();
+        let input = send.read(cx).verification_input();
+        let sent = input.is_some();
+        div()
+            .id((id_prefix, 3usize))
+            .focus_scope(30, cx)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
+            .children(
+                input.map(|input| ui_input_frame(InputFrameStyle::Editor, palette).child(input)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        ui_button(
+                            (id_prefix, 4usize),
+                            if busy {
+                                "处理中…"
+                            } else if sent {
+                                "重新发送"
+                            } else {
+                                "发送验证码"
+                            },
+                            ButtonVariant::Subtle,
+                            ButtonSize::Sm,
+                            palette,
+                        )
+                        .debug_selector(|| "cloud-auth-send".into())
+                        .on_click(move |_, _, cx| send.update(cx, |s, cx| s.authorize(false, cx))),
+                    )
+                    .children(sent.then(|| {
+                        ui_button(
+                            (id_prefix, 5usize),
+                            "验证并同步",
+                            ButtonVariant::Primary,
+                            ButtonSize::Sm,
+                            palette,
+                        )
+                        .debug_selector(|| "cloud-auth-verify".into())
+                        .on_click(move |_, _, cx| verify.update(cx, |s, cx| s.authorize(true, cx)))
+                    })),
+            )
+    });
     let retry_store = services.cloud.clone();
     let dismiss_store = services.cloud.clone();
     Some(
@@ -120,25 +172,25 @@ pub(super) fn render_cloud_error_banner<T: 'static>(
             .rounded(px(RADIUS_CARD_SM))
             .bg(palette.danger_bg)
             .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
+            .flex_col()
+            .gap_1()
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
+                    .debug_selector(|| "cloud-sync-message".into())
+                    .w_full()
                     .text_size(px(FONT_CAPTION))
                     .text_color(palette.danger)
-                    .child(format!("同步异常：{err_msg}")),
+                    .child(notice.message),
             )
+            .children(authorization)
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
+                    .justify_end()
                     .items_center()
                     .gap_1p5()
-                    .child(
+                    .children(notice.can_retry.then(|| {
                         ui_button(
                             (id_prefix, 1usize),
                             if services.cloud_syncing(cx) {
@@ -150,11 +202,12 @@ pub(super) fn render_cloud_error_banner<T: 'static>(
                             ButtonSize::Sm,
                             palette,
                         )
+                        .debug_selector(|| "cloud-sync-retry".into())
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, _, cx| {
                             retry_store.update(cx, |store, cx| store.sync_all(cx))
-                        }),
-                    )
+                        })
+                    }))
                     .child(
                         ui_button(
                             (id_prefix, 2usize),
@@ -163,6 +216,7 @@ pub(super) fn render_cloud_error_banner<T: 'static>(
                             ButtonSize::Sm,
                             palette,
                         )
+                        .debug_selector(|| "cloud-sync-dismiss".into())
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, _, cx| {
                             dismiss_store.update(cx, |store, cx| store.dismiss_error(cx))

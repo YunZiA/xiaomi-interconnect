@@ -1,9 +1,11 @@
 //! 小米云快照、账号边界和全量同步；页面不拥有独立的云数据副本。
 
 use super::{FeedbackBus, RuntimeStore};
-use crate::application_api::{events::Domain, CloudSnapshot, CloudSession};
+use crate::application_api::{events::Domain, AppError, CloudSession, CloudSnapshot};
 use gpui::{App, Context, Entity};
 use std::sync::Arc;
+
+mod authorization;
 
 pub(crate) struct CloudStore {
     snapshot: Arc<CloudSnapshot>,
@@ -11,7 +13,59 @@ pub(crate) struct CloudStore {
     feedback: Entity<FeedbackBus>,
     account_generation: u64,
     syncing: bool,
-    error: Option<String>,
+    auth: authorization::Verification,
+    error: Option<CloudSyncNotice>,
+}
+
+/// 底部提示只显示摘要，云服务页保留可换行的完整说明。
+#[derive(Clone)]
+pub(crate) struct CloudSyncNotice {
+    pub(crate) message: String,
+    pub(crate) can_retry: bool,
+    pub(crate) needs_authorization: bool,
+    toast: String,
+}
+
+impl CloudSyncNotice {
+    fn from_snapshot(snapshot: &CloudSnapshot) -> Option<Self> {
+        let errors = &snapshot.sync_errors;
+        if errors.modules.is_empty() {
+            return None;
+        }
+        let other = errors
+            .modules
+            .iter()
+            .filter(|module| !errors.e2ee_modules.contains(module))
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("、");
+        let blocked = errors.e2ee_modules.join("、");
+        let mut message = String::new();
+        if !blocked.is_empty() {
+            message = format!(
+                "云服务已开启端到端加密。请使用可信手机收到的验证码授权本次登录，继续同步{blocked}。"
+            );
+        }
+        if !other.is_empty() {
+            message.push_str(&format!("{other}同步失败，可重试。"));
+        }
+        if errors.retained_cache {
+            message.push_str("已保留旧缓存。");
+        }
+        let toast = if blocked.is_empty() {
+            message.clone()
+        } else if other.is_empty() {
+            "请验证可信设备以同步端到端加密内容".into()
+        } else {
+            format!("部分内容需要可信设备验证，另有{other}同步失败")
+        };
+        Some(Self {
+            message,
+            can_retry: !other.is_empty(),
+            needs_authorization: !blocked.is_empty(),
+            toast,
+        })
+    }
 }
 
 impl CloudStore {
@@ -31,6 +85,7 @@ impl CloudStore {
             feedback,
             account_generation: generation,
             syncing: false,
+            auth: Default::default(),
             error: None,
         };
         store.load_cache(cx);
@@ -76,13 +131,14 @@ impl CloudStore {
     pub(crate) fn syncing(&self) -> bool {
         self.syncing
     }
-    pub(crate) fn error(&self) -> Option<String> {
+    pub(crate) fn error(&self) -> Option<CloudSyncNotice> {
         self.error.clone()
     }
     pub(crate) fn account_generation(&self) -> u64 {
         self.account_generation
     }
     pub(crate) fn dismiss_error(&mut self, cx: &mut Context<Self>) {
+        self.auth = Default::default();
         self.error = None;
         cx.notify();
     }
@@ -106,6 +162,7 @@ impl CloudStore {
             return;
         }
         self.account_generation = generation;
+        self.auth = Default::default();
         self.load_cache(cx);
         self.syncing = false;
         self.error = None;
@@ -140,9 +197,10 @@ impl CloudStore {
 
     pub(crate) fn sync_all(&mut self, cx: &mut Context<Self>) {
         self.align_account(cx);
-        if self.syncing {
+        if self.syncing || self.auth.busy {
             return;
         }
+        self.auth = Default::default();
         let client = self.session(cx);
         if !client.is_current() {
             self.feedback
@@ -163,27 +221,33 @@ impl CloudStore {
                     return;
                 }
                 this.syncing = false;
-                let message = match result {
+                this.error = match result {
                     Ok(mut snapshot) => {
-                        preserve_local_changes(&baseline, &this.snapshot, &mut snapshot);
+                        if snapshot.sync_errors.e2ee_modules.is_empty()
+                            && snapshot.e2ee_enabled == baseline.e2ee_enabled {
+                            preserve_local_changes(&baseline, &this.snapshot, &mut snapshot);
+                        }
                         this.snapshot = Arc::new(snapshot);
                         session.save_snapshot(this.snapshot.clone());
-                        if this.snapshot.sync_errors.is_empty() {
-                            "已同步小米云服务数据".into()
-                        } else {
-                            let msg = format!(
-                                "部分云服务同步失败（已保留旧缓存）：{}",
-                                this.snapshot.sync_errors.join("、")
-                            );
-                            this.error = Some(msg.clone());
-                            msg
-                        }
+                        CloudSyncNotice::from_snapshot(&this.snapshot)
                     }
                     Err(err) => {
-                        this.error = Some(err.to_string());
-                        format!("云服务同步失败：{err}")
+                        let message = match err {
+                            AppError::PreconditionFailed(detail) => detail,
+                            _ => format!("云服务同步失败：{err}"),
+                        };
+                        Some(CloudSyncNotice {
+                            needs_authorization: false,
+                            toast: message.clone(),
+                            message,
+                            can_retry: true,
+                        })
                     }
                 };
+                let message = this.error.as_ref().map_or_else(
+                    || "已同步小米云服务数据".into(),
+                    |notice| notice.toast.clone(),
+                );
                 this.feedback.update(cx, |bus, cx| bus.toast(message, cx));
                 cx.notify();
             });
@@ -218,6 +282,87 @@ mod tests {
     use crate::application_api::AppSnapshot;
     use crate::gpui_app::store::{test_support::TestBackend, ViewServices};
     use gpui::{AppContext, TestAppContext};
+
+    fn encrypted_snapshot() -> CloudSnapshot {
+        let mut snapshot = CloudSnapshot::default();
+        snapshot.sync_errors.modules = ["待办", "笔记", "已删除笔记", "相册", "已删除相册"]
+            .map(String::from)
+            .to_vec();
+        snapshot.sync_errors.e2ee_modules = snapshot.sync_errors.modules.clone();
+        snapshot
+    }
+
+    #[test]
+    fn encrypted_modules_get_one_explanation_without_retry_or_empty_cache_claim() {
+        let notice = CloudSyncNotice::from_snapshot(&encrypted_snapshot()).unwrap();
+        assert!(!notice.can_retry);
+        assert!(notice.toast.contains("端到端加密"));
+        assert!(notice.needs_authorization);
+        assert!(notice
+            .message
+            .contains("待办、笔记、已删除笔记、相册、已删除相册"));
+        assert!(notice.message.contains("手机"));
+        assert!(!notice.message.contains("缓存"));
+        assert!(!notice.toast.contains("缓存"));
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn encryption_notice_wraps_and_can_be_dismissed_in_the_narrow_notes_list(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::gpui_app::views::micloud::CloudNotesView;
+        let backend = TestBackend::new();
+        let (_page, cx) = cx.add_window_view(|_, cx| {
+            let services =
+                ViewServices::with_snapshot(backend.client.clone(), AppSnapshot::default(), cx);
+            services.cloud.update(cx, |store, cx| {
+                store.error = CloudSyncNotice::from_snapshot(&encrypted_snapshot());
+                store.show_code_input(cx);
+            });
+            CloudNotesView::new(services, cx)
+        });
+        cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
+        cx.run_until_parked();
+        let list = cx.debug_bounds("editor-list").unwrap();
+        let text = cx.debug_bounds("cloud-sync-message").unwrap();
+        let close = cx.debug_bounds("cloud-sync-dismiss").unwrap();
+        assert!(text.size.height > close.size.height);
+        assert!(text.left() >= list.left() && text.right() <= list.right());
+        assert!(text.bottom() <= close.top() && close.bottom() <= list.bottom());
+        assert!(cx.debug_bounds("cloud-sync-retry").is_none());
+        assert!(cx.debug_bounds("cloud-auth-send").is_some());
+        let verify = cx.debug_bounds("cloud-auth-verify").unwrap();
+        assert!(verify.left() >= list.left() && verify.right() <= list.right());
+        cx.simulate_click(close.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("cloud-sync-message").is_none());
+        assert!(cx.debug_bounds("cloud-auth-verify").is_none());
+    }
+
+    #[test]
+    fn retry_and_cache_notice_follow_actual_failures_not_the_header_state() {
+        let mut snapshot = CloudSnapshot::default();
+        snapshot.e2ee_enabled = true;
+        assert!(CloudSyncNotice::from_snapshot(&snapshot).is_none());
+        snapshot.sync_errors.modules.push("笔记".into());
+        let ordinary = CloudSyncNotice::from_snapshot(&snapshot).unwrap();
+        assert!(ordinary.can_retry);
+        assert!(!ordinary.message.contains("端到端加密"));
+        assert!(!ordinary.message.contains("缓存"));
+
+        snapshot.sync_errors.modules.push("相册".into());
+        snapshot.sync_errors.e2ee_modules.push("相册".into());
+        snapshot.sync_errors.retained_cache = true;
+        let mixed = CloudSyncNotice::from_snapshot(&snapshot).unwrap();
+        assert!(mixed.can_retry);
+        assert!(mixed.needs_authorization);
+        assert!(mixed.message.contains("继续同步相册"));
+        assert!(mixed.message.contains("笔记同步失败"));
+        assert!(mixed.toast.contains("笔记同步失败"));
+        assert!(mixed.message.contains("已保留旧缓存"));
+    }
+
     #[test]
     fn completed_mutation_is_not_lost_to_older_full_sync() {
         let baseline = CloudSnapshot::default();

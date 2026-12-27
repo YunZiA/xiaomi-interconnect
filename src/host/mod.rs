@@ -22,4 +22,5 @@ pub mod storage;
 pub mod updater;
 pub(crate) mod lock_policy;
 pub(crate) mod legacy_digest;
+pub(crate) mod legacy_stream;
 pub(crate) mod logging;

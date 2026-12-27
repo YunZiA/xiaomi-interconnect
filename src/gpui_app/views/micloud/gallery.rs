@@ -27,6 +27,21 @@ mod lightbox;
 mod tests;
 mod transfers;
 
+fn thumbnail(media: &crate::application_api::CloudMediaView) -> Option<gpui::ImageSource> {
+    use base64::Engine;
+    if let Some(encoded) = &media.session_thumb {
+        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+        let format = match image::guess_format(&bytes).ok()? {
+            image::ImageFormat::Png => gpui::ImageFormat::Png,
+            image::ImageFormat::Jpeg => gpui::ImageFormat::Jpeg,
+            image::ImageFormat::WebP => gpui::ImageFormat::Webp,
+            _ => return None,
+        };
+        return Some(std::sync::Arc::new(gpui::Image::from_bytes(format, bytes)).into());
+    }
+    media.local_thumb_path.clone().map(Into::into)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum CloudGalleryTab {
     #[default]

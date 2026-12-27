@@ -327,6 +327,11 @@ pub(crate) enum RpcRequest {
         write_seq: u64,
         snapshot: CloudSnapshot,
     },
+    CloudAuthorize {
+        uid: String,
+        generation: u64,
+        action: crate::application_api::CloudAuthorization,
+    },
     CloudSync {
         uid: String,
         generation: u64,
@@ -498,6 +503,7 @@ pub(crate) enum RpcResponse {
     RingState(RingState),
     HotspotState(HotspotState),
     CloudSnapshotOpt(Option<CloudSnapshot>),
+    CloudAuthorized(Vec<String>),
     CloudSnapshot(CloudSnapshot),
     CloudFindDevice(CloudFindDeviceView),
     CloudNote(CloudNoteView),
