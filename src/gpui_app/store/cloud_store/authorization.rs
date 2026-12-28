@@ -3,6 +3,7 @@
 use super::CloudStore;
 use crate::application_api::CloudAuthorization;
 use crate::gpui_app::text_input::{TextInput, TextInputEvent};
+use crate::i18n::{current_locale, tr, Locale};
 use gpui::{AppContext, Context, Entity};
 
 #[derive(Default)]
@@ -21,7 +22,10 @@ impl CloudStore {
     }
 
     pub(super) fn show_code_input(&mut self, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| TextInput::new(cx, "6 位数字验证码", true).with_tab_index(1));
+        let input = cx.new(|cx| {
+            TextInput::new_localized(cx, || tr("6 位数字验证码", "6-digit code"), true)
+                .with_tab_index(1)
+        });
         cx.subscribe(&input, |store, _, event: &TextInputEvent, cx| {
             if matches!(event, TextInputEvent::Submitted(_)) {
                 store.authorize(true, cx);
@@ -50,8 +54,9 @@ impl CloudStore {
             };
             let code = input.read(cx).text();
             if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
-                self.feedback
-                    .update(cx, |bus, cx| bus.toast("请输入六位数字验证码".into(), cx));
+                self.feedback.update(cx, |bus, cx| {
+                    bus.toast(tr("请输入六位数字验证码", "Enter the 6-digit code.").into(), cx)
+                });
                 return;
             }
             CloudAuthorization::Verify(code)
@@ -74,12 +79,22 @@ impl CloudStore {
                 }
                 let show_input = verify || result.is_ok();
                 let hint = match (verify, result) {
-                    (false, Ok(models)) if !models.is_empty() => {
-                        format!("验证码已发送，请查看 {} 上的通知。", models.join("、"))
-                    }
-                    (false, Ok(_)) => "验证码已发送，请查看可信设备上的通知。".into(),
-                    (false, Err(_)) => "发送失败，请确认可信设备在线，稍后重试。".into(),
-                    (true, _) => "验证未完成，请检查验证码和网络，或重新发送。".into(),
+                    (false, Ok(models)) if !models.is_empty() => match current_locale() {
+                        Locale::ZhCn => format!("验证码已发送，请查看 {} 上的通知。", models.join("、")),
+                        Locale::EnUs => format!("Check the notification on {} for your code.", models.join(", ")),
+                    },
+                    (false, Ok(_)) => tr(
+                        "验证码已发送，请查看可信设备上的通知。",
+                        "Check your trusted device for the verification code.",
+                    ).into(),
+                    (false, Err(_)) => tr(
+                        "发送失败，请确认可信设备在线，稍后重试。",
+                        "Could not send the code. Check that your trusted device is online and try again.",
+                    ).into(),
+                    (true, _) => tr(
+                        "验证未完成，请检查验证码和网络，或重新发送。",
+                        "Check your code and connection or request a new code.",
+                    ).into(),
                 };
                 if let Some(notice) = store.error.as_mut() {
                     notice.message = hint;

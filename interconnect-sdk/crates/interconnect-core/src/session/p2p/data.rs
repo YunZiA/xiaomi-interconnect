@@ -9,7 +9,9 @@ use crate::{
         ChannelRpcClient, EncryptedChannelStream,
     },
     driver_api::{wifi_p2p::P2pAssociation, StopToken},
+    errors::{SdkError, SdkErrorCode},
     netbus::session_registry::PluginRouteGuard,
+    transport::p2p::{P2pProtectionWatchdog, TransferRateCoordinator},
     util::clock::unix_ms,
     wire::{
         kcp::{XiaomiKcpSession, XIAOMI_KCP_STREAM_HIGH_WATERMARK},
@@ -32,8 +34,10 @@ pub(super) struct ActiveRoute {
     pub keys: Option<DirectionalD2dKeys>,
 }
 
-/// 在业务读取结束前保持控制连接和入组关联。结束时按数据、控制、网络的顺序释放。
+/// 在业务读取结束前保持控制连接和入组关联。结束时按看门狗、数据、控制、网络的顺序释放，
+/// 确保释放底层无线关联前已停止后台主网巡检，避免拆网瞬态被误判为异常掉线。
 pub struct P2pDataChannel {
+    _watchdog: Option<P2pProtectionWatchdog>,
     data: XiaomiKcpSession,
     control: XiaomiKcpSession,
     _association: P2pAssociation,
@@ -43,6 +47,7 @@ pub struct P2pDataChannel {
     cipher: aes_gcm::Aes256Gcm,
     fallback: aes_gcm::Aes256Gcm,
     max_fragment_plaintext_len: usize,
+    rate_coordinator: Option<Arc<TransferRateCoordinator>>,
 }
 
 impl P2pDataChannel {
@@ -73,7 +78,7 @@ impl P2pDataChannel {
         let deadline = Instant::now() + timeout;
         let negotiated = loop {
             check()?;
-            anyhow::ensure!(Instant::now() < deadline, "P2P 数据通道协商超时");
+            anyhow::ensure!(Instant::now() < deadline, SdkError::new(SdkErrorCode::Timeout, "P2P 数据通道协商超时"));
             match data.receive_message(Duration::from_millis(100)) {
                 Ok(reply) => break parse_negotiation_response_info(&reply, id)?,
                 Err(error) if is_kcp_timeout(&error) => continue,
@@ -83,6 +88,7 @@ impl P2pDataChannel {
         check()?;
         let key = channel.transport_key();
         Ok(Self {
+            _watchdog: None,
             data,
             control,
             _association: association,
@@ -92,14 +98,26 @@ impl P2pDataChannel {
             cipher: new_channel_cipher(&key),
             fallback: new_channel_cipher(&channel.user_security_key()),
             max_fragment_plaintext_len: negotiated.max_fragment_plaintext_len(),
+            rate_coordinator: None,
         })
     }
 
-    /// 借用数据线路期间仍持有原控制连接和网络租约。
+    /// 挂载运行期后台主网巡检看门狗与跨业务速率协调器。
+    pub(super) fn attach_protection(
+        &mut self,
+        watchdog: P2pProtectionWatchdog,
+        rate_coordinator: Arc<TransferRateCoordinator>,
+    ) {
+        self._watchdog = Some(watchdog);
+        self.rate_coordinator = Some(rate_coordinator);
+    }
+
+    /// 借用数据线路期间仍持有原控制连接、后台巡检和网络租约。
     pub fn stream(&mut self) -> EncryptedChannelStream<'_> {
         EncryptedChannelStream::new(&mut self.data, self.key)
             .with_max_fragment_plaintext_len(self.max_fragment_plaintext_len)
             .with_transport_liveness(self.stop.clone(), Arc::new(AtomicBool::new(true)))
+            .with_rate_coordinator(self.rate_coordinator.clone())
     }
 
     pub fn send_rpc(&mut self, payload: &[u8]) -> anyhow::Result<()> {

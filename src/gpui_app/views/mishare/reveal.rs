@@ -9,6 +9,7 @@ use crate::gpui_app::components::{
     PAGE_HEADER_HEIGHT_PX,
 };
 use crate::gpui_app::theme::ThemePalette;
+use crate::i18n::{current_locale, tr, Locale};
 use gpui::{
     div, point, prelude::*, px, svg, App, Context, CursorStyle, Div, FontWeight, MouseButton,
     Pixels, Role, Window,
@@ -99,24 +100,37 @@ impl TargetGrid {
                     .items_center()
                     .text_size(px(FONT_CAPTION))
                     .text_color(palette.text_secondary)
-                    .child(format!("{count} 台设备")),
+                    .child(match current_locale() {
+                        Locale::ZhCn => format!("{count} 台设备"),
+                        Locale::EnUs => format!("{count} devices"),
+                    }),
             );
         }
         let expanded = self.expanded;
         let max_columns = self.max_columns;
         let (toggle_label, toggle_icon, aria) = if sheet_covering {
             (
-                format!("显示设备 ({count})"),
+                match current_locale() {
+                    Locale::ZhCn => format!("显示设备 ({count})"),
+                    Locale::EnUs => format!("Show Devices ({count})"),
+                },
                 "icons/chevron_down.svg",
-                "显示设备",
+                tr("显示设备", "Show devices"),
             )
         } else if expanded {
-            ("收起设备".to_string(), "icons/chevron_up.svg", "收起设备")
+            (
+                tr("收起设备", "Hide Devices").to_string(),
+                "icons/chevron_up.svg",
+                tr("收起设备", "Hide devices"),
+            )
         } else {
             (
-                format!("全部设备 ({count})"),
+                match current_locale() {
+                    Locale::ZhCn => format!("全部设备 ({count})"),
+                    Locale::EnUs => format!("All Devices ({count})"),
+                },
                 "icons/chevron_down.svg",
-                "展开全部设备",
+                tr("展开全部设备", "Show all devices"),
             )
         };
         let toggle = div()
@@ -165,7 +179,7 @@ impl TargetGrid {
                     .child(strip_arrow_button(
                         "mishare-strip-prev",
                         "icons/chevron_left.svg",
-                        "上一台设备",
+                        tr("上一台设备", "Previous device"),
                         strip.can_prev(),
                         -1,
                         max_columns,
@@ -176,7 +190,7 @@ impl TargetGrid {
                     .child(strip_arrow_button(
                         "mishare-strip-next",
                         "icons/chevron_right.svg",
-                        "下一台设备",
+                        tr("下一台设备", "Next device"),
                         strip.can_next(),
                         1,
                         max_columns,

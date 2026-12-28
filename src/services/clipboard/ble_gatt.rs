@@ -3,7 +3,7 @@
 mod trusted_networking;
 
 use super::ble_priority::BackgroundTicket;
-use interconnect_core::driver_api::{BleEndpoint, GattNotifications};
+use interconnect_core::driver_api::{BleEndpoint, GattConnectPending, GattNotifications};
 use interconnect_core::sdk::ble::{BleSessionManager, GattClient};
 use crate::continuity::auth::d2d_cipher::DirectionalD2dKeys;
 use crate::continuity::channel_rpc::{
@@ -1566,7 +1566,7 @@ impl ClipboardGattSession {
                         adapter.is_interactive_pending(),
                     )
                     .await;
-                    if is_clipboard_poll_preempted(&err) {
+                    if is_clipboard_poll_preempted(&err) || err.is::<GattConnectPending>() {
                         return Err(err);
                     }
                     last_err = Some(err);

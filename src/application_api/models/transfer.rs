@@ -203,17 +203,21 @@ impl MiShareTransferView {
 
     pub fn phase_label(&self) -> &'static str {
         match self.phase {
-            TransferPhase::Connecting => "正在连接",
-            TransferPhase::AwaitingAcceptance => "等待接收确认",
-            TransferPhase::Transferring => "正在传输",
-            TransferPhase::AwaitingConfirmation => "等待完成确认",
-            TransferPhase::Completed => "已完成",
-            TransferPhase::Failed if self.error == Some(AppError::TransferRejected) => {
-                "对端已拒绝接收"
+            TransferPhase::Connecting => crate::i18n::tr("正在连接", "Connecting"),
+            TransferPhase::AwaitingAcceptance => {
+                crate::i18n::tr("等待接收确认", "Waiting for acceptance")
             }
-            TransferPhase::Failed => "传输失败",
-            TransferPhase::Cancelled => "已取消",
-            TransferPhase::OutcomeUnknown => "远端结果未知",
+            TransferPhase::Transferring => crate::i18n::tr("正在传输", "Transferring"),
+            TransferPhase::AwaitingConfirmation => {
+                crate::i18n::tr("等待完成确认", "Confirming completion")
+            }
+            TransferPhase::Completed => crate::i18n::tr("已完成", "Completed"),
+            TransferPhase::Failed if self.error == Some(AppError::TransferRejected) => {
+                crate::i18n::tr("对端已拒绝接收", "Declined by peer")
+            }
+            TransferPhase::Failed => crate::i18n::tr("传输失败", "Failed"),
+            TransferPhase::Cancelled => crate::i18n::tr("已取消", "Cancelled"),
+            TransferPhase::OutcomeUnknown => crate::i18n::tr("远端结果未知", "Status unknown"),
         }
     }
 

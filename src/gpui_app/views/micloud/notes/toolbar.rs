@@ -7,61 +7,69 @@ use crate::gpui_app::components::{
     ui_button, ButtonSize, ButtonVariant, WIN_CONTROLS_SAFE_RIGHT_PX,
 };
 use crate::gpui_app::store::Confirmable;
+use crate::i18n::tr;
 use crate::note_document::Format;
 
-const FORMATS: [(Format, &str, &str, &str); 18] = [
-    (Format::Image, "note-image", "notes/image.svg", "插入图片"),
+const FORMATS: [(Format, &str, &str, &str, &str); 18] = [
+    (Format::Image, "note-image", "notes/image.svg", "插入图片", "Insert image"),
     (
         Format::Highlight,
         "note-highlight",
         "notes/highlight.svg",
         "荧光笔",
+        "Highlight",
     ),
-    (Format::Heading(1), "note-h1", "notes/h1.svg", "一级标题"),
-    (Format::Heading(2), "note-h2", "notes/h2.svg", "二级标题"),
-    (Format::Heading(3), "note-h3", "notes/h3.svg", "三级标题"),
-    (Format::Bold, "note-bold", "notes/bold.svg", "粗体"),
-    (Format::Italic, "note-italic", "notes/italic.svg", "斜体"),
+    (Format::Heading(1), "note-h1", "notes/h1.svg", "一级标题", "Heading 1"),
+    (Format::Heading(2), "note-h2", "notes/h2.svg", "二级标题", "Heading 2"),
+    (Format::Heading(3), "note-h3", "notes/h3.svg", "三级标题", "Heading 3"),
+    (Format::Bold, "note-bold", "notes/bold.svg", "粗体", "Bold"),
+    (Format::Italic, "note-italic", "notes/italic.svg", "斜体", "Italic"),
     (
         Format::Underline,
         "note-underline",
         "notes/underline.svg",
         "下划线",
+        "Underline",
     ),
-    (Format::Task, "note-task", "notes/task.svg", "任务清单"),
-    (Format::Strike, "note-strike", "notes/strike.svg", "删除线"),
+    (Format::Task, "note-task", "notes/task.svg", "任务清单", "Checklist"),
+    (Format::Strike, "note-strike", "notes/strike.svg", "删除线", "Strikethrough"),
     (
         Format::Bullet,
         "note-bullet",
         "notes/bullet.svg",
         "无序列表",
+        "Bulleted list",
     ),
     (
         Format::Number,
         "note-number",
         "notes/number.svg",
         "有序列表",
+        "Numbered list",
     ),
-    (Format::Rule, "note-rule", "notes/rule.svg", "分隔线"),
-    (Format::Quote, "note-quote", "notes/quote.svg", "引用"),
+    (Format::Rule, "note-rule", "notes/rule.svg", "分隔线", "Divider"),
+    (Format::Quote, "note-quote", "notes/quote.svg", "引用", "Quote"),
     (
         Format::Center,
         "note-center",
         "notes/center.svg",
         "居中对齐",
+        "Align center",
     ),
-    (Format::Right, "note-right", "notes/right.svg", "右对齐"),
+    (Format::Right, "note-right", "notes/right.svg", "右对齐", "Align right"),
     (
         Format::Indent,
         "note-indent",
         "notes/indent.svg",
         "增加缩进",
+        "Increase indent",
     ),
     (
         Format::Outdent,
         "note-outdent",
         "notes/outdent.svg",
         "减少缩进",
+        "Decrease indent",
     ),
 ];
 
@@ -151,7 +159,7 @@ impl CloudNotesView {
 
     fn format_bar(
         &self,
-        items: &[(Format, &'static str, &'static str, &'static str)],
+        items: &[(Format, &'static str, &'static str, &'static str, &'static str)],
         width: f32,
         enabled: bool,
         palette: ThemePalette,
@@ -172,7 +180,7 @@ impl CloudNotesView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         for group in items.chunks(columns) {
             let mut row = div().flex().items_center();
-            for &(format, id, path, label) in group {
+            for &(format, id, path, label_zh, label_en) in group {
                 let enabled = enabled && input.can_format(format);
                 let active = input.format_active(format);
                 let tint = if active {
@@ -184,7 +192,7 @@ impl CloudNotesView {
                     row = row.child(div().mx(px(4.0)).w(px(1.0)).h(px(16.0)).bg(palette.border));
                 }
                 row = row.child(
-                    editor::tool(id, path, label, tint, palette)
+                    editor::tool(id, path, tr(label_zh, label_en), tint, palette)
                         .when(active, |b| b.bg(palette.accent_bg))
                         .w(px(button_width))
                         .when(!enabled, |b| b.opacity(0.38).cursor_default())
@@ -219,9 +227,9 @@ impl CloudNotesView {
                 "ntb-save-icon",
                 "notes/save.svg",
                 if self.note_saving {
-                    "保存中…"
+                    tr("保存中…", "Saving…")
                 } else {
-                    "保存笔记"
+                    tr("保存笔记", "Save note")
                 },
                 if dirty {
                     palette.accent
@@ -245,7 +253,7 @@ impl CloudNotesView {
             let reload = if discard {
                 ui_button(
                     "ntb-reload",
-                    "确认放弃草稿",
+                    tr("确认放弃草稿", "Discard Draft"),
                     ButtonVariant::DangerTint,
                     ButtonSize::Sm,
                     palette,
@@ -254,7 +262,7 @@ impl CloudNotesView {
                 editor::tool(
                     "ntb-reload",
                     "notes/reload.svg",
-                    "重新加载这篇笔记",
+                    tr("重新加载这篇笔记", "Reload note"),
                     palette.text_primary,
                     palette,
                 )
@@ -268,7 +276,7 @@ impl CloudNotesView {
                     editor::tool(
                         "ntb-delete-icon",
                         "notes/trash.svg",
-                        "移入最近删除",
+                        tr("移入最近删除", "Move to Recently Deleted"),
                         palette.text_primary,
                         palette,
                     )
@@ -296,7 +304,7 @@ impl CloudNotesView {
             .child(
                 ui_button(
                     "ntb-restore-btn",
-                    "恢复",
+                    tr("恢复", "Restore"),
                     ButtonVariant::AccentTint,
                     ButtonSize::Sm,
                     palette,
@@ -309,9 +317,9 @@ impl CloudNotesView {
                 ui_button(
                     "ntb-purge-btn",
                     if confirming {
-                        "确认永久删除"
+                        tr("确认永久删除", "Confirm Permanent Delete")
                     } else {
-                        "永久删除"
+                        tr("永久删除", "Delete Permanently")
                     },
                     ButtonVariant::DangerTint,
                     ButtonSize::Sm,

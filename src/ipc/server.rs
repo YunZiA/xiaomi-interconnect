@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 use crate::application_api::{
-    AppClient, AppError, AppResult, ConfirmationReply, LoginSession, QrLoginSession,
+    AppClient, AppError, AppResult, ConfirmationReply, LoginSession, MiShareSendMode, QrLoginSession,
 };
 use crate::application_events::Domain;
 use crate::runtime::{Runtime, runtime_build_id};
@@ -170,7 +170,15 @@ struct ServerState {
 }
 
 impl ServerState {
-    fn state_sync_fields(&self) -> (u64, Option<String>, i32, PathBuf) {
+    fn state_sync_fields(
+        &self,
+    ) -> (
+        u64,
+        Option<String>,
+        i32,
+        PathBuf,
+        crate::i18n::LanguagePreference,
+    ) {
         let account_generation = self.client.account().generation();
         let current_uid = self
             .runtime
@@ -179,16 +187,18 @@ impl ServerState {
             .map(|cred| cred.user_id);
         let history_ttl_seconds = self.runtime.get_history_ttl_seconds();
         let mishare_save_dir = self.client.transfer().save_dir();
+        let language = self.runtime.language();
         (
             account_generation,
             current_uid,
             history_ttl_seconds,
             mishare_save_dir,
+            language,
         )
     }
 
     fn build_hello_ack(&self) -> WireMessage {
-        let (account_generation, current_uid, history_ttl_seconds, mishare_save_dir) =
+        let (account_generation, current_uid, history_ttl_seconds, mishare_save_dir, language) =
             self.state_sync_fields();
         WireMessage::HelloAck {
             build_id: runtime_build_id().to_string(),
@@ -197,18 +207,20 @@ impl ServerState {
             current_uid,
             history_ttl_seconds,
             mishare_save_dir,
+            language,
             server_pid: std::process::id(),
         }
     }
 
     fn build_state_sync(&self) -> ServerEvent {
-        let (account_generation, current_uid, history_ttl_seconds, mishare_save_dir) =
+        let (account_generation, current_uid, history_ttl_seconds, mishare_save_dir, language) =
             self.state_sync_fields();
         ServerEvent::StateSync {
             account_generation,
             current_uid,
             history_ttl_seconds,
             mishare_save_dir,
+            language,
         }
     }
     fn enqueue_or_broadcast_open_mishare_send(&self, paths: Vec<PathBuf>) {
@@ -735,7 +747,7 @@ async fn dispatch_request(
         }
         RpcRequest::AccountLogout => {
             client.account().logout().await?;
-            let (account_generation, current_uid, _, _) = state.state_sync_fields();
+            let (account_generation, current_uid, _, _, _) = state.state_sync_fields();
             Ok(RpcResponse::AccountLoggedOut {
                 account_generation,
                 current_uid,
@@ -762,7 +774,7 @@ async fn dispatch_request(
                     .clone()
             };
             let outcome = session.submit(action, account, secret, remember).await?;
-            let (account_generation, current_uid, _, _) = state.state_sync_fields();
+            let (account_generation, current_uid, _, _, _) = state.state_sync_fields();
             Ok(RpcResponse::LoginOutcome {
                 outcome,
                 account_generation,
@@ -823,7 +835,7 @@ async fn dispatch_request(
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .finish(session_id);
             let outcome = result?;
-            let (account_generation, current_uid, _, _) = state.state_sync_fields();
+            let (account_generation, current_uid, _, _, _) = state.state_sync_fields();
             Ok(RpcResponse::QrWaitOutcome {
                 outcome,
                 account_generation,
@@ -902,7 +914,12 @@ async fn dispatch_request(
 
         // 互传领域
         RpcRequest::TransferSendFiles { target, paths } => {
-            let accepted = client.transfer().send_files(target, paths).await?;
+            let accepted = client.transfer().send_files(target, paths, MiShareSendMode::Auto).await?;
+            Ok(RpcResponse::AcceptedTransfers { ids: accepted.ids })
+        }
+        RpcRequest::TransferSendDirect { target, paths, device_mode, account_generation } => {
+            let mode = MiShareSendMode::P2pOnly { device_mode, account_generation };
+            let accepted = client.transfer().send_files(Some(target), paths, mode).await?;
             Ok(RpcResponse::AcceptedTransfers { ids: accepted.ids })
         }
         RpcRequest::TransferList => {
@@ -1298,6 +1315,20 @@ async fn dispatch_request(
             client.settings().set_transfer_preferences(mode, preferences).await?;
             Ok(RpcResponse::Unit)
         }
+        RpcRequest::SettingsSetWifiDirectMode { mode, direct_mode } => {
+            client
+                .settings()
+                .set_wifi_direct_mode(mode, direct_mode)
+                .await?;
+            Ok(RpcResponse::Unit)
+        }
+        RpcRequest::SettingsSetNetworkAdvanced { mode, advanced } => {
+            client
+                .settings()
+                .set_network_advanced_settings(mode, advanced)
+                .await?;
+            Ok(RpcResponse::Unit)
+        }
         RpcRequest::SettingsSetBool { key, value } => {
             let settings = client.settings();
             match key {
@@ -1329,6 +1360,10 @@ async fn dispatch_request(
         }
         RpcRequest::SettingsSetMishareSaveDir { path } => {
             client.settings().set_mishare_save_dir(path).await?;
+            Ok(RpcResponse::Unit)
+        }
+        RpcRequest::SettingsSetLanguage { language } => {
+            client.settings().set_language(language).await?;
             Ok(RpcResponse::Unit)
         }
 
@@ -1396,6 +1431,17 @@ async fn dispatch_request(
             crate::platform::firewall::invalidate_firewall_cache();
             state.runtime.changes.notify(Domain::Device);
             Ok(RpcResponse::Unit)
+        }
+        RpcRequest::DiagnosticsRunWifiSelfTest { include_stage2 } => {
+            let report = client
+                .diagnostics()
+                .run_wifi_self_test(include_stage2)
+                .await?;
+            Ok(RpcResponse::WifiSelfTestReport(report))
+        }
+        RpcRequest::DiagnosticsCancelWifiSelfTest => {
+            let report = client.diagnostics().cancel_wifi_self_test().await?;
+            Ok(RpcResponse::WifiSelfTestReport(report))
         }
     }
 }

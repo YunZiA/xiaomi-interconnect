@@ -36,11 +36,11 @@ impl HistoryFilter {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "全部",
-            Self::Text => "文字",
-            Self::Image => "图片",
-            Self::File => "文件",
-            Self::Favorites => "收藏",
+            Self::All => crate::i18n::tr("全部", "All"),
+            Self::Text => crate::i18n::tr("文字", "Text"),
+            Self::Image => crate::i18n::tr("图片", "Images"),
+            Self::File => crate::i18n::tr("文件", "Files"),
+            Self::Favorites => crate::i18n::tr("收藏", "Favorites"),
         }
     }
 }
@@ -291,12 +291,25 @@ impl ClipboardItemView {
         Path::new(&self.content).exists()
     }
 
+    /// 动态派生的紧凑来源标签（切语言时无需重读历史即可即时更新）。
+    pub fn localized_source_short(&self) -> String {
+        if !self.is_across_devices {
+            crate::i18n::tr("本机", "This PC").to_owned()
+        } else {
+            self.source_device_name
+                .as_deref()
+                .map(strip_owner_prefix)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| crate::i18n::device::default_phone_name().to_owned())
+        }
+    }
+
     pub fn file_name(&self) -> String {
         Path::new(&self.content)
             .file_name()
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or("文件")
+            .unwrap_or_else(|| crate::i18n::tr("文件", "File"))
             .to_owned()
     }
 
@@ -315,15 +328,7 @@ impl ClipboardItemView {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         let diff_secs = ((now_ms - self.created_at_ms).max(0)) / 1000;
-        if diff_secs < 60 {
-            "刚刚".to_owned()
-        } else if diff_secs < 3600 {
-            format!("{} 分钟前", diff_secs / 60)
-        } else if diff_secs < 86400 {
-            format!("{} 小时前", diff_secs / 3600)
-        } else {
-            format!("{} 天前", diff_secs / 86400)
-        }
+        crate::i18n::common::relative_time(diff_secs)
     }
 
     /// 查询词由调用方统一去除两侧空格并转换为小写。
@@ -336,15 +341,18 @@ impl ClipboardItemView {
 
 fn source_label(across_devices: bool, name: Option<&str>, kind: Option<&str>) -> String {
     if !across_devices {
-        return "本机".into();
+        return crate::i18n::tr("本机", "This PC").into();
     }
     if let Some(name) = name.filter(|s| !s.is_empty()) {
-        return format!("来自 {name}");
+        return match crate::i18n::current_locale() {
+            crate::i18n::Locale::ZhCn => format!("来自 {name}"),
+            crate::i18n::Locale::EnUs => format!("From {name}"),
+        };
     }
     match kind {
-        Some("phone") => "来自手机".into(),
-        Some("pad") => "来自平板".into(),
-        Some("pc") => "来自电脑".into(),
-        _ => "来自其他设备".into(),
+        Some("phone") => crate::i18n::tr("来自手机", "From Phone").into(),
+        Some("pad") => crate::i18n::tr("来自平板", "From Tablet").into(),
+        Some("pc") => crate::i18n::tr("来自电脑", "From PC").into(),
+        _ => crate::i18n::tr("来自其他设备", "From Another Device").into(),
     }
 }

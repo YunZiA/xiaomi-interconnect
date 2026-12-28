@@ -6,6 +6,7 @@ use crate::gpui_app::store::test_support::TestBackend;
 use gpui::{point, px, size, FileDropEvent, MouseButton, TestAppContext, VisualTestContext};
 use std::time::Duration;
 
+mod direct;
 mod snap;
 
 fn assert_cards_extend_behind_corners(cx: &mut VisualTestContext) {
@@ -96,6 +97,11 @@ fn mishare_shows_compact_cards_responsive_columns_and_routes_clicks_and_drops(
         let toggle = cx.debug_bounds("mishare-device-toggle").unwrap();
         assert!(toggle.left() > cx.debug_bounds("page-title").unwrap().right());
         assert!(toggle.right() < cx.debug_bounds("page-actions").unwrap().left());
+        let direct = cx.debug_bounds("mishare-direct").unwrap();
+        let directory = cx.debug_bounds("mishare-open-dl-dir").unwrap();
+        assert!(cx.debug_bounds("mishare-strip-next").unwrap().right() < direct.left());
+        assert!(direct.right() < directory.left());
+        assert!(directory.right() <= cx.debug_bounds("page-tools").unwrap().right() + px(1.0));
         assert!(cx.debug_bounds("mishare-strip-prev").is_some());
         assert!(cx.debug_bounds("mishare-strip-next").is_some());
         assert!(cx.debug_bounds("device-card-2").is_none());

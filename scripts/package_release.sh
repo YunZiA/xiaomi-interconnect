@@ -39,12 +39,15 @@ GIT_REVISION=$(git -C "$ROOT_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo 
 BUILD_ID="${CLIPBOARD_SYNC_BUILD_ID:-${PACKAGE_VERSION}+${GIT_REVISION}.$(date -u +%Y%m%d%H%M%S)}"
 
 (cd "$ROOT_DIR" && CLIPBOARD_SYNC_BUILD_ID="$BUILD_ID" cargo build --release \
-  --bin xiaomi_interconnect "${TARGET_ARGS[@]}")
+  --features linux-p2p-helper --bin xiaomi_interconnect --bin xiaomi-p2p-client "${TARGET_ARGS[@]}")
 
 mkdir -p "$BUNDLE_DIR/data/assets/desktop" "$BUNDLE_DIR/data/assets/images"
 install -s --strip-program="$STRIP_TOOL" -m 0755 \
   "$TARGET_DIR$TARGET_SUBDIR/release/xiaomi_interconnect" "$BUNDLE_DIR/xiaomi_interconnect"
 check_linux_elf "$BUNDLE_DIR/xiaomi_interconnect"
+install -s --strip-program="$STRIP_TOOL" -m 0755 \
+  "$TARGET_DIR$TARGET_SUBDIR/release/xiaomi-p2p-client" "$BUNDLE_DIR/xiaomi-p2p-client"
+check_linux_elf "$BUNDLE_DIR/xiaomi-p2p-client"
 cp -a "$ROOT_DIR/assets/desktop/." "$BUNDLE_DIR/data/assets/desktop/"
 install -m 0644 "$ROOT_DIR/assets/images/app_icon.png" \
   "$BUNDLE_DIR/data/assets/images/app_icon.png"
@@ -66,6 +69,7 @@ cat > "$STAGE_DIR/README.txt" <<EOF
 卸载：
   ~/.local/opt/xiaomi-interconnect/uninstall.sh
 
+使用原生 P2P 客户端时可能需要通过系统授权对话框确认本次入组；无需为桌面程序设置管理员权限。
 本安装包会保留 ~/.local/share/clipboard-sync 中的历史和账号数据。
 登录自启动时以 --hidden 启动同一进程，主窗口最小化，托盘与运行时继续工作。
 EOF
@@ -112,6 +116,7 @@ Maintainer: Xiaomi Interconnect Linux Maintainers
 Depends: libgtk-3-0 | libgtk-3-0t64, libglib2.0-0 | libglib2.0-0t64, libgdk-pixbuf-2.0-0 | libgdk-pixbuf-2.0-0t64,
  libx11-6, libxfixes3, libxrandr2, libxtst6, libxcb1, libxkbcommon0, libxkbcommon-x11-0,
  libdbus-1-3, libsecret-1-0, libavahi-client3, libsqlite3-0, ca-certificates
+Recommends: network-manager, wpasupplicant, iw, iproute2, pkexec, polkitd
 Description: 小米互联 Linux 剪贴板同步服务
  Xiaomi Interconnect synchronizes trusted Xiaomi device clipboard content
  with the Linux desktop clipboard.

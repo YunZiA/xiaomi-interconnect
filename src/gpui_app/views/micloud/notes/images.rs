@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::application_api::{AppResult, CloudSession};
+use crate::i18n::{current_locale, tr, Locale};
 use crate::note_document::MAX_IMAGE_BYTES;
 use anyhow::{ensure, Context as _};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -13,21 +14,32 @@ use std::{
 };
 
 fn preview(bytes: &[u8]) -> anyhow::Result<Arc<RenderImage>> {
-    ensure!(bytes.len() <= MAX_IMAGE_BYTES, "图片不能超过 16 MB");
+    ensure!(
+        bytes.len() <= MAX_IMAGE_BYTES,
+        "{}",
+        tr("图片不能超过 16 MB", "Image must be 16 MB or smaller")
+    );
     let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     ensure!(
         matches!(
             reader.format(),
             Some(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::Gif)
         ),
-        "请选择 JPEG、PNG 或 GIF 图片"
+        "{}",
+        tr(
+            "请选择 JPEG、PNG 或 GIF 图片",
+            "Please select a JPEG, PNG, or GIF image"
+        )
     );
-    let (w, h) = reader.into_dimensions().context("无法读取图片尺寸")?;
+    let (w, h) = reader
+        .into_dimensions()
+        .context(tr("无法读取图片尺寸", "Unable to read image dimensions"))?;
     ensure!(
         w > 0 && h > 0 && u64::from(w) * u64::from(h) <= 40_000_000,
-        "图片尺寸过大或无效"
+        "{}",
+        tr("图片尺寸过大或无效", "Image dimensions are invalid or too large")
     );
-    let image = image::load_from_memory(bytes).context("无法读取图片")?;
+    let image = image::load_from_memory(bytes).context(tr("无法读取图片", "Unable to read image"))?;
     let mut pixels = if w > 1400 || h > 1400 {
         image.thumbnail(1400, 1400)
     } else {
@@ -44,7 +56,7 @@ fn preview(bytes: &[u8]) -> anyhow::Result<Arc<RenderImage>> {
 fn read_image(path: std::path::PathBuf) -> anyhow::Result<(Arc<[u8]>, Arc<RenderImage>)> {
     let mut data = Vec::new();
     std::fs::File::open(path)
-        .context("无法打开图片")?
+        .context(tr("无法打开图片", "Unable to open image"))?
         .take(MAX_IMAGE_BYTES as u64 + 1)
         .read_to_end(&mut data)?;
     let image = preview(&data)?;
@@ -75,7 +87,7 @@ impl CloudNotesView {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("插入笔记图片".into()),
+            prompt: Some(tr("插入笔记图片", "Insert image").into()),
         });
         let generation = self.note_load_generation;
         let account = self.account_generation;
@@ -99,7 +111,13 @@ impl CloudNotesView {
                         input.insert_image(data, image, window, cx);
                         window.focus(&input.focus_handle(cx), cx);
                     }),
-                    Err(e) => this.show_toast(format!("插入图片失败：{e}"), cx),
+                    Err(e) => this.show_toast(
+                        match current_locale() {
+                            Locale::ZhCn => format!("插入图片失败：{e}"),
+                            Locale::EnUs => format!("Failed to insert image: {e}"),
+                        },
+                        cx,
+                    ),
                 }
             });
         })

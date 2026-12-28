@@ -200,7 +200,7 @@ impl Runtime {
                     .into_iter()
                     .map(std::path::PathBuf::from)
                     .collect();
-                super::command_response(self.send_mishare_files(&paths, target), |batch| {
+                super::command_response(self.send_mishare_files(&paths, target, Default::default()), |batch| {
                     serde_json::json!({
                         "status": "accepted",
                         "transfer_id": batch.transfer_id,

@@ -77,9 +77,13 @@ impl DataReceiver {
                 Ok(())
             };
             if self.socket.is_none() {
-                self.socket = Some(self.accept(&mut check)?);
+                self.socket = Some(self.accept(
+                    &mut check,
+                    transfer.rate_coordinator().as_deref(),
+                )?);
             }
             let socket = self.socket.as_mut().context("互传数据连接尚未就绪")?;
+            let mut last_recv_buf: Option<usize> = None;
             loop {
                 let mut hdr = [0; DATA_HEADER_LEN];
                 read_frame_bytes(socket, &mut hdr, &mut check)?;
@@ -94,6 +98,23 @@ impl DataReceiver {
                 }
                 writer.write_all(bytes)?;
                 done += bytes.len() as i64;
+                if let Some(coord) = transfer.rate_coordinator() {
+                    let (recv_buf, delay) = coord.recommended_tcp_recv_window_and_delay();
+                    if last_recv_buf != Some(recv_buf) {
+                        let _ = socket2::SockRef::from(&*socket).set_recv_buffer_size(recv_buf);
+                        last_recv_buf = Some(recv_buf);
+                    }
+                    if !delay.is_zero() {
+                        let wait_until = Instant::now() + delay;
+                        while Instant::now() < wait_until {
+                            check()?;
+                            let slice = wait_until
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(5));
+                            std::thread::sleep(slice);
+                        }
+                    }
+                }
                 if last.elapsed() >= Duration::from_millis(50) || done == file.size {
                     last = Instant::now();
                     transfer.report_progress(&id, &file.name, done, file.size, false);
@@ -130,7 +151,11 @@ impl DataReceiver {
         Ok(())
     }
 
-    fn accept(&self, check: &mut impl FnMut() -> Result<()>) -> Result<TcpStream> {
+    fn accept(
+        &self,
+        check: &mut impl FnMut() -> Result<()>,
+        coordinator: Option<&interconnect_core::sdk::TransferRateCoordinator>,
+    ) -> Result<TcpStream> {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             check()?;
@@ -139,6 +164,10 @@ impl DataReceiver {
                 Ok((socket, addr)) if addr.ip() == self.peer => {
                     socket.set_nonblocking(false)?;
                     socket.set_read_timeout(Some(Duration::from_millis(100)))?;
+                    if let Some(coord) = coordinator {
+                        let (recv_buf, _) = coord.recommended_tcp_recv_window_and_delay();
+                        let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(recv_buf);
+                    }
                     return Ok(socket);
                 }
                 Ok(_) => continue,

@@ -194,3 +194,21 @@ fn user_pan_survives_updates_until_refocus(cx: &mut TestAppContext) {
         assert_eq!(map.zoom, DEFAULT_CITY_ZOOM);
     });
 }
+
+#[gpui::test]
+fn english_locale_keeps_layer_buttons_equal_width_and_in_bounds(cx: &mut TestAppContext) {
+    use crate::i18n::{set_language_preference, LanguagePreference};
+
+    set_language_preference(LanguagePreference::EnUs);
+    let (_map, cx) = cx.add_window_view(|_, cx| map(cx));
+    cx.simulate_resize(size(px(644.0), px(558.0)));
+    cx.run_until_parked();
+    let std_btn = cx.debug_bounds("map-layer-std").unwrap();
+    let sat_btn = cx.debug_bounds("map-layer-sat").unwrap();
+    let viewport = cx.debug_bounds("tile-map-viewport").unwrap();
+    assert_eq!(std_btn.size, sat_btn.size);
+    assert!(std_btn.size.width >= px(76.0));
+    assert!(std_btn.right() <= sat_btn.left());
+    assert!(sat_btn.right() <= viewport.right());
+    set_language_preference(LanguagePreference::System);
+}

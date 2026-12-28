@@ -12,6 +12,7 @@ use crate::application_api::{
 use crate::gpui_app::store::{ConfirmGuard, ViewServices};
 use crate::gpui_app::text_input::{TextInput, TextInputEvent};
 use crate::gpui_app::views::page::{impl_page_services, PageEvent, WorkspacePage};
+use crate::i18n::tr;
 
 mod form;
 mod layout;
@@ -90,9 +91,17 @@ impl_page_services!(LoginView);
 
 impl LoginView {
     pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
-        let account_input = cx.new(|cx| TextInput::new(cx, "小米账号", false).with_tab_index(1));
-        let password_input = cx.new(|cx| TextInput::new(cx, "密码", true).with_tab_index(2));
-        let code_input = cx.new(|cx| TextInput::new(cx, "6 位验证码", false).with_tab_index(3));
+        let account_input = cx.new(|cx| {
+            TextInput::new_localized(cx, || tr("小米账号", "Xiaomi Account"), false)
+                .with_tab_index(1)
+        });
+        let password_input = cx.new(|cx| {
+            TextInput::new_localized(cx, || tr("密码", "Password"), true).with_tab_index(2)
+        });
+        let code_input = cx.new(|cx| {
+            TextInput::new_localized(cx, || tr("6 位验证码", "6-digit code"), false)
+                .with_tab_index(3)
+        });
         // 监听账号框内容变化，确保右侧一键清空按钮即时显隐。
         cx.subscribe(&account_input, |_, _, event: &TextInputEvent, cx| {
             if matches!(event, TextInputEvent::Changed(_)) {
@@ -397,12 +406,19 @@ impl LoginView {
         if matches!(stage, LoginStage::Credentials)
             && (account.trim().is_empty() || password.is_empty())
         {
-            self.login_error = Some("请输入小米账号和密码".to_owned());
+            self.login_error = Some(
+                tr(
+                    "请输入小米账号和密码",
+                    "Please enter your Xiaomi Account and password",
+                )
+                .to_owned(),
+            );
             cx.notify();
             return;
         }
         if matches!(stage, LoginStage::EnterCode(_)) && code.trim().is_empty() {
-            self.login_error = Some("请输入收到的验证码".to_owned());
+            self.login_error =
+                Some(tr("请输入收到的验证码", "Please enter the verification code").to_owned());
             cx.notify();
             return;
         }
@@ -426,9 +442,9 @@ impl LoginView {
         let resend = matches!(action, LoginAction::Resend);
         self.login_error = None;
         let message = if resend {
-            "正在重新发送验证码…"
+            tr("正在重新发送验证码…", "Resending verification code…")
         } else {
-            "正在连接小米账号服务…"
+            tr("正在连接小米账号服务…", "Connecting to Xiaomi Account…")
         };
         self.set_busy_message(Some(message.into()), cx);
         cx.notify();
@@ -457,12 +473,21 @@ impl LoginView {
                         this.login_stage = LoginStage::EnterCode(channel);
                         this.start_resend_countdown(cooldown_secs, cx);
                         if rate_limited {
-                            this.login_error = Some("请使用已收到的验证码".into());
+                            this.login_error = Some(
+                                tr("请使用已收到的验证码", "Please use the code already sent")
+                                    .into(),
+                            );
                         } else if resend {
                             this.code_input.update(cx, |i, cx| i.clear(cx));
-                            this.show_toast("验证码已重新发送，请查收", cx);
+                            this.show_toast(
+                                tr("验证码已重新发送，请查收", "Verification code resent"),
+                                cx,
+                            );
                         } else {
-                            this.show_toast("验证码已发送，请查收", cx);
+                            this.show_toast(
+                                tr("验证码已发送，请查收", "Verification code sent"),
+                                cx,
+                            );
                         }
                     }
                     Err(err) => {

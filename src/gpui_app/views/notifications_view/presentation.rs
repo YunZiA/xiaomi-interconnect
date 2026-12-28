@@ -1,6 +1,7 @@
 //! 通知历史只在展示时拆分标题、归并日期，搜索和复制始终使用原文。
 
 use crate::application_api::{local_history_time, NotificationHistoryView};
+use crate::i18n::{current_locale, tr, Locale};
 use chrono::{Datelike, NaiveDate};
 
 /// 每条历史仍占一个虚拟列表项。日期标题属于组内第一项，续页不会改变之前各项的索引。
@@ -36,14 +37,22 @@ impl<'a> NotificationRow<'a> {
         let last_in_day = !items.get(idx + 1).is_some_and(same_day);
         let time_label = match local {
             Some(dt) => dt.format("%H:%M").to_string(),
-            None if item.time_label.trim().is_empty() => "刚刚".into(),
+            None if item.time_label.trim().is_empty() => tr("刚刚", "Just now").into(),
             None => item.time_label.trim().into(),
         };
         let raw = item.title.trim();
         let (title, message_count) =
             split_message_count(raw).map_or((raw, None), |(title, count)| (title, Some(count)));
-        let app = item.app_label.trim();
-        let device = item.device_name.trim();
+        let app = if !item.package_name.is_empty() && !item.app_label.trim().is_empty() {
+            crate::host::notify::app_display_name(&item.package_name)
+        } else {
+            item.app_label.trim()
+        };
+        let device = if item.device_name.trim().is_empty() {
+            ""
+        } else {
+            item.localized_device_name()
+        };
         Self {
             item,
             day,
@@ -57,7 +66,12 @@ impl<'a> NotificationRow<'a> {
             .then_some(app),
             device_label: (show_device_name && !device.is_empty()).then_some(device),
             time_label,
-            badge_char: app.chars().chain(title.chars()).next().unwrap_or('通'),
+            badge_char: app.chars().chain(title.chars()).next().unwrap_or(
+                match current_locale() {
+                    Locale::ZhCn => '通',
+                    Locale::EnUs => 'N',
+                },
+            ),
         }
     }
 
@@ -72,11 +86,17 @@ impl<'a> NotificationRow<'a> {
 
 fn day_label(day: Option<NaiveDate>, today: NaiveDate) -> String {
     match day {
-        None => "其他通知".into(),
-        Some(day) if day == today => "今天".into(),
-        Some(day) if Some(day) == today.pred_opt() => "昨天".into(),
-        Some(day) if day.year() == today.year() => day.format("%-m月%-d日").to_string(),
-        Some(day) => day.format("%Y年%-m月%-d日").to_string(),
+        None => tr("其他通知", "Other").into(),
+        Some(day) if day == today => tr("今天", "Today").into(),
+        Some(day) if Some(day) == today.pred_opt() => tr("昨天", "Yesterday").into(),
+        Some(day) if day.year() == today.year() => match current_locale() {
+            Locale::ZhCn => day.format("%-m月%-d日").to_string(),
+            Locale::EnUs => day.format("%b %-d").to_string(),
+        },
+        Some(day) => match current_locale() {
+            Locale::ZhCn => day.format("%Y年%-m月%-d日").to_string(),
+            Locale::EnUs => day.format("%b %-d, %Y").to_string(),
+        },
     }
 }
 

@@ -138,10 +138,11 @@ pub(crate) fn ui_clear_history_button(
     confirming: bool,
     palette: ThemePalette,
 ) -> Stateful<Div> {
+    let confirm_clear = crate::i18n::tr("确认清空", "Confirm Clear");
     let button = if confirming {
         ui_button(
             id,
-            "确认清空",
+            confirm_clear,
             ButtonVariant::DangerTint,
             ButtonSize::Sm,
             palette,
@@ -152,7 +153,7 @@ pub(crate) fn ui_clear_history_button(
     };
     button
         .role(gpui::Role::Button)
-        .aria_label(if confirming { "确认清空" } else { label })
+        .aria_label(if confirming { confirm_clear } else { label })
 }
 
 /// 28×28 的圆形图标按钮，16px 图标两侧各留 6px，与顶栏端点的对齐补偿一致。

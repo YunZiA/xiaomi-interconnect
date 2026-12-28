@@ -28,6 +28,7 @@ use crate::gpui_app::text_input::{TextInput, TextInputEvent};
 use crate::gpui_app::views::page::{impl_page_services, PageEvent, WorkspacePage};
 use crate::gpui_app::views::page_layout::PageLayout;
 use crate::gpui_app::workspace::SidebarNavItem;
+use crate::i18n::{current_locale, tr, Locale};
 use gpui::{App, Entity, Focusable, Render, Window};
 
 mod actions;
@@ -46,7 +47,10 @@ pub(crate) struct ClipboardView {
 impl_page_services!(ClipboardView);
 impl ClipboardView {
     pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
-        let search_input = cx.new(|cx| TextInput::new(cx, "搜索剪贴板…", false).with_tab_index(10));
+        let search_input = cx.new(|cx| {
+            TextInput::new_localized(cx, || tr("搜索剪贴板…", "Search clipboard…"), false)
+                .with_tab_index(10)
+        });
         let item_detail_text_input = cx.new(|cx| {
             TextInput::new(cx, "", false)
                 .with_multiline(true)
@@ -169,7 +173,7 @@ impl WorkspacePage for ClipboardView {
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_now(Domain::Clipboard, cx);
-        self.show_toast("正在刷新状态", cx);
+        self.show_toast(tr("正在刷新状态", "Refreshing…"), cx);
     }
 }
 impl Render for ClipboardView {
@@ -250,9 +254,9 @@ impl ClipboardView {
                                         reset_scroll("clipboard-virtual-list");
                                         this.show_toast(
                                             if this.clipboard_sort_asc {
-                                                "已切换为最早记录优先"
+                                                tr("已切换为最早记录优先", "Sorted oldest first")
                                             } else {
-                                                "已切换为最新记录优先"
+                                                tr("已切换为最新记录优先", "Sorted newest first")
                                             },
                                             cx,
                                         );
@@ -269,7 +273,7 @@ impl ClipboardView {
                                 row.child(
                                     ui_clear_history_button(
                                         "bottom-clear-rose-btn",
-                                        "清空剪贴板历史",
+                                        tr("清空剪贴板历史", "Clear clipboard history"),
                                         clear_confirming,
                                         palette,
                                     )
@@ -297,9 +301,9 @@ impl ClipboardView {
                     .child(PageLayout::empty_state(
                         SidebarNavItem::Clipboard,
                         if !self.search_query.is_empty() {
-                            "没有匹配的剪贴板记录"
+                            tr("没有匹配的剪贴板记录", "No matching clipboard items")
                         } else {
-                            "暂无剪贴板记录"
+                            tr("暂无剪贴板记录", "No clipboard history")
                         },
                         "",
                         palette,
@@ -410,7 +414,11 @@ impl ClipboardView {
                                 .child(
                                     ui_button(
                                         "detail-fav-btn",
-                                        if is_fav { "已收藏" } else { "收藏" },
+                                        if is_fav {
+                                            tr("已收藏", "Favorited")
+                                        } else {
+                                            tr("收藏", "Favorite")
+                                        },
                                         if is_fav {
                                             ButtonVariant::AccentTint
                                         } else {
@@ -429,7 +437,7 @@ impl ClipboardView {
                                     row.child(
                                         ui_button(
                                             "detail-open-dir-btn",
-                                            "所在目录",
+                                            tr("所在目录", "Show in Folder"),
                                             ButtonVariant::Subtle,
                                             ButtonSize::Sm,
                                             palette,
@@ -440,7 +448,16 @@ impl ClipboardView {
                                                     SystemApi::open_local_path(&dir_path)
                                                 {
                                                     this.show_toast(
-                                                        format!("打开目录失败：{err}"),
+                                                        match current_locale() {
+                                                            Locale::ZhCn => {
+                                                                format!("打开目录失败：{err}")
+                                                            }
+                                                            Locale::EnUs => {
+                                                                format!(
+                                                                    "Failed to open folder: {err}"
+                                                                )
+                                                            }
+                                                        },
                                                         cx,
                                                     );
                                                 }
@@ -451,7 +468,7 @@ impl ClipboardView {
                                 .child(
                                     ui_button(
                                         "detail-copy-btn",
-                                        "复制",
+                                        tr("复制", "Copy"),
                                         ButtonVariant::Primary,
                                         ButtonSize::Sm,
                                         palette,
@@ -466,9 +483,9 @@ impl ClipboardView {
                                     ui_button(
                                         "detail-del-btn",
                                         if del_confirming {
-                                            "确认删除"
+                                            tr("确认删除", "Confirm Delete")
                                         } else {
-                                            "删除"
+                                            tr("删除", "Delete")
                                         },
                                         ButtonVariant::DangerTint,
                                         ButtonSize::Sm,
@@ -494,7 +511,10 @@ impl ClipboardView {
                             .bg(palette.warning_bg)
                             .text_size(px(FONT_BODY_SM))
                             .text_color(palette.warning)
-                            .child("本地缓存文件已被系统清理或移动，当前仅保留原始路径记录。"),
+                            .child(tr(
+                                "本地缓存文件已被系统清理或移动，当前仅保留原始路径记录。",
+                                "The cached local file was moved or removed; only the original path remains.",
+                            )),
                     )
                 })
                 .child(if item.is_image() && exists {

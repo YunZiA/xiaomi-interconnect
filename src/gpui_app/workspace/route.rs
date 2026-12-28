@@ -16,15 +16,15 @@ pub enum SidebarNavItem {
 impl SidebarNavItem {
     pub fn label(self) -> &'static str {
         match self {
-            Self::FindDevice => "设备互联",
-            Self::Clipboard => "剪贴板",
-            Self::MiShare => "小米互传",
-            Self::Notifications => "通知流转",
-            Self::RemoteFiles => "文件管理",
-            Self::CloudNotes => "笔记",
-            Self::CloudTodos => "待办",
-            Self::CloudGallery => "相册",
-            Self::CloudFind => "查找设备",
+            Self::FindDevice => crate::i18n::tr("设备互联", "Interconnect"),
+            Self::Clipboard => crate::i18n::tr("剪贴板", "Clipboard"),
+            Self::MiShare => crate::i18n::tr("小米互传", "MiShare"),
+            Self::Notifications => crate::i18n::tr("通知流转", "Notifications"),
+            Self::RemoteFiles => crate::i18n::tr("文件管理", "Files"),
+            Self::CloudNotes => crate::i18n::tr("笔记", "Notes"),
+            Self::CloudTodos => crate::i18n::tr("待办", "Tasks"),
+            Self::CloudGallery => crate::i18n::tr("相册", "Photos"),
+            Self::CloudFind => crate::i18n::tr("查找设备", "Find Device"),
         }
     }
 
@@ -57,11 +57,11 @@ pub enum ControlTab {
 impl ControlTab {
     pub fn title(self) -> &'static str {
         match self {
-            Self::Account => "我的账号",
-            Self::General => "通用",
-            Self::Interconnect => "设备互联",
-            Self::Diagnostics => "诊断",
-            Self::About => "关于",
+            Self::Account => crate::i18n::tr("我的账号", "Account"),
+            Self::General => crate::i18n::tr("通用", "General"),
+            Self::Interconnect => crate::i18n::tr("设备互联", "Interconnect"),
+            Self::Diagnostics => crate::i18n::tr("诊断", "Diagnostics"),
+            Self::About => crate::i18n::tr("关于", "About"),
         }
     }
 }

@@ -23,6 +23,7 @@ use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page::{impl_page_services, WorkspacePage};
 use crate::gpui_app::views::page_layout::PageLayout;
 use crate::gpui_app::{components::scroll_view, workspace::SidebarNavItem};
+use crate::i18n::{current_locale, tr, Locale};
 use gpui::{Entity, Focusable, Render, Window};
 
 mod actions;
@@ -44,12 +45,22 @@ impl_page_services!(CloudTodosView);
 
 impl CloudTodosView {
     pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
-        let todo_search_input =
-            cx.new(|cx| TextInput::new(cx, "搜索待办…", false).with_tab_index(10));
-        let todo_new_input =
-            cx.new(|cx| TextInput::new(cx, "输入新待办事项，回车添加…", false).with_tab_index(11));
-        let todo_edit_input =
-            cx.new(|cx| TextInput::new(cx, "编辑待办内容…", false).with_tab_index(12));
+        let todo_search_input = cx.new(|cx| {
+            TextInput::new_localized(cx, || tr("搜索待办…", "Search tasks…"), false)
+                .with_tab_index(10)
+        });
+        let todo_new_input = cx.new(|cx| {
+            TextInput::new_localized(
+                cx,
+                || tr("输入新待办事项，回车添加…", "Add a new task, press Enter…"),
+                false,
+            )
+            .with_tab_index(11)
+        });
+        let todo_edit_input = cx.new(|cx| {
+            TextInput::new_localized(cx, || tr("编辑待办内容…", "Edit task…"), false)
+                .with_tab_index(12)
+        });
         cx.subscribe(&todo_search_input, |_, _, _: &TextInputEvent, cx| {
             reset_scroll("official-todo-left-scroll");
             cx.notify();
@@ -205,9 +216,9 @@ impl CloudTodosView {
                     true,
                     palette,
                     [
-                        ("todo-flt-all", "全部", None),
-                        ("todo-flt-open", "未完成", Some(false)),
-                        ("todo-flt-done", "已完成", Some(true)),
+                        ("todo-flt-all", tr("全部", "All"), None),
+                        ("todo-flt-open", tr("未完成", "Open"), Some(false)),
+                        ("todo-flt-done", tr("已完成", "Done"), Some(true)),
                     ]
                     .into_iter()
                     .map(|(id, label, val)| SegmentedOption {
@@ -249,11 +260,11 @@ impl CloudTodosView {
                                         .text_size(px(FONT_BODY_COMPACT))
                                         .text_color(palette.text_muted)
                                         .child(if !search_q.is_empty() {
-                                            "无匹配待办"
+                                            tr("无匹配待办", "No matching tasks")
                                         } else if self.cloud_syncing(cx) {
-                                            "正在同步云待办…"
+                                            tr("正在同步云待办…", "Syncing tasks…")
                                         } else {
-                                            "暂无待办"
+                                            tr("暂无待办", "No tasks yet")
                                         }),
                                 )
                             })
@@ -285,16 +296,23 @@ impl CloudTodosView {
                                                     .text_size(px(FONT_BODY_SM))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(palette.text_muted)
-                                                    .child(format!("已完成 {}", finished.len())),
+                                                    .child(match current_locale() {
+                                                        Locale::ZhCn => {
+                                                            format!("已完成 {}", finished.len())
+                                                        }
+                                                        Locale::EnUs => {
+                                                            format!("Completed {}", finished.len())
+                                                        }
+                                                    }),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(FONT_CAPTION))
                                                     .text_color(palette.text_muted)
                                                     .child(if completed_expanded {
-                                                        "收起"
+                                                        tr("收起", "Hide")
                                                     } else {
-                                                        "展开"
+                                                        tr("展开", "Show")
                                                     }),
                                             ),
                                     )
@@ -343,7 +361,7 @@ impl CloudTodosView {
                     .child(
                         ui_button(
                             "todo-right-add-btn",
-                            "添加",
+                            tr("添加", "Add"),
                             ButtonVariant::AccentTint,
                             ButtonSize::Sm,
                             palette,
@@ -412,7 +430,7 @@ impl CloudTodosView {
                                 .child(
                                     ui_button(
                                         "todo-detail-save-btn",
-                                        "保存",
+                                        tr("保存", "Save"),
                                         ButtonVariant::Primary,
                                         ButtonSize::Sm,
                                         palette,

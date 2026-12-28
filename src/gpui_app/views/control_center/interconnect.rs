@@ -29,8 +29,11 @@ impl ControlCenterModal {
             .gap_3p5()
             .child(card(palette).child(ui_switch_row(
                 "ctrl-cross-device-flow-switch",
-                "跨设备流转",
-                Some("自动发现同一小米账号下的设备并保持连接"),
+                crate::i18n::tr("跨设备流转", "Cross-Device Flow"),
+                Some(crate::i18n::tr(
+                    "自动发现同一小米账号下的设备并保持连接",
+                    "Automatically discover and stay connected to devices on the same Xiaomi Account",
+                )),
                 flow_enabled,
                 true,
                 palette,
@@ -42,11 +45,14 @@ impl ControlCenterModal {
                             client.settings().set_cross_device_flow_enabled(next).await
                         },
                         Some(if next {
-                            "已开启跨设备流转"
+                            crate::i18n::tr("已开启跨设备流转", "Cross-Device Flow enabled")
                         } else {
-                            "已关闭跨设备流转，本地互联服务已暂停"
+                            crate::i18n::tr(
+                                "已关闭跨设备流转，本地互联服务已暂停",
+                                "Cross-Device Flow disabled; local services paused",
+                            )
                         }),
-                        "保存流转开关失败",
+                        crate::i18n::tr("保存流转开关失败", "Failed to save flow setting"),
                         cx,
                     );
                 }),
@@ -55,7 +61,7 @@ impl ControlCenterModal {
                 card(palette)
                     .child(ui_switch_row_enabled(
                         "ctrl-clipboard-sync-switch",
-                        "同步剪贴板",
+                        crate::i18n::tr("同步剪贴板", "Clipboard Sync"),
                         None,
                         self.snapshot(cx).clipboard_sync_enabled,
                         flow_enabled,
@@ -69,18 +75,27 @@ impl ControlCenterModal {
                                     client.settings().set_clipboard_sync_enabled(next).await
                                 },
                                 Some(if next {
-                                    "已开启跨设备剪贴板同步"
+                                    crate::i18n::tr(
+                                        "已开启跨设备剪贴板同步",
+                                        "Clipboard Sync enabled",
+                                    )
                                 } else {
-                                    "已关闭跨设备剪贴板同步"
+                                    crate::i18n::tr(
+                                        "已关闭跨设备剪贴板同步",
+                                        "Clipboard Sync disabled",
+                                    )
                                 }),
-                                "保存剪贴板同步设置失败",
+                                crate::i18n::tr(
+                                    "保存剪贴板同步设置失败",
+                                    "Failed to save Clipboard Sync setting",
+                                ),
                                 cx,
                             );
                         }),
                     ))
                     .child(ui_switch_row_enabled(
                         "ctrl-notification-relay-switch",
-                        "通知流转",
+                        crate::i18n::tr("通知流转", "Notification Relay"),
                         None,
                         self.snapshot(cx).notification_relay_enabled,
                         flow_enabled,
@@ -94,18 +109,27 @@ impl ControlCenterModal {
                                     client.settings().set_notification_relay_enabled(next).await
                                 },
                                 Some(if next {
-                                    "已开启跨设备通知流转"
+                                    crate::i18n::tr(
+                                        "已开启跨设备通知流转",
+                                        "Notification Relay enabled",
+                                    )
                                 } else {
-                                    "已关闭跨设备通知流转"
+                                    crate::i18n::tr(
+                                        "已关闭跨设备通知流转",
+                                        "Notification Relay disabled",
+                                    )
                                 }),
-                                "保存通知流转设置失败",
+                                crate::i18n::tr(
+                                    "保存通知流转设置失败",
+                                    "Failed to save Notification Relay setting",
+                                ),
                                 cx,
                             );
                         }),
                     ))
                     .child(ui_switch_row_enabled(
                         "ctrl-mirror-relay-switch",
-                        "投屏与应用流转",
+                        crate::i18n::tr("投屏与应用流转", "Screen Mirroring & App Relay"),
                         None,
                         self.snapshot(cx).mirror_relay_enabled,
                         flow_enabled,
@@ -119,11 +143,20 @@ impl ControlCenterModal {
                                     client.settings().set_mirror_relay_enabled(next).await
                                 },
                                 Some(if next {
-                                    "已开启投屏与应用流转"
+                                    crate::i18n::tr(
+                                        "已开启投屏与应用流转",
+                                        "Screen Mirroring & App Relay enabled",
+                                    )
                                 } else {
-                                    "已关闭投屏与应用流转"
+                                    crate::i18n::tr(
+                                        "已关闭投屏与应用流转",
+                                        "Screen Mirroring & App Relay disabled",
+                                    )
                                 }),
-                                "保存投屏流转设置失败",
+                                crate::i18n::tr(
+                                    "保存投屏流转设置失败",
+                                    "Failed to save Screen Mirroring setting",
+                                ),
                                 cx,
                             );
                         }),
@@ -134,7 +167,10 @@ impl ControlCenterModal {
                     .w_full()
                     .flex()
                     .flex_col()
-                    .child(ui_section_label("设备与接收", palette))
+                    .child(ui_section_label(
+                        crate::i18n::tr("设备与接收", "Device & Downloads"),
+                        palette,
+                    ))
                     .child(
                         card(palette)
                             .child(self.device_mode_row(palette, cx))
@@ -162,7 +198,10 @@ impl ControlCenterModal {
                                                 div()
                                                     .text_size(px(FONT_BODY_LG))
                                                     .text_color(palette.text_primary)
-                                                    .child("互传接收目录"),
+                                                    .child(crate::i18n::tr(
+                                                        "互传接收目录",
+                                                        "MiShare Download Folder",
+                                                    )),
                                             )
                                             .child(
                                                 div()
@@ -181,7 +220,7 @@ impl ControlCenterModal {
                                             .child(
                                                 ui_button(
                                                     "ctrl-open-save-dir-btn",
-                                                    "打开",
+                                                    crate::i18n::tr("打开", "Open"),
                                                     ButtonVariant::Subtle,
                                                     ButtonSize::Sm,
                                                     palette,
@@ -190,17 +229,22 @@ impl ControlCenterModal {
                                                     if let Err(err) = SystemApi::open_local_path(
                                                         &save_dir_to_open,
                                                     ) {
-                                                        this.show_toast(
-                                                            format!("打开目录失败：{err}"),
-                                                            cx,
-                                                        );
+                                                        let msg = match crate::i18n::current_locale() {
+                                                            crate::i18n::Locale::ZhCn => {
+                                                                format!("打开目录失败：{err}")
+                                                            }
+                                                            crate::i18n::Locale::EnUs => {
+                                                                format!("Failed to open folder: {err}")
+                                                            }
+                                                        };
+                                                        this.show_toast(msg, cx);
                                                     }
                                                 })),
                                             )
                                             .child(
                                                 ui_button(
                                                     "ctrl-change-save-dir-btn",
-                                                    "更改",
+                                                    crate::i18n::tr("更改", "Change"),
                                                     ButtonVariant::Subtle,
                                                     ButtonSize::Sm,
                                                     palette,

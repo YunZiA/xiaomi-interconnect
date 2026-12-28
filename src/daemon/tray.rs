@@ -76,6 +76,9 @@ fn should_open_window_on_tray_event(event: &TrayIconEvent, menu_on_left_click: b
 
 pub(crate) struct AppTrayManager {
     tray: TrayIcon,
+    open_item: MenuItem,
+    quit_item: MenuItem,
+    applied_locale: std::cell::Cell<crate::i18n::Locale>,
     normal_icon: Icon,
     flash_icon: Icon,
     flash: TrayFlashState,
@@ -90,9 +93,10 @@ impl AppTrayManager {
         #[cfg(target_os = "windows")]
         enable_system_dark_menus();
 
+        let locale = crate::i18n::current_locale();
         let menu = Menu::new();
-        let open_item = MenuItem::new("打开小米互联", true, None);
-        let quit_item = MenuItem::new("退出", true, None);
+        let open_item = MenuItem::new(crate::i18n::host::tray_open(), true, None);
+        let quit_item = MenuItem::new(crate::i18n::host::tray_quit(), true, None);
 
         menu.append_items(&[
             &open_item,
@@ -124,7 +128,7 @@ impl AppTrayManager {
             .with_menu(Box::new(menu))
             // macOS 左键单击直接展开托盘菜单；其他平台左键激活主窗口、右键弹出菜单。
             .with_menu_on_left_click(MENU_ON_LEFT_CLICK)
-            .with_tooltip("小米互联");
+            .with_tooltip(crate::i18n::host::tray_tooltip());
         #[cfg(target_os = "macos")]
         let builder = builder.with_icon_templated(normal_icon.clone());
         #[cfg(not(target_os = "macos"))]
@@ -133,10 +137,24 @@ impl AppTrayManager {
 
         Ok(Self {
             tray,
+            open_item,
+            quit_item,
+            applied_locale: std::cell::Cell::new(locale),
             normal_icon,
             flash_icon,
             flash: TrayFlashState::default(),
         })
+    }
+
+    /// 当应用语言变更时原地刷新托盘菜单项与悬浮提示，免重启后台。
+    pub(crate) fn refresh_locale(&self) {
+        let locale = crate::i18n::current_locale();
+        if self.applied_locale.replace(locale) == locale {
+            return;
+        }
+        self.open_item.set_text(crate::i18n::host::tray_open());
+        self.quit_item.set_text(crate::i18n::host::tray_quit());
+        let _ = self.tray.set_tooltip(Some(crate::i18n::host::tray_tooltip()));
     }
 
     /// 切换托盘图标；macOS 常规态启用单色模板渲染以随浅色/深色菜单栏自适应，闪烁态切至同轮廓澎湃蓝高亮。

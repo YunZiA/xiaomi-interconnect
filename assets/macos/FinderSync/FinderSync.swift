@@ -12,8 +12,16 @@ final class FinderSync: FIFinderSync {
         static let manifestSubdir = "finder-send"
         static let manifestVersion = 1
         static let fallbackBundleID = "com.xiaomi.interconnect.finder-sync"
-        static let menuTitle = "使用小米互传发送"
         static let manifestRetentionSeconds: TimeInterval = 3600
+    }
+
+    private static var prefersChinese: Bool {
+        let preferred = Locale.preferredLanguages.first?.lowercased() ?? ""
+        return preferred.hasPrefix("zh")
+    }
+
+    private static func tr(_ zh: String, _ en: String) -> String {
+        prefersChinese ? zh : en
     }
 
     override init() {
@@ -31,7 +39,7 @@ final class FinderSync: FIFinderSync {
 
         let menu = NSMenu(title: "")
         let item = NSMenuItem(
-            title: Config.menuTitle,
+            title: Self.tr("使用小米互传发送", "Send with MiShare"),
             action: #selector(sendSelection(_:)),
             keyEquivalent: ""
         )
@@ -102,7 +110,7 @@ final class FinderSync: FIFinderSync {
         }
 
         guard let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
-            showFailureAlert("无法定位扩展缓存目录，请重试。")
+            showFailureAlert(Self.tr("无法定位扩展缓存目录，请重试。", "Unable to locate the extension cache folder. Please try again."))
             return
         }
         let manifestDir = cachesDir.appendingPathComponent(Config.manifestSubdir, isDirectory: true)
@@ -113,7 +121,10 @@ final class FinderSync: FIFinderSync {
                 attributes: nil
             )
         } catch {
-            showFailureAlert("无法创建发送清单目录：\(error.localizedDescription)")
+            showFailureAlert(Self.tr(
+                "无法创建发送清单目录：\(error.localizedDescription)",
+                "Failed to create transfer manifest directory: \(error.localizedDescription)"
+            ))
             return
         }
 
@@ -131,7 +142,10 @@ final class FinderSync: FIFinderSync {
             let data = try JSONSerialization.data(withJSONObject: payload, options: [])
             try data.write(to: manifestURL, options: .atomic)
         } catch {
-            showFailureAlert("无法写入发送清单：\(error.localizedDescription)")
+            showFailureAlert(Self.tr(
+                "无法写入发送清单：\(error.localizedDescription)",
+                "Failed to write transfer manifest: \(error.localizedDescription)"
+            ))
             return
         }
 
@@ -144,23 +158,29 @@ final class FinderSync: FIFinderSync {
 
         guard let openURL = components.url else {
             try? FileManager.default.removeItem(at: manifestURL)
-            showFailureAlert("无法构造小米互联打开链接。")
+            showFailureAlert(Self.tr(
+                "无法构造小米互联打开链接。",
+                "Unable to construct Xiaomi Interconnect launch URL."
+            ))
             return
         }
 
         let opened = NSWorkspace.shared.open(openURL)
         if !opened {
             try? FileManager.default.removeItem(at: manifestURL)
-            showFailureAlert("未能打开小米互联，请确认已将应用安装至应用程序目录。")
+            showFailureAlert(Self.tr(
+                "未能打开小米互联，请确认已将应用安装至应用程序目录。",
+                "Could not open Xiaomi Interconnect. Make sure the app is installed in Applications."
+            ))
         }
     }
 
     private func showFailureAlert(_ message: String) {
         let alert = NSAlert()
-        alert.messageText = "无法使用小米互传发送"
+        alert.messageText = Self.tr("无法使用小米互传发送", "Unable to Send with MiShare")
         alert.informativeText = message
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "好")
+        alert.addButton(withTitle: Self.tr("好", "OK"))
         alert.runModal()
     }
 }

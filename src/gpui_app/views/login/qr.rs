@@ -6,6 +6,7 @@ use super::{LoginView, QrUiState};
 use crate::gpui_app::components::tokens::{FONT_CAPTION, RADIUS_LOGIN_CARD};
 use crate::gpui_app::components::{ui_button, ui_icon_button, ButtonSize, ButtonVariant};
 use crate::gpui_app::theme::ThemePalette;
+use crate::i18n::tr;
 
 impl LoginView {
     pub(super) fn render_qr(
@@ -16,12 +17,14 @@ impl LoginView {
         let (image, notice) = match &self.qr_state {
             QrUiState::Loading => (None, None),
             QrUiState::Ready { image } => (Some(image), None),
-            QrUiState::Expired { image } => {
-                (image.as_ref(), Some(("二维码已过期", palette.warning)))
-            }
-            QrUiState::Cancelled { image } => {
-                (image.as_ref(), Some(("扫码已取消", palette.text_secondary)))
-            }
+            QrUiState::Expired { image } => (
+                image.as_ref(),
+                Some((tr("二维码已过期", "QR code expired"), palette.warning)),
+            ),
+            QrUiState::Cancelled { image } => (
+                image.as_ref(),
+                Some((tr("扫码已取消", "QR sign-in cancelled"), palette.text_secondary)),
+            ),
             QrUiState::Failed { image, message } => {
                 (image.as_ref(), Some((message.as_str(), palette.danger)))
             }
@@ -82,7 +85,7 @@ impl LoginView {
                         .child(
                             ui_button(
                                 "qr-overlay-refresh-btn",
-                                "刷新",
+                                tr("刷新", "Refresh"),
                                 ButtonVariant::Primary,
                                 ButtonSize::Lg,
                                 palette,
@@ -99,7 +102,7 @@ impl LoginView {
                     div()
                         .text_size(px(FONT_CAPTION))
                         .text_color(palette.login_subtle)
-                        .child("加载中…"),
+                        .child(tr("加载中…", "Loading…")),
                 )
             });
 
@@ -119,7 +122,8 @@ impl LoginView {
                 .text_color(color)
                 .child(message.to_string())
         } else if image.is_some() {
-            hint.child("小米手机扫码").child(
+            hint.child(tr("小米手机扫码", "Scan with your Xiaomi phone"))
+                .child(
                 ui_icon_button(
                     "qr-refresh-btn",
                     "icons/refresh.svg",

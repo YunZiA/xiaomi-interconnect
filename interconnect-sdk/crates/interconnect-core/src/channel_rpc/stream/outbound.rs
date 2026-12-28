@@ -42,13 +42,96 @@ impl<'a, F: FnMut(&[u8]) -> OutboundStreamControlAction> FileSender<'a, F> {
         }
     }
 
-    pub(super) fn send_data(
+    pub(super) fn send<R: Read>(
+        mut self,
+        reader: &mut R,
+        expected_len: usize,
+        finish_timeout: Duration,
+        coordinator: Option<&TransferRateCoordinator>,
+        mut progress: impl FnMut(usize, usize) -> bool,
+        before_commit: impl FnOnce(&mut R) -> anyhow::Result<()>,
+    ) -> anyhow::Result<usize> {
+        // 单个文件数据帧额外携带 66 字节 TLV 头；当对端协商 MTU 极小时缩小读块，
+        // 确保每帧分片数不超过 MAX_CHANNEL_FRAGMENT_COUNT。
+        let max_frame_for_mtu = self
+            .max_frag_len
+            .saturating_mul(MAX_CHANNEL_FRAGMENT_COUNT)
+            .saturating_sub(66)
+            .max(1);
+        let chunk_len = CHANNEL_FILE_DATA_CHUNK_LEN.min(max_frame_for_mtu);
+        let mut buf = vec![0u8; chunk_len];
+        let mut offset = 0usize;
+        loop {
+            if !progress(offset, expected_len) {
+                return Err(ChannelStreamCancelled.into());
+            }
+            self.drain_pending(&mut || progress(offset, expected_len))?;
+            let count = read_full_chunk(reader, &mut buf).context("read Channel outbound stream")?;
+            if count == 0 {
+                break;
+            }
+            let next = offset
+                .checked_add(count)
+                .context("Channel file stream offset overflow")?;
+            anyhow::ensure!(
+                next <= expected_len,
+                "Channel file grew after metadata negotiation"
+            );
+            let frame = wrap_file_stream_data(0, offset, &buf[..count])?;
+            if let Some(coordinator) = coordinator {
+                let (delay, quota) = coordinator.acquire_outbound_budget_with_quota(frame.len());
+                self.session.record_stream_quota(quota);
+                if !delay.is_zero() {
+                    let wait_deadline = Instant::now() + delay;
+                    loop {
+                        if !progress(offset, expected_len) {
+                            return Err(ChannelStreamCancelled.into());
+                        }
+                        let remaining = wait_deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        self.pump_keepalive();
+                        self.drain_pending(&mut || progress(offset, expected_len))?;
+                        // 保活和控制帧处理不属于令牌桶阻塞，取消时也只结算已完成的等待。
+                        let blocked = Instant::now();
+                        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+                        self.session.record_token_wait(blocked.elapsed());
+                    }
+                }
+            }
+            self.send_data(&frame, next, next == expected_len, &mut || {
+                progress(offset, expected_len)
+            })?;
+            offset = next;
+            if !progress(offset, expected_len) {
+                return Err(ChannelStreamCancelled.into());
+            }
+        }
+        anyhow::ensure!(
+            offset == expected_len,
+            "Channel file length changed during transfer"
+        );
+        if !progress(offset, expected_len) {
+            return Err(ChannelStreamCancelled.into());
+        }
+        if let Err(err) = before_commit(reader) {
+            self.abort(&mut || progress(offset, expected_len));
+            return Err(err);
+        }
+        self.finish(finish_timeout, &mut || progress(offset, expected_len))?;
+        Ok(offset)
+    }
+
+    fn send_data(
         &mut self,
         frame: &[u8],
+        next: usize,
         last: bool,
         alive: &mut impl FnMut() -> bool,
     ) -> anyhow::Result<()> {
         self.send_frame(frame, alive)?;
+        self.session.record_stream_progress(next);
         // send_message 在入队前读取已到达的报文。最后一片入队时暂存的消息仍早于该片，
         // 不能让其中的 state=3 确认尚未发完的数据。
         self.drain_pending(alive)?;
@@ -59,7 +142,7 @@ impl<'a, F: FnMut(&[u8]) -> OutboundStreamControlAction> FileSender<'a, F> {
     }
 
     /// 提交前校验失败时尽力通知对端中止，保留原始校验错误。
-    pub(super) fn abort(self, alive: &mut impl FnMut() -> bool) {
+    fn abort(self, alive: &mut impl FnMut() -> bool) {
         send_abort_reply(
             self.session,
             &self.cipher,
@@ -69,7 +152,7 @@ impl<'a, F: FnMut(&[u8]) -> OutboundStreamControlAction> FileSender<'a, F> {
         );
     }
 
-    pub(super) fn finish(
+    fn finish(
         mut self,
         finish_timeout: Duration,
         alive: &mut impl FnMut() -> bool,
@@ -78,7 +161,7 @@ impl<'a, F: FnMut(&[u8]) -> OutboundStreamControlAction> FileSender<'a, F> {
         self.send_frame(&wrap_file_stream_state(0, 3, 0xffff), alive)?;
         self.drain_pending(alive)?;
         if self.confirmation == Confirmation::Received {
-            tracing::debug!("文件流提交期间已收到对端确认，无需重复等待 state=3");
+            tracing::debug!(kcp_file_id = self.session.stream_file_id(), "文件流提交期间已收到对端确认，无需重复等待 state=3");
         }
         loop {
             match self.session.wait_send_below_or_inbound_while(
@@ -104,7 +187,7 @@ impl<'a, F: FnMut(&[u8]) -> OutboundStreamControlAction> FileSender<'a, F> {
             }
             self.receive_control(remaining, alive).inspect_err(|err| {
                 if is_kcp_timeout(err) {
-                    tracing::debug!("文件流提交已获 KCP 确认，等待对端流确认 state=3 超时");
+                    tracing::debug!(kcp_file_id = self.session.stream_file_id(), "文件流提交已获 KCP 确认，等待对端流确认 state=3 超时");
                 }
             })?;
         }
@@ -130,7 +213,11 @@ impl<'a, F: FnMut(&[u8]) -> OutboundStreamControlAction> FileSender<'a, F> {
         Ok(())
     }
 
-    pub(super) fn drain_pending(&mut self, alive: &mut impl FnMut() -> bool) -> anyhow::Result<()> {
+    fn pump_keepalive(&mut self) {
+        let _ = self.session.pump_keepalive();
+    }
+
+    fn drain_pending(&mut self, alive: &mut impl FnMut() -> bool) -> anyhow::Result<()> {
         let timeout = Duration::from_millis(500).min(self.block_timeout);
         while self.session.has_pending_messages() {
             self.receive_control(timeout, alive)?;
@@ -151,12 +238,12 @@ impl<'a, F: FnMut(&[u8]) -> OutboundStreamControlAction> FileSender<'a, F> {
             &mut *alive,
         )?;
         if packet == self.reject_frame {
-            tracing::debug!("对端中止文件流 state=4");
+            tracing::debug!(kcp_file_id = self.session.stream_file_id(), "对端中止文件流 state=4");
             anyhow::bail!("peer aborted Xiaomi Channel file stream (state=4)");
         }
         if parse_file_stream_success(&packet).is_ok() {
             if self.confirmation == Confirmation::SendingData {
-                tracing::debug!("文件数据尚未全部入队，忽略过早的流确认 state=3");
+                tracing::debug!(kcp_file_id = self.session.stream_file_id(), "文件数据尚未全部入队，忽略过早的流确认 state=3");
             } else {
                 self.confirmation = Confirmation::Received;
             }
@@ -165,6 +252,7 @@ impl<'a, F: FnMut(&[u8]) -> OutboundStreamControlAction> FileSender<'a, F> {
         match (self.on_control)(&packet) {
             OutboundStreamControlAction::Ignore => {
                 tracing::debug!(
+                    kcp_file_id = self.session.stream_file_id(),
                     packet_len = packet.len(),
                     "ignoring non-terminal inbound control frame during Xiaomi Channel file stream"
                 );

@@ -4,7 +4,7 @@ use prost::Message;
 use std::{borrow::Cow, future::Future, sync::Arc, time::Duration};
 use crate::{
     ble_proto::{BleSessionManager, GattClient, GattFrameReassembler, retry_gatt_transport_error},
-    driver_api::{BleEndpoint, GattNotifications, ConnectionAdmission},
+    driver_api::{BleEndpoint, ConnectionAdmission, GattConnectPending, GattNotifications},
 };
 
 #[cfg(test)]
@@ -64,7 +64,7 @@ where
         anyhow::ensure!(admission(), "BLE {} endpoint admission expired", policy.operation);
         let client = match manager.connect_endpoint(endpoint.clone(), admission).await {
             Ok(client) => Arc::new(client),
-            Err(_) if attempt == 0 => {
+            Err(error) if attempt == 0 && !error.is::<GattConnectPending>() => {
                 tokio::time::sleep(policy.delay).await;
                 continue;
             }

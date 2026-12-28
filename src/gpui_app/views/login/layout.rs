@@ -8,6 +8,7 @@ use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT, HEADER_HEIGHT_PX};
 use crate::gpui_app::components::{ui_button, ui_icon_button, ButtonSize, ButtonVariant};
 use crate::gpui_app::components::{FocusScopeExt, WindowDragExt};
 use crate::gpui_app::theme::{current_theme_mode, ThemePalette};
+use crate::i18n::tr;
 
 impl Render for LoginView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -81,7 +82,7 @@ impl LoginView {
                         .child(
                             ui_button(
                                 "compact-login-quit-daemon",
-                                "退出服务",
+                                tr("退出服务", "Quit"),
                                 ButtonVariant::Ghost,
                                 ButtonSize::Sm,
                                 palette,
@@ -125,19 +126,19 @@ impl LoginView {
             (LoginMode::Qr, _) => (
                 "login-mode-password",
                 None,
-                "密码登录",
+                tr("密码登录", "Sign in with password"),
                 Some(LoginMode::Password),
             ),
             (LoginMode::Password, LoginStage::Credentials) => (
                 "login-mode-qr",
                 None,
-                "扫码登录",
+                tr("扫码登录", "Sign in with QR code"),
                 Some(LoginMode::Qr),
             ),
             (LoginMode::Password, LoginStage::EnterCode(_)) => (
                 "login-back",
                 Some("icons/arrow_left.svg"),
-                "返回",
+                tr("返回", "Back"),
                 None,
             ),
         };

@@ -1,9 +1,12 @@
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=小米互联
+Name=Xiaomi Interconnect
 Name[zh_CN]=小米互联
-Comment=登录桌面后后台运行剪贴板同步服务
+Name[zh_TW]=小米互聯
+Comment=Run Xiaomi Interconnect background service on login
+Comment[zh_CN]=登录桌面后后台运行剪贴板同步服务
+Comment[zh_TW]=登入桌面後於背景執行剪貼簿同步服務
 Exec=@EXEC@
 Icon=@ICON@
 Terminal=false

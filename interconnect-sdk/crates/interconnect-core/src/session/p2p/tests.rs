@@ -249,7 +249,29 @@ fn exchange_networking(
     child.local_id as u8
 }
 
-fn round_trip(resume: bool, networking: bool, device_type: u32) {
+struct DirectHost;
+
+impl crate::host_api::HostAdapter for DirectHost {
+    fn snapshot(&self) -> crate::host_api::HostSnapshot { unreachable!() }
+    fn hardware_descriptor(&self) -> crate::domain::hardware::HardwareDescriptor { unreachable!() }
+    fn local_interfaces(&self) -> Vec<crate::host_api::LocalInterfaceInfo> { Vec::new() }
+    fn local_network_identity(&self) -> crate::host_api::LocalNetworkIdentity { Default::default() }
+    fn allow_explicit_direct_send(&self, service: &str, revision: u64) -> bool {
+        service == "fixture.primary" && revision == 7
+    }
+}
+
+fn explicit_policy(driver: Arc<FakeDriver>) -> P2pPolicy {
+    let base = P2pPolicy::new(driver, P2pPreference::Auto).with_host(Arc::new(DirectHost));
+    assert!(!base.allow_client_join_for_service("fixture.primary", true));
+    base.for_explicit_direct_send("fixture.primary", 7).unwrap()
+}
+
+fn round_trip(resume: bool, networking: bool, device_type: u32, explicit_file: bool) {
+    use crate::channel_rpc::{EncryptedChannelStream, parse_packet_file_metadata,
+        wrap_file_stream_state, wrap_packet_file_metadata, MAX_CHANNEL_BUSINESS_PACKET_LEN};
+    // 超出单个业务包上限，必须分块，并覆盖末尾不足一块的数据。
+    const FILE_LEN: usize = MAX_CHANNEL_BUSINESS_PACKET_LEN + 17;
     use logi_conn_inner_frame::Frame;
     let listener = XiaomiKcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let endpoint = listener.local_addr().unwrap();
@@ -317,11 +339,27 @@ fn round_trip(resume: bool, networking: bool, device_type: u32) {
         let msg = receive_encrypted_business_packet(&mut data.session, &data.transport_key, WAIT)
             .unwrap();
         assert_eq!(unwrap_packet_bytes(&msg).unwrap(), b"fixture-data");
+        if explicit_file {
+            let mut stream = EncryptedChannelStream::new(&mut data.session, data.transport_key);
+            let meta = parse_packet_file_metadata(&stream.receive_packet(WAIT).unwrap()).unwrap();
+            assert_eq!(meta.content_len, FILE_LEN);
+            stream.send_packet(&wrap_file_stream_state(meta.packet_id, 2, 0xffff)).unwrap();
+            let mut bytes = Vec::with_capacity(FILE_LEN);
+            stream.receive_to_writer(meta.packet_id, FILE_LEN, &mut bytes, |_, _| true).unwrap();
+            assert!(bytes.into_iter().eq((0..FILE_LEN).map(|i| (i % 251) as u8)));
+        }
     });
     let restored = Arc::new(AtomicBool::new(false));
+    let policy = if explicit_file {
+        explicit_policy(Arc::new(FakeDriver {
+            joins: Default::default(), restored: restored.clone(), stop_after_join: false,
+        }))
+    } else {
+        policy(restored.clone())
+    };
     let mut data = dial
         .connect(
-            &policy(restored.clone()),
+            &policy,
             &WifiP2pConfig::default(),
             endpoint,
             &StopToken::default(),
@@ -331,41 +369,72 @@ fn round_trip(resume: bool, networking: bool, device_type: u32) {
         .unwrap();
     assert!(!restored.load(Ordering::Acquire));
     data.send_rpc(b"fixture-data").unwrap();
+    if explicit_file {
+        assert_eq!(policy.active_p2p_action(), Some(crate::driver_api::wifi_p2p::P2pAction::JoinLegacySwitchSta));
+        let mut stream = data.stream();
+        stream.send_packet(&wrap_packet_file_metadata(FILE_LEN, "application/octet-stream", "fixture.bin").unwrap()).unwrap();
+        let permit = stream.receive_packet(WAIT).unwrap();
+        let bytes: Vec<_> = (0..FILE_LEN).map(|i| (i % 251) as u8).collect();
+        let written = stream.send_from_reader(&mut bytes.as_slice(), FILE_LEN, &permit, WAIT, |_, _| {
+            assert!(!restored.load(Ordering::Acquire));
+            true
+        }).unwrap();
+        assert_eq!(written, FILE_LEN);
+    }
     worker.join().unwrap();
     drop(data);
+    assert!(!policy.has_active_p2p_association());
     assert!(restored.load(Ordering::Acquire));
 }
 
 #[test]
 fn standalone_route_negotiates_a_fresh_channel_and_holds_lease() {
-    round_trip(false, false, 4);
+    round_trip(false, false, 4, false);
 }
 
 #[test]
 fn networking_precedes_the_encrypted_business_subroute() {
-    round_trip(false, true, 4);
+    round_trip(false, true, 4, false);
 }
 
 #[test]
 fn explicit_direct_networking_keeps_the_same_medium_and_macbook_identity() {
-    round_trip(false, true, 14);
+    round_trip(false, true, 14, false);
 }
 
 #[test]
 fn resumed_route_reuses_ble_addresses_and_sends_both_introductions() {
-    round_trip(true, false, 4);
+    round_trip(true, false, 4, false);
+}
+
+#[test]
+fn explicit_file_keeps_the_temporary_group_until_the_encrypted_stream_is_confirmed() {
+    round_trip(false, true, 4, true);
 }
 
 #[test]
 fn physical_rejection_restores_association_before_returning() {
+    for explicit in [false, true] {
+        physical_rejection(explicit);
+    }
+}
+
+fn physical_rejection(explicit: bool) {
     let listener = XiaomiKcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let endpoint = listener.local_addr().unwrap();
     let worker =
         std::thread::spawn(move || accept_physical(listener, false, 4, 42).wait_send_drained(WAIT));
     let restored = Arc::new(AtomicBool::new(false));
+    let policy = if explicit {
+        explicit_policy(Arc::new(FakeDriver {
+            joins: Default::default(), restored: restored.clone(), stop_after_join: false,
+        }))
+    } else {
+        policy(restored.clone())
+    };
     let error = dial(&ChannelRpcClient::new(), &keys(), false)
         .connect(
-            &policy(restored.clone()),
+            &policy,
             &WifiP2pConfig::default(),
             endpoint,
             &StopToken::default(),
@@ -406,6 +475,12 @@ fn invalid_device_type_stops_before_network_association() {
 
 #[test]
 fn cancellation_after_join_releases_network_without_dialing() {
+    for explicit in [false, true] {
+        cancel_after_join(explicit);
+    }
+}
+
+fn cancel_after_join(explicit: bool) {
     let restored = Arc::new(AtomicBool::new(false));
     // 许可可在扫描、重试等阶段多次复查，按模拟驱动的真实入组事件触发取消。
     let driver = Arc::new(FakeDriver {
@@ -413,7 +488,9 @@ fn cancellation_after_join_releases_network_without_dialing() {
         restored: restored.clone(),
         stop_after_join: false,
     });
-    let policy = P2pPolicy::new(driver.clone(), P2pPreference::Always);
+    let policy = if explicit { explicit_policy(driver.clone()) } else {
+        P2pPolicy::new(driver.clone(), P2pPreference::Always)
+    };
     let endpoint: SocketAddr = "127.0.0.1:1".parse().unwrap();
     let result = dial(&ChannelRpcClient::new(), &keys(), false).connect(
         &policy,
@@ -606,4 +683,471 @@ fn resume_surfaces_plaintext_rejection_immediately_without_waiting_port_timeout(
     assert!(error.to_string().contains("52019"), "{error:#}");
     assert!(restored.load(Ordering::Acquire));
     worker.join().unwrap();
+}
+
+#[test]
+fn network_protection_aborts_p2p_server_session_and_marks_unstable_on_primary_drop() {
+    use crate::driver_api::wifi_p2p::{
+        CapabilityState, ConnectivityState, NetworkInterfaceId, P2pAssociation, P2pCapabilities,
+        P2pJoinConfig, PrimaryNetworkSnapshot, RouteInfo, WifiConcurrencyCapabilities,
+        WifiConnectionState, WifiInterfaceInfo, WifiP2pDriver,
+    };
+    use std::net::IpAddr;
+
+    struct PrimaryDropDriver {
+        disconnected: Arc<AtomicBool>,
+    }
+
+    impl WifiP2pDriver for PrimaryDropDriver {
+        fn capabilities(&self) -> P2pCapabilities {
+            P2pCapabilities {
+                join_legacy_ap: false,
+                discover_group: true,
+                host_autonomous_go: true,
+            }
+        }
+
+        fn concurrency_capabilities(&self) -> WifiConcurrencyCapabilities {
+            WifiConcurrencyCapabilities {
+                adapter_fingerprint: "fixture-protection-adapter".into(),
+                sta_go: CapabilityState::Advertised,
+                ..Default::default()
+            }
+        }
+
+        fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+            Some(WifiInterfaceInfo {
+                state: if self.disconnected.load(Ordering::Acquire) {
+                    WifiConnectionState::Disconnected
+                } else {
+                    WifiConnectionState::Connected
+                },
+                mac_addr: "02:00:00:00:00:12".into(),
+                frequency_mhz: 5180,
+                interface: Some(NetworkInterfaceId("wlan0".into())),
+            })
+        }
+
+        fn snapshot_primary_network(&self) -> Option<PrimaryNetworkSnapshot> {
+            let disconnected = self.disconnected.load(Ordering::Acquire);
+            Some(PrimaryNetworkSnapshot {
+                connected: !disconnected,
+                interface: NetworkInterfaceId("wlan0".into()),
+                network_fingerprint: [0x33; 32],
+                local_addresses: if disconnected {
+                    Vec::new()
+                } else {
+                    vec![IpAddr::V4("192.0.2.10".parse().unwrap())]
+                },
+                default_route: (!disconnected).then(|| RouteInfo {
+                    interface: NetworkInterfaceId("wlan0".into()),
+                    gateway: Some(IpAddr::V4("192.0.2.1".parse().unwrap())),
+                    metric: 25,
+                }),
+                frequency_mhz: (!disconnected).then_some(5180),
+                connectivity: if disconnected {
+                    ConnectivityState::Disconnected
+                } else {
+                    ConnectivityState::Online
+                },
+            })
+        }
+
+        fn join_group(&self, _: &P2pJoinConfig, _: StopToken) -> anyhow::Result<P2pAssociation> {
+            anyhow::bail!("本地 GO 测试不执行入组")
+        }
+    }
+
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let policy = Arc::new(P2pPolicy::new(
+        Arc::new(PrimaryDropDriver {
+            disconnected: disconnected.clone(),
+        }),
+        P2pPreference::Auto,
+    ));
+    let listener = XiaomiKcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let go_released = Arc::new(AtomicBool::new(false));
+    let go_released_thread = go_released.clone();
+    let holder = std::thread::spawn(move || {
+        let _ = release_rx.recv();
+        go_released_thread.store(true, Ordering::Release);
+    });
+    let trigger = disconnected.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        trigger.store(true, Ordering::Release);
+    });
+
+    let started = std::time::Instant::now();
+    let err = run_wlan_server_upgrade(WlanP2pServerUpgradeRun {
+        client: P2pClient::new(
+            policy.clone(),
+            StopToken::default(),
+            Arc::new(Services),
+            InlineBusinessRegistry::default(),
+        ),
+        listener,
+        go_guard: LocalP2pGoGuard::new(release_tx, Some(holder)),
+        local_id: 2,
+        peer_id: 3,
+        id: 88,
+        short_id: "AABBCCDD".into(),
+        name: "测试电脑".into(),
+        local_device_type: 4,
+        uid: "fixture-account".into(),
+        credential: Vec::new(),
+        keys: keys(),
+        peer: crate::domain::peer::PeerIdentity::from_authenticated(
+            Some("11223344"),
+            "fixture-cert-did",
+            None,
+        )
+        .unwrap(),
+        request: request("fixture.primary", Vec::new()),
+    })
+    .err()
+    .expect("主 Wi-Fi 断开时必须触发止损错误");
+
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "主网保护应在数百毫秒内立即止损，不应等待 18 秒超时: {err:#}"
+    );
+    assert!(
+        go_released.load(Ordering::Acquire),
+        "止损退出后必须同步释放本地 Autonomous GO 守卫"
+    );
+    assert!(
+        policy.primary_interruption_count() >= 1,
+        "主网意外中断必须计入主网中断计数"
+    );
+    assert_eq!(
+        policy.effective_concurrency_capabilities().sta_go,
+        CapabilityState::Unstable,
+        "主网意外中断后 sta_go 必须降级为 Unstable 熔断状态"
+    );
+}
+
+#[test]
+fn inbound_channel_stream_applies_kcp_receive_window_backpressure_without_sleep() {
+    use crate::channel_rpc::{
+        parse_packet_file_metadata, send_encrypted_packet, wrap_file_stream_state,
+        wrap_packet_file_metadata, EncryptedChannelStream,
+    };
+    use crate::transport::p2p::TransferRateCoordinator;
+    use crate::wire::kcp::XIAOMI_KCP_RECEIVE_WINDOW;
+
+    let coordinator = Arc::new(TransferRateCoordinator::default());
+    // 模拟投屏播放与主网质量退化并发，促成推荐入站窗口显著收敛。
+    coordinator.set_mirror_streaming(true);
+    coordinator.notify_primary_quality_degraded(30);
+    let throttled_wnd = coordinator.recommended_kcp_receive_window();
+    assert!(
+        throttled_wnd < XIAOMI_KCP_RECEIVE_WINDOW,
+        "投屏/降速状态下推荐 KCP 接收窗口应低于默认 4096，实际: {throttled_wnd}"
+    );
+
+    let client = ChannelRpcClient::new();
+    let private = client.connection_private_data("fixture.stream", 1, 2);
+    let mut server = ChannelRpcServer::from_connection_private_data(&private).unwrap();
+    let open = server.open_response().unwrap();
+    let job = server.take_socket_job().unwrap();
+    let coord_server = coordinator.clone();
+    let observed_wnd = Arc::new(std::sync::atomic::AtomicU16::new(XIAOMI_KCP_RECEIVE_WINDOW));
+    let observed_wnd_server = observed_wnd.clone();
+
+    let worker = std::thread::spawn(move || {
+        let mut connection = job.accept().unwrap();
+        // 验证窗口下限钳位到 64。
+        connection.session.update_receive_window(8);
+        assert_eq!(connection.session.receive_window(), 64);
+        connection
+            .session
+            .update_receive_window(XIAOMI_KCP_RECEIVE_WINDOW);
+        let key = connection.transport_key;
+        let metadata_packet =
+            receive_encrypted_business_packet(&mut connection.session, &key, WAIT).unwrap();
+        let metadata = parse_packet_file_metadata(&metadata_packet).unwrap();
+        send_encrypted_packet(
+            &mut connection.session,
+            &key,
+            &wrap_file_stream_state(metadata.packet_id, 2, 0xffff),
+        )
+        .unwrap();
+        let mut received = Vec::new();
+        let mut stream = EncryptedChannelStream::new(&mut connection.session, key)
+            .with_rate_coordinator(Some(coord_server));
+        let len = stream
+            .receive_to_writer(
+                metadata.packet_id,
+                metadata.content_len,
+                &mut received,
+                |_, _| true,
+            )
+            .unwrap();
+        assert_eq!(len, metadata.content_len);
+        // 传输结束后窗口应恢复默认值。
+        observed_wnd_server.store(connection.session.receive_window(), Ordering::Release);
+        received
+    });
+
+    let payload: Vec<u8> = (0..180_000u32).map(|i| (i % 251) as u8).collect();
+    let mut connection = client
+        .connect_socket("127.0.0.1".parse().unwrap(), &open)
+        .unwrap();
+    let key = connection.transport_key;
+    let mut stream = EncryptedChannelStream::new(&mut connection.session, key)
+        .with_rate_coordinator(Some(coordinator));
+    stream
+        .send_packet(
+            &wrap_packet_file_metadata(payload.len(), "application/octet-stream", "fixture.bin")
+                .unwrap(),
+        )
+        .unwrap();
+    let accept = stream.receive_packet(WAIT).unwrap();
+    let mut cursor = std::io::Cursor::new(&payload);
+    let sent = stream
+        .send_from_reader(&mut cursor, payload.len(), &accept, WAIT, |_, _| true)
+        .unwrap();
+    assert_eq!(sent, payload.len());
+    let received = worker.join().unwrap();
+    assert_eq!(received, payload);
+    assert_eq!(
+        observed_wnd.load(Ordering::Acquire),
+        XIAOMI_KCP_RECEIVE_WINDOW
+    );
+}
+
+#[test]
+fn p2p_data_channel_attaches_rate_coordinator_and_watchdog_aborts_on_mid_transfer_primary_drop() {
+    run_concurrent_gc_watchdog(false);
+}
+
+#[test]
+fn same_lan_auto_uses_independent_gc_and_protects_the_original_network() {
+    run_concurrent_gc_watchdog(true);
+}
+
+fn run_concurrent_gc_watchdog(same_lan: bool) {
+    use crate::driver_api::wifi_p2p::{
+        CapabilityState, ConnectivityState, NetworkInterfaceId, P2pAssociation, P2pCapabilities,
+        P2pJoinConfig, P2pJoinGuard, PrimaryNetworkSnapshot, RouteInfo,
+        WifiConcurrencyCapabilities, WifiInterfaceInfo, WifiP2pDriver,
+    };
+
+    struct DropFlagGuard(Arc<AtomicBool>);
+    impl P2pJoinGuard for DropFlagGuard {}
+    impl Drop for DropFlagGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    struct ConcurrentGcDriver {
+        primary_connected: Arc<AtomicBool>,
+        restored: Arc<AtomicBool>,
+    }
+
+    struct ConcurrentHost;
+    impl crate::host_api::HostAdapter for ConcurrentHost {
+        fn snapshot(&self) -> crate::host_api::HostSnapshot { unreachable!() }
+        fn hardware_descriptor(&self) -> crate::domain::hardware::HardwareDescriptor { unreachable!() }
+        fn local_interfaces(&self) -> Vec<crate::host_api::LocalInterfaceInfo> { Vec::new() }
+        fn local_network_identity(&self) -> crate::host_api::LocalNetworkIdentity { Default::default() }
+        fn network_advanced_settings(&self) -> crate::driver_api::wifi_p2p::NetworkAdvancedSettings {
+            crate::driver_api::wifi_p2p::NetworkAdvancedSettings { prefer_lan_when_concurrent: false, ..Default::default() }
+        }
+        fn allow_p2p_upgrade(&self, service: &str, peer_on_lan: bool) -> bool {
+            peer_on_lan && service == "fixture.primary"
+        }
+    }
+
+    impl WifiP2pDriver for ConcurrentGcDriver {
+        fn capabilities(&self) -> P2pCapabilities {
+            P2pCapabilities {
+                join_legacy_ap: false,
+                discover_group: true,
+                host_autonomous_go: false,
+            }
+        }
+
+        fn concurrency_capabilities(&self) -> WifiConcurrencyCapabilities {
+            WifiConcurrencyCapabilities {
+                adapter_fingerprint: "fixture-concurrent-gc-watchdog".into(),
+                sta_gc: CapabilityState::Advertised,
+                same_channel: CapabilityState::Advertised,
+                ..Default::default()
+            }
+        }
+
+        fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+            None
+        }
+
+        fn snapshot_primary_network(&self) -> Option<PrimaryNetworkSnapshot> {
+            let up = self.primary_connected.load(Ordering::Acquire);
+            Some(PrimaryNetworkSnapshot {
+                connected: up,
+                interface: NetworkInterfaceId("wlan0".into()),
+                network_fingerprint: [0x22; 32],
+                local_addresses: vec!["192.0.2.10".parse().unwrap()],
+                default_route: up.then(|| RouteInfo {
+                    interface: NetworkInterfaceId("wlan0".into()),
+                    gateway: Some("192.0.2.1".parse().unwrap()),
+                    metric: 20,
+                }),
+                frequency_mhz: Some(5745),
+                connectivity: if up {
+                    ConnectivityState::Online
+                } else {
+                    ConnectivityState::Disconnected
+                },
+            })
+        }
+
+        fn join_group(
+            &self,
+            _: &P2pJoinConfig,
+            _: StopToken,
+        ) -> anyhow::Result<P2pAssociation> {
+            anyhow::bail!("并发 GC 场景不应退化到物理切网")
+        }
+
+        fn join_concurrent_group(
+            &self,
+            _: &P2pJoinConfig,
+            _: StopToken,
+            _: &dyn Fn() -> bool,
+        ) -> anyhow::Result<P2pAssociation> {
+            Ok(P2pAssociation {
+                local_addr: "127.0.0.1".parse().unwrap(),
+                interface: NetworkInterfaceId("p2pgc0".into()),
+                guard: Box::new(DropFlagGuard(self.restored.clone())),
+            })
+        }
+    }
+
+    let listener = XiaomiKcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let channel = ChannelRpcClient::new();
+    let session_keys = keys();
+    let dial_req = dial(&channel, &session_keys, false);
+    let private = dial_req.request.private_data.clone();
+    let worker = std::thread::spawn(move || {
+        let mut control = accept_physical(listener, false, 4, 0);
+        let (frame, _inner) = logical(&mut control);
+        assert_eq!((frame.local_id, frame.remote_id), (1, 0));
+        let mut server = ChannelRpcServer::from_connection_private_data(&private).unwrap();
+        let open = server.open_response().unwrap();
+        let reply = encode_connected_payload_v2(1, &open, &keys()).unwrap();
+        control
+            .send_message(&encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, &reply).unwrap())
+            .unwrap();
+        let _data = server.take_socket_job().unwrap().accept().unwrap();
+    });
+
+    let primary_connected = Arc::new(AtomicBool::new(true));
+    let restored = Arc::new(AtomicBool::new(false));
+    let driver = Arc::new(ConcurrentGcDriver {
+        primary_connected: primary_connected.clone(),
+        restored: restored.clone(),
+    });
+    let base = if same_lan {
+        P2pPolicy::new(driver, P2pPreference::Auto).with_host(Arc::new(ConcurrentHost))
+    } else {
+        P2pPolicy::new(driver, P2pPreference::Always)
+    };
+    let policy = if same_lan {
+        base.concurrent_before_lan(&dial_req.request.service_name).unwrap()
+    } else {
+        base.clone()
+    };
+    let parent_stop = StopToken::default();
+    let mut data = dial_req
+        .connect(
+            &policy,
+            &WifiP2pConfig::default(),
+            endpoint,
+            &parent_stop,
+            || Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap();
+    worker.join().unwrap();
+
+    assert!(data.stream().rate_coordinator().is_some());
+    assert!(data.stream().is_open());
+
+    // 模拟长耗时大文件出站传输中途主 Wi-Fi 意外断开，后台巡检看门狗必须在数百毫秒内止损。
+    primary_connected.store(false, Ordering::Release);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while data.stream().is_open() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !data.stream().is_open(),
+        "传输中途主 Wi-Fi 断开后，后台巡检看门狗必须立即关闭 P2pDataChannel 数据流"
+    );
+    assert!(
+        !parent_stop.is_stopped(),
+        "单次 P2P 止损不得波及宿主主引擎代次 StopToken"
+    );
+    assert!(policy.primary_interruption_count() >= 1);
+    assert_eq!(
+        policy.effective_concurrency_capabilities().sta_gc,
+        CapabilityState::Unstable
+    );
+    drop(data);
+    assert!(restored.load(Ordering::Acquire));
+    if same_lan {
+        assert!(base.concurrent_before_lan(&dial_req.request.service_name).is_none());
+        assert_eq!(base.primary_interruption_count(), policy.primary_interruption_count());
+    }
+}
+
+#[test]
+fn revoking_active_p2p_sessions_aborts_data_channel_without_marking_unstable() {
+    let listener = XiaomiKcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let channel = ChannelRpcClient::new();
+    let session_keys = keys();
+    let dial_req = dial(&channel, &session_keys, false);
+    let private = dial_req.request.private_data.clone();
+    let worker = std::thread::spawn(move || {
+        let mut control = accept_physical(listener, false, 4, 0);
+        let _ = logical(&mut control);
+        let mut server = ChannelRpcServer::from_connection_private_data(&private).unwrap();
+        let open = server.open_response().unwrap();
+        let reply = encode_connected_payload_v2(1, &open, &keys()).unwrap();
+        control
+            .send_message(&encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, &reply).unwrap())
+            .unwrap();
+        let _data = server.take_socket_job().unwrap().accept().unwrap();
+    });
+
+    let restored = Arc::new(AtomicBool::new(false));
+    let policy = policy(restored.clone());
+    let parent_stop = StopToken::default();
+    let mut data = dial_req
+        .connect(
+            &policy,
+            &WifiP2pConfig::default(),
+            endpoint,
+            &parent_stop,
+            || Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap();
+    worker.join().unwrap();
+
+    assert!(data.stream().is_open());
+    policy.revoke_active_p2p_sessions();
+    assert!(
+        !data.stream().is_open(),
+        "切换至 LanOnly 触发 revoke_active_p2p_sessions 后必须立即中止活跃 P2P 数据流"
+    );
+    assert!(!parent_stop.is_stopped());
+    assert_eq!(policy.primary_interruption_count(), 0);
+    drop(data);
+    assert!(restored.load(Ordering::Acquire));
 }

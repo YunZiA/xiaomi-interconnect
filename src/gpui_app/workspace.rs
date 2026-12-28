@@ -146,6 +146,15 @@ impl InterconnectWorkspace {
             if this.route.device_info_open && !this.has_detail_device(cx) {
                 this.route.device_info_open = false;
             }
+            if *domain == Domain::Settings {
+                let pref = this.snapshot(cx).language;
+                if crate::i18n::current_language_preference() != pref {
+                    crate::i18n::set_language_preference(pref);
+                    #[cfg(target_os = "macos")]
+                    crate::gpui_app::refresh_macos_app_menus(cx);
+                    cx.refresh_windows();
+                }
+            }
             if *domain == Domain::Updater && this.route.update_open {
                 let snapshot = this.snapshot(cx);
                 if snapshot.updater.phase.target().is_none() {
@@ -153,7 +162,11 @@ impl InterconnectWorkspace {
                     if let crate::application_api::UpdaterPhase::Error { message, .. } =
                         &snapshot.updater.phase
                     {
-                        this.show_toast(format!("更新失败：{message}"), cx);
+                        let toast = match crate::i18n::current_locale() {
+                            crate::i18n::Locale::ZhCn => format!("更新失败：{message}"),
+                            crate::i18n::Locale::EnUs => format!("Update failed: {message}"),
+                        };
+                        this.show_toast(toast, cx);
                     }
                 }
             }
@@ -246,7 +259,7 @@ impl InterconnectWorkspace {
             PageEvent::OpenRemoteFiles(id) => self.open_remote_files_for_device(id, cx),
             PageEvent::SendFiles(target) => self
                 .mishare
-                .update(cx, |page, cx| page.pick_and_send_files(target, cx)),
+                .update(cx, |page, cx| page.pick_and_send_files(target, Default::default(), cx)),
             PageEvent::OpenLogin => self.open_login_view(cx),
             PageEvent::CloseLogin => self.close_login_view(cx),
             PageEvent::OpenControl(tab, window) => {
@@ -281,7 +294,13 @@ impl InterconnectWorkspace {
         }
         self.announced_account = Some(key);
         self.close_login_view(cx);
-        self.show_toast("小米账号已连接并开启同步", cx);
+        self.show_toast(
+            crate::i18n::tr(
+                "小米账号已连接并开启同步",
+                "Xiaomi Account connected and syncing",
+            ),
+            cx,
+        );
         self.sync_cloud_all(cx);
     }
 
@@ -313,11 +332,11 @@ impl InterconnectWorkspace {
 
     pub(crate) fn current_view_title(&self) -> String {
         if self.route.login_open {
-            return "连接小米账号".into();
+            return crate::i18n::tr("连接小米账号", "Sign in to Xiaomi Account").into();
         }
         match self.route.detail {
-            Some(InlineSubpage::DeviceDetail) => "设备详情".into(),
-            Some(InlineSubpage::ItemDetail) => "记录详情".into(),
+            Some(InlineSubpage::DeviceDetail) => crate::i18n::tr("设备详情", "Device Details").into(),
+            Some(InlineSubpage::ItemDetail) => crate::i18n::tr("记录详情", "Item Details").into(),
             None => self.route.nav.label().into(),
         }
     }
@@ -490,7 +509,13 @@ impl InterconnectWorkspace {
         cx: &mut Context<Self>,
     ) {
         if !self.snapshot(cx).logged_in {
-            self.show_toast("请先登录小米账号后再使用小米互传发送", cx);
+            self.show_toast(
+                crate::i18n::tr(
+                    "请先登录小米账号后再使用小米互传发送",
+                    "Please sign in to your Xiaomi Account before sending with MiShare",
+                ),
+                cx,
+            );
             return;
         }
         self.navigate(SidebarNavItem::MiShare, cx);

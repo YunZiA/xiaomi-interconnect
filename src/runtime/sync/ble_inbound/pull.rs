@@ -886,6 +886,8 @@ pub(super) fn spawn_ble_clipboard_pull(
                 }));
                 return;
             }
+            // 适配器还在处理建连，本次未获得可用链路，不能据此撤销已有认证或封禁端点。
+            Err(err) if err.is::<interconnect_core::driver_api::GattConnectPending>() => return,
             Err(err) => {
                 let still_connected = adapter.is_endpoint_connected(&target_endpoint).await;
                 if !can_connect() { return; }

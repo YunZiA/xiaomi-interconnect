@@ -34,8 +34,8 @@ pub struct LinuxBleDriver {
     info: BleAdapterInfo,
     endpoints: BleEndpointScope,
     notification_mode: LinuxNotificationMode,
-    /// 实例级建链锁：避免多台设备并发发起 BlueZ `LE Create Connection` 在 HCI 层互相中止。
-    connect_lock: tokio::sync::Mutex<()>,
+    /// 控制器一次只发起一条 LE 建链。等待者离开时仍由同一适配器管理尚未返回的请求。
+    connector: tokio::sync::Mutex<gatt_client::Connector>,
 }
 
 /// 明确选择同一 BlueZ 守护进程的 D-Bus 绑定；每个驱动实例独立持有其会话。
@@ -108,6 +108,7 @@ impl LinuxBleDriver {
         adapter.power_on_if_needed().await?;
         let advertise_manufacturer = adapter.manufacturer_advertising_supported().await;
         let info = adapter.info().await?;
+        let connector = tokio::sync::Mutex::new(gatt_client::Connector::new(adapter.clone()));
         Ok(Self {
             backend,
             backend_kind: kind,
@@ -123,7 +124,7 @@ impl LinuxBleDriver {
             info,
             endpoints: BleEndpointScope::default(),
             notification_mode,
-            connect_lock: tokio::sync::Mutex::new(()),
+            connector,
         })
     }
 
@@ -169,10 +170,10 @@ impl GattConnector for LinuxBleDriver {
                 .filter(|address| *address != BleAddress::default())
                 .ok_or_else(|| anyhow::anyhow!("BLE 端点不属于此 BlueZ 驱动"))?;
             let (link, address, profile_index) = {
-                let _connect_guard = self.connect_lock.lock().await;
+                let mut connector = self.connector.lock().await;
                 anyhow::ensure!(admission(), "BLE 候选端点在排队建链期间已失效");
                 gatt_client::Link::open(
-                    self.backend.adapter().as_ref(),
+                    &mut connector,
                     address,
                     admission,
                     policy,

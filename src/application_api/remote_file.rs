@@ -55,6 +55,15 @@ pub(crate) struct RemoteDeviceFileState {
     pub last_error: Option<String>,
 }
 
+impl RemoteDeviceFileState {
+    /// 动态按当前界面语言映射已知连接错误提示。
+    pub(crate) fn localized_error(&self) -> Option<String> {
+        self.last_error
+            .as_deref()
+            .map(crate::i18n::errors::localize_remote_file_hint)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct StorageInfo {
     /// 存储总量和可用量均以字节为单位。

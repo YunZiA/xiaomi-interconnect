@@ -111,12 +111,14 @@ impl Device {
     }
 
     pub async fn connect(&self) -> Result<()> {
-        Ok(self
-            .bus
+        // zbus 5.19 的 call_with_flags 直接等待方法回复；由建连管理器控制时限，
+        // 避免普通属性调用的 8 秒超时提前丢失仍在处理中的 Connect 结果。
+        self.bus
             .proxy(&self.path, DEVICE)
             .await?
-            .call("Connect", &())
-            .await?)
+            .call_with_flags("Connect", Default::default(), &())
+            .await?
+            .context("BlueZ Connect 未返回回复")
     }
 
     pub async fn services(&self) -> Result<Vec<Service>> {

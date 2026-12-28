@@ -11,24 +11,7 @@ use super::{
 
 /// 已知应用使用常用名称；未知应用保留完整包名，避免末段重名造成误认。
 pub(crate) fn app_display_name(package_name: &str) -> &str {
-    match package_name.trim() {
-        "com.android.incallui" => "电话",
-        "com.android.mms" | "com.miui.mms" => "短信",
-        "com.tencent.mm" => "微信",
-        "com.tencent.mobileqq" => "QQ",
-        "com.tencent.wework" => "企业微信",
-        "com.alibaba.android.rimet" => "钉钉",
-        "com.ss.android.lark" => "飞书",
-        "com.xingin.xhs" => "小红书",
-        "com.coolapk.market" | "com.Coolapk.market" => "酷安",
-        "com.eg.android.AlipayGphone" => "支付宝",
-        "com.sankuai.meituan" => "美团",
-        "com.jingdong.app.mall" => "京东",
-        "com.taobao.taobao" => "淘宝",
-        "tv.danmaku.bili" => "哔哩哔哩",
-        "" => "系统通知",
-        other => other,
-    }
+    crate::i18n::host::app_display_name(package_name)
 }
 
 /// 使用已缓存的应用图标投递手机通知；不等待图标下载，也不修改通知历史。
@@ -63,7 +46,7 @@ fn notification(
     let summary = if !title.is_empty() && !title.eq_ignore_ascii_case(app_name) {
         summarize_text(title, 32)
     } else if app_name == package_name.trim() {
-        "手机通知".to_owned()
+        crate::i18n::host::notify_phone_fallback_title().to_owned()
     } else {
         app_name.to_owned()
     };
@@ -75,9 +58,9 @@ fn notification(
     // 按实际可见的预览去重，避免截断正文时丢失验证码。
     if !code.is_empty() && !summary.contains(code) && !body.contains(code) {
         if body.is_empty() {
-            body = format!("验证码 {code}");
+            body = crate::i18n::host::notify_verify_code_only(code);
         } else {
-            body.push_str(&format!(" [验证码: {code}]"));
+            body.push_str(&crate::i18n::host::notify_verify_code_suffix(code));
         }
     }
     let mut notification = desktop_notification(&summary, &body, None);
@@ -256,5 +239,20 @@ mod tests {
         assert_eq!(app_display_name("org.example.chat"), "org.example.chat");
         assert_eq!(app_display_name("net.example.chat"), "net.example.chat");
         assert_eq!(app_display_name(""), "系统通知");
+    }
+
+    #[test]
+    fn english_locale_localizes_phone_notifications_and_app_names() {
+        use crate::i18n::{with_test_locale, Locale};
+
+        with_test_locale(Locale::EnUs, || {
+            assert_eq!(app_display_name("com.android.incallui"), "Phone");
+            assert_eq!(app_display_name("com.tencent.mm"), "WeChat");
+            assert_eq!(app_display_name(""), "System Notification");
+            let n = notification("com.tencent.mm", " ", "Hello", "654321", None);
+            assert_eq!(n.appname, "Xiaomi Interconnect");
+            assert_eq!(n.summary, "WeChat");
+            assert_eq!(n.body, "Hello [Code: 654321]");
+        });
     }
 }

@@ -14,7 +14,11 @@ pub(crate) use crate::host::logging::{
 };
 mod error;
 pub(crate) use crate::application_events as events;
-pub(crate) use crate::host::device_profile::{DeviceJoinCode, DeviceMode, DeviceProfileState, MacBookCredentials, TransferPreferences};
+pub(crate) use crate::host::device_profile::{
+    DeviceJoinCode, DeviceMode, DeviceProfileState, MacBookCredentials, MiShareSendMode, NetworkAdvancedSettings,
+    SelfTestStepStatus, TransferPreferences, WifiDirectMode, WifiSelfTestGrade, WifiSelfTestPhase,
+    WifiSelfTestReport, WifiSelfTestStep,
+};
 mod hotspot;
 pub(crate) mod map_tiles;
 mod mirror;
@@ -82,7 +86,8 @@ pub(crate) use self::error::{AppError, AppResult};
 #[allow(unused_imports)]
 pub(crate) use self::error::LoginError;
 pub use self::models::*;
-pub(crate) use self::settings::RETENTION_OPTIONS;
+pub(crate) use self::settings::{retention_label, RETENTION_SECONDS};
+pub(crate) use crate::i18n::LanguagePreference;
 pub(crate) use self::state::{HistoryQuery, HistoryRead, HISTORY_PAGE_SIZE};
 #[cfg(test)]
 pub(crate) use crate::services::micloud::CloudTransferTaskView;

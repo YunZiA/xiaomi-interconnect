@@ -113,11 +113,26 @@ struct VisualLine {
     is_logical_end: bool,
 }
 
+/// 输入框占位文案来源：支持静态字符串与随语言实时派生的函数指针。
+enum PlaceholderSource {
+    Static(SharedString),
+    Dynamic(fn() -> &'static str),
+}
+
+impl PlaceholderSource {
+    fn resolve(&self) -> SharedString {
+        match self {
+            Self::Static(text) => text.clone(),
+            Self::Dynamic(resolver) => SharedString::from(resolver()),
+        }
+    }
+}
+
 pub struct TextInput {
     note: Option<Box<rich::Note>>,
     focus_handle: FocusHandle,
     content: SharedString,
-    placeholder: SharedString,
+    placeholder: PlaceholderSource,
     obscure: bool,
     multiline: bool,
     horizontal_scroll: bool,
@@ -139,11 +154,28 @@ impl TextInput {
         placeholder: impl Into<SharedString>,
         obscure: bool,
     ) -> Self {
+        Self::from_placeholder_source(cx, PlaceholderSource::Static(placeholder.into()), obscure)
+    }
+
+    /// 创建随当前界面语言实时更新占位文案的输入框（切换语言时不丢失焦点与草稿）。
+    pub fn new_localized(
+        cx: &mut Context<Self>,
+        placeholder: fn() -> &'static str,
+        obscure: bool,
+    ) -> Self {
+        Self::from_placeholder_source(cx, PlaceholderSource::Dynamic(placeholder), obscure)
+    }
+
+    fn from_placeholder_source(
+        cx: &mut Context<Self>,
+        placeholder: PlaceholderSource,
+        obscure: bool,
+    ) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
             note: None,
             content: "".into(),
-            placeholder: placeholder.into(),
+            placeholder,
             obscure,
             multiline: false,
             horizontal_scroll: false,
@@ -156,6 +188,11 @@ impl TextInput {
             is_selecting: false,
             undo_stack: VecDeque::new(),
         }
+    }
+
+    /// 读取当前生效的占位文案（动态源按当前语言即时求值）。
+    pub fn placeholder_text(&self) -> SharedString {
+        self.placeholder.resolve()
     }
 
     /// 开启多行编辑与按宽度软折行模式（`Enter` 插入换行符，高度随视觉行数自适应）。

@@ -112,17 +112,25 @@ fn validate_cast_p2p_offer_frame(
 }
 
 /// BLE GATT 投屏建链协商结果。
-#[derive(Debug, Clone)]
 pub enum MirrorBleNegotiatedEndpoint {
     /// 手机在 `MessageCenter` 交换中上报了同网段可达的局域网 KCP 地址。
     Lan {
         kcp_addr: SocketAddr,
         learned_d2d: Option<([u8; 32], u32)>,
     },
-    /// 手机已创建 Wi-Fi Direct Group Owner (`DIRECT-xx`) 并下发 `WifiP2pConfig` 与 P2P KCP 端点。
+    /// 手机已建立 Wi-Fi Direct Group Owner，桌面端以客户端入组并续接投屏。
     P2p {
         p2p_config: WifiP2pConfig,
         kcp_addr: SocketAddr,
+        cast_local_id: u8,
+        peer_logical_id: u8,
+        logi_conn_id_cast: u32,
+        channel_client: ChannelRpcClient,
+        learned_d2d: Option<([u8; 32], u32)>,
+    },
+    /// 本机已建立不切主网的 Autonomous GO，等待手机连入并续接投屏。
+    LocalGo {
+        hosted: interconnect_core::sdk::protocol::p2p::PreparedOutboundLocalGo,
         cast_local_id: u8,
         peer_logical_id: u8,
         logi_conn_id_cast: u32,
@@ -223,28 +231,36 @@ impl MirrorGattSession {
         );
         let channel = ChannelRpcClient::for_identity(identity.as_ref())?;
         let service_name = MIRROR_CAST_FULL_SERVICE_NAME.to_string();
-        let p2p_query = p2p.build_p2p_upgrade_query_frame();
+        let initial_p2p_query = p2p.build_p2p_upgrade_query_frame_for_service(&service_name, false);
+        let open_mc_first = local_device_info.is_some();
+        if !open_mc_first && initial_p2p_query.is_none() {
+            bail!("当前直连策略或无线网卡不支持异网 Wi-Fi Direct 投屏，请将手机和电脑接入同一局域网");
+        }
 
-        let build_cast_request_inner = |ch: &ChannelRpcClient| {
-            let mut inner = request_inner_frame(business_request(
-                true,
-                service_name.clone(),
-                ch.connection_private_data_for_app(MIRROR_CAST_PACKAGE),
-                MIRROR_CAST_TRUST_LEVEL,
-                20_000,
-                32,
-            ));
-            inner.upgrade = Some(p2p_query.clone());
-            inner
-        };
-
-        let cast_request_inner = build_cast_request_inner(&channel);
-        let cast_request_bytes = encode_logi_conn_inner_frame(&cast_request_inner)?;
+        let build_cast_request_inner =
+            |ch: &ChannelRpcClient, query: &crate::continuity::wire::netbus_frame::LogiConnUpgradeFrame| {
+                let mut inner = request_inner_frame(business_request(
+                    true,
+                    service_name.clone(),
+                    ch.connection_private_data_for_app(MIRROR_CAST_PACKAGE),
+                    MIRROR_CAST_TRUST_LEVEL,
+                    20_000,
+                    32,
+                ));
+                inner.upgrade = Some(query.clone());
+                inner
+            };
 
         let mc_request_inner =
             crate::continuity::netbus::ble_session::message_center_request(false);
-
-        let open_mc_first = local_device_info.is_some();
+        let first_inner = if open_mc_first {
+            mc_request_inner.clone()
+        } else {
+            let query = initial_p2p_query
+                .as_ref()
+                .context("缺少已授权的投屏 P2P 协商帧")?;
+            build_cast_request_inner(&channel, query)
+        };
         use crate::continuity::netbus::routes::NetBusSessionEngine;
         let logi_conn_id_mc = NetBusSessionEngine::new_ble_connection_id();
         let logi_conn_id_cast = logi_conn_id_mc.wrapping_add(1).max(102);
@@ -259,7 +275,7 @@ impl MirrorGattSession {
         // 投屏需要内联认证，不能在缺少凭据时发送裸业务请求。
         let mut link = BleBusinessLink::prepare(
             &mut auth_state, 1, first_conn_id,
-            if open_mc_first { &mc_request_inner } else { &cast_request_inner },
+            &first_inner,
             20_000, peer_key_index, local_cred, BleOpening::SyncOnly,
         )?;
 
@@ -295,9 +311,12 @@ impl MirrorGattSession {
 
         let send_cast_route_sync_info = |keys: &DirectionalD2dKeys,
                                          cred_tuple: &(String, Vec<u8>),
-                                         key_idx: u32|
+                                         key_idx: u32,
+                                         query: &crate::continuity::wire::netbus_frame::LogiConnUpgradeFrame|
          -> Option<Vec<u8>> {
             let (account_uid, cred) = cred_tuple;
+            let cast_inner = build_cast_request_inner(&channel, query);
+            let cast_bytes = encode_logi_conn_inner_frame(&cast_inner).ok()?;
             let sync_info = sync_info_inner_frame(
                 encrypted_sync_info(
                     20_000,
@@ -307,7 +326,7 @@ impl MirrorGattSession {
                     keys,
                     account_uid,
                     cred,
-                    &cast_request_bytes,
+                    &cast_bytes,
                 )
                 .ok()?,
             );
@@ -416,11 +435,11 @@ impl MirrorGattSession {
                     }
 
                     if !cast_route_requested {
-                        if !p2p.p2p_upgrade_allowed_for_service(
-                            false, false,
-                        ) {
-                            bail!("局域网连接不可达，且本机不支持或已禁用 Wi-Fi Direct (P2P) 投屏回退");
-                        }
+                        let Some(cast_p2p_query) =
+                            p2p.build_p2p_upgrade_query_frame_for_service(&service_name, false)
+                        else {
+                            bail!("局域网连接不可达，且当前策略不允许或不支持 Wi-Fi Direct (P2P) 投屏回退");
+                        };
                         cast_route_requested = true;
                         if let Some(update_pkt) = &phys_update_packet {
                             let _ = self.write_payload(update_pkt).await;
@@ -429,12 +448,15 @@ impl MirrorGattSession {
                         if let (Some(keys), Some(cred)) =
                             (auth_state.active_keys.as_ref(), local_cred)
                         {
-                            if let Some(pkt) =
-                                send_cast_route_sync_info(keys, cred, auth_state.peer_key_index)
-                            {
+                            if let Some(pkt) = send_cast_route_sync_info(
+                                keys,
+                                cred,
+                                auth_state.peer_key_index,
+                                &cast_p2p_query,
+                            ) {
                                 info!(
                                     %self.endpoint,
-                                    "Requesting com.xiaomi.mirror:cast with Wi-Fi Direct (P2P) ServerQuery over BLE GATT"
+                                    "Requesting com.xiaomi.mirror:cast with role-checked Wi-Fi Direct (P2P) ServerQuery over BLE GATT"
                                 );
                                 let _ = self.write_payload(&pkt).await;
                             }
@@ -475,6 +497,10 @@ impl MirrorGattSession {
 
                         if let Some(upg) = &inner.upgrade {
                             if let Some(avail) = &upg.server_available {
+                                anyhow::ensure!(
+                                    p2p.allow_client_join_for_service(&service_name, false),
+                                    "未授权的投屏客户端切网入组请求，请接入同一局域网后重试"
+                                );
                                 if let Some(srv_cfg) = &avail.server_config {
                                     if let Some(p2p_cfg) = &srv_cfg.wifi_p2p_config {
                                         let Some(resolved_peer_id) = validate_cast_p2p_offer_frame(
@@ -531,10 +557,68 @@ impl MirrorGattSession {
                                     "Phone sent LogiConnUpgradeFrame(Reset) during Mirror P2P negotiation"
                                 );
                             }
-                            if upg.server_query.is_some() {
+                            if let Some(peer_query) = upg.server_query.as_ref() {
+                                if p2p.allow_host_autonomous_go(&service_name, false)
+                                    && peer_query.can_be_client
+                                {
+                                    let keys = auth_state
+                                        .active_keys
+                                        .as_ref()
+                                        .context("投屏本地 Autonomous GO 协商缺少认证密钥")?;
+                                    let ack_inner =
+                                        crate::continuity::netbus::routes::accepted_response_ack();
+                                    if let Ok(ack_pkt) = encode_logical_packet(
+                                        cast_local_id,
+                                        peer_logical_id,
+                                        logi_conn_id_cast,
+                                        &ack_inner,
+                                        Some(keys),
+                                    ) {
+                                        let _ = self.write_payload(&ack_pkt).await;
+                                    }
+                                    let local_device_type = identity
+                                        .as_ref()
+                                        .map_or(
+                                            crate::host::device_profile::DeviceMode::XiaomiPc
+                                                .device_type(),
+                                            |id| id.device_type,
+                                        );
+                                    let hosted = interconnect_core::sdk::protocol::p2p::PreparedOutboundLocalGo::prepare(
+                                        p2p,
+                                        &service_name,
+                                        false,
+                                        Some(peer_query),
+                                        local_device_type,
+                                        &interconnect_core::driver_api::StopToken::default(),
+                                    )?;
+                                    let avail_inner =
+                                        crate::continuity::wire::netbus_frame::upgrade_inner_frame(
+                                            hosted.server_available().clone(),
+                                        );
+                                    let avail_pkt = encode_logical_packet(
+                                        cast_local_id,
+                                        peer_logical_id,
+                                        logi_conn_id_cast,
+                                        &avail_inner,
+                                        Some(keys),
+                                    )?;
+                                    self.write_payload(&avail_pkt).await?;
+                                    return Ok(MirrorBleNegotiatedEndpoint::LocalGo {
+                                        hosted,
+                                        cast_local_id,
+                                        peer_logical_id,
+                                        logi_conn_id_cast,
+                                        channel_client: channel,
+                                        learned_d2d,
+                                    });
+                                }
+                                anyhow::ensure!(
+                                    p2p.allow_client_join_for_service(&service_name, false),
+                                    "当前策略不允许投屏切换主 Wi-Fi 入组，请接入同一局域网后重试"
+                                );
                                 let reply_upg =
                                     p2p.build_p2p_upgrade_reply_for_query(
-                                        upg.server_query.as_ref(),
+                                        Some(peer_query),
                                         "",
                                     );
                                 let mut ack_inner =
@@ -603,7 +687,12 @@ impl MirrorGattSession {
                                     let req_in = if open_mc_first && route.0 == 1 {
                                         crate::continuity::netbus::ble_session::message_center_request(true)
                                     } else {
-                                        build_cast_request_inner(&channel)
+                                        let Some(query) = p2p
+                                            .build_p2p_upgrade_query_frame_for_service(&service_name, false)
+                                        else {
+                                            bail!("当前策略不允许或不支持 Wi-Fi Direct (P2P) 投屏直连");
+                                        };
+                                        build_cast_request_inner(&channel, &query)
                                     };
                                     auth_state.open_authenticated(self, route, &req_in).await?;
                                 }
@@ -618,11 +707,11 @@ impl MirrorGattSession {
                                     "Mirror BLE->P2P logical route disconnected"
                                 );
                                 if is_mc_frame && !cast_route_requested {
-                                    if !p2p.p2p_upgrade_allowed_for_service(
-                                        false, false,
-                                    ) {
-                                        bail!("局域网连接不可达，且本机不支持或已禁用 Wi-Fi Direct (P2P) 投屏回退");
-                                    }
+                                    let Some(cast_p2p_query) = p2p
+                                        .build_p2p_upgrade_query_frame_for_service(&service_name, false)
+                                    else {
+                                        bail!("局域网连接不可达，且当前策略不允许或不支持 Wi-Fi Direct (P2P) 投屏回退");
+                                    };
                                     cast_route_requested = true;
                                     if let Some(update_pkt) = &phys_update_packet {
                                         let _ = self.write_payload(update_pkt).await;
@@ -635,10 +724,11 @@ impl MirrorGattSession {
                                             keys,
                                             cred,
                                             auth_state.peer_key_index,
+                                            &cast_p2p_query,
                                         ) {
                                             info!(
                                                 %self.endpoint,
-                                                "Requesting com.xiaomi.mirror:cast with Wi-Fi Direct (P2P) ServerQuery after MC disconnect"
+                                                "Requesting com.xiaomi.mirror:cast with role-checked Wi-Fi Direct (P2P) ServerQuery after MC disconnect"
                                             );
                                             let _ = self.write_payload(&pkt).await;
                                         }

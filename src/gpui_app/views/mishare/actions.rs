@@ -1,8 +1,9 @@
 //! 互传页的文件选择与任务操作。任务回调绑定传输 ID，筛选或重排后仍指向原文件。
 
 use super::MiShareView;
-use crate::application_api::{events::Domain, SystemApi};
+use crate::application_api::{events::Domain, MiShareSendMode, SystemApi};
 use crate::gpui_app::store::Confirmable;
+use crate::i18n::{current_locale, tr, Locale};
 use gpui::{Context, PathPromptOptions};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,8 @@ impl MiShareView {
         paths: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        // 其他程序送来的文件不能继承工作台内为另一批文件做出的选择。
+        self.take_send_mode();
         let mut seen = HashSet::new();
         let mut valid_files = Vec::new();
         let mut dir_count = 0usize;
@@ -38,9 +41,12 @@ impl MiShareView {
         if valid_files.is_empty() {
             self.pending_send_files.clear();
             let message = if dir_count > 0 {
-                "小米互传暂不支持直接发送文件夹，请选择文件"
+                tr(
+                    "小米互传暂不支持直接发送文件夹，请选择文件",
+                    "MiShare does not support sending folders directly. Please select files.",
+                )
             } else {
-                "未找到可发送的本地文件"
+                tr("未找到可发送的本地文件", "No local files found to send")
             };
             self.show_toast(message, cx);
             cx.notify();
@@ -53,7 +59,14 @@ impl MiShareView {
         self.set_expanded(true, cx);
         if dir_count > 0 {
             self.show_toast(
-                format!("已忽略 {dir_count} 个文件夹，请点击目标设备发送其余 {file_count} 个文件"),
+                match current_locale() {
+                    Locale::ZhCn => {
+                        format!("已忽略 {dir_count} 个文件夹，请点击目标设备发送其余 {file_count} 个文件")
+                    }
+                    Locale::EnUs => format!(
+                        "Ignored {dir_count} folder(s); click a device to send {file_count} file(s)"
+                    ),
+                },
                 cx,
             );
         }
@@ -61,67 +74,89 @@ impl MiShareView {
     }
 
     pub(super) fn clear_pending_send_files(&mut self, cx: &mut Context<Self>) {
-        if !self.pending_send_files.is_empty() {
-            self.pending_send_files.clear();
-            cx.notify();
-        }
+        self.take_send_mode();
+        self.pending_send_files.clear();
+        cx.notify();
     }
 
     pub(crate) fn pick_and_send_files(
         &mut self,
         target_override: Option<String>,
+        mode: MiShareSendMode,
         cx: &mut Context<Self>,
     ) {
         if self.busy_message(cx).is_some() {
-            self.show_toast("正在发起互传，请稍候", cx);
+            self.show_toast(tr("正在发起互传，请稍候", "Starting transfer, please wait"), cx);
             return;
         }
+        self.direct_prompt = None;
+        self.send_mode = mode;
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
-            prompt: None,
+            prompt: (mode != MiShareSendMode::Auto).then(|| tr("直连发送", "Send Directly").into()),
         });
         if target_override.is_some() {
             self.selected_mishare_device_id = target_override;
         }
         let target = self.selected_mishare_device_id.clone();
         let generation = self.last_account_generation;
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = this.update(cx, |this, cx| {
-                    if generation == this.last_account_generation {
-                        this.send_files_to_target(paths, target, cx);
+        cx.notify();
+        let prompt = cx.spawn(async move |this, cx| {
+            let selection = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                if mode != MiShareSendMode::Auto {
+                    this.send_mode = MiShareSendMode::Auto;
+                    cx.notify();
+                }
+                if generation == this.last_account_generation {
+                    if let Ok(Ok(Some(paths))) = selection {
+                        this.send_files_to_target(paths, target, mode, cx);
                     }
-                });
-            }
-        })
-        .detach();
+                }
+            });
+        });
+        if mode == MiShareSendMode::Auto {
+            prompt.detach();
+        } else {
+            self.direct_prompt = Some(prompt);
+        }
     }
 
-    pub(crate) fn send_files_to_target(
+    pub(super) fn send_files_to_target(
         &mut self,
         paths: Vec<PathBuf>,
         target: Option<String>,
+        mode: MiShareSendMode,
         cx: &mut Context<Self>,
     ) {
         if paths.is_empty() {
             return;
         }
         if self.busy_message(cx).is_some() {
-            self.show_toast("正在发起互传，请稍候", cx);
+            self.show_toast(tr("正在发起互传，请稍候", "Starting transfer, please wait"), cx);
             return;
         }
-        let target = target
-            .or_else(|| self.selected_mishare_device_id.clone())
-            .or_else(|| super::default_mishare_device_id(&self.snapshot(cx).devices));
+        let target = match mode {
+            MiShareSendMode::Auto => target
+                .or_else(|| self.selected_mishare_device_id.clone())
+                .or_else(|| super::default_mishare_device_id(&self.snapshot(cx).devices)),
+            MiShareSendMode::P2pOnly { .. } => target,
+        };
         self.mishare_sending_target = target.clone();
-        self.set_busy_message(Some(format!("正在发送 {} 个文件…", paths.len())), cx);
+        self.set_busy_message(
+            Some(match current_locale() {
+                Locale::ZhCn => format!("正在发送 {} 个文件…", paths.len()),
+                Locale::EnUs => format!("Sending {} file(s)…", paths.len()),
+            }),
+            cx,
+        );
         cx.notify();
         let client = self.client.clone();
         let generation = self.last_account_generation;
         cx.spawn(async move |this, cx| {
-            let result = client.transfer().send_files(target, paths).await;
+            let result = client.transfer().send_files(target, paths, mode).await;
             let _ = this.update(cx, |this, cx| {
                 if generation != this.last_account_generation {
                     return;
@@ -131,9 +166,21 @@ impl MiShareView {
                 match result {
                     Ok(batch) => {
                         this.list.top();
-                        this.show_toast(format!("已发起 {} 个文件的互传", batch.ids.len()), cx);
+                        let count = batch.ids.len();
+                        let direct = mode != MiShareSendMode::Auto;
+                        this.show_toast(
+                            match (current_locale(), direct) {
+                                (Locale::ZhCn, false) => format!("已发起 {count} 个文件的互传"),
+                                (Locale::ZhCn, true) => format!("已发起 {count} 个文件的直连发送"),
+                                (Locale::EnUs, false) => format!("Started sending {count} file(s)"),
+                                (Locale::EnUs, true) => {
+                                    format!("Started direct transfer of {count} file(s)")
+                                }
+                            },
+                            cx,
+                        );
                     }
-                    Err(error) => this.report_error("发起互传", error, cx),
+                    Err(error) => this.report_error(tr("发起互传", "Send files"), error, cx),
                 }
                 cx.notify();
             });
@@ -143,7 +190,13 @@ impl MiShareView {
 
     pub(super) fn open_path(&self, path: &Path, label: &str, cx: &mut Context<Self>) {
         if let Err(err) = SystemApi::open_local_path(path) {
-            self.show_toast(format!("打开{label}失败：{err}"), cx);
+            self.show_toast(
+                match current_locale() {
+                    Locale::ZhCn => format!("打开{label}失败：{err}"),
+                    Locale::EnUs => format!("Failed to open {label}: {err}"),
+                },
+                cx,
+            );
         }
     }
 
@@ -164,10 +217,22 @@ impl MiShareView {
         let generation = self.last_account_generation;
         cx.spawn(async move |this, cx| {
             let api = client.transfer();
-            let (label, result) = match action {
-                ClearHistory => ("清空互传记录", api.clear().await),
-                Cancel(id) => ("取消互传任务", api.cancel(id).await),
-                Remove(id) => ("删除互传记录", api.remove(id).await),
+            let (done_msg, fail_prefix, result) = match action {
+                ClearHistory => (
+                    tr("已清空互传记录", "Transfer history cleared"),
+                    tr("清空互传记录", "Clear transfer history"),
+                    api.clear().await,
+                ),
+                Cancel(id) => (
+                    tr("已取消互传任务", "Transfer cancelled"),
+                    tr("取消互传任务", "Cancel transfer"),
+                    api.cancel(id).await,
+                ),
+                Remove(id) => (
+                    tr("已删除互传记录", "Transfer removed"),
+                    tr("删除互传记录", "Remove transfer"),
+                    api.remove(id).await,
+                ),
             };
             drop(command);
             let _ = this.update(cx, |this, cx| {
@@ -175,10 +240,16 @@ impl MiShareView {
                     return;
                 }
                 match result {
-                    Ok(()) => this.show_toast(format!("已{label}"), cx),
+                    Ok(()) => this.show_toast(done_msg, cx),
                     Err(err) => {
                         this.refresh_now(Domain::Transfer, cx);
-                        this.show_toast(format!("{label}失败：{err}"), cx);
+                        this.show_toast(
+                            match current_locale() {
+                                Locale::ZhCn => format!("{fail_prefix}失败：{err}"),
+                                Locale::EnUs => format!("{fail_prefix} failed: {err}"),
+                            },
+                            cx,
+                        );
                     }
                 }
                 cx.notify();

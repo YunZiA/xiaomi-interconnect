@@ -331,7 +331,7 @@ mod tests {
             ),
             (
                 "mishare.send",
-                runtime.send_mishare_files(&[], "").err().unwrap(),
+                runtime.send_mishare_files(&[], "", Default::default()).err().unwrap(),
             ),
         ];
         for (method, typed_error) in command_errors {
@@ -549,7 +549,7 @@ mod tests {
         std::fs::write(&dummy_file, b"hello").unwrap();
         assert_eq!(
             runtime
-                .send_mishare_files(std::slice::from_ref(&dummy_file), "AA000003")
+                .send_mishare_files(std::slice::from_ref(&dummy_file), "AA000003", Default::default())
                 .err()
                 .unwrap()
                 .code,

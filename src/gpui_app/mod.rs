@@ -63,11 +63,11 @@ pub(crate) const fn should_shutdown_daemon_on_ui_quit(dev_attach: bool) -> bool 
 }
 
 /// 返回主工作台窗口标题（供冷启动与登录态重建窗口共享）。
-fn workspace_window_title() -> &'static str {
+pub(crate) fn workspace_window_title() -> &'static str {
     if is_dev_attach_mode() {
-        "小米互联 [DEV]"
+        crate::i18n::common::app_name_dev()
     } else {
-        "小米互联"
+        crate::i18n::common::app_name()
     }
 }
 
@@ -194,15 +194,40 @@ fn confirm_window_traffic_light_position() -> Option<gpui::Point<gpui::Pixels>> 
     }
 }
 
+/// 仅重建 macOS 顶部原生应用菜单文案（供冷启动与运行时切换语言共用）。
+#[cfg(target_os = "macos")]
+pub(crate) fn refresh_macos_app_menus(cx: &mut App) {
+    let dev_attach = is_dev_attach_mode();
+    let quit_label = if dev_attach {
+        crate::i18n::tr("关闭调试界面", "Close Debug UI")
+    } else {
+        crate::i18n::tr("退出小米互联", "Quit Xiaomi Interconnect")
+    };
+    cx.set_menus(vec![gpui::Menu {
+        name: crate::i18n::common::app_name().into(),
+        items: vec![
+            gpui::MenuItem::os_submenu(
+                crate::i18n::tr("服务", "Services"),
+                gpui::SystemMenuType::Services,
+            ),
+            gpui::MenuItem::separator(),
+            gpui::MenuItem::action(
+                crate::i18n::tr("隐藏小米互联", "Hide Xiaomi Interconnect"),
+                MacHideApp,
+            ),
+            gpui::MenuItem::action(crate::i18n::tr("隐藏其他", "Hide Others"), MacHideOthers),
+            gpui::MenuItem::action(crate::i18n::tr("全部显示", "Show All"), MacShowAll),
+            gpui::MenuItem::separator(),
+            gpui::MenuItem::action(quit_label, MacQuitApp),
+        ],
+        disabled: false,
+    }]);
+}
+
 /// 配置 macOS 顶部原生应用菜单（「小米互联」隐藏与退出项）及对应全局动作。
 #[cfg(target_os = "macos")]
 fn configure_macos_app_menus(client: AppClient, cx: &mut App) {
     let dev_attach = is_dev_attach_mode();
-    let quit_label = if dev_attach {
-        "关闭调试界面"
-    } else {
-        "退出小米互联"
-    };
     cx.on_action(|_: &MacHideApp, cx| cx.hide());
     cx.on_action(|_: &MacHideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &MacShowAll, cx| cx.unhide_other_apps());
@@ -217,19 +242,7 @@ fn configure_macos_app_menus(client: AppClient, cx: &mut App) {
         gpui::KeyBinding::new("cmd-alt-h", MacHideOthers, None),
         gpui::KeyBinding::new("cmd-q", MacQuitApp, None),
     ]);
-    cx.set_menus(vec![gpui::Menu {
-        name: "小米互联".into(),
-        items: vec![
-            gpui::MenuItem::os_submenu("服务", gpui::SystemMenuType::Services),
-            gpui::MenuItem::separator(),
-            gpui::MenuItem::action("隐藏小米互联", MacHideApp),
-            gpui::MenuItem::action("隐藏其他", MacHideOthers),
-            gpui::MenuItem::action("全部显示", MacShowAll),
-            gpui::MenuItem::separator(),
-            gpui::MenuItem::action(quit_label, MacQuitApp),
-        ],
-        disabled: false,
-    }]);
+    refresh_macos_app_menus(cx);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -253,11 +266,11 @@ fn open_mishare_confirm_window_in_app(
     let decision_sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(auto_accept));
     let decision_sent_close = std::sync::Arc::clone(&decision_sent);
     let init_title = if network_switch {
-        "异网互传"
+        crate::i18n::tr("异网互传", "Cross-Network Transfer")
     } else if auto_accept {
-        "正在接收"
+        crate::i18n::tr("正在接收", "Receiving")
     } else {
-        "接收文件"
+        crate::i18n::tr("接收文件", "Receive File")
     };
     let bounds = Bounds::centered(None, size(px(360.0), px(156.0)), cx);
     let open_task = cx.open_window(
@@ -439,6 +452,7 @@ pub(crate) fn run_mishare_confirm_from_args(args: &[String], data_dir: PathBuf) 
     let _ = fs::create_dir_all(&data_dir);
     let _logging = crate::host::logging::init_logging(&data_dir, crate::host::logging::Role::Confirm);
     theme::initialize_theme_preferences(&data_dir);
+    crate::i18n::set_language_preference(crate::host::config::AppConfig::load_readonly(&data_dir).language);
 
     let mut prompt_id: Option<String> = None;
     let mut file_name: Option<String> = None;
@@ -469,7 +483,7 @@ pub(crate) fn run_mishare_confirm_from_args(args: &[String], data_dir: PathBuf) 
             prompt_id,
             file_name.unwrap_or_else(|| "received_file".to_string()),
             file_size.unwrap_or(0),
-            sender.unwrap_or_else(|| "小米设备".to_string()),
+            sender.unwrap_or_else(|| crate::i18n::device::default_device_name().to_string()),
             auto_accept,
             network_switch,
         );
@@ -491,7 +505,7 @@ pub(crate) fn run_mishare_confirm_from_args(args: &[String], data_dir: PathBuf) 
             let sender = iter
                 .next()
                 .cloned()
-                .unwrap_or_else(|| "小米设备".to_string());
+                .unwrap_or_else(|| crate::i18n::device::default_device_name().to_string());
             let out_path = iter
                 .next()
                 .map(PathBuf::from)
@@ -505,7 +519,7 @@ pub(crate) fn run_mishare_confirm_from_args(args: &[String], data_dir: PathBuf) 
         (
             "received_file".to_string(),
             0,
-            "小米设备".to_string(),
+            crate::i18n::device::default_device_name().to_string(),
             std::env::temp_dir().join("mishare_confirm_out.txt"),
         )
     });
@@ -523,6 +537,7 @@ pub(crate) fn run_ui_process(data_dir: PathBuf, dev_attach: bool) {
     let _ = fs::create_dir_all(&data_dir);
     let logging = crate::host::logging::init_logging(&data_dir, crate::host::logging::Role::Ui);
     theme::initialize_theme_preferences(&data_dir);
+    crate::i18n::set_language_preference(crate::host::config::AppConfig::load_readonly(&data_dir).language);
 
     if dev_attach && !dev_attach_enabled {
         tracing::warn!("Release 构建不支持 --dev-attach，已忽略并保持严格构建标识校验");

@@ -91,9 +91,15 @@ impl UpdateModal {
                     {
                         cx.emit(PageEvent::CloseUpdate);
                     }
-                    this.show_toast("已忽略该版本提醒", cx);
+                    this.show_toast(crate::i18n::tr("已忽略该版本提醒", "Version skipped"), cx);
                 }
-                Err(err) => this.show_toast(format!("忽略版本失败：{err}"), cx),
+                Err(err) => {
+                    let msg = match crate::i18n::current_locale() {
+                        crate::i18n::Locale::ZhCn => format!("忽略版本失败：{err}"),
+                        crate::i18n::Locale::EnUs => format!("Failed to skip version: {err}"),
+                    };
+                    this.show_toast(msg, cx);
+                }
             });
         })
         .detach();
@@ -104,7 +110,11 @@ impl UpdateModal {
         cx.spawn(async move |this, cx| {
             if let Err(err) = client.updater().start_download().await {
                 let _ = this.update(cx, |this, cx| {
-                    this.show_toast(format!("启动下载失败：{err}"), cx);
+                    let msg = match crate::i18n::current_locale() {
+                        crate::i18n::Locale::ZhCn => format!("启动下载失败：{err}"),
+                        crate::i18n::Locale::EnUs => format!("Failed to start download: {err}"),
+                    };
+                    this.show_toast(msg, cx);
                 });
             }
         })
@@ -116,7 +126,11 @@ impl UpdateModal {
         cx.spawn(async move |this, cx| {
             if let Err(err) = client.updater().cancel_download().await {
                 let _ = this.update(cx, |this, cx| {
-                    this.show_toast(format!("取消下载失败：{err}"), cx);
+                    let msg = match crate::i18n::current_locale() {
+                        crate::i18n::Locale::ZhCn => format!("取消下载失败：{err}"),
+                        crate::i18n::Locale::EnUs => format!("Failed to cancel download: {err}"),
+                    };
+                    this.show_toast(msg, cx);
                 });
             }
         })
@@ -160,9 +174,20 @@ impl UpdateModal {
                         match result {
                             Ok(_) => {
                                 cx.emit(PageEvent::CloseUpdate);
-                                this.show_toast("已打开安装包", cx);
+                                this.show_toast(
+                                    crate::i18n::tr("已打开安装包", "Installer opened"),
+                                    cx,
+                                );
                             }
-                            Err(err) => this.show_toast(format!("启动更新失败：{err}"), cx),
+                            Err(err) => {
+                                let msg = match crate::i18n::current_locale() {
+                                    crate::i18n::Locale::ZhCn => format!("启动更新失败：{err}"),
+                                    crate::i18n::Locale::EnUs => {
+                                        format!("Failed to start update: {err}")
+                                    }
+                                };
+                                this.show_toast(msg, cx);
+                            }
                         }
                         cx.notify();
                     });

@@ -358,7 +358,7 @@ impl PluginHost {
         crate::services::mirror::channel_adapter::configure_wlan_profile(
             &registry,
             mode,
-            crate::host::device_profile::TransferPreferences::defaults(mode),
+            true,
         ).expect("投屏通道线路配置有效");
         // 先登记再按身份启用，避免 Runtime 在 MacBook 与类型 4 之间切换后丢失线路。
         crate::services::trust_service::register(&registry)
@@ -431,6 +431,20 @@ impl PluginHost {
 
     pub(crate) fn bind_native_engine(&self, engine: &Arc<interconnect_core::sdk::InterconnectEngine>) {
         *self.native_engine.lock().unwrap() = Arc::downgrade(engine);
+    }
+
+    /// 绑定投屏播放态与无线直连驱动/速率协调器联动：
+    /// 任一投屏进入 `Streaming` 时开启全局禁后台无线扫描与投屏优先带宽退让，全部流退出时恢复。
+    pub(crate) fn bind_mirror_p2p_hooks(
+        &self,
+        p2p_driver: Arc<dyn interconnect_core::driver_api::wifi_p2p::WifiP2pDriver>,
+        p2p_policy: Arc<interconnect_core::sdk::P2pPolicy>,
+    ) {
+        self.cast.set_streaming_observer(move |streaming| {
+            p2p_driver.set_background_scan_suppressed(streaming);
+            p2p_policy.rate_coordinator().set_mirror_streaming(streaming);
+        });
+        self.cast.notify_streaming_state();
     }
 
     fn native_routes(&self) -> Option<interconnect_core::sdk::EngineRoutes> {

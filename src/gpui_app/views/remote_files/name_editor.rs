@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::gpui_app::components::record_surface;
+use crate::i18n::{current_locale, tr, Locale};
 
 #[derive(Clone)]
 pub(super) enum NameEdit {
@@ -19,26 +20,32 @@ impl NameEdit {
     fn destination(&self, input: &str) -> Result<String, &'static str> {
         let name = input.trim();
         if name.is_empty() || matches!(name, "." | "..") {
-            return Err("请输入有效名称");
+            return Err(tr("请输入有效名称", "Please enter a valid name"));
         }
         if input
             .chars()
             .any(|c| c.is_control() || r#"/\:*?"<>|;"#.contains(c))
         {
-            return Err("名称不能包含路径分隔符、控制字符或特殊符号");
+            return Err(tr(
+                "名称不能包含路径分隔符、控制字符或特殊符号",
+                "Name cannot contain path separators, control characters, or special symbols",
+            ));
         }
         let parent = match self {
             Self::Create { parent, .. } => parent.clone(),
             Self::Rename { source, .. } => {
                 if source.contains('\\') || source.trim_end() != source {
-                    return Err("原文件路径包含无法安全处理的字符");
+                    return Err(tr(
+                        "原文件路径包含无法安全处理的字符",
+                        "Original file path contains unsupported characters",
+                    ));
                 }
                 crate::application_api::parent_remote_path(source)
             }
         };
         let path = format!("{parent}/{name}");
         if matches!(self, Self::Rename { source, .. } if source == &path) {
-            return Err("请输入不同的名称");
+            return Err(tr("请输入不同的名称", "Please enter a different name"));
         }
         Ok(path)
     }
@@ -53,7 +60,7 @@ impl RemoteFilesView {
     ) {
         if edit.device().is_empty() || self.remote_file_device_id.as_deref() != Some(edit.device())
         {
-            self.show_toast("请先选择设备", cx);
+            self.show_toast(tr("请先选择设备", "Please select a device first"), cx);
             return;
         }
         self.confirm.clear();
@@ -75,8 +82,8 @@ impl RemoteFilesView {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let label = match edit {
-            NameEdit::Create { .. } => "创建文件夹",
-            NameEdit::Rename { .. } => "确认重命名",
+            NameEdit::Create { .. } => tr("创建文件夹", "Create Folder"),
+            NameEdit::Rename { .. } => tr("确认重命名", "Rename"),
         };
         record_surface(palette).px_4().py_2().child(
             div()
@@ -99,7 +106,7 @@ impl RemoteFilesView {
                 .child(
                     ui_button(
                         "rf-name-cancel",
-                        "取消",
+                        tr("取消", "Cancel"),
                         ButtonVariant::Ghost,
                         ButtonSize::Sm,
                         palette,
@@ -136,12 +143,15 @@ impl RemoteFilesView {
             .iter()
             .any(|e| e.path == destination)
         {
-            self.show_toast("目标已存在，请换一个名称", cx);
+            self.show_toast(
+                tr("目标已存在，请换一个名称", "Target already exists; choose another name"),
+                cx,
+            );
             return;
         }
         let action = match edit {
-            NameEdit::Create { .. } => "创建文件夹",
-            NameEdit::Rename { .. } => "重命名",
+            NameEdit::Create { .. } => tr("创建文件夹", "Create folder"),
+            NameEdit::Rename { .. } => tr("重命名", "Rename"),
         };
         let edit = edit.clone();
         let generation = self.begin_request(cx);
@@ -167,7 +177,13 @@ impl RemoteFilesView {
                 }
                 match result {
                     Ok(()) => {
-                        this.show_toast(format!("{action}成功"), cx);
+                        this.show_toast(
+                            match current_locale() {
+                                Locale::ZhCn => format!("{action}成功"),
+                                Locale::EnUs => format!("{action} succeeded"),
+                            },
+                            cx,
+                        );
                         this.refresh_if_current(device, cx);
                     }
                     Err(error) => {

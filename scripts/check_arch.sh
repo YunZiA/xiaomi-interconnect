@@ -585,6 +585,83 @@ then
     FAILED=1
 fi
 
+# 单网卡并发直连防回退门禁（docs/single_nic_concurrent_direct_plan.md §13.2）
+check_absent \
+    "业务服务层禁止绕过 P2pPolicy/HostAdapter 直接读取切网偏好静态截断 WlanChannelProfile" \
+    '\b(permits_p2p|permits_p2p_for_path|prevent_wifi_switch|allow_cross_network|WifiDirectMode)\b' \
+    src/services/ --glob '*.rs'
+
+check_absent \
+    "SDK Core 禁止直接落盘无线网卡兼容性缓存，须经 HostAdapter 回调持久化" \
+    'wifi_compatibility\.json' \
+    "$CORE_SRC" --glob '*.rs'
+
+if ! python3 - <<'PY'
+import pathlib, re, sys
+
+# 1. 禁止 wifi_self_test.rs 生产代码回退绑定回环地址造假通过。
+st_text = pathlib.Path("src/runtime/wifi_self_test.rs").read_text(encoding="utf-8")
+prod_part = st_text.split("#[cfg(test)]", 1)[0]
+if re.search(r"LOCALHOST|127\.0\.0\.1", prod_part):
+    print("[门禁失败] src/runtime/wifi_self_test.rs 生产代码禁止回退绑定回环地址", file=sys.stderr)
+    sys.exit(1)
+
+# 2. 校验 strategy.rs 的出站/入站决策函数在生产代码中存在真实调用点，防止退化为死代码。
+neg_text = pathlib.Path("interconnect-sdk/crates/interconnect-core/src/transport/p2p/negotiation.rs").read_text(encoding="utf-8")
+neg_prod = neg_text.split("#[cfg(test)]", 1)[0]
+if "select_outbound_paths(" not in neg_prod or "decide_inbound_protocol_strategy" not in neg_prod:
+    print("[门禁失败] strategy.rs 决策函数必须在 P2pPolicy 生产路径中接入，禁止退化为仅测试代码", file=sys.stderr)
+    sys.exit(1)
+
+# 3. 禁止 session/p2p/handoff.rs 绕过服务级客户端入组校验直接调用裸 p2p_query_response(。
+handoff_prod = pathlib.Path("interconnect-sdk/crates/interconnect-core/src/session/p2p/handoff.rs").read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
+if ".p2p_query_response(" in handoff_prod or "p2p_query_response_for_named_service(" not in handoff_prod:
+    print("[门禁失败] session/p2p/handoff.rs 必须通过 p2p_query_response_for_named_service() 检查客户端入组权限", file=sys.stderr)
+    sys.exit(1)
+
+# 4. 禁止 transport/p2p/association.rs 冻结入组前基线布尔，必须使用分阶段实时网卡关联检查。
+assoc_prod = pathlib.Path("interconnect-sdk/crates/interconnect-core/src/transport/p2p/association.rs").read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
+if "baseline_switches_wifi" in assoc_prod or "live_switches_primary_wifi_before_associate" not in assoc_prod or "live_switches_primary_wifi_after_associate" not in assoc_prod:
+    print("[门禁失败] transport/p2p/association.rs 必须分阶段实时校验网卡关联状态，禁止静态冻结 baseline_switches_wifi", file=sys.stderr)
+    sys.exit(1)
+
+# 5. 校验 wifi_self_test.rs 阶段 2 在调用 driver.host_group( 之前检查 WifiDirectMode::LanOnly。
+lan_pos = prod_part.find("WifiDirectMode::LanOnly")
+host_pos = prod_part.find("driver.host_group(")
+if lan_pos == -1 or host_pos == -1 or lan_pos > host_pos:
+    print("[门禁失败] src/runtime/wifi_self_test.rs 必须在调用 driver.host_group() 之前检查 WifiDirectMode::LanOnly", file=sys.stderr)
+    sys.exit(1)
+
+# 6. 校验 Linux activate_staged 与 Windows join_staged 均在写临时配置之后、真正切网（connection up / WlanConnect）之前调用 will_associate()。
+linux_native = pathlib.Path("interconnect-sdk/crates/interconnect-driver-linux/src/wifi_p2p/native.rs").read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
+linux_act_start = linux_native.find("fn activate_staged(")
+linux_act = linux_native[linux_act_start:] if linux_act_start != -1 else ""
+l_add = linux_act.find('"add"')
+l_will = linux_act.find("will_associate()")
+l_up = linux_act.find("connection.activation_attempted = true;")
+if min(l_add, l_will, l_up) == -1 or not (l_add < l_will < l_up):
+    print("[门禁失败] Linux native.rs 必须在 nmcli connection add 之后、connection up 之前调用 will_associate()", file=sys.stderr)
+    sys.exit(1)
+
+win_native = pathlib.Path("interconnect-sdk/crates/interconnect-driver-windows/src/wifi_p2p/native.rs").read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
+win_join_start = win_native.find("pub fn join_staged(")
+win_join = win_native[win_join_start:] if win_join_start != -1 else ""
+w_set = win_join.find("set_profile(")
+w_will = win_join.find("will_associate()")
+w_conn = win_join.find("connect_profile(")
+if min(w_set, w_will, w_conn) == -1 or not (w_set < w_will < w_conn):
+    print("[门禁失败] Windows native.rs 必须在 set_profile() 之后、connect_profile() 之前调用 will_associate()", file=sys.stderr)
+    sys.exit(1)
+PY
+then
+    FAILED=1
+fi
+
+check_absent \
+    "GPUI 与应用接口层禁止手写散落的自检等级与路径字符串匹配，须经 WifiSelfTestGrade/ActiveDiagnosticPath 单源访问" \
+    '"LocalGoVerified"|"lan_wlan"|"ble_gatt"|"wifi_p2p"' \
+    src/gpui_app/ src/application_api/ --glob '*.rs' --glob '!layout_tests.rs' --glob '!diagnostics.rs'
+
 # 内存与唤醒防回退门禁：
 # 1. macOS BLE 驱动结构体必须经由自带 autoreleasepool 析构保护的 SendObj 持有 ObjC 对象；
 # 2. src/runtime/ 禁止在无交互门控的 loop + sleep/interval 中周期调用 probe_ble_adapter / probe_adapter_info。
@@ -622,6 +699,75 @@ if "probe_ble_adapter" in body:
     if has_loop_sleep and not has_interactive_gate:
         print("[门禁失败] src/runtime/ 禁止在无交互门控的 loop + sleep/interval 中周期调用 probe_ble_adapter", file=sys.stderr)
         sys.exit(1)
+PY
+then
+    FAILED=1
+fi
+
+# 多语言（i18n）单源与防漂移门禁
+check_absent \
+    "src/i18n/ 必须保持零上层依赖，禁止引用 gpui/runtime/services/application_api/daemon/ipc 等模块" \
+    -U '\b(crate|super)\s*::\s*(gpui_app|runtime|services|application_api|continuity|bluetooth|platform|daemon|ipc)\b|\bgpui\s*::' \
+    src/i18n/ --glob '*.rs'
+
+check_absent \
+    "除控制中心通用设置页外，src/gpui_app/views/ 禁止直接修改语言偏好" \
+    '\bset_language_preference\s*\(' \
+    src/gpui_app/views/ --glob '*.rs' --glob '!**/control_center/general.rs' --glob '!**/*_tests.rs' --glob '!**/tests.rs'
+
+if ! python3 - <<'PY'
+import pathlib, re, sys
+
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+TR_CALL_RE = re.compile(
+    r'\btr\s*\(\s*"((?:\\.|[^"\\])*)"\s*,\s*"((?:\\.|[^"\\])*)"\s*,?\s*\)',
+    re.S,
+)
+TEXT_INPUT_ZH_RE = re.compile(r'TextInput::new\s*\(\s*cx\s*,\s*"[^"]*[\u4e00-\u9fff]')
+
+scan_targets = [
+    pathlib.Path("src/gpui_app"),
+    pathlib.Path("src/daemon/tray.rs"),
+    pathlib.Path("src/host/notify.rs"),
+    pathlib.Path("src/host/notify"),
+    pathlib.Path("src/application_api/error.rs"),
+    pathlib.Path("src/application_api/settings.rs"),
+]
+
+files = []
+for target in scan_targets:
+    if target.is_file():
+        files.append(target)
+    elif target.is_dir():
+        files.extend(sorted(target.rglob("*.rs")))
+
+errors = []
+for path in files:
+    rel = path.as_posix()
+    if rel.endswith("_tests.rs") or rel.endswith("/tests.rs") or rel.endswith("test_support.rs"):
+        continue
+    text = path.read_text(encoding="utf-8")
+    # 仅检查生产代码部分（截断 #[cfg(test)] / #[cfg(all(test...))] 之后）
+    split_match = re.search(r'^\s*#\[cfg\((?:all\()?\s*test\b', text, re.M)
+    prod = text[: split_match.start()] if split_match else text
+
+    # 1. 禁止 TextInput::new(cx, "<中文>")，必须改用 TextInput::new_localized
+    for m in TEXT_INPUT_ZH_RE.finditer(prod):
+        line = prod.count("\n", 0, m.start()) + 1
+        errors.append(f"{rel}:{line}: TextInput 占位文案含中文，请使用 TextInput::new_localized")
+
+    # 2. 校验 tr("zh", "en") 第二参数非空且不含中文
+    for m in TR_CALL_RE.finditer(prod):
+        en = m.group(2)
+        if not en.strip() or CJK_RE.search(en):
+            line = prod.count("\n", 0, m.start()) + 1
+            errors.append(f"{rel}:{line}: tr() 英文参数为空或包含中文: {en!r}")
+
+if errors:
+    print("[门禁失败] 多语言静态防漂移检查未通过：", file=sys.stderr)
+    for err in errors[:30]:
+        print("  " + err, file=sys.stderr)
+    sys.exit(1)
 PY
 then
     FAILED=1

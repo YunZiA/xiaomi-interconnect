@@ -1,15 +1,18 @@
 use super::{client::SettingsApi, AppClient, AppResult, SettingsState};
-use super::{AppError, DeviceJoinCode, DeviceMode, TransferPreferences};
+use super::{
+    AppError, DeviceJoinCode, DeviceMode, NetworkAdvancedSettings, TransferPreferences,
+    WifiDirectMode,
+};
 use crate::ipc::protocol::{BoolSettingKey, RpcRequest, RpcResponse};
 use std::path::PathBuf;
 
-pub(crate) const RETENTION_OPTIONS: &[(i32, &str)] = &[
-    (3600, "1 小时"),
-    (43200, "12 小时"),
-    (86400, "24 小时"),
-    (604800, "7 天"),
-    (2592000, "30 天"),
-];
+/// 剪贴板历史保留时长可选秒数列表（文案经 `retention_label` 按当前语言动态派生）。
+pub(crate) const RETENTION_SECONDS: &[i32] = &[3600, 43200, 86400, 604800, 2592000];
+
+/// 返回保留时长秒数对应的双语展示标签。
+pub(crate) fn retention_label(seconds: i32) -> &'static str {
+    crate::i18n::common::retention_label(seconds)
+}
 
 macro_rules! bool_setters {
     ($($name:ident => ($key:ident, $command:ident)),+ $(,)?) => {
@@ -50,6 +53,7 @@ impl SettingsApi<'_> {
                     autostart_enabled: false,
                     clipboard_sync_enabled: true,
                     mishare_save_dir: ipc.mishare_save_dir().to_string_lossy().into_owned(),
+                    language: ipc.language(),
                 },
             };
         }
@@ -81,6 +85,7 @@ impl SettingsApi<'_> {
                     .to_string_lossy()
                     .into_owned()
             }),
+            language: rt.language(),
         }
     }
 
@@ -169,6 +174,46 @@ impl SettingsApi<'_> {
         self.0.run(move |rt| Ok(rt.set_transfer_preferences(mode, preferences)?)).await
     }
 
+    /// 设置指定设备身份下的核心网络与 Wi-Fi Direct 连接模式（单一事实源）。
+    pub(crate) async fn set_wifi_direct_mode(
+        &self,
+        mode: DeviceMode,
+        direct_mode: WifiDirectMode,
+    ) -> AppResult<()> {
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc
+                .request_async(RpcRequest::SettingsSetWifiDirectMode { mode, direct_mode })
+                .await?
+            {
+                RpcResponse::Unit => Ok(()),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
+        self.0
+            .run(move |rt| Ok(rt.set_wifi_direct_mode(mode, direct_mode)?))
+            .await
+    }
+
+    /// 设置指定设备身份下与连接模式正交的高级网络体验调节项。
+    pub(crate) async fn set_network_advanced_settings(
+        &self,
+        mode: DeviceMode,
+        advanced: NetworkAdvancedSettings,
+    ) -> AppResult<()> {
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc
+                .request_async(RpcRequest::SettingsSetNetworkAdvanced { mode, advanced })
+                .await?
+            {
+                RpcResponse::Unit => Ok(()),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
+        self.0
+            .run(move |rt| Ok(rt.set_network_advanced_settings(mode, advanced)?))
+            .await
+    }
+
     pub(crate) async fn set_history_ttl(&self, value: i32) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
             return match ipc
@@ -210,5 +255,21 @@ impl SettingsApi<'_> {
         self.0
             .run(move |rt| Ok(rt.set_mishare_save_dir(&path)?))
             .await
+    }
+
+    pub(crate) async fn set_language(
+        &self,
+        language: crate::i18n::LanguagePreference,
+    ) -> AppResult<()> {
+        if let Some(ipc) = self.0.ipc_client() {
+            return match ipc
+                .request_async(RpcRequest::SettingsSetLanguage { language })
+                .await?
+            {
+                RpcResponse::Unit => Ok(()),
+                _ => Err(AppClient::unexpected_ipc_response()),
+            };
+        }
+        self.0.run(move |rt| Ok(rt.set_language(language)?)).await
     }
 }

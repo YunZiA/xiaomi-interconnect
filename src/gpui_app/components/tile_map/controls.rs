@@ -34,9 +34,25 @@ pub(crate) fn map_panel(id: &'static str, palette: ThemePalette) -> Stateful<Div
 impl TileMap {
     pub(super) fn layer_switch(&self, palette: ThemePalette, cx: &Context<Self>) -> Stateful<Div> {
         let options = [
-            ("map-layer-std", "标准", MapLayerMode::Standard),
-            ("map-layer-sat", "卫星", MapLayerMode::Satellite),
+            (
+                "map-layer-std",
+                crate::i18n::tr("标准", "Standard"),
+                crate::i18n::tr("标准地图", "Standard Map"),
+                MapLayerMode::Standard,
+            ),
+            (
+                "map-layer-sat",
+                crate::i18n::tr("卫星", "Satellite"),
+                crate::i18n::tr("卫星地图", "Satellite Map"),
+                MapLayerMode::Satellite,
+            ),
         ];
+        // 英文「Satellite」较长，等宽胶囊按语言切换宽度以避免截断并保持两按钮等宽不变量。
+        let pill_width = if crate::i18n::current_locale().is_en() {
+            76.0
+        } else {
+            56.0
+        };
         map_panel("tile-map-controls-bar", palette)
             .debug_selector(|| "tile-map-controls".into())
             .absolute()
@@ -45,14 +61,14 @@ impl TileMap {
             .rounded_full()
             .p(px(4.0))
             .flex_row()
-            .children(options.into_iter().map(|(id, label, mode)| {
+            .children(options.into_iter().map(|(id, label, aria, mode)| {
                 let active = self.layer_mode == mode;
                 div()
                     .id(id)
                     .debug_selector(move || id.into())
                     .role(Role::Button)
-                    .aria_label(format!("{label}地图"))
-                    .w(px(56.0))
+                    .aria_label(aria)
+                    .w(px(pill_width))
                     .h(px(32.0))
                     .flex_shrink_0()
                     .rounded_full()
@@ -102,7 +118,7 @@ impl TileMap {
                     map_panel("map-focus", palette).rounded_full().child(
                         button(
                             "map-focus-selected-btn",
-                            "定位所选设备",
+                            crate::i18n::tr("定位所选设备", "Center on Selected Device"),
                             "icons/map_focus.svg",
                             palette.accent,
                         )
@@ -116,7 +132,7 @@ impl TileMap {
                     .child(
                         button(
                             "map-zoom-in-btn",
-                            "放大地图",
+                            crate::i18n::tr("放大地图", "Zoom In"),
                             "icons/plus.svg",
                             palette.text_primary,
                         )
@@ -126,7 +142,7 @@ impl TileMap {
                     .child(
                         button(
                             "map-zoom-out-btn",
-                            "缩小地图",
+                            crate::i18n::tr("缩小地图", "Zoom Out"),
                             "icons/minus.svg",
                             palette.text_primary,
                         )
@@ -151,16 +167,25 @@ impl TileMap {
                 map.tiles.retry();
                 cx.notify();
             }))
-            .child("底图加载失败，点击重试")
+            .child(crate::i18n::tr(
+                "底图加载失败，点击重试",
+                "Map failed to load, click to retry",
+            ))
     }
 
     pub(super) fn scale_bar(&self, palette: ThemePalette) -> Div {
         let resolution = projection::meters_per_pixel(self.center_lat, self.zoom);
         let (meters, width) = scale_distance(resolution);
         let label = if meters >= 1000 {
-            format!("{} 公里", meters / 1000)
+            match crate::i18n::current_locale() {
+                crate::i18n::Locale::ZhCn => format!("{} 公里", meters / 1000),
+                crate::i18n::Locale::EnUs => format!("{} km", meters / 1000),
+            }
         } else {
-            format!("{meters} 米")
+            match crate::i18n::current_locale() {
+                crate::i18n::Locale::ZhCn => format!("{meters} 米"),
+                crate::i18n::Locale::EnUs => format!("{meters} m"),
+            }
         };
         div()
             .debug_selector(|| "map-scale".into())

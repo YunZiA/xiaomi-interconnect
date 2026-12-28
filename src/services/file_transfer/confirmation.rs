@@ -87,30 +87,34 @@ fn confirm(
     if !pump() {
         return false;
     }
-    let (tx, rx) = mpsc::channel();
-    let deadline = Instant::now() + timeout;
-    handler(prompt(
-        file_name,
-        file_size,
-        sender_name,
-        Some(ConfirmationReply(Arc::new(Mutex::new(ReplyState {
-            sender: Some(tx),
-            deadline,
-        })))),
-    ));
-    loop {
-        if !pump() {
-            return false;
+    // TCP 收件和确认窗的 IPC 握手共用 Tokio 运行时。等待人工答复时交还工作线程，
+    // 否则确认窗可能连不上后台，直到握手超时才解除等待。
+    crate::host::async_rt::run_blocking(|| {
+        let (tx, rx) = mpsc::channel();
+        let deadline = Instant::now() + timeout;
+        handler(prompt(
+            file_name,
+            file_size,
+            sender_name,
+            Some(ConfirmationReply(Arc::new(Mutex::new(ReplyState {
+                sender: Some(tx),
+                deadline,
+            })))),
+        ));
+        loop {
+            if !pump() {
+                return false;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            match rx.recv_timeout(remaining.min(Duration::from_millis(30))) {
+                Ok(accepted) => return accepted && pump() && Instant::now() < deadline,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            }
         }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return false;
-        };
-        match rx.recv_timeout(remaining.min(Duration::from_millis(30))) {
-            Ok(accepted) => return accepted && pump() && Instant::now() < deadline,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-        }
-    }
+    })
 }
 
 impl super::FileTransferEngine {
@@ -236,6 +240,29 @@ mod tests {
         assert!(first.prompt_mishare_inbound_confirmation("fixture", 1, "peer"));
         assert!(!second.prompt_mishare_inbound_confirmation("fixture", 1, "peer"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn inbound_prompt_allows_reply_on_the_same_runtime() {
+        // 测试入口本身不占用工作线程，必须和真实 TCP 监听器一样在派生任务里等待。
+        let accepted = tokio::spawn(async {
+            let handler = |request: ReceivePrompt| {
+                tokio::spawn(async move {
+                    request.reply.unwrap().decide(true);
+                });
+            };
+            confirm(
+                Some(&handler),
+                "fixture.bin",
+                1,
+                "示例手机",
+                Duration::from_secs(2),
+                || true,
+            )
+        })
+        .await
+        .unwrap();
+        assert!(accepted, "等待收件确认时应允许同一运行时处理弹窗应答");
     }
 
     #[test]

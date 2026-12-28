@@ -10,9 +10,11 @@ use interconnect_core::driver_api::network::{
     macos_networksetup_join_args, macos_networksetup_output_error,
 };
 use interconnect_core::driver_api::wifi_p2p::{
-    NetworkInterfaceId, P2pAssociation, P2pBackend, P2pCapabilities, P2pJoinConfig, P2pJoinError,
-    P2pJoinGuard, P2pJoinResult, P2pSessionToken, P2pStatus, WifiConnectionState,
-    WifiInterfaceInfo,
+    compute_network_fingerprint, desensitized_adapter_fingerprint, CapabilityState,
+    ConnectivityState, LiveWifiAssociation, NetworkInterfaceId, P2pAssociation, P2pBackend,
+    P2pCapabilities, P2pJoinConfig, P2pJoinError, P2pJoinGuard, P2pJoinResult, P2pSessionToken,
+    P2pStatus, PrimaryNetworkSnapshot, RouteInfo, WifiBand, WifiBusType,
+    WifiConcurrencyCapabilities, WifiConnectionState, WifiInterfaceInfo, WifiVendor,
 };
 use interconnect_core::driver_api::StopToken;
 use objc2::msg_send;
@@ -22,8 +24,22 @@ use std::ffi::{c_char, CStr, CString};
 use std::net::{IpAddr, Ipv4Addr};
 use std::process::{Command, Output, Stdio};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
+
+const APPLE_VENDOR_ID: u16 = 0x106B;
+static BACKGROUND_SCAN_SUPPRESSED: AtomicBool = AtomicBool::new(false);
+
+/// 设置投屏或高敏业务期间的后台无线扫描抑制标记。
+pub(super) fn set_background_scan_suppressed(suppressed: bool) {
+    BACKGROUND_SCAN_SUPPRESSED.store(suppressed, Ordering::Release);
+}
+
+/// 查询当前是否处于后台无线扫描抑制状态。
+pub(super) fn is_background_scan_suppressed() -> bool {
+    BACKGROUND_SCAN_SUPPRESSED.load(Ordering::Acquire)
+}
 
 /// 从开始到拿到 P2P 网段地址的总预算，需短于手机侧约 15 秒的 P2P 等待上限。
 const JOIN_BUDGET: Duration = Duration::from_secs(14);
@@ -219,6 +235,179 @@ pub(super) fn probe() -> P2pStatus {
     })
 }
 
+/// 读取当前 macOS 系统产品版本号（例如 `macOS 15.4`）。
+pub(super) fn macos_os_version() -> Option<String> {
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    // 安全性：kern.osproductversion 为只读内核字符串参数，buf 与 len 已初始化。
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.osproductversion".as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            &mut len,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len == 0 {
+        return None;
+    }
+    let slice = &buf[..len.min(buf.len())];
+    let text = CStr::from_bytes_until_nul(slice)
+        .ok()
+        .map(|c| c.to_string_lossy().trim().to_owned())
+        .unwrap_or_else(|| String::from_utf8_lossy(slice).trim().to_owned());
+    (!text.is_empty()).then(|| format!("macOS {text}"))
+}
+
+/// 根据 `networksetup -listallhardwareports` 中的硬件端口名区分内置与外接 USB 无线网卡。
+pub(super) fn classify_macos_hardware_port(port_name: &str) -> WifiBusType {
+    if port_name.to_ascii_lowercase().contains("usb") {
+        WifiBusType::Usb
+    } else {
+        WifiBusType::Integrated
+    }
+}
+
+/// 从 `networksetup -listallhardwareports` 输出中查找指定 BSD 接口对应的硬件端口名。
+pub(super) fn parse_hardware_port_for_device(output: &str, target_device: &str) -> Option<String> {
+    let mut current_port: Option<&str> = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(port) = trimmed.strip_prefix("Hardware Port:") {
+            current_port = Some(port.trim());
+        } else if let Some(dev) = trimmed.strip_prefix("Device:") {
+            if dev.trim() == target_device {
+                return current_port.map(str::to_owned);
+            }
+            current_port = None;
+        }
+    }
+    None
+}
+
+fn detect_bus_type(iface_name: &str) -> WifiBusType {
+    let mut cmd = Command::new("/usr/sbin/networksetup");
+    cmd.arg("-listallhardwareports");
+    let Ok(output) = run_command_bounded(cmd, Duration::from_secs(2), &|| true) else {
+        return WifiBusType::Integrated;
+    };
+    if !output.status.success() {
+        return WifiBusType::Integrated;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_hardware_port_for_device(&stdout, iface_name)
+        .map(|port| classify_macos_hardware_port(&port))
+        .unwrap_or(WifiBusType::Integrated)
+}
+
+/// 解析 `/sbin/route -n get default` 输出中的默认路由接口与 IPv4 网关。
+pub(super) fn parse_macos_default_route(output: &str) -> Option<RouteInfo> {
+    let mut interface: Option<String> = None;
+    let mut gateway: Option<IpAddr> = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("interface:") {
+            let name = val.trim();
+            if !name.is_empty() {
+                interface = Some(name.to_owned());
+            }
+        } else if let Some(val) = trimmed.strip_prefix("gateway:") {
+            if let Ok(ip) = val.trim().parse::<IpAddr>() {
+                gateway = Some(ip);
+            }
+        }
+    }
+    interface.map(|iface| RouteInfo {
+        interface: NetworkInterfaceId(iface),
+        gateway,
+        metric: 0,
+    })
+}
+
+fn default_route_info() -> Option<RouteInfo> {
+    let mut cmd = Command::new("/sbin/route");
+    cmd.args(["-n", "get", "default"]);
+    let output = run_command_bounded(cmd, Duration::from_secs(1), &|| true).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_macos_default_route(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// 返回 macOS 保守无线并发能力画像：`sta_go` / `sta_gc` 固定 `Unsupported`。
+pub(super) fn concurrency_capabilities(iface_hint: Option<&str>) -> WifiConcurrencyCapabilities {
+    let info = local_wifi_info();
+    let iface_name = iface_hint
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| info.as_ref().and_then(|i| i.interface.as_ref().map(|id| id.0.clone())))
+        .unwrap_or_else(|| "en0".to_owned());
+    let bus_type = detect_bus_type(&iface_name);
+    let mut bands = vec![WifiBand::Band24Ghz, WifiBand::Band5Ghz];
+    if let Some(freq) = info.as_ref().map(|i| i.frequency_mhz) {
+        if let Some(band) = WifiBand::from_frequency_mhz(freq) {
+            if !bands.contains(&band) {
+                bands.push(band);
+            }
+        }
+    }
+    WifiConcurrencyCapabilities {
+        vendor: WifiVendor::Apple,
+        vendor_id: Some(APPLE_VENDOR_ID),
+        device_id: None,
+        bus_type,
+        driver_version: None,
+        os_version: macos_os_version(),
+        adapter_fingerprint: desensitized_adapter_fingerprint(
+            Some(APPLE_VENDOR_ID),
+            None,
+            bus_type,
+            &iface_name,
+        ),
+        sta_go: CapabilityState::Unsupported,
+        sta_gc: CapabilityState::Unsupported,
+        dual_sta: CapabilityState::Unsupported,
+        same_channel: CapabilityState::Unsupported,
+        multi_channel: CapabilityState::Unsupported,
+        bands,
+        max_concurrent_channels: None,
+    }
+}
+
+/// 基于 `CoreWLAN`、`getifaddrs` 与系统默认网关采集当前主网络快照。
+pub(super) fn snapshot_primary_network() -> Option<PrimaryNetworkSnapshot> {
+    let info = local_wifi_info()?;
+    let iface_name = info.interface?.0;
+    let local_addresses: Vec<IpAddr> = interface_ipv4s(&iface_name)
+        .into_iter()
+        .map(IpAddr::V4)
+        .collect();
+    let default_route = default_route_info();
+    let connected = info.state == WifiConnectionState::Connected
+        || (info.state == WifiConnectionState::Unknown && !local_addresses.is_empty());
+    let network_token = crate::network::preferred_lan_ssid().unwrap_or_default();
+    let network_fingerprint = compute_network_fingerprint(&iface_name, &network_token);
+    let connectivity = if !connected {
+        ConnectivityState::Disconnected
+    } else if default_route.is_some() {
+        ConnectivityState::Online
+    } else if !local_addresses.is_empty() {
+        ConnectivityState::LocalOnly
+    } else {
+        ConnectivityState::Unknown
+    };
+    Some(PrimaryNetworkSnapshot {
+        connected,
+        interface: NetworkInterfaceId(iface_name),
+        network_fingerprint,
+        local_addresses,
+        default_route,
+        frequency_mhz: connected.then_some(info.frequency_mhz),
+        connectivity,
+    })
+}
+
 /// 读取当前 macOS Wi-Fi 接口的真实状态、MAC 与工作频率。
 pub(super) fn local_wifi_info() -> Option<WifiInterfaceInfo> {
     autoreleasepool(|_| {
@@ -256,6 +445,28 @@ pub(super) fn local_wifi_info() -> Option<WifiInterfaceInfo> {
     })
 }
 
+/// 实时读取当前 macOS Wi-Fi 接口的连接状态与关联 SSID（受 macOS 定位权限遮蔽时回退 `None`）。
+pub(super) fn live_wifi_association() -> Option<LiveWifiAssociation> {
+    let info = local_wifi_info()?;
+    let connected_ssid = if info.state == WifiConnectionState::Connected {
+        autoreleasepool(|_| {
+            corewlan_default_interface()
+                .and_then(|iface| {
+                    let ssid_obj: *mut AnyObject = unsafe { msg_send![iface, ssid] };
+                    nsstring_to_string(ssid_obj)
+                })
+                .or_else(crate::network::preferred_lan_ssid)
+        })
+    } else {
+        None
+    };
+    Some(LiveWifiAssociation {
+        state: info.state,
+        connected_ssid,
+        interface: info.interface,
+    })
+}
+
 enum CoreWlanAssociateOutcome {
     Connected,
     NotFound,
@@ -267,9 +478,13 @@ fn corewlan_associate_once(
     ssid: &str,
     pwd: &str,
     target_bssid: &str,
-    active: &dyn Fn() -> bool,
+    will_associate: &dyn Fn() -> bool,
     attempted: &mut bool,
 ) -> CoreWlanAssociateOutcome {
+    if is_background_scan_suppressed() {
+        warn!("后台无线扫描处于抑制状态，跳过 CoreWLAN 主动扫描以避免投屏卡顿");
+        return CoreWlanAssociateOutcome::NotFound;
+    }
     autoreleasepool(|_| {
         let Some(iface) = corewlan_default_interface() else {
             return CoreWlanAssociateOutcome::Error("未检测到可用的 macOS Wi-Fi 接口".to_owned());
@@ -302,8 +517,8 @@ fn corewlan_associate_once(
             }
         };
         let mut assoc_err: *mut AnyObject = ptr::null_mut();
-        // 扫描是阻塞调用，用户可能在扫描期间取消传输或收回入组许可。
-        if !active() {
+        // 扫描是阻塞调用，用户可能在扫描期间连接了其他 Wi-Fi、取消传输或收回入组许可。
+        if !will_associate() {
             return CoreWlanAssociateOutcome::Cancelled;
         }
         *attempted = true;
@@ -445,9 +660,11 @@ pub(super) fn join(
     cfg: &P2pJoinConfig,
     stop: &StopToken,
     permitted: &dyn Fn() -> bool,
+    will_associate: &dyn Fn() -> bool,
 ) -> anyhow::Result<P2pAssociation> {
     stop.check()?;
     let active = || !stop.is_stopped() && permitted();
+    let commit_associate = || !stop.is_stopped() && will_associate();
     let cancelled = || join_error(P2pJoinResult::Aborted, "入组已取消或许可已撤销");
     if !active() {
         return Err(cancelled());
@@ -507,7 +724,7 @@ pub(super) fn join(
             return Err(cancelled());
         }
         match corewlan_associate_once(
-            &ssid, pwd, cfg.mac_addr.trim(), &active, &mut guard.association_attempted,
+            &ssid, pwd, cfg.mac_addr.trim(), &commit_associate, &mut guard.association_attempted,
         ) {
             CoreWlanAssociateOutcome::Cancelled => return Err(cancelled()),
             CoreWlanAssociateOutcome::Connected => {
@@ -532,7 +749,7 @@ pub(super) fn join(
                         .min(total_deadline)
                         .saturating_duration_since(Instant::now());
                     if !remaining.is_zero() {
-                        if !active() {
+                        if !commit_associate() {
                             return Err(cancelled());
                         }
                         guard.association_attempted = true;
@@ -665,5 +882,51 @@ mod tests {
         assert!(is_p2p_client_ipv4(Ipv4Addr::new(192, 0, 2, 10), custom_go));
         assert!(!is_p2p_client_ipv4(Ipv4Addr::new(192, 0, 2, 1), custom_go));
         assert!(!is_p2p_client_ipv4(Ipv4Addr::new(192, 168, 49, 2), custom_go));
+    }
+
+    #[test]
+    fn parse_macos_default_route_extracts_interface_and_gateway() {
+        let sample = "\
+   route to: default
+destination: default
+       mask: default
+    gateway: 192.0.2.1
+  interface: en0
+      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>
+";
+        let route = parse_macos_default_route(sample).expect("应解析出默认路由");
+        assert_eq!(route.interface, NetworkInterfaceId("en0".into()));
+        assert_eq!(route.gateway, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
+        assert!(parse_macos_default_route("route: writing to routing socket: not in table").is_none());
+    }
+
+    #[test]
+    fn hardware_port_classification_distinguishes_integrated_and_usb() {
+        let ports = "\
+Hardware Port: Wi-Fi
+Device: en0
+Ethernet Address: 02:00:00:00:00:01
+
+Hardware Port: USB 802.11n NIC
+Device: en5
+Ethernet Address: 02:00:00:00:00:02
+";
+        assert_eq!(
+            parse_hardware_port_for_device(ports, "en0").as_deref(),
+            Some("Wi-Fi")
+        );
+        assert_eq!(
+            parse_hardware_port_for_device(ports, "en5").as_deref(),
+            Some("USB 802.11n NIC")
+        );
+        assert_eq!(classify_macos_hardware_port("Wi-Fi"), WifiBusType::Integrated);
+        assert_eq!(classify_macos_hardware_port("USB 802.11n NIC"), WifiBusType::Usb);
+    }
+
+    #[test]
+    fn os_version_and_snapshot_do_not_panic() {
+        let ver = macos_os_version().expect("macOS sysctl 应返回系统版本");
+        assert!(ver.starts_with("macOS "));
+        let _ = snapshot_primary_network();
     }
 }

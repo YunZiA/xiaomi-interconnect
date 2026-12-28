@@ -164,7 +164,13 @@ impl ViewServices {
                 self.refresh_now(Domain::Device, cx);
                 self.show_toast(error.to_string(), cx);
             }
-            _ => self.show_toast(format!("{action}失败：{error}"), cx),
+            _ => self.show_toast(
+                match crate::i18n::current_locale() {
+                    crate::i18n::Locale::ZhCn => format!("{action}失败：{error}"),
+                    crate::i18n::Locale::EnUs => format!("{action} failed: {error}"),
+                },
+                cx,
+            ),
         }
     }
     pub(crate) fn set_busy_message<T: 'static>(

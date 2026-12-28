@@ -228,18 +228,18 @@ pub(crate) fn register_native(
     )
 }
 
-/// 按当前设备身份与网络切换偏好登记投屏的 WLAN 线路参数。
+/// 按当前设备身份与同网局域网优先开关登记投屏的 WLAN 线路参数。
 ///
 /// 小米电脑（类型 4）会收到手机 `RemoteDevicePC` 按 `WIFI_P2P (32)` 发起的同网试探：
-/// - 保持 `accept_p2p_upgrade_fallback = true` 以便解包受理；
-/// - 当策略优先局域网或禁止切网时配置 `lan_fallback_wire_service`，同网回复 `52020`
-///   并由上层反向发起 `WLAN (128)` 投屏接管；
-/// - 当策略允许切网且关闭优先局域网时清空 `lan_fallback_wire_service`，放行原生 P2P 升级。
+/// - 固定保持 `allow_p2p_upgrade = true` 与 `accept_p2p_upgrade_fallback = true` 表达协议契约能力，
+///   运行时是否准许升级由 `P2pPolicy` 与 `HostAdapter` 单源动态裁决；
+/// - 当 `prefer_lan_on_same_subnet` 为真时配置 `lan_fallback_wire_service`，同网回复 `52020`
+///   并由上层反向发起 `WLAN (128)` 投屏接管；为假时清空该字段以便放行同网直连升级。
 /// MacBook（类型 14）始终保留 WLAN 线路，不登记同网 P2P 回落或升级能力。
 pub(crate) fn configure_wlan_profile(
     registry: &ServiceRegistry,
     mode: DeviceMode,
-    preferences: crate::host::device_profile::TransferPreferences,
+    prefer_lan_on_same_subnet: bool,
 ) -> anyhow::Result<()> {
     let mut profile = WlanChannelProfile {
         allowed_wire_trust_levels: vec![0x10, 0x30],
@@ -251,18 +251,18 @@ pub(crate) fn configure_wlan_profile(
     match mode {
         DeviceMode::XiaomiPc => {
             profile.accept_p2p_upgrade_fallback = true;
-            profile.allow_p2p_upgrade = preferences.permits_p2p();
-            if preferences.prefer_lan || !preferences.permits_p2p() {
+            profile.allow_p2p_upgrade = true;
+            if prefer_lan_on_same_subnet {
                 profile.lan_fallback_wire_service = Some(
                     super::protocol::MIRROR_CAST_FULL_SERVICE_NAME.to_owned(),
                 );
             }
         }
         DeviceMode::MacBook => {}
-        // 平板沿用电脑证书但不是本轮目标。按同一网络偏好决定是否允许 P2P 升级，实际入组仍由宿主策略判定。
+        // 平板沿用电脑证书；协议契约保留直连能力，实际入组由宿主策略动态判定。
         DeviceMode::XiaomiPad => {
-            profile.accept_p2p_upgrade_fallback = preferences.permits_p2p();
-            profile.allow_p2p_upgrade = preferences.permits_p2p();
+            profile.accept_p2p_upgrade_fallback = true;
+            profile.allow_p2p_upgrade = true;
         }
     }
     registry.set_wlan_profile(super::protocol::MIRROR_CAST_FULL_SERVICE_NAME, profile)

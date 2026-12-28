@@ -1,5 +1,6 @@
-//! 桌面身份与互传偏好的持久化值。身份选择不改变应用账号、历史记录或下载目录。
+//! 桌面身份、单源网络直连设置与两阶段无线自检值对象。身份选择不改变应用账号、历史记录或下载目录。
 
+pub use interconnect_core::driver_api::wifi_p2p::{NetworkAdvancedSettings, WifiDirectMode};
 use serde::{Deserialize, Serialize};
 
 /// 只传递渲染结果及本轮展示的校验值。日志不得包含二维码、账号摘要或局域网地址。
@@ -78,6 +79,15 @@ pub struct MiShareProfile {
     pub app_id: &'static str,
     pub platform_type: u32,
     pub target: &'static str,
+}
+
+/// 仅用于本批出站文件，不写入网络设置。直连授权绑定用户选择时的设备身份。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MiShareSendMode {
+    #[default]
+    Auto,
+    /// 允许临时切离主 Wi-Fi 加入手机直连组，文件正文只能走 P2P。
+    P2pOnly { device_mode: DeviceMode, account_generation: u64 },
 }
 
 /// 禁止切网优先于异网许可。电脑和平板未设置时沿用旧版自动协商策略。
@@ -170,23 +180,392 @@ pub enum MacBookCredentials {
     Ready,
 }
 
+/// 将旧版 `TransferPreferences` 无损迁移至单一事实源 `(WifiDirectMode, NetworkAdvancedSettings)`。
+///
+/// 映射规则：
+/// - `None`（未显式配置过）→ `(ConcurrentOnly, default)`（全平台默认不断网）；
+/// - `Some(p)` 且 `!p.allow_cross_network` → `(LanOnly, prefer_lan_when_concurrent = p.prefer_lan)`；
+/// - `Some(p)` 且 `p.allow_cross_network && p.prevent_wifi_switch` → `(ConcurrentOnly, prefer_lan_when_concurrent = p.prefer_lan)`；
+/// - `Some(p)` 且 `p.allow_cross_network && !p.prevent_wifi_switch` → `(AllowSwitch, prefer_lan_when_concurrent = p.prefer_lan)`。
+pub fn migrate_legacy_preferences(
+    explicit: Option<TransferPreferences>,
+) -> (WifiDirectMode, NetworkAdvancedSettings) {
+    let Some(preferences) = explicit else {
+        return (WifiDirectMode::ConcurrentOnly, NetworkAdvancedSettings::default());
+    };
+    let mode = if !preferences.allow_cross_network {
+        WifiDirectMode::LanOnly
+    } else if preferences.prevent_wifi_switch {
+        WifiDirectMode::ConcurrentOnly
+    } else {
+        WifiDirectMode::AllowSwitch
+    };
+    let advanced = NetworkAdvancedSettings {
+        prefer_lan_when_concurrent: preferences.prefer_lan,
+        ..NetworkAdvancedSettings::default()
+    };
+    (mode, advanced)
+}
+
+/// 由单一事实源 `(WifiDirectMode, NetworkAdvancedSettings)` 纯单向派生旧版 `TransferPreferences` 视图。
+/// 绝不保存双份可变状态，仅用于兼容既有控制面与前端只读投影。
+pub fn derive_legacy_preferences(
+    mode: WifiDirectMode,
+    advanced: NetworkAdvancedSettings,
+) -> TransferPreferences {
+    match mode {
+        WifiDirectMode::LanOnly => TransferPreferences {
+            prefer_lan: advanced.prefer_lan_when_concurrent,
+            prevent_wifi_switch: true,
+            allow_cross_network: false,
+        },
+        WifiDirectMode::ConcurrentOnly => TransferPreferences {
+            prefer_lan: advanced.prefer_lan_when_concurrent,
+            prevent_wifi_switch: true,
+            allow_cross_network: true,
+        },
+        WifiDirectMode::AllowSwitch => TransferPreferences {
+            prefer_lan: advanced.prefer_lan_when_concurrent,
+            prevent_wifi_switch: false,
+            allow_cross_network: true,
+        },
+    }
+}
+
+/// 按单个设备身份持久化的单源网络与直连配置。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct IdentityNetworkSettings {
+    pub wifi_direct_mode: WifiDirectMode,
+    pub network_advanced: NetworkAdvancedSettings,
+}
+
+fn read_identity_network_settings<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<IdentityNetworkSettings>, D::Error> {
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw.map(|value| {
+        serde_json::from_value(value).unwrap_or(IdentityNetworkSettings {
+            wifi_direct_mode: WifiDirectMode::LanOnly,
+            network_advanced: NetworkAdvancedSettings::default(),
+        })
+    }))
+}
+
+/// 按设备身份保存的单源网络直连设置（替代旧版 `TransferSettings` 持久化结构）。
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct NetworkDirectSettings {
+    #[serde(deserialize_with = "read_identity_network_settings")]
+    pc: Option<IdentityNetworkSettings>,
+    #[serde(deserialize_with = "read_identity_network_settings")]
+    macbook: Option<IdentityNetworkSettings>,
+    #[serde(deserialize_with = "read_identity_network_settings")]
+    pad: Option<IdentityNetworkSettings>,
+}
+
+impl NetworkDirectSettings {
+    /// 读取指定身份生效的单源网络直连配置；未显式配置时返回全平台默认不断网基线。
+    pub fn get(&self, mode: DeviceMode) -> IdentityNetworkSettings {
+        self.explicit(mode).unwrap_or_default()
+    }
+
+    /// 读取指定身份已显式保存的配置；未设置时返回 `None`。
+    pub fn explicit(&self, mode: DeviceMode) -> Option<IdentityNetworkSettings> {
+        match mode {
+            DeviceMode::XiaomiPc => self.pc,
+            DeviceMode::MacBook => self.macbook,
+            DeviceMode::XiaomiPad => self.pad,
+        }
+    }
+
+    pub fn wifi_direct_mode(&self, mode: DeviceMode) -> WifiDirectMode {
+        self.get(mode).wifi_direct_mode
+    }
+
+    pub fn network_advanced(&self, mode: DeviceMode) -> NetworkAdvancedSettings {
+        self.get(mode).network_advanced
+    }
+
+    fn slot_mut(&mut self, mode: DeviceMode) -> &mut Option<IdentityNetworkSettings> {
+        match mode {
+            DeviceMode::XiaomiPc => &mut self.pc,
+            DeviceMode::MacBook => &mut self.macbook,
+            DeviceMode::XiaomiPad => &mut self.pad,
+        }
+    }
+
+    pub fn set_wifi_direct_mode(&mut self, mode: DeviceMode, direct_mode: WifiDirectMode) {
+        let mut current = self.get(mode);
+        current.wifi_direct_mode = direct_mode;
+        *self.slot_mut(mode) = Some(current);
+    }
+
+    pub fn set_network_advanced(&mut self, mode: DeviceMode, advanced: NetworkAdvancedSettings) {
+        let mut current = self.get(mode);
+        current.network_advanced = advanced;
+        *self.slot_mut(mode) = Some(current);
+    }
+
+    /// 兼容旧版 v1 `TransferPreferences` 写入：映射到单源直连模式并保留正交高级开关。
+    pub fn set_from_legacy_preferences(
+        &mut self,
+        mode: DeviceMode,
+        preferences: TransferPreferences,
+    ) {
+        let existing = self.get(mode);
+        let (direct_mode, migrated_adv) = migrate_legacy_preferences(Some(preferences));
+        *self.slot_mut(mode) = Some(IdentityNetworkSettings {
+            wifi_direct_mode: direct_mode,
+            network_advanced: NetworkAdvancedSettings {
+                prefer_lan_when_concurrent: migrated_adv.prefer_lan_when_concurrent,
+                adaptive_rate_limit: existing.network_advanced.adaptive_rate_limit,
+                prioritize_mirror: existing.network_advanced.prioritize_mirror,
+            },
+        });
+    }
+
+    /// 由单源配置单向派生旧版 `TransferPreferences` 只读视图。
+    pub fn derived_preferences(&self, mode: DeviceMode) -> TransferPreferences {
+        let current = self.get(mode);
+        derive_legacy_preferences(current.wifi_direct_mode, current.network_advanced)
+    }
+
+    /// 从旧版 `TransferSettings` 无损迁移全部已显式配置的设备身份。
+    pub fn migrate_from_legacy(legacy: &TransferSettings) -> Self {
+        let mut next = Self::default();
+        for mode in [DeviceMode::XiaomiPc, DeviceMode::MacBook, DeviceMode::XiaomiPad] {
+            if let Some(explicit) = legacy.explicit(mode) {
+                let (wifi_direct_mode, network_advanced) =
+                    migrate_legacy_preferences(Some(explicit));
+                *next.slot_mut(mode) = Some(IdentityNetworkSettings {
+                    wifi_direct_mode,
+                    network_advanced,
+                });
+            }
+        }
+        next
+    }
+
+    /// 构造全部身份均回落至 `LanOnly` 的保守配置（用于旧配置文件字段损坏时的安全降级）。
+    pub fn all_lan_only_fallback() -> Self {
+        let safe = IdentityNetworkSettings {
+            wifi_direct_mode: WifiDirectMode::LanOnly,
+            network_advanced: NetworkAdvancedSettings::default(),
+        };
+        Self {
+            pc: Some(safe),
+            macbook: Some(safe),
+            pad: Some(safe),
+        }
+    }
+}
+
+/// 两阶段无线网卡自检单个步骤的执行状态。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelfTestStepStatus {
+    #[default]
+    Pending,
+    Running,
+    Passed,
+    Warning,
+    Failed,
+    Skipped,
+}
+
+/// 两阶段无线网卡自检单个步骤的结构化输出。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifiSelfTestStep {
+    pub index: u8,
+    pub title: String,
+    pub status: SelfTestStepStatus,
+    pub detail: String,
+}
+
+/// 两阶段无线网卡自检整体运行阶段。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WifiSelfTestPhase {
+    #[default]
+    Idle,
+    RunningStage1,
+    Stage1Ready,
+    RunningStage2,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+/// 两阶段无线网卡自检验证分级（运行时写入、脱敏过滤、应用模型与界面展示共用单一事实源）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WifiSelfTestGrade {
+    #[default]
+    Unverified,
+    Stage1Ready,
+    LocalGoVerified,
+    Verified,
+    Unstable,
+    Unsupported,
+    Cancelled,
+    Failed,
+}
+
+impl WifiSelfTestGrade {
+    /// 返回规范的序列化/传输标识符（PascalCase，与既有诊断契约保持一致）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unverified => "Unverified",
+            Self::Stage1Ready => "Stage1Ready",
+            Self::LocalGoVerified => "LocalGoVerified",
+            Self::Verified => "Verified",
+            Self::Unstable => "Unstable",
+            Self::Unsupported => "Unsupported",
+            Self::Cancelled => "Cancelled",
+            Self::Failed => "Failed",
+        }
+    }
+
+    /// 兼容解析 PascalCase 与 snake_case 分级字符串。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "unverified" => Some(Self::Unverified),
+            "stage1ready" | "stage1_ready" => Some(Self::Stage1Ready),
+            "localgoverified" | "local_go_verified" => Some(Self::LocalGoVerified),
+            "verified" => Some(Self::Verified),
+            "unstable" => Some(Self::Unstable),
+            "unsupported" => Some(Self::Unsupported),
+            "cancelled" | "canceled" => Some(Self::Cancelled),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    /// 返回面向诊断界面的统一双语标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Verified => crate::i18n::tr(
+                "完整业务实测通过 (Verified)",
+                "End-to-End Verified (Verified)",
+            ),
+            Self::LocalGoVerified => crate::i18n::tr(
+                "本机并发建组就绪 (LocalGoVerified)",
+                "Local Concurrent GO Ready (LocalGoVerified)",
+            ),
+            Self::Stage1Ready => crate::i18n::tr("静态环境检查通过", "Stage 1 Check Passed"),
+            Self::Unstable => {
+                crate::i18n::tr("主网异常已降级 (Unstable)", "Degraded Due to Primary Network (Unstable)")
+            }
+            Self::Unsupported => crate::i18n::tr(
+                "硬件或平台不支持并发建组",
+                "Concurrent Direct Unsupported",
+            ),
+            Self::Cancelled => crate::i18n::tr("已取消", "Cancelled"),
+            Self::Failed => crate::i18n::tr("检测未通过", "Check Failed"),
+            Self::Unverified => crate::i18n::tr("未执行实测", "Not Tested"),
+        }
+    }
+}
+
+/// 诊断快照中的当前通信路径枚举（运行时、脱敏层与界面展示共用单一事实源）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActiveDiagnosticPath {
+    #[default]
+    Idle,
+    Lan,
+    StaGo,
+    StaGc,
+    LegacySwitch,
+    WifiP2p,
+    Ble,
+}
+
+impl ActiveDiagnosticPath {
+    /// 返回规范的小写路径标识。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Lan => "lan",
+            Self::StaGo => "sta_go",
+            Self::StaGc => "sta_gc",
+            Self::LegacySwitch => "legacy_switch",
+            Self::WifiP2p => "wifi_p2p",
+            Self::Ble => "ble",
+        }
+    }
+
+    /// 兼容解析运行时、历史快照与脱敏层输入的路径字符串。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "idle" | "none" => Some(Self::Idle),
+            "lan" | "wlan" | "lan_wlan" => Some(Self::Lan),
+            "sta_go" | "virtual_go" | "concurrent_go" => Some(Self::StaGo),
+            "sta_gc" | "concurrent_gc" => Some(Self::StaGc),
+            "legacy_switch" | "switch_wifi" => Some(Self::LegacySwitch),
+            "wifi_p2p" | "p2p" => Some(Self::WifiP2p),
+            "ble" | "ble_gatt" => Some(Self::Ble),
+            _ => None,
+        }
+    }
+
+    /// 返回面向诊断界面的统一双语标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => crate::i18n::tr("空闲", "Idle"),
+            Self::Lan => crate::i18n::tr("局域网", "LAN"),
+            Self::StaGo => crate::i18n::tr("并发直连 (STA + GO)", "Concurrent Direct (STA + GO)"),
+            Self::StaGc => crate::i18n::tr("并发直连 (STA + GC)", "Concurrent Direct (STA + GC)"),
+            Self::LegacySwitch => crate::i18n::tr("切网直连", "Switched Direct"),
+            Self::WifiP2p => crate::i18n::tr("Wi-Fi 直连", "Wi-Fi Direct"),
+            Self::Ble => crate::i18n::tr("蓝牙", "Bluetooth"),
+        }
+    }
+}
+
+/// 两阶段无线网卡兼容性自检报告（不含明文 MAC、SSID 或本地敏感路径）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifiSelfTestReport {
+    pub phase: WifiSelfTestPhase,
+    pub stage: u8,
+    pub steps: Vec<WifiSelfTestStep>,
+    pub verification_grade: String,
+    pub primary_interruptions: u32,
+    pub summary: String,
+}
+
+impl WifiSelfTestReport {
+    /// 将 `verification_grade` 规范解析为单源枚举。
+    pub fn parsed_grade(&self) -> Option<WifiSelfTestGrade> {
+        WifiSelfTestGrade::parse(&self.verification_grade)
+    }
+}
+
 /// 提供给设置和诊断页的非敏感状态。不会回传账号、目录、设备标识或证书内容。
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct DeviceProfileState {
     pub mode: DeviceMode,
     pub identity_ready: bool,
     pub macbook_credentials: MacBookCredentials,
+    #[serde(default)]
+    pub wifi_direct_mode: WifiDirectMode,
+    #[serde(default)]
+    pub network_advanced: NetworkAdvancedSettings,
     pub preferences: TransferPreferences,
     pub confirm_network_switch: bool,
 }
 
 impl Default for DeviceProfileState {
     fn default() -> Self {
+        let wifi_direct_mode = WifiDirectMode::default();
+        let network_advanced = NetworkAdvancedSettings::default();
         Self {
             mode: DeviceMode::default(),
             identity_ready: false,
             macbook_credentials: MacBookCredentials::SignedOut,
-            preferences: TransferPreferences::defaults(DeviceMode::default()),
+            wifi_direct_mode,
+            network_advanced,
+            preferences: derive_legacy_preferences(wifi_direct_mode, network_advanced),
             confirm_network_switch: false,
         }
     }

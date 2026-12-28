@@ -108,7 +108,7 @@ impl InterconnectWorkspace {
                                     .text_size(px(FONT_CAPTION_COMPACT))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(palette.text_muted)
-                                    .child("云服务"),
+                                    .child(crate::i18n::tr("云服务", "Cloud")),
                             )
                             .child(self.render_sidebar_item_row(
                                 "sb-cloud-gallery",
@@ -238,6 +238,9 @@ impl InterconnectWorkspace {
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(FONT_BODY_COMPACT))
                             .font_weight(if selected {
                                 gpui::FontWeight::SEMIBOLD
@@ -273,13 +276,13 @@ impl InterconnectWorkspace {
     ) -> impl IntoElement {
         let snapshot = self.snapshot(cx);
         let display_name = if !snapshot.logged_in {
-            "未登录账号".to_owned()
+            crate::i18n::tr("未登录账号", "Sign In").to_owned()
         } else if !snapshot.account_nickname.is_empty() {
             snapshot.account_nickname.clone()
         } else if !snapshot.account_user_id.is_empty() {
             snapshot.account_user_id.clone()
         } else {
-            "小米账号".to_owned()
+            crate::i18n::tr("小米账号", "Xiaomi Account").to_owned()
         };
 
         let hover_bg: gpui::Hsla = palette.surface_hover;

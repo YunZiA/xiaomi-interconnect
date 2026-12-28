@@ -46,9 +46,9 @@ pub enum UpdateChannel {
 
 impl UpdateChannel {
     /// 返回界面展示名称。
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Release => "正式版",
+            Self::Release => crate::i18n::tr("正式版", "Stable"),
             Self::Nightly => "Nightly",
         }
     }

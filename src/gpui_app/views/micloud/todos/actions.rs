@@ -2,6 +2,7 @@
 
 use super::CloudTodosView;
 use crate::application_api::CloudTodoView;
+use crate::i18n::{current_locale, tr, Locale};
 use gpui::Context;
 
 impl CloudTodosView {
@@ -38,11 +39,11 @@ impl CloudTodosView {
         };
         let new_title = self.todo_edit_input.read(cx).text().trim().to_owned();
         if new_title.is_empty() {
-            self.show_toast("待办内容不能为空", cx);
+            self.show_toast(tr("待办内容不能为空", "Task cannot be empty"), cx);
             return;
         }
         if new_title == existing.title {
-            self.show_toast("待办内容未变更", cx);
+            self.show_toast(tr("待办内容未变更", "No changes to save"), cx);
             return;
         }
         let is_finish = existing.is_finish;
@@ -66,10 +67,16 @@ impl CloudTodosView {
                             }
                         });
                         this.persist_cloud(cx);
-                        this.show_toast("已保存待办修改", cx);
+                        this.show_toast(tr("已保存待办修改", "Task saved"), cx);
                     }
                     Err(err) => {
-                        this.show_toast(format!("保存待办失败：{err}"), cx);
+                        this.show_toast(
+                            match current_locale() {
+                                Locale::ZhCn => format!("保存待办失败：{err}"),
+                                Locale::EnUs => format!("Failed to save task: {err}"),
+                            },
+                            cx,
+                        );
                     }
                 }
                 cx.notify();
@@ -81,7 +88,7 @@ impl CloudTodosView {
     pub(crate) fn submit_new_cloud_todo(&mut self, cx: &mut Context<Self>) {
         let title = self.todo_new_input.read(cx).text().trim().to_owned();
         if title.is_empty() {
-            self.show_toast("请输入待办事项内容", cx);
+            self.show_toast(tr("请输入待办事项内容", "Please enter a task"), cx);
             return;
         }
         let client = self.cloud_session(cx);
@@ -101,10 +108,16 @@ impl CloudTodosView {
                         });
                         this.select_cloud_todo(Some(clone_for_select), cx);
                         this.persist_cloud(cx);
-                        this.show_toast("已添加云待办", cx);
+                        this.show_toast(tr("已添加云待办", "Task added"), cx);
                     }
                     Err(err) => {
-                        this.show_toast(format!("添加云待办失败：{err}"), cx);
+                        this.show_toast(
+                            match current_locale() {
+                                Locale::ZhCn => format!("添加云待办失败：{err}"),
+                                Locale::EnUs => format!("Failed to add task: {err}"),
+                            },
+                            cx,
+                        );
                     }
                 }
                 cx.notify();
@@ -138,7 +151,13 @@ impl CloudTodosView {
                         this.persist_cloud(cx);
                     }
                     Err(err) => {
-                        this.show_toast(format!("更新待办状态失败：{err}"), cx);
+                        this.show_toast(
+                            match current_locale() {
+                                Locale::ZhCn => format!("更新待办状态失败：{err}"),
+                                Locale::EnUs => format!("Failed to update task: {err}"),
+                            },
+                            cx,
+                        );
                     }
                 }
                 cx.notify();
@@ -171,10 +190,16 @@ impl CloudTodosView {
                             this.select_cloud_todo(None, cx);
                         }
                         this.persist_cloud(cx);
-                        this.show_toast("已删除待办事项", cx);
+                        this.show_toast(tr("已删除待办事项", "Task deleted"), cx);
                     }
                     Err(err) => {
-                        this.show_toast(format!("删除待办失败：{err}"), cx);
+                        this.show_toast(
+                            match current_locale() {
+                                Locale::ZhCn => format!("删除待办失败：{err}"),
+                                Locale::EnUs => format!("Failed to delete task: {err}"),
+                            },
+                            cx,
+                        );
                     }
                 }
                 cx.notify();

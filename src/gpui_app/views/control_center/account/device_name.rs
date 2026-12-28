@@ -20,7 +20,11 @@ impl ControlCenterModal {
         let focused = focus.is_focused(window);
         let name = input.text();
         let changed = name.trim() != self.snapshot(cx).device_name;
-        let row = Self::device_row("本机名称", "settings-device-name-label", palette)
+        let row = Self::device_row(
+            crate::i18n::tr("本机名称", "Device Name"),
+            "settings-device-name-label",
+            palette,
+        )
             .border_b_1()
             .border_color(palette.surface_hover);
 
@@ -30,7 +34,7 @@ impl ControlCenterModal {
         }
 
         let value = if name.trim().is_empty() {
-            "未设置"
+            crate::i18n::tr("未设置", "Not Set")
         } else {
             name.trim()
         };
@@ -94,7 +98,7 @@ impl ControlCenterModal {
             .child(
                 ui_button(
                     "ctrl-device-name-cancel-btn",
-                    "取消",
+                    crate::i18n::tr("取消", "Cancel"),
                     ButtonVariant::Ghost,
                     ButtonSize::Sm,
                     palette,
@@ -113,9 +117,9 @@ impl ControlCenterModal {
                 ui_button(
                     "ctrl-device-name-save-btn",
                     if self.device_name_saving {
-                        "保存中"
+                        crate::i18n::tr("保存中", "Saving")
                     } else {
-                        "保存"
+                        crate::i18n::tr("保存", "Save")
                     },
                     ButtonVariant::Ghost,
                     ButtonSize::Sm,

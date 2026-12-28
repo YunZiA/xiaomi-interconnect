@@ -1,5 +1,6 @@
 [package]
 name = "xiaomi_interconnect"
+default-run = "xiaomi_interconnect"
 version = "0.1.0"
 edition = "2021"
 description = "Xiaomi Interconnect (Continuity & MiShare) native runtime and GPUI desktop client for Linux, Windows, and macOS"
@@ -11,6 +12,13 @@ default = ["linux-bluer"]
 linux-bluer = ["interconnect-driver-linux/bluer-backend"]
 linux-zbus = ["interconnect-driver-linux/zbus-backend"]
 linux-acquire-notify = []
+# 只在 Linux 发布构建及独立入组程序测试时启用，不改变其他平台的默认构建目标。
+linux-p2p-helper = []
+
+[[bin]]
+name = "xiaomi-p2p-client"
+path = "interconnect-sdk/crates/interconnect-driver-linux/src/wifi_p2p/helper/main.rs"
+required-features = ["linux-p2p-helper"]
 
 [dependencies]
 interconnect-core = { path = "interconnect-sdk/crates/interconnect-core", version = "=0.1.0", features = ["account-enrol"] }

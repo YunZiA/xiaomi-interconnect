@@ -7,7 +7,7 @@ use gpui::{
     ParentElement, Render, StatefulInteractiveElement, Styled, Window,
 };
 
-use super::render_cloud_error_banner;
+use super::{display_album_name, render_cloud_error_banner};
 use crate::application_api::CloudContentScope;
 use crate::gpui_app::components::{
     render_popover_menu_row, reset_scroll, ui_button, ui_icon_button, ui_scope_button, ButtonSize,
@@ -19,6 +19,7 @@ use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page::{impl_page_services, WorkspacePage};
 use crate::gpui_app::views::page_layout::PageLayout;
 use crate::gpui_app::workspace::SidebarNavItem;
+use crate::i18n::tr;
 
 mod actions;
 mod grid;
@@ -67,7 +68,9 @@ impl_page_services!(CloudGalleryView);
 
 impl CloudGalleryView {
     pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
-        let album_new_input = cx.new(|cx| TextInput::new(cx, "相册名称", false).with_tab_index(10));
+        let album_new_input = cx.new(|cx| {
+            TextInput::new_localized(cx, || tr("相册名称", "Album name"), false).with_tab_index(10)
+        });
         cx.subscribe(&album_new_input, |this, _, event: &TextInputEvent, cx| {
             if matches!(event, TextInputEvent::Submitted(_)) {
                 this.create_cloud_album(cx);
@@ -232,14 +235,14 @@ impl CloudGalleryView {
         let active_album_name = self.index.album_name.clone();
 
         let scope_title = if let Some(ref aname) = active_album_name {
-            aname.clone()
+            display_album_name(aname).to_string()
         } else {
             match subtab {
-                CloudGalleryTab::Photos => "照片".to_string(),
-                CloudGalleryTab::Albums => "全部相册".to_string(),
-                CloudGalleryTab::Videos => "视频".to_string(),
-                CloudGalleryTab::Trash => "最近删除".to_string(),
-                CloudGalleryTab::Transfers => "传输列表".to_string(),
+                CloudGalleryTab::Photos => tr("照片", "Photos").to_string(),
+                CloudGalleryTab::Albums => tr("全部相册", "All Albums").to_string(),
+                CloudGalleryTab::Videos => tr("视频", "Videos").to_string(),
+                CloudGalleryTab::Trash => tr("最近删除", "Recently Deleted").to_string(),
+                CloudGalleryTab::Transfers => tr("传输列表", "Transfers").to_string(),
             }
         };
 
@@ -289,7 +292,7 @@ impl CloudGalleryView {
                                 row.child(
                                     ui_button(
                                         "gal-back-btn",
-                                        "返回相册",
+                                        tr("返回相册", "Back to Albums"),
                                         ButtonVariant::Subtle,
                                         ButtonSize::Sm,
                                         palette,
@@ -312,7 +315,7 @@ impl CloudGalleryView {
                                     row.child(
                                         ui_button(
                                             "gal-toggle-create-album-btn",
-                                            "新建相册",
+                                            tr("新建相册", "New Album"),
                                             if self.album_create_open {
                                                 ButtonVariant::AccentTint
                                             } else {
@@ -340,7 +343,7 @@ impl CloudGalleryView {
                             .child(
                                 ui_button(
                                     "gal-circle-upload-btn",
-                                    "上传",
+                                    tr("上传", "Upload"),
                                     ButtonVariant::Subtle,
                                     ButtonSize::Sm,
                                     palette,
@@ -390,11 +393,11 @@ impl CloudGalleryView {
     ) -> gpui::Stateful<gpui::Div> {
         PageLayout::menu("gallery-scope-popover", palette).children(
             [
-                ("gpop-photos", "照片", CloudGalleryTab::Photos),
-                ("gpop-albums", "全部相册", CloudGalleryTab::Albums),
-                ("gpop-videos", "视频", CloudGalleryTab::Videos),
-                ("gpop-trash", "最近删除", CloudGalleryTab::Trash),
-                ("gpop-transfers", "传输列表", CloudGalleryTab::Transfers),
+                ("gpop-photos", tr("照片", "Photos"), CloudGalleryTab::Photos),
+                ("gpop-albums", tr("全部相册", "All Albums"), CloudGalleryTab::Albums),
+                ("gpop-videos", tr("视频", "Videos"), CloudGalleryTab::Videos),
+                ("gpop-trash", tr("最近删除", "Recently Deleted"), CloudGalleryTab::Trash),
+                ("gpop-transfers", tr("传输列表", "Transfers"), CloudGalleryTab::Transfers),
             ]
             .into_iter()
             .map(|(id, label, tab)| {

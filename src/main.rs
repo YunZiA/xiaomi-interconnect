@@ -14,6 +14,7 @@ mod continuity;
 mod daemon;
 mod gpui_app;
 mod host;
+pub(crate) mod i18n;
 mod ipc;
 mod note_document;
 mod paths;

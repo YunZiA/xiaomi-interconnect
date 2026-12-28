@@ -59,6 +59,7 @@ mod native_activity;
 mod native_clipboard;
 mod ui_commands;
 pub(crate) mod updater;
+mod wifi_self_test;
 pub(crate) use ui_commands::{CommandError, CommandResult};
 pub(crate) mod sync;
 pub(crate) mod sync_lock;
@@ -110,6 +111,7 @@ pub(crate) struct Runtime {
     notification_icons: Arc<crate::host::app_icon_cache::AppIconCache>,
     device_images: Arc<crate::host::device_image_cache::DeviceImageCache>,
     updater: Arc<updater::RuntimeUpdater>,
+    wifi_self_test: Arc<wifi_self_test::WifiSelfTestManager>,
     idle_memory: Arc<crate::host::memory::IdleMemoryCoordinator>,
     _idle_trim_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     closed: AtomicBool,
@@ -164,6 +166,9 @@ impl Runtime {
 
     fn open_internal(data_dir: &Path, test_isolation: bool) -> anyhow::Result<Arc<Self>> {
         let config = AppConfig::load_or_default(data_dir.to_path_buf());
+        if !test_isolation {
+            crate::i18n::set_language_preference(config.language);
+        }
         let _ = crate::services::clipboard::history::clear_outbound_staging_dir(&config.data_dir);
         let db = Arc::new(Database::open(&config.db_path())?);
         if !config.persist_clipboard_history {
@@ -272,15 +277,20 @@ impl Runtime {
             file_transfer.clone(),
             false,
         )?;
-        let initial_preferences = config.transfer_settings.get(config.device_mode);
+        let initial_direct_mode = config.network_direct.wifi_direct_mode(config.device_mode);
+        let initial_advanced = config.network_direct.network_advanced(config.device_mode);
+        let initial_prefer_lan = initial_direct_mode
+            == crate::host::device_profile::WifiDirectMode::LanOnly
+            || initial_advanced.prefer_lan_when_concurrent;
         crate::services::file_transfer::channel_adapter::configure(
-            &plugin_host.registry, config.device_mode, initial_preferences,
+            &plugin_host.registry,
+            config.device_mode,
             pcmanager_lan_probe,
         )?;
         crate::services::mirror::channel_adapter::configure_wlan_profile(
             &plugin_host.registry,
             config.device_mode,
-            initial_preferences,
+            initial_prefer_lan,
         )?;
         if let Some(ref lyra_id) = local_lyra_device_id {
             if !lyra_id.trim().is_empty() {
@@ -330,6 +340,9 @@ impl Runtime {
         plugin_host.bind_native_engine(&engine);
         crate::services::notify_trans::topic_handler::register(&engine, plugin_host.notify_trans.clone())?;
         let p2p_policy = engine.p2p_policy();
+        p2p_policy.rate_coordinator().set_settings(initial_advanced);
+        file_transfer.set_rate_coordinator(Arc::clone(p2p_policy.rate_coordinator()));
+        plugin_host.bind_mirror_p2p_hooks(p2p_driver.clone(), p2p_policy.clone());
         let ble_roles = engine.ble_roles();
         plugin_host.invalidate_sessions();
         let changes = Arc::new(Changes::default());
@@ -343,7 +356,13 @@ impl Runtime {
         let ring = changes.clone();
         plugin_host.ringfind.impl_handle().observe_state(move || ring.notify(Domain::Ring));
         let mirror = changes.clone();
-        plugin_host.cast.observe_state(move || mirror.notify(Domain::Mirror));
+        let cast_for_stream = Arc::downgrade(&plugin_host.cast);
+        plugin_host.cast.observe_state(move || {
+            mirror.notify(Domain::Mirror);
+            if let Some(cast) = cast_for_stream.upgrade() {
+                cast.try_notify_streaming_state();
+            }
+        });
         let icons = changes.clone();
         let notification_icons = crate::host::app_icon_cache::AppIconCache::new(&config.data_dir, move || {
             icons.notify(Domain::Notification);
@@ -380,6 +399,7 @@ impl Runtime {
             notification_icons,
             device_images: crate::host::device_image_cache::DeviceImageCache::new(&config.data_dir),
             updater: Arc::new(updater::RuntimeUpdater::new(&config.data_dir)),
+            wifi_self_test: Arc::new(wifi_self_test::WifiSelfTestManager::default()),
             idle_memory: Arc::clone(&idle_memory),
             _idle_trim_hook: Mutex::new(None),
             config: RuntimeStaticConfig::from(&config),
@@ -583,6 +603,26 @@ impl Runtime {
         Ok(())
     }
 
+    /// 读取当前持久化的应用语言偏好。
+    pub(crate) fn language(&self) -> crate::i18n::LanguagePreference {
+        self.settings
+            .read()
+            .map(|config| config.language)
+            .unwrap_or_default()
+    }
+
+    /// 持久化应用语言偏好、同步当前进程语言镜像并通知设置与托盘订阅者。
+    pub(crate) fn set_language(
+        &self,
+        language: crate::i18n::LanguagePreference,
+    ) -> anyhow::Result<()> {
+        self.update_config(|config| config.language = language)?;
+        #[cfg(not(test))]
+        crate::i18n::set_language_preference(language);
+        self.clipboard.tray_flash_changed.notify_one();
+        Ok(())
+    }
+
     pub(crate) fn cross_device_flow_enabled(&self) -> bool {
         self.settings.read().is_ok_and(|config| config.cross_device_flow_enabled)
     }
@@ -638,6 +678,7 @@ impl Runtime {
                 self.set_last_error(format!("启动跨设备流转服务失败：{error}"));
             }
         } else {
+            self.p2p_policy.revoke_active_p2p_sessions();
             self.stop_all_mirror_sessions();
             let _ = self.plugin_host.ringfind.impl_handle().stop_ring();
             self.stop_unified_service();

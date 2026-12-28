@@ -6,10 +6,17 @@ use gpui::{
 };
 
 use super::{layout::card, ControlCenterModal};
-use crate::application_api::{events::Domain, AppError, AppSnapshot, BleView, P2pView};
-use crate::gpui_app::components::tokens::{FONT_BODY_LG, FONT_BODY_SM, FONT_CAPTION, RADIUS_CARD};
+use crate::application_api::{
+    events::Domain, AppError, AppSnapshot, BleView, P2pView, SelfTestStepStatus,
+    WifiSelfTestGrade, WifiSelfTestPhase, WifiSelfTestReport,
+};
+use crate::gpui_app::components::tokens::{
+    FONT_BODY_LG, FONT_BODY_SM, FONT_CAPTION, FONT_XS, RADIUS_CARD,
+};
 use crate::gpui_app::components::{ui_button, ui_kv_row_with_color, ButtonSize, ButtonVariant};
 use crate::gpui_app::theme::ThemePalette;
+use crate::host::device_profile::ActiveDiagnosticPath;
+use crate::i18n::{current_locale, tr, Locale};
 
 impl ControlCenterModal {
     pub(super) fn copy_all_button(
@@ -20,7 +27,7 @@ impl ControlCenterModal {
         let summary = self.client.diagnostics().summary(&self.snapshot(cx));
         ui_button(
             "diag-copy-all-btn",
-            "复制全部",
+            tr("复制全部", "Copy All"),
             ButtonVariant::Ghost,
             ButtonSize::Sm,
             palette,
@@ -28,8 +35,11 @@ impl ControlCenterModal {
         .debug_selector(|| "settings-copy-all".into())
         .text_color(palette.accent)
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.services
-                .copy_text_with_toast(summary.clone(), "已复制诊断信息", cx);
+            this.services.copy_text_with_toast(
+                summary.clone(),
+                tr("已复制诊断信息", "Diagnostics copied"),
+                cx,
+            );
         }))
     }
 
@@ -64,7 +74,10 @@ impl ControlCenterModal {
         let detail = if snapshot.firewall.summary.is_empty() {
             warning.to_owned()
         } else {
-            format!("{}。{warning}", snapshot.firewall.summary)
+            match current_locale() {
+                Locale::ZhCn => format!("{}。{warning}", snapshot.firewall.summary),
+                Locale::EnUs => format!("{}. {warning}", snapshot.firewall.summary),
+            }
         };
         Some(
             div()
@@ -91,7 +104,10 @@ impl ControlCenterModal {
                                 .text_size(px(FONT_BODY_SM))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(palette.warning)
-                                .child("Windows 防火墙未完全放行入站连接"),
+                                .child(tr(
+                                    "Windows 防火墙未完全放行入站连接",
+                                    "Windows Firewall does not fully allow inbound connections",
+                                )),
                         )
                         .child(
                             div()
@@ -103,7 +119,7 @@ impl ControlCenterModal {
                 .child(
                     ui_button(
                         "diag-configure-firewall-btn",
-                        "一键放行防火墙",
+                        tr("一键放行防火墙", "Allow in Firewall"),
                         ButtonVariant::Primary,
                         ButtonSize::Sm,
                         palette,
@@ -119,7 +135,13 @@ impl ControlCenterModal {
 
     fn configure_firewall(&mut self, cx: &mut Context<Self>) {
         let client = self.client.clone();
-        self.show_toast("正在请求管理员权限配置 Windows 防火墙…", cx);
+        self.show_toast(
+            tr(
+                "正在请求管理员权限配置 Windows 防火墙…",
+                "Requesting administrator privileges to configure Windows Firewall…",
+            ),
+            cx,
+        );
         cx.spawn(async move |this, cx| {
             let result = client.system().configure_firewall().await;
             let _ = this.update(cx, |this, cx| match result {
@@ -131,17 +153,41 @@ impl ControlCenterModal {
                     });
                     this.refresh_now(Domain::Device, cx);
                     if still_needs {
-                        this.show_toast(format!("防火墙规则已提交：{summary}"), cx);
+                        this.show_toast(
+                            match current_locale() {
+                                Locale::ZhCn => format!("防火墙规则已提交：{summary}"),
+                                Locale::EnUs => format!("Firewall rule submitted: {summary}"),
+                            },
+                            cx,
+                        );
                     } else {
-                        this.show_toast("已放行 Windows 防火墙入站规则", cx);
+                        this.show_toast(
+                            tr(
+                                "已放行 Windows 防火墙入站规则",
+                                "Windows Firewall inbound rules allowed",
+                            ),
+                            cx,
+                        );
                     }
                     cx.notify();
                 }
                 Err(AppError::Cancelled) => {
-                    this.show_toast("已取消管理员授权，未修改 Windows 防火墙规则", cx);
+                    this.show_toast(
+                        tr(
+                            "已取消管理员授权，未修改 Windows 防火墙规则",
+                            "Administrator prompt cancelled; Windows Firewall rules unchanged",
+                        ),
+                        cx,
+                    );
                 }
                 Err(err) => {
-                    this.show_toast(format!("配置 Windows 防火墙失败：{err}"), cx);
+                    this.show_toast(
+                        match current_locale() {
+                            Locale::ZhCn => format!("配置 Windows 防火墙失败：{err}"),
+                            Locale::EnUs => format!("Failed to configure Windows Firewall: {err}"),
+                        },
+                        cx,
+                    );
                 }
             });
         })
@@ -156,17 +202,17 @@ impl ControlCenterModal {
         let ble_peers = snapshot.devices.iter().filter(|d| d.has_ble()).count();
 
         let (service_text, service_color) = if !snapshot.logged_in {
-            ("未登录", palette.warning)
+            (tr("未登录", "Signed Out"), palette.warning)
         } else if !snapshot.cross_device_flow_enabled {
-            ("已暂停", muted)
+            (tr("已暂停", "Paused"), muted)
         } else if !snapshot.device_profile.identity_ready {
-            ("证书未就绪", palette.warning)
+            (tr("证书未就绪", "Cert Pending"), palette.warning)
         } else if snapshot.service_running && snapshot.transport_ready {
-            ("运行中", palette.connected)
+            (tr("运行中", "Running"), palette.connected)
         } else if snapshot.service_running {
-            ("启动中", palette.accent)
+            (tr("启动中", "Starting"), palette.accent)
         } else {
-            ("未运行", muted)
+            (tr("未运行", "Stopped"), muted)
         };
 
         let peers_color = if snapshot.connected_device_count > 0 {
@@ -176,17 +222,22 @@ impl ControlCenterModal {
         };
 
         let (link_text, link_color) = if wlan_peers > 0 && ble_peers > 0 {
-            ("局域网 + 蓝牙", palette.connected)
+            (tr("局域网 + 蓝牙", "LAN + Bluetooth"), palette.connected)
         } else if wlan_peers > 0 {
-            ("局域网", palette.connected)
+            (tr("局域网", "LAN"), palette.connected)
         } else if ble_peers > 0 {
-            ("蓝牙", palette.accent)
+            (tr("蓝牙", "Bluetooth"), palette.accent)
         } else if ble.radio_on == Some(false) {
-            ("蓝牙已关闭", palette.warning)
+            (tr("蓝牙已关闭", "Bluetooth Off"), palette.warning)
         } else if ble.state == "running" {
-            ("空闲", palette.text_primary)
+            (tr("空闲", "Idle"), palette.text_primary)
         } else {
-            ("未就绪", muted)
+            (tr("未就绪", "Not Ready"), muted)
+        };
+
+        let peers_value = match current_locale() {
+            Locale::ZhCn => format!("{} 台", snapshot.connected_device_count),
+            Locale::EnUs => snapshot.connected_device_count.to_string(),
         };
 
         card(palette).py_3().child(
@@ -195,26 +246,30 @@ impl ControlCenterModal {
                 .flex()
                 .items_start()
                 .gap_2()
-                .child(metric("服务", service_text, service_color, palette))
+                .child(metric(tr("服务", "Service"), service_text, service_color, palette))
                 .child(metric(
-                    "在线设备",
-                    format!("{} 台", snapshot.connected_device_count),
+                    tr("在线设备", "Online Devices"),
+                    peers_value,
                     peers_color,
                     palette,
                 ))
-                .child(metric("当前链路", link_text, link_color, palette)),
+                .child(metric(tr("当前链路", "Active Link"), link_text, link_color, palette)),
         )
     }
 
     /// 第二层：首屏直接可达的排障工具入口，仅在导出进行中显示状态提示。
     fn render_tools_card(&self, palette: ThemePalette, cx: &mut Context<Self>) -> Div {
-        let export_status = if self.logs.exporting { "导出中…" } else { "" };
+        let export_status = if self.logs.exporting {
+            tr("导出中…", "Exporting…")
+        } else {
+            ""
+        };
         card(palette)
             .child(tool_entry_row(
                 "diag-logs-entry",
                 "diag-logs-group",
                 "diag-logs",
-                "运行日志",
+                tr("运行日志", "Runtime Logs"),
                 "",
                 false,
                 palette,
@@ -227,7 +282,7 @@ impl ControlCenterModal {
                 "diag-export-entry",
                 "diag-export-group",
                 "diag-export",
-                "导出诊断包",
+                tr("导出诊断包", "Export Diagnostic Bundle"),
                 export_status,
                 true,
                 palette,
@@ -257,50 +312,73 @@ impl ControlCenterModal {
             muted
         };
         let (clipboard_text, clipboard_color) = if ble.clipboard_ready {
-            ("已就绪", palette.connected)
+            (tr("已就绪", "Ready"), palette.connected)
         } else if has_wlan_peer {
-            ("走局域网", palette.text_secondary)
+            (tr("走局域网", "Via LAN"), palette.text_secondary)
         } else {
-            ("未就绪", muted)
+            (tr("未就绪", "Not Ready"), muted)
         };
 
-        let mut rows: Vec<(&'static str, String, Hsla)> = vec![("状态", state_text, state_color)];
+        let mut rows: Vec<(&'static str, String, Hsla)> =
+            vec![(tr("状态", "Status"), state_text, state_color)];
         if !ble.reason.trim().is_empty() {
-            rows.push(("失败原因", clip(ble.reason.trim(), 48), palette.danger));
+            rows.push((
+                tr("失败原因", "Failure Reason"),
+                clip(ble.reason.trim(), 48),
+                palette.danger,
+            ));
         }
         rows.push((
-            "发现 / 认证",
-            format!("{} / {} 台", ble.observed_devices, ble.authenticated_peers),
+            tr("发现 / 认证", "Observed / Auth"),
+            match current_locale() {
+                Locale::ZhCn => format!("{} / {} 台", ble.observed_devices, ble.authenticated_peers),
+                Locale::EnUs => format!("{} / {}", ble.observed_devices, ble.authenticated_peers),
+            },
             peers_color,
         ));
         if !ble.observed.is_empty() {
+            let sep = tr("、", ", ");
             let observed = ble
                 .observed
                 .iter()
                 .map(|device| clip(&device.device_id, 16))
                 .collect::<Vec<_>>()
-                .join("、");
-            rows.push(("观测设备", observed, value_color));
+                .join(sep);
+            rows.push((tr("观测设备", "Observed Devices"), observed, value_color));
         }
-        rows.push(("剪贴板", clipboard_text.to_owned(), clipboard_color));
+        rows.push((
+            tr("剪贴板", "Clipboard"),
+            clipboard_text.to_owned(),
+            clipboard_color,
+        ));
         if ble.long_text_refusals > 0 {
             rows.push((
-                "长文本未取回",
-                format!("{} 次", ble.long_text_refusals),
+                tr("长文本未取回", "Long Text Refusals"),
+                match current_locale() {
+                    Locale::ZhCn => format!("{} 次", ble.long_text_refusals),
+                    Locale::EnUs => ble.long_text_refusals.to_string(),
+                },
                 palette.warning,
             ));
         }
-        rows.push(("角色", capability_summary(ble), muted));
+        rows.push((tr("角色", "Roles"), capability_summary(ble), muted));
         if let Some(adapter) = ble
             .adapter
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            rows.push(("适配器", adapter.to_owned(), muted));
+            rows.push((tr("适配器", "Adapter"), adapter.to_owned(), muted));
         }
         if let Some(mtu) = ble.mtu_hint {
-            rows.push(("MTU", format!("{mtu} 字节"), muted));
+            rows.push((
+                "MTU",
+                match current_locale() {
+                    Locale::ZhCn => format!("{mtu} 字节"),
+                    Locale::EnUs => format!("{mtu} bytes"),
+                },
+                muted,
+            ));
         }
 
         div()
@@ -308,19 +386,22 @@ impl ControlCenterModal {
             .flex()
             .flex_col()
             .child(section_header_with_copy(
-                "蓝牙",
+                tr("蓝牙", "Bluetooth"),
                 "diag-copy-ble-btn",
                 "settings-copy-ble",
                 palette,
                 cx.listener(move |this, _, _, cx| {
-                    this.services
-                        .copy_text_with_toast(ble_line.clone(), "已复制蓝牙诊断信息", cx);
+                    this.services.copy_text_with_toast(
+                        ble_line.clone(),
+                        tr("已复制蓝牙诊断信息", "Bluetooth diagnostics copied"),
+                        cx,
+                    );
                 }),
             ))
             .child(kv_card(rows, palette))
     }
 
-    /// 第四层：Wi-Fi Direct 与局域网同网状态，无信道、无入组、无异常时不占空行。
+    /// 第四层：无线网卡并发能力、主网保护、Wi-Fi Direct 状态与两阶段兼容性自检。
     fn render_wifi_section(
         &self,
         snapshot: &AppSnapshot,
@@ -333,29 +414,116 @@ impl ControlCenterModal {
         let wlan_peers = snapshot.devices.iter().filter(|d| d.has_wlan()).count();
 
         let (state_text, p2p_color) = match p2p.state.as_str() {
-            "ready" => ("可用", palette.connected),
-            "unsupported" => ("不支持", muted),
-            "failed" => ("探测失败", palette.danger),
-            _ => ("未探测", muted),
+            "ready" => (tr("可用", "Ready"), palette.connected),
+            "unsupported" => (tr("不支持", "Unsupported"), muted),
+            "failed" => (tr("探测失败", "Probe Failed"), palette.danger),
+            _ => (tr("未探测", "Not Probed"), muted),
         };
         let (lan_text, lan_color) = if wlan_peers > 0 {
-            (format!("{wlan_peers} 台"), palette.connected)
+            (
+                match current_locale() {
+                    Locale::ZhCn => format!("{wlan_peers} 台"),
+                    Locale::EnUs => wlan_peers.to_string(),
+                },
+                palette.connected,
+            )
         } else if p2p.lan_peer {
-            ("有".to_owned(), palette.connected)
+            (tr("有", "Yes").to_owned(), palette.connected)
         } else {
-            ("无".to_owned(), muted)
+            (tr("无", "None").to_owned(), muted)
         };
 
-        let mut rows: Vec<(&'static str, String, Hsla)> = vec![("状态", state_text.to_owned(), p2p_color)];
-        if let Some(backend) = p2p_backend_display(p2p) {
-            rows.push(("后端", backend, palette.text_secondary));
+        let mut rows: Vec<(&'static str, String, Hsla)> =
+            vec![(tr("状态", "Status"), state_text.to_owned(), p2p_color)];
+        if let Some(vendor_bus) = p2p.vendor_bus_label() {
+            rows.push((tr("芯片与总线", "Chipset & Bus"), vendor_bus, palette.text_primary));
         }
-        rows.push(("局域网对端", lan_text, lan_color));
+        if !p2p.driver_version.trim().is_empty() {
+            rows.push((
+                tr("驱动版本", "Driver Version"),
+                clip(p2p.driver_version.trim(), 40),
+                palette.text_secondary,
+            ));
+        }
+        if let Some(backend) = p2p_backend_display(p2p) {
+            rows.push((tr("后端", "Backend"), backend, palette.text_secondary));
+        }
         if p2p.wifi_frequency >= 2400 {
-            rows.push(("信道", p2p.channel_label(), palette.text_secondary));
+            rows.push((
+                tr("当前频段与信道", "Band & Channel"),
+                p2p.channel_label(),
+                palette.text_secondary,
+            ));
+        }
+        rows.push((tr("局域网对端", "LAN Peers"), lan_text, lan_color));
+        rows.push((
+            tr("STA + GO 并发", "STA + GO Concurrency"),
+            P2pView::capability_state_label(&p2p.sta_go_state).to_owned(),
+            capability_state_color(&p2p.sta_go_state, palette),
+        ));
+        rows.push((
+            tr("STA + GC 并发", "STA + GC Concurrency"),
+            P2pView::capability_state_label(&p2p.sta_gc_state).to_owned(),
+            capability_state_color(&p2p.sta_gc_state, palette),
+        ));
+        rows.push((
+            tr("同信道并发", "Same-Channel Concurrency"),
+            P2pView::capability_state_label(&p2p.same_channel_state).to_owned(),
+            capability_state_color(&p2p.same_channel_state, palette),
+        ));
+        rows.push((
+            tr("跨信道并发", "Multi-Channel Concurrency"),
+            P2pView::capability_state_label(&p2p.multi_channel_state).to_owned(),
+            capability_state_color(&p2p.multi_channel_state, palette),
+        ));
+        rows.push((
+            tr("直连模式", "Direct Mode"),
+            P2pView::direct_mode_label(p2p.wifi_direct_mode).to_owned(),
+            palette.text_primary,
+        ));
+        let is_active_path_idle =
+            ActiveDiagnosticPath::parse(&p2p.active_path).unwrap_or_default()
+                == ActiveDiagnosticPath::Idle;
+        rows.push((
+            tr("当前路径", "Active Path"),
+            p2p.active_path_label().to_owned(),
+            if is_active_path_idle {
+                muted
+            } else {
+                palette.connected
+            },
+        ));
+        let (protection_text, protection_color) = if p2p.protection_healthy {
+            (tr("正常", "Healthy"), palette.connected)
+        } else {
+            (tr("已触发降级保护", "Fallback Active"), palette.warning)
+        };
+        rows.push((
+            tr("主网保护", "Primary Network Guard"),
+            protection_text.to_owned(),
+            protection_color,
+        ));
+        rows.push((
+            tr("主网中断次数", "Primary Interruptions"),
+            match current_locale() {
+                Locale::ZhCn => format!("{} 次", p2p.primary_interruptions),
+                Locale::EnUs => p2p.primary_interruptions.to_string(),
+            },
+            if p2p.primary_interruptions == 0 {
+                palette.connected
+            } else {
+                palette.warning
+            },
+        ));
+        if p2p.scan_suppressed {
+            rows.push((
+                tr("后台扫描", "Background Scan"),
+                tr("投屏期已抑制", "Suppressed during mirroring").to_owned(),
+                palette.accent,
+            ));
         }
         rows.push((
-            "介质广播",
+            tr("介质广播", "Medium Broadcast"),
             p2p.advertised_medium_label(),
             if p2p.advertised_medium {
                 palette.connected
@@ -363,30 +531,6 @@ impl ControlCenterModal {
                 palette.text_secondary
             },
         ));
-        if let Some(join) = p2p.last_join.as_ref() {
-            let join_color = if join.succeeded() {
-                palette.connected
-            } else {
-                palette.danger
-            };
-            rows.push(("最近入组", p2p.last_join_label(), join_color));
-        }
-        if p2p.joins > 0 {
-            rows.push(("入组统计", p2p.join_stats_label(), palette.text_secondary));
-        }
-
-        let recent_error = p2p
-            .last_join
-            .as_ref()
-            .map(|join| join.error.trim())
-            .filter(|err| !err.is_empty())
-            .or_else(|| {
-                let reason = p2p.reason.trim();
-                (!reason.is_empty()).then_some(reason)
-            });
-        if let Some(error) = recent_error {
-            rows.push(("失败原因", clip(error, 52), palette.danger));
-        }
         if snapshot.firewall.supported {
             let fw = &snapshot.firewall;
             let fw_color = if fw.needs_remediation() {
@@ -401,24 +545,362 @@ impl ControlCenterModal {
             } else {
                 fw.summary.clone()
             };
-            rows.push(("Windows 防火墙", fw_text, fw_color));
+            rows.push((tr("Windows 防火墙", "Windows Firewall"), fw_text, fw_color));
         }
+        if let Some(join) = p2p.last_join.as_ref() {
+            let join_color = if join.succeeded() {
+                palette.connected
+            } else {
+                palette.danger
+            };
+            rows.push((tr("最近入组", "Last Join"), p2p.last_join_label(), join_color));
+        }
+        if p2p.joins > 0 {
+            rows.push((
+                tr("入组统计", "Join Stats"),
+                p2p.join_stats_label(),
+                palette.text_secondary,
+            ));
+        }
+
+        let recent_error = p2p
+            .last_join
+            .as_ref()
+            .map(|join| join.error.trim())
+            .filter(|err| !err.is_empty())
+            .or_else(|| {
+                let reason = p2p.reason.trim();
+                (!reason.is_empty()).then_some(reason)
+            });
+        if let Some(error) = recent_error {
+            rows.push((
+                tr("失败原因", "Failure Reason"),
+                clip(error, 52),
+                palette.danger,
+            ));
+        }
+
+        let wifi_card = kv_card(rows, palette).child(self.render_wifi_self_test_panel(
+            p2p,
+            &p2p.self_test,
+            palette,
+            cx,
+        ));
 
         div()
             .w_full()
             .flex()
             .flex_col()
             .child(section_header_with_copy(
-                "Wi-Fi Direct",
+                tr("无线网卡与 Wi-Fi Direct", "Wi-Fi Adapter & Wi-Fi Direct"),
                 "diag-copy-p2p-btn",
                 "settings-copy-wifi",
                 palette,
                 cx.listener(move |this, _, _, cx| {
-                    this.services
-                        .copy_text_with_toast(p2p_line.clone(), "已复制 Wi-Fi 诊断信息", cx);
+                    this.services.copy_text_with_toast(
+                        p2p_line.clone(),
+                        tr("已复制 Wi-Fi 诊断信息", "Wi-Fi diagnostics copied"),
+                        cx,
+                    );
                 }),
             ))
-            .child(kv_card(rows, palette))
+            .child(wifi_card)
+    }
+
+    /// 无线网卡两阶段兼容性自检区（附着于 Wi-Fi Direct 诊断卡片底部）。
+    fn render_wifi_self_test_panel(
+        &self,
+        p2p: &P2pView,
+        report: &WifiSelfTestReport,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let is_running = self.wifi_self_test_running
+            || matches!(
+                report.phase,
+                WifiSelfTestPhase::RunningStage1 | WifiSelfTestPhase::RunningStage2
+            );
+        let grade_text = p2p.self_test_grade_label();
+        let grade_color = match report.parsed_grade() {
+            Some(WifiSelfTestGrade::Verified) => palette.connected,
+            Some(WifiSelfTestGrade::LocalGoVerified | WifiSelfTestGrade::Stage1Ready) => {
+                palette.accent
+            }
+            Some(
+                WifiSelfTestGrade::Unstable
+                | WifiSelfTestGrade::Cancelled
+                | WifiSelfTestGrade::Unsupported,
+            ) => palette.warning,
+            Some(WifiSelfTestGrade::Failed) => palette.danger,
+            Some(WifiSelfTestGrade::Unverified) | None => palette.text_muted,
+        };
+
+        let mut panel = div()
+            .debug_selector(|| "diag-wifi-selftest-panel".into())
+            .w_full()
+            .pt_2p5()
+            .pb_2p5()
+            .border_t_1()
+            .border_color(palette.surface_hover)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(FONT_BODY_SM))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(palette.text_primary)
+                                    .child(tr("无线网卡兼容性自检", "Wi-Fi Compatibility Self-Test")),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(|| "diag-wifi-selftest-grade".into())
+                                    .text_size(px(FONT_CAPTION))
+                                    .text_color(grade_color)
+                                    .child(if report.primary_interruptions > 0 {
+                                        match current_locale() {
+                                            Locale::ZhCn => format!(
+                                                "{grade_text}（主网中断 {} 次）",
+                                                report.primary_interruptions
+                                            ),
+                                            Locale::EnUs => format!(
+                                                "{grade_text} ({} primary interruptions)",
+                                                report.primary_interruptions
+                                            ),
+                                        }
+                                    } else {
+                                        grade_text.to_owned()
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                ui_button(
+                                    "diag-wifi-selftest-stage1-btn",
+                                    tr("检测无线网卡兼容性", "Check Compatibility"),
+                                    ButtonVariant::Subtle,
+                                    ButtonSize::Sm,
+                                    palette,
+                                )
+                                .debug_selector(|| "diag-wifi-selftest-stage1".into())
+                                .when(!is_running, |btn| {
+                                    btn.on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_wifi_self_test(false, cx);
+                                    }))
+                                }),
+                            )
+                            .child(if is_running {
+                                ui_button(
+                                    "diag-wifi-selftest-cancel-btn",
+                                    tr("取消实测", "Cancel Test"),
+                                    ButtonVariant::DangerTint,
+                                    ButtonSize::Sm,
+                                    palette,
+                                )
+                                .debug_selector(|| "diag-wifi-selftest-cancel".into())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_wifi_self_test(cx);
+                                }))
+                            } else {
+                                ui_button(
+                                    "diag-wifi-selftest-stage2-btn",
+                                    tr("启动受控并发实测", "Run Concurrent Test"),
+                                    ButtonVariant::AccentTint,
+                                    ButtonSize::Sm,
+                                    palette,
+                                )
+                                .debug_selector(|| "diag-wifi-selftest-stage2".into())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.run_wifi_self_test(true, cx);
+                                }))
+                            }),
+                    ),
+            );
+
+        if !report.summary.trim().is_empty() {
+            panel = panel.child(
+                div()
+                    .w_full()
+                    .text_size(px(FONT_CAPTION))
+                    .text_color(palette.text_secondary)
+                    .child(report.summary.clone()),
+            );
+        }
+
+        if !report.steps.is_empty() {
+            let mut steps_list = div().w_full().flex().flex_col().gap_1();
+            for step in &report.steps {
+                let (status_label, status_color) = self_test_step_display(step.status, palette);
+                steps_list = steps_list.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(FONT_CAPTION))
+                                        .text_color(palette.text_primary)
+                                        .child(format!("{}. {}", step.index, step.title)),
+                                )
+                                .when(!step.detail.trim().is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .text_size(px(FONT_XS))
+                                            .text_color(palette.text_muted)
+                                            .child(clip(step.detail.trim(), 72)),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(FONT_CAPTION))
+                                .text_color(status_color)
+                                .child(status_label),
+                        ),
+                );
+            }
+            panel = panel.child(steps_list);
+        }
+
+        panel
+    }
+
+    fn run_wifi_self_test(&mut self, include_stage2: bool, cx: &mut Context<Self>) {
+        if self.wifi_self_test_running {
+            return;
+        }
+        self.wifi_self_test_running = true;
+        let client = self.client.clone();
+        self.show_toast(
+            if include_stage2 {
+                tr(
+                    "正在启动受控并发实测（全程保护主网络）…",
+                    "Starting controlled concurrency test (primary network protected)…",
+                )
+            } else {
+                tr(
+                    "正在执行无线网卡基础兼容性检测…",
+                    "Running basic Wi-Fi compatibility check…",
+                )
+            },
+            cx,
+        );
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = client.diagnostics().run_wifi_self_test(include_stage2).await;
+            let _ = this.update(cx, |this, cx| {
+                this.wifi_self_test_running = false;
+                match result {
+                    Ok(report) => {
+                        let phase = report.phase;
+                        this.update_snapshot(Domain::Device, cx, |snapshot| {
+                            snapshot.p2p.self_test = report;
+                        });
+                        this.refresh_now(Domain::Device, cx);
+                        match phase {
+                            WifiSelfTestPhase::Cancelled => {
+                                this.show_toast(
+                                    tr("无线网卡并发实测已取消", "Wi-Fi concurrency test cancelled"),
+                                    cx,
+                                );
+                            }
+                            WifiSelfTestPhase::Failed => {
+                                this.show_toast(
+                                    tr(
+                                        "无线网卡兼容性自检未通过，请查看下方步骤详情",
+                                        "Wi-Fi compatibility self-test failed; see step details below",
+                                    ),
+                                    cx,
+                                );
+                            }
+                            _ => {
+                                this.show_toast(
+                                    tr(
+                                        "无线网卡兼容性自检已完成",
+                                        "Wi-Fi compatibility self-test completed",
+                                    ),
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        this.show_toast(
+                            match current_locale() {
+                                Locale::ZhCn => format!("执行无线网卡兼容性自检失败：{err}"),
+                                Locale::EnUs => {
+                                    format!("Failed to run Wi-Fi compatibility self-test: {err}")
+                                }
+                            },
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_wifi_self_test(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let result = client.diagnostics().cancel_wifi_self_test().await;
+            let _ = this.update(cx, |this, cx| {
+                this.wifi_self_test_running = false;
+                match result {
+                    Ok(report) => {
+                        this.update_snapshot(Domain::Device, cx, |snapshot| {
+                            snapshot.p2p.self_test = report;
+                        });
+                        this.refresh_now(Domain::Device, cx);
+                        this.show_toast(
+                            tr("已取消无线网卡并发实测", "Wi-Fi concurrency test cancelled"),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        this.show_toast(
+                            match current_locale() {
+                                Locale::ZhCn => format!("取消无线网卡实测失败：{err}"),
+                                Locale::EnUs => {
+                                    format!("Failed to cancel Wi-Fi concurrency test: {err}")
+                                }
+                            },
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 第五层：设备身份模式、独立证书状态与切网策略。
@@ -461,14 +943,14 @@ impl ControlCenterModal {
             .flex()
             .flex_col()
             .child(section_header_with_copy(
-                "设备身份",
+                tr("设备身份", "Device Identity"),
                 "diag-copy-identity-btn",
                 "settings-copy-identity",
                 palette,
                 cx.listener(move |this, _, _, cx| {
                     this.services.copy_text_with_toast(
                         identity_summary.clone(),
-                        "已复制设备身份信息",
+                        tr("已复制设备身份信息", "Device identity copied"),
                         cx,
                     );
                 }),
@@ -479,14 +961,34 @@ impl ControlCenterModal {
 
 fn ble_status_display(ble: &BleView, palette: ThemePalette) -> (String, Hsla) {
     if ble.radio_on == Some(false) {
-        return ("已关闭".to_owned(), palette.warning);
+        return (tr("已关闭", "Off").to_owned(), palette.warning);
     }
     match ble.state.as_str() {
-        "running" => ("运行中".to_owned(), palette.connected),
-        "failed" => ("启动失败".to_owned(), palette.danger),
-        "unsupported" => ("不支持".to_owned(), palette.text_muted),
-        "not_started" => ("未启动".to_owned(), palette.text_muted),
+        "running" => (tr("运行中", "Running").to_owned(), palette.connected),
+        "failed" => (tr("启动失败", "Start Failed").to_owned(), palette.danger),
+        "unsupported" => (tr("不支持", "Unsupported").to_owned(), palette.text_muted),
+        "not_started" => (tr("未启动", "Not Started").to_owned(), palette.text_muted),
         _ => (ble.state_label().to_owned(), palette.text_muted),
+    }
+}
+
+fn capability_state_color(state: &str, palette: ThemePalette) -> Hsla {
+    match state.trim().to_ascii_lowercase().as_str() {
+        "verified" => palette.connected,
+        "advertised" => palette.accent,
+        "unstable" => palette.warning,
+        _ => palette.text_muted,
+    }
+}
+
+fn self_test_step_display(status: SelfTestStepStatus, palette: ThemePalette) -> (&'static str, Hsla) {
+    match status {
+        SelfTestStepStatus::Pending => (tr("待执行", "Pending"), palette.text_muted),
+        SelfTestStepStatus::Running => (tr("检测中", "Running"), palette.accent),
+        SelfTestStepStatus::Passed => (tr("通过", "Passed"), palette.connected),
+        SelfTestStepStatus::Warning => (tr("告警", "Warning"), palette.warning),
+        SelfTestStepStatus::Failed => (tr("失败", "Failed"), palette.danger),
+        SelfTestStepStatus::Skipped => (tr("跳过", "Skipped"), palette.text_muted),
     }
 }
 
@@ -599,9 +1101,15 @@ fn section_header_with_copy(
                 .child(title),
         )
         .child(
-            ui_button(button_id, "复制", ButtonVariant::Ghost, ButtonSize::Sm, palette)
-                .debug_selector(move || selector.into())
-                .on_click(on_click),
+            ui_button(
+                button_id,
+                tr("复制", "Copy"),
+                ButtonVariant::Ghost,
+                ButtonSize::Sm,
+                palette,
+            )
+            .debug_selector(move || selector.into())
+            .on_click(on_click),
         )
 }
 
@@ -619,18 +1127,18 @@ fn kv_card(rows: Vec<(&'static str, String, Hsla)>, palette: ThemePalette) -> Di
 fn capability_summary(ble: &BleView) -> String {
     let mut roles = Vec::with_capacity(3);
     if ble.observe {
-        roles.push("扫描");
+        roles.push(tr("扫描", "Scan"));
     }
     if ble.connect {
-        roles.push("中心");
+        roles.push(tr("中心", "Central"));
     }
     if ble.serve {
-        roles.push("外设");
+        roles.push(tr("外设", "Peripheral"));
     }
     if roles.is_empty() {
-        "不支持".to_owned()
+        tr("不支持", "Unsupported").to_owned()
     } else {
-        roles.join("、")
+        roles.join(tr("、", ", "))
     }
 }
 

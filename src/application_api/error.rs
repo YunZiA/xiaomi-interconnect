@@ -74,9 +74,10 @@ impl AppError {
             "invalid_device_name" | "invalid_file" | "invalid_params" | "ambiguous_device" => {
                 Self::InvalidInput
             }
+            "mishare_direct_unavailable" => Self::PreconditionFailed(message),
             "macbook_credentials_missing" => {
                 let detail = if message.trim().is_empty() {
-                    "尚未申请 MacBook 独立证书，请先在下方申请独立证书后再切换".to_string()
+                    crate::i18n::errors::err_macbook_credentials_missing().to_string()
                 } else {
                     message
                 };
@@ -84,7 +85,7 @@ impl AppError {
             }
             "identity_precondition_failed" => {
                 let detail = if message.trim().is_empty() {
-                    "当前设备身份前置条件未满足，请检查账号登录状态与证书档案".to_string()
+                    crate::i18n::errors::err_identity_precondition_failed().to_string()
                 } else {
                     message
                 };
@@ -92,7 +93,7 @@ impl AppError {
             }
             "remote_file_connect_failed" => {
                 let detail = if message.trim().is_empty() {
-                    "无法连接手机远程文件服务，请确认设备在同一局域网后重试".to_string()
+                    crate::i18n::errors::err_remote_file_connect_failed_default().to_string()
                 } else {
                     message
                 };
@@ -184,59 +185,76 @@ impl From<anyhow::Error> for AppError {
 
 impl std::fmt::Display for AppError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::NotLoggedIn => "请重新登录小米账号",
-            Self::Login(LoginError::InvalidCredentials) => "账号或密码不正确，请检查后重试",
-            Self::Login(LoginError::CaptchaRequired) => {
-                "登录触发图形验证码，请稍后重试或先在网页端确认"
+        use crate::i18n::errors;
+        match self {
+            Self::NotLoggedIn => f.write_str(errors::err_not_logged_in()),
+            Self::Login(LoginError::InvalidCredentials) => {
+                f.write_str(errors::err_invalid_credentials())
             }
-            Self::Login(LoginError::RateLimited) => "尝试过于频繁，请稍后再试",
-            Self::Login(LoginError::NoVerifyChannel) => "该账号未开启可用的短信或邮箱二次验证",
-            Self::Login(LoginError::SendCodeFailed) => "验证码发送失败，请稍后重试",
-            Self::Login(LoginError::InvalidVerificationCode) => "验证码错误或已过期，请核对后重试",
+            Self::Login(LoginError::CaptchaRequired) => f.write_str(errors::err_captcha_required()),
+            Self::Login(LoginError::RateLimited) => f.write_str(errors::err_rate_limited()),
+            Self::Login(LoginError::NoVerifyChannel) => {
+                f.write_str(errors::err_no_verify_channel())
+            }
+            Self::Login(LoginError::SendCodeFailed) => f.write_str(errors::err_send_code_failed()),
+            Self::Login(LoginError::InvalidVerificationCode) => {
+                f.write_str(errors::err_invalid_verification_code())
+            }
             Self::Login(LoginError::NetworkUnavailable) => {
-                "无法连接小米账号服务，请检查网络后重试"
+                f.write_str(errors::err_network_unavailable())
             }
-            Self::Login(LoginError::ServiceUnavailable) => "小米账号服务暂不可用，请稍后重试",
-            Self::Login(LoginError::AuthorizationFailed) => "未能完成小米账号授权，请稍后重试",
-            Self::Login(LoginError::QrCreateFailed) => "二维码获取失败，请检查网络后重试",
-            Self::Login(LoginError::QrExpired) => "二维码已失效，请刷新后重试",
-            Self::Login(LoginError::QrCancelled) => "已在手机端取消扫码登录，请重新扫码",
+            Self::Login(LoginError::ServiceUnavailable) => {
+                f.write_str(errors::err_service_unavailable())
+            }
+            Self::Login(LoginError::AuthorizationFailed) => {
+                f.write_str(errors::err_authorization_failed())
+            }
+            Self::Login(LoginError::QrCreateFailed) => f.write_str(errors::err_qr_create_failed()),
+            Self::Login(LoginError::QrExpired) => f.write_str(errors::err_qr_expired()),
+            Self::Login(LoginError::QrCancelled) => f.write_str(errors::err_qr_cancelled()),
             Self::Login(LoginError::QrVerificationRequired) => {
-                "当前账号需完成安全验证，请使用密码登录"
+                f.write_str(errors::err_qr_verification_required())
             }
-            Self::DeviceOffline => "设备离线，请检查连接后重试",
-            Self::UnsupportedDevice => "该设备不支持此功能",
-            Self::PermissionDenied => "没有操作权限，请检查授权",
-            Self::ServiceDisabled => "请在设置的设备互联中开启对应服务",
-            Self::TransferRejected => "对端已拒绝接收",
-            Self::Timeout => "操作超时，请重试",
-            Self::Cancelled => "操作已取消",
-            Self::InvalidInput => "请检查输入内容或所选设备",
-            Self::FileAlreadyExists => "目标已存在，请换一个名称",
-            Self::PreconditionFailed(message)
-            | Self::CloudAuthorizationRequired(message)
-            | Self::RemoteFileConnectFailed(message) => message.as_str(),
-            Self::Internal(code) if code == "macbook_enrolment_failed" => {
-                "无法完成申请，请检查账号、网络和独立档案状态。已有证书不会被覆盖"
+            Self::DeviceOffline => f.write_str(errors::err_device_offline()),
+            Self::UnsupportedDevice => f.write_str(errors::err_unsupported_device()),
+            Self::PermissionDenied => f.write_str(errors::err_permission_denied()),
+            Self::ServiceDisabled => f.write_str(errors::err_service_disabled()),
+            Self::TransferRejected => f.write_str(errors::err_transfer_rejected()),
+            Self::Timeout => f.write_str(errors::err_timeout()),
+            Self::Cancelled => f.write_str(errors::err_cancelled()),
+            Self::InvalidInput => f.write_str(errors::err_invalid_input()),
+            Self::FileAlreadyExists => f.write_str(errors::err_file_already_exists()),
+            Self::PreconditionFailed(message) => {
+                let localized = match message.as_str() {
+                    "尚未申请 MacBook 独立证书，请先在下方申请独立证书后再切换" => {
+                        errors::err_macbook_credentials_missing()
+                    }
+                    "当前设备身份前置条件未满足，请检查账号登录状态与证书档案" => {
+                        errors::err_identity_precondition_failed()
+                    }
+                    "暂不支持编辑带子笔记的加密记录，原件未修改" => crate::i18n::tr(
+                        "暂不支持编辑带子笔记的加密记录，原件未修改",
+                        "Encrypted notes with subnotes cannot be edited yet. The original is unchanged.",
+                    ),
+                    "暂不支持改写复合加密待办的正文，仍可切换完成状态" => crate::i18n::tr(
+                        "暂不支持改写复合加密待办的正文，仍可切换完成状态",
+                        "You can change the completion status of this encrypted task, but cannot edit its text.",
+                    ),
+                    other => other,
+                };
+                f.write_str(localized)
             }
-            Self::Internal(code) if code == "join_code_unavailable" => {
-                "请确认 MacBook 身份已就绪、跨设备流转已开启，并连接局域网"
+            Self::CloudAuthorizationRequired(message) => f.write_str(message),
+            Self::RemoteFileConnectFailed(message) => {
+                let localized = if message == "无法连接手机远程文件服务，请确认设备在同一局域网后重试" {
+                    errors::err_remote_file_connect_failed_default().to_owned()
+                } else {
+                    errors::localize_remote_file_hint(message)
+                };
+                f.write_str(&localized)
             }
-            Self::Internal(code) if code == "macbook_switch_failed" => {
-                "请检查当前账号的 MacBook 独立档案、证书和 WLAN 监听状态。未申请新证书"
-            }
-            Self::Internal(code) if code == "identity_switch_failed" => {
-                "请检查当前账号的电脑档案、证书和互联服务状态"
-            }
-            Self::Internal(code) if code == "cloud_peer_unavailable" => {
-                "请确认已通过同账号认证、手机已开启查找设备，且云设备未关联其他设备"
-            }
-            Self::Internal(code) if code == "remote_file_rename_failed" => {
-                "请确认手机文件服务已连接，且原文件存在、目标名称可用"
-            }
-            Self::Internal(_) => "操作失败，请重试或查看诊断日志",
-        })
+            Self::Internal(code) => f.write_str(errors::err_internal_code(code)),
+        }
     }
 }
 
@@ -420,5 +438,32 @@ mod tests {
             assert!(!err.is_internal(), "{code} 不应落入 AppError::Internal");
             assert!(!err.to_string().is_empty(), "{code} 应具备面向用户的提示文案");
         }
+    }
+
+    #[test]
+    fn english_locale_renders_english_errors_without_chinese() {
+        use crate::i18n::{with_test_locale, Locale};
+
+        with_test_locale(Locale::EnUs, || {
+            let samples = [
+                AppError::NotLoggedIn,
+                AppError::DeviceOffline,
+                AppError::UnsupportedDevice,
+                AppError::ServiceDisabled,
+                AppError::Timeout,
+                AppError::Login(LoginError::InvalidCredentials),
+                AppError::Login(LoginError::QrExpired),
+                AppError::from_code("macbook_credentials_missing"),
+                AppError::from_code("remote_file_connect_failed"),
+            ];
+            for err in samples {
+                let text = err.to_string();
+                assert!(!text.is_empty());
+                assert!(
+                    !text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                    "英文环境下错误文案不应包含中文: {text}"
+                );
+            }
+        });
     }
 }

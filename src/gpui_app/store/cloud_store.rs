@@ -4,6 +4,7 @@ use super::{FeedbackBus, RuntimeStore};
 use crate::application_api::{
     events::Domain, AppError, CloudContentScope, CloudSession, CloudSnapshot,
 };
+use crate::i18n::{current_locale, tr, Locale};
 use gpui::{App, Context, Entity};
 use std::sync::Arc;
 
@@ -36,32 +37,62 @@ impl CloudSyncNotice {
         if errors.modules.is_empty() {
             return None;
         }
+        // 快照中的模块名沿用原有缓存值，展示时再本地化。
+        fn module_name(module: &str) -> &str {
+            match module {
+                "云空间配额" => tr("云空间配额", "Storage"),
+                "查找设备" => tr("查找设备", "Find device"),
+                "待办" => tr("待办", "Tasks"),
+                "笔记" => tr("笔记", "Notes"),
+                "已删除笔记" => tr("已删除笔记", "Deleted notes"),
+                "相册" => tr("相册", "Gallery"),
+                "已删除相册" => tr("已删除相册", "Deleted photos"),
+                other => other,
+            }
+        }
+        let separator = tr("、", ", ");
         let other = errors
             .modules
             .iter()
             .filter(|module| !errors.e2ee_modules.contains(module))
-            .map(String::as_str)
+            .map(|module| module_name(module))
             .collect::<Vec<_>>()
-            .join("、");
-        let blocked = errors.e2ee_modules.join("、");
-        let mut message = String::new();
+            .join(separator);
+        let blocked = errors
+            .e2ee_modules
+            .iter()
+            .map(|module| module_name(module))
+            .collect::<Vec<_>>()
+            .join(separator);
+        let mut parts = Vec::new();
         if !blocked.is_empty() {
-            message = format!(
-                "云服务已开启端到端加密。请使用可信手机收到的验证码授权本次登录，继续同步{blocked}。"
-            );
+            parts.push(match current_locale() {
+                Locale::ZhCn => format!("云服务已开启端到端加密。请使用可信手机收到的验证码授权本次登录，继续同步{blocked}。"),
+                Locale::EnUs => format!("End-to-end encryption is on. Enter the code sent to your trusted phone to sync {blocked}."),
+            });
         }
         if !other.is_empty() {
-            message.push_str(&format!("{other}同步失败，可重试。"));
+            parts.push(match current_locale() {
+                Locale::ZhCn => format!("{other}同步失败，可重试。"),
+                Locale::EnUs => format!("Could not sync {other}. Try again."),
+            });
         }
         if errors.retained_cache {
-            message.push_str("已保留旧缓存。");
+            parts.push(tr("已保留旧缓存。", "Cached data was kept.").to_owned());
         }
+        let message = match current_locale() {
+            Locale::ZhCn => parts.concat(),
+            Locale::EnUs => parts.join(" "),
+        };
         let toast = if blocked.is_empty() {
             message.clone()
         } else if other.is_empty() {
-            "请验证可信设备以同步端到端加密内容".into()
+            tr("请验证可信设备以同步端到端加密内容", "Verify your trusted device to sync encrypted content.").into()
         } else {
-            format!("部分内容需要可信设备验证，另有{other}同步失败")
+            match current_locale() {
+                Locale::ZhCn => format!("部分内容需要可信设备验证，另有{other}同步失败"),
+                Locale::EnUs => format!("Some items need verification. Could not sync {other}."),
+            }
         };
         Some(Self {
             message,
@@ -244,8 +275,9 @@ impl CloudStore {
         self.auth = Default::default();
         let client = self.session(cx);
         if !client.is_current() {
-            self.feedback
-                .update(cx, |bus, cx| bus.toast("请先登录小米账号".into(), cx));
+            self.feedback.update(cx, |bus, cx| {
+                bus.toast(tr("请先登录小米账号", "Please sign in to your Xiaomi Account").into(), cx)
+            });
             return;
         }
         let session = client.clone();
@@ -278,8 +310,11 @@ impl CloudStore {
                     }
                     Err(err) => {
                         let message = match err {
-                            AppError::PreconditionFailed(detail) => detail,
-                            _ => format!("云服务同步失败：{err}"),
+                            AppError::PreconditionFailed(_) => err.to_string(),
+                            _ => match current_locale() {
+                                Locale::ZhCn => format!("云服务同步失败：{err}"),
+                                Locale::EnUs => format!("Cloud sync failed: {err}"),
+                            },
                         };
                         Some(CloudSyncNotice {
                             needs_authorization: false,
@@ -290,7 +325,7 @@ impl CloudStore {
                     }
                 };
                 let message = this.error.as_ref().map_or_else(
-                    || "已同步小米云服务数据".into(),
+                    || tr("已同步小米云服务数据", "Xiaomi Cloud synced").into(),
                     |notice| notice.toast.clone(),
                 );
                 this.feedback.update(cx, |bus, cx| bus.toast(message, cx));
@@ -454,6 +489,23 @@ mod tests {
     fn encryption_notice_wraps_and_can_be_dismissed_in_the_narrow_notes_list(
         cx: &mut TestAppContext,
     ) {
+        check_encryption_notice_layout(cx);
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn english_verification_fits_the_narrow_notes_list(cx: &mut TestAppContext) {
+        crate::i18n::with_test_locale(Locale::EnUs, || {
+            let notice = CloudSyncNotice::from_snapshot(&encrypted_snapshot()).unwrap();
+            assert!(notice.message.contains("trusted phone"));
+            assert!(notice.message.contains("Tasks, Notes, Deleted notes, Gallery"));
+            assert!(!notice.can_retry && notice.needs_authorization);
+            check_encryption_notice_layout(cx);
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    fn check_encryption_notice_layout(cx: &mut TestAppContext) {
         use crate::gpui_app::views::micloud::CloudNotesView;
         let backend = TestBackend::new();
         let (_page, cx) = cx.add_window_view(|_, cx| {
@@ -474,9 +526,12 @@ mod tests {
         assert!(text.left() >= list.left() && text.right() <= list.right());
         assert!(text.bottom() <= close.top() && close.bottom() <= list.bottom());
         assert!(cx.debug_bounds("cloud-sync-retry").is_none());
-        assert!(cx.debug_bounds("cloud-auth-send").is_some());
+        let send = cx.debug_bounds("cloud-auth-send").unwrap();
         let verify = cx.debug_bounds("cloud-auth-verify").unwrap();
-        assert!(verify.left() >= list.left() && verify.right() <= list.right());
+        for button in [send, verify] {
+            assert!(button.left() >= list.left() && button.right() <= list.right());
+            assert!(button.top() >= text.bottom() && button.bottom() <= close.top());
+        }
         cx.simulate_click(close.center(), Default::default());
         cx.run_until_parked();
         assert!(cx.debug_bounds("cloud-sync-message").is_none());

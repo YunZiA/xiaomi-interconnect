@@ -5,6 +5,7 @@ use crate::application_api::RemoteDeviceFileState;
 use crate::gpui_app::components::{
     ui_icon_button, ui_popover_surface, ToolHint, FONT_MD, RADIUS_CARD, RADIUS_MD,
 };
+use crate::i18n::tr;
 use gpui::{div, prelude::*, px, svg, Context, Div, Role, Stateful};
 
 mod devices;
@@ -43,14 +44,19 @@ impl RemoteFilesView {
         };
         let open = self.toolbar_menu == Some(ToolbarMenu::Add);
         let active = open || matches!(self.name_edit, Some(NameEdit::Create { .. }));
-        let add = button("rf-add", "icons/plus.svg", "上传文件或新建文件夹", active)
-            .aria_expanded(open)
-            .when(active, |button| button.bg(palette.accent_bg))
-            .on_click(cx.listener(|this, _, _, cx| this.open_toolbar_menu(ToolbarMenu::Add, cx)));
+        let add = button(
+            "rf-add",
+            "icons/plus.svg",
+            tr("上传文件或新建文件夹", "Upload files or create folder"),
+            active,
+        )
+        .aria_expanded(open)
+        .when(active, |button| button.bg(palette.accent_bg))
+        .on_click(cx.listener(|this, _, _, cx| this.open_toolbar_menu(ToolbarMenu::Add, cx)));
         let refresh = button(
             "rf-refresh",
             "icons/refresh.svg",
-            "刷新文件列表",
+            tr("刷新文件列表", "Refresh file list"),
             self.remote_file_loading,
         )
         .on_click(cx.listener(|this, _, _, cx| this.reload_current_query(cx)));
@@ -108,18 +114,21 @@ impl RemoteFilesView {
                 .child(label)
         };
         let upload_device = selected.to_owned();
-        let upload = item("rf-upload", "icons/upload.svg", "上传文件").on_click(cx.listener(
-            move |this, _, _, cx| {
+        let upload = item("rf-upload", "icons/upload.svg", tr("上传文件", "Upload Files"))
+            .on_click(cx.listener(move |this, _, _, cx| {
                 this.close_popovers(cx);
                 this.pick_and_upload_remote_file(upload_device.clone(), cx);
-            },
-        ));
+            }));
         let device = selected.to_owned();
         let creating = matches!(self.name_edit, Some(NameEdit::Create { .. }));
         let folder = if creating {
-            item("rf-mkdir", "icons/close.svg", "取消新建")
+            item("rf-mkdir", "icons/close.svg", tr("取消新建", "Cancel"))
         } else {
-            item("rf-mkdir", "icons/folder_plus.svg", "新建文件夹")
+            item(
+                "rf-mkdir",
+                "icons/folder_plus.svg",
+                tr("新建文件夹", "New Folder"),
+            )
         }
         .on_click(cx.listener(move |this, _, window, cx| {
             this.close_popovers(cx);

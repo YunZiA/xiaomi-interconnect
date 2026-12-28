@@ -11,7 +11,7 @@
 <p align="center">
   <a href="#下载与安装">下载安装</a> &nbsp;|&nbsp;
   <a href="#快速上手">快速上手</a> &nbsp;|&nbsp;
-  <a href="CONTRIBUTING.md">开发者指南</a>
+  <a href="CONTRIBUTING.md">贡献指南</a>
 </p>
 
 > **免责声明**：本项目为社区独立开发的跨平台协议互操作客户端，非小米官方产品，与小米集团无隶属或背书关系。请勿用于任何违反当地法律法规或服务条款的用途。
@@ -183,13 +183,13 @@ AppImage 和 `.tar.gz` 仍依赖系统图形库。如果启动时提示缺少 `l
 
 ## 开发者与源码构建
 
-在 **ARM64 Linux 桌面**上安装 Rust 和 [Linux 构建依赖](CONTRIBUTING.md#1-系统依赖首次准备) 后，可在仓库根目录直接运行原生打包脚本。
+在 **ARM64 Linux 桌面**上安装 Rust 和 [Linux 构建依赖](docs/build.md#1-系统依赖首次准备) 后，可在仓库根目录直接运行原生打包脚本。
 
 ```bash
 ./scripts/package_release.sh
 ```
 
-`dist/` 下会生成 `*-linux-arm64.deb`、`*-linux-arm64.tar.gz` 和 `.sha256` 校验文件。AppImage 工具和运行时可用时还会生成 `*-linux-arm64.AppImage`。从 x86_64 Linux 交叉构建请参阅[打包指南](CONTRIBUTING.md#linux-arm64-交叉打包)。
+`dist/` 下会生成 `*-linux-arm64.deb`、`*-linux-arm64.tar.gz` 和 `.sha256` 校验文件。AppImage 工具和运行时可用时还会生成 `*-linux-arm64.AppImage`。从 x86_64 Linux 交叉构建请参阅[打包指南](docs/build.md#linux-arm64-交叉打包)。
 
 <details>
 <summary>从源码快速编译（需要 Rust 工具链）</summary>
@@ -200,11 +200,13 @@ cd xiaomi-interconnect
 cargo run --release
 ```
 
-各平台首次编译依赖、架构门禁检查与三端打包脚本，请详见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+各平台首次编译依赖、架构门禁检查与三端打包脚本，请详见[贡献指南](CONTRIBUTING.md)和[源码构建与打包指南](docs/build.md)。
 
 </details>
 
-- [**开发者与架构指南 (`CONTRIBUTING.md`)**](CONTRIBUTING.md) — 5 层架构图、源码目录结构、三端编译依赖、打包流水线与回归门禁
+- [**贡献指南 (`CONTRIBUTING.md`)**](CONTRIBUTING.md) — Issue、Pull Request、代码规范、隐私要求与提交前自查
+- [**项目架构 (`docs/architecture.md`)**](docs/architecture.md) — 5 层架构图、进程模型与源码目录结构
+- [**源码构建与打包 (`docs/build.md`)**](docs/build.md) — 三端编译依赖、打包流水线与回归验证
 - [**核心模块技术文档 (`docs/modules/`)**](docs/modules/README.md) — 剪贴板、互传、通知、认证、投屏与 MacBook 身份的详细实现与验收记录
 - [**跨平台互联 SDK (`interconnect-sdk/`)**](interconnect-sdk/README.md) — 零 UI 依赖的协议内核与三端原生驱动 Workspace
 - [**底层协议逆向规范 (`docs/xiaomi_protocol.md`)**](docs/xiaomi_protocol.md) — 小米连续性协议帧格式与握手规范

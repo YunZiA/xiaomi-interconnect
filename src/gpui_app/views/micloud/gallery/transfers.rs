@@ -9,6 +9,7 @@ use crate::gpui_app::components::{
     SegmentedOption, SegmentedSize,
 };
 use crate::gpui_app::theme::ThemePalette;
+use crate::i18n::{current_locale, tr, Locale};
 use gpui::{
     div, prelude::*, px, Context, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled,
@@ -52,14 +53,17 @@ impl CloudGalleryView {
                             false,
                             palette,
                             [
-                                (0u8, "正在下载".to_string()),
-                                (1u8, "正在上传".to_string()),
+                                (0u8, tr("正在下载", "Downloading").to_string()),
+                                (1u8, tr("正在上传", "Uploading").to_string()),
                                 (
                                     2u8,
                                     if done_count > 0 {
-                                        format!("传输完成 ({done_count})")
+                                        match current_locale() {
+                                            Locale::ZhCn => format!("传输完成 ({done_count})"),
+                                            Locale::EnUs => format!("Completed ({done_count})"),
+                                        }
                                     } else {
-                                        "传输完成".to_string()
+                                        tr("传输完成", "Completed").to_string()
                                     },
                                 ),
                             ]
@@ -79,7 +83,7 @@ impl CloudGalleryView {
                         row.child(
                             ui_button(
                                 "gal-transfers-clear-btn",
-                                "清空列表",
+                                tr("清空列表", "Clear List"),
                                 ButtonVariant::Subtle,
                                 ButtonSize::Sm,
                                 palette,
@@ -89,7 +93,10 @@ impl CloudGalleryView {
                                     snapshot.transfers.clear();
                                 });
                                 this.persist_cloud(cx);
-                                this.show_toast("已清空传输记录", cx);
+                                this.show_toast(
+                                    tr("已清空传输记录", "Transfer list cleared"),
+                                    cx,
+                                );
                                 cx.notify();
                             })),
                         )
@@ -110,9 +117,9 @@ impl CloudGalleryView {
                             .gap_1()
                             .when(transfers.is_empty(), |col| {
                                 let title = match active_tab {
-                                    0 => "暂无下载记录",
-                                    1 => "暂无上传记录",
-                                    _ => "暂无传输记录",
+                                    0 => tr("暂无下载记录", "No downloads"),
+                                    1 => tr("暂无上传记录", "No uploads"),
+                                    _ => tr("暂无传输记录", "No transfers"),
                                 };
                                 col.child(ui_empty_state_card(title, "", true, palette))
                             })
@@ -148,9 +155,9 @@ impl CloudGalleryView {
                                             .text_size(px(FONT_BODY_COMPACT))
                                             .text_color(palette.text_secondary)
                                             .child(if task.is_upload {
-                                                "上传完成"
+                                                tr("上传完成", "Uploaded")
                                             } else {
-                                                "下载完成"
+                                                tr("下载完成", "Downloaded")
                                             }),
                                     )
                                     .child(
@@ -164,7 +171,7 @@ impl CloudGalleryView {
                                         row.child(
                                             ui_button(
                                                 ("gal-transfer-open", idx),
-                                                "打开",
+                                                tr("打开", "Open"),
                                                 ButtonVariant::Subtle,
                                                 ButtonSize::Sm,
                                                 palette,
@@ -175,7 +182,16 @@ impl CloudGalleryView {
                                                         SystemApi::open_local_path(&path)
                                                     {
                                                         this.show_toast(
-                                                            format!("打开文件失败：{err}"),
+                                                            match current_locale() {
+                                                                Locale::ZhCn => {
+                                                                    format!("打开文件失败：{err}")
+                                                                }
+                                                                Locale::EnUs => {
+                                                                    format!(
+                                                                        "Failed to open file: {err}"
+                                                                    )
+                                                                }
+                                                            },
                                                             cx,
                                                         );
                                                     }

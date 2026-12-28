@@ -3,6 +3,7 @@
 use crate::application_api::CloudFindDeviceView;
 use crate::gpui_app::components::{tile_map::projection, MapMarker};
 use crate::gpui_app::views::micloud::format_timestamp_ms;
+use crate::i18n::{current_locale, tr, Locale};
 
 fn coordinates(dev: &CloudFindDeviceView) -> Option<(f64, f64)> {
     dev.latitude
@@ -60,10 +61,15 @@ impl LocationDetails {
                 urlencoding::encode(&dev.display_name)
             )
         });
-        let coords = position.map(|(lat, lng)| format!("坐标 {lat:.5}, {lng:.5}"));
+        let coords = position.map(|(lat, lng)| match current_locale() {
+            Locale::ZhCn => format!("坐标 {lat:.5}, {lng:.5}"),
+            Locale::EnUs => format!("Coords {lat:.5}, {lng:.5}"),
+        });
         let address = dev.address.trim();
         let address_line = if address.is_empty() {
-            coords.clone().unwrap_or_else(|| "暂无定位记录".into())
+            coords
+                .clone()
+                .unwrap_or_else(|| tr("暂无定位记录", "No location available").into())
         } else {
             address.to_string()
         };
@@ -78,7 +84,10 @@ impl LocationDetails {
                 copy_str.push_str(&format!(" · {coords}"));
             }
             if let Some(meters) = accuracy(dev) {
-                copy_str.push_str(&format!(" · 精度 ±{meters:.0}m"));
+                copy_str.push_str(&match current_locale() {
+                    Locale::ZhCn => format!(" · 精度 ±{meters:.0}m"),
+                    Locale::EnUs => format!(" · Accuracy ±{meters:.0}m"),
+                });
             }
         }
         Self {

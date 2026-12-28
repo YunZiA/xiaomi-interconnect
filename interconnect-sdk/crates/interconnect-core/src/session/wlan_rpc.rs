@@ -152,6 +152,7 @@ impl RpcSocketJob {
 struct PreparingLocalP2pGo {
     request: LogiConnRequestFrame,
     server_query: Option<LogiConnServerQueryFrame>,
+    peer_on_lan: bool,
     started_at: Instant,
     prep_stop: StopToken,
     rx: std::sync::mpsc::Receiver<Result<PreparedLocalP2pGo>>,
@@ -503,7 +504,7 @@ impl WlanRpcSession {
         if topics.is_some() {
             self.topic.prepare(auth, local_info)?;
         }
-        self.poll_local_p2p_go_routes(auth, local_info, stop)?;
+        self.poll_local_p2p_go_routes(auth, local_info, registry, stop)?;
         for route in self.routes.values_mut() {
             if flush_proxy_outbound_for_route(auth, route)? {
                 self.last_activity = Instant::now();
@@ -686,7 +687,7 @@ impl WlanRpcSession {
                 _ => {}
             }
         }
-        self.poll_local_p2p_go_routes(auth, local_info, stop)?;
+        self.poll_local_p2p_go_routes(auth, local_info, registry, stop)?;
         if topics.is_some() && !self.topic.ready() {
             self.topic.prepare(auth, local_info)?;
         }
@@ -717,9 +718,18 @@ impl WlanRpcSession {
         &mut self,
         auth: &mut AuthenticatedWlan,
         local_info: &TrustedDeviceInfoFrame,
+        registry: &ServiceRegistry,
         stop: &StopToken,
     ) -> Result<()> {
         use std::sync::mpsc::TryRecvError;
+        let prep_timeout = self
+            .p2p
+            .as_deref()
+            .and_then(P2pPolicy::effective_readiness_timeout)
+            .map(|d| d.saturating_add(Duration::from_millis(500)))
+            .map_or(LOCAL_P2P_GO_PREP_TIMEOUT, |d| {
+                d.max(LOCAL_P2P_GO_PREP_TIMEOUT)
+            });
         let ids: Vec<u32> = self
             .routes
             .iter()
@@ -748,9 +758,7 @@ impl WlanRpcSession {
                         Err(TryRecvError::Disconnected) => {
                             Some(Err("本地 Autonomous GO 建组线程意外退出".into()))
                         }
-                        Err(TryRecvError::Empty)
-                            if prep.started_at.elapsed() >= LOCAL_P2P_GO_PREP_TIMEOUT =>
-                        {
+                        Err(TryRecvError::Empty) if prep.started_at.elapsed() >= prep_timeout => {
                             Some(Err("本地 Autonomous GO 建组超时".into()))
                         }
                         Err(TryRecvError::Empty) => None,
@@ -826,10 +834,51 @@ impl WlanRpcSession {
                                 wire_service = %route.wire_service,
                                 logi_conn_id = id,
                                 %reason,
-                                "本地 Autonomous GO 建组失败或超时，尝试无缝回退至客户端模式"
+                                "本地 Autonomous GO 建组失败或超时，按策略评估同网 52020 回退或客户端入组"
                             );
-                            if let Some(p2p) = self.p2p.as_deref().filter(|p| p.driver().capabilities().join_legacy_ap) {
-                                let peer_id = route.peer_id.context("P2P 客户端回退缺少对端路由 ID")?;
+                            let peer_id = route.peer_id.context("P2P 建组失败回退缺少对端路由 ID")?;
+                            if let Some(reject_52020) = registry
+                                .wlan_profile(&route.service)
+                                .and_then(|profile| {
+                                    try_lan_fallback_response(
+                                        &route.wire_service,
+                                        &profile,
+                                        &prep.request,
+                                        local_info,
+                                        auth,
+                                        self.p2p.as_deref(),
+                                        self.host.as_deref(),
+                                    )
+                                })
+                            {
+                                let outer = encode_protocol_miconnect_frame(
+                                    route.local_id,
+                                    peer_id,
+                                    id,
+                                    &reject_52020,
+                                    Some(&route.keys),
+                                )?;
+                                send_packet(auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)?;
+                                tracing::info!(
+                                    service = %route.service,
+                                    wire_service = %route.wire_service,
+                                    logi_conn_id = id,
+                                    status = p2p_upgrade::CHANNEL_NOT_SUPPORTED,
+                                    "本地 Autonomous GO 失败后已回复 52020 同网回退"
+                                );
+                                if let Some(peer) = auth.peer_identity() {
+                                    self.route_events.push(EngineEvent::InboundLanFallbackTriggered {
+                                        peer,
+                                        service_name: route.service.clone(),
+                                        wire_service: route.wire_service.clone(),
+                                    });
+                                }
+                            } else if let Some(p2p) = self.p2p.as_deref().filter(|p| {
+                                p.allow_client_join_for_service(
+                                    &prep.request.service_name,
+                                    prep.peer_on_lan,
+                                )
+                            }) {
                                 let reply = p2p.build_p2p_upgrade_reply_for_query(
                                     prep.server_query.as_ref(),
                                     &local_info.ip,
@@ -845,6 +894,14 @@ impl WlanRpcSession {
                                 route.stage =
                                     RouteStage::AwaitingP2pServerAvailable(prep.request.clone());
                                 self.routes.insert(id, route);
+                            } else {
+                                // 未授权客户端切网入组时立即丢弃升级路由，绝不回发 can_be_client = true。
+                                tracing::warn!(
+                                    service = %route.service,
+                                    wire_service = %route.wire_service,
+                                    logi_conn_id = id,
+                                    "本地 Autonomous GO 失败且策略未授权客户端切网入组，立即丢弃升级路由"
+                                );
                             }
                         }
                     }
@@ -2069,7 +2126,7 @@ fn admit_and_respond_inbound_request(
         }
         return Ok(InboundRequestOutcome::DropRoute);
     }
-    match decide_inbound_p2p_upgrade(profile, p2p.map(Arc::as_ref), host, &request, upgrade, local_info, auth) {
+    match decide_inbound_p2p_upgrade(profile, &route.wire_service, p2p.map(Arc::as_ref), host, &request, upgrade, local_info, auth) {
         InboundP2pDecision::PrepareLocalGo {
             peer_on_lan,
             server_query,
@@ -2092,6 +2149,7 @@ fn admit_and_respond_inbound_request(
                     route.stage = RouteStage::PreparingLocalP2pGo(Box::new(PreparingLocalP2pGo {
                         request,
                         server_query,
+                        peer_on_lan,
                         started_at: Instant::now(),
                         prep_stop,
                         rx,
@@ -2112,9 +2170,35 @@ fn admit_and_respond_inbound_request(
                         service = %route.service,
                         logi_conn_id = id,
                         %error,
-                        "启动本地 Autonomous GO 建组线程失败，尝试回退客户端模式"
+                        "启动本地 Autonomous GO 建组线程失败，按策略评估同网 52020 回退或客户端入组"
                     );
-                    if p2p_arc.driver().capabilities().join_legacy_ap {
+                    if let Some(reject_52020) = try_lan_fallback_response(
+                        &route.wire_service,
+                        profile,
+                        &request,
+                        local_info,
+                        auth,
+                        Some(p2p_arc.as_ref()),
+                        host,
+                    ) {
+                        let outer = encode_protocol_miconnect_frame(
+                            route.local_id,
+                            peer_id,
+                            id,
+                            &reject_52020,
+                            Some(&route.keys),
+                        )?;
+                        send_packet(auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)?;
+                        if let Some(peer) = auth.peer_identity() {
+                            route_events.push(EngineEvent::InboundLanFallbackTriggered {
+                                peer,
+                                service_name: route.service.clone(),
+                                wire_service: route.wire_service.clone(),
+                            });
+                        }
+                        return Ok(InboundRequestOutcome::DropRoute);
+                    }
+                    if p2p_arc.allow_client_join_for_service(&request.service_name, peer_on_lan) {
                         let upgrade_reply = p2p_arc.build_p2p_upgrade_reply_for_query(
                             server_query.as_ref(),
                             &local_info.ip,
@@ -2133,6 +2217,7 @@ fn admit_and_respond_inbound_request(
                         route.stage = RouteStage::AwaitingP2pServerAvailable(request);
                         return Ok(InboundRequestOutcome::KeepRoute(None));
                     }
+                    // 未授权客户端切网入组时立即丢弃升级路由，绝不回发 can_be_client = true。
                     return Ok(InboundRequestOutcome::DropRoute);
                 }
             }

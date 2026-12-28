@@ -11,7 +11,7 @@ macro_rules! command_names {
             Device => [DeviceCloudPeers, DeviceSnapshot],
             Clipboard => [ClipboardHistoryPage, ClipboardWriteText, ClipboardCopyItem,
                 ClipboardToggleFavorite, ClipboardDeleteRecord, ClipboardClearHistory],
-            SendFiles => [TransferSendFiles, OpenMiShareSend],
+            SendFiles => [TransferSendFiles, TransferSendDirect, OpenMiShareSend],
             Transfer => [TransferList, TransferTask, TransferClear, TransferCancel, TransferRemove],
             Confirm => [TransferReplyReceivePrompt],
             Mirror => [MirrorSnapshot, MirrorStopDevice, MirrorCloseSession, MirrorNavigate,
@@ -26,12 +26,14 @@ macro_rules! command_names {
             Cloud => [CloudLoadSnapshot, CloudSaveSnapshot, CloudSync, CloudAuthorize, CloudSendFindCommand, CloudRefreshFindDevice,
                 CloudSaveNote, CloudUpdateTodo, CloudDownloadMedia, CloudUploadMedia, CloudSimpleCommand],
             Settings => [SettingsSnapshot, SettingsDeviceJoinCode, SettingsEnrolNewMacbook, SettingsCheckJoinCode,
-                SettingsSetDeviceMode, SettingsSetTransferPreferences, SettingsSetBool, SettingsSetHistoryTtl,
-                SettingsSetDeviceName, SettingsSetMishareSaveDir],
+                SettingsSetDeviceMode, SettingsSetTransferPreferences, SettingsSetWifiDirectMode,
+                SettingsSetNetworkAdvanced, SettingsSetBool, SettingsSetHistoryTtl,
+                SettingsSetDeviceName, SettingsSetMishareSaveDir, SettingsSetLanguage],
             Updater => [UpdaterSnapshot, UpdaterSetChannel, UpdaterSetAutoCheck, UpdaterSetAutoDownload,
                 UpdaterIgnoreBuild, UpdaterCheckNow, UpdaterStartDownload, UpdaterCancelDownload,
                 UpdaterApplyReady],
-            System => [ActivateUi, SystemShutdown, SystemRefreshFirewallCache]
+            System => [ActivateUi, SystemShutdown, SystemRefreshFirewallCache,
+                DiagnosticsRunWifiSelfTest, DiagnosticsCancelWifiSelfTest]
         }
     };
 }

@@ -193,7 +193,7 @@ impl Element for TextElement {
                 let font_size = text_style.font_size.to_pixels(window.rem_size());
                 let line_h = window.line_height();
                 let (text, color, marked_range) = if content.is_empty() {
-                    (input.placeholder.clone(), placeholder_col, None)
+                    (input.placeholder_text(), placeholder_col, None)
                 } else {
                     (content, text_style.color, input.marked_range.clone())
                 };
@@ -250,7 +250,7 @@ impl Element for TextElement {
         let empty = content.is_empty();
         let request = ShapeRequest {
             text: if empty {
-                input.placeholder.clone()
+                input.placeholder_text()
             } else {
                 content
             },

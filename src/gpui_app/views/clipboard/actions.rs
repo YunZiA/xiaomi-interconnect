@@ -1,6 +1,7 @@
 //! 剪贴板历史记录的后台操作及乐观更新。
 
 use super::*;
+use crate::i18n::{current_locale, tr, Locale};
 
 impl ClipboardView {
     pub(crate) fn copy_record(&mut self, item: ClipboardItemView, cx: &mut Context<Self>) {
@@ -17,9 +18,15 @@ impl ClipboardView {
                                 text_for_wayland.clone(),
                             ));
                         }
-                        this.show_toast("已复制到本机剪贴板", cx);
+                        this.show_toast(tr("已复制到本机剪贴板", "Copied to clipboard"), cx);
                     }
-                    Err(e) => this.show_toast(format!("复制失败：{e}"), cx),
+                    Err(e) => this.show_toast(
+                        match current_locale() {
+                            Locale::ZhCn => format!("复制失败：{e}"),
+                            Locale::EnUs => format!("Copy failed: {e}"),
+                        },
+                        cx,
+                    ),
                 }
                 cx.notify();
             });
@@ -43,7 +50,13 @@ impl ClipboardView {
             drop(command);
             let _ = this.update(cx, |this, cx| {
                 if let Err(error) = result {
-                    this.show_toast(format!("更新收藏失败：{error}"), cx);
+                    this.show_toast(
+                        match current_locale() {
+                            Locale::ZhCn => format!("更新收藏失败：{error}"),
+                            Locale::EnUs => format!("Failed to update favorite: {error}"),
+                        },
+                        cx,
+                    );
                 }
                 cx.notify();
             });
@@ -67,8 +80,14 @@ impl ClipboardView {
             drop(command);
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(()) => this.show_toast("已删除记录", cx),
-                    Err(error) => this.show_toast(format!("删除记录失败：{error}"), cx),
+                    Ok(()) => this.show_toast(tr("已删除记录", "Item deleted"), cx),
+                    Err(error) => this.show_toast(
+                        match current_locale() {
+                            Locale::ZhCn => format!("删除记录失败：{error}"),
+                            Locale::EnUs => format!("Failed to delete item: {error}"),
+                        },
+                        cx,
+                    ),
                 }
                 cx.notify();
             });
@@ -88,8 +107,19 @@ impl ClipboardView {
             drop(command);
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(()) => this.show_toast("已清空非收藏剪贴板历史", cx),
-                    Err(error) => this.show_toast(format!("清空剪贴板历史失败：{error}"), cx),
+                    Ok(()) => this.show_toast(
+                        tr("已清空非收藏剪贴板历史", "Cleared non-favorited clipboard history"),
+                        cx,
+                    ),
+                    Err(error) => this.show_toast(
+                        match current_locale() {
+                            Locale::ZhCn => format!("清空剪贴板历史失败：{error}"),
+                            Locale::EnUs => {
+                                format!("Failed to clear clipboard history: {error}")
+                            }
+                        },
+                        cx,
+                    ),
                 }
                 cx.notify();
             });

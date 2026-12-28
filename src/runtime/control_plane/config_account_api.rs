@@ -150,6 +150,36 @@ impl Runtime {
                 }
             }
             "config.device_profile.get" => service_api_success(serde_json::json!(self.device_profile_state())),
+            "config.network_direct.set" => {
+                let Ok(mode) = serde_json::from_value(request.params["mode"].clone()) else {
+                    return Some(service_api_failure("invalid_params", "请指定支持的设备身份"));
+                };
+                let direct_mode = request.params.get("wifi_direct_mode").filter(|v| !v.is_null());
+                let advanced = request.params.get("network_advanced").filter(|v| !v.is_null());
+                if direct_mode.is_none() && advanced.is_none() {
+                    return Some(service_api_failure(
+                        "invalid_params",
+                        "请至少提供 wifi_direct_mode 或 network_advanced",
+                    ));
+                }
+                if let Some(val) = direct_mode {
+                    let Ok(parsed) = serde_json::from_value(val.clone()) else {
+                        return Some(service_api_failure("invalid_params", "无效的无线直连模式"));
+                    };
+                    if let Err(error) = self.set_wifi_direct_mode(mode, parsed) {
+                        return Some(service_api_failure("device_profile_failed", error.to_string()));
+                    }
+                }
+                if let Some(val) = advanced {
+                    let Ok(parsed) = serde_json::from_value(val.clone()) else {
+                        return Some(service_api_failure("invalid_params", "无效的高级网络设置"));
+                    };
+                    if let Err(error) = self.set_network_advanced_settings(mode, parsed) {
+                        return Some(service_api_failure("device_profile_failed", error.to_string()));
+                    }
+                }
+                service_api_success(serde_json::json!(self.device_profile_state()))
+            }
             "config.device_mode.set" | "config.transfer_preferences.set" => {
                 let Ok(mode) = serde_json::from_value(request.params["mode"].clone()) else {
                     return Some(service_api_failure("invalid_params", "请指定支持的设备身份"));
@@ -189,6 +219,44 @@ impl Runtime {
             "config.tray_flash.get" => service_api_success(serde_json::json!({
                 "enabled": self.tray_flash_enabled(),
             })),
+            "config.language.get" => service_api_success(serde_json::json!({
+                "language": self.language().as_code(),
+            })),
+            "config.language.set" => {
+                let Some(raw) = request
+                    .params
+                    .get("language")
+                    .and_then(serde_json::Value::as_str)
+                else {
+                    return Some(service_api_failure(
+                        "invalid_params",
+                        "Language code is required",
+                    ));
+                };
+                let parsed = match serde_json::from_value::<crate::i18n::LanguagePreference>(
+                    serde_json::Value::String(raw.to_owned()),
+                ) {
+                    Ok(lang) => lang,
+                    Err(_) => {
+                        return Some(service_api_failure(
+                            "invalid_params",
+                            "Unsupported language code",
+                        ));
+                    }
+                };
+                match self.set_language(parsed) {
+                    Ok(()) => service_api_success(serde_json::json!({
+                        "language": self.language().as_code(),
+                    })),
+                    Err(error) => {
+                        self.set_last_error(format!("Save language setting failed: {error}"));
+                        self.daemon_failure(
+                            "settings_save_failed",
+                            "Unable to save language setting",
+                        )
+                    }
+                }
+            }
             "config.tray_flash.set" => {
                 let Some(enabled) = request
                     .params

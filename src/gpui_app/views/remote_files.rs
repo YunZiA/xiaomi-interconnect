@@ -18,6 +18,7 @@ use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page::{impl_page_services, WorkspacePage};
 use crate::gpui_app::views::page_layout::PageLayout;
 use crate::gpui_app::workspace::SidebarNavItem;
+use crate::i18n::{current_locale, tr, Locale};
 use gpui::{App, Entity, PathPromptOptions, Render, Window};
 use std::path::PathBuf;
 
@@ -60,9 +61,13 @@ fn default_remote_file_device_id(devices: &[DeviceInfo]) -> Option<String> {
 
 impl RemoteFilesView {
     pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
-        let name_input = cx.new(|cx| TextInput::new(cx, "输入名称…", false).with_tab_index(11));
-        let remote_file_search_input =
-            cx.new(|cx| TextInput::new(cx, "搜索文件…", false).with_tab_index(10));
+        let name_input = cx.new(|cx| {
+            TextInput::new_localized(cx, || tr("输入名称…", "Enter name…"), false).with_tab_index(11)
+        });
+        let remote_file_search_input = cx.new(|cx| {
+            TextInput::new_localized(cx, || tr("搜索文件…", "Search files…"), false)
+                .with_tab_index(10)
+        });
         cx.subscribe(&name_input, |this, _, event: &TextInputEvent, cx| {
             if let TextInputEvent::Submitted(_) = event {
                 this.submit_name(cx);
@@ -213,7 +218,7 @@ impl WorkspacePage for RemoteFilesView {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.close_popovers(cx);
         self.reload_current_query(cx);
-        self.show_toast("正在刷新远程文件目录…", cx);
+        self.show_toast(tr("正在刷新远程文件目录…", "Refreshing remote files…"), cx);
     }
 }
 
@@ -290,11 +295,12 @@ mod entity_tests {
 
 /// 将手机路径（如 `/sdcard/DCIM/Camera`）拆分为可点击跳转的面包屑序列 `(显示名, 完整路径)`。
 fn build_remote_breadcrumbs(cur_path: &str) -> Vec<(String, String)> {
+    let root_label = tr("内部存储", "Internal Storage").to_string();
     let trimmed = cur_path.trim().trim_end_matches('/');
     if trimmed.is_empty() || trimmed == "/" || trimmed == "/sdcard" {
-        return vec![("内部存储".to_string(), "/sdcard".to_string())];
+        return vec![(root_label, "/sdcard".to_string())];
     }
-    let mut crumbs = vec![("内部存储".to_string(), "/sdcard".to_string())];
+    let mut crumbs = vec![(root_label, "/sdcard".to_string())];
     let rel = trimmed
         .strip_prefix("/sdcard/")
         .or_else(|| trimmed.strip_prefix('/'))
@@ -392,13 +398,13 @@ impl RemoteFilesView {
                     .map(|s| s.device_name.clone())
                     .filter(|n| !n.is_empty())
             })
-            .unwrap_or_else(|| "选择手机设备".to_string());
+            .unwrap_or_else(|| tr("选择手机设备", "Select Device").to_string());
 
         let smb_ready = active_state.as_ref().is_some_and(connection::ready);
         let waiting_confirmation = active_state
             .as_ref()
             .is_some_and(|s| s.auth_status == "waiting_phone_confirm");
-        let connection_hint = active_state.as_ref().and_then(|s| s.last_error.as_deref());
+        let connection_hint = active_state.as_ref().and_then(|s| s.localized_error());
         let is_connecting = active_state.as_ref().is_some_and(connection::pending);
         let retry = !is_connecting && connection_hint.is_some();
         let has_indexed_files = active_state
@@ -436,13 +442,13 @@ impl RemoteFilesView {
                     ui_button(
                         "rf-connect-auth-btn",
                         if waiting_confirmation {
-                            "待确认"
+                            tr("待确认", "Confirm on Phone")
                         } else if is_connecting {
-                            "连接中"
+                            tr("连接中", "Connecting")
                         } else if retry {
-                            "重试"
+                            tr("重试", "Retry")
                         } else {
-                            "连接"
+                            tr("连接", "Connect")
                         },
                         ButtonVariant::AccentTint,
                         ButtonSize::Md,
@@ -466,7 +472,7 @@ impl RemoteFilesView {
             .child(
                 ui_button(
                     "rf-mount-open-btn",
-                    "挂载",
+                    tr("挂载", "Mount"),
                     ButtonVariant::Subtle,
                     ButtonSize::Md,
                     palette,
@@ -501,12 +507,12 @@ impl RemoteFilesView {
                 false,
                 palette,
                 [
-                    (None, "全部"),
-                    (Some(RemoteFileCategory::Image), "图片"),
-                    (Some(RemoteFileCategory::Video), "视频"),
-                    (Some(RemoteFileCategory::Document), "文档"),
-                    (Some(RemoteFileCategory::Audio), "音频"),
-                    (Some(RemoteFileCategory::Archive), "压缩包"),
+                    (None, tr("全部", "All")),
+                    (Some(RemoteFileCategory::Image), tr("图片", "Images")),
+                    (Some(RemoteFileCategory::Video), tr("视频", "Videos")),
+                    (Some(RemoteFileCategory::Document), tr("文档", "Docs")),
+                    (Some(RemoteFileCategory::Audio), tr("音频", "Audio")),
+                    (Some(RemoteFileCategory::Archive), tr("压缩包", "Archives")),
                 ]
                 .into_iter()
                 .enumerate()
@@ -594,30 +600,36 @@ impl RemoteFilesView {
             })
             .child(connection);
         page.child(filters)
-            .when_some(connection_hint.filter(|_| entry_count > 0), |page, hint| {
-                page.child(
-                    div()
-                        .debug_selector(|| "rf-connection-hint".into())
-                        .flex_shrink_0()
-                        .mx(layout.inset)
-                        .mb_3()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(RADIUS_CARD_SM))
-                        .bg(if waiting_confirmation {
-                            palette.accent_bg
-                        } else {
-                            palette.warning_bg
-                        })
-                        .text_color(palette.text_primary)
-                        .text_size(px(FONT_CAPTION))
-                        .child(if waiting_confirmation {
-                            hint.to_string()
-                        } else {
-                            format!("{hint}。当前列表可能已过期。")
-                        }),
-                )
-            })
+            .when_some(
+                connection_hint.as_deref().filter(|_| entry_count > 0),
+                |page, hint| {
+                    page.child(
+                        div()
+                            .debug_selector(|| "rf-connection-hint".into())
+                            .flex_shrink_0()
+                            .mx(layout.inset)
+                            .mb_3()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(RADIUS_CARD_SM))
+                            .bg(if waiting_confirmation {
+                                palette.accent_bg
+                            } else {
+                                palette.warning_bg
+                            })
+                            .text_color(palette.text_primary)
+                            .text_size(px(FONT_CAPTION))
+                            .child(if waiting_confirmation {
+                                hint.to_string()
+                            } else {
+                                match current_locale() {
+                                    Locale::ZhCn => format!("{hint}。当前列表可能已过期。"),
+                                    Locale::EnUs => format!("{hint}. The current list may be outdated."),
+                                }
+                            }),
+                    )
+                },
+            )
             // 整个文件列表都可接收外部文件拖入。
             .child(
                 PageLayout::body()
@@ -641,35 +653,50 @@ impl RemoteFilesView {
                             .child(if self.remote_file_loading {
                                 PageLayout::empty_state(
                                     SidebarNavItem::RemoteFiles,
-                                    "正在读取手机目录…",
+                                    tr("正在读取手机目录…", "Loading phone directory…"),
                                     "",
                                     palette,
                                 )
                             } else if !has_eligible_devices {
                                 PageLayout::empty_state(
                                     SidebarNavItem::RemoteFiles,
-                                    "暂无支持远程文件的设备",
-                                    "远程文件仅支持同账号的小米手机与小米平板",
+                                    tr("暂无支持远程文件的设备", "No Compatible Devices"),
+                                    tr(
+                                        "远程文件仅支持同账号的小米手机与小米平板",
+                                        "Remote files are supported on Xiaomi phones and tablets signed into the same account",
+                                    ),
                                     palette,
                                 )
                             } else {
-                                let subtitle = if let Some(hint) = connection_hint {
+                                let subtitle = if let Some(hint) = connection_hint.as_deref() {
                                     hint.to_string()
                                 } else if is_connecting {
-                                    "正在连接手机文件服务并同步目录索引…".to_string()
+                                    tr(
+                                        "正在连接手机文件服务并同步目录索引…",
+                                        "Connecting to phone file service and syncing index…",
+                                    )
+                                    .to_string()
                                 } else if smb_ready || has_indexed_files {
-                                    "可将本机文件直接拖拽到此处上传".to_string()
+                                    tr(
+                                        "可将本机文件直接拖拽到此处上传",
+                                        "Drag and drop local files here to upload",
+                                    )
+                                    .to_string()
                                 } else {
-                                    "请点击「连接」读取手机文件".to_string()
+                                    tr(
+                                        "请点击「连接」读取手机文件",
+                                        "Click Connect to browse files on your phone",
+                                    )
+                                    .to_string()
                                 };
                                 PageLayout::empty_state(
                                     SidebarNavItem::RemoteFiles,
                                     if waiting_confirmation {
-                                        "等待手机确认"
+                                        tr("等待手机确认", "Waiting for Phone Confirmation")
                                     } else if retry {
-                                        "无法读取手机目录"
+                                        tr("无法读取手机目录", "Unable to Read Directory")
                                     } else {
-                                        "暂无文件"
+                                        tr("暂无文件", "No Files")
                                     },
                                     subtitle,
                                     palette,

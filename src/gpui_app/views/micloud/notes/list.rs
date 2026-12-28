@@ -13,6 +13,7 @@ use crate::gpui_app::components::{
 use crate::gpui_app::views::micloud::{
     format_official_note_list_date, icon_svg, render_cloud_error_banner,
 };
+use crate::i18n::tr;
 
 impl CloudNotesView {
     pub(super) fn scope_title(
@@ -79,9 +80,9 @@ impl CloudNotesView {
                         "note-sort-toggle-btn",
                         "notes/sort.svg",
                         if created {
-                            "切换为按修改时间排序"
+                            tr("切换为按修改时间排序", "Sort by modified time")
                         } else {
-                            "切换为按创建时间排序"
+                            tr("切换为按创建时间排序", "Sort by created time")
                         },
                         if created {
                             palette.accent
@@ -99,9 +100,9 @@ impl CloudNotesView {
                         reset_scroll("official-note-list-scroll");
                         this.show_toast(
                             if this.note_sort_by_create {
-                                "已按创建时间排序"
+                                tr("已按创建时间排序", "Sorted by created time")
                             } else {
-                                "已按修改时间排序"
+                                tr("已按修改时间排序", "Sorted by modified time")
                             },
                             cx,
                         );
@@ -112,7 +113,7 @@ impl CloudNotesView {
                     editor::tool(
                         "note-create-circle-btn",
                         "notes/add.svg",
-                        "新建笔记",
+                        tr("新建笔记", "New Note"),
                         palette.text_primary,
                         palette,
                     )
@@ -158,13 +159,13 @@ impl CloudNotesView {
                     .text_size(px(FONT_BODY_COMPACT))
                     .text_color(palette.text_muted)
                     .child(if !query.is_empty() {
-                        "没有符合的笔记"
+                        tr("没有符合的笔记", "No matching notes")
                     } else if self.cloud_syncing(cx) {
-                        "正在同步云笔记…"
+                        tr("正在同步云笔记…", "Syncing notes…")
                     } else if trash {
-                        "最近删除为空"
+                        tr("最近删除为空", "Recently Deleted is empty")
                     } else {
-                        "暂无笔记"
+                        tr("暂无笔记", "No notes yet")
                     }),
             );
         }
@@ -332,7 +333,7 @@ fn note_row(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.text_primary)
                 .child(if title.is_empty() {
-                    "新建笔记".to_string()
+                    tr("新建笔记", "New Note").to_string()
                 } else {
                     title.to_string()
                 }),

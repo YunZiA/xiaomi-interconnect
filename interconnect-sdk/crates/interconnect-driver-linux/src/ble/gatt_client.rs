@@ -1,16 +1,19 @@
 //! BlueZ（Linux）GATT 客户端后端：连接、写特征、通知订阅。
 
-use super::backend::{AddressType, DiscoveryBackend, RemoteCharacteristic, RemoteDevice};
+mod connect;
+pub(super) use connect::Connector;
+
+use super::backend::{AddressType, RemoteCharacteristic, RemoteDevice};
 use anyhow::{Context, Result};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::mpsc;
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 use tokio_stream::StreamExt;
 use tracing::{debug, info};
 
 use interconnect_core::driver_api::BleAddress as Address;
 use interconnect_core::driver_api::{BlePeerPolicy, BleScanObservation, GattNotifications};
-use interconnect_core::driver_api::{BoxFuture, GattLink};
+use interconnect_core::driver_api::{BoxFuture, GattConnectPending, GattLink};
 
 /// 一个已定位到 Xiaomi 主写/通知特征的 BlueZ 连接。
 pub struct Link {
@@ -176,111 +179,13 @@ const RANDOM_LE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RANDOM_LE_RETRY_BACKOFFS: &[Duration] =
     &[Duration::from_millis(300), Duration::from_millis(600)];
 
-/// 随机地址只属于 LE；public 对象则必须显式选择 LE 地址类型，不能调用通用 Connect。
-/// BlueZ Adapter1.ConnectDevice 是可选 API，已存在的双模对象也可能返回 AlreadyExists。
-/// 这些情况安全失败并保留明确诊断原因，由观察到的同设备随机地址兜底，不降级到 BR/EDR。
-async fn connect_le_endpoint(
-    adapter: &dyn DiscoveryBackend,
-    device: &Arc<dyn RemoteDevice>,
-    mode: LeConnectMode,
-    deadline: Duration,
-    can_connect: &(dyn Fn() -> bool + Send + Sync),
-) -> std::result::Result<Arc<dyn RemoteDevice>, String> {
-    if !can_connect() {
-        return Err("BLE candidate admission expired".into());
-    }
-    match mode {
-        LeConnectMode::Random => {
-            if device.address_type().await.ok() != Some(AddressType::LeRandom) || !can_connect() {
-                return Err("endpoint is not an admitted LE random address".into());
-            }
-            let mut connect_failure = None;
-            if !device.is_connected().await.unwrap_or(false) {
-                if !can_connect() {
-                    return Err("BLE candidate admission expired".into());
-                }
-                match timeout(deadline, device.connect()).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        let detail = error.to_string();
-                        debug!(addr = %device.address(), %error, "BlueZ LE 连接尝试未成功");
-                        connect_failure = Some(detail);
-                    }
-                    Err(_) => {
-                        debug!(addr = %device.address(), ?deadline, "BlueZ LE 连接尝试超时");
-                        connect_failure = Some(format!("LE connect timed out after {deadline:?}"));
-                    }
-                }
-            }
-            if device.is_connected().await.unwrap_or(false) {
-                Ok(device.clone())
-            } else {
-                Err(connect_failure
-                    .unwrap_or_else(|| "LE device remained disconnected after connect".into()))
-            }
-        }
-        LeConnectMode::Public => {
-            match timeout(deadline, adapter.connect_public_le(device.address())).await {
-                Ok(Ok(link)) => Ok(link),
-                Ok(Err(error)) => {
-                    let detail = error.to_string();
-                    debug!(%error, "Explicit LE public connection unavailable; no classic fallback");
-                    Err(detail)
-                }
-                Err(_) => {
-                    debug!(addr = %device.address(), ?deadline, "Explicit LE public connection timed out");
-                    Err(format!("LE public connect timed out after {deadline:?}"))
-                }
-            }
-        }
-    }
-}
-
-/// 按给定退避序列重连主地址：仅 `LeConnectMode::Random` 允许重试；每次重试前复核准入。
-async fn try_connect_primary_with_backoffs(
-    adapter: &dyn DiscoveryBackend,
-    device: &Arc<dyn RemoteDevice>,
-    mode: LeConnectMode,
-    per_attempt_timeout: Duration,
-    backoffs: &[Duration],
-    can_connect: &(dyn Fn() -> bool + Send + Sync),
-) -> (Option<Arc<dyn RemoteDevice>>, Option<String>) {
-    let max_attempts = if mode == LeConnectMode::Random {
-        1 + backoffs.len()
-    } else {
-        1
-    };
-    let mut last_error = None;
-    for attempt in 0..max_attempts {
-        if !can_connect() {
-            return (None, Some("BLE candidate admission expired".into()));
-        }
-        debug!(addr = %device.address(), attempt, "Connecting to LE device");
-        match connect_le_endpoint(adapter, device, mode, per_attempt_timeout, can_connect).await {
-            Ok(link) => return (Some(link), None),
-            Err(error) => {
-                last_error = Some(error);
-                if let Some(&delay) = (mode == LeConnectMode::Random)
-                    .then(|| backoffs.get(attempt))
-                    .flatten()
-                {
-                    sleep(delay).await;
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-    (None, last_error)
-}
-
 impl Link {
     /// 连接目标设备并按调用方的优先级定位写/通知特征。
     ///
     /// 返回 `(Link, 实际使用的地址, 特征组索引)`：对端可能换了 RPA，
     /// 上层需要用实际地址更新缓存。
-    pub async fn open(
-        adapter: &dyn DiscoveryBackend,
+    pub(super) async fn open(
+        connector: &mut Connector,
         preferred_addr: Address,
         can_connect: &(dyn Fn() -> bool + Send + Sync),
         policy: &dyn BlePeerPolicy,
@@ -288,6 +193,7 @@ impl Link {
         if !can_connect() {
             anyhow::bail!("BLE peer admission expired before opening LE endpoint");
         }
+        let adapter = &connector.adapter;
         let device = adapter
             .device(preferred_addr)
             .context("Failed to get device from adapter")?;
@@ -328,33 +234,32 @@ impl Link {
                 break;
             }
         }
-        let mut last_error: Option<String> = None;
+        let mut last_error = None;
         if connected.is_none() {
             if let Some(mode) = target.mode {
-                let (link, error) = try_connect_primary_with_backoffs(
-                    adapter,
+                match connector.connect(
                     &device,
                     mode,
                     RANDOM_LE_CONNECT_TIMEOUT,
                     RANDOM_LE_RETRY_BACKOFFS,
                     can_connect,
                 )
-                .await;
-                connected = link;
-                if error.is_some() {
-                    last_error = error;
+                .await {
+                    Ok(link) => connected = Some(link),
+                    Err(error) if error.is::<GattConnectPending>() => return Err(error),
+                    Err(error) => last_error = Some(error),
                 }
             } else {
-                last_error = Some("unsupported or unknown LE address type".into());
+                last_error = Some(anyhow::anyhow!("不支持或无法识别的 LE 地址类型"));
             }
         }
         if connected.is_none() {
             for (candidate, mode) in siblings {
-                match connect_le_endpoint(
-                    adapter,
+                match connector.connect(
                     &candidate,
                     mode,
                     Duration::from_secs(3),
+                    &[],
                     can_connect,
                 )
                 .await
@@ -363,6 +268,7 @@ impl Link {
                         connected = Some(link);
                         break;
                     }
+                    Err(error) if error.is::<GattConnectPending>() => return Err(error),
                     Err(error) => {
                         last_error = Some(error);
                     }
@@ -372,23 +278,23 @@ impl Link {
         if !can_connect() {
             anyhow::bail!("BLE peer admission expired during LE connection");
         }
-        let device = connected.ok_or_else(|| match last_error {
-            Some(detail) => anyhow::anyhow!("No eligible LE endpoint could be connected ({detail})"),
-            None => anyhow::anyhow!("No eligible LE endpoint could be connected"),
+        let device = connected.ok_or_else(|| {
+            last_error.unwrap_or_else(|| anyhow::anyhow!("没有可连接的 LE 端点"))
         })?;
         let active_addr = device.address();
         if active_addr != preferred_addr {
-            info!(from = %preferred_addr, to = %active_addr, "Connected via matching sibling LE endpoint");
+            info!("已通过同一设备的候选 LE 端点连接");
         }
         // 最多等待 4 秒，由 BlueZ 完成 GATT 服务解析。
         for _ in 0..80 {
+            anyhow::ensure!(can_connect(), "GATT 服务发现期间准入已撤销");
             if device.is_services_resolved().await.unwrap_or(false) {
                 break;
             }
             sleep(Duration::from_millis(50)).await;
         }
 
-        debug!(%preferred_addr, "Discovering GATT services...");
+        debug!("开始发现 GATT 服务");
         let mut found = None;
         'profiles: for (index, profile) in policy.gatt_profiles().iter().enumerate() {
             for service in device.services().await? {
@@ -413,7 +319,7 @@ impl Link {
         }
         let (primary_char, notify_char, profile_index) = found.context("未找到完整 GATT 特征组")?;
 
-        info!(preferred_addr = %active_addr, "Located Xiaomi Continuity Primary and Notify characteristics");
+        info!("已定位小米互联 GATT 主写和通知特征");
         Ok((
             Self {
                 _device: device,
@@ -432,7 +338,7 @@ impl GattLink for Link {
         requested
     }
 
-    /// 与 Windows WinRT 后端对齐的链路失效钩子；BlueZ 连接由 `Drop` 释放，此处无操作。
+    /// BlueZ 的物理连接可能由其他会话共用，此处不主动断开。
     fn invalidate(&self) {}
 
     /// 不含上层封装的写片段同样交给 BlueZ 分片。
@@ -494,7 +400,7 @@ impl GattLink for Link {
 #[cfg(test)]
 mod connect_retry_tests {
     use super::*;
-    use crate::ble::backend::{DeviceChange, DiscoveryEvent, EventStream, RemoteService};
+    use crate::ble::backend::{DeviceChange, DiscoveryBackend, DiscoveryEvent, EventStream, RemoteService};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
@@ -505,7 +411,8 @@ mod connect_retry_tests {
         fail_until_attempt: usize,
         attempts: AtomicUsize,
         connected: AtomicBool,
-        error_text: String,
+        delay: Duration,
+        external: bool,
     }
 
     impl RemoteDevice for MockDevice {
@@ -519,8 +426,15 @@ mod connect_retry_tests {
         fn connect(&self) -> BoxFuture<'_, Result<()>> {
             Box::pin(async {
                 let attempt = self.attempts.fetch_add(1, Ordering::AcqRel);
+                if !self.delay.is_zero() {
+                    sleep(self.delay).await;
+                }
+                #[cfg(feature = "bluer-backend")]
+                if self.external {
+                    return Err(bluer::Error { kind: bluer::ErrorKind::InProgress, message: String::new() }.into());
+                }
                 if attempt < self.fail_until_attempt {
-                    anyhow::bail!("{}", self.error_text);
+                    anyhow::bail!("模拟原生连接失败");
                 }
                 self.connected.store(true, Ordering::Release);
                 Ok(())
@@ -537,18 +451,29 @@ mod connect_retry_tests {
             Box::pin(async { Ok(None) })
         }
         fn events(&self) -> BoxFuture<'_, Result<EventStream<'_, DeviceChange>>> {
-            unreachable!("fixture unused")
+            Box::pin(async move {
+                assert!(self.external);
+                if self.fail_until_attempt == 0 {
+                    self.connected.store(true, Ordering::Release);
+                }
+                Ok(Box::pin(tokio_stream::pending()) as EventStream<'_, DeviceChange>)
+            })
         }
         fn services(&self) -> BoxFuture<'_, Result<Vec<Box<dyn RemoteService>>>> {
             Box::pin(async { Ok(Vec::new()) })
         }
     }
 
+    #[derive(Default)]
     struct MockBackend {
         devices: Mutex<HashMap<Address, Arc<dyn RemoteDevice>>>,
+        initiating: Mutex<Option<bool>>,
     }
 
     impl DiscoveryBackend for MockBackend {
+        fn le_initiating(&self, _: Address) -> Option<bool> {
+            *self.initiating.lock().unwrap()
+        }
         fn set_discovery_filter(&self, _: bool) -> BoxFuture<'_, Result<()>> { Box::pin(async { Ok(()) }) }
         fn discover_devices(&self) -> BoxFuture<'_, Result<EventStream<'_, DiscoveryEvent>>> {
             unreachable!("fixture unused")
@@ -564,71 +489,154 @@ mod connect_retry_tests {
         }
     }
 
-    #[tokio::test]
-    async fn random_le_connect_retries_third_attempt_and_preserves_bluez_error() {
-        let addr = Address([0x10, 0x20, 0x30, 0x40, 0x50, 0x60]);
-        let backend = MockBackend { devices: Mutex::new(HashMap::new()) };
+    fn connector() -> Connector {
+        Connector::new(Arc::new(MockBackend::default()))
+    }
 
-        let succeeds_on_third: Arc<dyn RemoteDevice> = Arc::new(MockDevice {
-            addr,
-            fail_until_attempt: 2,
-            attempts: AtomicUsize::new(0),
-            connected: AtomicBool::new(false),
-            error_text: "le-connection-abort-by-local".into(),
-        });
-        let backoffs = [Duration::from_millis(5), Duration::from_millis(5)];
-        let (link, err) = try_connect_primary_with_backoffs(
-            &backend,
-            &succeeds_on_third,
-            LeConnectMode::Random,
-            Duration::from_secs(1),
-            &backoffs,
-            &|| true,
-        )
-        .await;
-        assert!(link.is_some());
-        assert!(err.is_none());
+    fn fixture(fail_until_attempt: usize, delay: Duration) -> MockDevice {
+        MockDevice {
+            addr: Address([2, 0, 0, 0, 0, 1]), fail_until_attempt, delay,
+            attempts: AtomicUsize::new(0), connected: AtomicBool::new(false), external: false,
+        }
+    }
 
-        let always_fails = Arc::new(MockDevice {
-            addr,
-            fail_until_attempt: 10,
-            attempts: AtomicUsize::new(0),
-            connected: AtomicBool::new(false),
-            error_text: "InProgress".into(),
-        });
-        let dyn_always_fails: Arc<dyn RemoteDevice> = always_fails.clone();
-        let (link, err) = try_connect_primary_with_backoffs(
-            &backend,
-            &dyn_always_fails,
-            LeConnectMode::Random,
-            Duration::from_secs(1),
-            &backoffs,
-            &|| true,
-        )
-        .await;
-        assert!(link.is_none());
-        assert_eq!(always_fails.attempts.load(Ordering::Acquire), 3);
-        assert!(err.unwrap().contains("InProgress"));
+    async fn connect(connector: &mut Connector, device: &Arc<MockDevice>) -> Result<Arc<dyn RemoteDevice>> {
+        connector.connect(&(device.clone() as Arc<dyn RemoteDevice>), LeConnectMode::Random,
+            RANDOM_LE_CONNECT_TIMEOUT, RANDOM_LE_RETRY_BACKOFFS, &|| true).await
+    }
 
-        // 准入失效时必须在下一次尝试前立刻早退。
-        let allow = AtomicBool::new(false);
-        let aborted: Arc<dyn RemoteDevice> = Arc::new(MockDevice {
-            addr,
-            fail_until_attempt: 10,
-            attempts: AtomicUsize::new(0),
-            connected: AtomicBool::new(false),
-            error_text: "unused".into(),
-        });
-        let (link, err) = try_connect_primary_with_backoffs(
-            &backend,
-            &aborted,
-            LeConnectMode::Random,
-            Duration::from_secs(1),
-            &backoffs,
-            &|| allow.load(Ordering::Acquire),
-        )
-        .await;
-        assert!(link.is_none());
-        assert!(err.unwrap().contains("admission expired"));
+    #[tokio::test(start_paused = true)]
+    async fn connected_public_device_never_substitutes_an_unverified_bearer_for_le() {
+        let mut gate = connector();
+        let device = Arc::new(fixture(0, Duration::ZERO));
+        device.connected.store(true, Ordering::Release);
+        let result = gate.connect(&(device.clone() as Arc<dyn RemoteDevice>), LeConnectMode::Public,
+            RANDOM_LE_CONNECT_TIMEOUT, RANDOM_LE_RETRY_BACKOFFS, &|| true).await;
+        assert!(result.is_err());
+        assert_eq!(device.attempts.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_completed_failures_retry_and_revocation_stops_backoff() {
+        let mut gate = connector();
+        let device = Arc::new(fixture(2, Duration::ZERO));
+        assert_eq!(connect(&mut gate, &device).await.unwrap().address(), device.addr);
+        assert_eq!(device.attempts.load(Ordering::Acquire), 3);
+        let revoked = Arc::new(fixture(3, Duration::ZERO));
+        let start = tokio::time::Instant::now();
+        let error = gate.connect(&(revoked.clone() as Arc<dyn RemoteDevice>), LeConnectMode::Random,
+            RANDOM_LE_CONNECT_TIMEOUT, RANDOM_LE_RETRY_BACKOFFS,
+            &|| start.elapsed() < Duration::from_millis(100)).await.err().unwrap();
+        assert!(!error.is::<GattConnectPending>());
+        assert_eq!(revoked.attempts.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_keeps_native_attempt_until_final_error_then_allows_fresh_connect() {
+        let mut gate = connector();
+        let device = Arc::new(fixture(1, Duration::from_secs(21)));
+        let start = tokio::time::Instant::now();
+        for _ in 0..3 {
+            assert!(connect(&mut gate, &device).await.err().unwrap().is::<GattConnectPending>());
+        }
+        assert_eq!(start.elapsed(), RANDOM_LE_CONNECT_TIMEOUT);
+        assert_eq!(device.attempts.load(Ordering::Acquire), 1);
+        let other = Arc::new(MockDevice { addr: Address([2, 0, 0, 0, 0, 2]), ..fixture(0, Duration::ZERO) });
+        assert!(connect(&mut gate, &other).await.err().unwrap().is::<GattConnectPending>());
+        assert_eq!(other.attempts.load(Ordering::Acquire), 0);
+        sleep(Duration::from_secs(17)).await;
+        assert_eq!(connect(&mut gate, &other).await.unwrap().address(), other.addr);
+        assert_eq!(other.attempts.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_reply_releases_the_controller_only_after_observed_kernel_completion() {
+        let backend = Arc::new(MockBackend::default());
+        *backend.initiating.lock().unwrap() = Some(true);
+        let mut gate = Connector::new(backend.clone());
+        let stalled = Arc::new(fixture(0, Duration::from_secs(120)));
+        let next = Arc::new(fixture(0, Duration::ZERO));
+        assert!(connect(&mut gate, &stalled).await.err().unwrap().is::<GattConnectPending>());
+        assert!(connect(&mut gate, &next).await.err().unwrap().is::<GattConnectPending>());
+        *backend.initiating.lock().unwrap() = None;
+        sleep(Duration::from_secs(16)).await;
+        assert!(connect(&mut gate, &next).await.err().unwrap().is::<GattConnectPending>());
+        assert_eq!(next.attempts.load(Ordering::Acquire), 0);
+        *backend.initiating.lock().unwrap() = Some(false);
+        assert_eq!(connect(&mut gate, &next).await.unwrap().address(), next.addr);
+        assert_eq!(next.attempts.load(Ordering::Acquire), 1);
+        sleep(Duration::from_secs(120)).await;
+        assert!(!stalled.connected.load(Ordering::Acquire));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_without_a_previous_match_is_inconclusive_and_live_connect_outlasts_bus_timeout() {
+        let backend = Arc::new(MockBackend::default());
+        *backend.initiating.lock().unwrap() = Some(false);
+        let mut gate = Connector::new(backend.clone());
+        let stalled = Arc::new(fixture(0, Duration::from_secs(120)));
+        let next = Arc::new(MockDevice { addr: Address([2, 0, 0, 0, 0, 2]), ..fixture(0, Duration::ZERO) });
+        assert!(connect(&mut gate, &stalled).await.err().unwrap().is::<GattConnectPending>());
+        assert!(connect(&mut gate, &next).await.err().unwrap().is::<GattConnectPending>());
+        *backend.initiating.lock().unwrap() = Some(true);
+        sleep(Duration::from_secs(41)).await;
+        assert!(connect(&mut gate, &next).await.err().unwrap().is::<GattConnectPending>());
+        assert_eq!(next.attempts.load(Ordering::Acquire), 0);
+        *backend.initiating.lock().unwrap() = Some(false);
+        assert_eq!(connect(&mut gate, &next).await.unwrap().address(), next.addr);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unavailable_controller_and_lost_reply_cannot_block_new_peers_forever() {
+        let mut gate = connector();
+        let stalled = Arc::new(fixture(0, Duration::from_secs(120)));
+        let next = Arc::new(MockDevice { addr: Address([2, 0, 0, 0, 0, 2]), ..fixture(0, Duration::ZERO) });
+        assert!(connect(&mut gate, &stalled).await.err().unwrap().is::<GattConnectPending>());
+        sleep(Duration::from_secs(41)).await;
+        assert_eq!(connect(&mut gate, &next).await.unwrap().address(), next.addr);
+        assert_eq!(stalled.attempts.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interactive_takeover_uses_remaining_budget_and_late_success_without_reconnecting() {
+        let mut gate = connector();
+        let device = Arc::new(fixture(0, Duration::from_secs(7)));
+        let start = tokio::time::Instant::now();
+        assert!(tokio::time::timeout(Duration::from_secs(2), connect(&mut gate, &device)).await.is_err());
+        assert!(connect(&mut gate, &device).await.err().unwrap().is::<GattConnectPending>());
+        assert_eq!(start.elapsed(), RANDOM_LE_CONNECT_TIMEOUT);
+        sleep(Duration::from_secs(3)).await;
+        assert_eq!(connect(&mut gate, &device).await.unwrap().address(), device.addr);
+        assert_eq!(device.attempts.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interactive_takeover_receives_success_but_revoked_admission_cannot_take_a_link() {
+        let mut gate = connector();
+        let device = Arc::new(fixture(0, Duration::from_secs(3)));
+        assert!(tokio::time::timeout(Duration::from_secs(1), connect(&mut gate, &device)).await.is_err());
+        assert_eq!(connect(&mut gate, &device).await.unwrap().address(), device.addr);
+        assert_eq!(device.attempts.load(Ordering::Acquire), 1);
+        let revoked = Arc::new(fixture(0, Duration::from_secs(1)));
+        assert!(gate.connect(&(revoked.clone() as Arc<dyn RemoteDevice>), LeConnectMode::Random,
+            RANDOM_LE_CONNECT_TIMEOUT, RANDOM_LE_RETRY_BACKOFFS,
+            &|| !revoked.connected.load(Ordering::Acquire)).await.is_err());
+        assert_eq!(revoked.attempts.load(Ordering::Acquire), 1);
+    }
+
+    #[cfg(feature = "bluer-backend")]
+    #[tokio::test(start_paused = true)]
+    async fn in_progress_waits_for_connection_without_resubmitting() {
+        for completes in [true, false] {
+            let mut gate = connector();
+            let device = Arc::new(MockDevice { external: true, ..fixture(usize::from(!completes), Duration::ZERO) });
+            let result = connect(&mut gate, &device).await;
+            if completes {
+                assert_eq!(result.unwrap().address(), device.addr);
+            } else {
+                assert!(result.err().unwrap().is::<GattConnectPending>());
+            }
+            assert_eq!(device.attempts.load(Ordering::Acquire), 1);
+        }
     }
 }

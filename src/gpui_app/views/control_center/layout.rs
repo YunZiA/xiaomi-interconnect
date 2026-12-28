@@ -126,7 +126,7 @@ impl ControlCenterModal {
                             })),
                         )
                         .child(
-                            heading("运行日志", palette)
+                            heading(crate::i18n::tr("运行日志", "Runtime Logs"), palette)
                                 .debug_selector(|| "settings-title".into()),
                         ),
                 )
@@ -134,9 +134,9 @@ impl ControlCenterModal {
                     ui_button(
                         "diag-export",
                         if self.logs.exporting {
-                            "导出中…"
+                            crate::i18n::tr("导出中…", "Exporting…")
                         } else {
-                            "导出诊断包"
+                            crate::i18n::tr("导出诊断包", "Export Diagnostics")
                         },
                         ButtonVariant::Ghost,
                         ButtonSize::Sm,
@@ -215,7 +215,7 @@ impl ControlCenterModal {
     fn sidebar(&self, palette: ThemePalette, cx: &mut Context<Self>) -> Div {
         use ControlTab::*;
         div()
-            .w(px(148.0))
+            .w(px(156.0))
             .flex_shrink_0()
             .h_full()
             .rounded_l(px(RADIUS_DIALOG))
@@ -227,7 +227,7 @@ impl ControlCenterModal {
             .px_2p5()
             .flex()
             .flex_col()
-            .child(heading("设置", palette).pl_3())
+            .child(heading(crate::i18n::tr("设置", "Settings"), palette).pl_3())
             .child(
                 div()
                     .flex()

@@ -48,7 +48,7 @@ pub(crate) fn render_clipboard_row<T: 'static>(
     let meta_text = if single_device || item.source_short.trim().is_empty() {
         item.relative_time()
     } else {
-        format!("{} · {}", item.source_short, item.relative_time())
+        format!("{} · {}", item.localized_source_short(), item.relative_time())
     };
     let row_id = ("res-clip-row", id as usize);
     let preview = item.single_line_preview;
@@ -108,9 +108,13 @@ pub(crate) fn render_clipboard_row<T: 'static>(
             ),
     };
     let (star_icon, star_color, star_label) = if item.is_favorite {
-        ("icons/star_filled.svg", palette.favorite_star, "取消收藏")
+        (
+            "icons/star_filled.svg",
+            palette.favorite_star,
+            crate::i18n::tr("取消收藏", "Remove Favorite"),
+        )
     } else {
-        ("icons/star.svg", meta_color, "收藏")
+        ("icons/star.svg", meta_color, crate::i18n::tr("收藏", "Favorite"))
     };
     row.debug_selector(|| format!("clipboard-row-{id}"))
         .h(scope.row_height())
@@ -146,7 +150,7 @@ pub(crate) fn render_clipboard_row<T: 'static>(
                     )
                     .debug_selector(|| format!("clipboard-detail-{id}"))
                     .role(Role::Button)
-                    .aria_label("查看详情")
+                    .aria_label(crate::i18n::tr("查看详情", "View Details"))
                     .when(single_device, |button| button.size(px(24.0)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {

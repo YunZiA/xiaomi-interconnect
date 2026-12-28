@@ -36,6 +36,16 @@ unsafe impl Send for DelegateHolder {}
 unsafe impl Sync for DelegateHolder {}
 
 static NOTIFICATION_CENTER_INIT: OnceLock<Option<DelegateHolder>> = OnceLock::new();
+/// 记录上次注册 macOS 通知动作分类时的语言编码（0=未注册，1=中文，2=英文），切语言时自动重注册。
+static REGISTERED_CATEGORY_LOCALE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+fn current_category_locale_code() -> u8 {
+    match crate::i18n::current_locale() {
+        crate::i18n::Locale::ZhCn => 1,
+        crate::i18n::Locale::EnUs => 2,
+    }
+}
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -130,9 +140,10 @@ pub(super) fn is_available() -> bool {
 }
 
 fn register_notification_categories(center: &UNUserNotificationCenter) {
+    let locale_code = current_category_locale_code();
     let open_file_action = UNNotificationAction::actionWithIdentifier_title_options(
         &NSString::from_str(ACTION_OPEN_FILE),
-        &NSString::from_str("查看文件"),
+        &NSString::from_str(crate::i18n::host::notify_action_show_file()),
         UNNotificationActionOptions::Foreground,
     );
     let recv_actions = NSArray::from_slice(&[&*open_file_action]);
@@ -147,7 +158,7 @@ fn register_notification_categories(center: &UNUserNotificationCenter) {
 
     let open_window_action = UNNotificationAction::actionWithIdentifier_title_options(
         &NSString::from_str(ACTION_OPEN_WINDOW),
-        &NSString::from_str("打开互传窗口"),
+        &NSString::from_str(crate::i18n::host::notify_action_open_mishare()),
         UNNotificationActionOptions::Foreground,
     );
     let send_actions = NSArray::from_slice(&[&*open_window_action]);
@@ -161,6 +172,7 @@ fn register_notification_categories(center: &UNUserNotificationCenter) {
 
     let categories = NSSet::from_slice(&[&*recv_category, &*send_category]);
     center.setNotificationCategories(&categories);
+    REGISTERED_CATEGORY_LOCALE.store(locale_code, std::sync::atomic::Ordering::Release);
 }
 
 /// 动作响应路由分类（纯逻辑，便于无 AppKit 环境单元测试）。
@@ -279,6 +291,11 @@ fn deliver_native(
 
     autoreleasepool(|_| {
         let center = UNUserNotificationCenter::currentNotificationCenter();
+        if REGISTERED_CATEGORY_LOCALE.load(std::sync::atomic::Ordering::Acquire)
+            != current_category_locale_code()
+        {
+            register_notification_categories(&center);
+        }
         let content = UNMutableNotificationContent::new();
         content.setTitle(&NSString::from_str(title));
         content.setBody(&NSString::from_str(body));

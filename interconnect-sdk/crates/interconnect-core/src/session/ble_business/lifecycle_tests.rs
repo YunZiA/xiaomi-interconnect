@@ -31,6 +31,7 @@ impl GattLink for FixtureLink {
 pub(super) struct FixtureConnector {
     scope: BleEndpointScope,
     opens: AtomicUsize,
+    pending: bool,
 }
 impl GattConnector for FixtureConnector {
     fn endpoint_for_address(&self, address: BleAddress) -> Option<BleEndpoint> {
@@ -47,9 +48,28 @@ impl GattConnector for FixtureConnector {
         Box::pin(async move {
             anyhow::ensure!(admission() && self.owns_endpoint(&endpoint), "模拟准入失效");
             self.opens.fetch_add(1, Ordering::AcqRel);
+            if self.pending {
+                return Err(anyhow::Error::new(GattConnectPending).context("等待系统建连"));
+            }
             Ok(GattConnection { endpoint, profile_index: 0, link: Box::new(FixtureLink) })
         })
     }
+}
+
+#[tokio::test]
+async fn pending_native_connect_releases_priority_without_restarting_or_submitting_business() {
+    let connector = Arc::new(FixtureConnector { pending: true, ..Default::default() });
+    let manager = BleSessionManager::new(connector.clone());
+    let endpoint = connector.endpoint_for_address(BleAddress([2, 0, 0, 0, 0, 2])).unwrap();
+    let policy = BleInteractiveRetryPolicy {
+        operation: "fixture", delay: Duration::ZERO, retry_timeout: true,
+    };
+    let result: anyhow::Result<()> = run_interactive_gatt_retry(
+        &manager, endpoint, &|| true, policy, |_| async { panic!("物理建连未完成就提交业务") },
+    ).await;
+    assert!(result.unwrap_err().is::<GattConnectPending>());
+    assert_eq!(connector.opens.load(Ordering::Acquire), 1);
+    assert!(!manager.is_interactive_pending());
 }
 
 #[tokio::test]

@@ -84,6 +84,12 @@ impl InterconnectWorkspace {
 
 impl Render for InterconnectWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        static LAST_TITLE_LOCALE: std::sync::atomic::AtomicU8 =
+            std::sync::atomic::AtomicU8::new(u8::MAX);
+        let locale_tag = crate::i18n::current_locale() as u8;
+        if LAST_TITLE_LOCALE.swap(locale_tag, std::sync::atomic::Ordering::Relaxed) != locale_tag {
+            window.set_window_title(crate::gpui_app::workspace_window_title());
+        }
         let palette = ThemePalette::resolve(
             crate::gpui_app::theme::current_theme_mode(),
             window.appearance(),

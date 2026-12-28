@@ -1,6 +1,6 @@
 use super::{
     client::{ClientBackend, TransferApi},
-    AppClient, AppError, AppResult, MiShareTransferView, TransferState, Update,
+    AppClient, AppError, AppResult, MiShareSendMode, MiShareTransferView, TransferState, Update,
 };
 use crate::ipc::protocol::{RpcRequest, RpcResponse};
 use std::path::PathBuf;
@@ -15,22 +15,26 @@ impl TransferApi<'_> {
         &self,
         target: Option<String>,
         paths: Vec<PathBuf>,
+        mode: MiShareSendMode,
     ) -> AppResult<AcceptedTransfers> {
         if paths.iter().any(|path| path.to_str().is_none()) {
             return Err(AppError::InvalidInput);
         }
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::TransferSendFiles { target, paths })
-                .await?
-            {
+            let request = match mode {
+                MiShareSendMode::Auto => RpcRequest::TransferSendFiles { target, paths },
+                MiShareSendMode::P2pOnly { device_mode, account_generation } => RpcRequest::TransferSendDirect {
+                    target: target.ok_or(AppError::InvalidInput)?, paths, device_mode, account_generation,
+                },
+            };
+            return match ipc.request_async(request).await? {
                 RpcResponse::AcceptedTransfers { ids } => Ok(AcceptedTransfers { ids }),
                 _ => Err(AppClient::unexpected_ipc_response()),
             };
         }
         self.0
             .run(move |rt| {
-                let batch = rt.send_mishare_files(&paths, target.as_deref().unwrap_or(""))?;
+                let batch = rt.send_mishare_files(&paths, target.as_deref().unwrap_or(""), mode)?;
                 Ok(AcceptedTransfers {
                     ids: batch.transfer_ids,
                 })

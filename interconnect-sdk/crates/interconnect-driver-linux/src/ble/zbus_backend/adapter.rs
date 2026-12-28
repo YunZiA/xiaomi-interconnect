@@ -126,8 +126,10 @@ impl Adapter {
             .bus
             .proxy(&self.path, ADAPTER)
             .await?
-            .call("ConnectDevice", &(options,))
-            .await?;
+            // 和 Device1.Connect 一样，由建连管理器控制等待时限。
+            .call_with_flags("ConnectDevice", Default::default(), &(options,))
+            .await?
+            .context("BlueZ ConnectDevice 未返回回复")?;
         let actual = device_address(&self.path, path.as_str())?;
         Ok(Device::new(self.bus.clone(), path.to_string(), actual))
     }
@@ -202,5 +204,66 @@ impl Adapter {
             lease.stop().await;
         });
         Ok(ReceiverStream::new(rx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, zbus::DBusError)]
+    #[zbus(prefix = "org.bluez.Error")]
+    enum ConnectReply {
+        InProgress,
+        Failed(String),
+        #[zbus(error)]
+        ZBus(zbus::Error),
+    }
+
+    struct BusyDevice;
+    struct BusyAdapter;
+
+    #[zbus::interface(name = "org.bluez.Device1")]
+    impl BusyDevice {
+        async fn connect(&self) -> std::result::Result<(), ConnectReply> {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            Err(ConnectReply::InProgress)
+        }
+    }
+
+    #[zbus::interface(name = "org.bluez.Adapter1")]
+    impl BusyAdapter {
+        async fn connect_device(&self, _options: Properties) -> std::result::Result<OwnedObjectPath, ConnectReply> {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            Err(ConnectReply::Failed("le-connection-abort-by-remote".into()))
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "须使用 dbus-run-session 启动隔离测试总线"]
+    async fn dbus_connect_preserves_late_bluez_replies_beyond_property_timeout() {
+        use crate::ble::backend::ConnectError;
+        use std::time::Duration;
+        let address = Address([2, 0, 0, 0, 0, 1]);
+        let adapter_path = "/org/bluez/hci99";
+        let path = path_for_device(adapter_path, address);
+        let server = zbus::connection::Builder::session().unwrap()
+            .serve_at(path.clone(), BusyDevice).unwrap()
+            .serve_at(adapter_path, BusyAdapter).unwrap().build().await.unwrap();
+        let connection = zbus::connection::Builder::session().unwrap()
+            .method_timeout(Duration::from_millis(20)).build().await.unwrap();
+        let bus = Bus(Arc::new(BusInner {
+            connection, owner: server.unique_name().unwrap().clone().into(),
+            runtime: tokio::runtime::Handle::current(), notification_leases: std::sync::Mutex::default(),
+        }));
+        let device = Device::new(bus.clone(), path, address);
+        let err = tokio::time::timeout(Duration::from_secs(2), device.connect()).await.unwrap().unwrap_err();
+        assert_eq!(ConnectError::classify(&err), ConnectError::InProgress);
+        let adapter = Adapter {
+            bus, path: adapter_path.into(), name: "hci99".into(), discovery: Arc::default(),
+        };
+        let err = tokio::time::timeout(Duration::from_secs(2), adapter.connect_device(address, AddressType::LePublic))
+            .await.unwrap().err().unwrap();
+        assert_eq!(ConnectError::classify(&err), ConnectError::RemoteAbort);
     }
 }

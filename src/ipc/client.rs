@@ -50,6 +50,7 @@ struct CachedMeta {
     current_uid: Option<String>,
     history_ttl_seconds: i32,
     mishare_save_dir: PathBuf,
+    language: crate::i18n::LanguagePreference,
 }
 
 /// 驱动任务与客户端句柄共享的状态；不持有 `writer_tx`，确保最后一个 `Arc<IpcClient>` 释放时能自动断开。
@@ -121,6 +122,7 @@ impl IpcClientInner {
                 current_uid,
                 history_ttl_seconds,
                 mishare_save_dir,
+                language,
             } => {
                 let mut meta = self
                     .meta
@@ -129,6 +131,9 @@ impl IpcClientInner {
                 Self::apply_authoritative_account_meta(&mut meta, account_generation, current_uid);
                 meta.history_ttl_seconds = history_ttl_seconds;
                 meta.mishare_save_dir = mishare_save_dir;
+                meta.language = language;
+                #[cfg(not(test))]
+                crate::i18n::set_language_preference(language);
             }
             ServerEvent::ActivateWindow => {
                 self.activate_notify.notify_one();
@@ -167,6 +172,9 @@ impl IpcClientInner {
                 if !state.mishare_save_dir.is_empty() {
                     meta.mishare_save_dir = PathBuf::from(&state.mishare_save_dir);
                 }
+                meta.language = state.language;
+                #[cfg(not(test))]
+                crate::i18n::set_language_preference(state.language);
             }
             (_, RpcResponse::Update(Update::Account(state))) => {
                 let mut meta = self
@@ -185,6 +193,9 @@ impl IpcClientInner {
                 if !state.mishare_save_dir.is_empty() {
                     meta.mishare_save_dir = PathBuf::from(&state.mishare_save_dir);
                 }
+                meta.language = state.language;
+                #[cfg(not(test))]
+                crate::i18n::set_language_preference(state.language);
             }
             (
                 _,
@@ -226,6 +237,15 @@ impl IpcClientInner {
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 meta.mishare_save_dir = path.clone();
+            }
+            (RequestCacheHint::SettingsSetLanguage(language), RpcResponse::Unit) => {
+                let mut meta = self
+                    .meta
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                meta.language = *language;
+                #[cfg(not(test))]
+                crate::i18n::set_language_preference(*language);
             }
             _ => {}
         }
@@ -399,6 +419,14 @@ impl IpcClient {
             .clone()
     }
 
+    pub(crate) fn language(&self) -> crate::i18n::LanguagePreference {
+        self.inner
+            .meta
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .language
+    }
+
     pub(crate) fn data_dir(&self) -> &Path {
         &self.inner.data_dir
     }
@@ -480,6 +508,7 @@ impl IpcClient {
 enum RequestCacheHint {
     SettingsSetHistoryTtl(i32),
     SettingsSetMishareSaveDir(PathBuf),
+    SettingsSetLanguage(crate::i18n::LanguagePreference),
     None,
 }
 
@@ -490,6 +519,7 @@ impl RequestCacheHint {
             RpcRequest::SettingsSetMishareSaveDir { path } => {
                 Self::SettingsSetMishareSaveDir(path.clone())
             }
+            RpcRequest::SettingsSetLanguage { language } => Self::SettingsSetLanguage(*language),
             _ => Self::None,
         }
     }
@@ -516,6 +546,7 @@ async fn connect_on_shared_rt(data_dir: PathBuf, role: ClientRole) -> io::Result
         current_uid,
         history_ttl_seconds,
         mishare_save_dir,
+        language,
         server_pid,
     ) = match ack {
         Some(WireMessage::HelloAck {
@@ -525,6 +556,7 @@ async fn connect_on_shared_rt(data_dir: PathBuf, role: ClientRole) -> io::Result
             current_uid,
             history_ttl_seconds,
             mishare_save_dir,
+            language,
             server_pid,
         }) => (
             build_id,
@@ -533,6 +565,7 @@ async fn connect_on_shared_rt(data_dir: PathBuf, role: ClientRole) -> io::Result
             current_uid,
             history_ttl_seconds,
             mishare_save_dir,
+            language,
             server_pid,
         ),
         Some(_) => {
@@ -554,6 +587,9 @@ async fn connect_on_shared_rt(data_dir: PathBuf, role: ClientRole) -> io::Result
     let (shutdown_tx, _shutdown_rx) = watch::channel(false);
     let changes = Arc::new(Changes::default());
 
+    #[cfg(not(test))]
+    crate::i18n::set_language_preference(language);
+
     let inner = Arc::new(IpcClientInner {
         changes: Arc::clone(&changes),
         pending: Mutex::new(HashMap::new()),
@@ -563,6 +599,7 @@ async fn connect_on_shared_rt(data_dir: PathBuf, role: ClientRole) -> io::Result
             current_uid,
             history_ttl_seconds,
             mishare_save_dir,
+            language,
         }),
         data_dir: ack_data_dir,
         server_build_id,
@@ -632,6 +669,7 @@ mod tests {
             current_uid: Some("fixture-new".into()),
             history_ttl_seconds: 3600,
             mishare_save_dir: PathBuf::new(),
+            language: crate::i18n::LanguagePreference::System,
         };
 
         // 迟到的旧代次 StateSync 不得回滚较新的 account_generation 与 current_uid。

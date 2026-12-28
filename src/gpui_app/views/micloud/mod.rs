@@ -20,8 +20,32 @@ use gpui::{
 use crate::gpui_app::components::{ui_button, ButtonSize, ButtonVariant};
 use crate::gpui_app::store::ViewServices;
 use crate::gpui_app::theme::ThemePalette;
+use crate::i18n::{current_locale, tr, Locale};
 
 pub(super) use crate::application_api::format_bytes;
+
+/// 将持久化的系统相册名称映射为当前语言的显示名称。
+pub(super) fn display_album_name(raw: &str) -> &str {
+    match raw {
+        "相机" => tr("相机", "Camera"),
+        "截屏" => tr("截屏", "Screenshots"),
+        "所有视频" => tr("所有视频", "Videos"),
+        "最近删除" => tr("最近删除", "Recently Deleted"),
+        "默认相册" => tr("默认相册", "Default Album"),
+        other => other,
+    }
+}
+
+/// 将持久化的系统笔记文件夹名称映射为当前语言的显示名称。
+pub(super) fn display_note_folder_name(raw: &str) -> &str {
+    match raw {
+        "全部笔记" => tr("全部笔记", "All Notes"),
+        "未分类" => tr("未分类", "Uncategorized"),
+        "默认文件夹" => tr("默认文件夹", "Default Folder"),
+        "最近删除" => tr("最近删除", "Recently Deleted"),
+        other => other,
+    }
+}
 
 pub(super) fn icon_svg(path: &'static str, size_px: f32, color: impl Into<gpui::Hsla>) -> Svg {
     svg()
@@ -48,41 +72,56 @@ pub(super) fn format_official_note_list_date(ts_ms: i64) -> String {
     if dt.year() == now.year() && dt.ordinal() == now.ordinal() {
         hhmm
     } else if dt.year() == now.year() && dt.ordinal() + 1 == now.ordinal() {
-        format!("昨天 {hhmm}")
+        match current_locale() {
+            Locale::ZhCn => format!("昨天 {hhmm}"),
+            Locale::EnUs => format!("Yesterday {hhmm}"),
+        }
     } else if dt.year() == now.year() {
-        format!("{}月{}日", dt.month(), dt.day())
+        match current_locale() {
+            Locale::ZhCn => format!("{}月{}日", dt.month(), dt.day()),
+            Locale::EnUs => dt.format("%b %-d").to_string(),
+        }
     } else {
-        format!("{}年{}月{}日", dt.year(), dt.month(), dt.day())
+        match current_locale() {
+            Locale::ZhCn => format!("{}年{}月{}日", dt.year(), dt.month(), dt.day()),
+            Locale::EnUs => dt.format("%b %-d, %Y").to_string(),
+        }
     }
 }
 
 pub(super) fn format_timestamp_ms(ts_ms: i64) -> String {
     if ts_ms <= 0 {
-        return "刚刚".to_string();
+        return tr("刚刚", "Just now").to_string();
     }
     if let Some(dt) = Local.timestamp_millis_opt(ts_ms).single() {
         dt.format("%Y-%m-%d %H:%M").to_string()
     } else {
-        "刚刚".to_string()
+        tr("刚刚", "Just now").to_string()
     }
 }
 
 pub(super) fn format_official_date_group(ts_ms: i64) -> String {
     if ts_ms <= 0 {
-        return "最近上传".to_string();
+        return tr("最近上传", "Recently Uploaded").to_string();
     }
     let Some(dt) = Local.timestamp_millis_opt(ts_ms).single() else {
-        return "最近上传".to_string();
+        return tr("最近上传", "Recently Uploaded").to_string();
     };
     let now = Local::now();
     if dt.year() == now.year() && dt.ordinal() == now.ordinal() {
-        "今天".to_string()
+        tr("今天", "Today").to_string()
     } else if dt.year() == now.year() && dt.ordinal() + 1 == now.ordinal() {
-        "昨天".to_string()
+        tr("昨天", "Yesterday").to_string()
     } else if dt.year() == now.year() {
-        format!("{}月{}日", dt.month(), dt.day())
+        match current_locale() {
+            Locale::ZhCn => format!("{}月{}日", dt.month(), dt.day()),
+            Locale::EnUs => dt.format("%b %-d").to_string(),
+        }
     } else {
-        format!("{}年{}月{}日", dt.year(), dt.month(), dt.day())
+        match current_locale() {
+            Locale::ZhCn => format!("{}年{}月{}日", dt.year(), dt.month(), dt.day()),
+            Locale::EnUs => dt.format("%b %-d, %Y").to_string(),
+        }
     }
 }
 
@@ -130,17 +169,18 @@ pub(super) fn render_cloud_error_banner<T: 'static>(
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_1p5()
                     .child(
                         ui_button(
                             (id_prefix, 4usize),
                             if busy {
-                                "处理中…"
+                                tr("处理中…", "Working…")
                             } else if sent {
-                                "重新发送"
+                                tr("重新发送", "Resend")
                             } else {
-                                "发送验证码"
+                                tr("发送验证码", "Send code")
                             },
                             ButtonVariant::Subtle,
                             ButtonSize::Sm,
@@ -152,7 +192,7 @@ pub(super) fn render_cloud_error_banner<T: 'static>(
                     .children(sent.then(|| {
                         ui_button(
                             (id_prefix, 5usize),
-                            "验证并同步",
+                            tr("验证并同步", "Verify"),
                             ButtonVariant::Primary,
                             ButtonSize::Sm,
                             palette,
@@ -194,9 +234,9 @@ pub(super) fn render_cloud_error_banner<T: 'static>(
                         ui_button(
                             (id_prefix, 1usize),
                             if services.cloud_syncing(cx) {
-                                "同步中…"
+                                tr("同步中…", "Syncing…")
                             } else {
-                                "重试"
+                                tr("重试", "Retry")
                             },
                             ButtonVariant::Subtle,
                             ButtonSize::Sm,
@@ -211,7 +251,7 @@ pub(super) fn render_cloud_error_banner<T: 'static>(
                     .child(
                         ui_button(
                             (id_prefix, 2usize),
-                            "关闭",
+                            tr("关闭", "Dismiss"),
                             ButtonVariant::Ghost,
                             ButtonSize::Sm,
                             palette,

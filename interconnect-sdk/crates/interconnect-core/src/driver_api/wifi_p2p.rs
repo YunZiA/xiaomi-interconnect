@@ -1,9 +1,15 @@
 //! 无线网络关联驱动契约。驱动不处理协议协商、认证或者逻辑通道。
 
 use super::StopToken;
+use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+mod capabilities;
+mod connection;
 mod diagnostics;
+pub use capabilities::*;
+pub use connection::*;
 pub use diagnostics::*;
 
 static P2P_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -57,6 +63,8 @@ pub struct P2pHostConfig {
     pub preferred_ssid: String,
     pub preferred_passphrase: String,
     pub preferred_frequency_mhz: u32,
+    /// 可选覆盖虚拟接口等待有效 IPv4 的超时预算；为 `None` 时由平台驱动使用默认值。
+    pub readiness_timeout: Option<Duration>,
 }
 
 /// 成功建立本地 Autonomous GO 组后返回的虚拟接口地址、凭据与生命周期守卫。
@@ -65,6 +73,7 @@ pub struct P2pHostedGroup {
     pub passphrase: String,
     pub local_addr: Ipv4Addr,
     pub interface: NetworkInterfaceId,
+    /// 仅存系统实际观测到的工作频率或信道；未观测到时必须填 `0`，严禁伪填期望频率。
     pub channel_or_freq: u32,
     pub mac_addr: String,
     pub guard: Box<dyn P2pJoinGuard>,
@@ -81,7 +90,7 @@ pub enum WifiConnectionState {
 }
 
 /// 由驱动定义、在相应物理接口有效期间稳定的标识。
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct NetworkInterfaceId(pub String);
 
 /// 本机无线接口状态、MAC 与工作频段快照。
@@ -92,6 +101,15 @@ pub struct WifiInterfaceInfo {
     pub mac_addr: String,
     /// 当前频率（MHz），零表示未知；驱动可按已有兼容策略提供回退值。
     pub frequency_mhz: u32,
+    pub interface: Option<NetworkInterfaceId>,
+}
+
+/// 绕过短期缓存实时采样的本机无线网卡关联快照，用于入组各阶段区分「网卡空闲」「已关联本次目标 GO」与「用户刚连上其他 Wi-Fi」。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveWifiAssociation {
+    pub state: WifiConnectionState,
+    /// 当前已关联网络的 SSID（平台或权限不可读时为 `None`）。
+    pub connected_ssid: Option<String>,
     pub interface: Option<NetworkInterfaceId>,
 }
 
@@ -114,6 +132,17 @@ pub trait WifiP2pDriver: Send + Sync + 'static {
     fn capabilities(&self) -> P2pCapabilities;
     /// 查询本机无线接口当前状态与工作频率；不可用时返回 `None`。
     fn local_wifi_info(&self) -> Option<WifiInterfaceInfo>;
+
+    /// 绕过驱动内部短期状态缓存（如 Windows 的 5 秒 `wifi_state` 缓存）实时读取无线网卡关联状态与当前 SSID。
+    /// 默认从 `local_wifi_info()` 派生；具备缓存或可读取实时关联 SSID 的平台驱动必须覆盖本方法。
+    fn live_wifi_association(&self) -> Option<LiveWifiAssociation> {
+        self.local_wifi_info().map(|info| LiveWifiAssociation {
+            state: info.state,
+            connected_ssid: None,
+            interface: info.interface,
+        })
+    }
+
     /// 按给定参数加入对端 GO 组；在 `stop` 触发时须尽快中止并返回错误。
     fn join_group(&self, config: &P2pJoinConfig, stop: StopToken)
         -> anyhow::Result<P2pAssociation>;
@@ -127,13 +156,99 @@ pub trait WifiP2pDriver: Send + Sync + 'static {
         self.join_group(config, stop)
     }
 
-    /// 判断当前驱动执行 P2P 升级是否会打断本机主 Wi-Fi 连接。
-    /// 支持独立虚拟网卡 Autonomous GO 时不切主网（返回 `false`）；否则仅当无线网卡已证实断开时返回 `false`。
-    fn switches_primary_wifi(&self) -> bool {
-        !self.capabilities().host_autonomous_go
-            && self
+    /// 带关联提交临界点复核的客户端入组入口：
+    /// - 扫描探测阶段调用 `active()` 复核最新状态；
+    /// - 驱动完成扫描、即将向操作系统写入/激活 `config.ssid` 关联前调用 `will_associate()`，
+    ///   执行最后一次关联前实时网卡校验（拦截扫描期用户刚连接其他 Wi-Fi 的竞态），
+    ///   通过后将入组状态切换至「目标网络关联中」。
+    /// 默认转发至 `join_group_while`（保持全程处于关联前校验模式，直到 `join_group_while` 返回）。
+    fn join_group_staged(
+        &self,
+        config: &P2pJoinConfig,
+        stop: StopToken,
+        active: &dyn Fn() -> bool,
+        _will_associate: &dyn Fn() -> bool,
+    ) -> anyhow::Result<P2pAssociation> {
+        self.join_group_while(config, stop, active)
+    }
+
+    /// 返回无线网卡的五态并发能力画像；默认由旧 `capabilities()` 保守派生。
+    fn concurrency_capabilities(&self) -> WifiConcurrencyCapabilities {
+        let caps = self.capabilities();
+        WifiConcurrencyCapabilities {
+            sta_go: if caps.host_autonomous_go {
+                CapabilityState::Advertised
+            } else {
+                CapabilityState::Unsupported
+            },
+            sta_gc: CapabilityState::Unsupported,
+            dual_sta: CapabilityState::Unknown,
+            same_channel: if caps.host_autonomous_go {
+                CapabilityState::Advertised
+            } else {
+                CapabilityState::Unsupported
+            },
+            multi_channel: CapabilityState::Unknown,
+            ..Default::default()
+        }
+    }
+
+    /// 按具体物理动作判断是否会打断当前主 Wi-Fi 连接。
+    /// - `HostAutonomousGo` / `JoinConcurrentGc`：仅在对应并发能力处于可用状态时返回 `false`；
+    /// - `JoinLegacySwitchSta`：除非主无线网卡已明确处于 `Disconnected`，否则恒返回 `true`。
+    fn switches_primary_wifi_for(&self, action: P2pAction) -> bool {
+        match action {
+            P2pAction::HostAutonomousGo => {
+                !self.concurrency_capabilities().sta_go.is_usable_for_concurrent()
+            }
+            P2pAction::JoinConcurrentGc => {
+                !self.concurrency_capabilities().sta_gc.is_usable_for_concurrent()
+            }
+            P2pAction::JoinLegacySwitchSta => self
                 .local_wifi_info()
-                .is_none_or(|info| info.state != WifiConnectionState::Disconnected)
+                .is_none_or(|info| info.state != WifiConnectionState::Disconnected),
+        }
+    }
+
+    /// 兼容旧调用的驱动级切网判定；优先按动作级语义转发。
+    fn switches_primary_wifi(&self) -> bool {
+        if self.capabilities().host_autonomous_go
+            && !self.switches_primary_wifi_for(P2pAction::HostAutonomousGo)
+        {
+            return false;
+        }
+        self.switches_primary_wifi_for(P2pAction::JoinLegacySwitchSta)
+    }
+
+    /// 采集当前主网络状态快照，供 `NetworkProtectionGuard` 建组前后比对；不支持时返回 `None`。
+    fn snapshot_primary_network(&self) -> Option<PrimaryNetworkSnapshot> {
+        None
+    }
+
+    /// 抑制或恢复本进程主动发起的后台无线扫描（投屏播放期设为 `true` 以消除离信道卡顿）。
+    fn set_background_scan_suppressed(&self, _suppressed: bool) {}
+
+    /// 查询当前是否处于后台无线扫描抑制状态。
+    fn is_background_scan_suppressed(&self) -> bool {
+        false
+    }
+
+    /// 主动失效驱动内部的能力探测与接口缓存（网络变更、休眠唤醒或自检前调用）。
+    fn invalidate_probe_cache(&self) {}
+
+    /// 需要系统交互授权的独立客户端仅可由用户发起的出站任务使用，后台协商不得触发弹窗。
+    fn concurrent_join_requires_prompt(&self) -> bool {
+        false
+    }
+
+    /// 通过独立虚拟 P2P 客户端接口以不切主网方式加入对端 GO 组；默认不支持。
+    fn join_concurrent_group(
+        &self,
+        _config: &P2pJoinConfig,
+        _stop: StopToken,
+        _active: &dyn Fn() -> bool,
+    ) -> anyhow::Result<P2pAssociation> {
+        anyhow::bail!("当前平台 Wi-Fi Direct 驱动不支持独立并发 P2P GC 入组")
     }
 
     /// 在本机独立虚拟网卡上建立 Autonomous GO 组；默认不支持，由具备虚拟网卡能力的平台驱动覆盖实现。
@@ -182,5 +297,72 @@ mod tests {
         assert!(driver
             .host_group(&P2pHostConfig::default(), StopToken::default())
             .is_err());
+        assert!(driver.switches_primary_wifi_for(P2pAction::HostAutonomousGo));
+        assert!(driver.switches_primary_wifi_for(P2pAction::JoinConcurrentGc));
+        assert!(driver.switches_primary_wifi_for(P2pAction::JoinLegacySwitchSta));
+    }
+
+    #[test]
+    fn action_level_switch_detection_distinguishes_concurrent_and_legacy_actions() {
+        struct ConcurrentDriver {
+            wifi_state: WifiConnectionState,
+            sta_go: CapabilityState,
+            sta_gc: CapabilityState,
+        }
+
+        impl WifiP2pDriver for ConcurrentDriver {
+            fn capabilities(&self) -> P2pCapabilities {
+                P2pCapabilities {
+                    join_legacy_ap: true,
+                    discover_group: true,
+                    host_autonomous_go: true,
+                }
+            }
+            fn concurrency_capabilities(&self) -> WifiConcurrencyCapabilities {
+                WifiConcurrencyCapabilities {
+                    sta_go: self.sta_go,
+                    sta_gc: self.sta_gc,
+                    ..Default::default()
+                }
+            }
+            fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+                Some(WifiInterfaceInfo {
+                    state: self.wifi_state,
+                    ..Default::default()
+                })
+            }
+            fn join_group(
+                &self,
+                _: &P2pJoinConfig,
+                _: StopToken,
+            ) -> anyhow::Result<P2pAssociation> {
+                anyhow::bail!("unused")
+            }
+        }
+
+        let connected_go = ConcurrentDriver {
+            wifi_state: WifiConnectionState::Connected,
+            sta_go: CapabilityState::Advertised,
+            sta_gc: CapabilityState::Unsupported,
+        };
+        assert!(!connected_go.switches_primary_wifi_for(P2pAction::HostAutonomousGo));
+        assert!(connected_go.switches_primary_wifi_for(P2pAction::JoinConcurrentGc));
+        // 即便支持虚拟 GO，回退到 Legacy STA 入组仍会切主网。
+        assert!(connected_go.switches_primary_wifi_for(P2pAction::JoinLegacySwitchSta));
+
+        let unstable_go = ConcurrentDriver {
+            wifi_state: WifiConnectionState::Connected,
+            sta_go: CapabilityState::Unstable,
+            sta_gc: CapabilityState::Verified,
+        };
+        assert!(unstable_go.switches_primary_wifi_for(P2pAction::HostAutonomousGo));
+        assert!(!unstable_go.switches_primary_wifi_for(P2pAction::JoinConcurrentGc));
+
+        let idle_wifi = ConcurrentDriver {
+            wifi_state: WifiConnectionState::Disconnected,
+            sta_go: CapabilityState::Unsupported,
+            sta_gc: CapabilityState::Unsupported,
+        };
+        assert!(!idle_wifi.switches_primary_wifi_for(P2pAction::JoinLegacySwitchSta));
     }
 }

@@ -11,11 +11,27 @@ use tracing::{
     Event,
 };
 
+mod kcp;
+
 static SITES: &[(&str, u32, &str)] = include!(concat!(env!("OUT_DIR"), "/log_sites.rs"));
 const OTHER: &str = "外部组件事件";
 const PANIC: &str = "Rust panic";
 const LOSS: &str = "日志写入丢失";
 const STACK_LIMIT: usize = 32;
+
+tokio::task_local! {
+    static TRANSFER_LINK: u64;
+}
+
+fn business_link(value: &str) -> u64 {
+    static RANDOM: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    RANDOM.hash_one(value)
+}
+
+/// 在拥有本次互传流的同步工作线程上关联业务记录。只传递进程内散列，不向 SDK 提供业务标识。
+pub(crate) fn with_transfer_link<T>(id: &str, work: impl FnOnce() -> T) -> T {
+    TRANSFER_LINK.sync_scope(business_link(id), work)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Role {
@@ -37,10 +53,10 @@ impl Role {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::App => "后台",
-            Self::Ui => "界面",
-            Self::Confirm => "确认",
-            Self::Mirror => "投屏",
+            Self::App => crate::i18n::tr("后台", "Daemon"),
+            Self::Ui => crate::i18n::tr("界面", "UI"),
+            Self::Confirm => crate::i18n::tr("确认", "Confirm"),
+            Self::Mirror => crate::i18n::tr("投屏", "Mirror"),
         }
     }
 }
@@ -68,7 +84,7 @@ impl Level {
     ];
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Auto => "自动",
+            Self::Auto => crate::i18n::tr("自动", "Auto"),
             Self::Error => "ERROR",
             Self::Warn => "WARN",
             Self::Info => "INFO",
@@ -95,6 +111,9 @@ pub(crate) struct Metrics {
     /// 进程内随机化的业务关联号，不能跨重启跟踪设备。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) link: Option<u64>,
+    /// 仅 KCP 性能事件占用这组计数器的存储，旧记录缺省时不补零。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) kcp: Option<Box<kcp::KcpMetrics>>,
 }
 
 impl Visit for Metrics {
@@ -113,7 +132,12 @@ impl Visit for Metrics {
             "count" | "attempt" | "attempts" | "retries" => self.count = Some(value),
             "bytes" | "size_bytes" => self.bytes = Some(value),
             "elapsed_ms" | "duration_ms" => self.elapsed_ms = Some(value),
-            _ => self.record_debug(field, &value),
+            _ => self.record_kcp_counter(field, value),
+        }
+    }
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        if value.is_finite() && value >= 0.0 {
+            self.record_kcp_sample(field, value);
         }
     }
     fn record_i64(&mut self, field: &Field, value: i64) {
@@ -172,8 +196,7 @@ impl Visit for Metrics {
             field.name(),
             "tid" | "task_id" | "transfer_id" | "session_id" | "prompt_id"
         ) {
-            static RANDOM: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-            self.link = Some(RANDOM.hash_one(format!("{value:?}").trim_matches('"')));
+            self.link = Some(business_link(format!("{value:?}").trim_matches('"')));
         }
     }
 }
@@ -264,6 +287,9 @@ impl Record {
             row.line = line;
             row.message = message.into();
             event.record(&mut row.metrics);
+            if row.metrics.kcp.as_ref().is_some_and(|kcp| kcp.kcp_file_id.is_some()) {
+                row.metrics.link = TRANSFER_LINK.try_with(|id| *id).ok().or(row.metrics.link);
+            }
         }
         row
     }
@@ -326,6 +352,9 @@ impl Record {
                 Settings | System => return "系统",
                 ReadDomain => {}
             }
+        }
+        if self.metrics.link.is_some() && self.metrics.kcp.is_some() {
+            return "互传";
         }
         for (part, label) in [
             ("updater", "更新"),

@@ -7,7 +7,7 @@ pub(crate) mod tests;
 mod trace;
 
 pub(crate) use reader::{export, recent, Report};
-pub(crate) use record::{Level, Record, Role};
+pub(crate) use record::{with_transfer_link, Level, Record, Role};
 pub(crate) use storage::{clear, Settings};
 pub(crate) use trace::{FallbackRoute, Operation, Reason, Stage, Timer, Trace};
 

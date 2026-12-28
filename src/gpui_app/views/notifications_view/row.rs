@@ -8,6 +8,7 @@ use crate::gpui_app::components::{
     RADIUS_CARD_SM, RADIUS_CONTROL, RECORD_GAP_PX, RECORD_ICON_PX, RECORD_SIDE_PADDING_PX,
 };
 use crate::gpui_app::theme::ThemePalette;
+use crate::i18n::{current_locale, tr, Locale};
 use gpui::{
     div, img, prelude::*, px, Context, Div, FontWeight, MouseButton, Role, Stateful, StyledImage,
     Window,
@@ -112,7 +113,10 @@ impl Render for DateHint {
             .bg(self.1.toast_bg)
             .text_color(gpui::white())
             .text_size(px(FONT_CAPTION))
-            .child(self.0.format("%Y年%-m月%-d日").to_string())
+            .child(match current_locale() {
+                Locale::ZhCn => self.0.format("%Y年%-m月%-d日").to_string(),
+                Locale::EnUs => self.0.format("%b %-d, %Y").to_string(),
+            })
     }
 }
 
@@ -182,7 +186,10 @@ impl NotificationsView {
                     div().pt_1().flex().child(
                         ui_button(
                             ("notif-copy-code", idx),
-                            format!("复制验证码  {code}"),
+                            match current_locale() {
+                                Locale::ZhCn => format!("复制验证码  {code}"),
+                                Locale::EnUs => format!("Copy Code  {code}"),
+                            },
                             ButtonVariant::AccentTint,
                             ButtonSize::Sm,
                             palette,
@@ -193,7 +200,14 @@ impl NotificationsView {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.copy_notification(&code, format!("已复制验证码 {code}"), cx);
+                            this.copy_notification(
+                                &code,
+                                match current_locale() {
+                                    Locale::ZhCn => format!("已复制验证码 {code}"),
+                                    Locale::EnUs => format!("Copied code {code}"),
+                                },
+                                cx,
+                            );
                         })),
                     ),
                 )
@@ -204,7 +218,7 @@ impl NotificationsView {
             .py_2p5()
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.copy_notification(&text, "已复制通知内容", cx);
+                this.copy_notification(&text, tr("已复制通知内容", "Notification copied"), cx);
             }))
             .when(!single_line, |el| el.items_start())
             .child(
@@ -246,7 +260,11 @@ impl NotificationsView {
         palette: ThemePalette,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        record_delete_button(("notif-del-row", idx), "删除这条通知", palette)
+        record_delete_button(
+            ("notif-del-row", idx),
+            tr("删除这条通知", "Delete notification"),
+            palette,
+        )
             .debug_selector(|| format!("notif-delete-{idx}"))
             .size(px(24.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -280,7 +298,13 @@ impl NotificationsView {
             drop(command);
             let _ = this.update(cx, |this, cx| {
                 if let Err(err) = result {
-                    this.show_toast(format!("删除通知失败：{err}"), cx);
+                    this.show_toast(
+                        match current_locale() {
+                            Locale::ZhCn => format!("删除通知失败：{err}"),
+                            Locale::EnUs => format!("Failed to delete notification: {err}"),
+                        },
+                        cx,
+                    );
                 }
                 cx.notify();
             });

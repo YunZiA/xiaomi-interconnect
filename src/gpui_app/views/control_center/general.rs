@@ -7,7 +7,7 @@ use gpui::{
 };
 
 use super::{layout::card, ControlCenterModal};
-use crate::application_api::RETENTION_OPTIONS;
+use crate::application_api::{retention_label, LanguagePreference, RETENTION_SECONDS};
 use crate::gpui_app::components::{
     render_compact_popover_menu_row, ui_popover_surface, ui_section_label, ui_segmented_control,
     ui_switch_row, SegmentedOption, SegmentedSize,
@@ -24,13 +24,14 @@ impl ControlCenterModal {
             .w_full()
             .flex()
             .flex_col()
-            .gap_3p5()
+            .gap_2p5()
             .child(
                 card(palette)
+                    .child(self.language_row(palette, cx))
                     .child(Self::theme_row(palette, cx))
                     .child(ui_switch_row(
                         "ctrl-autostart-switch",
-                        "开机自启动",
+                        crate::i18n::tr("开机自启动", "Launch at Login"),
                         None,
                         self.snapshot(cx).autostart_enabled,
                         true,
@@ -43,7 +44,7 @@ impl ControlCenterModal {
                                     client.settings().set_autostart(next).await
                                 },
                                 None,
-                                "设置自启失败",
+                                crate::i18n::tr("设置自启失败", "Failed to update launch at login"),
                                 cx,
                             );
                         }),
@@ -54,12 +55,15 @@ impl ControlCenterModal {
                     .w_full()
                     .flex()
                     .flex_col()
-                    .child(ui_section_label("桌面提醒", palette))
+                    .child(ui_section_label(
+                        crate::i18n::tr("桌面提醒", "Desktop Alerts"),
+                        palette,
+                    ))
                     .child(
                         card(palette)
                             .child(ui_switch_row(
                                 "ctrl-notify-switch",
-                                "系统桌面通知",
+                                crate::i18n::tr("系统桌面通知", "Desktop Notifications"),
                                 None,
                                 self.snapshot(cx).notifications_enabled,
                                 false,
@@ -72,14 +76,17 @@ impl ControlCenterModal {
                                             client.settings().set_notifications(next).await
                                         },
                                         None,
-                                        "保存桌面通知设置失败",
+                                        crate::i18n::tr(
+                                            "保存桌面通知设置失败",
+                                            "Failed to save notification setting",
+                                        ),
                                         cx,
                                     );
                                 }),
                             ))
                             .child(ui_switch_row(
                                 "ctrl-flash-switch",
-                                "状态栏图标闪烁",
+                                crate::i18n::tr("状态栏图标闪烁", "Flash Tray Icon"),
                                 None,
                                 self.snapshot(cx).tray_flash_enabled,
                                 true,
@@ -92,7 +99,10 @@ impl ControlCenterModal {
                                             client.settings().set_tray_flash(next).await
                                         },
                                         None,
-                                        "保存图标闪烁设置失败",
+                                        crate::i18n::tr(
+                                            "保存图标闪烁设置失败",
+                                            "Failed to save tray flash setting",
+                                        ),
                                         cx,
                                     );
                                 }),
@@ -104,12 +114,15 @@ impl ControlCenterModal {
                     .w_full()
                     .flex()
                     .flex_col()
-                    .child(ui_section_label("剪贴板历史", palette))
+                    .child(ui_section_label(
+                        crate::i18n::tr("剪贴板历史", "Clipboard History"),
+                        palette,
+                    ))
                     .child(
                         card(palette)
                             .child(ui_switch_row(
                                 "ctrl-persist-switch",
-                                "保存剪贴板历史",
+                                crate::i18n::tr("保存剪贴板历史", "Save Clipboard History"),
                                 None,
                                 self.snapshot(cx).history_persistence_enabled,
                                 false,
@@ -125,13 +138,65 @@ impl ControlCenterModal {
                                             client.settings().set_history_persistence(next).await
                                         },
                                         None,
-                                        "保存历史记录开关失败",
+                                        crate::i18n::tr(
+                                            "保存历史记录开关失败",
+                                            "Failed to save history setting",
+                                        ),
                                         cx,
                                     );
                                 }),
                             ))
                             .child(self.render_ttl_dropdown_row(palette, cx)),
                     ),
+            )
+    }
+
+    fn language_row(&self, palette: ThemePalette, cx: &Context<Self>) -> gpui::Div {
+        let current = self.snapshot(cx).language;
+        let options = LanguagePreference::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(idx, pref)| SegmentedOption {
+                id: ("ctrl-lang-seg", idx).into(),
+                label: pref.option_label().into(),
+                selected: current == pref,
+                on_click: Box::new(cx.listener(move |this, _, window, cx| {
+                    if this.snapshot(cx).language == pref {
+                        return;
+                    }
+                    crate::i18n::set_language_preference(pref);
+                    window.set_window_title(crate::gpui_app::workspace_window_title());
+                    #[cfg(target_os = "macos")]
+                    crate::gpui_app::refresh_macos_app_menus(cx);
+                    cx.refresh_windows();
+                    this.update_setting(
+                        |snapshot| snapshot.language = pref,
+                        move |client| async move { client.settings().set_language(pref).await },
+                        None,
+                        crate::i18n::tr("保存语言设置失败", "Failed to save language setting"),
+                        cx,
+                    );
+                })),
+            })
+            .collect();
+        div()
+            .w_full()
+            .h(px(48.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .border_b_1()
+            .border_color(palette.surface_hover)
+            .child(
+                div()
+                    .text_size(px(FONT_BODY_LG))
+                    .text_color(palette.text_primary)
+                    .child(crate::i18n::tr("语言", "Language")),
+            )
+            .child(
+                ui_segmented_control(SegmentedSize::Md, false, palette, options)
+                    .debug_selector(|| "settings-language".into())
+                    .bg(palette.subtle_btn_hover),
             )
     }
 
@@ -155,7 +220,7 @@ impl ControlCenterModal {
             .collect();
         div()
             .w_full()
-            .h(px(52.))
+            .h(px(48.))
             .flex()
             .items_center()
             .justify_between()
@@ -165,7 +230,7 @@ impl ControlCenterModal {
                 div()
                     .text_size(px(FONT_BODY_LG))
                     .text_color(palette.text_primary)
-                    .child("外观"),
+                    .child(crate::i18n::tr("外观", "Appearance")),
             )
             .child(
                 ui_segmented_control(SegmentedSize::Md, false, palette, options)
@@ -182,11 +247,7 @@ impl ControlCenterModal {
         let enabled = self.snapshot(cx).history_persistence_enabled;
         let open = enabled && self.ttl_dropdown_open;
         let current_secs = self.snapshot(cx).history_ttl_seconds;
-        let current_label = RETENTION_OPTIONS
-            .iter()
-            .find(|(s, _)| *s == current_secs)
-            .map(|(_, l)| *l)
-            .unwrap_or("12 小时");
+        let current_label = retention_label(current_secs);
 
         div()
             .w_full()
@@ -200,7 +261,7 @@ impl ControlCenterModal {
                 div()
                     .text_size(px(FONT_BODY_LG))
                     .text_color(palette.text_primary)
-                    .child("保留时长"),
+                    .child(crate::i18n::tr("保留时长", "Retention")),
             )
             .child(
                 div()
@@ -257,13 +318,14 @@ impl ControlCenterModal {
                                     .p_1()
                                     .rounded(px(RADIUS_CARD_SM))
                                     .gap_0p5()
-                                    .children(RETENTION_OPTIONS.iter().enumerate().map(
-                                        |(idx, (secs, label))| {
+                                    .children(RETENTION_SECONDS.iter().enumerate().map(
+                                        |(idx, secs)| {
                                             let target_secs = *secs;
+                                            let label = retention_label(target_secs);
                                             render_compact_popover_menu_row(
                                                 ("ttl-dropdown-opt", idx),
                                                 label,
-                                                current_secs == *secs,
+                                                current_secs == target_secs,
                                                 palette,
                                                 cx.listener(move |this, _, _, cx| {
                                                     this.ttl_dropdown_open = false;
@@ -279,7 +341,10 @@ impl ControlCenterModal {
                                                                 .await
                                                         },
                                                         None,
-                                                        "设置保留时长失败",
+                                                        crate::i18n::tr(
+                                                            "设置保留时长失败",
+                                                            "Failed to update retention",
+                                                        ),
                                                         cx,
                                                     );
                                                 }),

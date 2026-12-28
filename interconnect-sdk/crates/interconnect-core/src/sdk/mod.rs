@@ -35,7 +35,17 @@ pub use registry::{AdvExtensionRecord, ChannelProfile, MediumPolicy, RpcChannel,
 pub use crate::channel_rpc::{
     ChannelStreamLiveness, EncryptedChannelStream, OutboundStreamControlAction,
 };
-pub use crate::transport::p2p::{P2pPolicy, P2pPreference};
+pub use crate::driver_api::wifi_p2p::{
+    AdapterCompatibilityRecord, AdapterVerificationLevel, CapabilityState, ConnectivityState,
+    NetworkAdvancedSettings, NetworkAnomaly, P2pAction, PrimaryNetworkSnapshot, RouteInfo,
+    WifiBand, WifiBusType, WifiConcurrencyCapabilities, WifiDirectMode, WifiVendor,
+};
+pub use crate::transport::p2p::{
+    ChannelConcurrency, ChannelPlanRejectReason, ConnectionPath, EffectiveCompatibilityPolicy,
+    InboundProtocolVerdict, NetworkProtectionGuard, OutboundRouteContext, P2pPolicy, P2pPreference,
+    ProtectionVerdict, SharedPeerLinkGuard, TransferRateCoordinator, WifiChannelPlan,
+    WifiCompatibilityRule,
+};
 pub use crate::netbus::session_registry::RoutePolicy;
 pub use crate::domain::failure::ChannelStreamCancelled;
 

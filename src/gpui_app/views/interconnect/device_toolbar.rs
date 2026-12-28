@@ -7,6 +7,7 @@ use crate::application_api::AppSnapshot;
 use crate::gpui_app::components::{FONT_CAPTION_COMPACT, FONT_XS, RADIUS_CARD_SM, RADIUS_DIALOG};
 use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page::PageEvent;
+use crate::i18n::{current_locale, tr, Locale};
 
 impl InterconnectView {
     pub(super) fn device_toolbar(
@@ -39,12 +40,16 @@ impl InterconnectView {
         }
         let compact = action_count >= 4;
 
+        let dev_name = device.display_name();
         let button =
             |key: &'static str, label: &'static str, icon: &'static str, color: gpui::Hsla| {
                 div()
                     .id((key, idx))
                     .role(Role::Button)
-                    .aria_label(format!("{label}，{}", device.name))
+                    .aria_label(match current_locale() {
+                        Locale::ZhCn => format!("{label}，{dev_name}"),
+                        Locale::EnUs => format!("{label}, {dev_name}"),
+                    })
                     .w(px(if compact { 49.0 } else { 56.0 }))
                     .h(px(50.0))
                     .flex_shrink_0()
@@ -82,7 +87,11 @@ impl InterconnectView {
             .when(show_mirror, |row| {
                 let mirror = button(
                     "find-dev-mirror-btn",
-                    if mirroring { "停止投屏" } else { "投屏" },
+                    if mirroring {
+                        tr("停止投屏", "Stop")
+                    } else {
+                        tr("投屏", "Mirror")
+                    },
                     "icons/screen_cast.svg",
                     if mirroring {
                         palette.danger
@@ -104,7 +113,7 @@ impl InterconnectView {
                 row.child(
                     button(
                         "find-dev-send-btn",
-                        "传文件",
+                        tr("传文件", "Send"),
                         "icons/file_send.svg",
                         palette.text_secondary,
                     )
@@ -117,7 +126,11 @@ impl InterconnectView {
             .when(show_ring, |row| {
                 let ring = button(
                     "find-dev-ring-btn",
-                    if ringing { "停止响铃" } else { "响铃" },
+                    if ringing {
+                        tr("停止响铃", "Stop")
+                    } else {
+                        tr("响铃", "Ring")
+                    },
                     "icons/ring.svg",
                     if ringing {
                         palette.danger
@@ -136,7 +149,7 @@ impl InterconnectView {
                 row.child(
                     button(
                         "find-dev-hotspot-btn",
-                        "关闭热点",
+                        tr("关闭热点", "Hotspot"),
                         "icons/hotspot.svg",
                         palette.danger,
                     )

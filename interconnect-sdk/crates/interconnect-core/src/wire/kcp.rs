@@ -6,6 +6,7 @@
 //! 本模块刻意止步于可靠 KCP 消息交付。活跃的 KCP 套接字**不**等同于已认证的小米连接：
 //! 应用载荷在获得信任前，仍须完成物理 NetBus 握手、逻辑通道握手与设备身份校验。
 
+use crate::transport::p2p::TransferRateCoordinator;
 use anyhow::{bail, Context};
 use kcp::{get_conv, get_sn, Error as KcpError, Kcp, KCP_OVERHEAD};
 use std::collections::VecDeque;
@@ -24,6 +25,8 @@ mod bulk_control;
 mod channel_ports;
 #[cfg(any(windows, test))]
 mod mux;
+mod telemetry;
+pub(crate) use telemetry::StreamDirection;
 use bulk_control::{
     BulkStreamController, BULK_STREAM_FAST_RESEND, BULK_STREAM_MIN_RTO_MS,
 };
@@ -318,11 +321,16 @@ pub struct XiaomiKcpSession {
     input: KcpUdpInput,
     kcp: Kcp<KcpUdpOutput>,
     epoch: Instant,
+    /// 本地日志专用随机号，同一会话的不同文件另有独立编号。
+    pub(crate) log_id: u64,
+    stream_metrics: Option<telemetry::StreamMetrics>,
     pending_messages: VecDeque<Vec<u8>>,
     transport_counters: Arc<UdpTransportCounters>,
     received_datagrams: u64,
     received_udp_bytes: u64,
     bulk_controller: Option<BulkStreamController>,
+    rate_coordinator: Option<Arc<TransferRateCoordinator>>,
+    receive_window: u16,
     // 在 UDP 套接字及分用路由守卫释放后才归还物理端口租约，移动业务会话也不会提前归还端口。
     _channel_port_lease: Option<Arc<ChannelPortLease>>,
 }
@@ -759,11 +767,15 @@ impl XiaomiKcpSession {
             input,
             kcp,
             epoch: Instant::now(),
+            log_id: telemetry::log_id(),
+            stream_metrics: None,
             pending_messages: VecDeque::new(),
             transport_counters,
             received_datagrams,
             received_udp_bytes,
             bulk_controller: None,
+            rate_coordinator: None,
+            receive_window: XIAOMI_KCP_RECEIVE_WINDOW,
             _channel_port_lease: None,
         })
     }
@@ -792,7 +804,7 @@ impl XiaomiKcpSession {
     /// 在控制面握手与文件接收确认全部完成后，启用大块文件流自适应窗口与微突发平滑调度。
     ///
     /// KCP 线协议头（`conv`、`mtu`、`wnd` 等）与上层业务封包保持 100% 不变；仅在发送端本地启用
-    /// `fast_resend = 5`、`min_rto_ms = 60` 及 `BulkStreamController`，按 KCP ACK 实测 RTT、
+    /// `fast_resend = 5`、初始最小 RTO 为 60 毫秒，后续由 `BulkStreamController` 按在途量与重传调节。结合 ACK 实测 RTT、
     /// 对端批处理间隔与交付速率平滑扩窗，在防止手机 `sk_rcvbuf` 溢出的前提下跑满物理链路。
     pub fn enable_bulk_stream_mode(&mut self) {
         self.kcp.set_nodelay(
@@ -806,10 +818,32 @@ impl XiaomiKcpSession {
             .transport_counters
             .sent_push_segments
             .load(Ordering::Relaxed);
-        self.bulk_controller = Some(BulkStreamController::new(
-            baseline_push,
-            self.kcp.wait_snd(),
-        ));
+        let mut controller = BulkStreamController::new(baseline_push, self.kcp.wait_snd());
+        controller.set_rate_coordinator(self.rate_coordinator.clone());
+        self.bulk_controller = Some(controller);
+    }
+
+    /// 绑定或解除跨业务速率协调器，供大块传输在 `on_poll` 中上报 RTT/重传并受推荐水位上限约束。
+    pub fn set_rate_coordinator(&mut self, coordinator: Option<Arc<TransferRateCoordinator>>) {
+        self.rate_coordinator = coordinator.clone();
+        if let Some(ctrl) = &mut self.bulk_controller {
+            ctrl.set_rate_coordinator(coordinator);
+        }
+    }
+
+    /// 动态调整 KCP 协议层通告接收窗口（钳位至 `64..=XIAOMI_KCP_RECEIVE_WINDOW`），
+    /// 在入站传输期间通过协议层窗口实施平滑反压，避免写盘前阻塞导致内核 UDP 丢包。
+    pub fn update_receive_window(&mut self, receive_window: u16) {
+        let clamped = receive_window.clamp(64, XIAOMI_KCP_RECEIVE_WINDOW);
+        if self.receive_window != clamped {
+            self.receive_window = clamped;
+            self.kcp.set_wndsize(XIAOMI_KCP_SEND_WINDOW, clamped);
+        }
+    }
+
+    /// 返回当前 KCP 协议层生效的接收通告窗口大小。
+    pub fn receive_window(&self) -> u16 {
+        self.receive_window
     }
 
     /// 入队一条消息模式 KCP 载荷并立即刷新发送，使首个 PUSH 数据报无需等待周期性 tick。
@@ -1100,8 +1134,19 @@ impl XiaomiKcpSession {
                     "timed out waiting for Xiaomi KCP bulk send slot after {timeout:?} without ACK progress ({pending} segments remain)"
                 );
             }
-            let wait = self.next_bulk_poll_wait(deadline - now);
-            self.wait_inbound_readable(wait);
+            let (wait, pacing) = self.next_bulk_poll_wait(deadline - now);
+            if !wait.is_zero() {
+                // 只累计槽位不够时的真实阻塞，排除取消回调、收包处理和文件末尾的排空。
+                let blocked = Instant::now();
+                self.wait_inbound_readable(wait);
+                if let Some(stats) = &mut self.stream_metrics {
+                    let elapsed = blocked.elapsed();
+                    stats.slot_wait += elapsed;
+                    if pacing {
+                        stats.pacing_wait += elapsed;
+                    }
+                }
+            }
         }
     }
 
@@ -1203,7 +1248,9 @@ impl XiaomiKcpSession {
             .load(Ordering::Relaxed);
         if let Some(ctrl) = &mut self.bulk_controller {
             ctrl.on_poll(now_us, pending, sent_push, rmt_wnd);
+            self.kcp.set_rx_minrto(ctrl.min_rto_ms(now_us, pending));
         }
+        self.sample_stream(now_us);
     }
 
     fn note_bulk_segments_queued(&mut self, added_segments: usize) {
@@ -1230,16 +1277,17 @@ impl XiaomiKcpSession {
         Duration::from_millis(check_ms).min(remaining)
     }
 
-    fn next_bulk_poll_wait(&self, remaining: Duration) -> Duration {
+    /// 返回下次轮询前的等待上限，以及当前是否仅受分块节拍约束。
+    fn next_bulk_poll_wait(&self, remaining: Duration) -> (Duration, bool) {
         let wait = self.next_poll_wait(remaining);
         if let Some(ctrl) = &self.bulk_controller {
             if let Some(pacing_us) =
                 ctrl.pacing_wait_us(self.now_us(), self.kcp.wait_snd(), self.kcp.rmt_wnd())
             {
-                return wait.min(Duration::from_micros(pacing_us)).min(remaining);
+                return (wait.min(Duration::from_micros(pacing_us)), true);
             }
         }
-        wait
+        (wait, false)
     }
 
     fn drain_messages(&mut self) -> anyhow::Result<Vec<Vec<u8>>> {
@@ -1270,6 +1318,37 @@ impl XiaomiKcpSession {
             messages.push(message);
         }
         Ok(messages)
+    }
+}
+
+impl Drop for XiaomiKcpSession {
+    fn drop(&mut self) {
+        if !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
+        }
+        let stats = self.transport_stats();
+        if stats.attempted_datagrams == 0 && stats.received_datagrams == 0 {
+            return;
+        }
+        // 会话可能包含控制帧、多个文件和空闲期，累计线路流量不能当作单文件吞吐。
+        tracing::debug!(
+            kcp_session_id = self.log_id,
+            elapsed_ms = self.epoch.elapsed().as_millis() as u64,
+            attempted_datagrams = stats.attempted_datagrams,
+            attempted_udp_bytes = stats.attempted_udp_bytes,
+            sent_datagrams = stats.sent_datagrams,
+            sent_udp_bytes = stats.sent_udp_bytes,
+            received_datagrams = stats.received_datagrams,
+            received_udp_bytes = stats.received_udp_bytes,
+            send_errors = stats.send_errors,
+            sent_ack = stats.sent_ack_segments,
+            sent_push = stats.sent_push_segments,
+            sent_other = stats.sent_other_segments,
+            pending_send_segments = stats.pending_send_segments,
+            rmt_wnd = self.kcp.rmt_wnd(),
+            rcv_wnd = self.receive_window,
+            "KCP 会话传输统计"
+        );
     }
 }
 

@@ -202,6 +202,14 @@ sequenceDiagram
 后两种流程中电脑提交了消息 1。此次没有可用的资源端口声明，未执行目录查询。
 这组观察仅覆盖上述会话，无法据此判定手机上的远程内容服务开关状态。
 
+### 3.5 单网卡并发保护、禁扫描与物理直连共享
+
+完整规范见[《单网卡并发直连适配实施方案》](../single_nic_concurrent_direct_plan.md)。当前分支已完成以下单网卡投屏稳定性机制的工程落地与离线回归覆盖（多品牌真机 30 分钟连续播放与并发压测仍待阶段 10 验证）：
+
+- **投屏播放期全局禁后台无线扫描（`set_background_scan_suppressed`）**：只要任一设备进入 `CastSessionState::Streaming`，即通过 `WifiP2pDriver::set_background_scan_suppressed(true)` 全局抑制本进程主动发起的后台无线扫描（覆盖 Windows `WlanScan`、Linux `nmcli device wifi rescan` 与 macOS `CoreWLAN` 扫描），消除单无线网卡周期性离信道 50～150 ms 造成的投屏卡顿；全部投屏会话退出播放后自动恢复扫描许可。
+- **投屏优先带宽退让联动**：当用户启用「投屏优先」（`NetworkAdvancedSettings::prioritize_mirror`，默认开启）且存在活跃投屏流时，投屏状态与媒体丢包/重排指标会联动 `TransferRateCoordinator`，即时压低同机正在进行的小米互传（KCP / Express TCP）带宽配额并限制单次突发，保障音视频流低延迟；投屏结束后互传配额平滑恢复。
+- **同对端物理直连共享**：当同一已认证手机已通过虚拟 GO 或并发直连建立物理链路时，妙享投屏与小米互传共享该物理连接地址并由 `P2pPolicy` / `src/runtime/p2p_services.rs` 维护引用计数租约，各自保持独立的加密逻辑通道与会话代次；文件互传结束不会提前撕毁正在进行的投屏链路，直至全部关联业务退出后再统一回收。
+
 ## 4. 媒体解复用、硬件解码与反向触控
 
 ### 4.1 RTP + MPEG-2 TS 解复用 (`rtp_receiver.rs`)

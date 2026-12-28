@@ -37,7 +37,7 @@ impl Render for UpdateModal {
         let mut panel = ui_popover_surface("update-dialog", palette)
             .debug_selector(|| "update-dialog".into())
             .role(Role::Dialog)
-            .aria_label("软件更新")
+            .aria_label(crate::i18n::tr("软件更新", "Software Update"))
             .relative()
             .w(px(448.0))
             .rounded(px(RADIUS_DIALOG))
@@ -60,7 +60,7 @@ impl Render for UpdateModal {
                 )
                 .debug_selector(|| "update-close".into())
                 .role(Role::Button)
-                .aria_label("关闭更新提示")
+                .aria_label(crate::i18n::tr("关闭更新提示", "Close update dialog"))
                 .absolute()
                 .top(px(10.))
                 .right(px(10.))
@@ -83,11 +83,20 @@ impl Render for UpdateModal {
                 ..
             } => {
                 let description = if confirming {
-                    "重启会中断正在进行的互传或投屏，请确认后再继续。"
+                    crate::i18n::tr(
+                        "重启会中断正在进行的互传或投屏，请确认后再继续。",
+                        "Restarting will interrupt active transfers or screen mirroring. Confirm to continue.",
+                    )
                 } else if in_app {
-                    "更新包已通过校验，重启小米互联即可完成更新。"
+                    crate::i18n::tr(
+                        "更新包已通过校验，重启小米互联即可完成更新。",
+                        "Update verified. Restart Xiaomi Interconnect to apply.",
+                    )
                 } else {
-                    "安装包已通过校验，请打开安装包完成更新。"
+                    crate::i18n::tr(
+                        "安装包已通过校验，请打开安装包完成更新。",
+                        "Installer verified. Open it to finish updating.",
+                    )
                 };
                 panel = panel
                     .child(
@@ -114,11 +123,18 @@ impl Render for UpdateModal {
                                 .cursor_pointer()
                                 .text_size(px(FONT_CAPTION))
                                 .child(div().flex_1().min_w_0().truncate().child(hint.clone()))
-                                .child(div().text_color(palette.accent).child("复制安装命令"))
+                                .child(
+                                    div()
+                                        .text_color(palette.accent)
+                                        .child(crate::i18n::tr("复制安装命令", "Copy Install Command")),
+                                )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.copy_text_with_toast(
                                         hint.clone(),
-                                        "已复制 dpkg 安装命令",
+                                        crate::i18n::tr(
+                                            "已复制 dpkg 安装命令",
+                                            "Install command copied",
+                                        ),
                                         cx,
                                     );
                                 })),
@@ -158,26 +174,35 @@ impl UpdateModal {
             && target.availability == UpdateAvailabilityKind::Upgrade
             && updater.ignored_build_id.as_deref() != Some(target.build_id.as_str());
         let (label, variant) = if downloading {
-            ("取消下载", ButtonVariant::Subtle)
+            (crate::i18n::tr("取消下载", "Cancel Download"), ButtonVariant::Subtle)
         } else if self.applying {
-            ("正在处理…", ButtonVariant::Subtle)
+            (crate::i18n::tr("正在处理…", "Applying…"), ButtonVariant::Subtle)
         } else if ready && !in_app {
-            ("打开安装包", ButtonVariant::Primary)
+            (crate::i18n::tr("打开安装包", "Open Installer"), ButtonVariant::Primary)
         } else if ready && self.confirm.is_confirming(&target.build_id) {
-            ("确认中断并重启", ButtonVariant::DangerTint)
+            (
+                crate::i18n::tr("确认中断并重启", "Confirm Restart"),
+                ButtonVariant::DangerTint,
+            )
         } else if ready {
-            ("重启并更新", ButtonVariant::Primary)
+            (
+                crate::i18n::tr("重启并更新", "Restart & Update"),
+                ButtonVariant::Primary,
+            )
         } else if in_app {
-            ("立即更新", ButtonVariant::Primary)
+            (crate::i18n::tr("立即更新", "Update Now"), ButtonVariant::Primary)
         } else {
-            ("下载安装包", ButtonVariant::Primary)
+            (
+                crate::i18n::tr("下载安装包", "Download Installer"),
+                ButtonVariant::Primary,
+            )
         };
         let later = ui_button(
             "update-later",
             if downloading {
-                "后台下载"
+                crate::i18n::tr("后台下载", "Download in Background")
             } else {
-                "稍后再说"
+                crate::i18n::tr("稍后再说", "Later")
             },
             if downloading {
                 ButtonVariant::Primary
@@ -214,7 +239,7 @@ impl UpdateModal {
                         .text_size(px(FONT_CAPTION))
                         .hover(move |s| s.text_color(palette.text_primary))
                         .on_click(cx.listener(|this, _, _, cx| this.ignore(cx)))
-                        .child("忽略此版本"),
+                        .child(crate::i18n::tr("忽略此版本", "Skip This Version")),
                 )
             })
             .child(div().flex_1())
@@ -233,19 +258,22 @@ fn header(
     palette: ThemePalette,
 ) -> Div {
     let title = match phase {
-        UpdaterPhase::Downloading { .. } => "正在下载更新",
-        UpdaterPhase::ReadyToInstall { .. } => "更新已就绪",
-        _ if target.availability == UpdateAvailabilityKind::ChannelRollback => "可切回正式版",
-        _ => "发现新版本",
+        UpdaterPhase::Downloading { .. } => crate::i18n::tr("正在下载更新", "Downloading Update"),
+        UpdaterPhase::ReadyToInstall { .. } => crate::i18n::tr("更新已就绪", "Update Ready"),
+        _ if target.availability == UpdateAvailabilityKind::ChannelRollback => {
+            crate::i18n::tr("可切回正式版", "Switch to Stable")
+        }
+        _ => crate::i18n::tr("发现新版本", "Update Available"),
     };
     let url = target.html_url.clone();
     let published =
         chrono::NaiveDateTime::parse_from_str(&target.published_at, "%Y-%m-%d %H:%M:%S UTC")
             .map(|utc| {
-                utc.and_utc()
-                    .with_timezone(&chrono::Local)
-                    .format("发布于 %Y 年 %-m 月 %-d 日")
-                    .to_string()
+                let local = utc.and_utc().with_timezone(&chrono::Local);
+                match crate::i18n::current_locale() {
+                    crate::i18n::Locale::ZhCn => local.format("发布于 %Y 年 %-m 月 %-d 日").to_string(),
+                    crate::i18n::Locale::EnUs => local.format("Published %b %-d, %Y").to_string(),
+                }
             })
             .unwrap_or_else(|_| target.published_at.clone());
     div()
@@ -291,13 +319,20 @@ fn header(
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .child(format!("当前版本 v{current}")),
+                                        .child(match crate::i18n::current_locale() {
+                                            crate::i18n::Locale::ZhCn => format!("当前版本 v{current}"),
+                                            crate::i18n::Locale::EnUs => format!("Current v{current}"),
+                                        }),
                                 )
                                 .when(target.asset_size > 0, |row| {
-                                    row.child(div().flex_shrink_0().child(format!(
-                                        "安装包 {}",
-                                        format_bytes(target.asset_size)
-                                    )))
+                                    row.child(div().flex_shrink_0().child(match crate::i18n::current_locale() {
+                                        crate::i18n::Locale::ZhCn => {
+                                            format!("安装包 {}", format_bytes(target.asset_size))
+                                        }
+                                        crate::i18n::Locale::EnUs => {
+                                            format!("Package {}", format_bytes(target.asset_size))
+                                        }
+                                    }))
                                 }),
                         ),
                 ),
@@ -316,7 +351,7 @@ fn header(
                         .text_color(palette.accent)
                         .hover(|s| s.opacity(0.8))
                         .on_click(move |_, _, _| SystemApi::open_external_url(&url))
-                        .child("发布说明"),
+                        .child(crate::i18n::tr("发布说明", "Release Notes")),
                 ),
         )
 }
@@ -330,7 +365,10 @@ fn progress(downloaded: u64, total: u64, palette: ThemePalette) -> Div {
         .gap_2()
         .text_size(px(FONT_CAPTION));
     if total == 0 {
-        return bar.child(format!("已下载 {}", format_bytes(downloaded)));
+        return bar.child(match crate::i18n::current_locale() {
+            crate::i18n::Locale::ZhCn => format!("已下载 {}", format_bytes(downloaded)),
+            crate::i18n::Locale::EnUs => format!("Downloaded {}", format_bytes(downloaded)),
+        });
     }
     let ratio = (downloaded as f32 / total as f32).min(1.);
     bar = bar.child(ui_fraction_bar(ratio, palette));
@@ -372,6 +410,13 @@ fn notes(blocks: &[VersionNoteBlock], palette: ThemePalette) -> Stateful<Div> {
             );
         }
         for (index, group) in block.groups.iter().enumerate() {
+            let category_label = match group.category.as_str() {
+                "新增" => crate::i18n::tr("新增", "Added").to_owned(),
+                "修复" => crate::i18n::tr("修复", "Fixed").to_owned(),
+                "优化" => crate::i18n::tr("优化", "Improved").to_owned(),
+                "更新" => crate::i18n::tr("更新", "Changed").to_owned(),
+                other => other.to_owned(),
+            };
             list = list.child(
                 div()
                     .flex_shrink_0()
@@ -382,7 +427,7 @@ fn notes(blocks: &[VersionNoteBlock], palette: ThemePalette) -> Stateful<Div> {
                     } else {
                         palette.text_primary
                     })
-                    .child(group.category.clone()),
+                    .child(category_label),
             );
             for item in &group.items {
                 list = list.child(div().w_full().flex_shrink_0().child(item.clone()));
@@ -395,7 +440,17 @@ fn notes(blocks: &[VersionNoteBlock], palette: ThemePalette) -> Stateful<Div> {
                     .flex_shrink_0()
                     .text_size(px(FONT_CAPTION))
                     .text_color(palette.text_muted)
-                    .child(format!("另有 {} 项变更，详见发布说明", block.omitted_count)),
+                    .child(match crate::i18n::current_locale() {
+                        crate::i18n::Locale::ZhCn => {
+                            format!("另有 {} 项变更，详见发布说明", block.omitted_count)
+                        }
+                        crate::i18n::Locale::EnUs => {
+                            format!(
+                                "{} more changes in Release Notes",
+                                block.omitted_count
+                            )
+                        }
+                    }),
             );
         }
     }

@@ -34,23 +34,31 @@ pub fn text_received(text: &str, source_device: Option<&str>) {
     if preview.is_empty() {
         return;
     }
-    notify_desktop("收到剪贴板", &preview, source_device);
+    notify_desktop(crate::i18n::host::notify_clipboard_received(), &preview, source_device);
 }
 
 /// 为来自小米设备的媒体或文件剪贴板条目发送桌面通知，投递失败静默忽略。
 pub fn media_received(media_kind: &str, file_name: &str, source_device: Option<&str>) {
-    notify_desktop(&format!("收到{media_kind}"), file_name, source_device);
+    notify_desktop(
+        &crate::i18n::host::notify_media_received(media_kind),
+        file_name,
+        source_device,
+    );
 }
 
 /// 当开始从小米设备接收媒体或文件剪贴板条目时发送桌面通知，投递失败静默忽略。
 pub fn media_receiving(media_kind: &str, file_name: &str, source_device: Option<&str>) {
-    notify_desktop(&format!("正在接收{media_kind}"), file_name, source_device);
+    notify_desktop(
+        &crate::i18n::host::notify_media_receiving(media_kind),
+        file_name,
+        source_device,
+    );
 }
 
 /// 当小米互传（MiShare）开始接收文件时发送桌面通知。
 pub fn mishare_receiving(file_name: &str, size_str: &str, source_device: Option<&str>) {
     notify_mishare_desktop(
-        "隔空互传 · 正在接收",
+        crate::i18n::host::notify_mishare_receiving(),
         &format!("{file_name} ({size_str})"),
         source_device,
     );
@@ -150,7 +158,7 @@ fn register_windows_aumid_identity(data_dir: &std::path::Path) -> anyhow::Result
     }
 
     let icon_uri = icon_path.to_string_lossy();
-    let res_name = set_reg_sz(hkey, "DisplayName", "小米互联");
+    let res_name = set_reg_sz(hkey, "DisplayName", crate::i18n::common::app_name());
     let res_icon = set_reg_sz(hkey, "IconUri", &icon_uri);
     unsafe {
         let _ = RegCloseKey(hkey);
@@ -178,8 +186,8 @@ pub(crate) fn desktop_notifications_allowed() -> bool {
 /// 当小米互传（MiShare）接收文件完成时发送桌面通知（附带打开文件动作）。
 pub fn mishare_received(file_name: &str, source_device: Option<&str>, dl_path: std::path::PathBuf) {
     notify_mishare_desktop_with_open(
-        "隔空互传 · 接收完成",
-        &format!("{file_name} 已保存至「下载」目录"),
+        crate::i18n::host::notify_mishare_received_title(),
+        &crate::i18n::host::notify_mishare_received_body(file_name),
         source_device,
         Some(dl_path),
     );
@@ -193,7 +201,7 @@ pub fn mishare_sending(
     file_path: Option<&std::path::Path>,
 ) {
     notify_mishare_send_popup(
-        "隔空互传 · 正在发送",
+        crate::i18n::host::notify_mishare_sending_title(),
         &format!("{file_name} ({size_str})"),
         target_device,
         file_path,
@@ -207,8 +215,8 @@ pub fn mishare_sent(
     file_path: Option<&std::path::Path>,
 ) {
     notify_mishare_send_popup(
-        "隔空互传 · 发送完成",
-        &format!("{file_name} 已成功传输"),
+        crate::i18n::host::notify_mishare_sent_title(),
+        &crate::i18n::host::notify_mishare_sent_body(file_name),
         target_device,
         file_path,
     );
@@ -216,13 +224,13 @@ pub fn mishare_sent(
 /// 当远端设备发起查找响铃（RingFind）触发本机响铃时发送桌面提示通知。
 pub fn ringfind_alert(device_name: &str) {
     let caller = if device_name.trim().is_empty() {
-        "小米互联设备"
+        crate::i18n::host::notify_ringfind_default_caller()
     } else {
         device_name.trim()
     };
     notify_mishare_desktop(
-        "正在查找此设备（响铃中）",
-        "已在电脑端播放响铃提示音",
+        crate::i18n::host::notify_ringfind_title(),
+        crate::i18n::host::notify_ringfind_body(),
         Some(caller),
     );
 }
@@ -272,7 +280,7 @@ fn notify_mishare_send_popup(
         return;
     }
     let mut n = notify_rust::Notification::new();
-    n.appname("小米互联")
+    n.appname(crate::i18n::common::app_name())
         .summary(summary)
         .body(&body)
         .timeout(notify_rust::Timeout::Milliseconds(8000));
@@ -290,7 +298,7 @@ fn notify_mishare_send_popup(
     if let Some(path) = file_path {
         let path = path.to_path_buf();
         let _ = (path, target_device);
-        n.action("default", "打开互传窗口");
+        n.action("default", crate::i18n::host::notify_action_open_mishare());
         let _ = std::thread::Builder::new()
             .name("mishare-notify-send-action".into())
             .spawn(move || {
@@ -334,7 +342,7 @@ fn notify_mishare_desktop_with_open(
         return;
     }
     let mut n = notify_rust::Notification::new();
-    n.appname("小米互联")
+    n.appname(crate::i18n::common::app_name())
         .summary(summary)
         .body(&body)
         .timeout(notify_rust::Timeout::Milliseconds(8000));
@@ -350,7 +358,7 @@ fn notify_mishare_desktop_with_open(
     }
 
     if let Some(path) = open_path {
-        n.action("default", "查看文件");
+        n.action("default", crate::i18n::host::notify_action_show_file());
         let _ = std::thread::Builder::new()
             .name("mishare-recv-notify".into())
             .spawn(move || {
@@ -395,7 +403,7 @@ fn desktop_notification(
         _ => content.to_owned(),
     };
     let mut n = notify_rust::Notification::new();
-    n.appname("小米互联")
+    n.appname(crate::i18n::common::app_name())
         .summary(summary)
         .body(&body)
         .timeout(notify_rust::Timeout::Milliseconds(3500));

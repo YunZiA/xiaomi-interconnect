@@ -117,6 +117,7 @@ mod linux {
                     _ = runtime.wait_for_tray_flash_change() => {
                         let requested = runtime.take_tray_flash_requested();
                         if let Some(tray) = tray.as_mut() {
+                            tray.refresh_locale();
                             if runtime.tray_flash_enabled() {
                                 if requested {
                                     tray.trigger_flash();
@@ -241,6 +242,7 @@ mod windows_loop {
                         WM_APP_FLASH => {
                             let requested = runtime.take_tray_flash_requested();
                             if let Some(tray) = tray.as_mut() {
+                                tray.refresh_locale();
                                 if runtime.tray_flash_enabled() {
                                     if requested {
                                         tray.trigger_flash();
@@ -383,6 +385,16 @@ mod macos {
         });
     }
 
+    fn dispatch_tray_locale() {
+        DispatchQueue::main().exec_async(|| {
+            MAIN_TRAY.with(|slot| {
+                if let Some(tray) = slot.borrow().as_ref() {
+                    tray.refresh_locale();
+                }
+            });
+        });
+    }
+
     fn stop_macos_app(mtm: MainThreadMarker) {
         let app = NSApplication::sharedApplication(mtm);
         app.stop(None);
@@ -478,6 +490,7 @@ mod macos {
                         }
                     }
                     _ = runtime.wait_for_tray_flash_change() => {
+                        dispatch_tray_locale();
                         let requested = runtime.take_tray_flash_requested();
                         if runtime.tray_flash_enabled() {
                             if requested {

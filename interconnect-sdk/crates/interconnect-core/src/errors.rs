@@ -286,6 +286,8 @@ mod tests {
             SdkError::from(P2pJoinError::new(P2pJoinResult::ConnectTimeout, "超时")).code(),
             SdkErrorCode::Timeout
         );
+        let unavailable = std::io::Error::new(std::io::ErrorKind::Unsupported, "本次直连未获得系统授权");
+        assert_eq!(SdkError::from(anyhow::Error::new(unavailable)).code(), SdkErrorCode::NotSupported);
         assert_eq!(SdkError::from(anyhow::Error::new(ChannelStreamCancelled).context("传输已取消")).code(), SdkErrorCode::Cancelled);
         assert_eq!(SdkError::from(anyhow::Error::new(GattPeerDisconnected).context("对端关闭")).code(), SdkErrorCode::Disconnected);
     }
