@@ -812,38 +812,39 @@ mod tests {
         );
         assert!(!calls.iter().any(|args| args.iter().any(|v| v == "down")));
         assert!(calls.iter().any(|args| args.iter().any(|v| v == "delete")));
+    }
 
-        // 同样验证 will_associate() 在 connection add 之后、connection up 之前执行并可中止切网。
-        let checked_after_add = Arc::new(AtomicBool::new(false));
-        let runner2 = Arc::new(RaceNmcli {
-            calls: Mutex::new(Vec::new()),
-            user_connected: AtomicBool::new(false),
-        });
+    #[test]
+    fn revoked_permission_after_profile_add_aborts_before_connection_up() {
+        // 保持活动网络不变，否则切网保护会在复核直连许可前中止。
+        let runner = fake(true, true, false);
+        let checked_after_add = std::cell::Cell::new(false);
         let will_associate = || {
-            let added = runner2
+            let added = runner
                 .calls
                 .lock()
                 .unwrap()
                 .iter()
                 .any(|args| args.iter().any(|v| v == "add"));
-            checked_after_add.store(added, Ordering::Release);
+            checked_after_add.set(added);
             false
         };
         assert!(activate_staged(
             &cfg(),
             "wlan-test".into(),
             None,
-            runner2.clone(),
+            runner.clone(),
             &StopToken::default(),
             &will_associate,
         )
         .is_err());
         assert!(
-            checked_after_add.load(Ordering::Acquire),
+            checked_after_add.get(),
             "will_associate() 必须在 connection add 之后、connection up 之前执行"
         );
-        let calls2 = runner2.calls.lock().unwrap();
-        assert!(!calls2.iter().any(|args| args.iter().any(|v| v == "up")));
-        assert!(calls2.iter().any(|args| args.iter().any(|v| v == "delete")));
+        let calls = runner.calls.lock().unwrap();
+        assert!(!calls.iter().any(|args| args.iter().any(|v| v == "up")));
+        assert!(!calls.iter().any(|args| args.iter().any(|v| v == "down")));
+        assert!(calls.iter().any(|args| args.iter().any(|v| v == "delete")));
     }
 }
