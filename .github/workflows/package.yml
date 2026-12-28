@@ -111,7 +111,8 @@ jobs:
           cache-on-failure: true
 
       - name: 验证桌面应用、互联 SDK 与依赖边界
-        run: bash scripts/verify.sh
+        # 桌面用例共用异步运行时，串行执行以减少计时与文件锁测试的相互干扰。
+        run: bash scripts/verify.sh --test-threads=1
 
       - name: Build Release Packages (tar.gz, DEB, AppImage)
         run: |
