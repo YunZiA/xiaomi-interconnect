@@ -25,6 +25,7 @@ const MISHARE_ALIASES: &[&str] = &[
     "miOneHopShare",
     "miOneHopShareBasic",
     "miOneHopShareAdvance",
+    "miNfcShare",
     "00270525",
     "00370E2E",
 ];
@@ -199,8 +200,6 @@ pub(crate) fn configure(
         share.app_id = Some(wire.app_id.into());
         share.platform_type = wire.platform_type;
         share.outbound_open_timeout = std::time::Duration::from_millis(share.wire_timeout_ms.into());
-        share.accept_p2p_upgrade_fallback = false;
-        share.lan_fallback_wire_service = None;
     } else if mode == DeviceMode::XiaomiPc {
         // 电脑模式默认试探 26009；环境变量可切换到其他已核对状态。
         if let Some(status) = pcmanager_lan_probe {
@@ -482,8 +481,11 @@ mod inline_tests {
             .wlan_profile(MISHARE_SERVICE_NAME)
             .expect("应登记 MacBook 互传 WLAN 线路");
         assert!(mac_profile.allow_p2p_upgrade);
-        assert!(!mac_profile.accept_p2p_upgrade_fallback);
-        assert!(mac_profile.lan_fallback_wire_service.is_none());
+        assert!(mac_profile.accept_p2p_upgrade_fallback);
+        assert_eq!(
+            mac_profile.lan_fallback_wire_service.as_deref(),
+            Some("com.miui.mishare.connectivity:miLyraShareTransfer")
+        );
         assert!(mac_profile.lan_fallback_probe_wire_service.is_none());
         let _ = std::fs::remove_dir_all(root);
     }

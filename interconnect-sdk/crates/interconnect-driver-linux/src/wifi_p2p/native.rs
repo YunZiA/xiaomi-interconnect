@@ -331,6 +331,30 @@ fn activate(
     activate_staged(cfg, iface, previous_uuid, runner, stop, &|| true)
 }
 
+fn parse_nmcli_ipv4(text: &str) -> Option<Ipv4Addr> {
+    text.lines().find_map(|line| {
+        let addr = line.trim().split('/').next()?.trim();
+        addr.parse::<Ipv4Addr>().ok()
+    })
+}
+
+fn read_interface_ipv4(
+    runner: &dyn Nmcli,
+    iface: &str,
+    stop: &StopToken,
+) -> Result<Ipv4Addr> {
+    let out = runner.run_cancellable(
+        &["-g", "IP4.ADDRESS", "device", "show", iface],
+        COMMAND_TIMEOUT,
+        stop,
+    )?;
+    if !out.status.success() {
+        bail!("读取接口 {iface} 的 DHCP IPv4 地址失败");
+    }
+    parse_nmcli_ipv4(&String::from_utf8_lossy(&out.stdout))
+        .with_context(|| format!("接口 {iface} 未获取到有效的 IPv4 地址"))
+}
+
 fn activate_staged(
     cfg: &P2pJoinConfig,
     iface: String,
@@ -340,15 +364,24 @@ fn activate_staged(
     will_associate: &dyn Fn() -> bool,
 ) -> Result<(Ipv4Addr, TemporaryConnection)> {
     stop.check()?;
-    let local_ip = if cfg.local_ip.trim().is_empty() {
-        DEFAULT_P2P_CLIENT_IP
+    let explicit_ip = if cfg.local_ip.trim().is_empty() {
+        None
     } else {
-        cfg.local_ip
-            .trim()
-            .parse::<Ipv4Addr>()
-            .context("无效的 P2P IPv4 地址")?
+        Some(
+            cfg.local_ip
+                .trim()
+                .parse::<Ipv4Addr>()
+                .context("无效的 P2P IPv4 地址")?,
+        )
     };
-    let address = format!("{local_ip}/24");
+    // 手机 SoftAP（role_pair_type=4）使用非 192.168.49.0/24 网段且通常不下发本机 IP，改走 DHCP 获取地址。
+    let is_go_subnet = cfg
+        .peer_ipv4
+        .map(|ip| ip.octets()[..3] == [192, 168, 49])
+        .unwrap_or(true);
+    let use_dhcp = explicit_ip.is_none() && !is_go_subnet;
+    let static_ip = explicit_ip.unwrap_or(DEFAULT_P2P_CLIENT_IP);
+    let address = format!("{static_ip}/24");
     let mut connection = TemporaryConnection {
         runner,
         profile: format!("xiaomi-p2p-gc-{}", uuid::Uuid::new_v4()),
@@ -385,10 +418,6 @@ fn activate_staged(
         "wpa-psk",
         "wifi-sec.psk",
         cfg.pwd.trim(),
-        "ipv4.method",
-        "manual",
-        "ipv4.addresses",
-        &address,
         "ipv4.never-default",
         "yes",
         "ipv4.ignore-auto-dns",
@@ -398,6 +427,11 @@ fn activate_staged(
         "ipv6.method",
         "ignore",
     ];
+    if use_dhcp {
+        add.extend(["ipv4.method", "auto"]);
+    } else {
+        add.extend(["ipv4.method", "manual", "ipv4.addresses", &address]);
+    }
     if valid_bssid(cfg.mac_addr.trim()) {
         add.extend(["wifi.bssid", cfg.mac_addr.trim()]);
     }
@@ -475,6 +509,11 @@ fn activate_staged(
         "Associated with phone's Wi-Fi Direct P2P Group Owner"
     );
     stop.check()?;
+    let local_ip = if use_dhcp {
+        read_interface_ipv4(connection.runner.as_ref(), &connection.iface, stop)?
+    } else {
+        static_ip
+    };
     Ok((local_ip, connection))
 }
 

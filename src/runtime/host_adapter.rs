@@ -17,6 +17,7 @@ use interconnect_core::driver_api::wifi_p2p::{
 };
 
 const PCMANAGER_TRANSFER_SERVICE: &str = "pcmanager:miLyraShareTransfer";
+const PCMANAGER_NFC_SHARE_SERVICE: &str = "pcmanager:miNfcShare";
 
 fn direct_mode_permits_action(mode: WifiDirectMode, switches_primary_wifi: bool) -> bool {
     match mode {
@@ -294,9 +295,12 @@ impl HostAdapter for ApplicationHostAdapter {
         {
             return false;
         }
-        // §5.4：小米电脑入站 pcmanager:miLyraShareTransfer 在手机侧无 52020 WLAN 回退分支；
-        // ConcurrentOnly 下即使同网也允许无损 HostAutonomousGo/JoinConcurrentGc，但严禁 JoinLegacySwitchSta。
-        if service == PCMANAGER_TRANSFER_SERVICE && config.device_mode == DeviceMode::XiaomiPc {
+        // §5.4：小米电脑入站 pcmanager:miLyraShareTransfer 与 NFC 一碰传入站 pcmanager:miNfcShare
+        // 在手机侧均无 52020 WLAN 回退分支；只要直连模式允许该动作，同网也放行 P2P 升级，
+        // 不受 prefer_lan_when_concurrent 拦截。
+        if (service == PCMANAGER_TRANSFER_SERVICE && config.device_mode == DeviceMode::XiaomiPc)
+            || service == PCMANAGER_NFC_SHARE_SERVICE
+        {
             return true;
         }
         !(peer_on_lan && advanced.prefer_lan_when_concurrent)

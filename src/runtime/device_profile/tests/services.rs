@@ -142,8 +142,12 @@ fn active_macbook_keeps_service_switches_and_protocol_roles_independent() {
         assert_eq!(share.app_id.as_deref(), Some("com.xiaomi.hyperConnect"));
         assert_eq!((share.platform_type, share.default_wire_trust, share.wire_timeout_ms), (5, 48, 15_000));
         assert_eq!(share.outbound_open_timeout, std::time::Duration::from_secs(15));
-        assert!(!share.further_confirm && share.allow_p2p_upgrade && !share.accept_p2p_upgrade_fallback);
-        assert!(share.lan_fallback_probe_wire_service.is_none() && share.lan_fallback_wire_service.is_none());
+        assert!(!share.further_confirm && share.allow_p2p_upgrade && share.accept_p2p_upgrade_fallback);
+        assert!(share.lan_fallback_probe_wire_service.is_none());
+        assert_eq!(
+            share.lan_fallback_wire_service.as_deref(),
+            Some("com.miui.mishare.connectivity:miLyraShareTransfer")
+        );
         assert_eq!(registry.wlan_profile("miShareBasic"), Some(share));
         assert_eq!(registry.wlan_profile("DistributedFile").unwrap().platform_type, 2);
     }

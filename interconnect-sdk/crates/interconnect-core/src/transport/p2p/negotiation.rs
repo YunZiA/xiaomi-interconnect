@@ -1079,7 +1079,8 @@ fn p2p_client_upgrade_reply(
     let role_select_type = query.map(|q| q.role_select_type).unwrap_or(0);
     // mi_connect_service 6.0.456.10 的 P2pRolePairInfo::ToString 与
     // ConnMediumsProtocol::ConvertToPb 确认字段 5..8 是网卡类型和链路传输模式。
-    // 当前后端仅能加入手机的 GO，使用单网卡 GC:GO 配置（0/1），不声明建组能力。
+    // 当前客户端路径可加入手机的 GO（role_pair_type=1, gc:go）或 SoftAP（role_pair_type=4, sta:soft-ap），
+    // 原样回传匹配的 role_pair_type，不声明建组能力。
     let p2p_role_pair = query.and_then(|q| q.p2p_role_pair.as_ref()).map(|peer| {
         LogiConnQueryP2pRolePairFrame {
             medium_type: 32,
@@ -1087,9 +1088,9 @@ fn p2p_client_upgrade_reply(
             role_pairs: peer
                 .role_pairs
                 .iter()
-                .filter(|role| role.role_pair_type == 1 && role.can_be_server)
+                .filter(|role| matches!(role.role_pair_type, 1 | 4) && role.can_be_server)
                 .map(|role| LogiConnP2pRolePairInfo {
-                    role_pair_type: 1, // 原生 gc:go 角色组合
+                    role_pair_type: role.role_pair_type,
                     priority: role.priority,
                     can_be_client: true,
                     can_be_server: false,
