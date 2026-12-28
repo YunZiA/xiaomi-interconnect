@@ -210,6 +210,10 @@ impl CloudStore {
     ) -> R {
         self.align_account(cx);
         let result = update(Arc::make_mut(&mut self.snapshot));
+        // 未确认状态只保护失败的同步结果。任何后续本地变更都拥有新的落盘语义。
+        Arc::make_mut(&mut self.snapshot)
+            .sync_errors
+            .content_unconfirmed = false;
         if persist {
             self.persist_current(cx);
         }
@@ -269,7 +273,7 @@ impl CloudStore {
                             preserve_local_changes(&baseline, &this.snapshot, &mut snapshot);
                         }
                         this.snapshot = Arc::new(snapshot);
-                        session.save_snapshot(this.snapshot.clone());
+                        session.save_snapshot_after_sync(this.snapshot.clone());
                         CloudSyncNotice::from_snapshot(&this.snapshot)
                     }
                     Err(err) => {
@@ -360,6 +364,42 @@ mod tests {
                 assert!(!store.syncing());
                 assert!(!store.finish_cache_load(None));
             });
+        });
+    }
+
+    #[gpui::test]
+    fn local_cloud_mutation_releases_unconfirmed_cache_guard(cx: &mut TestAppContext) {
+        let uid = "example-followup-cache-user";
+        let backend = TestBackend::with_cloud_account(uid);
+        let owner = cx.new(|cx| {
+            let initial = AppSnapshot {
+                logged_in: true,
+                account_user_id: uid.into(),
+                ..Default::default()
+            };
+            ViewServices::with_snapshot(backend.client.clone(), initial, cx)
+        });
+        owner.update(cx, |services, cx| {
+            let mut stale = CloudSnapshot {
+                user_id: uid.into(),
+                ..Default::default()
+            };
+            stale.sync_errors.content_unconfirmed = true;
+            stale.transfers.push(Default::default());
+            services
+                .cloud
+                .update(cx, |store, _| store.snapshot = Arc::new(stale));
+
+            services.update_cloud(cx, false, |snapshot| {
+                snapshot.transfers.clear();
+            });
+            assert!(!services.cloud_snapshot(cx).sync_errors.content_unconfirmed);
+
+            let session = services.cloud_session(cx);
+            session.save_snapshot_with_order(services.cloud_snapshot(cx), 1, 1);
+            let disk = backend.client.cloud().load_snapshot(uid).unwrap();
+            assert!(disk.transfers.is_empty());
+            assert!(!disk.sync_errors.content_unconfirmed);
         });
     }
 

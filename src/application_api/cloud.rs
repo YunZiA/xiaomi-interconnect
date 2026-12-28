@@ -135,12 +135,29 @@ impl CloudSession {
         }
     }
 
-    /// 后台写入与退登共用账号锁。同步分配单调写序号并在锁内严格单调提交，避免乱序旧快照覆盖新内容。
+    /// 本地业务变更写入缓存。同步失败留下的临时保护标记不会延续到后续已确认变更。
     pub(crate) fn save_snapshot(&self, snapshot: Arc<CloudSnapshot>) {
+        self.save_snapshot_inner(snapshot, false);
+    }
+
+    /// 写入全量同步结果。状态未知时保留本轮标记，禁止它覆盖尚未读完的旧缓存。
+    pub(crate) fn save_snapshot_after_sync(&self, snapshot: Arc<CloudSnapshot>) {
+        self.save_snapshot_inner(snapshot, true);
+    }
+
+    /// 后台写入与退登共用账号锁。同步分配单调写序号并在锁内严格单调提交，避免乱序旧快照覆盖新内容。
+    fn save_snapshot_inner(&self, snapshot: Arc<CloudSnapshot>, preserve_unconfirmed: bool) {
         use std::sync::atomic::Ordering;
         if snapshot.user_id != self.uid || !self.is_current() {
             return;
         }
+        let snapshot = if !preserve_unconfirmed && snapshot.sync_errors.content_unconfirmed {
+            let mut snapshot = (*snapshot).clone();
+            snapshot.sync_errors.content_unconfirmed = false;
+            Arc::new(snapshot)
+        } else {
+            snapshot
+        };
         // 受保护快照只需通知后台清理旧缓存，无需为落盘回传解密后的正文和缩略图。
         let snapshot = if snapshot.content_scope() != CloudContentScope::Plain {
             Arc::new(CloudSnapshot {
