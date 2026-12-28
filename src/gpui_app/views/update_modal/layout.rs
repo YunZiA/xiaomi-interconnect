@@ -1,7 +1,7 @@
 //! 弹窗固定标题和操作区，仅让跨版本更新日志在面板内滚动。
 
 use gpui::{
-    div, img, prelude::*, px, Context, Div, FontWeight, Render, Role, Stateful, StyledImage, Window,
+    div, img, prelude::*, px, Context, Div, FontWeight, Render, Stateful, StyledImage, Window,
 };
 
 use super::UpdateModal;
@@ -11,9 +11,9 @@ use crate::application_api::{
 };
 use crate::gpui_app::assets::app_icon;
 use crate::gpui_app::components::{
-    ui_button, ui_fraction_bar, ui_icon_button, ui_popover_backdrop, ui_popover_surface,
-    ButtonSize, ButtonVariant, FONT_BODY_COMPACT, FONT_CAPTION, FONT_PAGE_TITLE, RADIUS_CARD_SM,
-    RADIUS_DIALOG,
+    ui_button, ui_fraction_bar, ui_icon_button, ui_modal_dialog, ui_popover_backdrop,
+    ui_popover_surface, ButtonSize, ButtonVariant, FocusScopeExt, IconButtonExt,
+    FONT_BODY_COMPACT, FONT_CAPTION, FONT_PAGE_TITLE, RADIUS_CARD_SM, RADIUS_DIALOG,
 };
 use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page::PageEvent;
@@ -36,8 +36,6 @@ impl Render for UpdateModal {
         let confirming = self.confirm.is_confirming(&target.build_id);
         let mut panel = ui_popover_surface("update-dialog", palette)
             .debug_selector(|| "update-dialog".into())
-            .role(Role::Dialog)
-            .aria_label(crate::i18n::tr("软件更新", "Software Update"))
             .relative()
             .w(px(448.0))
             .rounded(px(RADIUS_DIALOG))
@@ -58,9 +56,11 @@ impl Render for UpdateModal {
                     palette.text_secondary,
                     palette,
                 )
+                .with_hint(
+                    crate::i18n::tr("关闭更新提示", "Close update dialog"),
+                    palette,
+                )
                 .debug_selector(|| "update-close".into())
-                .role(Role::Button)
-                .aria_label(crate::i18n::tr("关闭更新提示", "Close update dialog"))
                 .absolute()
                 .top(px(10.))
                 .right(px(10.))
@@ -151,7 +151,12 @@ impl Render for UpdateModal {
         .flex()
         .items_center()
         .justify_center()
-        .child(panel.child(actions))
+        .focus_trap_scope(20, &self.trap_focus, cx)
+        .child(ui_modal_dialog(
+            "update-modal-dialog",
+            crate::i18n::tr("软件更新", "Software Update"),
+            panel.child(actions),
+        ))
         .into_any_element()
     }
 }

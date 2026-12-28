@@ -69,7 +69,7 @@ pub struct ChannelRpcServer {
     pub(crate) response_user_security_key: [u8; 32],
     pub(crate) proxy_secret_key: Option<[u8; 32]>,
     pub(crate) listener: Option<XiaomiKcpListener>,
-    proxy_assembler: std::sync::Mutex<Option<ProxyFragmentAssembler>>,
+    proxy_assembler: crate::util::lock_policy::CacheMutex<Option<ProxyFragmentAssembler>>,
 }
 
 pub struct ChannelSocketEndpoint {
@@ -196,7 +196,7 @@ impl ChannelRpcServer {
             response_user_security_key,
             proxy_secret_key: None,
             listener: Some(listener),
-            proxy_assembler: std::sync::Mutex::new(None),
+            proxy_assembler: crate::util::lock_policy::CacheMutex::new(None, "通道代理分片重组器"),
         })
     }
 
@@ -229,7 +229,7 @@ impl ChannelRpcServer {
             response_user_security_key,
             proxy_secret_key: Some(proxy_key),
             listener: None,
-            proxy_assembler: std::sync::Mutex::new(None),
+            proxy_assembler: crate::util::lock_policy::CacheMutex::new(None, "通道代理分片重组器"),
         })
     }
 
@@ -289,10 +289,7 @@ impl ChannelRpcServer {
             let assembled = if decoded.count == 1 {
                 decoded.plaintext
             } else {
-                let mut guard = self
-                    .proxy_assembler
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner());
+                let mut guard = self.proxy_assembler.lock();
                 ProxyFragmentAssembler::feed(
                     &mut guard,
                     decoded.index,
@@ -316,10 +313,7 @@ impl ChannelRpcServer {
                 let assembled = if frag_count == 1 {
                     chunk
                 } else {
-                    let mut guard = self
-                        .proxy_assembler
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner());
+                    let mut guard = self.proxy_assembler.lock();
                     ProxyFragmentAssembler::feed(&mut guard, frag_index, frag_count, chunk)?
                 };
                 if let Ok(inner) = unwrap_packet_bytes(&assembled) {

@@ -4,7 +4,7 @@ mod layout;
 
 use std::collections::HashSet;
 
-use gpui::{Context, Window};
+use gpui::{Context, FocusHandle, Window};
 
 use crate::application_api::{events::Domain, InstallCapability, UpdaterPhase, UpdaterView};
 use crate::gpui_app::store::{ConfirmGuard, Confirmable, ViewServices};
@@ -13,6 +13,7 @@ use crate::gpui_app::views::page::{impl_page_services, PageEvent, WorkspacePage}
 pub(crate) struct UpdateModal {
     services: ViewServices,
     confirm: ConfirmGuard,
+    trap_focus: FocusHandle,
     /// 只在当前工作台存续期间去重。「忽略此版本」另由后台持久化。
     shown_builds: HashSet<String>,
     applying: bool,
@@ -57,9 +58,15 @@ impl UpdateModal {
         Self {
             services,
             confirm: Default::default(),
+            trap_focus: cx.focus_handle(),
             shown_builds: HashSet::new(),
             applying: false,
         }
+    }
+
+    /// 返回更新弹窗模态焦点陷阱句柄，供工作台在打开弹窗时聚焦。
+    pub(crate) fn trap_focus(&self) -> FocusHandle {
+        self.trap_focus.clone()
     }
 
     /// 后台静默下载期间不抢焦点，安装包就绪后再提示。手动查看不受去重限制。
@@ -163,7 +170,7 @@ impl UpdateModal {
         cx.spawn(
             async move |this, cx| match client.updater().apply_ready(true).await {
                 Ok(outcome) if outcome.restarting => {
-                    let _ = cx.update(|cx| {
+                    cx.update(|cx| {
                         let _ = win_handle.update(cx, |_, window, _| window.remove_window());
                         cx.quit();
                     });

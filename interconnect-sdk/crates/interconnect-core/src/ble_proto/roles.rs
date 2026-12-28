@@ -7,15 +7,38 @@ use crate::driver_api::{
     BleScanObservation, BleScanSession, BleStatus, GattConnectionId, GattNotificationTarget,
     GattPeripheralSession, GattServiceConfig,
 };
-use std::sync::{Arc, Mutex};
+use crate::util::lock_policy::CacheMutex;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
-#[derive(Default)]
 pub struct BleRoles {
-    state: Mutex<RoleState>,
+    state: CacheMutex<RoleState>,
     scan_operation: tokio::sync::Mutex<()>,
     adv_operation: tokio::sync::Mutex<()>,
     peripheral_operation: tokio::sync::Mutex<()>,
+}
+
+impl Default for BleRoles {
+    fn default() -> Self {
+        Self {
+            state: CacheMutex::with_repair(RoleState::default(), "BLE 角色状态", repair_role_state),
+            scan_operation: tokio::sync::Mutex::new(()),
+            adv_operation: tokio::sync::Mutex::new(()),
+            peripheral_operation: tokio::sync::Mutex::new(()),
+        }
+    }
+}
+
+fn repair_role_state(state: &mut RoleState) {
+    let old = std::mem::take(state);
+    if let Some(manager) = &old.sessions {
+        manager.deactivate();
+    }
+    if let Some(peripheral) = &old.resources.peripheral {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| peripheral.deactivate())).is_err() {
+            tracing::error!("BLE 角色状态自愈时撤销外设异常");
+        }
+    }
 }
 
 #[derive(Default)]
@@ -95,7 +118,7 @@ impl RoleState {
 
 impl BleRoles {
     pub fn begin(&self, generation: u64) -> RoleResources {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         let old = state.drain();
         state.generation = Some(generation);
         state.failure = None;
@@ -103,16 +126,15 @@ impl BleRoles {
     }
 
     pub fn finish(&self, generation: u64) -> Option<RoleResources> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         (state.generation == Some(generation)).then(|| state.drain())
     }
 
     /// 只用于尚未提交的启动代次。丢弃可能因为原生回调 panic 而毒化的角色状态，不读取其中的能力声明。
     pub(crate) fn abort_start(&self, generation: u64) -> Option<RoleResources> {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.state.lock();
         if state.generation != Some(generation) { return None; }
         let old = std::mem::take(&mut *state);
-        self.state.clear_poison();
         drop(state);
         let mut resources = old.resources;
         if let Some(manager) = old.sessions { resources.sessions = Some(manager); }
@@ -126,7 +148,7 @@ impl BleRoles {
     }
 
     pub fn stop(&self) -> RoleResources {
-        self.state.lock().unwrap().drain()
+        self.state.lock().drain()
     }
 
     pub fn install_driver(
@@ -134,7 +156,7 @@ impl BleRoles {
         generation: u64,
         driver: Arc<dyn BleDriver>,
     ) -> Option<Arc<BleSessionManager>> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         if state.generation != Some(generation) || state.driver.is_some() {
             return None;
         }
@@ -147,12 +169,12 @@ impl BleRoles {
 
     /// 中心角色的连接入口；停止后立即不可用，不保留过期的平台适配器。
     pub fn link(&self) -> Option<Arc<BleSessionManager>> {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock();
         state.driver.as_ref()?.capabilities().connect.then(|| state.sessions.clone()).flatten()
     }
 
     fn driver_for(&self, generation: u64) -> anyhow::Result<Arc<dyn BleDriver>> {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock();
         anyhow::ensure!(state.generation == Some(generation), "BLE 运行代次已失效");
         state
             .driver
@@ -162,33 +184,33 @@ impl BleRoles {
     }
 
     pub fn set_failure(&self, generation: u64, failure: BleStatus) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         if state.generation == Some(generation) {
             state.failure = Some(failure);
         }
     }
 
     pub fn generation(&self) -> Option<u64> {
-        self.state.lock().unwrap().generation
+        self.state.lock().generation
     }
 
     pub(crate) fn manufacturer_supported(&self, generation: u64) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock();
         state.generation == Some(generation) && state.driver.as_ref().is_some_and(|driver| driver.capabilities().advertise_manufacturer)
     }
 
     pub(crate) fn manufacturer_active(&self, generation: u64) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock();
         state.generation == Some(generation) && (state.resources.advertiser.is_some() || state.advertiser_updating.is_some())
     }
 
     pub(crate) fn extended_advertising_active(&self, generation: u64) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock();
         state.generation == Some(generation) && state.extended_advertising()
     }
 
     pub fn update_info(&self, expected_generation: Option<u64>, info: Option<BleAdapterInfo>) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         if state.generation == expected_generation && state.info != info {
             tracing::debug!("BLE 适配器诊断信息已更新");
             state.info = info;
@@ -198,7 +220,7 @@ impl BleRoles {
     }
 
     pub fn snapshot(&self) -> (BleStatus, Option<BleAdapterInfo>) {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock();
         let capabilities = state.current_capabilities();
         // 驱动存活时实时读取其当前适配器状态，避免开关蓝牙后继续返回安装时刻的静态快照。
         let info = state
@@ -235,10 +257,10 @@ impl BleRoles {
     ) -> anyhow::Result<()> {
         let _operation = self.peripheral_operation.lock().await;
         let driver = self.driver_for(generation)?;
-        anyhow::ensure!(self.state.lock().unwrap().resources.peripheral.is_none(), "BLE 外设已启动");
+        anyhow::ensure!(self.state.lock().resources.peripheral.is_none(), "BLE 外设已启动");
         let mut server = driver.start_peripheral(config).await?;
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             if state.generation == Some(generation) {
                 state.resources.peripheral = Some(server);
                 return Ok(());
@@ -255,12 +277,12 @@ impl BleRoles {
     ) -> anyhow::Result<()> {
         let _operation = self.scan_operation.lock().await;
         let driver = self.driver_for(generation)?;
-        anyhow::ensure!(self.state.lock().unwrap().resources.scanner.is_none(), "BLE 扫描已启动");
+        anyhow::ensure!(self.state.lock().resources.scanner.is_none(), "BLE 扫描已启动");
         let mut scanner = driver.start_scanner(BleScanConfig {
             mode: Default::default(), filter: XiaomiBleAdvertisement::scan_filter(), observations: tx,
         }).await?;
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             if state.generation == Some(generation) {
                 state.resources.scanner = Some(scanner);
                 return Ok(());
@@ -280,7 +302,7 @@ impl BleRoles {
         let driver = self.driver_for(generation)?;
         let config = builder.driver_config();
         let existing = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             anyhow::ensure!(state.generation == Some(generation), "BLE 运行代次已失效");
             let existing = state.resources.advertiser.take();
             // 更新期间仍保持原广播能力，避免暂时借出的角色令业务发布句柄失效。
@@ -296,14 +318,14 @@ impl BleRoles {
         };
         if let Err(err) = result {
             {
-                let mut state = self.state.lock().unwrap();
+                let mut state = self.state.lock();
                 if state.generation == Some(generation) { state.advertiser_updating = None; }
             }
             advertiser.stop().await;
             return Err(err);
         }
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             if state.generation == Some(generation) {
                 state.advertiser_updating = None;
                 state.resources.advertiser = Some(advertiser);
@@ -316,7 +338,7 @@ impl BleRoles {
 
     /// 通过指定运行代次的外设发送通知，旧处理任务不能访问新外设。
     pub fn accepts_connection(&self, generation: u64, peer: &str) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock();
         state.generation == Some(generation) && state.resources.peripheral.as_ref()
             .is_some_and(|server| server.connection_active(&GattConnectionId(peer.into())))
     }
@@ -329,7 +351,7 @@ impl BleRoles {
 
     pub(crate) fn try_notify(&self, generation: u64, peer: &str, packet: &[u8], reset_seq: bool) -> crate::driver_api::GattResult<()> {
         use crate::driver_api::GattRequestError;
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock();
         if state.generation != Some(generation) || peer.is_empty() {
             return Err(GattRequestError::Disconnected);
         }

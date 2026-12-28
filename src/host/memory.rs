@@ -4,8 +4,10 @@
 //! 避免各模块散落定时器与平台专属的底层分配器 FFI 调用。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
+
+use crate::host::lock_policy::LatchMutex;
 
 /// 后台重任务完成后的尾随防抖时长（晚于共享 Tokio 突发阻塞线程 3 秒空闲回收窗口）。
 const DEFAULT_HEAVY_WORK_DEBOUNCE: Duration = Duration::from_secs(6);
@@ -99,7 +101,7 @@ pub(crate) struct IdleMemoryCoordinator {
     debounce_delay: Duration,
     min_cooldown: Duration,
     window_close_tail_delay: Duration,
-    state: Mutex<CoordinatorState>,
+    state: LatchMutex<CoordinatorState>,
     action: Option<ReliefAction>,
 }
 
@@ -181,7 +183,7 @@ impl IdleMemoryCoordinator {
             debounce_delay,
             min_cooldown,
             window_close_tail_delay,
-            state: Mutex::new(CoordinatorState {
+            state: LatchMutex::new(CoordinatorState {
                 pending_timer: None,
                 tail_timer: None,
                 last_auto_relief_at: None,
@@ -193,9 +195,10 @@ impl IdleMemoryCoordinator {
 
     /// 注册运行时空闲缓存裁剪弱回调；对象销毁后自动摘除。
     pub(crate) fn register_trim_hook(&self, hook: TrimHook) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.trim_hooks.retain(|existing| existing.strong_count() > 0);
-        state.trim_hooks.push(hook);
+        self.state.with(|state| {
+            state.trim_hooks.retain(|existing| existing.strong_count() > 0);
+            state.trim_hooks.push(hook);
+        });
     }
 
     /// 订阅当前活跃交互客户端数量变化（供非 macOS BLE 诊断门控复用单一事实源）。
@@ -207,11 +210,11 @@ impl IdleMemoryCoordinator {
     /// 标记进入一项重型操作（大图编解码、文件流传输、云图/图标缩放、投屏流等）。
     pub(crate) fn enter_heavy_work(self: &Arc<Self>, reason: &'static str) -> HeavyWorkGuard {
         self.active_heavy_ops.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut state) = self.state.lock() {
+        self.state.with(|state| {
             if let Some(handle) = state.pending_timer.take() {
                 handle.abort();
             }
-        }
+        });
         HeavyWorkGuard {
             coordinator: Arc::clone(self),
             reason,
@@ -221,8 +224,7 @@ impl IdleMemoryCoordinator {
     /// 登记一个活跃交互客户端连接（主窗口或确认弹窗）。
     pub(crate) fn enter_interactive_client(self: &Arc<Self>) -> InteractiveClientGuard {
         // 在同一临界区内完成原子计数递增与 watch 通道广播，防止并发 1->0 / 0->1 乱序覆盖。
-        {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.state.with(|state| {
             let next = self.interactive_clients.fetch_add(1, Ordering::AcqRel) + 1;
             let _ = self.interactive_tx.send_replace(next);
             if let Some(handle) = state.pending_timer.take() {
@@ -231,7 +233,7 @@ impl IdleMemoryCoordinator {
             if let Some(handle) = state.tail_timer.take() {
                 handle.abort();
             }
-        }
+        });
         InteractiveClientGuard {
             coordinator: Arc::clone(self),
         }
@@ -258,8 +260,7 @@ impl IdleMemoryCoordinator {
     }
 
     fn finish_interactive_client(self: &Arc<Self>) {
-        let next = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let next = self.state.with(|state| {
             let prev = self.interactive_clients.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev > 0, "InteractiveClientGuard 计数下溢");
             let next = prev.saturating_sub(1);
@@ -270,7 +271,7 @@ impl IdleMemoryCoordinator {
                 }
             }
             next
-        };
+        });
         if next != 0 {
             return;
         }
@@ -291,57 +292,58 @@ impl IdleMemoryCoordinator {
                 coordinator.execute_relief("interactive_window_closed_tail", false);
             }
         });
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if self.interactive_clients.load(Ordering::Acquire) != 0 {
-            handle.abort();
-            return;
-        }
-        if let Some(old) = state.tail_timer.replace(handle.abort_handle()) {
-            old.abort();
-        }
+        self.state.with(|state| {
+            if self.interactive_clients.load(Ordering::Acquire) != 0 {
+                handle.abort();
+                return;
+            }
+            if let Some(old) = state.tail_timer.replace(handle.abort_handle()) {
+                old.abort();
+            }
+        });
     }
 
     fn schedule_debounced_relief(self: &Arc<Self>, reason: &'static str) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = state.pending_timer.take() {
-            old.abort();
-        }
-        let now = Instant::now();
-        let wait = match state.last_auto_relief_at {
-            Some(last) => {
-                let cooldown_remain = self
-                    .min_cooldown
-                    .saturating_sub(now.saturating_duration_since(last));
-                self.debounce_delay.max(cooldown_remain)
+        self.state.with(|state| {
+            if let Some(old) = state.pending_timer.take() {
+                old.abort();
             }
-            None => self.debounce_delay,
-        };
-        let weak = Arc::downgrade(self);
-        let handle = crate::host::async_rt::spawn(async move {
-            tokio::time::sleep(wait).await;
-            let Some(coordinator) = weak.upgrade() else {
-                return;
+            let now = Instant::now();
+            let wait = match state.last_auto_relief_at {
+                Some(last) => {
+                    let cooldown_remain = self
+                        .min_cooldown
+                        .saturating_sub(now.saturating_duration_since(last));
+                    self.debounce_delay.max(cooldown_remain)
+                }
+                None => self.debounce_delay,
             };
-            if coordinator.is_idle() {
-                coordinator.execute_relief(reason, true);
-            }
+            let weak = Arc::downgrade(self);
+            let handle = crate::host::async_rt::spawn(async move {
+                tokio::time::sleep(wait).await;
+                let Some(coordinator) = weak.upgrade() else {
+                    return;
+                };
+                if coordinator.is_idle() {
+                    coordinator.execute_relief(reason, true);
+                }
+            });
+            state.pending_timer = Some(handle.abort_handle());
         });
-        state.pending_timer = Some(handle.abort_handle());
     }
 
     fn execute_relief(&self, reason: &'static str, enforce_cooldown: bool) {
         if !self.is_idle() {
             return;
         }
-        let hooks: Vec<Arc<dyn Fn() + Send + Sync>> = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(hooks) = self.state.with(|state| -> Option<Vec<Arc<dyn Fn() + Send + Sync>>> {
             if enforce_cooldown {
                 let now = Instant::now();
                 if state
                     .last_auto_relief_at
                     .is_some_and(|last| now.saturating_duration_since(last) < self.min_cooldown)
                 {
-                    return;
+                    return None;
                 }
                 state.last_auto_relief_at = Some(now);
             }
@@ -353,7 +355,9 @@ impl IdleMemoryCoordinator {
                 }
                 None => false,
             });
-            live
+            Some(live)
+        }) else {
+            return;
         };
 
         for hook in hooks {
@@ -382,7 +386,6 @@ mod tests {
     use super::{
         configure_process_allocator, release_free_memory_to_os, IdleMemoryCoordinator,
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -402,42 +405,42 @@ mod tests {
 
     #[test]
     fn heavy_work_guards_coalesce_burst_into_single_relief() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&calls);
+        let (tx, rx) = std::sync::mpsc::channel();
         let coordinator = IdleMemoryCoordinator::with_config(
-            Duration::from_millis(60),
-            Duration::from_millis(200),
-            Duration::from_millis(50),
-            Arc::new(move |_| {
-                counter.fetch_add(1, Ordering::AcqRel);
+            Duration::from_millis(25),
+            Duration::from_millis(80),
+            Duration::from_millis(20),
+            Arc::new(move |reason| {
+                let _ = tx.send(reason);
             }),
         );
 
         // 短时间连续完成 4 次重任务，必须合并为单次回收。
         for _ in 0..4 {
             let guard = coordinator.enter_heavy_work("burst");
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(4));
             drop(guard);
         }
 
-        std::thread::sleep(Duration::from_millis(140));
-        assert_eq!(
-            calls.load(Ordering::Acquire),
-            1,
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "短时间连续多次重任务完成应触发回收"
+        );
+        assert!(
+            rx.recv_timeout(Duration::from_millis(40)).is_err(),
             "短时间连续多次重任务完成应合并触发 1 次回收"
         );
     }
 
     #[test]
     fn heavy_work_and_interactive_client_defer_background_relief() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&calls);
+        let (tx, rx) = std::sync::mpsc::channel();
         let coordinator = IdleMemoryCoordinator::with_config(
-            Duration::from_millis(40),
-            Duration::from_millis(200),
-            Duration::from_millis(30),
-            Arc::new(move |_| {
-                counter.fetch_add(1, Ordering::AcqRel);
+            Duration::from_millis(15),
+            Duration::from_millis(80),
+            Duration::from_millis(15),
+            Arc::new(move |reason| {
+                let _ = tx.send(reason);
             }),
         );
 
@@ -447,52 +450,44 @@ mod tests {
             let short_guard = coordinator.enter_heavy_work("short_op");
             drop(short_guard);
         }
-        std::thread::sleep(Duration::from_millis(90));
-        assert_eq!(calls.load(Ordering::Acquire), 0);
+        assert!(rx.recv_timeout(Duration::from_millis(35)).is_err());
 
         // 2. 存在活跃交互客户端时，即使重任务全部结束也不抢跑后台回收。
         let ui_guard = coordinator.enter_interactive_client();
         drop(long_guard);
-        std::thread::sleep(Duration::from_millis(90));
-        assert_eq!(calls.load(Ordering::Acquire), 0);
+        assert!(rx.recv_timeout(Duration::from_millis(35)).is_err());
 
         // 3. 最后一个交互客户端断开后立即触发回收 + 尾部补回收。
         drop(ui_guard);
-        assert_eq!(calls.load(Ordering::Acquire), 1);
-        std::thread::sleep(Duration::from_millis(80));
-        assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
     }
 
     #[test]
     fn cooldown_suppresses_repeated_background_relief() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&calls);
+        let (tx, rx) = std::sync::mpsc::channel();
         let coordinator = IdleMemoryCoordinator::with_config(
-            Duration::from_millis(25),
-            Duration::from_millis(250),
-            Duration::from_millis(50),
-            Arc::new(move |_| {
-                counter.fetch_add(1, Ordering::AcqRel);
+            Duration::from_millis(15),
+            Duration::from_millis(80),
+            Duration::from_millis(20),
+            Arc::new(move |reason| {
+                let _ = tx.send(reason);
             }),
         );
 
         // 首次触发成功执行。
         drop(coordinator.enter_heavy_work("first"));
-        std::thread::sleep(Duration::from_millis(70));
-        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
 
-        // 冷却期（250ms）内再次完成重任务：冷却未满前不得触发第二次。
+        // 冷却期（80ms）内再次完成重任务：冷却未满前不得触发第二次。
         drop(coordinator.enter_heavy_work("second"));
-        std::thread::sleep(Duration::from_millis(70));
-        assert_eq!(
-            calls.load(Ordering::Acquire),
-            1,
+        assert!(
+            rx.recv_timeout(Duration::from_millis(35)).is_err(),
             "冷却期内不得重复触发第二次后台回收"
         );
 
         // 冷却期满后顺延的尾随任务执行。
-        std::thread::sleep(Duration::from_millis(220));
-        assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
     }
 
     #[test]

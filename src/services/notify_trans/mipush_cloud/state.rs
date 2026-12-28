@@ -3,7 +3,8 @@
 use super::{PersistedMiPushState, PersistedPeerKeyEntry, mipush_cloud_worker_loop};
 #[cfg(test)]
 use super::NotifyTransService;
-use std::{collections::{HashSet, BTreeMap}, path::{Path, PathBuf}, net::TcpStream, sync::{Arc, Mutex}};
+use crate::host::lock_policy::CriticalMutex;
+use std::{collections::{HashSet, BTreeMap}, path::{Path, PathBuf}, net::TcpStream, sync::Arc};
 use anyhow::Context;
 use base64::Engine;
 
@@ -20,14 +21,25 @@ pub(crate) type CloudCredentialProvider =
     Arc<dyn Fn() -> Option<CloudAccountCredential> + Send + Sync>;
 
 /// 每个通知服务实例独占云连接、订阅队列与账号代次。工作者仅持有该状态，不持有 Runtime。
-#[derive(Default)]
 pub(crate) struct MiPushCloud {
-    pub(super) pending_peers: Mutex<HashSet<String>>,
-    pub(super) worker_started: Mutex<bool>,
-    pub(super) subscribed_peers: Mutex<HashSet<String>>,
-    pub(super) account: Mutex<CloudAccountSession>,
+    pub(super) pending_peers: CriticalMutex<HashSet<String>>,
+    pub(super) worker_started: CriticalMutex<bool>,
+    pub(super) subscribed_peers: CriticalMutex<HashSet<String>>,
+    pub(super) account: CriticalMutex<CloudAccountSession>,
     // 投递可能锁定通知服务的 peers；不能持有 account 锁执行投递。
-    pub(super) delivery_gate: Mutex<()>,
+    pub(super) delivery_gate: CriticalMutex<()>,
+}
+
+impl Default for MiPushCloud {
+    fn default() -> Self {
+        Self {
+            pending_peers: CriticalMutex::new(HashSet::new(), "云通知待订阅队列"),
+            worker_started: CriticalMutex::new(false, "云通知工作者租约"),
+            subscribed_peers: CriticalMutex::new(HashSet::new(), "云通知订阅状态"),
+            account: CriticalMutex::new(CloudAccountSession::default(), "云通知账号会话"),
+            delivery_gate: CriticalMutex::new((), "云通知投递门禁"),
+        }
+    }
 }
 
 impl MiPushCloud {
@@ -76,13 +88,13 @@ pub(crate) fn activate_account_session(
     credential_provider: CloudCredentialProvider,
 ) {
     if !cloud.healthy() { return; }
-    let Ok(_delivery) = crate::host::lock_policy::lock_required(&cloud.delivery_gate, "云通知投递门禁") else { return; };
-    let Ok(mut session) = crate::host::lock_policy::lock_required(&cloud.account, "云通知账号会话") else { return; };
+    let Ok(_delivery) = cloud.delivery_gate.lock() else { return; };
+    let Ok(mut session) = cloud.account.lock() else { return; };
     if session.user_id.as_deref() != Some(user_id) || session.data_dir.as_deref() != Some(data_dir)
     {
         session.invalidate();
-        let Ok(mut pending) = crate::host::lock_policy::lock_required(&cloud.pending_peers, "云通知待订阅队列") else { return; };
-        let Ok(mut subscribed) = crate::host::lock_policy::lock_required(&cloud.subscribed_peers, "云通知订阅状态") else { return; };
+        let Ok(mut pending) = cloud.pending_peers.lock() else { return; };
+        let Ok(mut subscribed) = cloud.subscribed_peers.lock() else { return; };
         pending.clear();
         subscribed.clear();
     }
@@ -99,7 +111,7 @@ pub(super) fn load_session_credential(
 ) -> anyhow::Result<CloudAccountCredential> {
     anyhow::ensure!(cloud.healthy(), "云通知状态锁已毒化");
     let (expected_user, provider) = {
-        let session = crate::host::lock_policy::lock_required(&cloud.account, "云通知账号会话")?;
+        let session = cloud.account.lock()?;
         anyhow::ensure!(session.generation == generation, "云通知账号会话已变化");
         let user_id = session.user_id.clone().context("云通知账号已退出")?;
         let provider = session
@@ -117,11 +129,13 @@ pub(super) fn load_session_credential(
 /// 使旧会话的所有回调立即失效，并关闭阻塞在读取上的长连接。
 pub(crate) fn deactivate_account_session(cloud: &MiPushCloud) {
     // 毒化后仍必须关闭旧流并丢弃任务；仅用于破坏性撤销，保留毒化标记，不允许重新激活。
-    let _delivery = cloud.delivery_gate.lock().unwrap_or_else(|e| e.into_inner());
-    let mut session = cloud.account.lock().unwrap_or_else(|e| e.into_inner());
-    session.invalidate();
-    cloud.pending_peers.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    cloud.subscribed_peers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    cloud.delivery_gate.teardown(|_| {
+        cloud.account.teardown(|session| {
+            session.invalidate();
+            cloud.pending_peers.teardown(|pending| pending.clear());
+            cloud.subscribed_peers.teardown(|subscribed| subscribed.clear());
+        });
+    });
 }
 
 pub(crate) fn clear_account_session(cloud: &MiPushCloud, data_dir: &Path) {
@@ -139,7 +153,7 @@ pub(crate) fn clear_account_session(cloud: &MiPushCloud, data_dir: &Path) {
 }
 
 pub(super) fn is_current_session(cloud: &MiPushCloud, generation: u64) -> bool {
-    cloud.healthy() && crate::host::lock_policy::lock_required(&cloud.account, "云通知账号会话")
+    cloud.healthy() && cloud.account.lock()
         .is_ok_and(|session| session.is_current(generation))
 }
 
@@ -188,9 +202,11 @@ mod account_session_tests {
             fixture_credential_provider("fixture-next-account"),
         );
         assert!(service.cloud.account.is_poisoned());
-        let session = service.cloud.account.lock().err().expect("账号会话必须保持毒化").into_inner();
-        assert!(session.user_id.is_none());
-        assert!(session.data_dir.is_none());
+        assert!(service.cloud.account.lock().is_err());
+        service.cloud.account.teardown(|session| {
+            assert!(session.user_id.is_none());
+            assert!(session.data_dir.is_none());
+        });
     }
 
     #[test]
@@ -245,7 +261,7 @@ mod account_session_tests {
     fn load_session_credential_reads_live_memory_provider_and_rejects_stale_or_mismatched_user() {
         let service = Arc::new(NotifyTransService::new());
         let root = PathBuf::from("fixture-live-cred");
-        let live_cred = Arc::new(Mutex::new(Some(CloudAccountCredential {
+        let live_cred = Arc::new(std::sync::Mutex::new(Some(CloudAccountCredential {
             user_id: "fixture-user-1".into(),
             c_user_id: "c-user-1".into(),
             pass_token: "pass-v1".into(),
@@ -295,14 +311,14 @@ mod account_session_tests {
 /// 判断当前是否允许运行云端 MiPush 通知流转（受总开关与通知流转开关控制）。
 pub(super) fn is_cloud_relay_enabled(cloud: &MiPushCloud) -> bool {
     if !cloud.healthy() { return false; }
-    let Ok(session) = crate::host::lock_policy::lock_required(&cloud.account, "云通知账号会话") else { return false; };
+    let Ok(session) = cloud.account.lock() else { return false; };
     let service = session.service.upgrade();
     service.is_some_and(|service| service.is_relay_enabled())
 }
 
 /// 清空云端已订阅设备集合，使通知流转重新开启后能重新向云端注册订阅。
 pub(crate) fn clear_subscribed_cloud_peers(cloud: &MiPushCloud) {
-    if let Ok(mut peers) = crate::host::lock_policy::lock_required(&cloud.subscribed_peers, "云通知订阅状态") {
+    if let Ok(mut peers) = cloud.subscribed_peers.lock() {
         peers.clear();
     }
 }
@@ -312,7 +328,7 @@ pub(crate) fn clear_subscribed_cloud_peers(cloud: &MiPushCloud) {
 /// 拉起后台 MiPush 长连接接收线程。
 pub(crate) fn ensure_mipush_cloud_subscriber(cloud: &Arc<MiPushCloud>, peer_device_id: &str) {
     if !cloud.healthy() { return; }
-    let Ok(session) = crate::host::lock_policy::lock_required(&cloud.account, "云通知账号会话") else { return; };
+    let Ok(session) = cloud.account.lock() else { return; };
     if !session.service.upgrade().is_some_and(|service| service.is_relay_enabled()) { return; }
     let clean = peer_device_id
         .trim()
@@ -321,11 +337,11 @@ pub(crate) fn ensure_mipush_cloud_subscriber(cloud: &Arc<MiPushCloud>, peer_devi
         .collect::<String>()
         .to_ascii_uppercase();
     if clean.len() == 8 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
-        let Ok(mut pending) = crate::host::lock_policy::lock_required(&cloud.pending_peers, "云通知待订阅队列") else { return; };
+        let Ok(mut pending) = cloud.pending_peers.lock() else { return; };
         pending.insert(clean);
     }
     drop(session);
-    let Ok(mut started) = crate::host::lock_policy::lock_required(&cloud.worker_started, "云通知工作者租约") else { return; };
+    let Ok(mut started) = cloud.worker_started.lock() else { return; };
     if !*started {
         let owner = cloud.clone();
         match std::thread::Builder::new()
@@ -357,7 +373,7 @@ pub(super) fn load_mipush_state(data_dir: &Path) -> Option<PersistedMiPushState>
 
 pub(super) fn save_mipush_state(cloud: &MiPushCloud, data_dir: &Path, state: &PersistedMiPushState, generation: u64) {
     if !cloud.healthy() { return; }
-    let Ok(session) = crate::host::lock_policy::lock_required(&cloud.account, "云通知账号会话") else { return; };
+    let Ok(session) = cloud.account.lock() else { return; };
     if !session.is_current(generation) || session.data_dir.as_deref() != Some(data_dir) {
         return;
     }
@@ -376,7 +392,7 @@ fn notify_trans_keys_path(data_dir: &Path) -> PathBuf {
 
 pub(crate) fn persist_peer_encryption_key(cloud: &MiPushCloud, peer_id: &str, key: [u8; 32], encryption_number: i32) {
     if !cloud.healthy() { return; }
-    let Ok(session) = crate::host::lock_policy::lock_required(&cloud.account, "云通知账号会话") else { return; };
+    let Ok(session) = cloud.account.lock() else { return; };
     let Some(data_dir) = session
         .data_dir
         .as_ref()
@@ -419,7 +435,7 @@ pub(crate) fn persist_peer_encryption_key(cloud: &MiPushCloud, peer_id: &str, ke
 
 pub(crate) fn load_persisted_peer_key_with_number(cloud: &MiPushCloud, peer_id: &str) -> Option<([u8; 32], i32)> {
     if !cloud.healthy() { return None; }
-    let session = crate::host::lock_policy::lock_required(&cloud.account, "云通知账号会话").ok()?;
+    let session = cloud.account.lock().ok()?;
     let data_dir = session
         .data_dir
         .as_ref()
@@ -438,7 +454,7 @@ pub(crate) fn load_persisted_peer_key_with_number(cloud: &MiPushCloud, peer_id: 
 
 pub(crate) fn load_persisted_peer_keys(cloud: &MiPushCloud, peer_id: &str) -> Vec<[u8; 32]> {
     if !cloud.healthy() { return Vec::new(); }
-    let Ok(session) = crate::host::lock_policy::lock_required(&cloud.account, "云通知账号会话") else { return Vec::new(); };
+    let Ok(session) = cloud.account.lock() else { return Vec::new(); };
     let Some(data_dir) = session
         .data_dir
         .as_ref()

@@ -10,6 +10,7 @@
 //! - 监听器提前 `Drop` 后，只要仍有已接受的活跃会话，分用线程继续为其收发；
 //! - 当监听器与全部活跃会话均释放后，通过本机唤醒报文同步退出线程并立即释放端口。
 
+use crate::util::lock_policy::LatchMutex;
 use anyhow::Context;
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -44,7 +45,10 @@ impl PeerInbox {
     }
 
     fn push(&self, datagram: Vec<u8>) {
-        let mut state = self.state.lock().unwrap();
+        let Ok(mut state) = self.state.lock() else {
+            tracing::error!("KCP 会话收件箱锁已毒化，丢弃入站数据报");
+            return;
+        };
         if state.queue.len() < MAX_INBOX_DATAGRAMS {
             state.queue.push_back(datagram);
             self.ready.notify_one();
@@ -52,7 +56,10 @@ impl PeerInbox {
     }
 
     fn fail(&self, kind: io::ErrorKind, message: String) {
-        let mut state = self.state.lock().unwrap();
+        let Ok(mut state) = self.state.lock() else {
+            tracing::error!("KCP 会话收件箱锁已毒化，无法写入致命错误");
+            return;
+        };
         if state.fatal_error.is_none() {
             state.fatal_error = Some((kind, message));
         }
@@ -60,7 +67,10 @@ impl PeerInbox {
     }
 
     fn drain_up_to(&self, out: &mut Vec<Vec<u8>>, limit: usize) -> io::Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("KCP 会话收件箱锁已毒化"))?;
         let take = limit.min(state.queue.len());
         out.reserve(take);
         for _ in 0..take {
@@ -80,11 +90,13 @@ impl PeerInbox {
         if timeout.is_zero() {
             return;
         }
-        let guard = self.state.lock().unwrap();
+        let Ok(guard) = self.state.lock() else {
+            return;
+        };
         if !guard.queue.is_empty() || guard.fatal_error.is_some() {
             return;
         }
-        let _ = self.ready.wait_timeout(guard, timeout).unwrap();
+        let _ = self.ready.wait_timeout(guard, timeout);
     }
 }
 
@@ -106,7 +118,7 @@ struct DemuxShared {
     listener_addr: SocketAddr,
     state: Mutex<DemuxState>,
     accept_ready: Condvar,
-    worker: Mutex<Option<thread::JoinHandle<()>>>,
+    worker: LatchMutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl DemuxShared {
@@ -122,7 +134,7 @@ impl DemuxShared {
         if let Ok(waker) = UdpSocket::bind(bind_addr) {
             let _ = waker.send_to(&[0u8], target);
         }
-        if let Some(handle) = self.worker.lock().unwrap().take() {
+        if let Some(handle) = self.worker.with(Option::take) {
             let _ = handle.join();
         }
     }
@@ -156,16 +168,21 @@ impl SessionInboxGuard {
 
 impl Drop for SessionInboxGuard {
     fn drop(&mut self) {
-        let should_join = {
-            let mut state = self.shared.state.lock().unwrap();
-            if state
-                .routes
-                .get(&self.peer)
-                .is_some_and(|current| Arc::ptr_eq(current, &self.inbox))
-            {
-                state.routes.remove(&self.peer);
+        let should_join = match self.shared.state.lock() {
+            Ok(mut state) => {
+                if state
+                    .routes
+                    .get(&self.peer)
+                    .is_some_and(|current| Arc::ptr_eq(current, &self.inbox))
+                {
+                    state.routes.remove(&self.peer);
+                }
+                !state.listener_alive && state.routes.is_empty()
             }
-            !state.listener_alive && state.routes.is_empty()
+            Err(_) => {
+                tracing::error!("KCP 分用器状态锁已毒化，跳过路由注销");
+                false
+            }
         };
         if should_join {
             self.shared.wake_and_join();
@@ -193,20 +210,24 @@ impl ListenerDemuxHandle {
                 fatal_error: None,
             }),
             accept_ready: Condvar::new(),
-            worker: Mutex::new(None),
+            worker: LatchMutex::new(None),
         });
         let worker_shared = Arc::clone(&shared);
         let handle = thread::Builder::new()
             .name("xiaomi-kcp-udp-mux".into())
             .spawn(move || run_demux_loop(worker_shared))
             .context("spawn Xiaomi KCP UDP demux worker thread")?;
-        *shared.worker.lock().unwrap() = Some(handle);
+        shared.worker.with(|slot| *slot = Some(handle));
         Ok(Self { shared })
     }
 
     pub(super) fn accept_next(&self, timeout: Duration) -> anyhow::Result<AcceptedSessionIo> {
         let deadline = Instant::now() + timeout;
-        let mut state = self.shared.state.lock().unwrap();
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("KCP 分用器状态锁已毒化"))?;
         loop {
             if let Some(pending) = state.accept_queue.pop_front() {
                 // 弹出后立即构造路由守卫，确保后续任一路径失败或提前返回都不会泄漏 routes 表项。
@@ -243,7 +264,7 @@ impl ListenerDemuxHandle {
                 .shared
                 .accept_ready
                 .wait_timeout(state, deadline - now)
-                .unwrap();
+                .map_err(|_| anyhow::anyhow!("KCP 分用器条件变量等待期间锁已毒化"))?;
             state = next_state;
         }
     }
@@ -251,14 +272,19 @@ impl ListenerDemuxHandle {
 
 impl Drop for ListenerDemuxHandle {
     fn drop(&mut self) {
-        let should_join = {
-            let mut guard = self.shared.state.lock().unwrap();
-            let state = &mut *guard;
-            state.listener_alive = false;
-            for unaccepted in state.accept_queue.drain(..) {
-                state.routes.remove(&unaccepted.peer);
+        let should_join = match self.shared.state.lock() {
+            Ok(mut guard) => {
+                let state = &mut *guard;
+                state.listener_alive = false;
+                for unaccepted in state.accept_queue.drain(..) {
+                    state.routes.remove(&unaccepted.peer);
+                }
+                state.routes.is_empty()
             }
-            state.routes.is_empty()
+            Err(_) => {
+                tracing::error!("KCP 分用器状态锁已毒化，尝试唤醒并回收后台线程");
+                true
+            }
         };
         self.shared.accept_ready.notify_all();
         if should_join {
@@ -275,7 +301,10 @@ fn run_demux_loop(shared: Arc<DemuxShared>) {
                 Ok((len, peer)) => {
                     let payload = &buf[..len];
                     let existing_inbox = {
-                        let mut state = shared.state.lock().unwrap();
+                        let Ok(mut state) = shared.state.lock() else {
+                            tracing::error!("KCP 分用器状态锁已毒化，分用线程退出");
+                            return;
+                        };
                         if let Some(inbox) = state.routes.get(&peer) {
                             Some(Arc::clone(inbox))
                         } else {
@@ -307,7 +336,10 @@ fn run_demux_loop(shared: Arc<DemuxShared>) {
                     let kind = error.kind();
                     let message = error.to_string();
                     let active_inboxes: Vec<Arc<PeerInbox>> = {
-                        let mut state = shared.state.lock().unwrap();
+                        let Ok(mut state) = shared.state.lock() else {
+                            tracing::error!("KCP 分用器状态锁已毒化，分用线程退出");
+                            return;
+                        };
                         if state.fatal_error.is_none() {
                             state.fatal_error = Some((kind, message.clone()));
                         }
@@ -322,9 +354,12 @@ fn run_demux_loop(shared: Arc<DemuxShared>) {
             }
         }
 
-        let should_exit = {
-            let state = shared.state.lock().unwrap();
-            !state.listener_alive && state.routes.is_empty()
+        let should_exit = match shared.state.lock() {
+            Ok(state) => !state.listener_alive && state.routes.is_empty(),
+            Err(_) => {
+                tracing::error!("KCP 分用器状态锁已毒化，分用线程退出");
+                true
+            }
         };
         if should_exit {
             return;

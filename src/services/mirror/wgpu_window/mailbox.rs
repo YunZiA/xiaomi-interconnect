@@ -27,12 +27,15 @@ impl Default for LatestFrameMailbox {
 
 impl LatestFrameMailbox {
     pub(super) fn new() -> Self {
+        #[cfg(target_os = "linux")]
+        // SAFETY: 以 `EFD_NONBLOCK | EFD_CLOEXEC` 创建独立 eventfd，失败时返回 `-1` 并由调用方跳过唤醒。
+        let wake_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         Self {
             seq: AtomicU64::new(0),
             frame: Mutex::new(None),
             wake_cvar: Condvar::new(),
             #[cfg(target_os = "linux")]
-            wake_fd: unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) },
+            wake_fd,
         }
     }
 
@@ -42,6 +45,7 @@ impl LatestFrameMailbox {
         #[cfg(target_os = "linux")]
         if self.wake_fd >= 0 {
             let val: u64 = 1;
+            // SAFETY: `self.wake_fd` 为本结构体持有的有效非阻塞 eventfd，`&val` 指向 8 字节计数增量。
             unsafe {
                 let _ = libc::write(
                     self.wake_fd,
@@ -102,6 +106,7 @@ impl LatestFrameMailbox {
     pub(super) fn drain_wake_fd(&self) {
         if self.wake_fd >= 0 {
             let mut sink: u64 = 0;
+            // SAFETY: `self.wake_fd` 为有效非阻塞 eventfd，`&mut sink` 为 8 字节可写栈变量。
             unsafe {
                 while libc::read(
                     self.wake_fd,
@@ -118,6 +123,7 @@ impl LatestFrameMailbox {
 impl Drop for LatestFrameMailbox {
     fn drop(&mut self) {
         if self.wake_fd >= 0 {
+            // SAFETY: `self.wake_fd` 由本结构体独占拥有，在 `Drop` 中仅关闭一次。
             unsafe {
                 let _ = libc::close(self.wake_fd);
             }

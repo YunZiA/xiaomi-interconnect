@@ -255,14 +255,6 @@ fn active_wifi_on_iface(text: &str, target_iface: &str) -> Option<String> {
     })
 }
 
-#[allow(dead_code)]
-pub(super) fn connect(
-    cfg: &P2pJoinConfig,
-    stop: &StopToken,
-) -> Result<(Ipv4Addr, String, P2pNmConnectionGuard)> {
-    connect_staged(cfg, stop, &|| true, &|| true)
-}
-
 pub(super) fn connect_staged(
     cfg: &P2pJoinConfig,
     stop: &StopToken,
@@ -318,17 +310,6 @@ pub(super) fn connect_staged(
             _session: session,
         },
     ))
-}
-
-#[allow(dead_code)]
-fn activate(
-    cfg: &P2pJoinConfig,
-    iface: String,
-    previous_uuid: Option<String>,
-    runner: Arc<dyn Nmcli>,
-    stop: &StopToken,
-) -> Result<(Ipv4Addr, TemporaryConnection)> {
-    activate_staged(cfg, iface, previous_uuid, runner, stop, &|| true)
 }
 
 fn activate_staged(
@@ -577,12 +558,13 @@ mod tests {
             already_restored: false,
             stop_on_activate: Some(stop.clone()),
         });
-        assert!(activate(
+        assert!(activate_staged(
             &cfg(),
             "wlan-test".into(),
             Some("previous-wifi".into()),
             runner.clone(),
             &stop,
+            &|| true,
         )
         .is_err());
         let calls = runner.calls.lock().unwrap();
@@ -606,19 +588,20 @@ mod tests {
         let stop = StopToken::default();
         stop.request_stop();
         let runner = fake(true, true, false);
-        assert!(activate(&cfg(), "wlan-test".into(), None, runner.clone(), &stop).is_err());
+        assert!(activate_staged(&cfg(), "wlan-test".into(), None, runner.clone(), &stop, &|| true).is_err());
         assert!(runner.calls.lock().unwrap().is_empty());
     }
 
     #[test]
     fn failed_activation_is_not_retried_and_is_cancelled_before_wifi_restore() {
         let runner = fake(false, true, false);
-        assert!(activate(
+        assert!(activate_staged(
             &cfg(),
             "wlan-test".into(),
             Some("previous-wifi".into()),
             runner.clone(),
             &StopToken::default(),
+            &|| true,
         )
         .is_err());
         let calls = runner.calls.lock().unwrap();
@@ -647,12 +630,13 @@ mod tests {
     #[test]
     fn successful_join_keeps_network_until_guard_is_dropped_and_preserves_auto_restore() {
         let runner = fake(true, true, true);
-        let (_, connection) = activate(
+        let (_, connection) = activate_staged(
             &cfg(),
             "wlan-test".into(),
             Some("previous-wifi".into()),
             runner.clone(),
             &StopToken::default(),
+            &|| true,
         )
         .unwrap();
         assert!(!runner
@@ -670,12 +654,13 @@ mod tests {
     #[test]
     fn profile_failure_does_not_disconnect_or_reactivate_users_wifi() {
         let runner = fake(false, false, false);
-        assert!(activate(
+        assert!(activate_staged(
             &cfg(),
             "wlan-test".into(),
             Some("previous-wifi".into()),
             runner.clone(),
             &StopToken::default(),
+            &|| true,
         )
         .is_err());
         let calls = runner.calls.lock().unwrap();
@@ -689,9 +674,9 @@ mod tests {
     fn concurrent_profiles_do_not_delete_each_others_connection() {
         let runner = fake(true, true, true);
         let stop = StopToken::default();
-        let (_, first) = activate(&cfg(), "wlan-test".into(), None, runner.clone(), &stop).unwrap();
+        let (_, first) = activate_staged(&cfg(), "wlan-test".into(), None, runner.clone(), &stop, &|| true).unwrap();
         let (_, second) =
-            activate(&cfg(), "wlan-test".into(), None, runner.clone(), &stop).unwrap();
+            activate_staged(&cfg(), "wlan-test".into(), None, runner.clone(), &stop, &|| true).unwrap();
         assert_ne!(first.profile, second.profile);
         let first_profile = first.profile.clone();
         drop(first);
@@ -809,12 +794,13 @@ mod tests {
             calls: Mutex::new(Vec::new()),
             user_connected: AtomicBool::new(false),
         });
-        assert!(activate(
+        assert!(activate_staged(
             &cfg(),
             "wlan-test".into(),
             None,
             runner.clone(),
             &StopToken::default(),
+            &|| true,
         )
         .is_err());
         let calls = runner.calls.lock().unwrap();
@@ -826,49 +812,28 @@ mod tests {
         );
         assert!(!calls.iter().any(|args| args.iter().any(|v| v == "down")));
         assert!(calls.iter().any(|args| args.iter().any(|v| v == "delete")));
-    }
 
-    #[test]
-    fn will_associate_is_checked_after_profile_add_and_before_connection_up() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        struct FlipOnAddNmcli {
-            calls: Mutex<Vec<Vec<String>>>,
-            profile_added: Arc<AtomicBool>,
-        }
-
-        impl Nmcli for FlipOnAddNmcli {
-            fn run(&self, args: &[&str], _timeout: Duration) -> Result<Output> {
-                self.calls
-                    .lock()
-                    .unwrap()
-                    .push(args.iter().map(|s| (*s).to_owned()).collect());
-                if args.contains(&"add") {
-                    self.profile_added.store(true, Ordering::Release);
-                }
-                Ok(Output {
-                    status: std::process::ExitStatus::from_raw(0),
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
-                })
-            }
-        }
-
-        let profile_added = Arc::new(AtomicBool::new(false));
+        // 同样验证 will_associate() 在 connection add 之后、connection up 之前执行并可中止切网。
         let checked_after_add = Arc::new(AtomicBool::new(false));
-        let runner = Arc::new(FlipOnAddNmcli {
+        let runner2 = Arc::new(RaceNmcli {
             calls: Mutex::new(Vec::new()),
-            profile_added: Arc::clone(&profile_added),
+            user_connected: AtomicBool::new(false),
         });
         let will_associate = || {
-            checked_after_add.store(profile_added.load(Ordering::Acquire), Ordering::Release);
+            let added = runner2
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|args| args.iter().any(|v| v == "add"));
+            checked_after_add.store(added, Ordering::Release);
             false
         };
         assert!(activate_staged(
             &cfg(),
             "wlan-test".into(),
             None,
-            runner.clone(),
+            runner2.clone(),
             &StopToken::default(),
             &will_associate,
         )
@@ -877,9 +842,8 @@ mod tests {
             checked_after_add.load(Ordering::Acquire),
             "will_associate() 必须在 connection add 之后、connection up 之前执行"
         );
-        let calls = runner.calls.lock().unwrap();
-        assert!(!calls.iter().any(|args| args.iter().any(|v| v == "up")));
-        assert!(!calls.iter().any(|args| args.iter().any(|v| v == "down")));
-        assert!(calls.iter().any(|args| args.iter().any(|v| v == "delete")));
+        let calls2 = runner2.calls.lock().unwrap();
+        assert!(!calls2.iter().any(|args| args.iter().any(|v| v == "up")));
+        assert!(calls2.iter().any(|args| args.iter().any(|v| v == "delete")));
     }
 }

@@ -1,18 +1,23 @@
 //! 运行代次的停止信号。
 
-use std::sync::{Arc, Mutex};
+use crate::util::lock_policy::CriticalMutex;
+use std::sync::Arc;
 use tokio::sync::watch;
 
 #[derive(Debug)]
 struct StopState {
     stopped: watch::Sender<bool>,
-    commit: Arc<Mutex<()>>,
+    commit: Arc<CriticalMutex<()>>,
     parent: Option<StopToken>,
 }
 
 impl Default for StopState {
     fn default() -> Self {
-        Self { stopped: watch::channel(false).0, commit: Arc::new(Mutex::new(())), parent: None }
+        Self {
+            stopped: watch::channel(false).0,
+            commit: Arc::new(CriticalMutex::new((), "运行代次提交")),
+            parent: None,
+        }
     }
 }
 
@@ -44,8 +49,8 @@ impl StopToken {
     pub fn request_stop(&self) {
         self.signal_stop();
         // 返回前让已经进入提交区的原子持久化操作退出；新代次不等待旧网络请求。
-        // 仅等待事务守卫释放，不访问可能损坏的事务数据。
-        drop(self.0.commit.lock());
+        // 仅等待事务守卫释放，不访问可能损坏的事务数据，也不清除毒化位。
+        self.0.commit.teardown(|_| {});
     }
 
     /// 只撤销准入；引擎的异步清理阶段再等待已经开始的持久化事务。
@@ -79,7 +84,7 @@ impl StopToken {
 
     /// 与 `request_stop` 串行化同步落盘；闭包不得发起网络请求、调用 Handler 或再次请求停止。
     pub fn with_running<T>(&self, action: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
-        let _commit = match crate::util::lock_policy::lock_required(&self.0.commit, "运行代次提交") {
+        let _commit = match self.0.commit.lock() {
             Ok(guard) => guard,
             Err(error) => {
                 self.signal_stop();

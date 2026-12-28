@@ -6,7 +6,7 @@
 //! - 推送期间若用户连续复制，采用「最新覆盖合并」并在同一已建立会话上顺带发出，不并发争抢 GATT；
 //! - 发送完成并短暂排空 ATT 队列后立即关闭连接，避免长期占用手机 GATT 槽位阻塞入站拉取。
 
-use crate::runtime::sync_lock::MutexExt;
+use crate::host::lock_policy::CacheMutex;
 use crate::runtime::Runtime;
 use crate::host::logging::{Operation, Reason, Stage, Timer, Trace};
 use crate::services::clipboard::topic_payload::INLINE_TEXT_LIMIT_BYTES;
@@ -15,7 +15,7 @@ use interconnect_core::sdk::{
     ConnectionState, DeliveryState, MediumKind, ShortDeviceId, TopicEnvelope,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// 建链等待上限。
@@ -43,13 +43,20 @@ struct OutboundQueueState {
 }
 
 /// 归属于单个 [`Runtime`] 的按需 BLE 出站推送单飞与最新合并状态。
-#[derive(Default)]
 pub(in crate::runtime) struct BleOutboundClipboardState {
-    queue: Arc<Mutex<OutboundQueueState>>,
+    queue: Arc<CacheMutex<OutboundQueueState>>,
+}
+
+impl Default for BleOutboundClipboardState {
+    fn default() -> Self {
+        Self {
+            queue: Arc::new(CacheMutex::new_default("BLE 出站剪贴板队列")),
+        }
+    }
 }
 
 struct InflightGuard {
-    queue: Arc<Mutex<OutboundQueueState>>,
+    queue: Arc<CacheMutex<OutboundQueueState>>,
     key: String,
     released: bool,
 }
@@ -57,7 +64,7 @@ struct InflightGuard {
 impl InflightGuard {
     /// 取出在途期间合并进来的最新文本；若已无待发条目则原子释放占槽。
     fn take_next_or_release(&mut self) -> Option<PendingBlePush> {
-        let mut state = self.queue.lock_or_recover();
+        let mut state = self.queue.lock();
         if let Some(next) = state.pending.remove(&self.key) {
             return Some(next);
         }
@@ -70,7 +77,7 @@ impl InflightGuard {
 impl Drop for InflightGuard {
     fn drop(&mut self) {
         if !self.released {
-            let mut state = self.queue.lock_or_recover();
+            let mut state = self.queue.lock();
             state.inflight.remove(&self.key);
             state.pending.remove(&self.key);
         }
@@ -84,7 +91,7 @@ impl BleOutboundClipboardState {
         device_id_upper: &str,
         job: PendingBlePush,
     ) -> Option<(InflightGuard, PendingBlePush)> {
-        let mut state = self.queue.lock_or_recover();
+        let mut state = self.queue.lock();
         let key = device_id_upper.to_owned();
         if state.inflight.contains(&key) {
             state.pending.insert(key, job);
@@ -147,7 +154,17 @@ impl Runtime {
             return false;
         }
 
-        let aliases = self.transport.sdk_peer_aliases.lock_or_recover().clone();
+        let aliases = self
+            .transport
+            .current_generation()
+            .and_then(|generation| {
+                generation
+                    .peers
+                    .read()
+                    .ok()
+                    .map(|peers| peers.sdk_peer_aliases.clone())
+            })
+            .unwrap_or_default();
         let mut candidates: Vec<(String, BleEndpoint, Option<ShortDeviceId>)> = Vec::new();
         for (raw_id, endpoint) in self.admitted_ble_endpoints() {
             let id_upper = raw_id.trim().to_ascii_uppercase();

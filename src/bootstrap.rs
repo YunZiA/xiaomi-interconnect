@@ -1,6 +1,7 @@
 //! 进程启动时的依赖装配。只有获取单实例锁的后台守护进程才打开数据库和启动通信服务。
 
 use crate::application_api::{AppClient, ReceivePromptHandler};
+use crate::host::notification_preferences::NotificationPreferences;
 use crate::runtime::Runtime;
 use crate::services::file_transfer::confirmation::SameAccountReceivePolicy;
 use std::{path::Path, sync::Arc};
@@ -14,7 +15,10 @@ pub(crate) fn start_runtime(
     let _ = runtime.load_credential();
     let owner = Arc::downgrade(&runtime);
     crate::host::notify::install_notification_policy(Box::new(move || {
-        owner.upgrade().is_some_and(|rt| rt.notifications_enabled())
+        owner
+            .upgrade()
+            .map(|rt| rt.notification_preferences())
+            .unwrap_or(NotificationPreferences::DISABLED)
     }));
     runtime.file_transfer.install_confirmation_handler(prompt);
 

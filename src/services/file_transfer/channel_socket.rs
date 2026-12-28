@@ -59,14 +59,17 @@ pub(crate) fn serve_mishare_stream(
     let stream_id_store = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
     let eof_reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let received_bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let shared_meta = std::sync::Arc::new(std::sync::Mutex::new((
+    let shared_meta = std::sync::Arc::new(crate::host::lock_policy::LatchMutex::new((
         format!("inbound-ch-{server_channel_id}"),
         String::from("mishare_received_file.bin"),
         0usize,
     )));
     let receive_gate = Arc::new(ExpressReceiveGate::default());
 
-    let express = transfer.express_enabled.load(std::sync::atomic::Ordering::Acquire);
+    // 局域网接收端与电脑共享任务引擎。已选择逐通道协商时不能再启动电脑兼容监听，
+    // 否则会在协商前抢发旧握手，并沿用主身份的任务编号。
+    let express = !allow_negotiated
+        && transfer.express_enabled.load(std::sync::atomic::Ordering::Acquire);
     let temp_file_path =
         prepare_inbound_part_path(&transfer, &format!("express_{}", uuid::Uuid::new_v4()));
     let inbound_finalizer = Some(MishareInboundFinalizer {
@@ -133,7 +136,7 @@ pub(crate) fn serve_mishare_stream(
             while std::time::Instant::now() < loop_deadline {
                 anyhow::ensure!(alive(), "互传逻辑通道已关闭");
                 anyhow::ensure!(transfer.is_inbound_enabled(), "互传接收已禁用");
-                if allow_negotiated && !express && !handshake_sent && manifest.is_none()
+                if allow_negotiated && !handshake_sent && manifest.is_none()
                     && channel_connected_at.elapsed() >= Duration::from_millis(320)
                 {
                     data = Some(negotiated::DataReceiver::offer(&mut stream)?);
@@ -156,15 +159,7 @@ pub(crate) fn serve_mishare_stream(
                     let stream_id = stream_id_store.load(std::sync::atomic::Ordering::SeqCst);
                     rcv_end_sent = true;
                     let (tid, fname, expected) = shared_meta
-                        .lock()
-                        .map(|guard| (guard.0.clone(), guard.1.clone(), guard.2))
-                        .unwrap_or_else(|_| {
-                            (
-                                format!("inbound-ch-{server_channel_id}"),
-                                saved_filename.clone(),
-                                pending_default_size,
-                            )
-                        });
+                        .with(|guard| (guard.0.clone(), guard.1.clone(), guard.2));
                     let received = received_bytes.load(std::sync::atomic::Ordering::SeqCst);
                     let cancelled =
                         transfer.is_cancelled(&tid);
@@ -250,10 +245,7 @@ pub(crate) fn serve_mishare_stream(
                     }
                 }
                 // 用户在本机取消：查询本实例取消状态，即使数据尚未到达也立即通知手机。
-                let cancel_tid = shared_meta
-                    .lock()
-                    .map(|guard| guard.0.clone())
-                    .unwrap_or_else(|_| format!("inbound-ch-{server_channel_id}"));
+                let cancel_tid = shared_meta.with(|guard| guard.0.clone());
                 if !rcv_end_sent
                     && transfer.is_cancelled(
                         &cancel_tid,
@@ -483,15 +475,13 @@ pub(crate) fn serve_mishare_stream(
                     stream.send_control_packet(&wrapped_end);
                 continue;
             }
-            let tid = if let Ok(mut guard) = shared_meta.lock() {
+            let tid = shared_meta.with(|guard| {
                 guard.1 = saved_filename.clone();
                 if pending_default_size > 0 {
                     guard.2 = pending_default_size;
                 }
                 guard.0.clone()
-            } else {
-                format!("inbound-ch-{server_channel_id}")
-            };
+            });
             transfer.report_progress(
                 &tid,
                 &saved_filename,
@@ -574,9 +564,9 @@ pub(crate) fn serve_mishare_stream(
                             pending_default_size = sz;
                         }
                     }
-                    if let Ok(mut guard) = shared_meta.lock() {
+                    shared_meta.with(|guard| {
                         *guard = (tid, saved_filename.clone(), pending_default_size);
-                    }
+                    });
                     let (summary, total) = if req.file_info.len() > 1 {
                         let total = req.file_info.iter().fold(0i64, |sum, f| sum.saturating_add(f.size.max(0)));
                         (format!("{} 等 {} 个文件", req.file_info[0].name, req.file_info.len()), total)
@@ -604,27 +594,12 @@ pub(crate) fn serve_mishare_stream(
                 && session_user_decision == Some(true)
                 && receive_gate.accepted()
                 && temp_file_path.exists()
-                && !shared_meta
-                    .lock()
-                    .map(|guard| {
-                        transfer.is_cancelled(
-                            &guard.0,
-                        )
-                    })
-                    .unwrap_or(false)
+                && !transfer.is_cancelled(&shared_meta.with(|guard| guard.0.clone()))
             {
                 let final_sz = std::fs::metadata(&temp_file_path)
                     .map(|m| m.len() as i64)
                     .unwrap_or(pending_default_size as i64);
-                let (tid, fname) = shared_meta
-                    .lock()
-                    .map(|g| (g.0.clone(), g.1.clone()))
-                    .unwrap_or_else(|_| {
-                        (
-                            format!("inbound-ch-{server_channel_id}"),
-                            saved_filename.clone(),
-                        )
-                    });
+                let (tid, fname) = shared_meta.with(|g| (g.0.clone(), g.1.clone()));
                 let expected = pending_default_size as i64;
                 if expected > 0 && final_sz < expected {
                     let _ = std::fs::remove_file(&temp_file_path);

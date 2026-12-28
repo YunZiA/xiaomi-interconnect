@@ -1,11 +1,12 @@
 //! 投屏业务状态的唯一记录。设备别名只索引同一实例，媒体工作者通过代次凭据上报状态。
 
 use super::{CastSessionState, RtspPhase};
+use crate::host::lock_policy::{CriticalMutex, LatchMutex};
 use crate::services::mirror::protocol::MirrorScreenKey;
 use interconnect_core::driver_api::StopToken;
 use std::{
     collections::HashMap,
-    sync::{atomic::AtomicBool, Arc, Mutex},
+    sync::{atomic::AtomicBool, Arc},
 };
 
 struct OperationState {
@@ -18,13 +19,13 @@ pub(super) struct CastOperation {
     pub(super) trace: crate::host::logging::Trace,
     observer: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(super) screen: std::sync::OnceLock<MirrorScreenKey>,
-    pub(super) aspect_ratio: Mutex<Option<f32>>,
+    pub(super) aspect_ratio: LatchMutex<Option<f32>>,
     /// 已分配屏幕和其 RTSP 工作者共享控制位，同设备的其他操作不会继承。
     pub(super) audio_enabled: Arc<AtomicBool>,
     pub(super) idr_requested: Arc<AtomicBool>,
     pub(super) token: Arc<StopToken>,
-    pub(super) media_start: Mutex<()>,
-    state: Mutex<OperationState>,
+    pub(super) media_start: CriticalMutex<()>,
+    state: CriticalMutex<OperationState>,
 }
 
 impl CastOperation {
@@ -33,21 +34,26 @@ impl CastOperation {
             trace: crate::host::logging::Trace::background(crate::host::logging::Operation::Cast),
             observer,
             screen: Default::default(),
-            aspect_ratio: Mutex::new(None),
+            aspect_ratio: LatchMutex::new(None),
             audio_enabled: Arc::new(AtomicBool::new(true)),
             idr_requested: Arc::default(),
             token: Arc::new(parent.child()),
-            media_start: Mutex::new(()),
-            state: Mutex::new(OperationState {
-                phase: CastSessionState::Negotiating,
-                media_generation: 0,
-                endpoint: None,
-            }),
+            media_start: CriticalMutex::new((), "投屏媒体启动串行锁"),
+            state: CriticalMutex::new(
+                OperationState {
+                    phase: CastSessionState::Negotiating,
+                    media_generation: 0,
+                    endpoint: None,
+                },
+                "投屏操作状态",
+            ),
         })
     }
 
     pub(super) fn phase(&self) -> CastSessionState {
-        let mut state = self.state.lock().unwrap();
+        let Ok(mut state) = self.state.lock() else {
+            return CastSessionState::Terminated;
+        };
         if self.token.is_stopped() {
             state.phase = CastSessionState::Terminated;
         }
@@ -62,11 +68,13 @@ impl CastOperation {
     }
 
     pub(super) fn endpoint(&self) -> Option<String> {
-        self.state.lock().unwrap().endpoint.clone()
+        self.state.lock().ok()?.endpoint.clone()
     }
 
     fn snapshot(&self) -> (CastSessionState, Option<String>) {
-        let mut state = self.state.lock().unwrap();
+        let Ok(mut state) = self.state.lock() else {
+            return (CastSessionState::Terminated, None);
+        };
         if self.token.is_stopped() {
             state.phase = CastSessionState::Terminated;
         }
@@ -80,10 +88,11 @@ impl CastOperation {
     }
 
     pub(super) fn stop(&self) {
-        let mut state = self.state.lock().unwrap();
-        let changed = state.phase != CastSessionState::Terminated;
-        state.phase = CastSessionState::Terminated;
-        drop(state);
+        let mut changed = false;
+        self.state.teardown(|state| {
+            changed = state.phase != CastSessionState::Terminated;
+            state.phase = CastSessionState::Terminated;
+        });
         self.token.request_stop();
         if changed {
             self.changed();
@@ -91,7 +100,9 @@ impl CastOperation {
     }
 
     pub(super) fn report_synchronous_sink(&self, endpoint: &str, streaming: bool) {
-        let mut state = self.state.lock().unwrap();
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
         if self.token.is_stopped() || state.phase == CastSessionState::Terminated {
             return;
         }
@@ -107,7 +118,7 @@ impl CastOperation {
 
     /// 新媒体工作者必须领取代次；旧 RTSP 线程即使晚退出也不能覆盖接管后的状态。
     pub(super) fn attach_media(self: &Arc<Self>, endpoint: &str) -> Option<MediaTicket> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().ok()?;
         if self.token.is_stopped() || state.phase == CastSessionState::Terminated {
             return None;
         }
@@ -149,14 +160,18 @@ impl MediaTicket {
     }
 
     pub(crate) fn is_current(&self) -> bool {
-        let state = self.operation.state.lock().unwrap();
+        let Ok(state) = self.operation.state.lock() else {
+            return false;
+        };
         state.media_generation == self.generation
             && state.phase != CastSessionState::Terminated
             && !self.operation.token.is_stopped()
     }
 
     pub(super) fn phase(&self) -> CastSessionState {
-        let state = self.operation.state.lock().unwrap();
+        let Ok(state) = self.operation.state.lock() else {
+            return CastSessionState::Terminated;
+        };
         if self.operation.token.is_stopped() || state.media_generation != self.generation {
             CastSessionState::Terminated
         } else {
@@ -169,7 +184,9 @@ impl MediaTicket {
             self.finish();
             return;
         }
-        let mut state = self.operation.state.lock().unwrap();
+        let Ok(mut state) = self.operation.state.lock() else {
+            return;
+        };
         if state.media_generation != self.generation
             || self.operation.token.is_stopped()
             || state.phase == CastSessionState::Terminated
@@ -199,7 +216,9 @@ impl MediaTicket {
     /// 窗口关闭必须以实际媒体代次结算，不能仅凭设备或操作令牌关闭换端点后的新流。
     pub(super) fn finish_with(&self, before_stop: impl FnOnce()) -> bool {
         let changed = {
-            let mut state = self.operation.state.lock().unwrap();
+            let Ok(mut state) = self.operation.state.lock() else {
+                return false;
+            };
             if state.media_generation != self.generation
                 || state.phase == CastSessionState::Terminated
                 || self.operation.token.is_stopped()

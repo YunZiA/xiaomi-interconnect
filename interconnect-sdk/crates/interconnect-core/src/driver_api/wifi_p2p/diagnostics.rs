@@ -2,10 +2,8 @@
 
 use super::{P2pAssociation, P2pCapabilities, P2pHostConfig, P2pHostedGroup, P2pJoinConfig};
 use crate::driver_api::StopToken;
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Mutex,
-};
+use crate::util::lock_policy::CacheMutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
@@ -168,11 +166,10 @@ pub struct P2pHostRecord {
 }
 
 /// 各驱动实例分别持有诊断记录与探测缓存；物理网卡互斥由原生驱动管理。
-#[derive(Default)]
 pub struct P2pDiagnostics {
-    status: Mutex<Option<(Instant, P2pStatus)>>,
-    last_join: Mutex<Option<P2pJoinRecord>>,
-    last_host: Mutex<Option<P2pHostRecord>>,
+    status: CacheMutex<Option<(Instant, P2pStatus)>>,
+    last_join: CacheMutex<Option<P2pJoinRecord>>,
+    last_host: CacheMutex<Option<P2pHostRecord>>,
     join_attempts: AtomicU64,
     join_failures: AtomicU64,
     host_attempts: AtomicU64,
@@ -180,10 +177,25 @@ pub struct P2pDiagnostics {
     primary_interruptions: AtomicU64,
 }
 
+impl Default for P2pDiagnostics {
+    fn default() -> Self {
+        Self {
+            status: CacheMutex::new(None, "Wi-Fi Direct 能力探测缓存"),
+            last_join: CacheMutex::new(None, "Wi-Fi Direct 最近加组记录"),
+            last_host: CacheMutex::new(None, "Wi-Fi Direct 最近建组记录"),
+            join_attempts: AtomicU64::new(0),
+            join_failures: AtomicU64::new(0),
+            host_attempts: AtomicU64::new(0),
+            host_failures: AtomicU64::new(0),
+            primary_interruptions: AtomicU64::new(0),
+        }
+    }
+}
+
 impl P2pDiagnostics {
     /// 查询 P2P 驱动状态；探测结果在实例内缓存 60 秒以防高频快照阻塞。
     pub fn status(&self, probe: impl FnOnce() -> P2pStatus) -> P2pStatus {
-        let mut cache = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.status.lock();
         if let Some((at, status)) = cache.as_ref() {
             if at.elapsed() < Duration::from_secs(60) {
                 return status.clone();
@@ -208,9 +220,7 @@ impl P2pDiagnostics {
 
     /// 主动失效能力探测缓存（网络切换、休眠唤醒或手动自检时调用）。
     pub fn invalidate_cache(&self) {
-        if let Ok(mut cache) = self.status.lock() {
-            *cache = None;
-        }
+        *self.status.lock() = None;
     }
 
     /// 记录一次主网络意外中断事件。
@@ -225,7 +235,7 @@ impl P2pDiagnostics {
 
     /// 返回最近一次 `host_recorded` 记录；尚未尝试时返回 `None`。
     pub fn last_host(&self) -> Option<P2pHostRecord> {
-        self.last_host.lock().ok().and_then(|slot| slot.clone())
+        self.last_host.lock().clone()
     }
 
     /// 返回 `(累计建组尝试次数, 累计建组失败次数)`。
@@ -292,15 +302,13 @@ impl P2pDiagnostics {
                 }
             }
         };
-        if let Ok(mut slot) = self.last_host.lock() {
-            *slot = Some(record);
-        }
+        *self.last_host.lock() = Some(record);
         outcome
     }
 
     /// 返回最近一次 `join_recorded` 记录；尚未尝试时返回 `None`。
     pub fn last_join(&self) -> Option<P2pJoinRecord> {
-        self.last_join.lock().ok().and_then(|slot| slot.clone())
+        self.last_join.lock().clone()
     }
 
     /// 返回 `(累计尝试次数, 累计失败次数)`。
@@ -357,9 +365,7 @@ impl P2pDiagnostics {
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or_default(),
         };
-        if let Ok(mut slot) = self.last_join.lock() {
-            *slot = Some(record);
-        }
+        *self.last_join.lock() = Some(record);
         outcome
     }
 }

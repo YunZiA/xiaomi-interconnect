@@ -1,12 +1,14 @@
 //! 登录页顶栏留白仅保留系统窗口控件与拖拽区，正文居中展示独立白块，底部提供单动作切换。
 
-use gpui::{div, prelude::*, px, svg, Context, FontWeight, Window};
+use gpui::{div, prelude::*, px, svg, Context, FontWeight, Role, Window};
 
 use super::{LoginMode, LoginStage, LoginView};
 use crate::gpui_app::components::tokens::{FONT_BODY_COMPACT, HEADER_HEIGHT_PX};
 #[cfg(not(target_os = "macos"))]
-use crate::gpui_app::components::{ui_button, ui_icon_button, ButtonSize, ButtonVariant};
-use crate::gpui_app::components::{FocusScopeExt, WindowDragExt};
+use crate::gpui_app::components::{
+    ui_button, ui_icon_button, ButtonSize, ButtonVariant, IconButtonExt,
+};
+use crate::gpui_app::components::{FocusScopeExt, FocusableControlExt, WindowDragExt};
 use crate::gpui_app::theme::{current_theme_mode, ThemePalette};
 use crate::i18n::tr;
 
@@ -16,6 +18,7 @@ impl Render for LoginView {
 
         div()
             .id("compact-login-root")
+            .track_focus(&self.root_focus.clone().tab_stop(false))
             .focus_scope(10, cx)
             .size_full()
             .flex()
@@ -34,13 +37,13 @@ impl Render for LoginView {
                     .items_center()
                     .justify_center()
                     .child(match self.login_mode {
-                        LoginMode::Qr => self.render_qr(palette, cx).into_any_element(),
+                        LoginMode::Qr => self.render_qr(palette, window, cx).into_any_element(),
                         LoginMode::Password => {
                             self.render_form(palette, window, cx).into_any_element()
                         }
                     }),
             )
-            .child(self.footer_switch(palette, cx))
+            .child(self.footer_switch(palette, window, cx))
     }
 }
 
@@ -111,6 +114,7 @@ impl LoginView {
                                 palette.text_secondary,
                                 palette,
                             )
+                            .with_hint(tr("关闭窗口", "Close window"), palette)
                             .on_click(cx.listener(|this, _, window, _| {
                                 this.cancel_qr_session();
                                 crate::gpui_app::hide_active_workspace_window(window);
@@ -120,7 +124,12 @@ impl LoginView {
         }
     }
 
-    fn footer_switch(&self, palette: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn footer_switch(
+        &self,
+        palette: ThemePalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let busy = self.busy_message(cx).is_some();
         let (id, icon, label, target) = match (self.login_mode, &self.login_stage) {
             (LoginMode::Qr, _) => (
@@ -142,6 +151,7 @@ impl LoginView {
                 None,
             ),
         };
+        let weak = cx.weak_entity();
 
         // 与 44px 顶栏构成上下镜像对称，确保标题与切换入口距窗口上下边等距。
         div()
@@ -155,6 +165,8 @@ impl LoginView {
                 div()
                     .id(id)
                     .debug_selector(move || id.into())
+                    .role(Role::Button)
+                    .aria_label(label)
                     .h(px(28.0))
                     .px_3()
                     .rounded_full()
@@ -178,19 +190,19 @@ impl LoginView {
                     .when(!busy, |btn| {
                         btn.cursor_pointer()
                             .hover(move |s| s.bg(palette.surface_hover).text_color(palette.text_primary))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.busy_message(cx).is_some() {
-                                    return;
-                                }
-                                if let Some(mode) = target {
-                                    this.switch_login_mode(mode, cx);
-                                } else {
-                                    this.login_attempt_epoch =
-                                        this.login_attempt_epoch.wrapping_add(1);
-                                    this.login_stage = LoginStage::Credentials;
-                                    this.login_error = None;
-                                    cx.notify();
-                                }
+                            .focusable_control(
+                                &self.mode_switch_focus,
+                                5,
+                                palette.accent,
+                                window,
+                                move |window, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.activate_footer_switch(target, window, cx);
+                                    });
+                                },
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.activate_footer_switch(target, window, cx);
                             }))
                     }),
             )

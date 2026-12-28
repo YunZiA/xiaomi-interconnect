@@ -187,6 +187,15 @@ pub struct RemoteFileEntry {
     pub local_cache_path: Option<String>,
 }
 
+/// 暂停当前设备自动建连的原因。用户手动重连时重新探测，不把本次结果当作机型能力。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteFileChannelBlock {
+    /// 对端没有注册请求的服务，可能随手机设置或互联服务版本变化。
+    Unregistered,
+    /// 对端不支持请求的协议或通道。
+    Unsupported,
+}
+
 /// 单个设备的远程文件管理会话状态快照。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteDeviceFileState {
@@ -201,9 +210,9 @@ pub struct RemoteDeviceFileState {
     pub local_mount_path: Option<String>,
     /// 仅授权目录查询成功可置为 true。未验证为 None，明确拒绝为 false。
     pub mirror_65538_supported: Option<bool>,
-    /// 对端返回 52017/52020/15014 等确定性不支持错误码时置为 true，避免重新进入页面时反复自动重连。
-    #[serde(default)]
-    pub channel_unsupported: bool,
+    /// 仅在当前账号会话内生效。None 表示自动连接只受挂载、授权状态和冷却时间约束。
+    #[serde(skip)]
+    pub(crate) channel_block: Option<RemoteFileChannelBlock>,
     pub indexed_file_count: usize,
     pub last_error: Option<String>,
     /// 最近一次通道连接失败的毫秒时间戳，用于自动重连冷却判断（不被同 IP 的 `register_peer` 覆盖）。
@@ -225,7 +234,7 @@ impl Default for RemoteDeviceFileState {
             samba_info: None,
             local_mount_path: None,
             mirror_65538_supported: None,
-            channel_unsupported: false,
+            channel_block: None,
             indexed_file_count: 0,
             last_error: None,
             last_failed_at_ms: None,
@@ -238,11 +247,9 @@ impl Default for RemoteDeviceFileState {
 pub const AUTO_RECONNECT_ERROR_COOLDOWN_MS: i64 = 30_000;
 
 impl RemoteDeviceFileState {
-    /// 判断设备在进入远程文件视图时是否应自动触发后台建连：
-    /// 已就绪、连接中或对端已明确返回永久不支持错误码时不自动重连；
-    /// 临时失败在冷却窗口内不自动重连，冷却窗口过后允许自愈。
+    /// 页面查询只对空闲或临时失败且冷却结束的设备发起连接。被暂停的设备仍可手动重试。
     pub fn should_auto_connect(&self, now_ms: i64) -> bool {
-        if self.samba_info.is_some() || self.channel_unsupported {
+        if self.samba_info.is_some() || self.channel_block.is_some() {
             return false;
         }
         if self.auth_status == "error" || self.last_failed_at_ms.is_some() {

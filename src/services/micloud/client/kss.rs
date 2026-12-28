@@ -33,7 +33,7 @@ fn transfer_key(kss: &Value, business: Business) -> Result<Option<Zeroizing<Vec<
 }
 
 pub(super) fn http() -> Result<reqwest::Client> {
-    Ok(crate::tls::client_builder()
+    Ok(crate::host::tls::client_builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(60))

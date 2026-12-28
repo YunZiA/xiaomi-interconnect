@@ -5,7 +5,7 @@ use super::{
     map_tiles::TileCache,
     AppClient, AppError, AppResult, CloudContentScope, CloudSnapshot,
 };
-use crate::ipc::protocol::{CloudSimpleOp, RpcRequest, RpcResponse};
+use crate::ipc::protocol::{cloud_rpc, CloudSimpleOp, RpcResponse};
 use crate::services::micloud::{
     self, CloudAlbumView, CloudFindDeviceView, CloudMediaView, CloudNoteFolderView, CloudNoteView,
     CloudTodoView, CloudTransferTaskView, MiCloudAccountClient,
@@ -39,15 +39,17 @@ impl Drop for CloudAuthorization {
 
 #[test]
 fn verification_code_is_redacted_in_ipc_debug_output() {
-    let request = RpcRequest::CloudAuthorize {
+    use crate::ipc::protocol::{CloudRpc, RpcRequest};
+    let request: RpcRequest = cloud_rpc::Authorize {
         uid: "fixture-user".into(),
         generation: 1,
         action: CloudAuthorization::Verify("012345".into()),
-    };
+    }
+    .into();
     assert!(!format!("{request:?}").contains("012345"));
     let data = serde_json::to_vec(&request).unwrap();
     let decoded: RpcRequest = serde_json::from_slice(&data).unwrap();
-    let RpcRequest::CloudAuthorize { action, .. } = decoded else {
+    let RpcRequest::Cloud(CloudRpc::Authorize { action, .. }) = decoded else {
         panic!()
     };
     assert!(matches!(&action, CloudAuthorization::Verify(code) if code == "012345"));
@@ -84,12 +86,12 @@ impl CloudApi<'_> {
 
     pub(crate) fn load_snapshot(&self, uid: &str) -> Option<CloudSnapshot> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_blocking(RpcRequest::CloudLoadSnapshot {
-                uid: uid.to_owned(),
-            }) {
-                Ok(RpcResponse::CloudSnapshotOpt(snapshot)) => snapshot,
-                _ => None,
-            };
+            return ipc
+                .call_blocking(cloud_rpc::LoadSnapshot {
+                    uid: uid.to_owned(),
+                })
+                .ok()
+                .flatten();
         }
         micloud::load_cached_cloud_snapshot(
             &self
@@ -174,7 +176,7 @@ impl CloudSession {
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
         if let Some(ipc) = self.client.ipc_client() {
-            ipc.send_unawaited(RpcRequest::CloudSaveSnapshot {
+            ipc.send_unawaited(cloud_rpc::SaveSnapshot {
                 uid: self.uid.clone(),
                 generation: self.generation,
                 write_seq,
@@ -228,9 +230,16 @@ impl CloudSession {
         Fut: Future<Output = anyhow::Result<T>> + Send + 'static,
     {
         let trace = crate::host::logging::Trace::background(crate::host::logging::Operation::Cloud);
-        let result = crate::host::async_rt::spawn(trace.scope(f(self.authenticated()?)))
-            .await
-            .map_err(|_| AppError::Internal("cloud_worker".into()))?;
+        let fut = f(self.authenticated()?);
+        let result = crate::host::async_rt::spawn(trace.scope(async move {
+            let _permit = crate::host::slow_io::acquire_slow_permit(
+                crate::host::slow_io::SlowSubsystem::CloudHttp,
+            )
+            .await;
+            fut.await
+        }))
+        .await
+        .map_err(|_| AppError::Internal("cloud_worker".into()))?;
         if !self.is_current() {
             return Err(AppError::Cancelled);
         }
@@ -265,17 +274,13 @@ impl CloudSession {
     /// 发码时返回可提示用户查看的可信设备机型，验证成功后返回空列表。
     pub(crate) async fn authorize(&self, mut action: CloudAuthorization) -> AppResult<Vec<String>> {
         if let Some(ipc) = self.client.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::CloudAuthorize {
+            return ipc
+                .call_async(cloud_rpc::Authorize {
                     uid: self.uid.clone(),
                     generation: self.generation,
                     action,
                 })
-                .await?
-            {
-                RpcResponse::CloudAuthorized(models) => Ok(models),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+                .await;
         }
         self.run(|mc| async move {
             match &mut action {
@@ -292,17 +297,13 @@ impl CloudSession {
 
     pub(crate) async fn sync(&self, previous: CloudSnapshot) -> AppResult<CloudSnapshot> {
         if let Some(ipc) = self.client.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::CloudSync {
+            return ipc
+                .call_async(cloud_rpc::Sync {
                     uid: self.uid.clone(),
                     generation: self.generation,
                     previous,
                 })
-                .await?
-            {
-                RpcResponse::CloudSnapshot(snapshot) => Ok(snapshot),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+                .await;
         }
         self.run(|mc| async move { mc.sync_all_snapshot(16, previous).await })
             .await
@@ -314,18 +315,14 @@ impl CloudSession {
         command: FindCommand,
     ) -> AppResult<()> {
         if let Some(ipc) = self.client.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::CloudSendFindCommand {
+            return ipc
+                .call_async(cloud_rpc::SendFindCommand {
                     uid: self.uid.clone(),
                     generation: self.generation,
                     device,
                     command,
                 })
-                .await?
-            {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+                .await;
         }
         let (component, cmd) = match command {
             FindCommand::Ring => (device.default_component_id, micloud::FIND_CMD_RING),
@@ -352,17 +349,13 @@ impl CloudSession {
         device: CloudFindDeviceView,
     ) -> AppResult<CloudFindDeviceView> {
         if let Some(ipc) = self.client.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::CloudRefreshFindDevice {
+            return ipc
+                .call_async(cloud_rpc::RefreshFindDevice {
                     uid: self.uid.clone(),
                     generation: self.generation,
                     device,
                 })
-                .await?
-            {
-                RpcResponse::CloudFindDevice(updated) => Ok(updated),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+                .await;
         }
         self.run(|mc| async move {
             if device.can_locate {
@@ -389,8 +382,8 @@ impl CloudSession {
         folder_id: String,
     ) -> AppResult<CloudNoteView> {
         if let Some(ipc) = self.client.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::CloudSaveNote {
+            return ipc
+                .call_async(cloud_rpc::SaveNote {
                     scope: self.content_scope,
                     uid: self.uid.clone(),
                     generation: self.generation,
@@ -399,11 +392,7 @@ impl CloudSession {
                     content,
                     folder_id,
                 })
-                .await?
-            {
-                RpcResponse::CloudNote(note) => Ok(note),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+                .await;
         }
         self.run_content(move |mc| async move {
             match existing {
@@ -424,8 +413,8 @@ impl CloudSession {
         done: bool,
     ) -> AppResult<CloudTodoView> {
         if let Some(ipc) = self.client.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::CloudUpdateTodo {
+            return ipc
+                .call_async(cloud_rpc::UpdateTodo {
                     scope: self.content_scope,
                     uid: self.uid.clone(),
                     generation: self.generation,
@@ -433,11 +422,7 @@ impl CloudSession {
                     title,
                     done,
                 })
-                .await?
-            {
-                RpcResponse::CloudTodo(todo) => Ok(todo),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+                .await;
         }
         self.run_content(move |mc| async move { mc.update_todo(&item, &title, done).await })
             .await
@@ -449,19 +434,15 @@ impl CloudSession {
         dir: PathBuf,
     ) -> AppResult<(PathBuf, CloudTransferTaskView)> {
         if let Some(ipc) = self.client.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::CloudDownloadMedia {
+            return ipc
+                .call_async(cloud_rpc::DownloadMedia {
                     scope: self.content_scope,
                     uid: self.uid.clone(),
                     generation: self.generation,
                     media,
                     dir,
                 })
-                .await?
-            {
-                RpcResponse::CloudDownloadedMedia { path, task } => Ok((path, task)),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+                .await;
         }
         self.run_content(move |mc| async move {
             let path = mc.download_media(&media, &dir).await?;
@@ -491,23 +472,15 @@ impl CloudSession {
         Vec<CloudMediaView>,
     )> {
         if let Some(ipc) = self.client.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::CloudUploadMedia {
+            return ipc
+                .call_async(cloud_rpc::UploadMedia {
                     scope: self.content_scope,
                     uid: self.uid.clone(),
                     generation: self.generation,
                     paths,
                     album_id,
                 })
-                .await?
-            {
-                RpcResponse::CloudUploadedMedia {
-                    tasks,
-                    albums,
-                    media,
-                } => Ok((tasks, albums, media)),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+                .await;
         }
         let session = self.clone();
         self.run_content(move |mc| async move {
@@ -546,7 +519,7 @@ macro_rules! cloud_commands {
             $(pub(crate) async fn $name(&self, $($arg: String),+) -> AppResult<$result> {
                 if let Some(ipc) = self.client.ipc_client() {
                     return match ipc
-                        .request_async(RpcRequest::CloudSimpleCommand {
+                        .call_async(cloud_rpc::SimpleCommand {
                             scope: self.content_scope,
                             uid: self.uid.clone(),
                             generation: self.generation,

@@ -269,6 +269,8 @@ impl CloudGalleryView {
         tag: String,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(test)]
+        self.purged_file_ids.push(file_id.clone());
         let client = self.cloud_session(cx);
         let session = client.clone();
         let fid_clone = file_id.clone();

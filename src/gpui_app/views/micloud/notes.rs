@@ -1,12 +1,13 @@
 //! 云笔记页面持有当前选择、草稿和文件夹菜单，列表与正文共用同一版云快照。
 
-use gpui::{div, prelude::*, px, Context, Entity, Focusable, MouseButton, Render, Window};
+use gpui::{deferred, div, prelude::*, px, Context, Entity, Focusable, MouseButton, Render, Window};
 
 use super::{display_note_folder_name, editor};
 use crate::application_api::{CloudContentScope, CloudNoteView};
 use crate::gpui_app::components::{
-    render_popover_menu_row, reset_scroll, ui_button, ui_input_frame, ButtonSize, ButtonVariant,
-    InputFrameStyle, FONT_BODY_SM, FONT_CAPTION, FONT_CAPTION_COMPACT, RADIUS_SM,
+    render_popover_menu_row, reset_scroll, ui_button, ui_input_frame, ui_popover_backdrop,
+    ButtonSize, ButtonVariant, InputFrameStyle, FONT_BODY_SM, FONT_CAPTION, FONT_CAPTION_COMPACT,
+    RADIUS_SM,
 };
 use crate::gpui_app::store::{ConfirmGuard, Confirmable, ViewServices};
 use crate::gpui_app::text_input::{TextInput, TextInputEvent};
@@ -24,6 +25,14 @@ mod list;
 #[cfg(all(test, debug_assertions))]
 mod tests;
 mod toolbar;
+
+/// 云笔记工具栏当前展开的格式下拉菜单类型，与文件夹范围菜单互斥。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NoteFormatMenu {
+    Heading,
+    List,
+    More,
+}
 
 pub(crate) struct CloudNotesView {
     services: ViewServices,
@@ -47,6 +56,7 @@ pub(crate) struct CloudNotesView {
     auto_save_pending: bool,
     note_trash_mode: bool,
     note_scope_menu_open: bool,
+    note_format_menu: Option<NoteFormatMenu>,
     note_sort_by_create: bool,
 }
 
@@ -139,6 +149,7 @@ impl CloudNotesView {
             auto_save_pending: false,
             note_trash_mode: false,
             note_scope_menu_open: false,
+            note_format_menu: None,
             note_sort_by_create: false,
         }
     }
@@ -153,6 +164,7 @@ impl CloudNotesView {
         self.auto_save_pending = false;
         self.note_trash_mode = false;
         self.note_scope_menu_open = false;
+        self.note_format_menu = None;
         self.confirm.clear();
         self.set_note_inputs_programmatically(String::new(), String::new(), true, cx);
         self.note_search_input.update(cx, |i, cx| i.clear(cx));
@@ -190,11 +202,12 @@ impl WorkspacePage for CloudNotesView {
         self.clear_confirmation(cx);
     }
     fn has_open_popover(&self) -> bool {
-        self.note_scope_menu_open
+        self.note_scope_menu_open || self.note_format_menu.is_some()
     }
     fn close_popovers(&mut self, cx: &mut Context<Self>) {
-        if self.note_scope_menu_open {
+        if self.note_scope_menu_open || self.note_format_menu.is_some() {
             self.note_scope_menu_open = false;
+            self.note_format_menu = None;
             self.clear_confirmation(cx);
             cx.notify();
         }
@@ -282,8 +295,16 @@ impl CloudNotesView {
         let menu = self
             .note_scope_menu_open
             .then(|| self.render_note_scope_popover(palette, cx));
+        let format_backdrop = (self.note_format_menu.is_some() && !self.note_scope_menu_open)
+            .then(|| {
+                let weak = cx.weak_entity();
+                deferred(ui_popover_backdrop("note-format-backdrop", move |_, cx| {
+                    let _ = weak.update(cx, |page, cx| page.close_popovers(cx));
+                }))
+            });
         layout
             .scope_title_page(title, palette, tools, menu, cx)
+            .children(format_backdrop)
             .child(editor::body(layout, list, document))
             .child(editor::divider(layout, palette))
     }
@@ -293,6 +314,7 @@ impl CloudNotesView {
             return;
         }
         self.note_scope_menu_open = false;
+        self.note_format_menu = None;
         self.select_cloud_note(Some("__new__".into()), cx);
         if self.selected_note_id.as_deref() == Some("__new__") && !self.note_saving {
             window.focus(&self.note_title_input.read(cx).focus_handle(cx), cx);

@@ -5,10 +5,11 @@ use super::{
     GattNotificationTarget, GattPeripheralHandler, GattReadContext, GattRequestError,
     GattResult, GattWriteContext,
 };
+use crate::util::lock_policy::CriticalMutex;
 use std::{
     collections::HashMap,
     fmt,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Weak},
 };
 use tokio::sync::watch;
 
@@ -17,7 +18,7 @@ type NotificationSink = dyn Fn(Vec<GattNotification>) -> GattResult<()> + Send +
 struct ConnectionEntry {
     context: GattConnectionContext,
     active: watch::Sender<bool>,
-    handlers: Mutex<Vec<HandlerEntry>>,
+    handlers: CriticalMutex<Vec<HandlerEntry>>,
 }
 
 struct HandlerEntry {
@@ -76,7 +77,8 @@ impl ConnectionEntry {
     fn close(&self) {
         self.active.send_replace(false);
         // 只取出并释放资源，不把毒化状态重新投入使用；业务回调始终在锁外。
-        let handlers = std::mem::take(&mut *self.handlers.lock().unwrap_or_else(|error| error.into_inner()));
+        let mut handlers = Vec::new();
+        self.handlers.teardown(|slot| handlers = std::mem::take(slot));
         for entry in handlers {
             if entry.connected { disconnected(entry.handler.as_ref(), &self.context.id); }
         }
@@ -85,8 +87,8 @@ impl ConnectionEntry {
 
 struct Registration {
     active: watch::Sender<bool>,
-    connections: Mutex<HashMap<BlePeripheralId, Arc<ConnectionEntry>>>,
-    notifications: Mutex<Option<Arc<NotificationSink>>>,
+    connections: CriticalMutex<HashMap<BlePeripheralId, Arc<ConnectionEntry>>>,
+    notifications: CriticalMutex<Option<Arc<NotificationSink>>>,
 }
 
 impl Registration {
@@ -107,8 +109,8 @@ impl Default for GattPeripheralLifetime {
     fn default() -> Self {
         Self(Arc::new(Registration {
             active: watch::channel(true).0,
-            connections: Mutex::new(HashMap::new()),
-            notifications: Mutex::new(None),
+            connections: CriticalMutex::new(HashMap::new(), "GATT 外设连接表"),
+            notifications: CriticalMutex::new(None, "GATT 外设通知出口"),
         }))
     }
 }
@@ -139,7 +141,7 @@ impl GattPeripheralLifetime {
                 let entry = Arc::new(ConnectionEntry {
                     context,
                     active: watch::channel(true).0,
-                    handlers: Mutex::new(Vec::new()),
+                    handlers: CriticalMutex::new(Vec::new(), "GATT 连接处理器列表"),
                 });
                 connections.insert(entry.context.endpoint.peripheral_id.clone(), entry.clone());
                 (entry, true)
@@ -185,9 +187,11 @@ impl GattPeripheralLifetime {
     /// 使整个外设注册失效，清空通知接收入口并关闭全部现存连接（触发 `on_disconnected`）。
     pub fn invalidate(&self) {
         self.0.active.send_replace(false);
-        let notifications = self.0.notifications.lock().unwrap_or_else(|error| error.into_inner()).take();
+        let mut notifications = None;
+        self.0.notifications.teardown(|slot| notifications = slot.take());
         drop(notifications);
-        let connections = std::mem::take(&mut *self.0.connections.lock().unwrap_or_else(|error| error.into_inner()));
+        let mut connections = HashMap::new();
+        self.0.connections.teardown(|slot| connections = std::mem::take(slot));
         for entry in connections.into_values() { entry.close(); }
     }
 
@@ -277,6 +281,7 @@ impl GattNotifier {
 mod tests {
     use super::*;
     use crate::driver_api::{BleAddressKind, BleEndpointScope, GattWriteKind};
+    use std::sync::Mutex;
     use std::time::Duration;
 
     #[test]

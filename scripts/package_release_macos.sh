@@ -113,7 +113,7 @@ GIT_REVISION="source"
 if git -C "$ROOT_DIR" rev-parse --short=12 HEAD >/dev/null 2>&1; then
     GIT_REVISION="$(git -C "$ROOT_DIR" rev-parse --short=12 HEAD)"
 fi
-BUILD_ID="${CLIPBOARD_SYNC_BUILD_ID:-${PACKAGE_VERSION}+${GIT_REVISION}.$(date -u +%Y%m%d%H%M%S)}"
+BUILD_ID="${INTERCONNECT_BUILD_ID:-${CLIPBOARD_SYNC_BUILD_ID:-${PACKAGE_VERSION}+${GIT_REVISION}.$(date -u +%Y%m%d%H%M%S)}}"
 
 if [[ -z "$BIN_PATH" ]]; then
     if [[ "$ARCH" == "$HOST_ARCH" ]]; then
@@ -129,10 +129,10 @@ fi
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
     echo "构建 macOS Release 二进制 (${TARGET_TRIPLE})..."
     if [[ "$ARCH" == "$HOST_ARCH" ]]; then
-        CLIPBOARD_SYNC_BUILD_ID="$BUILD_ID" \
+        INTERCONNECT_BUILD_ID="$BUILD_ID" \
             cargo build --release --bin "$BINARY_NAME" --manifest-path "$ROOT_DIR/Cargo.toml"
     else
-        CLIPBOARD_SYNC_BUILD_ID="$BUILD_ID" \
+        INTERCONNECT_BUILD_ID="$BUILD_ID" \
             cargo build --release --bin "$BINARY_NAME" --target "$TARGET_TRIPLE" --manifest-path "$ROOT_DIR/Cargo.toml"
     fi
 fi
@@ -246,7 +246,7 @@ if [[ -n "$ICON_NAME_ENTRY" ]]; then
 fi
 
 # 宿主 App 与 FinderSync 扩展的 CFBundleShortVersionString / CFBundleVersion 保持纯数字主版本号，
-# 避免 macOS pluginkit 因预发布后缀拒绝注册扩展；通道与构建标识写入产物名和 CLIPBOARD_SYNC_BUILD_ID。
+# 避免 macOS pluginkit 因预发布后缀拒绝注册扩展；通道与构建标识写入产物名和 INTERCONNECT_BUILD_ID。
 cat > "$APP_DIR/Contents/Info.plist" <<PLIST_EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

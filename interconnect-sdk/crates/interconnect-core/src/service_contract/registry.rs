@@ -5,9 +5,10 @@ use crate::domain::channel::{AuthenticatedTrust, MediumKind};
 use crate::{channel_rpc::{ChannelSocketConnection, EncryptedChannelStream}, driver_api::StopToken};
 use anyhow::{ensure, Result};
 use std::collections::{HashMap, HashSet};
+use crate::util::lock_policy::{CriticalRwLock, LatchMutex};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex, RwLock,
+    Arc,
 };
 use std::time::Duration;
 
@@ -20,6 +21,18 @@ pub struct ChannelProfile {
     pub medium_policy: MediumPolicy,
     /// 通道无有效流量时的空闲超时时长；注册时不允许为零。
     pub idle_timeout: Duration,
+}
+
+/// 已认证同网试探可模拟的建连拒绝原因。数值来自互联通信服务 6.0.510 的状态表。
+/// 仅用于显式登记的试探线路，不代表本机实际的无线资源状态。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum LanFallbackProbeStatus {
+    #[default]
+    ChannelNotSupported = 52020,
+    P2pInUse = 26009,
+    P2pCreatedByOther = 15035,
+    LocalApInUse = 26013,
 }
 
 /// 已认证 WLAN 路由的线路兼容参数，不改变服务认证及介质准入策略。
@@ -50,6 +63,8 @@ pub struct WlanChannelProfile {
     pub lan_fallback_wire_service: Option<String>,
     /// 仅在自动模式下试探同网回退的另一个完整服务名。`None` 关闭试探，不影响已验证的回退线路。
     pub lan_fallback_probe_wire_service: Option<String>,
+    /// 只影响上面的试探线路，常规回退始终使用 52020。
+    pub lan_fallback_probe_status: LanFallbackProbeStatus,
 }
 
 impl Default for WlanChannelProfile {
@@ -69,6 +84,7 @@ impl Default for WlanChannelProfile {
             allow_p2p_upgrade: false,
             lan_fallback_wire_service: None,
             lan_fallback_probe_wire_service: None,
+            lan_fallback_probe_status: LanFallbackProbeStatus::default(),
         }
     }
 }
@@ -153,8 +169,8 @@ struct RegisteredService {
     spec: ServiceSpec,
     handler: RegisteredHandler,
     enabled: AtomicBool,
-    senders: Mutex<Vec<ChannelSender>>,
-    wlan_profile: RwLock<WlanChannelProfile>,
+    senders: LatchMutex<Vec<ChannelSender>>,
+    wlan_profile: CriticalRwLock<WlanChannelProfile>,
 }
 
 #[derive(Default)]
@@ -170,9 +186,16 @@ struct RegistryState {
 /// - `profile.idle_timeout` 不得为零；`mdns_extensions` 单条载荷不得超过 255 字节。
 /// - 按 `rsplit(':')` 提取的**裸名称**全局唯一：不同服务的规范名或别名即使完整前缀不同，只要裸名称冲突也会被拒绝，避免路由租约互相覆盖。
 /// - 同一服务只能注册为 RPC 或 Stream 之一，不得混合。
-#[derive(Default)]
 pub struct ServiceRegistry {
-    state: RwLock<RegistryState>,
+    state: CriticalRwLock<RegistryState>,
+}
+
+impl Default for ServiceRegistry {
+    fn default() -> Self {
+        Self {
+            state: CriticalRwLock::new(RegistryState::default(), "逻辑服务注册表"),
+        }
+    }
 }
 
 impl ServiceRegistry {
@@ -196,7 +219,7 @@ impl ServiceRegistry {
         for extension in &spec.mdns_extensions {
             ensure!(extension.payload.len() <= u8::MAX.into(), "广播扩展记录超过字节长度上限");
         }
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.write()?;
         // SessionHandle 的路由键按裸名称归一化。不同服务的裸名称也不能重叠，
         // 否则 RPC 与 Stream 会互相取代发送租约，即使其完整服务名不同。
         for name in &names {
@@ -211,14 +234,14 @@ impl ServiceRegistry {
             spec,
             handler,
             enabled: AtomicBool::new(true),
-            senders: Mutex::new(Vec::new()),
-            wlan_profile: RwLock::new(WlanChannelProfile::default()),
+            senders: LatchMutex::new(Vec::new()),
+            wlan_profile: CriticalRwLock::new(WlanChannelProfile::default(), "服务 WLAN 通道策略"),
         }));
         Ok(())
     }
 
     fn lookup(&self, service: &str) -> Option<Arc<RegisteredService>> {
-        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let state = self.state.read().ok()?;
         let key = state.aliases.get(service).or_else(|| {
             state.aliases.get(service.rsplit(':').next().unwrap_or(service))
         })?;
@@ -261,12 +284,13 @@ impl ServiceRegistry {
             "不支持的 WLAN Socket 协商参数");
         ensure!(matches!(profile.wire_timeout_ms, 10_000 | 15_000 | 20_000), "不支持的 WLAN 线路协商时限");
         ensure!(!profile.outbound_open_timeout.is_zero() && profile.outbound_open_timeout <= Duration::from_secs(30), "WLAN 出站开通等待时限必须在 0 至 30 秒之间且不为零");
-        *entry.wlan_profile.write().unwrap_or_else(|e| e.into_inner()) = profile;
+        *entry.wlan_profile.write()? = profile;
         Ok(())
     }
 
     pub fn wlan_profile(&self, service: &str) -> Option<WlanChannelProfile> {
-        self.lookup(service).map(|entry| entry.wlan_profile.read().unwrap_or_else(|e| e.into_inner()).clone())
+        self.lookup(service)
+            .and_then(|entry| entry.wlan_profile.read().ok().map(|profile| profile.clone()))
     }
 
     /// 返回已注册服务的通道类型（`Rpc` 或 `Stream`）；未注册时返回 `None`。
@@ -297,25 +321,37 @@ impl ServiceRegistry {
     /// 动态切换已注册服务的启用状态；禁用时立即关闭该服务当前持有的全部通道发送句柄。
     pub fn set_enabled(&self, service: &str, enabled: bool) -> Result<()> {
         let entry = self.lookup(service).ok_or_else(|| anyhow::anyhow!("服务未注册: {service}"))?;
-        let mut senders = entry.senders.lock().unwrap_or_else(|e| e.into_inner());
-        entry.enabled.store(enabled, Ordering::Release);
-        if !enabled {
-            for sender in senders.drain(..) {
-                sender.close();
+        let to_close = entry.senders.with(|senders| {
+            entry.enabled.store(enabled, Ordering::Release);
+            if !enabled {
+                std::mem::take(senders)
+            } else {
+                Vec::new()
             }
+        });
+        for sender in to_close {
+            sender.close();
         }
         Ok(())
     }
 
     /// 聚合所有当前已启用服务的 `capability_mask` 位图。
     pub fn capability_mask(&self) -> u32 {
-        self.state.read().unwrap_or_else(|e| e.into_inner()).services.values().filter(|entry| entry.enabled.load(Ordering::Acquire))
-            .fold(0, |mask, entry| mask | entry.spec.capability_mask)
+        self.state
+            .read()
+            .map(|state| {
+                state
+                    .services
+                    .values()
+                    .filter(|entry| entry.enabled.load(Ordering::Acquire))
+                    .fold(0, |mask, entry| mask | entry.spec.capability_mask)
+            })
+            .unwrap_or(0)
     }
 
     /// 返回当前已启用的全部服务规范（按 `canonical_name` 升序排列）。
     pub fn specifications(&self) -> Vec<ServiceSpec> {
-        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let Ok(state) = self.state.read() else { return Vec::new(); };
         let mut specs: Vec<_> = state.services.values().filter(|entry| entry.enabled.load(Ordering::Acquire))
             .map(|entry| entry.spec.clone()).collect();
         specs.sort_by(|a, b| a.canonical_name.cmp(&b.canonical_name));
@@ -324,7 +360,7 @@ impl ServiceRegistry {
 
     /// 返回全部已注册的服务规范（不论当前启用状态，按 `canonical_name` 升序排列）。
     pub fn registered_specifications(&self) -> Vec<ServiceSpec> {
-        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let Ok(state) = self.state.read() else { return Vec::new(); };
         let mut specs: Vec<_> = state
             .services
             .values()
@@ -413,12 +449,12 @@ impl ServiceRegistry {
             "对端未满足同账号认证策略");
         ensure!(entry.spec.profile.medium_policy.admits(ctx.medium), "通道介质不符合服务策略");
         ctx.service_name = entry.spec.canonical_name.clone();
-        {
-            let mut senders = entry.senders.lock().unwrap_or_else(|e| e.into_inner());
+        entry.senders.with(|senders| {
             ensure!(entry.enabled.load(Ordering::Acquire), "逻辑服务已禁用");
             senders.retain(ChannelSender::is_open);
             senders.push(ctx.sender.clone());
-        }
+            Ok(())
+        })?;
         Ok((entry, ctx))
     }
 }

@@ -492,10 +492,12 @@ pub struct WifiP2pConfig {
     pub auth_type: u32,
     #[prost(uint32, tag = "4")]
     pub band_type: u32,
+    /// 项目 issue #4 的手机端解码与 mi-hyperconnect-lite c7d1cafd 的 WifiGroupConfig 一致。
     #[prost(uint32, tag = "5")]
-    pub device_type: u32,
-    #[prost(uint32, tag = "6")]
     pub channel: u32,
+    /// 沿用社区互操作实验中的设备类型位置，字段 6 的完整语义仍待核对。
+    #[prost(uint32, tag = "6")]
+    pub device_type: u32,
     #[prost(message, optional, tag = "7")]
     pub wifi_capabilities: Option<WifiCapabilites>,
     #[prost(message, optional, tag = "8")]

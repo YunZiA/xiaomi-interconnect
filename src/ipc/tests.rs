@@ -7,14 +7,16 @@ use std::time::Duration;
 
 use crate::application_api::{
     AppClient, AppError, AppResult, CloudSnapshot, HistoryFilter, HistoryQuery, HistoryRead,
-    MirrorNavigation, QrCodeChallenge, QrImageFormat, QrLoginTestDriver, QrTestCredential,
-    QrTestWaitDecision, QrWaitOutcome, SessionId, Update,
+    MirrorNavigation, NotificationCategory, QrCodeChallenge, QrImageFormat, QrLoginTestDriver,
+    QrTestCredential, QrTestWaitDecision, QrWaitOutcome, SessionId, SettingsState, Update,
 };
 use crate::application_events::Domain;
 use crate::host::storage::ClipboardRecord;
 use crate::ipc::client::IpcClient;
 use crate::ipc::framing::{read_frame, write_frame};
-use crate::ipc::protocol::{ClientRole, RpcRequest, RpcResponse, WireMessage};
+use crate::ipc::protocol::{
+    account_rpc, cloud_rpc, system_rpc, ClientRole, RpcResponse, WireMessage,
+};
 use crate::ipc::server::IpcServer;
 use crate::ipc::transport::IpcStream;
 use crate::runtime::{runtime_build_id, Runtime};
@@ -114,7 +116,7 @@ async fn direct_send_ipc_rejects_stale_or_implicit_consent_before_opening_files(
 #[tokio::test]
 async fn device_profile_ipc_keeps_network_consent_scoped_and_never_enrols_on_switch() {
     use crate::application_api::{
-        DeviceMode, MacBookCredentials, TransferPreferences, WifiDirectMode,
+        DeviceMode, LanReceiverState, MacBookCredentials, TransferPreferences, WifiDirectMode,
     };
     let harness = IpcTestHarness::start().await;
     let settings = harness.client.settings();
@@ -122,6 +124,16 @@ async fn device_profile_ipc_keeps_network_consent_scoped_and_never_enrols_on_swi
     assert_eq!(initial.mode, DeviceMode::XiaomiPc);
     assert_eq!(initial.wifi_direct_mode, WifiDirectMode::ConcurrentOnly);
     assert_eq!(initial.macbook_credentials, MacBookCredentials::SignedOut);
+    assert_eq!(initial.lan_receiver, LanReceiverState::SignedOut);
+    let generation = harness.client.account().generation();
+    assert_eq!(
+        settings.set_lan_receiver(generation, true).await,
+        Err(AppError::Internal("lan_receiver_update_failed".into()))
+    );
+    assert_eq!(
+        settings.enrol_lan_receiver(generation).await,
+        Err(AppError::Internal("lan_receiver_enrolment_failed".into()))
+    );
     assert!(settings.set_device_mode(DeviceMode::MacBook).await.is_err());
     assert!(settings.device_join_code().await.is_err());
     assert!(!settings.is_join_code_current([0; 32]).await.unwrap());
@@ -168,9 +180,47 @@ async fn full_13_domains_roundtrip_over_real_local_ipc() {
     client.settings().set_history_ttl(86400).await.unwrap();
     let settings = client.settings().snapshot();
     assert_eq!(settings.device_name, "ipc-fixture-desktop");
-    assert!(!settings.notifications_enabled);
+    assert!(!settings.notification_preferences.enabled);
     assert_eq!(settings.history_ttl_seconds, 86400);
     assert_eq!(harness.ipc.history_ttl_seconds(), 86400);
+
+    // 旧版守护进程只提供总开关。新增分类沿用默认值，不能重新打开已关闭的总开关。
+    let mut legacy = serde_json::to_value(&settings).unwrap();
+    assert_eq!(legacy["notifications_enabled"], false);
+    assert!(legacy.get("notification_preferences").is_none());
+    for key in [
+        "clipboard_notification_enabled",
+        "mishare_notification_enabled",
+        "phone_notification_enabled",
+        "ringfind_notification_enabled",
+    ] {
+        assert_eq!(
+            legacy.as_object_mut().unwrap().remove(key),
+            Some(true.into())
+        );
+    }
+    assert_eq!(
+        serde_json::from_value::<SettingsState>(legacy).unwrap(),
+        settings
+    );
+
+    for category in NotificationCategory::ALL {
+        client
+            .settings()
+            .set_notification_category(category, false)
+            .await
+            .unwrap();
+        let preferences = client.settings().snapshot().notification_preferences;
+        assert!(!preferences.enabled);
+        for other in NotificationCategory::ALL {
+            assert_eq!(preferences.is_enabled(other), other != category);
+        }
+        client
+            .settings()
+            .set_notification_category(category, true)
+            .await
+            .unwrap();
+    }
     assert_eq!(
         client.settings().set_device_name("   ".into()).await,
         Err(AppError::InvalidInput)
@@ -463,15 +513,25 @@ async fn domain_changed_push_and_transfer_burst_coalescing() {
 }
 
 #[tokio::test]
-async fn server_stop_wakes_wait_disconnected_and_cancels_requests() {
+async fn server_stop_and_shutdown_broadcast_wake_waiters_and_cancel_requests() {
     let harness = IpcTestHarness::start().await;
     assert!(!harness.ipc.is_disconnected());
+
+    // 广播退出时没有任何活跃订阅者，随后晚调用的 wait_shutdown() 必须立即返回。
+    harness.server.broadcast_shutdown();
+    tokio::time::timeout(Duration::from_secs(2), harness.ipc.wait_shutdown())
+        .await
+        .expect("晚订阅的 wait_shutdown() 必须立即返回");
 
     harness.server.stop();
     tokio::time::timeout(Duration::from_secs(3), harness.ipc.wait_disconnected())
         .await
         .expect("服务端停止后应立即唤醒 wait_disconnected");
     assert!(harness.ipc.is_disconnected());
+    // 断连后晚调用的 wait_disconnected() 同样立即返回。
+    tokio::time::timeout(Duration::from_secs(1), harness.ipc.wait_disconnected())
+        .await
+        .expect("晚订阅的 wait_disconnected() 必须立即返回");
 
     // 断连后异步与同步请求均应立即返回 AppError::Cancelled
     assert_eq!(
@@ -578,6 +638,8 @@ fn fixture_qr_credential() -> QrTestCredential {
 #[tokio::test]
 async fn qr_login_roundtrip_over_real_local_ipc() {
     let harness = IpcTestHarness::start().await;
+    let initial_gen = harness.ipc.account_generation();
+    assert_eq!(harness.ipc.current_uid(), None);
     let driver = IpcGateQrDriver::new(Ok(QrTestWaitDecision::Authenticated(
         fixture_qr_credential(),
     )));
@@ -608,6 +670,12 @@ async fn qr_login_roundtrip_over_real_local_ipc() {
         .expect("跨进程扫码授权应返回成功");
     assert_eq!(outcome, QrWaitOutcome::Authenticated);
 
+    // 应答返回瞬间即携带服务端权威代次与 UID，不依赖额外 StateSync 或客户端猜测。
+    let after_login_gen = harness.runtime.account_session_generation();
+    assert_eq!(after_login_gen, initial_gen + 1);
+    assert_eq!(harness.ipc.account_generation(), after_login_gen);
+    assert_eq!(harness.ipc.current_uid().as_deref(), Some("fixture-user"));
+
     assert_eq!(harness.runtime.is_logged_in(), 1);
     let installed = harness
         .runtime
@@ -623,6 +691,12 @@ async fn qr_login_roundtrip_over_real_local_ipc() {
     let snapshot = harness.client.account().snapshot();
     assert!(snapshot.logged_in);
     assert_eq!(snapshot.account_user_id, "fixture-user");
+
+    harness.client.account().logout().await.unwrap();
+    let after_logout_gen = harness.runtime.account_session_generation();
+    assert_eq!(after_logout_gen, after_login_gen + 1);
+    assert_eq!(harness.ipc.account_generation(), after_logout_gen);
+    assert_eq!(harness.ipc.current_uid(), None);
 }
 
 #[tokio::test]
@@ -722,10 +796,11 @@ async fn qr_login_disconnect_from_ui_window_close_aborts_daemon_poll() {
         &WireMessage::Request {
             id: 1,
             trace: None,
-            op: RpcRequest::AccountQrLoginStart {
+            op: account_rpc::QrLoginStart {
                 session_id: 99,
                 generation,
-            },
+            }
+            .into(),
         },
     )
     .await
@@ -746,10 +821,11 @@ async fn qr_login_disconnect_from_ui_window_close_aborts_daemon_poll() {
         &WireMessage::Request {
             id: 2,
             trace: None,
-            op: RpcRequest::AccountQrLoginWait {
+            op: account_rpc::QrLoginWait {
                 session_id: 99,
                 generation,
-            },
+            }
+            .into(),
         },
     )
     .await
@@ -803,66 +879,6 @@ async fn qr_login_over_ipc_rejects_stale_credential_after_generation_mismatch() 
 }
 
 #[tokio::test]
-async fn authoritative_account_generation_updates_immediately_on_qr_login_and_logout() {
-    let harness = IpcTestHarness::start().await;
-    let initial_gen = harness.ipc.account_generation();
-    assert_eq!(harness.ipc.current_uid(), None);
-
-    let driver = IpcGateQrDriver::new(Ok(QrTestWaitDecision::Authenticated(
-        fixture_qr_credential(),
-    )));
-    driver.release.notify_one();
-    harness
-        .server
-        .client()
-        .account()
-        .set_qr_test_driver(driver);
-
-    let session = harness.client.account().qr_login_session();
-    session.start().await.expect("启动扫码会话应成功");
-    let outcome = session
-        .wait_for_authentication()
-        .await
-        .expect("跨进程扫码授权应成功");
-    assert_eq!(outcome, QrWaitOutcome::Authenticated);
-
-    // 应答返回瞬间即携带服务端权威代次与 UID，不依赖额外 StateSync 或客户端猜测。
-    let after_login_gen = harness.runtime.account_session_generation();
-    assert_eq!(after_login_gen, initial_gen + 1);
-    assert_eq!(harness.ipc.account_generation(), after_login_gen);
-    assert_eq!(harness.ipc.current_uid().as_deref(), Some("fixture-user"));
-
-    harness.client.account().logout().await.unwrap();
-    let after_logout_gen = harness.runtime.account_session_generation();
-    assert_eq!(after_logout_gen, after_login_gen + 1);
-    assert_eq!(harness.ipc.account_generation(), after_logout_gen);
-    assert_eq!(harness.ipc.current_uid(), None);
-}
-
-#[tokio::test]
-async fn late_wait_shutdown_and_wait_disconnected_return_immediately() {
-    let harness = IpcTestHarness::start().await;
-
-    // 广播退出时没有任何活跃订阅者，随后晚调用的 wait_shutdown() 必须立即返回。
-    harness.server.broadcast_shutdown();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    tokio::time::timeout(Duration::from_secs(2), harness.ipc.wait_shutdown())
-        .await
-        .expect("晚订阅的 wait_shutdown() 必须立即返回");
-
-    // 服务端停止断连后没有任何活跃订阅者，随后晚调用的 wait_disconnected() 必须立即返回。
-    harness.server.stop();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while !harness.ipc.is_disconnected() && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(harness.ipc.is_disconnected());
-    tokio::time::timeout(Duration::from_secs(2), harness.ipc.wait_disconnected())
-        .await
-        .expect("晚订阅的 wait_disconnected() 必须立即返回");
-}
-
-#[tokio::test]
 async fn out_of_order_cloud_snapshot_commits_ignore_stale_write_seq() {
     let harness = IpcTestHarness::start().await;
     let driver = IpcGateQrDriver::new(Ok(QrTestWaitDecision::Authenticated(
@@ -894,7 +910,7 @@ async fn out_of_order_cloud_snapshot_commits_ignore_stale_write_seq() {
     // 模拟乱序到达：write_seq=2 先提交，随后 write_seq=1 到达，服务端必须拒绝旧序号覆盖。
     harness
         .ipc
-        .request_async(RpcRequest::CloudSaveSnapshot {
+        .call_async(cloud_rpc::SaveSnapshot {
             uid: "fixture-user".into(),
             generation,
             write_seq: 2,
@@ -904,7 +920,7 @@ async fn out_of_order_cloud_snapshot_commits_ignore_stale_write_seq() {
         .unwrap();
     harness
         .ipc
-        .request_async(RpcRequest::CloudSaveSnapshot {
+        .call_async(cloud_rpc::SaveSnapshot {
             uid: "fixture-user".into(),
             generation,
             write_seq: 1,
@@ -919,46 +935,9 @@ async fn out_of_order_cloud_snapshot_commits_ignore_stale_write_seq() {
         .load_snapshot("fixture-user")
         .expect("应读到已落盘云快照");
     assert_eq!(loaded.synced_at_ms, 2000);
-}
 
-#[tokio::test]
-async fn reconnected_ui_client_can_save_cloud_snapshot_after_previous_writes() {
-    let harness = IpcTestHarness::start().await;
-    let driver = IpcGateQrDriver::new(Ok(QrTestWaitDecision::Authenticated(
-        fixture_qr_credential(),
-    )));
-    driver.release.notify_one();
-    harness
-        .server
-        .client()
-        .account()
-        .set_qr_test_driver(driver);
-
-    let qr = harness.client.account().qr_login_session();
-    qr.start().await.unwrap();
-    assert_eq!(
-        qr.wait_for_authentication().await.unwrap(),
-        QrWaitOutcome::Authenticated
-    );
-
-    let generation = harness.ipc.account_generation();
-    let mut first_ui_snapshot = CloudSnapshot::default();
-    first_ui_snapshot.user_id = "fixture-user".into();
-    first_ui_snapshot.synced_at_ms = 2000;
-
-    // 模拟首个 UI 实例已写入到较高序号（如 20）。
-    harness
-        .ipc
-        .request_async(RpcRequest::CloudSaveSnapshot {
-            uid: "fixture-user".into(),
-            generation,
-            write_seq: 20,
-            snapshot: first_ui_snapshot,
-        })
-        .await
-        .unwrap();
-
-    // 模拟 UI 重启建立全新 IPC 连接，新客户端写入序号从 1 重新开始，必须正常落盘。
+    // 模拟 UI 重启建立全新 IPC 连接，新客户端写入序号从 1 重新开始，必须正常落盘；
+    // 旧 UI 连接滞后到达的高序号写入不得覆盖新 UI 连接已落盘的快照。
     let second_ipc = IpcClient::connect(&harness.dir, ClientRole::Ui)
         .await
         .expect("重启后的 UI 应能连接守护进程");
@@ -968,7 +947,7 @@ async fn reconnected_ui_client_can_save_cloud_snapshot_after_previous_writes() {
     restarted_ui_snapshot.user_id = "fixture-user".into();
     restarted_ui_snapshot.synced_at_ms = 3000;
     second_ipc
-        .request_async(RpcRequest::CloudSaveSnapshot {
+        .call_async(cloud_rpc::SaveSnapshot {
             uid: "fixture-user".into(),
             generation,
             write_seq: 1,
@@ -976,20 +955,21 @@ async fn reconnected_ui_client_can_save_cloud_snapshot_after_previous_writes() {
         })
         .await
         .unwrap();
+    assert_eq!(
+        second_client
+            .cloud()
+            .load_snapshot("fixture-user")
+            .expect("重启后的 UI 写入应已落盘")
+            .synced_at_ms,
+        3000
+    );
 
-    let loaded = second_client
-        .cloud()
-        .load_snapshot("fixture-user")
-        .expect("重启后的 UI 写入应已落盘");
-    assert_eq!(loaded.synced_at_ms, 3000);
-
-    // 旧 UI 连接滞后到达的高序号写入不得覆盖新 UI 连接已落盘的快照。
     let mut stale_old_ui_snapshot = CloudSnapshot::default();
     stale_old_ui_snapshot.user_id = "fixture-user".into();
     stale_old_ui_snapshot.synced_at_ms = 2500;
     harness
         .ipc
-        .request_async(RpcRequest::CloudSaveSnapshot {
+        .call_async(cloud_rpc::SaveSnapshot {
             uid: "fixture-user".into(),
             generation,
             write_seq: 99,
@@ -997,12 +977,14 @@ async fn reconnected_ui_client_can_save_cloud_snapshot_after_previous_writes() {
         })
         .await
         .unwrap();
-
-    let after_stale = second_client
-        .cloud()
-        .load_snapshot("fixture-user")
-        .expect("应保留新 UI 连接落盘的云快照");
-    assert_eq!(after_stale.synced_at_ms, 3000);
+    assert_eq!(
+        second_client
+            .cloud()
+            .load_snapshot("fixture-user")
+            .expect("应保留新 UI 连接落盘的云快照")
+            .synced_at_ms,
+        3000
+    );
 }
 
 struct OversizedQrDriver;
@@ -1096,35 +1078,30 @@ async fn open_mishare_send_queues_for_cold_ui_and_delivers_once() {
         tokio::time::timeout(Duration::from_millis(120), second_ui.wait_open_mishare_send()).await;
     assert!(second_res.is_err(), "第二个 UI 客户端不得重复消费暂存互传请求");
 
-    server.stop();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn open_mishare_send_rpc_broadcasts_to_connected_ui_and_activates() {
-    let harness = IpcTestHarness::start().await;
-    let launcher = IpcClient::connect(&harness.dir, ClientRole::Launcher)
+    // 已连接的 UI 客户端应即时收到 Launcher 发来的 OpenMiShareSend RPC 并再次触发激活回调。
+    let launcher = IpcClient::connect(&dir, ClientRole::Launcher)
         .await
         .expect("连接 Launcher 客户端");
-
-    let expected = vec![PathBuf::from("/tmp/live-send.zip")];
-    harness.activated.store(false, Ordering::SeqCst);
+    let live_expected = vec![PathBuf::from("/tmp/live-send.zip")];
+    activated.store(false, Ordering::SeqCst);
     launcher
-        .request_async(RpcRequest::OpenMiShareSend {
-            paths: expected.clone(),
+        .call_async(system_rpc::OpenMiShareSend {
+            paths: live_expected.clone(),
         })
         .await
         .expect("发送 OpenMiShareSend RPC 应成功");
-
-    let received =
-        tokio::time::timeout(Duration::from_secs(2), harness.ipc.wait_open_mishare_send())
+    let live_received =
+        tokio::time::timeout(Duration::from_secs(2), first_ui.wait_open_mishare_send())
             .await
             .expect("已连接的 UI 客户端应即时收到 OpenMiShareSend 事件");
-    assert_eq!(received, expected);
+    assert_eq!(live_received, live_expected);
     assert!(
-        harness.activated.load(Ordering::SeqCst),
+        activated.load(Ordering::SeqCst),
         "OpenMiShareSend RPC 应触发唤醒主界面回调"
     );
+
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

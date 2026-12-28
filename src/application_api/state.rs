@@ -98,14 +98,11 @@ impl AppClient {
         #[cfg(test)]
         self.reads[domain as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(ipc) = self.ipc_client() {
-            return match ipc.request_blocking(crate::ipc::protocol::RpcRequest::ReadDomain {
+            return ipc.call_blocking(crate::ipc::protocol::read_domain_rpc::Read {
                 domain,
                 tasks,
                 history,
-            })? {
-                crate::ipc::protocol::RpcResponse::Update(update) => Ok(update),
-                _ => Err(Self::unexpected_ipc_response()),
-            };
+            });
         }
         Ok(match domain {
             Domain::Account => self.account().snapshot().into(),

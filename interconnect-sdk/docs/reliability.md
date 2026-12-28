@@ -12,7 +12,8 @@ Connecting → Authenticating → Authenticated → Initializing → Ready → C
 ```
 
 - `Authenticated` 表示已获得验证过的对端身份并通过宿主准入；没有认证身份时不返回发现标识作为替代。
-- `Ready` 要求实际注册对应介质的 MessageCenter 邮箱。原生 BLE 就绪只授予该介质的 Topic 能力；不暗示 WLAN RPC 可用。
+- 任务进入 `Ready` 前，SDK 已注册对应介质的 MessageCenter 邮箱并更新引擎的 `message_center_peers` 快照。原生 BLE 就绪只授予该介质的 Topic 能力，不暗示 WLAN RPC 可用。
+- 任务进入 `Closed` 前，SDK 已从就绪快照中释放该会话的引用。同一设备在同一介质上仍有其他就绪会话时，快照保留对应条目。
 - `snapshot()`、`wait_ready()` 与 `wait_for_change()` 查询单次连接；等待超时只返回当前快照。连接结束保留 `was_ready` 及失败阶段、错误分类与诊断信息。
 - `cancel()` 只撤销本次尚未就绪的连接，取消与就绪注册串行化。独立停止令牌继承运行代次撤销和持久化提交门禁，不会停止其他连接。丢弃句柄不会自动取消连接。
 - 主动任务从未就绪到终止的结果不依赖事件订阅；入站会话仍由 SDK 认证会话注册及引擎就绪快照管理。

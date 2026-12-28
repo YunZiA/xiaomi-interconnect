@@ -460,10 +460,7 @@ impl CloudGalleryView {
                             let view_id = media.file_id.clone();
                             let rec_id = media.file_id.clone();
                             let rec_tag = media.tag.clone();
-                            let purge_id = media.file_id.clone();
-                            let purge_tag = media.tag.clone();
-                            let confirm_key = format!("media_purge:{purge_id}");
-                            let confirming = this.confirm.as_deref() == Some(confirm_key.as_str());
+                            let purge_media = media.clone();
                             let remain = remain_days_from_delete_time(media.delete_time);
 
                             div()
@@ -555,28 +552,22 @@ impl CloudGalleryView {
                                         .child(
                                             ui_button(
                                                 ("gal-trash-purge", idx),
-                                                if confirming {
-                                                    tr("确认", "Confirm")
-                                                } else {
-                                                    tr("永久删除", "Delete")
-                                                },
+                                                tr("永久删除", "Delete"),
                                                 ButtonVariant::DangerTint,
                                                 ButtonSize::Sm,
                                                 palette,
                                             )
+                                            .debug_selector(move || format!("gal-trash-purge-{idx}"))
                                             .px_2()
-                                            .on_click(
-                                                cx.listener(move |this, _, _, cx| {
-                                                    if this.request_confirm(confirm_key.clone(), cx)
-                                                    {
-                                                        this.purge_cloud_media(
-                                                            purge_id.clone(),
-                                                            purge_tag.clone(),
-                                                            cx,
-                                                        );
-                                                    }
-                                                }),
-                                            ),
+                                            .on_click(cx.listener(
+                                                move |this, _, window, cx| {
+                                                    this.open_purge_dialog(
+                                                        purge_media.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
                                         ),
                                 )
                         });

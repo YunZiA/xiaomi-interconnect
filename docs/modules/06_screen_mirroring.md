@@ -202,6 +202,23 @@ sequenceDiagram
 后两种流程中电脑提交了消息 1。此次没有可用的资源端口声明，未执行目录查询。
 这组观察仅覆盖上述会话，无法据此判定手机上的远程内容服务开关状态。
 
+#### 远程内容服务的启用条件
+
+2026-12-28 在 Xiaomi 17（HyperOS 4、Android 17）上通过 ADB 只读核对妙享
+`com.xiaomi.mirror` 的预装版 18.02.01 和在用版 18.06.01。对照两版 APK 的设置页、
+配置读写和请求处理代码，再检查在用服务与权限状态。
+
+- 两版的 `MainService.onCreate` 都从应用私有的 `SharedPreferences("Mirror")` 读取布尔值
+  `remote_resolver_enabled` 并缓存，缺省为 `false`。两版均未找到写入该键的设置入口。
+  系统设置中的同名键不参与读取。复用同一个 `MainService` 实例时，未见重连后重新读取的路径。
+- 在用版的 `MainService` 正在运行，`com.xiaomi.mirror.permission.REMOTE_RESOLVER` 已授予。
+  该权限用于检查本机应用对 `RemoteResolverProvider` 的调用，不能证明手机已接受对端的内容查询。
+  普通 ADB 无法读取本机实际保存的值，本次未修改配置或发起目录查询。
+- 在用版处理 `/content/**` 时先检查缓存的开关。关闭时 `RpcServer` 走 `not enabled` 分支，
+  对应异常映射为 HTTP 404。路由或目标内容提供者不存在也可能返回 404。该版本默认不向
+  Logcat 输出这条 RPC 日志，仅凭状态码或日志缺失无法判断开关。开启后仍需目标内容提供者
+  已导出并允许相应查询。
+
 ### 3.5 单网卡并发保护、禁扫描与物理直连共享
 
 完整规范见[《单网卡并发直连适配实施方案》](../single_nic_concurrent_direct_plan.md)。当前分支已完成以下单网卡投屏稳定性机制的工程落地与离线回归覆盖（多品牌真机 30 分钟连续播放与并发压测仍待阶段 10 验证）：

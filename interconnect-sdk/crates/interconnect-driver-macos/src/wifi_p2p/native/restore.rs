@@ -1,13 +1,11 @@
 //! 只回收当前租约确实关联过的临时热点，保留既有首选项和用户主动选择的其他网络。
 
 use super::{
-    corewlan_default_interface, has_non_p2p_ipv4, interface_ipv4s, is_p2p_client_ipv4,
-    nsstring_to_string, run_command_bounded, P2pMacosGuard, COMMAND_TIMEOUT, RESTORE_GRACE_BUDGET,
+    has_non_p2p_ipv4, interface_ipv4s, is_p2p_client_ipv4, run_command_bounded, P2pMacosGuard,
+    COMMAND_TIMEOUT, RESTORE_GRACE_BUDGET,
 };
+use crate::corewlan::{CwInterface, with_default_interface};
 use crate::network::preferred_lan_ssid;
-use objc2::msg_send;
-use objc2::rc::autoreleasepool;
-use objc2::runtime::{AnyObject, Bool};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -64,27 +62,22 @@ fn should_reconnect_previous(
 }
 
 /// 只允许操作原来的接口。用户关闭 Wi-Fi 或系统换了接口时，放弃后续恢复动作。
-fn with_active_interface(iface_name: &str, action: impl FnOnce(*mut AnyObject)) -> bool {
-    autoreleasepool(|_| {
-        let Some(iface) = corewlan_default_interface() else {
-            return false;
-        };
-        let name: *mut AnyObject = unsafe { msg_send![iface, interfaceName] };
-        let power: Bool = unsafe { msg_send![iface, powerOn] };
-        if !power.as_bool() || nsstring_to_string(name).as_deref() != Some(iface_name) {
+fn with_active_interface(iface_name: &str, action: impl for<'pool> FnOnce(CwInterface<'pool>)) -> bool {
+    with_default_interface(|iface| {
+        if !iface.power_on() || iface.interface_name().as_deref() != Some(iface_name) {
             return false;
         }
         action(iface);
         true
     })
+    .unwrap_or(false)
 }
 
 /// 查询原接口当前是否仍关联在任一 Wi-Fi 服务上（即使缺少定位权限遮蔽了 SSID）。
 fn interface_service_active(iface_name: &str) -> Option<bool> {
     let mut active = None;
     let ok = with_active_interface(iface_name, |iface| {
-        let flag: Bool = unsafe { msg_send![iface, serviceActive] };
-        active = Some(flag.as_bool());
+        active = Some(iface.service_active());
     });
     ok.then_some(active).flatten()
 }
@@ -114,7 +107,7 @@ impl P2pMacosGuard {
                 &self.joined_ssid,
                 new_lease,
             ) {
-                let _: () = unsafe { msg_send![interface, disassociate] };
+                interface.disassociate();
             }
         }) || !self.was_connected
         {

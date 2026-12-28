@@ -3,7 +3,7 @@
 use super::{NameEdit, PageLayout, RemoteFilesView, ThemePalette, WorkspacePage};
 use crate::application_api::RemoteDeviceFileState;
 use crate::gpui_app::components::{
-    ui_icon_button, ui_popover_surface, ToolHint, FONT_MD, RADIUS_CARD, RADIUS_MD,
+    ui_icon_button, ui_popover_surface, IconButtonExt, FONT_MD, RADIUS_CARD, RADIUS_MD,
 };
 use crate::i18n::tr;
 use gpui::{div, prelude::*, px, svg, Context, Div, Role, Stateful};
@@ -27,6 +27,7 @@ impl RemoteFilesView {
         &self,
         device_name: String,
         active_state: Option<&RemoteDeviceFileState>,
+        can_upload: bool,
         palette: ThemePalette,
         cx: &Context<Self>,
     ) -> Div {
@@ -38,21 +39,30 @@ impl RemoteFilesView {
             };
             ui_icon_button(id, icon, tint, palette)
                 .debug_selector(move || id.into())
-                .role(Role::Button)
-                .aria_label(label)
-                .tooltip(move |_, cx| cx.new(|_| ToolHint(label.into(), palette)).into())
+                .with_hint(label, palette)
         };
-        let open = self.toolbar_menu == Some(ToolbarMenu::Add);
-        let active = open || matches!(self.name_edit, Some(NameEdit::Create { .. }));
+        let open = can_upload && self.toolbar_menu == Some(ToolbarMenu::Add);
+        let active = open || (can_upload && matches!(self.name_edit, Some(NameEdit::Create { .. })));
         let add = button(
             "rf-add",
             "icons/plus.svg",
-            tr("上传文件或新建文件夹", "Upload files or create folder"),
+            if can_upload {
+                tr("上传文件或新建文件夹", "Upload files or create folder")
+            } else {
+                tr(
+                    "暂无可用设备，无法上传或新建",
+                    "No available device to upload or create folder",
+                )
+            },
             active,
         )
         .aria_expanded(open)
-        .when(active, |button| button.bg(palette.accent_bg))
-        .on_click(cx.listener(|this, _, _, cx| this.open_toolbar_menu(ToolbarMenu::Add, cx)));
+        .when(!can_upload, |button| button.opacity(0.45).cursor_default())
+        .when(can_upload, |button| {
+            button
+                .when(active, |button| button.bg(palette.accent_bg))
+                .on_click(cx.listener(|this, _, _, cx| this.open_toolbar_menu(ToolbarMenu::Add, cx)))
+        });
         let refresh = button(
             "rf-refresh",
             "icons/refresh.svg",
@@ -78,12 +88,14 @@ impl RemoteFilesView {
         &self,
         devices: Vec<(String, String)>,
         selected: &str,
+        can_upload: bool,
         palette: ThemePalette,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         Some(match self.toolbar_menu? {
             ToolbarMenu::Devices => self.device_menu(devices, selected, palette, cx),
-            ToolbarMenu::Add => self.add_menu(selected, palette, cx),
+            ToolbarMenu::Add if can_upload => self.add_menu(selected, palette, cx),
+            ToolbarMenu::Add => return None,
         })
     }
 

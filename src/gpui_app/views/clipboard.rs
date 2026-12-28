@@ -14,9 +14,9 @@ use crate::application_api::{
     events::Domain, ClipboardItemView, HistoryFilter, HistoryQuery, SystemApi,
 };
 use crate::gpui_app::components::{
-    render_clipboard_row, reset_scroll, ui_button, ui_clear_history_button, ui_icon_button,
-    ui_segmented_control, ButtonSize, ButtonVariant, ClipboardRowScope, SegmentedOption,
-    SegmentedSize,
+    render_clipboard_row, reset_scroll, ui_button, ui_clear_history_button_with_scope,
+    ui_icon_button, ui_segmented_control, ButtonSize, ButtonVariant, ClipboardRowScope,
+    IconButtonExt, SegmentedOption, SegmentedSize,
 };
 use crate::gpui_app::components::{scroll_view, virtual_scroll_list_parts};
 use crate::gpui_app::store::Confirmable;
@@ -59,6 +59,7 @@ impl ClipboardView {
         cx.subscribe(&search_input, |this, _, event: &TextInputEvent, cx| {
             let (TextInputEvent::Changed(text) | TextInputEvent::Submitted(text)) = event;
             this.search_query = text.clone();
+            this.confirm.clear();
             this.update_query(cx);
             reset_scroll("clipboard-virtual-list");
             cx.notify();
@@ -144,6 +145,7 @@ impl ClipboardView {
 impl WorkspacePage for ClipboardView {
     fn on_activate(&mut self, cx: &mut Context<Self>) {
         self.filter = HistoryFilter::All;
+        self.confirm.clear();
         self.update_query(cx);
         reset_scroll("clipboard-virtual-list");
         cx.notify();
@@ -159,6 +161,7 @@ impl WorkspacePage for ClipboardView {
         if !self.search_query.is_empty() || self.search_open {
             self.search_query.clear();
             self.search_open = false;
+            self.confirm.clear();
             self.search_input.update(cx, |input, cx| input.clear(cx));
             cx.notify();
             return true;
@@ -202,7 +205,17 @@ impl ClipboardView {
     ) -> impl IntoElement {
         let snapshot = self.snapshot(cx);
         let filtered_len = snapshot.history.len();
-        let has_history = !snapshot.history.is_empty();
+        let loaded_clearable = snapshot.history.iter().filter(|i| !i.is_favorite).count();
+        let clearable_count = if snapshot.history_more {
+            snapshot.history_clearable_count.max(loaded_clearable)
+        } else {
+            loaded_clearable
+        };
+        let has_favorites =
+            snapshot.history_has_favorites || snapshot.history.iter().any(|i| i.is_favorite);
+        let show_clear = self.filter == HistoryFilter::All
+            && self.search_query.trim().is_empty()
+            && clearable_count > 0;
         let sort_asc = self.clipboard_sort_asc;
         let clear_confirming = self.confirm.as_deref() == Some("clear_clipboard");
         let layout = PageLayout::for_records(window_width);
@@ -218,6 +231,7 @@ impl ClipboardView {
                     selected: self.filter == filter,
                     on_click: Box::new(cx.listener(move |this, _, _, cx| {
                         this.filter = filter;
+                        this.confirm.clear();
                         this.update_query(cx);
                         reset_scroll("clipboard-virtual-list");
                         cx.notify();
@@ -235,6 +249,11 @@ impl ClipboardView {
                     .child(
                         PageLayout::actions()
                             .child({
+                                let sort_hint = if sort_asc {
+                                    tr("切换为最新记录优先", "Sort newest first")
+                                } else {
+                                    tr("切换为最早记录优先", "Sort oldest first")
+                                };
                                 let sort = ui_icon_button(
                                     "clipboard-sort-header",
                                     "icons/sort.svg",
@@ -245,6 +264,7 @@ impl ClipboardView {
                                     },
                                     palette,
                                 )
+                                .with_hint(sort_hint, palette)
                                 .debug_selector(|| "clipboard-sort".into())
                                 .when(sort_asc, |b| b.bg(palette.accent_bg))
                                 .on_click(cx.listener(
@@ -263,23 +283,31 @@ impl ClipboardView {
                                         cx.notify();
                                     },
                                 ));
-                                if has_history {
+                                if show_clear {
                                     sort
                                 } else {
                                     PageLayout::trailing_icon(sort)
                                 }
                             })
-                            .when(has_history, |row| {
+                            .when(show_clear, |row| {
+                                let confirm_label = clipboard_clear_confirm_label(
+                                    clearable_count,
+                                    has_favorites,
+                                );
                                 row.child(
-                                    ui_clear_history_button(
+                                    ui_clear_history_button_with_scope(
                                         "bottom-clear-rose-btn",
                                         tr("清空剪贴板历史", "Clear clipboard history"),
+                                        confirm_label,
                                         clear_confirming,
                                         palette,
                                     )
                                     .when(!clear_confirming, |button| {
                                         PageLayout::trailing_icon(button)
                                             .debug_selector(|| "clipboard-clear".into())
+                                    })
+                                    .when(clear_confirming, |button| {
+                                        button.debug_selector(|| "clipboard-clear-confirm".into())
                                     })
                                     .on_click(cx.listener(
                                         |this, _, _, cx| {
@@ -552,5 +580,15 @@ impl ClipboardView {
                         .into_any_element()
                 }),
         )
+    }
+}
+
+/// 按是否存在收藏项生成明确标注清空范围与条数的确认文案。
+fn clipboard_clear_confirm_label(clearable_count: usize, has_favorites: bool) -> String {
+    match (current_locale(), has_favorites) {
+        (Locale::ZhCn, true) => format!("确认清空 {clearable_count} 条非收藏"),
+        (Locale::EnUs, true) => format!("Clear {clearable_count} (Keep Favorites)"),
+        (Locale::ZhCn, false) => format!("确认清空全部 {clearable_count} 条"),
+        (Locale::EnUs, false) => format!("Clear All {clearable_count} Items"),
     }
 }

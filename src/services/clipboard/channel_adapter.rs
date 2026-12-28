@@ -18,7 +18,8 @@ use interconnect_core::{
         protocol::peer::{PeerIdentity, ShortDeviceId},
     },
 };
-use std::{collections::HashMap, sync::{Arc, Mutex, RwLock}, time::{Duration, Instant}};
+use crate::host::lock_policy::{CriticalMutex, CriticalRwLock};
+use std::{collections::HashMap, sync::Arc, time::{Duration, Instant}};
 
 #[derive(Clone)]
 struct GenerationHistory {
@@ -27,10 +28,18 @@ struct GenerationHistory {
 }
 
 /// Registry 注册一次；每个服务运行代次装配自己的历史。旧通道已撤销后不能访问新代次记录。
-#[derive(Default)]
 pub(crate) struct ClipboardChannelAdapter {
-    generation: RwLock<Option<GenerationHistory>>,
-    pending_fetches: Mutex<HashMap<ShortDeviceId, PendingFetch>>,
+    generation: CriticalRwLock<Option<GenerationHistory>>,
+    pending_fetches: CriticalMutex<HashMap<ShortDeviceId, PendingFetch>>,
+}
+
+impl Default for ClipboardChannelAdapter {
+    fn default() -> Self {
+        Self {
+            generation: CriticalRwLock::new(None, "剪贴板通道运行代次"),
+            pending_fetches: CriticalMutex::new(HashMap::new(), "剪贴板反向拉取队列"),
+        }
+    }
 }
 
 pub(crate) enum ClipboardFetchResult {
@@ -140,18 +149,21 @@ impl ClipboardChannelAdapter {
     }
 
     fn replace_generation(&self, next: Option<GenerationHistory>) {
-        let pending = {
-            let mut generation = self.generation.write().unwrap_or_else(|e| e.into_inner());
-            let mut pending = self.pending_fetches.lock().unwrap_or_else(|e| e.into_inner());
-            *generation = next;
-            std::mem::take(&mut *pending)
-        };
+        let mut pending = HashMap::new();
+        self.generation.teardown(|generation| {
+            self.pending_fetches.teardown(|fetches| {
+                *generation = next;
+                pending = std::mem::take(fetches);
+            });
+        });
         for fetch in pending.into_values() { fetch.lease.close(); }
     }
 
     pub(crate) fn expire_fetches(&self) {
         let expired = {
-            let mut pending = self.pending_fetches.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(mut pending) = self.pending_fetches.lock() else {
+                return;
+            };
             let now = Instant::now();
             let keys: Vec<_> = pending.iter().filter_map(|(peer, fetch)| {
                 (!fetch.lease.is_open() || fetch.stop.is_stopped() || fetch.deadline <= now).then_some(*peer)
@@ -177,10 +189,10 @@ impl ClipboardChannelAdapter {
     ) -> anyhow::Result<StreamOpenHandle> {
         anyhow::ensure!(routes.resolve_peer(&peer.cert_did).as_ref().is_some_and(|verified| verified.short_id == peer.short_id && verified.cert_did == peer.cert_did), "剪贴板对端不属于当前认证会话");
         self.expire_fetches();
-        let generation = self.generation.read().unwrap_or_else(|e| e.into_inner());
+        let generation = self.generation.read()?;
         let stop = generation.as_ref().ok_or_else(|| anyhow::anyhow!("剪贴板历史代次未绑定"))?.stop.clone();
         stop.check()?;
-        let mut pending = self.pending_fetches.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.pending_fetches.lock()?;
         anyhow::ensure!(!pending.contains_key(&peer.short_id), "该对端已有剪贴板拉取请求");
         let lease = routes.open_stream_channel_with_trust(peer.short_id, CLIPBOARD_SERVICE_NAME, None)?;
         pending.insert(peer.short_id, PendingFetch {
@@ -193,7 +205,7 @@ impl ClipboardChannelAdapter {
     fn fetch_outbound(&self, ctx: StreamContext, mut stream: EncryptedChannelStream<'_>) -> anyhow::Result<()> {
         self.expire_fetches();
         let fetch = {
-            let mut pending = self.pending_fetches.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = self.pending_fetches.lock()?;
             anyhow::ensure!(pending.get(&ctx.peer.short_id).is_some_and(|fetch| fetch.cert_did == ctx.peer.cert_did && fetch.lease.matches_context(&ctx) && !fetch.stop.is_stopped() && fetch.deadline > Instant::now()), "剪贴板流无匹配的当前代次拉取请求");
             pending.remove(&ctx.peer.short_id).expect("已匹配拉取请求")
         };
@@ -232,8 +244,7 @@ impl StreamChannelHandler for ClipboardChannelAdapter {
         anyhow::ensure!(stream.is_open(), "剪贴板通道已失效");
         let generation = self
             .generation
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .read()?
             .clone()
             .ok_or_else(|| anyhow::anyhow!("剪贴板历史代次未绑定"))?;
         generation.stop.check()?;

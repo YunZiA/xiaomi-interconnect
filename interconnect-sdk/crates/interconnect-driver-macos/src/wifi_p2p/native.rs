@@ -6,6 +6,7 @@
 mod authorization;
 mod restore;
 
+use crate::corewlan::{CwNetwork, with_default_interface};
 use interconnect_core::driver_api::network::{
     macos_networksetup_join_args, macos_networksetup_output_error,
 };
@@ -17,10 +18,7 @@ use interconnect_core::driver_api::wifi_p2p::{
     WifiConcurrencyCapabilities, WifiConnectionState, WifiInterfaceInfo, WifiVendor,
 };
 use interconnect_core::driver_api::StopToken;
-use objc2::msg_send;
-use objc2::rc::autoreleasepool;
-use objc2::runtime::{AnyClass, AnyObject, Bool};
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::CStr;
 use std::net::{IpAddr, Ipv4Addr};
 use std::process::{Command, Output, Stdio};
 use std::ptr;
@@ -54,47 +52,6 @@ const DEFAULT_P2P_GO_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 49, 1);
 
 fn join_error(result: P2pJoinResult, message: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(P2pJoinError::new(result, message))
-}
-
-fn nsstring_from_str(value: &str) -> Option<*mut AnyObject> {
-    let cstr = CString::new(value).ok()?;
-    let cls = AnyClass::get(c"NSString")?;
-    // 安全性：在 autoreleasepool 内构造自动释放的 NSString，指针不逃逸当前调用。
-    let obj: *mut AnyObject = unsafe { msg_send![cls, stringWithUTF8String: cstr.as_ptr()] };
-    (!obj.is_null()).then_some(obj)
-}
-
-fn nsstring_to_string(obj: *mut AnyObject) -> Option<String> {
-    if obj.is_null() {
-        return None;
-    }
-    let utf8: *const c_char = unsafe { msg_send![obj, UTF8String] };
-    if utf8.is_null() {
-        return None;
-    }
-    let text = unsafe { CStr::from_ptr(utf8) }
-        .to_string_lossy()
-        .trim()
-        .to_owned();
-    (!text.is_empty()).then_some(text)
-}
-
-fn nserror_description(err: *mut AnyObject) -> String {
-    if err.is_null() {
-        return "未知 CoreWLAN 错误".to_owned();
-    }
-    let desc: *mut AnyObject = unsafe { msg_send![err, localizedDescription] };
-    nsstring_to_string(desc).unwrap_or_else(|| "CoreWLAN 操作失败".to_owned())
-}
-
-fn corewlan_default_interface() -> Option<*mut AnyObject> {
-    let cls = AnyClass::get(c"CWWiFiClient")?;
-    let client: *mut AnyObject = unsafe { msg_send![cls, sharedWiFiClient] };
-    if client.is_null() {
-        return None;
-    }
-    let iface: *mut AnyObject = unsafe { msg_send![client, interface] };
-    (!iface.is_null()).then_some(iface)
 }
 
 /// 将 2.4/5 GHz 信道号换算为对应中心频率（MHz），未知信道回退默认 2437 MHz。
@@ -131,36 +88,41 @@ fn normalize_mac_string(raw: &str) -> Option<String> {
 /// 不受 macOS 14+ 定位权限遮蔽影响。
 fn interface_link_mac(target_iface: &str) -> Option<String> {
     let mut head: *mut libc::ifaddrs = ptr::null_mut();
-    // 安全性：getifaddrs 返回由 libc 分配的链表，函数返回前统一通过 freeifaddrs 释放。
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+    // SAFETY: `head` 为有效输出指针；`getifaddrs` 返回由 libc 分配的链表，函数返回前统一由 `freeifaddrs` 释放。
+    let rc = unsafe { libc::getifaddrs(&mut head) };
+    if rc != 0 {
         return None;
     }
     let mut result = None;
     let mut current = head;
     while !current.is_null() {
+        // SAFETY: `current` 指向 `getifaddrs` 返回链表中的有效节点，在 `freeifaddrs` 前只读有效。
         let entry = unsafe { &*current };
         current = entry.ifa_next;
         if entry.ifa_name.is_null() || entry.ifa_addr.is_null() {
             continue;
         }
+        // SAFETY: `entry.ifa_name` 非空且由 `getifaddrs` 保证为以 NUL 结尾的 C 字符串。
         let name = unsafe { CStr::from_ptr(entry.ifa_name) }.to_string_lossy();
         if name != target_iface {
             continue;
         }
+        // SAFETY: `entry.ifa_addr` 非空且指向有效 `sockaddr` 头部，读取 `sa_family` 安全。
         let family = unsafe { (*entry.ifa_addr).sa_family as i32 };
         if family != libc::AF_LINK {
             continue;
         }
-        // 安全性：已核对地址族为 AF_LINK；sockaddr_dl 实际长度由 sdl_len 给出，
-        // 必须基于 sdl_data 偏移与 sdl_len 做边界校验后通过原始字节指针读取，禁止对定长字段切片越界访问。
         let sdl_ptr = entry.ifa_addr as *const libc::sockaddr_dl;
+        // SAFETY: 已核对地址族为 `AF_LINK`，按 `sockaddr_dl` 读取固定头部字段安全。
         let sdl = unsafe { &*sdl_ptr };
         let base_offset = std::mem::offset_of!(libc::sockaddr_dl, sdl_data);
         let nlen = usize::from(sdl.sdl_nlen);
         let alen = usize::from(sdl.sdl_alen);
         let total_len = usize::from(sdl.sdl_len);
         if alen == 6 && base_offset.saturating_add(nlen).saturating_add(alen) <= total_len {
+            // SAFETY: 已校验 `base_offset + nlen + alen <= total_len`，偏移后指针位于同一 `sockaddr_dl` 对象边界内。
             let mac_ptr = unsafe { (sdl_ptr as *const u8).add(base_offset + nlen) };
+            // SAFETY: 已确认 `alen == 6` 且完整落在 `sdl_len` 字节边界内，构造 6 字节只读切片安全。
             let mac_slice = unsafe { std::slice::from_raw_parts(mac_ptr, 6) };
             if let Some(mac) = format_mac_bytes(mac_slice) {
                 result = Some(mac);
@@ -168,6 +130,7 @@ fn interface_link_mac(target_iface: &str) -> Option<String> {
             }
         }
     }
+    // SAFETY: `head` 为本次 `getifaddrs` 成功返回的链表头指针，且此后不再解引用任何节点。
     unsafe { libc::freeifaddrs(head) };
     result
 }
@@ -208,20 +171,13 @@ fn has_non_p2p_ipv4(iface_name: &str, peer_ipv4: Option<Ipv4Addr>) -> bool {
 
 /// 探测 macOS `CoreWLAN` Wi-Fi 接口及射频开关状态；不验证具体手机 GO 组。
 pub(super) fn probe() -> P2pStatus {
-    autoreleasepool(|_| {
-        let Some(iface) = corewlan_default_interface() else {
-            return P2pStatus::Unsupported {
-                reason: "未检测到可用的 macOS Wi-Fi 接口".to_owned(),
-            };
-        };
-        let power_on: Bool = unsafe { msg_send![iface, powerOn] };
-        if !power_on.as_bool() {
+    with_default_interface(|iface| {
+        if !iface.power_on() {
             return P2pStatus::Unsupported {
                 reason: "macOS Wi-Fi 已关闭，无法加入 Wi-Fi Direct 组".to_owned(),
             };
         }
-        let name_obj: *mut AnyObject = unsafe { msg_send![iface, interfaceName] };
-        let interface = nsstring_to_string(name_obj).unwrap_or_else(|| "en0".to_owned());
+        let interface = iface.interface_name().unwrap_or_else(|| "en0".to_owned());
         P2pStatus::Ready {
             backend: P2pBackend::CoreWlan,
             interface,
@@ -233,13 +189,16 @@ pub(super) fn probe() -> P2pStatus {
             },
         }
     })
+    .unwrap_or_else(|| P2pStatus::Unsupported {
+        reason: "未检测到可用的 macOS Wi-Fi 接口".to_owned(),
+    })
 }
 
 /// 读取当前 macOS 系统产品版本号（例如 `macOS 15.4`）。
 pub(super) fn macos_os_version() -> Option<String> {
     let mut buf = [0u8; 64];
     let mut len = buf.len();
-    // 安全性：kern.osproductversion 为只读内核字符串参数，buf 与 len 已初始化。
+    // SAFETY: `kern.osproductversion` 为只读内核字符串参数；`buf` 为 64 字节已初始化可写缓冲区，`len` 标明其容量，写入指针为 null。
     let rc = unsafe {
         libc::sysctlbyname(
             c"kern.osproductversion".as_ptr(),
@@ -410,32 +369,26 @@ pub(super) fn snapshot_primary_network() -> Option<PrimaryNetworkSnapshot> {
 
 /// 读取当前 macOS Wi-Fi 接口的真实状态、MAC 与工作频率。
 pub(super) fn local_wifi_info() -> Option<WifiInterfaceInfo> {
-    autoreleasepool(|_| {
-        let iface = corewlan_default_interface()?;
-        let name_obj: *mut AnyObject = unsafe { msg_send![iface, interfaceName] };
-        let iface_name = nsstring_to_string(name_obj)?;
-        let power_on: Bool = unsafe { msg_send![iface, powerOn] };
-        let service_active: Bool = unsafe { msg_send![iface, serviceActive] };
-        let state = if !power_on.as_bool() {
+    with_default_interface(|iface| {
+        let iface_name = iface.interface_name()?;
+        let state = if !iface.power_on() {
             WifiConnectionState::Disconnected
-        } else if service_active.as_bool() || !interface_ipv4s(&iface_name).is_empty() {
+        } else if iface.service_active() || !interface_ipv4s(&iface_name).is_empty() {
             WifiConnectionState::Connected
         } else {
             WifiConnectionState::Disconnected
         };
         let mac_addr = interface_link_mac(&iface_name)
             .or_else(|| {
-                let hw_obj: *mut AnyObject = unsafe { msg_send![iface, hardwareAddress] };
-                nsstring_to_string(hw_obj).and_then(|raw| normalize_mac_string(&raw))
+                iface
+                    .hardware_address()
+                    .and_then(|raw| normalize_mac_string(&raw))
             })
             .unwrap_or_default();
-        let channel_obj: *mut AnyObject = unsafe { msg_send![iface, wlanChannel] };
-        let frequency_mhz = if channel_obj.is_null() {
-            DEFAULT_WIFI_FREQ_MHZ
-        } else {
-            let channel: isize = unsafe { msg_send![channel_obj, channelNumber] };
-            wifi_channel_to_mhz(channel)
-        };
+        let frequency_mhz = iface
+            .wlan_channel_number()
+            .map(wifi_channel_to_mhz)
+            .unwrap_or(DEFAULT_WIFI_FREQ_MHZ);
         Some(WifiInterfaceInfo {
             state,
             mac_addr,
@@ -443,20 +396,16 @@ pub(super) fn local_wifi_info() -> Option<WifiInterfaceInfo> {
             interface: Some(NetworkInterfaceId(iface_name)),
         })
     })
+    .flatten()
 }
 
 /// 实时读取当前 macOS Wi-Fi 接口的连接状态与关联 SSID（受 macOS 定位权限遮蔽时回退 `None`）。
 pub(super) fn live_wifi_association() -> Option<LiveWifiAssociation> {
     let info = local_wifi_info()?;
     let connected_ssid = if info.state == WifiConnectionState::Connected {
-        autoreleasepool(|_| {
-            corewlan_default_interface()
-                .and_then(|iface| {
-                    let ssid_obj: *mut AnyObject = unsafe { msg_send![iface, ssid] };
-                    nsstring_to_string(ssid_obj)
-                })
-                .or_else(crate::network::preferred_lan_ssid)
-        })
+        with_default_interface(|iface| iface.ssid())
+            .flatten()
+            .or_else(crate::network::preferred_lan_ssid)
     } else {
         None
     };
@@ -485,82 +434,40 @@ fn corewlan_associate_once(
         warn!("后台无线扫描处于抑制状态，跳过 CoreWLAN 主动扫描以避免投屏卡顿");
         return CoreWlanAssociateOutcome::NotFound;
     }
-    autoreleasepool(|_| {
-        let Some(iface) = corewlan_default_interface() else {
-            return CoreWlanAssociateOutcome::Error("未检测到可用的 macOS Wi-Fi 接口".to_owned());
+    with_default_interface(|iface| {
+        let networks = match iface.scan_for_networks(ssid, true) {
+            Ok(list) => list,
+            Err(err) => return CoreWlanAssociateOutcome::Error(err),
         };
-        let Some(ssid_ns) = nsstring_from_str(ssid) else {
-            return CoreWlanAssociateOutcome::Error("P2P SSID 包含非法空字符".to_owned());
-        };
-        let mut scan_err: *mut AnyObject = ptr::null_mut();
-        // CWInterface.h（macOS 10.13 起）允许定向探测时保留隐藏网络。只查询本次协商的组名。
-        let networks: *mut AnyObject = unsafe {
-            msg_send![iface, scanForNetworksWithName: ssid_ns, includeHidden: Bool::YES, error: &mut scan_err]
-        };
-        if networks.is_null() {
-            return if !scan_err.is_null() {
-                CoreWlanAssociateOutcome::Error(nserror_description(scan_err))
-            } else {
-                CoreWlanAssociateOutcome::NotFound
-            };
-        }
-        let target_network = pick_matching_network(networks, target_bssid);
-        let Some(network) = target_network else {
+        let Some(network) = pick_matching_network(&networks, target_bssid) else {
             return CoreWlanAssociateOutcome::NotFound;
         };
-        let pwd_ns = if pwd.is_empty() {
-            ptr::null_mut()
-        } else {
-            match nsstring_from_str(pwd) {
-                Some(ns) => ns,
-                None => return CoreWlanAssociateOutcome::Error("P2P 密码包含非法空字符".to_owned()),
-            }
-        };
-        let mut assoc_err: *mut AnyObject = ptr::null_mut();
         // 扫描是阻塞调用，用户可能在扫描期间连接了其他 Wi-Fi、取消传输或收回入组许可。
         if !will_associate() {
             return CoreWlanAssociateOutcome::Cancelled;
         }
         *attempted = true;
-        let ok: Bool = unsafe {
-            msg_send![
-                iface,
-                associateToNetwork: network,
-                password: pwd_ns,
-                error: &mut assoc_err
-            ]
-        };
-        if ok.as_bool() {
-            CoreWlanAssociateOutcome::Connected
-        } else {
-            CoreWlanAssociateOutcome::Error(nserror_description(assoc_err))
+        match iface.associate(network, pwd) {
+            Ok(()) => CoreWlanAssociateOutcome::Connected,
+            Err(err) => CoreWlanAssociateOutcome::Error(err),
         }
     })
+    .unwrap_or_else(|| CoreWlanAssociateOutcome::Error("未检测到可用的 macOS Wi-Fi 接口".to_owned()))
 }
 
-fn pick_matching_network(networks: *mut AnyObject, target_bssid: &str) -> Option<*mut AnyObject> {
+fn pick_matching_network<'pool>(
+    networks: &[CwNetwork<'pool>],
+    target_bssid: &str,
+) -> Option<CwNetwork<'pool>> {
     let wanted = normalize_mac_string(target_bssid);
-    let all_objects: *mut AnyObject = unsafe { msg_send![networks, allObjects] };
-    if all_objects.is_null() {
-        let first: *mut AnyObject = unsafe { msg_send![networks, anyObject] };
-        return (!first.is_null()).then_some(first);
-    }
-    let count: usize = unsafe { msg_send![all_objects, count] };
-    if count == 0 {
-        return None;
-    }
-    let mut fallback: Option<*mut AnyObject> = None;
-    for index in 0..count {
-        let candidate: *mut AnyObject = unsafe { msg_send![all_objects, objectAtIndex: index] };
-        if candidate.is_null() {
-            continue;
-        }
+    let mut fallback: Option<CwNetwork<'pool>> = None;
+    for &candidate in networks {
         if fallback.is_none() {
             fallback = Some(candidate);
         }
         if let Some(ref wanted_mac) = wanted {
-            let bssid_obj: *mut AnyObject = unsafe { msg_send![candidate, bssid] };
-            if nsstring_to_string(bssid_obj)
+            if candidate
+                .bssid()
                 .and_then(|raw| normalize_mac_string(&raw))
                 .as_deref()
                 == Some(wanted_mac.as_str())

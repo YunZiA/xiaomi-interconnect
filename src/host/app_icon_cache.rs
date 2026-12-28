@@ -5,8 +5,10 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
+
+use crate::host::lock_policy::CriticalMutex;
 
 use anyhow::{bail, Context};
 use sha2::{Digest, Sha256};
@@ -26,7 +28,7 @@ struct Lookups {
 
 pub struct AppIconCache {
     directory: PathBuf,
-    lookups: Mutex<Lookups>,
+    lookups: CriticalMutex<Lookups>,
     network_enabled: AtomicBool,
     on_ready: Box<dyn Fn() + Send + Sync>,
 }
@@ -36,7 +38,7 @@ impl AppIconCache {
     pub fn new(data_dir: &Path, on_ready: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self {
             directory: data_dir.join("Cache/app-icons"),
-            lookups: Mutex::new(Lookups::default()),
+            lookups: CriticalMutex::new(Lookups::default(), "应用图标调度"),
             network_enabled: AtomicBool::new(true),
             on_ready: Box::new(on_ready),
         })
@@ -62,9 +64,7 @@ impl AppIconCache {
         if write_icon(&path, bytes).is_err() {
             return None;
         }
-        if let Ok(mut lookups) =
-            crate::host::lock_policy::lock_required(&self.lookups, "应用图标调度")
-        {
+        if let Ok(mut lookups) = self.lookups.lock() {
             lookups.pending.remove(package);
         }
         Some(path)
@@ -86,7 +86,7 @@ impl AppIconCache {
         }
         {
             // 活跃工作线程计数不可无条件重置；调度状态受损时仅使用磁盘缓存。
-            let Ok(mut lookups) = crate::host::lock_policy::lock_required(&self.lookups, "应用图标调度") else {
+            let Ok(mut lookups) = self.lookups.lock() else {
                 return cached;
             };
             let now = Instant::now();
@@ -121,7 +121,7 @@ impl AppIconCache {
     }
 
     fn finish_lookup(&self, package: &str, success: bool) {
-        let Ok(mut lookups) = crate::host::lock_policy::lock_required(&self.lookups, "应用图标调度") else {
+        let Ok(mut lookups) = self.lookups.lock() else {
             return;
         };
         lookups.active = lookups.active.saturating_sub(1);
@@ -234,7 +234,7 @@ async fn bounded_body(response: reqwest::Response) -> anyhow::Result<Vec<u8>> {
 
 fn download_icon(package: &str) -> anyhow::Result<Vec<u8>> {
     crate::host::async_rt::block_on_borrowed(async {
-        let client = crate::tls::client_builder()
+        let client = crate::host::tls::client_builder()
             .timeout(Duration::from_secs(6))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 3 {

@@ -238,12 +238,12 @@ impl Runtime {
     }
 
     pub(super) fn p2p_client(&self) -> anyhow::Result<P2pClient> {
-        let slot = self.p2p_client.lock().unwrap_or_else(|e| e.into_inner());
-        let client = slot
-            .as_ref()
+        let generation = self
+            .transport
+            .current_generation()
             .ok_or_else(|| anyhow::anyhow!("SDK 业务代次尚未装配"))?;
-        client.stop_token().check()?;
-        Ok(client.clone())
+        generation.p2p_client.stop_token().check()?;
+        Ok(generation.p2p_client.clone())
     }
 }
 
@@ -575,7 +575,6 @@ mod clipboard_stream_tests {
         crate::services::file_transfer::channel_adapter::register(
             &host.registry,
             registered.clone(),
-            false,
         )
         .unwrap();
         // 旧 fallback 引擎装有同意处理器；本测试必须经 Registry 选择未装处理器的真实业务实例。

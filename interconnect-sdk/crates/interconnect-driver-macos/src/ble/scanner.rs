@@ -3,11 +3,12 @@
 use super::gatt_client::PeripheralLinkState;
 use super::objc_util::{
     CB_MANAGER_STATE_RESETTING, CB_MANAGER_STATE_UNKNOWN, CB_PERIPHERAL_STATE_CONNECTED,
-    KEY_ADV_LOCAL_NAME, KEY_ADV_MANUFACTURER_DATA, KEY_ADV_SERVICE_DATA,
-    KEY_INIT_SHOW_POWER_ALERT, KEY_SCAN_ALLOW_DUPLICATES, SendObj, cbuuid_to_uuid,
-    nsarray_from_objects, nsdata_to_vec, nsdictionary_from_pairs, nserror_description,
-    nsnumber_from_bool, nsnumber_to_rssi, nsstring, nsstring_to_rust, nsuuid_from_bytes,
-    nsuuid_to_bytes, parse_manufacturer_data,
+    KEY_ADV_LOCAL_NAME, KEY_ADV_MANUFACTURER_DATA, KEY_ADV_SERVICE_DATA, SendObj,
+    cb_central_cancel_connection, cb_central_connect_peripheral, cb_central_retrieve_peripheral,
+    cb_central_scan_for_peripherals, cb_central_stop_scan, cb_init_central_manager,
+    cb_peer_identifier_bytes, cb_set_delegate, cb_state, cbuuid_to_uuid, nsarray_count,
+    nsarray_object_at, nsdata_to_vec, nsdict_all_keys, nsdict_object_for_key, nserror_description,
+    nsnumber_to_rssi, nsstring, nsstring_to_rust, parse_manufacturer_data,
 };
 use anyhow::{Result, bail};
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
@@ -16,10 +17,9 @@ use interconnect_core::driver_api::{
     BleScanObservation, BleScanSession, BoxFuture,
 };
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyClass, AnyObject, NSObject};
+use objc2::runtime::{AnyObject, NSObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use std::collections::{BTreeMap, HashMap};
-use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -184,7 +184,8 @@ define_class!(
             if central.is_null() {
                 return;
             }
-            let state: isize = unsafe { msg_send![central, state] };
+            // SAFETY: CoreBluetooth 在中心角色专属 GCD 串行队列回调此方法，`central` 非空有效。
+            let state = unsafe { cb_state(central) };
             self.ivars().state_tx.send_if_modified(|current| {
                 if *current != state {
                     *current = state;
@@ -220,8 +221,8 @@ define_class!(
                     }
                 }
 
-                let identifier: *const AnyObject = unsafe { msg_send![peripheral, identifier] };
-                let Some(uuid_bytes) = (unsafe { nsuuid_to_bytes(identifier) }) else {
+                // SAFETY: `peripheral` 非空且由 CoreBluetooth 在中心角色串行队列回调传入。
+                let Some(uuid_bytes) = (unsafe { cb_peer_identifier_bytes(peripheral) }) else {
                     return;
                 };
 
@@ -232,9 +233,10 @@ define_class!(
                 if !advertisement_data.is_null() {
                     // 解析厂商数据（前 2 字节小端 u16 公司 ID + 载荷）。
                     let mfg_key = nsstring(KEY_ADV_MANUFACTURER_DATA);
-                    let mfg_obj: *const AnyObject =
-                        unsafe { msg_send![advertisement_data, objectForKey: &*mfg_key] };
+                    // SAFETY: `advertisement_data` 为有效 `NSDictionary`，`mfg_key` 为有效 `NSString`。
+                    let mfg_obj = unsafe { nsdict_object_for_key(advertisement_data, &*mfg_key) };
                     if !mfg_obj.is_null() {
+                        // SAFETY: `kCBAdvDataManufacturerData` 对应值为有效 `NSData`。
                         let raw = unsafe { nsdata_to_vec(mfg_obj) };
                         if let Some((company_id, payload)) = parse_manufacturer_data(&raw) {
                             manufacturer_data.insert(company_id, payload);
@@ -243,43 +245,50 @@ define_class!(
 
                     // 解析服务数据字典（CBUUID -> NSData）。
                     let svc_key = nsstring(KEY_ADV_SERVICE_DATA);
-                    let svc_dict: *const AnyObject =
-                        unsafe { msg_send![advertisement_data, objectForKey: &*svc_key] };
+                    // SAFETY: `advertisement_data` 为有效 `NSDictionary`，`svc_key` 为有效 `NSString`。
+                    let svc_dict = unsafe { nsdict_object_for_key(advertisement_data, &*svc_key) };
                     if !svc_dict.is_null() {
-                        let keys: *const AnyObject = unsafe { msg_send![svc_dict, allKeys] };
-                        if !keys.is_null() {
-                            let count: usize = unsafe { msg_send![keys, count] };
-                            for idx in 0..count {
-                                let cbuuid: *const AnyObject =
-                                    unsafe { msg_send![keys, objectAtIndex: idx] };
-                                if let Some(uuid) = unsafe { cbuuid_to_uuid(cbuuid) } {
-                                    let data_obj: *const AnyObject =
-                                        unsafe { msg_send![svc_dict, objectForKey: cbuuid] };
-                                    service_data.insert(uuid, unsafe { nsdata_to_vec(data_obj) });
-                                }
+                        // SAFETY: `svc_dict` 为有效 `NSDictionary<CBUUID, NSData>`，且位于 `autoreleasepool` 内。
+                        let keys = unsafe { nsdict_all_keys(svc_dict) };
+                        // SAFETY: `keys` 为空或有效 `NSArray<CBUUID>`。
+                        let count = unsafe { nsarray_count(keys) };
+                        for idx in 0..count {
+                            // SAFETY: `idx < count`，在数组边界内。
+                            let cbuuid = unsafe { nsarray_object_at(keys, idx) };
+                            // SAFETY: `cbuuid` 为有效 `CBUUID`，且位于 `autoreleasepool` 内。
+                            if let Some(uuid) = unsafe { cbuuid_to_uuid(cbuuid) } {
+                                // SAFETY: `svc_dict` 与 `cbuuid` 均有效。
+                                let data_obj = unsafe { nsdict_object_for_key(svc_dict, cbuuid) };
+                                // SAFETY: `data_obj` 为空或有效 `NSData`。
+                                let bytes = unsafe { nsdata_to_vec(data_obj) };
+                                service_data.insert(uuid, bytes);
                             }
                         }
                     }
 
                     // 解析本地名称。
                     let name_key = nsstring(KEY_ADV_LOCAL_NAME);
-                    let name_obj: *const AnyObject =
-                        unsafe { msg_send![advertisement_data, objectForKey: &*name_key] };
+                    // SAFETY: `advertisement_data` 为有效 `NSDictionary`，`name_key` 为有效 `NSString`。
+                    let name_obj = unsafe { nsdict_object_for_key(advertisement_data, &*name_key) };
                     if !name_obj.is_null() {
-                        local_name =
-                            unsafe { nsstring_to_rust(name_obj) }.filter(|name| !name.is_empty());
+                        // SAFETY: `name_obj` 为有效 `NSString`，且位于 `autoreleasepool` 内。
+                        let parsed_name = unsafe { nsstring_to_rust(name_obj) };
+                        local_name = parsed_name.filter(|name| !name.is_empty());
                     }
                 }
 
+                // SAFETY: `rssi` 为空或 CoreBluetooth 传入的有效 `NSNumber`。
+                let rssi_val = unsafe { nsnumber_to_rssi(rssi) };
                 let obs = BleScanObservation {
                     address: BleAddress::default(),
                     endpoint: None,
-                    rssi: unsafe { nsnumber_to_rssi(rssi) },
+                    rssi: rssi_val,
                     local_name,
                     manufacturer_data,
                     service_data,
                 };
 
+                // SAFETY: `peripheral` 非空有效，按 Get Rule retain 后封装为 `SendObj`。
                 let Some(retained_peripheral) = (unsafe { SendObj::retain_ptr(peripheral) }) else {
                     return;
                 };
@@ -328,8 +337,8 @@ define_class!(
             if peripheral.is_null() {
                 return;
             }
-            let identifier: *const AnyObject = unsafe { msg_send![peripheral, identifier] };
-            let Some(uuid_bytes) = (unsafe { nsuuid_to_bytes(identifier) }) else {
+            // SAFETY: `peripheral` 非空且由 CoreBluetooth 在中心角色串行队列回调传入。
+            let Some(uuid_bytes) = (unsafe { cb_peer_identifier_bytes(peripheral) }) else {
                 return;
             };
             let waiter = self
@@ -354,21 +363,24 @@ define_class!(
             if peripheral.is_null() {
                 return;
             }
-            let identifier: *const AnyObject = unsafe { msg_send![peripheral, identifier] };
-            let Some(uuid_bytes) = (unsafe { nsuuid_to_bytes(identifier) }) else {
-                return;
-            };
-            let desc = unsafe { nserror_description(error) };
-            let waiter = self
-                .ivars()
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .connect_waiters
-                .remove(&uuid_bytes);
-            if let Some(tx) = waiter {
-                let _ = tx.send(ConnectEvent::Failed(desc));
-            }
+            autoreleasepool(|_| {
+                // SAFETY: `peripheral` 非空且由 CoreBluetooth 回调传入。
+                let Some(uuid_bytes) = (unsafe { cb_peer_identifier_bytes(peripheral) }) else {
+                    return;
+                };
+                // SAFETY: `error` 为空或有效 `NSError`，且位于 `autoreleasepool` 内。
+                let desc = unsafe { nserror_description(error) };
+                let waiter = self
+                    .ivars()
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .connect_waiters
+                    .remove(&uuid_bytes);
+                if let Some(tx) = waiter {
+                    let _ = tx.send(ConnectEvent::Failed(desc));
+                }
+            });
         }
 
         #[unsafe(method(centralManager:didDisconnectPeripheral:error:))]
@@ -381,16 +393,27 @@ define_class!(
             if peripheral.is_null() {
                 return;
             }
-            let identifier: *const AnyObject = unsafe { msg_send![peripheral, identifier] };
-            let Some(uuid_bytes) = (unsafe { nsuuid_to_bytes(identifier) }) else {
-                return;
-            };
-            let reason = (!error.is_null()).then(|| unsafe { nserror_description(error) });
-            let link = self.ivars().inner.lock().unwrap_or_else(|e| e.into_inner())
-                .disconnected(&uuid_bytes, reason.as_deref());
-            if let Some(link) = link {
-                link.on_disconnected(reason.unwrap_or_else(|| "外设已断开连接".to_owned()));
-            }
+            autoreleasepool(|_| {
+                // SAFETY: `peripheral` 非空且由 CoreBluetooth 回调传入。
+                let Some(uuid_bytes) = (unsafe { cb_peer_identifier_bytes(peripheral) }) else {
+                    return;
+                };
+                let reason = if error.is_null() {
+                    None
+                } else {
+                    // SAFETY: `error` 非空有效 `NSError`，且位于 `autoreleasepool` 内。
+                    Some(unsafe { nserror_description(error) })
+                };
+                let link = self
+                    .ivars()
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .disconnected(&uuid_bytes, reason.as_deref());
+                if let Some(link) = link {
+                    link.on_disconnected(reason.unwrap_or_else(|| "外设已断开连接".to_owned()));
+                }
+            });
         }
     }
 );
@@ -411,28 +434,13 @@ impl CentralContext {
 
         let (manager, delegate) = autoreleasepool(|_| -> Result<(SendObj, SendObj)> {
             let this = CentralDelegate::alloc().set_ivars(shared.clone());
+            // SAFETY: `this` 为已设置 ivars 的有效 `Allocated<CentralDelegate>`，调用父类 `init` 遵循 Create Rule。
             let delegate: Retained<CentralDelegate> = unsafe { msg_send![super(this), init] };
-            let delegate_obj = SendObj::new(unsafe { Retained::cast_unchecked(delegate) });
-
-            let key = nsstring(KEY_INIT_SHOW_POWER_ALERT);
-            let value = nsnumber_from_bool(false);
-            let options = nsdictionary_from_pairs(&[(&*key, &*value)]);
-
-            let cls = AnyClass::get(c"CBCentralManager")
-                .ok_or_else(|| anyhow::anyhow!("CoreBluetooth CBCentralManager 类不可用"))?;
-            let manager: Option<Retained<AnyObject>> = unsafe {
-                let alloc: *mut AnyObject = msg_send![cls, alloc];
-                let raw: *mut AnyObject = msg_send![
-                    alloc,
-                    initWithDelegate: delegate_obj.as_ref(),
-                    queue: &*queue,
-                    options: &*options
-                ];
-                Retained::from_raw(raw)
-            };
-            let manager = manager
-                .ok_or_else(|| anyhow::anyhow!("初始化 CBCentralManager 失败"))?;
-            Ok((SendObj::new(manager), delegate_obj))
+            // SAFETY: `CentralDelegate` 继承自 `NSObject`，可安全向上转型为 `AnyObject`。
+            let erased = unsafe { Retained::cast_unchecked(delegate) };
+            let delegate_obj = SendObj::new(erased);
+            let manager = cb_init_central_manager(&delegate_obj, &queue)?;
+            Ok((manager, delegate_obj))
         })?;
 
         Ok(Arc::new(Self {
@@ -502,19 +510,8 @@ impl CentralContext {
         }
         let target = *uuid_bytes;
         let retrieved = self.exec_on_queue(move |manager| {
-            let nsuuid = nsuuid_from_bytes(&target);
-            let ids = nsarray_from_objects(&[&*nsuuid]);
-            let peripherals: *const AnyObject =
-                unsafe { msg_send![manager, retrievePeripheralsWithIdentifiers: &*ids] };
-            if peripherals.is_null() {
-                return None;
-            }
-            let count: usize = unsafe { msg_send![peripherals, count] };
-            if count == 0 {
-                return None;
-            }
-            let first: *mut AnyObject = unsafe { msg_send![peripherals, objectAtIndex: 0usize] };
-            unsafe { SendObj::retain_ptr(first) }
+            // SAFETY: 当前闭包在中心角色专属 GCD 串行队列的 `autoreleasepool` 内执行，`manager` 有效。
+            unsafe { cb_central_retrieve_peripheral(manager, &target) }
         });
         if let Some(ref found) = retrieved {
             self.shared
@@ -532,7 +529,8 @@ impl CentralContext {
             return false;
         };
         self.exec_on_queue(move |_| {
-            let state: isize = unsafe { msg_send![peripheral.as_ref(), state] };
+            // SAFETY: 当前闭包在中心角色专属 GCD 串行队列内执行，`peripheral` 为已 retain 的有效 `CBPeripheral`。
+            let state = unsafe { cb_state(peripheral.as_ref()) };
             state == CB_PERIPHERAL_STATE_CONNECTED
         })
     }
@@ -549,7 +547,8 @@ impl CentralContext {
         let shared = self.shared.clone();
         self.exec_on_queue(move |manager| {
             // 状态检查、登记等待者和提交连接与系统回调共用串行队列。
-            let state: isize = unsafe { msg_send![peripheral.as_ref(), state] };
+            // SAFETY: 当前闭包在中心角色专属 GCD 串行队列内执行，`peripheral` 有效。
+            let state = unsafe { cb_state(peripheral.as_ref()) };
             shared.inner.lock().unwrap_or_else(|e| e.into_inner())
                 .links.insert(uuid_bytes, link);
             if state == CB_PERIPHERAL_STATE_CONNECTED {
@@ -561,10 +560,8 @@ impl CentralContext {
             if let Some(old) = old {
                 let _ = old.send(ConnectEvent::Failed("已被新的连接请求取代".to_owned()));
             }
-            let nil: *const AnyObject = ptr::null();
-            let _: () = unsafe {
-                msg_send![manager, connectPeripheral: peripheral.as_ref(), options: nil]
-            };
+            // SAFETY: 当前闭包在中心角色专属 GCD 串行队列内执行，`manager` 与 `peripheral` 均有效。
+            unsafe { cb_central_connect_peripheral(manager, peripheral.as_ref()) };
         });
         rx
     }
@@ -584,8 +581,8 @@ impl CentralContext {
         self.remove_connect_waiter(&uuid_bytes);
         let peripheral = peripheral.clone();
         self.exec_on_queue(move |manager| {
-            let _: () =
-                unsafe { msg_send![manager, cancelPeripheralConnection: peripheral.as_ref()] };
+            // SAFETY: 当前闭包在中心角色专属 GCD 串行队列内执行，`manager` 与 `peripheral` 均有效。
+            unsafe { cb_central_cancel_connection(manager, peripheral.as_ref()) };
         });
     }
 
@@ -610,8 +607,8 @@ impl Drop for CentralContext {
         let manager = self.manager.clone();
         self.queue.exec_sync(move || {
             autoreleasepool(|_| {
-                let nil: *const AnyObject = ptr::null();
-                let _: () = unsafe { msg_send![manager.as_ref(), setDelegate: nil] };
+                // SAFETY: 当前闭包在中心角色专属 GCD 串行队列的 `autoreleasepool` 内执行，`manager` 有效。
+                unsafe { cb_set_delegate(manager.as_ref(), None) };
             });
         });
     }
@@ -648,13 +645,8 @@ impl MacosBleScanSession {
         }
         let allow_duplicates = !matches!(config.mode, BleScanMode::LowPower);
         central.exec_on_queue(move |manager| {
-            let key = nsstring(KEY_SCAN_ALLOW_DUPLICATES);
-            let value = nsnumber_from_bool(allow_duplicates);
-            let options = nsdictionary_from_pairs(&[(&*key, &*value)]);
-            let nil: *const AnyObject = ptr::null();
-            let _: () = unsafe {
-                msg_send![manager, scanForPeripheralsWithServices: nil, options: &*options]
-            };
+            // SAFETY: 当前闭包在中心角色专属 GCD 串行队列的 `autoreleasepool` 内执行，`manager` 有效。
+            unsafe { cb_central_scan_for_peripherals(manager, allow_duplicates) };
         });
         Ok(Self {
             central,
@@ -678,7 +670,8 @@ impl MacosBleScanSession {
             guard.prune_expired_peripherals(Instant::now());
         }
         self.central.exec_on_queue(|manager| {
-            let _: () = unsafe { msg_send![manager, stopScan] };
+            // SAFETY: 当前闭包在中心角色专属 GCD 串行队列内执行，`manager` 有效。
+            unsafe { cb_central_stop_scan(manager) };
         });
     }
 }

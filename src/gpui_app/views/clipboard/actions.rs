@@ -36,10 +36,28 @@ impl ClipboardView {
 
     pub(crate) fn toggle_favorite(&mut self, id: i64, cx: &mut Context<Self>) {
         self.update_snapshot(Domain::Clipboard, cx, |snapshot| {
+            let mut became_favorite = None;
             for item in snapshot.history.iter_mut() {
                 if item.id == id {
                     item.is_favorite = !item.is_favorite;
+                    became_favorite = Some(item.is_favorite);
                 }
+            }
+            if snapshot.history_more {
+                if let Some(is_fav) = became_favorite {
+                    if is_fav {
+                        snapshot.history_clearable_count =
+                            snapshot.history_clearable_count.saturating_sub(1);
+                        snapshot.history_has_favorites = true;
+                    } else {
+                        snapshot.history_clearable_count =
+                            snapshot.history_clearable_count.saturating_add(1);
+                    }
+                }
+            } else {
+                snapshot.history_clearable_count =
+                    snapshot.history.iter().filter(|i| !i.is_favorite).count();
+                snapshot.history_has_favorites = snapshot.history.iter().any(|i| i.is_favorite);
             }
         });
         cx.notify();
@@ -66,7 +84,22 @@ impl ClipboardView {
 
     pub(crate) fn delete_record(&mut self, id: i64, cx: &mut Context<Self>) {
         self.update_snapshot(Domain::Clipboard, cx, |snapshot| {
+            let removed_was_favorite = snapshot
+                .history
+                .iter()
+                .find(|item| item.id == id)
+                .map(|item| item.is_favorite);
             snapshot.history.retain(|item| item.id != id);
+            if snapshot.history_more {
+                if removed_was_favorite == Some(false) {
+                    snapshot.history_clearable_count =
+                        snapshot.history_clearable_count.saturating_sub(1);
+                }
+            } else {
+                snapshot.history_clearable_count =
+                    snapshot.history.iter().filter(|i| !i.is_favorite).count();
+                snapshot.history_has_favorites = snapshot.history.iter().any(|i| i.is_favorite);
+            }
         });
         if self.detail_id == Some(id) {
             self.detail_id = None;
@@ -98,6 +131,10 @@ impl ClipboardView {
     pub(crate) fn clear_history(&mut self, cx: &mut Context<Self>) {
         self.update_snapshot(Domain::Clipboard, cx, |snapshot| {
             snapshot.history.retain(|item| item.is_favorite);
+            snapshot.history_clearable_count = 0;
+            if !snapshot.history_more {
+                snapshot.history_has_favorites = snapshot.history.iter().any(|i| i.is_favorite);
+            }
         });
         cx.notify();
         let client = self.client.clone();

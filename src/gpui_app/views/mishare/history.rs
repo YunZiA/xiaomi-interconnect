@@ -3,13 +3,13 @@
 use super::{actions::TransferAction, MiShareView};
 use crate::application_api::MiShareTransferView;
 use crate::gpui_app::components::{
-    ui_clear_history_button, ui_section_title, ui_segmented_control, SegmentedOption,
+    ui_clear_history_button_with_scope, ui_section_title, ui_segmented_control, SegmentedOption,
     SegmentedSize, FONT_CAPTION, FONT_TITLE, PAGE_CONTROL_HEIGHT_PX, RECORD_SIDE_PADDING_PX,
 };
 use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page_layout::PageLayout;
 use crate::gpui_app::workspace::SidebarNavItem;
-use crate::i18n::tr;
+use crate::i18n::{current_locale, tr, Locale};
 use gpui::{div, prelude::*, px, Context, Div, FontWeight, Role};
 
 /// 吸顶及常规「传输记录」标题筛选栏的统一高度（逻辑像素）。
@@ -173,19 +173,24 @@ impl MiShareView {
                 } else {
                     "mishare-clear-transfers-btn"
                 };
+                let confirm_label = match current_locale() {
+                    Locale::ZhCn => format!("确认清空全部 {count} 条记录"),
+                    Locale::EnUs => format!("Clear All {count} Transfers"),
+                };
                 actions.child(
-                    ui_clear_history_button(
+                    ui_clear_history_button_with_scope(
                         clear_id,
                         tr("清空传输记录", "Clear transfer history"),
+                        confirm_label,
                         confirming,
                         palette,
                     )
-                        .when(expose_selectors, |btn| {
-                            btn.debug_selector(|| "mishare-clear".into())
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.run_action(TransferAction::ClearHistory, cx);
-                        })),
+                    .when(expose_selectors, |btn| {
+                        btn.debug_selector(|| "mishare-clear".into())
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.run_action(TransferAction::ClearHistory, cx);
+                    })),
                 )
             });
 

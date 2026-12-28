@@ -78,6 +78,9 @@ pub fn ui_segmented_control(
             let on_click = opt.on_click;
             let item = div()
                 .id(opt.id)
+                .role(gpui::Role::Tab)
+                .aria_label(opt.label.clone())
+                .aria_selected(opt.selected)
                 .when(leading && selected, |d| {
                     d.debug_selector(|| "page-filter-selected".into())
                 })

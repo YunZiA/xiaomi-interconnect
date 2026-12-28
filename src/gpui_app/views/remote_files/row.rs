@@ -5,12 +5,12 @@ use crate::application_api::{format_bytes, RemoteFileCategory, RemoteFileEntry};
 use crate::gpui_app::assets::{file_type_icon, resolve_file_name_icon_opt};
 use crate::gpui_app::components::{
     record_delete_button, record_meta, record_row, record_text, record_title, ui_button,
-    ui_file_icon_box, ui_icon_button, ButtonSize, ButtonVariant,
+    ui_file_icon_box, ui_icon_button, ButtonSize, ButtonVariant, IconButtonExt,
 };
 use crate::gpui_app::store::Confirmable;
 use crate::gpui_app::theme::ThemePalette;
 use crate::i18n::tr;
-use gpui::{div, prelude::*, Context, Div, MouseButton, Role, SharedString, Stateful};
+use gpui::{div, prelude::*, Context, Div, MouseButton, SharedString, Stateful};
 
 fn icon(entry: &RemoteFileEntry) -> SharedString {
     if entry.is_dir {
@@ -110,6 +110,7 @@ impl RemoteFilesView {
             .debug_selector(|| format!("rf-confirm-delete-{idx}"))
         } else {
             record_delete_button(delete_id, tr("删除", "Delete"), palette)
+                .with_hint(tr("删除", "Delete"), palette)
                 .debug_selector(|| format!("rf-delete-{idx}"))
         };
         let device = device_id.to_owned();
@@ -149,8 +150,7 @@ impl RemoteFilesView {
                         palette.text_secondary,
                         palette,
                     )
-                    .role(Role::Button)
-                    .aria_label(tr("下载文件", "Download file"))
+                    .with_hint(tr("下载文件", "Download file"), palette)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.download_remote_file(device.clone(), path.clone(), cx);

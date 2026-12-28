@@ -1,12 +1,10 @@
 //! 会话实例的事件与有界命令总线，不访问全局 Runtime。
 
+use interconnect_core::sdk::util::lock_policy::LatchMutex;
 use std::{
     collections::VecDeque,
     path::Path,
-    sync::{
-        atomic::Ordering,
-        Arc, Mutex,
-    },
+    sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
 
@@ -70,7 +68,7 @@ pub enum XiaomiServiceCommand {
 /// 当前代次的有界业务指令队列，唯一消费者按入队顺序取出。满载时拒绝新命令。
 #[derive(Default)]
 pub struct XiaomiServiceCommandBus {
-    buffer: Mutex<VecDeque<XiaomiServiceCommand>>,
+    buffer: LatchMutex<VecDeque<XiaomiServiceCommand>>,
     stop: ServiceStopToken,
 }
 
@@ -86,21 +84,17 @@ impl XiaomiServiceCommandBus {
     }
 
     pub fn publish_command(&self, command: XiaomiServiceCommand) -> bool {
-        let Ok(mut buffer) = self.buffer.lock() else {
-            return false;
-        };
-        if self.is_stopped() || buffer.len() >= MAX_BUFFERED_SERVICE_COMMANDS {
-            return false;
-        }
-        buffer.push_back(command);
-        true
+        self.buffer.with(|buffer| {
+            if self.is_stopped() || buffer.len() >= MAX_BUFFERED_SERVICE_COMMANDS {
+                return false;
+            }
+            buffer.push_back(command);
+            true
+        })
     }
 
     pub fn take_commands(&self) -> Vec<XiaomiServiceCommand> {
-        let Ok(mut buffer) = self.buffer.lock() else {
-            return Vec::new();
-        };
-        buffer.drain(..).collect()
+        self.buffer.with(|buffer| buffer.drain(..).collect())
     }
 }
 
@@ -117,8 +111,8 @@ pub struct ServiceEventSink {
 }
 #[derive(Default)]
 struct EventSinkInner {
-    sender: Mutex<Option<std::sync::mpsc::SyncSender<XiaomiServiceMessage>>>,
-    recent_fetches: Mutex<VecDeque<RecentRemoteClipboardFetch>>,
+    sender: LatchMutex<Option<std::sync::mpsc::SyncSender<XiaomiServiceMessage>>>,
+    recent_fetches: LatchMutex<VecDeque<RecentRemoteClipboardFetch>>,
     wlan_count: Arc<std::sync::atomic::AtomicU64>,
 }
 impl ServiceEventSink {
@@ -128,36 +122,29 @@ impl ServiceEventSink {
     ) -> Self {
         Self {
             inner: Arc::new(EventSinkInner {
-                sender: Mutex::new(Some(sender)),
-                recent_fetches: Mutex::new(VecDeque::new()),
+                sender: LatchMutex::new(Some(sender)),
+                recent_fetches: LatchMutex::new(VecDeque::new()),
                 wlan_count,
             }),
         }
     }
     pub(crate) fn close(&self) {
-        self.inner
-            .sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        self.inner.sender.with(|slot| {
+            slot.take();
+        });
     }
     fn emit_message(&self, message: XiaomiServiceMessage) -> anyhow::Result<()> {
         use std::sync::mpsc::TrySendError;
-        let slot = self.inner.sender.lock().unwrap_or_else(|e| e.into_inner());
-        let sender = slot.as_ref().ok_or_else(|| anyhow::anyhow!("业务事件代次已结束"))?;
-        sender.try_send(message).map_err(|error| match error {
-            TrySendError::Full(_) => anyhow::anyhow!("业务事件队列已满"),
-            TrySendError::Disconnected(_) => anyhow::anyhow!("业务事件接收端已关闭"),
+        self.inner.sender.with(|slot| {
+            let sender = slot.as_ref().ok_or_else(|| anyhow::anyhow!("业务事件代次已结束"))?;
+            sender.try_send(message).map_err(|error| match error {
+                TrySendError::Full(_) => anyhow::anyhow!("业务事件队列已满"),
+                TrySendError::Disconnected(_) => anyhow::anyhow!("业务事件接收端已关闭"),
+            })
         })
     }
     pub(crate) fn mark_wlan_clipboard_delivery(&self) {
-        if self
-            .inner
-            .sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
-        {
+        if self.inner.sender.with(|slot| slot.is_some()) {
             self.inner.wlan_count.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -167,35 +154,34 @@ impl ServiceEventSink {
         if device_id.is_empty() {
             return true;
         }
-        let Ok(mut guard) = self.inner.recent_fetches.lock() else {
-            return true;
-        };
-        let now = Instant::now();
-        guard.retain(|entry| {
-            now.saturating_duration_since(entry.claimed_at) < REMOTE_CLIPBOARD_FETCH_DEDUP_WINDOW
-        });
-        if guard
-            .iter()
-            .any(|entry| entry.sequence_id == sequence_id && entry.device_id == device_id)
-        {
-            return false;
-        }
-        while guard.len() >= MAX_RECENT_REMOTE_CLIPBOARD_FETCHES {
-            guard.pop_front();
-        }
-        guard.push_back(RecentRemoteClipboardFetch {
-            device_id: device_id.to_owned(),
-            sequence_id,
-            claimed_at: now,
-        });
-        true
+        self.inner.recent_fetches.with(|guard| {
+            let now = Instant::now();
+            guard.retain(|entry| {
+                now.saturating_duration_since(entry.claimed_at) < REMOTE_CLIPBOARD_FETCH_DEDUP_WINDOW
+            });
+            if guard
+                .iter()
+                .any(|entry| entry.sequence_id == sequence_id && entry.device_id == device_id)
+            {
+                return false;
+            }
+            while guard.len() >= MAX_RECENT_REMOTE_CLIPBOARD_FETCHES {
+                guard.pop_front();
+            }
+            guard.push_back(RecentRemoteClipboardFetch {
+                device_id: device_id.to_owned(),
+                sequence_id,
+                claimed_at: now,
+            });
+            true
+        })
     }
 
     /// 协商或拉取失败后释放同代次去重记录，允许对端再次发布同一条目。
     pub(crate) fn release_remote_clipboard_fetch(&self, device_id: &str, sequence_id: u8) {
-        if let Ok(mut guard) = self.inner.recent_fetches.lock() {
+        self.inner.recent_fetches.with(|guard| {
             guard.retain(|entry| entry.device_id != device_id || entry.sequence_id != sequence_id);
-        }
+        });
     }
 
     /// 当反向文件通道打开后立即发送文件元数据事件（实际文件落盘在传输完成后触发）。

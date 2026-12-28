@@ -66,7 +66,7 @@ pub struct BuildIdentity {
 }
 
 impl BuildIdentity {
-    /// 解析 `CARGO_PKG_VERSION` 与 `CLIPBOARD_SYNC_BUILD_ID`。
+    /// 解析 `CARGO_PKG_VERSION` 与 `INTERCONNECT_BUILD_ID`。
     pub fn parse(app_version: &str, build_id: &str) -> Self {
         let trimmed = build_id.trim();
         let fallback_base = SemVer::parse(app_version).unwrap_or(SemVer {

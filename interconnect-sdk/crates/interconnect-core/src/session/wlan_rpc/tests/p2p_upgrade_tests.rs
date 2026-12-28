@@ -441,7 +441,7 @@ fn two_stage_pcmanager_mishare_upgrades_over_p2p_with_channel_user_info_and_nfc_
             .is_none());
         assert!(matches!(
             router.routes.get(&conn_id).map(|r| &r.stage),
-            Some(RouteStage::AwaitingP2pServerAvailable(_))
+            Some(RouteStage::Handshaking(AuthPhase::AwaitingP2pServerAvailable(_)))
         ));
 
         // 验证服务端回了加密 Response(status=0, ServerQuery reply)。
@@ -1005,6 +1005,11 @@ fn p2p_server_available_security_and_unsupported_driver_guards() {
 
 #[test]
 fn autonomous_go_server_full_loop_transfers_data_and_releases_guard() {
+    run_autonomous_go_transfer(true);
+    run_autonomous_go_transfer(false);
+}
+
+fn run_autonomous_go_transfer(acknowledged: bool) {
     struct MockAutonomousGoDriver {
         hosted_released: Arc<AtomicBool>,
     }
@@ -1127,7 +1132,7 @@ fn autonomous_go_server_full_loop_transfers_data_and_releases_guard() {
     .unwrap();
     send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &req_outer).unwrap();
 
-    // 轮询 WlanRpcSession 直到后台 Autonomous GO 建组完成并发送 Response(0, upgrade=None)。
+    // 首个加密应答必须完整携带建组配置，手机进入升级状态后可能丢弃独立升级帧。
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         router
@@ -1142,7 +1147,7 @@ fn autonomous_go_server_full_loop_transfers_data_and_releases_guard() {
             .unwrap();
         if matches!(
             router.routes.get(&conn_id).map(|r| &r.stage),
-            Some(RouteStage::AwaitingAckForLocalP2pGo(_))
+            Some(RouteStage::PreparingLocalGo(GoPhase::AwaitingAck(_)))
         ) {
             break;
         }
@@ -1156,18 +1161,28 @@ fn autonomous_go_server_full_loop_transfers_data_and_releases_guard() {
     let resp_inner =
         decode_protocol_logical_frame(&resp_frame, Some(client_auth.keys())).unwrap();
     assert!(matches!(resp_inner.frame, Some(Frame::Response(ref r)) if r.status == 0));
-    assert!(resp_inner.upgrade.is_none(), "本地 GO 建组成功后首包 Response 不夹带 ServerQuery");
+    let avail_upgrade = resp_inner.upgrade.expect("首个成功应答缺少建组结果");
+    assert!(avail_upgrade.server_query.is_none());
 
-    // 3) 手机发送加密 ResponseAck，服务端下发独立加密 ServerAvailable 并交接 WlanP2pServerUpgrade。
-    let ack_outer = encode_protocol_miconnect_frame(
-        client_local_id,
-        server_local_id,
-        conn_id,
-        &response_ack_inner_frame(LogiConnResponseAckFrame::default()),
-        Some(client_auth.keys()),
-    )
-    .unwrap();
-    send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &ack_outer).unwrap();
+    // 3) 收到确认和宽限期满都只交接监听，不再发第二份建组配置。
+    if acknowledged {
+        let ack_outer = encode_protocol_miconnect_frame(
+            client_local_id,
+            server_local_id,
+            conn_id,
+            &response_ack_inner_frame(LogiConnResponseAckFrame::default()),
+            Some(client_auth.keys()),
+        )
+        .unwrap();
+        send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &ack_outer).unwrap();
+    } else {
+        let RouteStage::PreparingLocalGo(GoPhase::AwaitingAck(state)) =
+            &mut router.routes.get_mut(&conn_id).unwrap().stage
+        else {
+            panic!("本地建组未进入确认阶段");
+        };
+        state.sent_at = Instant::now() - p2p_upgrade::LOCAL_P2P_GO_ACK_GRACE;
+    }
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let handoff = loop {
@@ -1189,12 +1204,9 @@ fn autonomous_go_server_full_loop_transfers_data_and_releases_guard() {
         thread::sleep(Duration::from_millis(5));
     };
 
-    let avail_frame = recv_logical(&mut client_auth);
-    assert!(avail_frame.encrypt);
-    let avail_inner =
-        decode_protocol_logical_frame(&avail_frame, Some(client_auth.keys())).unwrap();
-    assert!(avail_inner.frame.is_none());
-    let avail_upgrade = avail_inner.upgrade.expect("应下发独立加密 ServerAvailable");
+    assert!(!router.routes.contains_key(&conn_id));
+    assert!(client_auth.transport().receive_message(Duration::from_millis(150)).is_err(),
+        "交接后多发了独立升级帧");
     assert_eq!(avail_upgrade.frame_type, 1);
     let avail = avail_upgrade.server_available.expect("缺少 server_available");
     assert!(avail.can_be_server);
@@ -1212,138 +1224,25 @@ fn autonomous_go_server_full_loop_transfers_data_and_releases_guard() {
         .expect("缺少 wifi_p2p_config");
     assert_eq!(p2p_cfg.ssid, "DIRECT-XM-FIXTURE");
     assert_eq!(p2p_cfg.pwd, "fixture-go-pass");
+    assert_eq!(p2p_cfg.channel, 36);
+    assert_eq!(p2p_cfg.band_type, 2);
     let kcp_srv = p2p_cfg.kcp_server.expect("缺少 kcp_server");
     let go_addr = SocketAddr::new(
         kcp_srv.ip_addr.parse().unwrap(),
         u16::try_from(kcp_srv.port).unwrap(),
     );
 
-    // 4) 模拟手机连入电脑 Autonomous GO KCP 控制端口 -> PhysConnSync -> ClientIntroduction ->
-    //    ClientIntroductionAck -> RequestOfPeerPort -> ResponseOfPeerPort -> 数据交换 -> Disconnect。
+    // 4) 模拟手机连入电脑 Autonomous GO KCP 控制端口并完成数据面交换与断开。
     let (tx, rx) = mpsc::channel();
     let client_keys = client_auth.keys().clone();
     let mock_phone = thread::spawn(move || {
-        let mut phone_kcp = crate::wire::kcp::XiaomiKcpSession::connect(go_addr).unwrap();
-        let sync_req = encode_physical_sync(&P2pPhysicalInfo {
-            device_id: "11223344",
-            device_name: "测试手机",
-            device_type: 1,
-            account_hash: "",
-            wifi_capabilities: 0x0078_BCEF,
-            timestamp_ms: 1,
-        })
-        .unwrap();
-        phone_kcp.send_message(&sync_req).unwrap();
-
-        let phys_reply = phone_kcp.receive_message(Duration::from_secs(5)).unwrap();
-        let phys_pkt = decode_trans_packet(&phys_reply).unwrap();
-        assert_eq!(phys_pkt.data_type, TRANS_DATA_TYPE_PHYSICAL_PROTOCOL);
-        let phys_frame = decode_miconnect_frame(phys_pkt.payload)
-            .unwrap()
-            .frame_v0
-            .unwrap()
-            .phys_conn_frame
-            .unwrap()
-            .frame;
-        assert!(matches!(
-            phys_frame,
-            Some(crate::wire::netbus_frame::phys_conn_frame::Frame::SyncDeviceInfoResponse(ref r))
-            if r.result_code == 0 && r.local_medium_type == P2P_MEDIUM_TYPE
-        ));
-
-        let intro = client_introduction(
-            "11223344",
-            "127.0.0.1",
-            5180,
-            0x0078_BCEF,
-            "02:00:00:00:00:02",
-        );
-        let intro_outer = encode_protocol_miconnect_frame(
+        run_mock_phone_p2p_server_transfer(
+            go_addr,
             client_local_id,
             server_local_id,
             conn_id,
-            &upgrade_inner_frame(intro),
-            Some(&client_keys),
-        )
-        .unwrap();
-        phone_kcp
-            .send_message(&encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &intro_outer).unwrap())
-            .unwrap();
-
-        let intro_ack_msg = phone_kcp.receive_message(Duration::from_secs(5)).unwrap();
-        let intro_ack_pkt = decode_trans_packet(&intro_ack_msg).unwrap();
-        assert_eq!(intro_ack_pkt.data_type, TRANS_DATA_TYPE_LOGICAL_PROTOCOL);
-        let intro_ack_frame = decode_miconnect_frame(intro_ack_pkt.payload)
-            .unwrap()
-            .frame_v0
-            .unwrap()
-            .logi_conn_frames
-            .remove(0);
-        assert!(intro_ack_frame.encrypt);
-        let intro_ack_inner =
-            decode_protocol_logical_frame(&intro_ack_frame, Some(&client_keys)).unwrap();
-        let intro_ack_upgrade = intro_ack_inner
-            .upgrade
-            .expect("服务端应回复 ClientIntroductionAck");
-        assert_eq!(intro_ack_upgrade.frame_type, 4);
-        assert_eq!(
-            intro_ack_upgrade
-                .client_introduction_ack
-                .expect("缺少 client_introduction_ack")
-                .device_id,
-            "AABBCCDD"
+            client_keys,
         );
-
-        let channel_client = ChannelRpcClient::new();
-        let port_req = channel_client.peer_port_request_protocol().unwrap();
-        let payload =
-            encode_connected_payload_v2(server_local_id, &port_req, &client_keys).unwrap();
-        phone_kcp
-            .send_message(&encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, &payload).unwrap())
-            .unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let port_response = loop {
-            assert!(Instant::now() < deadline, "等待本地 GO ResponseOfPeerPort 超时");
-            let msg = phone_kcp.receive_message(Duration::from_secs(2)).unwrap();
-            let pkt = decode_trans_packet(&msg).unwrap();
-            if pkt.data_type == TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2 {
-                let (_, encrypted, body) = decode_phys_reuse_payload_v2(pkt.payload).unwrap();
-                assert!(encrypted);
-                break client_keys.open_inbound(body).unwrap();
-            }
-        };
-        let mut data = channel_client
-            .connect_socket(go_addr.ip(), &port_response)
-            .unwrap();
-        send_encrypted_packet(
-            &mut data.session,
-            &data.transport_key,
-            &wrap_packet_bytes(b"fixture-mishare-file").unwrap(),
-        )
-        .unwrap();
-        let reply = receive_encrypted_business_packet_with_fallback(
-            &mut data.session,
-            &data.transport_key,
-            None,
-            Duration::from_secs(5),
-        )
-        .unwrap();
-        assert_eq!(unwrap_packet_bytes(&reply).unwrap(), b"fixture-p2p-ack");
-
-        let disc = crate::wire::netbus_frame::disconnect_inner_frame(Default::default());
-        let disc_bytes = encode_protocol_miconnect_frame(
-            client_local_id,
-            server_local_id,
-            conn_id,
-            &disc,
-            Some(&client_keys),
-        )
-        .unwrap();
-        phone_kcp
-            .send_message(&encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &disc_bytes).unwrap())
-            .unwrap();
-        phone_kcp.wait_send_drained(Duration::from_secs(2)).unwrap();
     });
 
     let p2p_client = P2pClient::new(
@@ -1513,7 +1412,7 @@ fn autonomous_go_failure_and_apipa_fall_back_to_client_mode_transfer() {
                 .unwrap();
             if matches!(
                 router.routes.get(&conn_id).map(|r| &r.stage),
-                Some(RouteStage::AwaitingP2pServerAvailable(_))
+                Some(RouteStage::Handshaking(AuthPhase::AwaitingP2pServerAvailable(_)))
             ) {
                 break;
             }
@@ -1833,19 +1732,28 @@ fn run_mock_phone_p2p_server_transfer(
     phone_kcp.wait_send_drained(Duration::from_secs(2)).unwrap();
 }
 
+/// 验证本地 Autonomous GO 在 `Preparing`（AuthThenRequest）与 `AwaitingAck`（PairThenAck）
+/// 两个阶段收到入站换钥握手时，均能轮换 D2D 密钥并完成服务端数据面传输与守卫释放。
 #[test]
-fn preparing_local_p2p_go_inbound_auth_rotates_keys_and_completes_server_session() {
+fn local_p2p_go_inbound_auth_rotates_keys_across_preparing_and_awaiting_ack() {
     use crate::{
         auth::{chain::SameAccountClientHandshake, trusted_auth::TrustedPeerCredential},
         wire::netbus_frame::{auth_handshake_inner_frame, AuthHandshakeFrame},
     };
 
-    struct MockGatedAutonomousGoDriver {
+    #[derive(Clone, Copy)]
+    enum RotationStage {
+        PreparingAuthThenRequest,
+        AwaitingAckAccountPair,
+    }
+
+    struct GatedGoDriver {
         release_rx: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
+        ssid: &'static str,
         hosted_released: Arc<AtomicBool>,
     }
 
-    impl WifiP2pDriver for MockGatedAutonomousGoDriver {
+    impl WifiP2pDriver for GatedGoDriver {
         fn capabilities(&self) -> P2pCapabilities {
             P2pCapabilities {
                 join_legacy_ap: true,
@@ -1853,7 +1761,6 @@ fn preparing_local_p2p_go_inbound_auth_rotates_keys_and_completes_server_session
                 host_autonomous_go: true,
             }
         }
-
         fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
             Some(WifiInterfaceInfo {
                 state: WifiConnectionState::Connected,
@@ -1862,18 +1769,16 @@ fn preparing_local_p2p_go_inbound_auth_rotates_keys_and_completes_server_session
                 interface: Some(NetworkInterfaceId("wfd0".into())),
             })
         }
-
         fn join_group(&self, _: &P2pJoinConfig, _: StopToken) -> Result<P2pAssociation> {
             anyhow::bail!("本地 Autonomous GO 场景不应触发客户端入组")
         }
-
         fn host_group(&self, _: &P2pHostConfig, stop: StopToken) -> Result<P2pHostedGroup> {
             if let Some(rx) = self.release_rx.lock().unwrap().take() {
                 let _ = rx.recv_timeout(Duration::from_secs(5));
             }
             stop.check()?;
             Ok(P2pHostedGroup {
-                ssid: "DIRECT-XM-FIXTURE-PREP".into(),
+                ssid: self.ssid.into(),
                 passphrase: "fixture-go-pass".into(),
                 local_addr: Ipv4Addr::LOCALHOST,
                 interface: NetworkInterfaceId("wfd0".into()),
@@ -1884,628 +1789,315 @@ fn preparing_local_p2p_go_inbound_auth_rotates_keys_and_completes_server_session
         }
     }
 
-    let (release_go_tx, release_go_rx) = mpsc::channel();
-    let hosted_released = Arc::new(AtomicBool::new(false));
-    let p2p = Arc::new(P2pPolicy::new(
-        Arc::new(MockGatedAutonomousGoDriver {
-            release_rx: std::sync::Mutex::new(Some(release_go_rx)),
-            hosted_released: hosted_released.clone(),
-        }),
-        P2pPreference::Auto,
-    ));
-    let host: Arc<dyn HostAdapter> = Arc::new(MockLanHost {
-        interfaces: Vec::new(),
-    });
-    let (root, server_identity, client_identity, mut server_auth, mut client_auth, _) =
-        setup_wlan_pair(p2p.clone(), host.clone());
-    let mut router = WlanRpcSession::with_auth_context(
-        &server_auth,
-        server_identity.clone(),
-        BootstrapPaths::for_data_dir(&root.join("server")),
-    )
-    .with_p2p(p2p.clone(), host);
-    let registry = mishare_registry();
-    let stop = StopToken::default();
-    let mut server_info = local_info(&server_identity);
-    server_info.ip = "192.0.2.10".into();
-    server_info.kcp_port = 52117;
-    server_info.device_id_short = "AABBCCDD".into();
-    server_info.device_name = "测试电脑".into();
-    server_info.device_type = 4;
-
-    // 1) 手机发两阶段 SyncInfo，电脑回 reciprocal SyncInfo。
-    let [conn_id] = test_subroute_conn_ids(&client_auth, 77_201);
-    let [client_local_id] = test_subroute_local_ids(&client_auth);
-    let sync = sync_info_inner_frame(LogiConnSyncInfoFrame {
-        timeout: 15_000,
-        trust_level: 0x30,
-        device_key: server_auth.key_indices().0,
-        service_name: PCMANAGER_MISHARE.into(),
-        uid_feature: Some(UidFeatureInfo::for_account_uid(&client_identity.uid).unwrap()),
-        encrypted_cred: Vec::new(),
-        field7_unknown: 0,
-        field8_unknown: Vec::new(),
-    });
-    let sync_outer =
-        encode_protocol_miconnect_frame(client_local_id, 0, conn_id, &sync, None).unwrap();
-    send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &sync_outer).unwrap();
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !router.routes.contains_key(&conn_id) {
-        router
-            .poll(
-                &mut server_auth,
-                &server_identity.uid,
-                &server_info,
-                &registry,
-                Vec::new(),
-                &stop,
-            )
-            .unwrap();
-        assert!(Instant::now() < deadline, "等待两阶段 SyncInfo 受理超时");
-        thread::sleep(Duration::from_millis(5));
-    }
-    let reciprocal = recv_logical(&mut client_auth);
-    let server_local_id = u8::try_from(reciprocal.local_id).unwrap();
-
-    // 2) 手机用原物理密钥发 Request，触发桌面端进入 PreparingLocalP2pGo。
-    let req_frame_data = LogiConnRequestFrame {
-        further_confirm: true,
-        service_name: PCMANAGER_MISHARE.into(),
-        private_data: br#"{"deviceName":"fixture-phone","protocol":"nfc"}"#.to_vec(),
-        trust_level: 0x30,
-        timeout: 15_000,
-        request_conn_type: P2P_MEDIUM_TYPE,
-        field7_enabled: true,
-        options: Vec::new(),
-    };
-    let mut req_inner = request_inner_frame(req_frame_data.clone());
-    req_inner.upgrade = Some(sample_server_query());
-    let req_outer = encode_protocol_miconnect_frame(
-        client_local_id,
-        server_local_id,
-        conn_id,
-        &req_inner,
-        Some(client_auth.keys()),
-    )
-    .unwrap();
-    send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &req_outer).unwrap();
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !matches!(
-        router.routes.get(&conn_id).map(|r| &r.stage),
-        Some(RouteStage::PreparingLocalP2pGo(_))
-    ) {
-        router
-            .poll(
-                &mut server_auth,
-                &server_identity.uid,
-                &server_info,
-                &registry,
-                Vec::new(),
-                &stop,
-            )
-            .unwrap();
-        assert!(Instant::now() < deadline, "等待进入 PreparingLocalP2pGo 超时");
-        thread::sleep(Duration::from_millis(5));
-    }
-
-    // 3) 桌面端处于 PreparingLocalP2pGo 期间，手机发起 AuthHandshake 回退换钥（AuthThenRequest）。
-    let trusted = Some(TrustedPeerCredential::from_verified(client_auth.peer()));
-    let mut client_hs =
-        SameAccountClientHandshake::new(client_identity.clone(), vec![], trusted).unwrap();
-    let mut hs_data = client_hs.start().unwrap();
-    for step in 0..2 {
-        let hs_outer = encode_protocol_miconnect_frame(
-            client_local_id,
-            server_local_id,
-            conn_id,
-            &auth_handshake_inner_frame(AuthHandshakeFrame {
-                key_index: 41,
-                data: hs_data,
-            }),
-            None,
-        )
-        .unwrap();
-        send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &hs_outer).unwrap();
-
-        let frame = recv_logical(&mut server_auth);
-        assert!(router
-            .handle_logical(
-                &mut server_auth,
-                &server_identity.uid,
-                &server_info,
-                &registry,
-                frame,
-                &stop,
-            )
-            .unwrap()
-            .is_none());
-        assert!(matches!(
-            router.routes.get(&conn_id).map(|r| &r.stage),
-            Some(RouteStage::InboundAuth(InboundAuthTarget::PreparingLocalGo(_), _))
-        ));
-
-        let reply_frame = recv_logical(&mut client_auth);
-        let Some(Frame::AuthHandshake(reply_hs)) =
-            decode_protocol_logical_frame(&reply_frame, None)
-                .unwrap()
-                .frame
-        else {
-            panic!("应收到入站认证回复帧");
-        };
-        let next = client_hs.handle_server_payload(&reply_hs.data).unwrap();
-        if step + 1 == 2 {
-            break;
-        }
-        hs_data = next.unwrap();
-    }
-    client_hs.complete_after_auth().unwrap();
-    let new_keys = DirectionalD2dKeys::from_shared_session_key(*client_hs.session_key().unwrap());
-
-    // 4) 手机用新密钥重放相同 Request，桌面端恢复 PreparingLocalP2pGo（不中断后台 GO 建组）。
-    let replay_outer = encode_protocol_miconnect_frame(
-        client_local_id,
-        server_local_id,
-        conn_id,
-        &req_inner,
-        Some(&new_keys),
-    )
-    .unwrap();
-    send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &replay_outer).unwrap();
-    let replay_frame = recv_logical(&mut server_auth);
-    assert!(router
-        .handle_logical(
-            &mut server_auth,
-            &server_identity.uid,
-            &server_info,
-            &registry,
-            replay_frame,
-            &stop,
-        )
-        .unwrap()
-        .is_none());
-    assert!(matches!(
-        router.routes.get(&conn_id).map(|r| &r.stage),
-        Some(RouteStage::PreparingLocalP2pGo(_))
-    ));
-
-    // 5) 放行后台 Autonomous GO 建组，验证 Response(0) 与 ServerAvailable 均使用新密钥加密。
-    release_go_tx.send(()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !matches!(
-        router.routes.get(&conn_id).map(|r| &r.stage),
-        Some(RouteStage::AwaitingAckForLocalP2pGo(_))
-    ) {
-        router
-            .poll(
-                &mut server_auth,
-                &server_identity.uid,
-                &server_info,
-                &registry,
-                Vec::new(),
-                &stop,
-            )
-            .unwrap();
-        assert!(Instant::now() < deadline, "等待后台 Autonomous GO 建组完成超时");
-        thread::sleep(Duration::from_millis(5));
-    }
-
-    let resp_frame = recv_logical(&mut client_auth);
-    assert!(resp_frame.encrypt);
-    assert!(
-        decode_protocol_logical_frame(&resp_frame, Some(client_auth.keys())).is_err(),
-        "换钥后的 Response(0) 不得能被旧物理根密钥解密"
-    );
-    let resp_inner = decode_protocol_logical_frame(&resp_frame, Some(&new_keys)).unwrap();
-    assert!(matches!(resp_inner.frame, Some(Frame::Response(ref r)) if r.status == 0));
-    assert!(resp_inner.upgrade.is_none());
-
-    // 手机用新密钥发送 ResponseAck，收取新密钥加密的 ServerAvailable。
-    let ack_outer = encode_protocol_miconnect_frame(
-        client_local_id,
-        server_local_id,
-        conn_id,
-        &response_ack_inner_frame(LogiConnResponseAckFrame::default()),
-        Some(&new_keys),
-    )
-    .unwrap();
-    send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &ack_outer).unwrap();
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let handoff = loop {
-        router
-            .poll(
-                &mut server_auth,
-                &server_identity.uid,
-                &server_info,
-                &registry,
-                Vec::new(),
-                &stop,
-            )
-            .unwrap();
-        let mut server_upgrades = router.take_p2p_server_upgrades();
-        if let Some(handoff) = server_upgrades.pop() {
-            break handoff;
-        }
-        assert!(Instant::now() < deadline, "等待本地 Autonomous GO 交接超时");
-        thread::sleep(Duration::from_millis(5));
-    };
-
-    let avail_frame = recv_logical(&mut client_auth);
-    assert!(avail_frame.encrypt);
-    assert!(
-        decode_protocol_logical_frame(&avail_frame, Some(client_auth.keys())).is_err(),
-        "换钥后的 ServerAvailable 不得能被旧物理根密钥解密"
-    );
-    let avail_inner = decode_protocol_logical_frame(&avail_frame, Some(&new_keys)).unwrap();
-    let kcp_srv = avail_inner
-        .upgrade
-        .and_then(|u| u.server_available)
-        .and_then(|a| a.server_config)
-        .and_then(|sc| sc.wifi_p2p_config)
-        .and_then(|cfg| cfg.kcp_server)
-        .expect("ServerAvailable 应携带本地 GO KCP 地址");
-    let go_addr = SocketAddr::new(
-        kcp_srv.ip_addr.parse().unwrap(),
-        u16::try_from(kcp_srv.port).unwrap(),
-    );
-
-    // 6) 跑通 P2pServerSession 完整数据面并验证 GO 守卫释放。
-    let (tx, rx) = mpsc::channel();
-    let phone_keys = new_keys.clone();
-    let mock_phone = thread::spawn(move || {
-        run_mock_phone_p2p_server_transfer(
-            go_addr,
-            client_local_id,
-            server_local_id,
-            conn_id,
-            phone_keys,
-        );
-    });
-    let p2p_client = P2pClient::new(
-        p2p.clone(),
-        stop.clone(),
-        Arc::new(CaptureP2pServices { tx }),
-        InlineBusinessRegistry::new(Arc::new(registry)),
-    );
-    run_wlan_server_upgrade(WlanP2pServerUpgradeRun {
-        client: p2p_client,
-        listener: handoff.listener,
-        go_guard: handoff.go_guard,
-        local_id: handoff.local_id,
-        peer_id: handoff.peer_id,
-        id: handoff.logi_conn_id,
-        short_id: server_info.device_id_short.clone(),
-        name: server_info.device_name.clone(),
-        local_device_type: 4,
-        uid: server_identity.uid.clone(),
-        credential: server_info.trusted_group.unwrap().encode_to_vec(),
-        keys: handoff.keys,
-        peer: server_auth.peer_identity().unwrap(),
-        request: handoff.request,
-    })
-    .unwrap();
-    mock_phone.join().unwrap();
-
-    assert_eq!(
-        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-        b"fixture-mishare-file"
-    );
-    assert!(
-        hosted_released.load(Ordering::Acquire),
-        "本地 Autonomous GO 会话退出后必须释放建组守卫"
-    );
-    assert!(
-        !p2p.has_active_p2p_association(),
-        "建组守卫释放后活跃 P2P 关联计数必须归零"
-    );
-    let _ = std::fs::remove_dir_all(root);
-}
-
-#[test]
-fn awaiting_ack_for_local_p2p_go_account_pair_rotates_keys_and_completes_server_session() {
-    use crate::{
-        auth::chain::SameAccountClientHandshake,
-        wire::netbus_frame::{auth_handshake_inner_frame, AuthHandshakeFrame},
-    };
-
-    struct MockFastAutonomousGoDriver {
-        hosted_released: Arc<AtomicBool>,
-    }
-
-    impl WifiP2pDriver for MockFastAutonomousGoDriver {
-        fn capabilities(&self) -> P2pCapabilities {
-            P2pCapabilities {
-                join_legacy_ap: true,
-                discover_group: true,
-                host_autonomous_go: true,
+    for (idx, mode) in [
+        RotationStage::PreparingAuthThenRequest,
+        RotationStage::AwaitingAckAccountPair,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (release_go_tx, release_go_rx) = match mode {
+            RotationStage::PreparingAuthThenRequest => {
+                let (tx, rx) = mpsc::channel();
+                (Some(tx), Some(rx))
             }
+            RotationStage::AwaitingAckAccountPair => (None, None),
+        };
+        let hosted_released = Arc::new(AtomicBool::new(false));
+        let p2p = Arc::new(P2pPolicy::new(
+            Arc::new(GatedGoDriver {
+                release_rx: std::sync::Mutex::new(release_go_rx),
+                ssid: match mode {
+                    RotationStage::PreparingAuthThenRequest => "DIRECT-XM-FIXTURE-PREP",
+                    RotationStage::AwaitingAckAccountPair => "DIRECT-XM-FIXTURE-ACK",
+                },
+                hosted_released: hosted_released.clone(),
+            }),
+            P2pPreference::Auto,
+        ));
+        let host: Arc<dyn HostAdapter> = Arc::new(MockLanHost {
+            interfaces: Vec::new(),
+        });
+        let (root, server_identity, client_identity, mut server_auth, mut client_auth, _) =
+            setup_wlan_pair(p2p.clone(), host.clone());
+        let mut router = WlanRpcSession::with_auth_context(
+            &server_auth,
+            server_identity.clone(),
+            BootstrapPaths::for_data_dir(&root.join("server")),
+        )
+        .with_p2p(p2p.clone(), host);
+        let registry = mishare_registry();
+        let stop = StopToken::default();
+        let mut server_info = local_info(&server_identity);
+        server_info.ip = "192.0.2.10".into();
+        server_info.kcp_port = 52117;
+        server_info.device_id_short = "AABBCCDD".into();
+        server_info.device_name = "测试电脑".into();
+        server_info.device_type = 4;
+
+        let [conn_id] = test_subroute_conn_ids(&client_auth, 77_201 + idx as u32);
+        let [client_local_id] = test_subroute_local_ids(&client_auth);
+        let sync = sync_info_inner_frame(LogiConnSyncInfoFrame {
+            timeout: 15_000,
+            trust_level: 0x30,
+            device_key: server_auth.key_indices().0,
+            service_name: PCMANAGER_MISHARE.into(),
+            uid_feature: Some(UidFeatureInfo::for_account_uid(&client_identity.uid).unwrap()),
+            encrypted_cred: Vec::new(),
+            field7_unknown: 0,
+            field8_unknown: Vec::new(),
+        });
+        let sync_outer =
+            encode_protocol_miconnect_frame(client_local_id, 0, conn_id, &sync, None).unwrap();
+        send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &sync_outer).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !router.routes.contains_key(&conn_id) {
+            router
+                .poll(&mut server_auth, &server_identity.uid, &server_info, &registry, Vec::new(), &stop)
+                .unwrap();
+            assert!(Instant::now() < deadline, "等待两阶段 SyncInfo 受理超时");
+            thread::sleep(Duration::from_millis(5));
         }
+        let server_local_id = u8::try_from(recv_logical(&mut client_auth).local_id).unwrap();
 
-        fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
-            Some(WifiInterfaceInfo {
-                state: WifiConnectionState::Connected,
-                mac_addr: "02:00:00:00:00:09".into(),
-                frequency_mhz: 5180,
-                interface: Some(NetworkInterfaceId("wfd0".into())),
-            })
-        }
-
-        fn join_group(&self, _: &P2pJoinConfig, _: StopToken) -> Result<P2pAssociation> {
-            anyhow::bail!("本地 Autonomous GO 场景不应触发客户端入组")
-        }
-
-        fn host_group(&self, _: &P2pHostConfig, stop: StopToken) -> Result<P2pHostedGroup> {
-            stop.check()?;
-            Ok(P2pHostedGroup {
-                ssid: "DIRECT-XM-FIXTURE-ACK".into(),
-                passphrase: "fixture-go-pass".into(),
-                local_addr: Ipv4Addr::LOCALHOST,
-                interface: NetworkInterfaceId("wfd0".into()),
-                channel_or_freq: 5180,
-                mac_addr: "02:00:00:00:00:09".into(),
-                guard: Box::new(MockP2pGuard(self.hosted_released.clone())),
-            })
-        }
-    }
-
-    let hosted_released = Arc::new(AtomicBool::new(false));
-    let p2p = Arc::new(P2pPolicy::new(
-        Arc::new(MockFastAutonomousGoDriver {
-            hosted_released: hosted_released.clone(),
-        }),
-        P2pPreference::Auto,
-    ));
-    let host: Arc<dyn HostAdapter> = Arc::new(MockLanHost {
-        interfaces: Vec::new(),
-    });
-    let (root, server_identity, client_identity, mut server_auth, mut client_auth, _) =
-        setup_wlan_pair(p2p.clone(), host.clone());
-    let mut router = WlanRpcSession::with_auth_context(
-        &server_auth,
-        server_identity.clone(),
-        BootstrapPaths::for_data_dir(&root.join("server")),
-    )
-    .with_p2p(p2p.clone(), host);
-    let registry = mishare_registry();
-    let stop = StopToken::default();
-    let mut server_info = local_info(&server_identity);
-    server_info.ip = "192.0.2.10".into();
-    server_info.kcp_port = 52117;
-    server_info.device_id_short = "AABBCCDD".into();
-    server_info.device_name = "测试电脑".into();
-    server_info.device_type = 4;
-
-    // 1) 手机发两阶段 SyncInfo + 加密 Request，待桌面端本地 GO 建组就绪并进入 AwaitingAckForLocalP2pGo。
-    let [conn_id] = test_subroute_conn_ids(&client_auth, 77_202);
-    let [client_local_id] = test_subroute_local_ids(&client_auth);
-    let sync = sync_info_inner_frame(LogiConnSyncInfoFrame {
-        timeout: 15_000,
-        trust_level: 0x30,
-        device_key: server_auth.key_indices().0,
-        service_name: PCMANAGER_MISHARE.into(),
-        uid_feature: Some(UidFeatureInfo::for_account_uid(&client_identity.uid).unwrap()),
-        encrypted_cred: Vec::new(),
-        field7_unknown: 0,
-        field8_unknown: Vec::new(),
-    });
-    let sync_outer =
-        encode_protocol_miconnect_frame(client_local_id, 0, conn_id, &sync, None).unwrap();
-    send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &sync_outer).unwrap();
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !router.routes.contains_key(&conn_id) {
-        router
-            .poll(
-                &mut server_auth,
-                &server_identity.uid,
-                &server_info,
-                &registry,
-                Vec::new(),
-                &stop,
-            )
-            .unwrap();
-        assert!(Instant::now() < deadline, "等待两阶段 SyncInfo 受理超时");
-        thread::sleep(Duration::from_millis(5));
-    }
-    let reciprocal = recv_logical(&mut client_auth);
-    let server_local_id = u8::try_from(reciprocal.local_id).unwrap();
-
-    let mut req_inner = request_inner_frame(LogiConnRequestFrame {
-        further_confirm: true,
-        service_name: PCMANAGER_MISHARE.into(),
-        private_data: br#"{"deviceName":"fixture-phone","protocol":"nfc"}"#.to_vec(),
-        trust_level: 0x30,
-        timeout: 15_000,
-        request_conn_type: P2P_MEDIUM_TYPE,
-        field7_enabled: true,
-        options: Vec::new(),
-    });
-    req_inner.upgrade = Some(sample_server_query());
-    let req_outer = encode_protocol_miconnect_frame(
-        client_local_id,
-        server_local_id,
-        conn_id,
-        &req_inner,
-        Some(client_auth.keys()),
-    )
-    .unwrap();
-    send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &req_outer).unwrap();
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !matches!(
-        router.routes.get(&conn_id).map(|r| &r.stage),
-        Some(RouteStage::AwaitingAckForLocalP2pGo(_))
-    ) {
-        router
-            .poll(
-                &mut server_auth,
-                &server_identity.uid,
-                &server_info,
-                &registry,
-                Vec::new(),
-                &stop,
-            )
-            .unwrap();
-        assert!(Instant::now() < deadline, "等待进入 AwaitingAckForLocalP2pGo 超时");
-        thread::sleep(Duration::from_millis(5));
-    }
-    let initial_resp = recv_logical(&mut client_auth);
-    assert!(matches!(
-        decode_protocol_logical_frame(&initial_resp, Some(client_auth.keys()))
-            .unwrap()
-            .frame,
-        Some(Frame::Response(ref r)) if r.status == 0
-    ));
-
-    // 2) 桌面端处于 AwaitingAckForLocalP2pGo 期间，手机触发 AccountPair 换钥（PairThenAck）。
-    let mut client_hs =
-        SameAccountClientHandshake::new(client_identity.clone(), vec![], None).unwrap();
-    let mut hs_data = client_hs.start().unwrap();
-    for step in 0..2 {
-        let hs_outer = encode_protocol_miconnect_frame(
+        let mut req_inner = request_inner_frame(LogiConnRequestFrame {
+            further_confirm: true,
+            service_name: PCMANAGER_MISHARE.into(),
+            private_data: br#"{"deviceName":"fixture-phone","protocol":"nfc"}"#.to_vec(),
+            trust_level: 0x30,
+            timeout: 15_000,
+            request_conn_type: P2P_MEDIUM_TYPE,
+            field7_enabled: true,
+            options: Vec::new(),
+        });
+        req_inner.upgrade = Some(sample_server_query());
+        let req_outer = encode_protocol_miconnect_frame(
             client_local_id,
             server_local_id,
             conn_id,
-            &auth_handshake_inner_frame(AuthHandshakeFrame {
-                key_index: 42,
-                data: hs_data,
-            }),
-            None,
+            &req_inner,
+            Some(client_auth.keys()),
         )
         .unwrap();
-        send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &hs_outer).unwrap();
+        send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &req_outer).unwrap();
 
-        let frame = recv_logical(&mut server_auth);
-        assert!(router
-            .handle_logical(
-                &mut server_auth,
-                &server_identity.uid,
-                &server_info,
-                &registry,
-                frame,
-                &stop,
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(
+            (mode, router.routes.get(&conn_id).map(|r| &r.stage)),
+            (
+                RotationStage::PreparingAuthThenRequest,
+                Some(RouteStage::PreparingLocalGo(GoPhase::Preparing(_)))
+            ) | (
+                RotationStage::AwaitingAckAccountPair,
+                Some(RouteStage::PreparingLocalGo(GoPhase::AwaitingAck(_)))
             )
-            .unwrap()
-            .is_none());
-        assert!(matches!(
-            router.routes.get(&conn_id).map(|r| &r.stage),
-            Some(RouteStage::InboundAuth(InboundAuthTarget::AwaitingLocalGoAck(_), _))
-        ));
-
-        let reply_frame = recv_logical(&mut client_auth);
-        let Some(Frame::AuthHandshake(reply_hs)) =
-            decode_protocol_logical_frame(&reply_frame, None)
-                .unwrap()
-                .frame
-        else {
-            panic!("应收到 AccountPair 认证回复帧");
-        };
-        let next = client_hs.handle_server_payload(&reply_hs.data).unwrap();
-        if step + 1 == 2 {
-            break;
+        ) {
+            router
+                .poll(&mut server_auth, &server_identity.uid, &server_info, &registry, Vec::new(), &stop)
+                .unwrap();
+            assert!(Instant::now() < deadline, "等待本地 GO 目标阶段超时");
+            thread::sleep(Duration::from_millis(5));
         }
-        hs_data = next.unwrap();
-    }
-    let new_keys = DirectionalD2dKeys::from_shared_session_key(*client_hs.session_key().unwrap());
 
-    // 3) 手机用新密钥发送 ResponseAck，桌面端用新密钥下发 ServerAvailable 并交接 GO 会话。
-    let ack_outer = encode_protocol_miconnect_frame(
-        client_local_id,
-        server_local_id,
-        conn_id,
-        &response_ack_inner_frame(LogiConnResponseAckFrame::default()),
-        Some(&new_keys),
-    )
-    .unwrap();
-    send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &ack_outer).unwrap();
+        let initial_resp_inner = match mode {
+            RotationStage::PreparingAuthThenRequest => None,
+            RotationStage::AwaitingAckAccountPair => {
+                let initial_resp = recv_logical(&mut client_auth);
+                assert!(initial_resp.encrypt);
+                let decoded =
+                    decode_protocol_logical_frame(&initial_resp, Some(client_auth.keys())).unwrap();
+                assert!(matches!(decoded.frame, Some(Frame::Response(ref r)) if r.status == 0));
+                Some(decoded)
+            }
+        };
 
-    let ack_frame = recv_logical(&mut server_auth);
-    assert!(router
-        .handle_logical(
-            &mut server_auth,
-            &server_identity.uid,
-            &server_info,
-            &registry,
-            ack_frame,
-            &stop,
-        )
-        .unwrap()
-        .is_none());
-    let mut server_upgrades = router.take_p2p_server_upgrades();
-    assert_eq!(server_upgrades.len(), 1);
-    let handoff = server_upgrades.remove(0);
+        // 发起两步入站换钥握手（AuthHandshake / AccountPair）。
+        let trusted = matches!(mode, RotationStage::PreparingAuthThenRequest)
+            .then(|| TrustedPeerCredential::from_verified(client_auth.peer()));
+        let mut client_hs =
+            SameAccountClientHandshake::new(client_identity.clone(), vec![], trusted).unwrap();
+        let mut hs_data = client_hs.start().unwrap();
+        for step in 0..2 {
+            let hs_outer = encode_protocol_miconnect_frame(
+                client_local_id,
+                server_local_id,
+                conn_id,
+                &auth_handshake_inner_frame(AuthHandshakeFrame {
+                    key_index: 41 + idx as u32,
+                    data: hs_data,
+                }),
+                None,
+            )
+            .unwrap();
+            send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &hs_outer).unwrap();
 
-    let avail_frame = recv_logical(&mut client_auth);
-    assert!(avail_frame.encrypt);
-    assert!(
-        decode_protocol_logical_frame(&avail_frame, Some(client_auth.keys())).is_err(),
-        "AccountPair 换钥后的 ServerAvailable 不得能被旧物理根密钥解密"
-    );
-    let avail_inner = decode_protocol_logical_frame(&avail_frame, Some(&new_keys)).unwrap();
-    let kcp_srv = avail_inner
-        .upgrade
-        .and_then(|u| u.server_available)
-        .and_then(|a| a.server_config)
-        .and_then(|sc| sc.wifi_p2p_config)
-        .and_then(|cfg| cfg.kcp_server)
-        .expect("ServerAvailable 应携带本地 GO KCP 地址");
-    let go_addr = SocketAddr::new(
-        kcp_srv.ip_addr.parse().unwrap(),
-        u16::try_from(kcp_srv.port).unwrap(),
-    );
+            let frame = recv_logical(&mut server_auth);
+            assert!(router
+                .handle_logical(&mut server_auth, &server_identity.uid, &server_info, &registry, frame, &stop)
+                .unwrap()
+                .is_none());
+            assert!(matches!(
+                (mode, router.routes.get(&conn_id).map(|r| &r.stage)),
+                (
+                    RotationStage::PreparingAuthThenRequest,
+                    Some(RouteStage::Handshaking(AuthPhase::InboundAuth(InboundAuthTarget::PreparingLocalGo(_), _)))
+                ) | (
+                    RotationStage::AwaitingAckAccountPair,
+                    Some(RouteStage::Handshaking(AuthPhase::InboundAuth(InboundAuthTarget::AwaitingLocalGoAck(_), _)))
+                )
+            ));
 
-    // 4) 跑通 P2pServerSession 完整数据面并验证 GO 守卫释放。
-    let (tx, rx) = mpsc::channel();
-    let phone_keys = new_keys.clone();
-    let mock_phone = thread::spawn(move || {
-        run_mock_phone_p2p_server_transfer(
-            go_addr,
+            let reply_frame = recv_logical(&mut client_auth);
+            let Some(Frame::AuthHandshake(reply_hs)) =
+                decode_protocol_logical_frame(&reply_frame, None).unwrap().frame
+            else {
+                panic!("应收到入站认证回复帧");
+            };
+            let next = client_hs.handle_server_payload(&reply_hs.data).unwrap();
+            if step + 1 == 2 {
+                break;
+            }
+            hs_data = next.unwrap();
+        }
+        if matches!(mode, RotationStage::PreparingAuthThenRequest) {
+            client_hs.complete_after_auth().unwrap();
+        }
+        let new_keys = DirectionalD2dKeys::from_shared_session_key(*client_hs.session_key().unwrap());
+
+        let resp_inner = match mode {
+            RotationStage::PreparingAuthThenRequest => {
+                // 重放 Request 恢复 Preparing，放行后台 GO 建组并校验新密钥加密应答。
+                let replay_outer = encode_protocol_miconnect_frame(
+                    client_local_id,
+                    server_local_id,
+                    conn_id,
+                    &req_inner,
+                    Some(&new_keys),
+                )
+                .unwrap();
+                send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &replay_outer).unwrap();
+                let replay_frame = recv_logical(&mut server_auth);
+                assert!(router
+                    .handle_logical(&mut server_auth, &server_identity.uid, &server_info, &registry, replay_frame, &stop)
+                    .unwrap()
+                    .is_none());
+                assert!(matches!(
+                    router.routes.get(&conn_id).map(|r| &r.stage),
+                    Some(RouteStage::PreparingLocalGo(GoPhase::Preparing(_)))
+                ));
+
+                release_go_tx.unwrap().send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !matches!(
+                    router.routes.get(&conn_id).map(|r| &r.stage),
+                    Some(RouteStage::PreparingLocalGo(GoPhase::AwaitingAck(_)))
+                ) {
+                    router
+                        .poll(&mut server_auth, &server_identity.uid, &server_info, &registry, Vec::new(), &stop)
+                        .unwrap();
+                    assert!(Instant::now() < deadline, "等待后台 Autonomous GO 建组完成超时");
+                    thread::sleep(Duration::from_millis(5));
+                }
+
+                let resp_frame = recv_logical(&mut client_auth);
+                assert!(resp_frame.encrypt);
+                assert!(
+                    decode_protocol_logical_frame(&resp_frame, Some(client_auth.keys())).is_err(),
+                    "换钥后的 Response(0) 不得能被旧物理根密钥解密"
+                );
+                let decoded = decode_protocol_logical_frame(&resp_frame, Some(&new_keys)).unwrap();
+                assert!(matches!(decoded.frame, Some(Frame::Response(ref r)) if r.status == 0));
+                assert!(decoded.upgrade.as_ref().is_some_and(|u| u.server_available.is_some()));
+                decoded
+            }
+            RotationStage::AwaitingAckAccountPair => initial_resp_inner.unwrap(),
+        };
+
+        let ack_outer = encode_protocol_miconnect_frame(
             client_local_id,
             server_local_id,
             conn_id,
-            phone_keys,
-        );
-    });
-    let p2p_client = P2pClient::new(
-        p2p.clone(),
-        stop.clone(),
-        Arc::new(CaptureP2pServices { tx }),
-        InlineBusinessRegistry::new(Arc::new(registry)),
-    );
-    run_wlan_server_upgrade(WlanP2pServerUpgradeRun {
-        client: p2p_client,
-        listener: handoff.listener,
-        go_guard: handoff.go_guard,
-        local_id: handoff.local_id,
-        peer_id: handoff.peer_id,
-        id: handoff.logi_conn_id,
-        short_id: server_info.device_id_short.clone(),
-        name: server_info.device_name.clone(),
-        local_device_type: 4,
-        uid: server_identity.uid.clone(),
-        credential: server_info.trusted_group.unwrap().encode_to_vec(),
-        keys: handoff.keys,
-        peer: server_auth.peer_identity().unwrap(),
-        request: handoff.request,
-    })
-    .unwrap();
-    mock_phone.join().unwrap();
+            &response_ack_inner_frame(LogiConnResponseAckFrame::default()),
+            Some(&new_keys),
+        )
+        .unwrap();
+        send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &ack_outer).unwrap();
 
-    assert_eq!(
-        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-        b"fixture-mishare-file"
-    );
-    assert!(
-        hosted_released.load(Ordering::Acquire),
-        "本地 Autonomous GO 会话退出后必须释放建组守卫"
-    );
-    assert!(
-        !p2p.has_active_p2p_association(),
-        "建组守卫释放后活跃 P2P 关联计数必须归零"
-    );
-    let _ = std::fs::remove_dir_all(root);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let handoff = loop {
+            router
+                .poll(&mut server_auth, &server_identity.uid, &server_info, &registry, Vec::new(), &stop)
+                .unwrap();
+            if let Some(handoff) = router.take_p2p_server_upgrades().pop() {
+                break handoff;
+            }
+            assert!(Instant::now() < deadline, "等待本地 Autonomous GO 交接超时");
+            thread::sleep(Duration::from_millis(5));
+        };
+
+        let kcp_srv = resp_inner
+            .upgrade
+            .and_then(|u| u.server_available)
+            .and_then(|a| a.server_config)
+            .and_then(|sc| sc.wifi_p2p_config)
+            .and_then(|cfg| cfg.kcp_server)
+            .expect("ServerAvailable 应携带本地 GO KCP 地址");
+        let go_addr = SocketAddr::new(
+            kcp_srv.ip_addr.parse().unwrap(),
+            u16::try_from(kcp_srv.port).unwrap(),
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let phone_keys = new_keys.clone();
+        let mock_phone = thread::spawn(move || {
+            run_mock_phone_p2p_server_transfer(
+                go_addr,
+                client_local_id,
+                server_local_id,
+                conn_id,
+                phone_keys,
+            );
+        });
+        let p2p_client = P2pClient::new(
+            p2p.clone(),
+            stop.clone(),
+            Arc::new(CaptureP2pServices { tx }),
+            InlineBusinessRegistry::new(Arc::new(registry)),
+        );
+        run_wlan_server_upgrade(WlanP2pServerUpgradeRun {
+            client: p2p_client,
+            listener: handoff.listener,
+            go_guard: handoff.go_guard,
+            local_id: handoff.local_id,
+            peer_id: handoff.peer_id,
+            id: handoff.logi_conn_id,
+            short_id: server_info.device_id_short.clone(),
+            name: server_info.device_name.clone(),
+            local_device_type: 4,
+            uid: server_identity.uid.clone(),
+            credential: server_info.trusted_group.unwrap().encode_to_vec(),
+            keys: handoff.keys,
+            peer: server_auth.peer_identity().unwrap(),
+            request: handoff.request,
+        })
+        .unwrap();
+        mock_phone.join().unwrap();
+
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            b"fixture-mishare-file"
+        );
+        assert!(
+            hosted_released.load(Ordering::Acquire),
+            "本地 Autonomous GO 会话退出后必须释放建组守卫"
+        );
+        assert!(
+            !p2p.has_active_p2p_association(),
+            "建组守卫释放后活跃 P2P 关联计数必须归零"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 #[test]

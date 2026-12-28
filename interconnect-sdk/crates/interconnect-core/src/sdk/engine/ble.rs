@@ -10,7 +10,6 @@ use crate::{
     netbus::{peer::PeerIdentity, session_registry::{SessionHandle, SessionRegistration}},
     sdk::{AuthenticatedTrust, ChannelDirection, EngineEvent, MediumKind, PeerMetadata},
     session::{ble_auth::{AuthorizedRoute, GattAuthSession}, ble_topic::{dispatch_ble_module, BleModuleReply}},
-    util::lock_policy::lock_required,
     wire::{
         logical_channel::{encode_connected_module_payload_v2, encode_typed_module_payload, PayloadModule},
         netbus_frame::TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2,
@@ -157,7 +156,7 @@ impl EngineInner {
         while active() {
             let mut first = super::recv_or_tick(Some(&mut inbound), &stop, Duration::from_millis(10));
             if !active() { break; }
-            let Ok(snapshot) = lock_required(&self.host_snapshot, "宿主身份快照").map(|host| host.clone()) else { break; };
+            let Ok(snapshot) = self.host_snapshot.lock().map(|host| host.clone()) else { break; };
             if Instant::now() >= next_device_info {
                 if let Some(context) = authenticated.as_ref() {
                     if context.refresh_version(&stop).is_err() { break; }
@@ -204,9 +203,9 @@ impl EngineInner {
                 }
                 seen_connections.insert(packet.peer.clone());
                 let Some(context) = authenticated.as_ref() else { continue; };
-                let Ok(local_info) = lock_required(&context.published, "运行代次身份属性").map(|published| published.1.clone()) else { break; };
+                let Ok(local_info) = context.published.lock().map(|published| published.1.clone()) else { break; };
                 let output = {
-                    let Ok(mut stores) = lock_required(&context.stores, "运行代次可信存储") else { break; };
+                    let Ok(mut stores) = context.stores.lock() else { break; };
                     auth.process(&packet.peer, &packet.payload, &context.identity, &local_info,
                         &mut stores, &self.p2p, &stop)
                 };
@@ -256,7 +255,7 @@ impl EngineInner {
                 }
             }
             if let Some(context) = authenticated.as_ref() {
-                let Ok(local_info) = lock_required(&context.published, "运行代次身份属性").map(|published| published.1.clone()) else { break; };
+                let Ok(local_info) = context.published.lock().map(|published| published.1.clone()) else { break; };
                 for (source, registered) in &registered {
                     if !active() || !auth.is_current(source, &registered.route) || !self.ble.accepts_connection(generation, source) { continue; }
                     for publication in registered.registration.claim_topics() {
@@ -286,7 +285,7 @@ impl EngineInner {
                 subject: route.peer.credential.subject()?,
                 public_key: route.peer.credential.public_key_bytes()?,
             };
-            lock_required(&authenticated.stores, "运行代次可信存储")?.record_authenticated_adv_key(&authenticated.identity, &verified, key)?;
+            authenticated.stores.lock()?.record_authenticated_adv_key(&authenticated.identity, &verified, key)?;
         }
         if let Some(metadata) = outcome.metadata.as_ref().filter(|_| active()) {
             self.events.peer_metadata_updated(generation, peer.clone(), MediumKind::Ble,

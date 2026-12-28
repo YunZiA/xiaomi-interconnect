@@ -9,12 +9,13 @@ use crate::continuity::{
     identity::{account::ServiceToken, cert_enrol::DeviceIdentity},
     sdk::{host_adapter::{AccountIdentity, HostAdapter}, identity_provider::IdentityProvider},
 };
-use std::{path::PathBuf, sync::{Arc, Mutex}};
+use crate::host::lock_policy::CriticalMutex;
+use std::{path::PathBuf, sync::Arc};
 
 pub(super) struct ApplicationIdentityProvider {
     pub(super) data_dir: PathBuf,
     pub(super) host: Arc<ApplicationHostAdapter>,
-    pub(super) credential: Arc<Mutex<Option<ServiceToken>>>,
+    pub(super) credential: Arc<CriticalMutex<Option<ServiceToken>>>,
 }
 
 impl ApplicationIdentityProvider {
@@ -76,7 +77,7 @@ impl IdentityProvider for ApplicationIdentityProvider {
         anyhow::ensure!(DeviceMode::from_device_type(snapshot.local_device.device_type)
             .is_some_and(|mode| mode.certificate_type() == DeviceMode::XiaomiPc.certificate_type()),
             "独立设备身份尚未授权在线签发");
-        let credential = crate::host::lock_policy::lock_required(&self.credential, "账号授权凭据")?
+        let credential = self.credential.lock()?
             .as_ref().filter(|token| token.user_id == account.user_id).cloned()
             .ok_or_else(|| anyhow::anyhow!("当前账号没有可用凭据"))?;
         credential.validate_credential()?;
@@ -108,7 +109,7 @@ mod tests {
             pass_token: None,
             user_name: None,
         };
-        ApplicationIdentityProvider { data_dir: root, host, credential: Arc::new(Mutex::new(Some(credential))) }
+        ApplicationIdentityProvider { data_dir: root, host, credential: Arc::new(CriticalMutex::new(Some(credential), "账号授权凭据")) }
     }
 
     #[test]

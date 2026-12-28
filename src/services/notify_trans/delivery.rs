@@ -52,11 +52,7 @@ impl NotifyTransService {
     ) -> Option<NotificationHistoryItem> {
         if !self.is_relay_enabled()
             || message.is_media_playback()
-            || !self
-                .recent
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remember(peer_id, message, Instant::now())
+            || !self.recent.lock().remember(peer_id, message, Instant::now())
         {
             return None;
         }
@@ -68,7 +64,7 @@ impl NotifyTransService {
         if self.accept_notification(peer_id, message).is_none() {
             return;
         }
-        let sink = self.sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let sink = self.sink.with(|slot| slot.clone());
         if let Some(sink) = sink {
             sink.on_notification(peer_id, message);
         }
@@ -78,9 +74,7 @@ impl NotifyTransService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::notify_trans::NotificationSink;
-    #[cfg(target_os = "linux")]
-    use crate::services::notify_trans::{constants, AesCrypto, MessageEntity};
+    use crate::services::notify_trans::{constants, AesCrypto, MessageEntity, NotificationSink};
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Barrier,
@@ -201,18 +195,6 @@ mod tests {
         assert_eq!(recent.entries.len(), MAX_RECENT);
     }
 
-    #[test]
-    fn timestamp_units_do_not_change_notification_identity() {
-        let mut recent = ReplayCache::default();
-        let now = Instant::now();
-        let mut msg = message();
-        msg.timestamp = 1_700_000_000;
-        assert!(recent.remember("AABBCCDD", &msg, now));
-        msg.timestamp *= 1000;
-        assert!(!recent.remember("AABBCCDD", &msg, now));
-    }
-
-    #[cfg(target_os = "linux")]
     #[test]
     fn encrypted_lan_and_cloud_share_one_history_and_delivery_path() {
         use base64::Engine;
@@ -347,6 +329,8 @@ mod tests {
         let mut msg_sec_base = message();
         msg_sec_base.timestamp = 1_750_000_123;
         assert!(recent.remember("AABBCCDD", &msg_sec_base, now));
+        msg_sec_base.timestamp = 1_750_000_123_000;
+        assert!(!recent.remember("AABBCCDD", &msg_sec_base, now));
         msg_sec_base.timestamp = 1_750_000_123_000_000;
         assert!(!recent.remember("AABBCCDD", &msg_sec_base, now));
     }

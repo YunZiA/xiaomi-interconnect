@@ -10,8 +10,9 @@
 //! * 按对端缓存 `RemoteDeviceInfo{devId, battery, chargingState, updateTime}`；
 //!   `InitialSync` 门控会记录首次同步完成状态。
 
+use crate::host::lock_policy::CacheMutex;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::services::shared_channel::router::SharedChannelHandler;
 use crate::services::{service_mask, InterconnectService};
@@ -157,19 +158,19 @@ struct DeviceProfileState {
 /// 设备信息共享服务。
 pub struct DeviceProfileService {
     battery: Option<BatteryProvider>,
-    state: Mutex<DeviceProfileState>,
+    state: CacheMutex<DeviceProfileState>,
 }
 
 impl DeviceProfileService {
     pub fn new() -> Self {
         Self {
             battery: None,
-            state: Mutex::new(DeviceProfileState::default()),
+            state: CacheMutex::new_default("设备电量快照"),
         }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, DeviceProfileState> {
-        crate::host::lock_policy::reset_cache(&self.state, "设备电量快照")
+        self.state.lock()
     }
 
 
@@ -291,7 +292,7 @@ mod tests {
         use std::panic::{AssertUnwindSafe, catch_unwind};
         let service = DeviceProfileService::new();
         assert!(catch_unwind(AssertUnwindSafe(|| {
-            let mut state = service.state.lock().unwrap();
+            let mut state = service.state.lock();
             state.initial_sync_done = true;
             state.remote.insert("fixture-old-peer".into(), RemoteDeviceInfo::default());
             panic!("模拟同步快照更新中断");

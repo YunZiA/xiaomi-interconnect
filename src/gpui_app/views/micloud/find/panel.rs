@@ -6,8 +6,9 @@ use super::{location::LocationDetails, CloudFindView};
 use crate::application_api::{CloudFindDeviceView, DeviceKind, FindCommand, SystemApi};
 use crate::gpui_app::assets::{device_fallback_icon, embedded_image_source};
 use crate::gpui_app::components::{
-    scroll_view, ui_button, ui_icon_button, ButtonSize, ButtonVariant, WindowDragExt,
-    FONT_BODY_COMPACT, FONT_CAPTION, FONT_MD, FONT_TITLE, PAGE_HEADER_HEIGHT_PX, RADIUS_CARD,
+    scroll_view, ui_button, ui_icon_button, ButtonSize, ButtonVariant, IconButtonExt,
+    WindowDragExt, FONT_BODY_COMPACT, FONT_CAPTION, FONT_MD, FONT_TITLE, PAGE_HEADER_HEIGHT_PX,
+    RADIUS_CARD,
 };
 use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page_layout::PageLayout;
@@ -82,8 +83,7 @@ impl CloudFindView {
                         row.child(
                             ui_icon_button("find-toggle", chevron, palette.text_secondary, palette)
                                 .debug_selector(|| "find-toggle".into())
-                                .role(Role::Button)
-                                .aria_label(toggle_label)
+                                .with_hint(toggle_label, palette)
                                 .rounded_full()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.panel_collapsed = !this.panel_collapsed;
@@ -103,8 +103,7 @@ impl CloudFindView {
                             palette,
                         )
                         .debug_selector(|| "find-sync".into())
-                        .role(Role::Button)
-                        .aria_label(tr("刷新设备列表", "Refresh devices"))
+                        .with_hint(tr("刷新设备列表", "Refresh devices"), palette)
                         .rounded_full()
                         .on_click(cx.listener(|this, _, _, cx| this.sync_cloud_all(cx))),
                     ),

@@ -4,6 +4,7 @@
 //! Windows 手机通知使用原生 WinRT Toast（`win_toast`），其余路径沿用 `notify-rust`。
 //! 无图形会话或系统通知服务不可用时不影响同步，投递失败仅记录诊断。
 
+use super::notification_preferences::{NotificationCategory, NotificationPreferences};
 use std::process::Command;
 
 mod phone;
@@ -30,46 +31,61 @@ fn show_notification(
 
 /// 为来自小米设备的文本剪贴板条目发送桌面通知；会截断过长或多行内容以保持简洁，投递失败静默忽略。
 pub fn text_received(text: &str, source_device: Option<&str>) {
-    let preview = summarize_text(text, 60);
-    if preview.is_empty() {
+    if text.trim().is_empty() {
         return;
     }
-    notify_desktop(crate::i18n::host::notify_clipboard_received(), &preview, source_device);
+    deliver(NotificationCategory::Clipboard, || {
+        notify_desktop(
+            crate::i18n::host::notify_clipboard_received(),
+            &summarize_text(text, 60),
+            source_device,
+        );
+    });
 }
 
 /// 为来自小米设备的媒体或文件剪贴板条目发送桌面通知，投递失败静默忽略。
 pub fn media_received(media_kind: &str, file_name: &str, source_device: Option<&str>) {
-    notify_desktop(
-        &crate::i18n::host::notify_media_received(media_kind),
-        file_name,
-        source_device,
-    );
+    deliver(NotificationCategory::Clipboard, || {
+        notify_desktop(
+            &crate::i18n::host::notify_media_received(media_kind),
+            file_name,
+            source_device,
+        );
+    });
 }
 
 /// 当开始从小米设备接收媒体或文件剪贴板条目时发送桌面通知，投递失败静默忽略。
 pub fn media_receiving(media_kind: &str, file_name: &str, source_device: Option<&str>) {
-    notify_desktop(
-        &crate::i18n::host::notify_media_receiving(media_kind),
-        file_name,
-        source_device,
-    );
+    deliver(NotificationCategory::Clipboard, || {
+        notify_desktop(
+            &crate::i18n::host::notify_media_receiving(media_kind),
+            file_name,
+            source_device,
+        );
+    });
 }
 
 /// 当小米互传（MiShare）开始接收文件时发送桌面通知。
 pub fn mishare_receiving(file_name: &str, size_str: &str, source_device: Option<&str>) {
-    notify_mishare_desktop(
-        crate::i18n::host::notify_mishare_receiving(),
-        &format!("{file_name} ({size_str})"),
-        source_device,
-    );
+    deliver(NotificationCategory::MiShare, || {
+        notify_desktop(
+            crate::i18n::host::notify_mishare_receiving(),
+            &format!("{file_name} ({size_str})"),
+            source_device,
+        );
+    });
 }
 
-static NOTIFICATION_POLICY: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = std::sync::OnceLock::new();
+static NOTIFICATION_POLICY: std::sync::OnceLock<
+    Box<dyn Fn() -> NotificationPreferences + Send + Sync>,
+> = std::sync::OnceLock::new();
 static ACTIVATE_UI_HANDLER: std::sync::OnceLock<std::sync::Arc<dyn Fn() + Send + Sync>> =
     std::sync::OnceLock::new();
 
 /// 应用启动时注入桌面通知策略，宿主模块不读取应用运行时。
-pub(crate) fn install_notification_policy(policy: Box<dyn Fn() -> bool + Send + Sync>) {
+pub(crate) fn install_notification_policy(
+    policy: Box<dyn Fn() -> NotificationPreferences + Send + Sync>,
+) {
     let _ = NOTIFICATION_POLICY.set(policy);
 }
 
@@ -122,12 +138,14 @@ fn register_windows_aumid_identity(data_dir: &std::path::Path) -> anyhow::Result
     fn set_reg_sz(key: HKEY, name: &str, value: &str) -> windows::core::Result<()> {
         let wide_name = to_wide_nul(name);
         let wide_value = to_wide_nul(value);
+        // SAFETY: `wide_value` 为已初始化的 `Vec<u16>`，按字节视图重新切片满足 `u8` 对齐与长度边界要求。
         let bytes = unsafe {
             std::slice::from_raw_parts(
                 wide_value.as_ptr() as *const u8,
                 wide_value.len() * std::mem::size_of::<u16>(),
             )
         };
+        // SAFETY: `key` 为已打开的有效注册表句柄，`wide_name` 与 `bytes` 在同步调用期间保持存活。
         unsafe {
             RegSetValueExW(
                 key,
@@ -142,6 +160,7 @@ fn register_windows_aumid_identity(data_dir: &std::path::Path) -> anyhow::Result
 
     let subkey = to_wide_nul(AUMID_SUBKEY);
     let mut hkey = HKEY::default();
+    // SAFETY: `subkey` 为以 NUL 结尾的有效 UTF-16 切片，`&mut hkey` 为有效输出指针；成功打开的句柄在下方由 `RegCloseKey` 释放。
     unsafe {
         RegCreateKeyExW(
             HKEY_CURRENT_USER,
@@ -160,6 +179,7 @@ fn register_windows_aumid_identity(data_dir: &std::path::Path) -> anyhow::Result
     let icon_uri = icon_path.to_string_lossy();
     let res_name = set_reg_sz(hkey, "DisplayName", crate::i18n::common::app_name());
     let res_icon = set_reg_sz(hkey, "IconUri", &icon_uri);
+    // SAFETY: `hkey` 由上方 `RegCreateKeyExW` 成功打开并独占，此处仅关闭一次。
     unsafe {
         let _ = RegCloseKey(hkey);
     }
@@ -178,19 +198,41 @@ pub(super) fn trigger_activate_ui() -> bool {
     }
 }
 
-/// 所有桌面通知共用宿主注入的开关策略。
-pub(crate) fn desktop_notifications_allowed() -> bool {
-    NOTIFICATION_POLICY.get().is_none_or(|policy| policy())
+fn current_preferences() -> NotificationPreferences {
+    #[cfg(test)]
+    if let Some(preferences) = tests::preferences() {
+        return preferences;
+    }
+    NOTIFICATION_POLICY
+        .get()
+        .map(|read| read())
+        .unwrap_or(NotificationPreferences::DISABLED)
+}
+
+/// 先判定偏好再准备预览、图标和动作线程。测试捕获替代桌面会话及原生后端，仍走真实的分类判定。
+fn deliver(category: NotificationCategory, show: impl FnOnce()) {
+    if !current_preferences().allows(category) {
+        return;
+    }
+    #[cfg(test)]
+    if tests::capture(category) {
+        return;
+    }
+    if super::desktop_session::has_desktop() {
+        show();
+    }
 }
 
 /// 当小米互传（MiShare）接收文件完成时发送桌面通知（附带打开文件动作）。
 pub fn mishare_received(file_name: &str, source_device: Option<&str>, dl_path: std::path::PathBuf) {
-    notify_mishare_desktop_with_open(
-        crate::i18n::host::notify_mishare_received_title(),
-        &crate::i18n::host::notify_mishare_received_body(file_name),
-        source_device,
-        Some(dl_path),
-    );
+    deliver(NotificationCategory::MiShare, || {
+        notify_mishare_desktop_with_open(
+            crate::i18n::host::notify_mishare_received_title(),
+            &crate::i18n::host::notify_mishare_received_body(file_name),
+            source_device,
+            Some(dl_path),
+        );
+    });
 }
 
 /// 当小米互传（MiShare）开始发送文件时发送桌面通知。
@@ -200,12 +242,14 @@ pub fn mishare_sending(
     target_device: Option<&str>,
     file_path: Option<&std::path::Path>,
 ) {
-    notify_mishare_send_popup(
-        crate::i18n::host::notify_mishare_sending_title(),
-        &format!("{file_name} ({size_str})"),
-        target_device,
-        file_path,
-    );
+    deliver(NotificationCategory::MiShare, || {
+        notify_mishare_send_popup(
+            crate::i18n::host::notify_mishare_sending_title(),
+            &format!("{file_name} ({size_str})"),
+            target_device,
+            file_path,
+        );
+    });
 }
 
 /// 当小米互传（MiShare）发送文件完成时发送桌面通知。
@@ -214,25 +258,30 @@ pub fn mishare_sent(
     target_device: Option<&str>,
     file_path: Option<&std::path::Path>,
 ) {
-    notify_mishare_send_popup(
-        crate::i18n::host::notify_mishare_sent_title(),
-        &crate::i18n::host::notify_mishare_sent_body(file_name),
-        target_device,
-        file_path,
-    );
+    deliver(NotificationCategory::MiShare, || {
+        notify_mishare_send_popup(
+            crate::i18n::host::notify_mishare_sent_title(),
+            &crate::i18n::host::notify_mishare_sent_body(file_name),
+            target_device,
+            file_path,
+        );
+    });
 }
+
 /// 当远端设备发起查找响铃（RingFind）触发本机响铃时发送桌面提示通知。
 pub fn ringfind_alert(device_name: &str) {
-    let caller = if device_name.trim().is_empty() {
-        crate::i18n::host::notify_ringfind_default_caller()
-    } else {
-        device_name.trim()
-    };
-    notify_mishare_desktop(
-        crate::i18n::host::notify_ringfind_title(),
-        crate::i18n::host::notify_ringfind_body(),
-        Some(caller),
-    );
+    deliver(NotificationCategory::RingFind, || {
+        let caller = if device_name.trim().is_empty() {
+            crate::i18n::host::notify_ringfind_default_caller()
+        } else {
+            device_name.trim()
+        };
+        notify_desktop(
+            crate::i18n::host::notify_ringfind_title(),
+            crate::i18n::host::notify_ringfind_body(),
+            Some(caller),
+        );
+    });
 }
 
 fn resolve_ui_executable() -> Option<std::path::PathBuf> {
@@ -268,9 +317,6 @@ fn notify_mishare_send_popup(
     target_device: Option<&str>,
     file_path: Option<&std::path::Path>,
 ) {
-    if !session_has_desktop() || !desktop_notifications_allowed() {
-        return;
-    }
     let body = match target_device {
         Some(device) if !device.is_empty() => format!("{device} · {content}"),
         _ => content.to_string(),
@@ -330,9 +376,6 @@ fn notify_mishare_desktop_with_open(
     source_device: Option<&str>,
     open_path: Option<std::path::PathBuf>,
 ) {
-    if !session_has_desktop() || !desktop_notifications_allowed() {
-        return;
-    }
     let body = match source_device {
         Some(device) if !device.is_empty() => format!("{device} · {content}"),
         _ => content.to_string(),
@@ -382,14 +425,7 @@ fn notify_mishare_desktop_with_open(
     }
 }
 
-fn notify_mishare_desktop(summary: &str, content: &str, source_device: Option<&str>) {
-    notify_desktop(summary, content, source_device);
-}
-
 fn notify_desktop(summary: &str, content: &str, source_device: Option<&str>) {
-    if !session_has_desktop() || !desktop_notifications_allowed() {
-        return;
-    }
     show_desktop_notification(&desktop_notification(summary, content, source_device));
 }
 
@@ -461,4 +497,5 @@ pub(crate) fn summarize_text(text: &str, max_chars: usize) -> String {
     }
 }
 
-use crate::host::desktop_session::has_desktop as session_has_desktop;
+#[cfg(test)]
+mod tests;

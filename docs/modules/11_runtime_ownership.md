@@ -48,6 +48,16 @@ flowchart TD
 
 集中式会话装配已删除。通知路由活动由原生 SDK 业务线程装配，剪贴板 Stream 与专用处理器接收同一出站历史实例。BLE 角色、认证注册表、通用发送队列和实际重连任务由 SDK 持有。应用决定自动连接对象、缓存候选与业务回退时机。
 
+### 远程文件服务的注册与重连
+
+2026-12-28 在 Xiaomi 17（HyperOS 4、Android 17）上以 ADB 只读检查互联服务 `com.milink.service` 18.2.5.0.2611242004。核对安装包的组件清单、静态组网声明和启动逻辑，再读取系统开关和组件启用状态。以下条件仅对应这个版本。
+
+- `MiLinkApplication.onCreate` 触发 `DistFilePermissionSwitchUtil`。初始化时要求本机通过型号检查、安全中心声明跨设备文件授权能力、信任服务达到最低版本。未通过时写入 `supportDistFiles=0`，并由 `LyraUtil.disableNetworking` 禁用文件服务的 `NotifyService`。通过后仍要检查互联及跨设备文件开关。该版本读取开关遇到缺失项时默认允许。
+- 启用的 `NotifyService` 通过 `dist_file_networking_service_list` 声明 `DistributedFile` 并接收连接通知。收到请求且取得本机设备标识后，它会启动 `DistributedFileService`。`FSServer` 先启动控制 RPC，再注册 `DistributedFileServer` 数据监听。仅查询到 Android 前台服务组件，无法证明逻辑服务已注册。
+- 实测互联总开关已开启，跨设备文件开关未写入。安全中心和信任服务满足依赖，本机未通过该版本的型号检查。`supportDistFiles` 为 0，包管理器记录互联服务自行禁用了 `NotifyService`。未修改开关、组件或权限。其他机型或版本返回同一码时仍需单独确认原因。
+
+小米互联服务 Mac 4.0.5 的 `micontinuity_sdk` 将 `15014` 定义为逻辑连接协议无效，`15021` 表示请求的服务名未注册。桌面端以实际响应为准。控制通道收到 `15021` 时停止本轮连接，数据通道遇到同一码时保留一次延迟重试，以容纳两个监听先后就绪的时间差。最终未注册时暂停该设备的自动连接，手动「重试」会重新探测。目录仅展示实时读取结果或已有索引，实时空目录优先于旧索引。
+
 ## 状态与测试覆盖
 
 - `service_requested` 为应用启动意图，`service_running` 由 SDK `Running` 与有效业务端口派生，`listener_running` 还要求本地 WLAN 端点。`running` 保留 v1 的启动意图语义。`engine_state` 与 `wlan_listener_error` 供独立诊断。

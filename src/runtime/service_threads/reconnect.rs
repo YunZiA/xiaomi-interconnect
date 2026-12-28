@@ -42,6 +42,49 @@ impl RecentAttempts {
     }
 }
 
+#[derive(Default)]
+pub(super) struct ReceiverAttempts {
+    engine: std::sync::Weak<interconnect_core::sdk::InterconnectEngine>,
+    attempts: RecentAttempts,
+}
+
+impl crate::runtime::Runtime {
+    /// 主身份和局域网接收端分别建立同账号会话。只使用本轮发现的移动端地址，
+    /// 不将主身份的持久化路由、认证别名或蓝牙记录复制到接收端。
+    pub(super) fn connect_lan_receiver(&self, state: &mut ReceiverAttempts) {
+        use interconnect_core::sdk::host_adapter::HostAdapter;
+        let Some(engine) = self.lan_receiver.engine() else { return };
+        let owner = std::sync::Arc::downgrade(&engine);
+        if !state.engine.ptr_eq(&owner) {
+            state.engine = owner;
+            state.attempts = RecentAttempts::default();
+        }
+        let attempts = &mut state.attempts;
+        let snapshot = engine.snapshot();
+        if !snapshot.wlan_connect_ready || self.p2p_policy.is_p2p_handshaking() { return; }
+        let Some(account) = self.sdk_host.snapshot().account else { return };
+        let now = Instant::now();
+        attempts.expire(now);
+        let interfaces = std::cell::LazyCell::new(|| self.sdk_host.local_interfaces());
+        for device in &snapshot.peers {
+            if !device.device_kind().is_xiaomi_mobile()
+                || !device.matches_account_hash(account.account_hash)
+                || snapshot.message_center_peers.iter().any(|p| p.peer.matches(&device.device_id))
+            {
+                continue;
+            }
+            let Some(endpoint) = device.kcp_socket_addresses().into_iter().find(|addr| {
+                addr.is_ipv4() && crate::continuity::transport::p2p::is_on_active_local_subnet(*addr, &interfaces)
+            }) else { continue };
+            if attempts.begin(&device.device_id, endpoint, now) {
+                if let Err(error) = engine.connect_discovered_peer(&device.device_id) {
+                    tracing::debug!(code = error.code().as_str(), "局域网接收端等待移动设备重连");
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

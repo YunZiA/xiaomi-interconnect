@@ -54,7 +54,7 @@ impl FileTransferEngine {
         ensure!(!self.is_cancelled(&transfer_id), "互传发送已取消");
         let (tx, rx) = mpsc::sync_channel(1);
         let lease = {
-            let mut pending = self.native_sends.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = self.native_sends.lock()?;
             pending.retain(|_, send| {
                 let valid = send.lease.is_open() && send.deadline > Instant::now() && !self.is_cancelled(&send.meta.transfer_id);
                 if !valid { send.lease.close(); }
@@ -75,7 +75,7 @@ impl FileTransferEngine {
                 Err(mpsc::RecvTimeoutError::Disconnected) => bail!("互传数据通道未能建立"),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
-            let mut pending = self.native_sends.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = self.native_sends.lock()?;
             if let Some(send) = pending.get(&peer).filter(|send| send.meta.transfer_id == transfer_id) {
                 let cancelled = self.is_cancelled(&transfer_id);
                 let lease_closed = !lease.is_open();
@@ -104,7 +104,7 @@ impl FileTransferEngine {
     pub(crate) fn serve_native_mishare(&self, ctx: StreamContext, mut stream: EncryptedChannelStream<'_>) -> Result<()> {
         ensure!(ctx.service_name == MISHARE_SERVICE_NAME, "主动互传数据通道服务不匹配");
         let send = {
-            let mut pending = self.native_sends.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = self.native_sends.lock()?;
             ensure!(pending.get(&ctx.peer.short_id).is_some_and(|send| {
                 send.peer.cert_did == ctx.peer.cert_did && send.lease.matches_context(&ctx)
                     && send.deadline > Instant::now() && !self.is_cancelled(&send.meta.transfer_id)
@@ -461,61 +461,42 @@ mod tests {
     }
 
     #[test]
-    fn outbound_stream_rejects_and_skips_file_metadata_even_with_empty_task_id() {
+    fn outbound_stream_handles_permission_and_completion_matrix() {
+        // 拒绝与空 task_id 跳过文件传输
         let (result, progress) = outbound_roundtrip(0, "", 1, PeerCompleteBehavior::Echo);
         assert!(result.is_err());
         assert!(progress.rejected);
         assert_eq!(progress.phase, TransferPhase::Failed);
         assert_eq!(progress.transferred_bytes, 0);
         assert!(!progress.is_complete);
-    }
 
-    #[test]
-    fn outbound_stream_transfers_multiblock_file_only_after_matching_permission() {
-        let (result, progress) =
-            outbound_roundtrip(1, "fixture-request", 0, PeerCompleteBehavior::Echo);
-        assert!(result.unwrap().is_complete);
-        assert_eq!(progress.phase, TransferPhase::Completed);
-        assert_eq!(progress.transferred_bytes, progress.total_bytes);
-    }
+        // 允许后完成传输的多种合法确认路径：标准回显、空 task_id、对端重命名、ACK 后直接关闭
+        for (req_id, task_id, behavior) in [
+            (1, "fixture-request", PeerCompleteBehavior::Echo),
+            (0, "", PeerCompleteBehavior::Empty),
+            (7, "phone-task-42", PeerCompleteBehavior::PeerAssigned("phone-task-42")),
+            (1, "", PeerCompleteBehavior::CloseWithoutResponse),
+        ] {
+            let (result, progress) = outbound_roundtrip(req_id, task_id, 0, behavior);
+            assert!(result.unwrap().is_complete);
+            assert_eq!(progress.phase, TransferPhase::Completed);
+            assert_eq!(progress.transferred_bytes, progress.total_bytes);
+        }
 
-    #[test]
-    fn outbound_stream_accepts_empty_and_peer_assigned_task_id_responses() {
-        let (empty_res, empty_prog) = outbound_roundtrip(0, "", 0, PeerCompleteBehavior::Empty);
-        assert!(empty_res.unwrap().is_complete);
-        assert_eq!(empty_prog.phase, TransferPhase::Completed);
-
-        let (peer_res, peer_prog) = outbound_roundtrip(
-            7,
-            "phone-task-42",
-            0,
-            PeerCompleteBehavior::PeerAssigned("phone-task-42"),
-        );
-        assert!(peer_res.unwrap().is_complete);
-        assert_eq!(peer_prog.phase, TransferPhase::Completed);
-    }
-
-    #[test]
-    fn outbound_stream_completes_when_peer_closes_after_stream_ack_and_complete() {
-        let (result, progress) =
-            outbound_roundtrip(1, "", 0, PeerCompleteBehavior::CloseWithoutResponse);
-        assert!(result.unwrap().is_complete);
-        assert_eq!(progress.phase, TransferPhase::Completed);
-        assert_eq!(progress.transferred_bytes, progress.total_bytes);
-    }
-
-    #[test]
-    fn outbound_stream_does_not_complete_on_confirmation_for_other_task() {
-        let (result, progress) = outbound_roundtrip(
-            1,
-            "fixture-request",
-            0,
-            PeerCompleteBehavior::Contradictory("fixture-other-job"),
-        );
-        assert!(result.is_err());
-        assert_eq!(progress.phase, TransferPhase::AwaitingConfirmation);
-        assert_eq!(progress.transferred_bytes, progress.total_bytes);
-        assert!(!progress.is_complete);
+        // 确认阶段失败路径：确认了其他任务、返回错误帧、静默超时
+        for (task_id, behavior, expect_full_bytes) in [
+            ("fixture-request", PeerCompleteBehavior::Contradictory("fixture-other-job"), true),
+            ("", PeerCompleteBehavior::SendError, false),
+            ("", PeerCompleteBehavior::SilentStayOpen, false),
+        ] {
+            let (result, progress) = outbound_roundtrip(1, task_id, 0, behavior);
+            assert!(result.is_err());
+            assert_eq!(progress.phase, TransferPhase::AwaitingConfirmation);
+            if expect_full_bytes {
+                assert_eq!(progress.transferred_bytes, progress.total_bytes);
+            }
+            assert!(!progress.is_complete);
+        }
     }
 
     #[test]
@@ -554,33 +535,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn outbound_stream_fails_on_peer_error_after_complete() {
-        let (result, progress) = outbound_roundtrip(1, "", 0, PeerCompleteBehavior::SendError);
-        assert!(result.is_err());
-        assert_eq!(progress.phase, TransferPhase::AwaitingConfirmation);
-        assert!(!progress.is_complete);
-    }
-
-    #[test]
-    fn outbound_stream_does_not_complete_on_silent_confirmation_timeout() {
-        let (result, progress) = outbound_roundtrip(1, "", 0, PeerCompleteBehavior::SilentStayOpen);
-        assert!(result.is_err());
-        assert_eq!(progress.phase, TransferPhase::AwaitingConfirmation);
-        assert!(!progress.is_complete);
-    }
-
-    #[test]
-    fn outbound_stream_does_not_treat_local_stop_as_peer_close_after_stream_ack() {
-        let root = std::env::temp_dir().join(format!("native-mishare-stop-{}", uuid::Uuid::new_v4()));
-        let file = root.join("fixture.bin");
-        std::fs::create_dir_all(&root).unwrap();
-        let fixture = vec![0x33u8; 64_000];
-        std::fs::write(&file, &fixture).unwrap();
-        let engine = FileTransferEngine::new(&root, &root);
-        let meta = FileTransferEngine::prepare_outbound_meta(&file, "fixture-stop-job").unwrap();
-        engine.begin_outbound_progress(&meta);
-
+    /// 建立本地加密回环通道并在模拟对端自动完成 FileSendRequest 同意与首包元数据接收。
+    fn spawn_accepted_native_peer<R: Send + 'static>(
+        after_allow: impl FnOnce(&mut EncryptedChannelStream<'_>, u32, usize) -> R + Send + 'static,
+    ) -> (
+        interconnect_core::sdk::protocol::channel_rpc::ChannelSocketConnection,
+        std::thread::JoinHandle<R>,
+    ) {
         let client = ChannelRpcClient::new();
         let mut server = ChannelRpcServer::from_connection_private_data(
             &client.connection_private_data("fixture.transfer", 2, 2),
@@ -588,12 +549,10 @@ mod tests {
         .unwrap();
         let response = server.open_response().unwrap();
         let server_job = server.take_socket_job().unwrap();
-        let stop = interconnect_core::driver_api::StopToken::default();
-        let stop_for_peer = stop.clone();
-
         let peer = std::thread::spawn(move || {
             let mut connection = server_job.accept().unwrap();
-            let mut stream = EncryptedChannelStream::new(&mut connection.session, connection.transport_key);
+            let mut stream =
+                EncryptedChannelStream::new(&mut connection.session, connection.transport_key);
             let _req = stream.receive_packet(Duration::from_secs(2)).unwrap();
             let reply = MiShareFileSendProtocol {
                 tag: MISHARE_TAG_FILE_SEND_RESPONSE,
@@ -605,21 +564,54 @@ mod tests {
                 }
                 .encode_to_vec(),
             };
-            stream.send_packet(&wrap_packet_bytes(&reply.encode_to_vec()).unwrap()).unwrap();
-            let meta_pkt = stream.receive_packet(Duration::from_secs(2)).unwrap();
-            let metadata = crate::services::file_transfer::channel_wire::parse_mishare_packet_file_metadata(&meta_pkt, |_| None).unwrap();
             stream
-                .send_packet(&crate::continuity::channel_rpc::wrap_file_stream_state(metadata.packet_id, 2, 0xffff))
+                .send_packet(&wrap_packet_bytes(&reply.encode_to_vec()).unwrap())
                 .unwrap();
+            let meta_pkt = stream.receive_packet(Duration::from_secs(2)).unwrap();
+            let metadata =
+                crate::services::file_transfer::channel_wire::parse_mishare_packet_file_metadata(
+                    &meta_pkt,
+                    |_| None,
+                )
+                .unwrap();
+            stream
+                .send_packet(&crate::continuity::channel_rpc::wrap_file_stream_state(
+                    metadata.packet_id,
+                    2,
+                    0xffff,
+                ))
+                .unwrap();
+            after_allow(&mut stream, metadata.packet_id, metadata.content_len)
+        });
+        let connection = client
+            .connect_socket("127.0.0.1".parse().unwrap(), &response)
+            .unwrap();
+        (connection, peer)
+    }
+
+    #[test]
+    fn outbound_stream_does_not_treat_local_stop_as_peer_close_after_stream_ack() {
+        let root = std::env::temp_dir().join(format!("native-mishare-stop-{}", uuid::Uuid::new_v4()));
+        let file = root.join("fixture.bin");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&file, vec![0x33u8; 64_000]).unwrap();
+        let engine = FileTransferEngine::new(&root, &root);
+        let meta = FileTransferEngine::prepare_outbound_meta(&file, "fixture-stop-job").unwrap();
+        engine.begin_outbound_progress(&meta);
+
+        let stop = interconnect_core::driver_api::StopToken::default();
+        let stop_for_peer = stop.clone();
+        let (mut connection, peer) = spawn_accepted_native_peer(move |stream, packet_id, content_len| {
             let mut data = Vec::new();
-            stream.receive_to_writer(metadata.packet_id, metadata.content_len, &mut data, |_, _| true).unwrap();
+            stream
+                .receive_to_writer(packet_id, content_len, &mut data, |_, _| true)
+                .unwrap();
             let _complete = stream.receive_packet(Duration::from_secs(2)).unwrap();
             // 模拟本地运行时停止/账号切换触发 StopToken，对端并未关闭也未返回 tag=8。
             stop_for_peer.request_stop();
             std::thread::sleep(Duration::from_millis(300));
         });
 
-        let mut connection = client.connect_socket("127.0.0.1".parse().unwrap(), &response).unwrap();
         let mut stream = EncryptedChannelStream::new(&mut connection.session, connection.transport_key)
             .with_transport_liveness(stop, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
         let result = engine.send_file_on_stream_with_complete_timeout(
@@ -643,54 +635,24 @@ mod tests {
         let root = std::env::temp_dir().join(format!("native-mishare-cancel-{}", uuid::Uuid::new_v4()));
         let file = root.join("fixture.bin");
         std::fs::create_dir_all(&root).unwrap();
-        let fixture = vec![0x66u8; 1024 * 1024];
-        std::fs::write(&file, &fixture).unwrap();
+        std::fs::write(&file, vec![0x66u8; 1024 * 1024]).unwrap();
         let engine = FileTransferEngine::new(&root, &root);
         let meta = FileTransferEngine::prepare_outbound_meta(&file, "fixture-cancel-job").unwrap();
         engine.begin_outbound_progress(&meta);
 
-        let client = ChannelRpcClient::new();
-        let mut server = ChannelRpcServer::from_connection_private_data(
-            &client.connection_private_data("fixture.transfer", 2, 2),
-        )
-        .unwrap();
-        let response = server.open_response().unwrap();
-        let server_job = server.take_socket_job().unwrap();
-
-        let peer = std::thread::spawn(move || {
-            let mut connection = server_job.accept().unwrap();
-            let mut stream = EncryptedChannelStream::new(&mut connection.session, connection.transport_key);
-            let _req = stream.receive_packet(Duration::from_secs(2)).unwrap();
-            let reply = MiShareFileSendProtocol {
-                tag: MISHARE_TAG_FILE_SEND_RESPONSE,
-                version: 1,
-                body: MiShareFileSendRequestResponse {
-                    request_id: 1,
-                    task_id: String::new(),
-                    reject_reason: 0,
-                }
-                .encode_to_vec(),
-            };
-            stream.send_packet(&wrap_packet_bytes(&reply.encode_to_vec()).unwrap()).unwrap();
-            let meta_pkt = stream.receive_packet(Duration::from_secs(2)).unwrap();
-            let metadata = crate::services::file_transfer::channel_wire::parse_mishare_packet_file_metadata(&meta_pkt, |_| None).unwrap();
-            stream
-                .send_packet(&crate::continuity::channel_rpc::wrap_file_stream_state(metadata.packet_id, 2, 0xffff))
-                .unwrap();
+        let (mut connection, peer) = spawn_accepted_native_peer(|stream, _, _| {
             // 收到首块数据后立即模拟手机点击取消。
             let _first_block = stream.receive_packet(Duration::from_secs(2)).unwrap();
             let cancel = encode_mishare_cancel_frame("fixture-cancel-job");
             stream.send_packet(&wrap_packet_bytes(&cancel).unwrap()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(3);
-            let mut saw_cancel_resp = false;
             while Instant::now() < deadline {
                 match stream.receive_packet(Duration::from_millis(200)) {
                     Ok(pkt) => {
                         if let Ok(inner) = unwrap_packet_bytes(&pkt) {
                             if let Ok(proto) = MiShareFileSendProtocol::decode(inner) {
                                 if proto.tag == MISHARE_TAG_FILE_SEND_CANCEL_RESPONSE {
-                                    saw_cancel_resp = true;
-                                    break;
+                                    return true;
                                 }
                             }
                         }
@@ -698,10 +660,9 @@ mod tests {
                     Err(_) => break,
                 }
             }
-            saw_cancel_resp
+            false
         });
 
-        let mut connection = client.connect_socket("127.0.0.1".parse().unwrap(), &response).unwrap();
         let mut stream = EncryptedChannelStream::new(&mut connection.session, connection.transport_key);
         let start = Instant::now();
         let err = engine
@@ -727,34 +688,7 @@ mod tests {
         // 排队后把文件替换为相同字节长度但内容不同的数据，模拟 TOCTOU 替换。
         std::fs::write(&file, vec![0x22u8; 32_768]).unwrap();
 
-        let client = ChannelRpcClient::new();
-        let mut server = ChannelRpcServer::from_connection_private_data(
-            &client.connection_private_data("fixture.transfer", 2, 2),
-        )
-        .unwrap();
-        let response = server.open_response().unwrap();
-        let server_job = server.take_socket_job().unwrap();
-
-        let peer = std::thread::spawn(move || {
-            let mut connection = server_job.accept().unwrap();
-            let mut stream = EncryptedChannelStream::new(&mut connection.session, connection.transport_key);
-            let _req = stream.receive_packet(Duration::from_secs(2)).unwrap();
-            let reply = MiShareFileSendProtocol {
-                tag: MISHARE_TAG_FILE_SEND_RESPONSE,
-                version: 1,
-                body: MiShareFileSendRequestResponse {
-                    request_id: 1,
-                    task_id: String::new(),
-                    reject_reason: 0,
-                }
-                .encode_to_vec(),
-            };
-            stream.send_packet(&wrap_packet_bytes(&reply.encode_to_vec()).unwrap()).unwrap();
-            let meta_pkt = stream.receive_packet(Duration::from_secs(2)).unwrap();
-            let metadata = crate::services::file_transfer::channel_wire::parse_mishare_packet_file_metadata(&meta_pkt, |_| None).unwrap();
-            stream
-                .send_packet(&crate::continuity::channel_rpc::wrap_file_stream_state(metadata.packet_id, 2, 0xffff))
-                .unwrap();
+        let (mut connection, peer) = spawn_accepted_native_peer(|stream, _, _| {
             let _data = stream.receive_packet(Duration::from_secs(2)).unwrap();
             // 发送端在提交前发现 SHA-256 不一致，必须发出 state=4 而非 state=3。
             let state_frame = stream.receive_packet(Duration::from_secs(2)).unwrap();
@@ -764,7 +698,6 @@ mod tests {
             );
         });
 
-        let mut connection = client.connect_socket("127.0.0.1".parse().unwrap(), &response).unwrap();
         let mut stream = EncryptedChannelStream::new(&mut connection.session, connection.transport_key);
         let err = engine
             .send_file_on_stream(&meta, &file, "fixture-sender", &mut stream, |_, complete| {

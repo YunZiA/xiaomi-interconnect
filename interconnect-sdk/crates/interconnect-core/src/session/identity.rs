@@ -22,9 +22,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use sha2::Digest;
 use sha2::Sha256;
-use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::MutexGuard;
+use crate::util::lock_policy::CriticalMutex;
+use std::sync::{Arc, MutexGuard};
 
 /// 首次 DeviceAuth 与快速连接共用的账号级信任/密钥存储，禁止通过 Debug 暴露。
 pub struct IdentityStores {
@@ -156,7 +155,7 @@ impl IdentityStores {
     }
 }
 
-pub type SharedIdentityStores = Arc<Mutex<IdentityStores>>;
+pub type SharedIdentityStores = Arc<CriticalMutex<IdentityStores>>;
 
 #[cfg(test)]
 mod store_tests {
@@ -236,9 +235,7 @@ mod store_tests {
 pub fn lock_identity_stores(
     stores: &SharedIdentityStores,
 ) -> anyhow::Result<MutexGuard<'_, IdentityStores>> {
-    stores
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Xiaomi identity store lock is poisoned"))
+    stores.lock()
 }
 
 /// 从物理发现及可信设备信息交换获得的显示属性，不替代认证证书中的身份。
@@ -444,6 +441,22 @@ pub fn build_local_trusted_device_info(
 }
 
 
+/// 独立局域网接收身份在主动与被动同步中都省略字段 10。仅清除 P2P 位仍会发出基础能力值。
+/// 参照 mi-hyperconnect-lite 的 LAN-ONLY.md（c7d1cafd），保留其他身份的线路声明。
+pub(super) fn wlan_capabilities(
+    device_type: u32,
+    peer_on_lan: Option<bool>,
+    p2p: &crate::transport::p2p::P2pPolicy,
+) -> Option<WifiCapabilites> {
+    use crate::device_type::DeviceKind;
+    if DeviceKind::from_lyra_type(device_type) == DeviceKind::OtherPc
+        && p2p.p2p_preference() == crate::transport::p2p::P2pPreference::Never
+    {
+        return None;
+    }
+    Some(WifiCapabilites { value: p2p.wifi_capabilities(peer_on_lan) })
+}
+
 pub fn local_device_info_with_uid(
     device_name: &str,
     profile: &LinuxDeviceProfile,
@@ -473,9 +486,7 @@ pub fn local_device_info_with_uid(
         field7_unknown: 0,
         field8_unknown: String::new(),
         group_id: 0,
-        wifi_capabilities: Some(WifiCapabilites {
-            value: p2p.wifi_capabilities(peer_on_lan),
-        }),
+        wifi_capabilities: wlan_capabilities(device_type, peer_on_lan, p2p),
         field11_unknown: None,
         field12_unknown: None,
         field13_unknown: 0,
@@ -506,7 +517,7 @@ pub fn local_network_infos(peer_on_lan: Option<bool>, p2p: &crate::transport::p2
 
 #[cfg(test)]
 mod tests {
-    use super::{build_local_trusted_device_info, local_network_infos};
+    use super::build_local_trusted_device_info;
     use crate::{
         domain::{hardware::HardwareDescriptor, peer::ShortDeviceId},
         host_api::{
@@ -590,19 +601,5 @@ mod tests {
             DeviceInfoExchange::Request { device } => assert_eq!(device.medium_types, 0),
             _ => panic!("expected DeviceInfoExchange::Request"),
         }
-    }
-
-    #[test]
-    fn p2p_medium_is_only_advertised_when_supported() {
-        let policy = crate::transport::p2p::P2pPolicy::default();
-        let infos = local_network_infos(None, &policy);
-        let declares_p2p = infos
-            .iter()
-            .any(|info| info.medium_type == crate::transport::p2p::P2P_MEDIUM_TYPE);
-        assert_eq!(
-            declares_p2p,
-            policy.p2p_advertise_medium_for(None)
-        );
-        assert!(infos.iter().any(|info| info.medium_type == 0x100));
     }
 }

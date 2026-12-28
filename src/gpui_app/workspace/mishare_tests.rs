@@ -876,21 +876,6 @@ fn mishare_empty_targets_preserve_history_and_link_to_settings(cx: &mut TestAppC
 }
 
 #[gpui::test]
-fn mishare_offline_device_renders_compactly(cx: &mut TestAppContext) {
-    let backend = TestBackend::new();
-    let (root, cx) = cx.add_window_view(|_, cx| workspace(&backend, 1, cx));
-    root.update(cx, |root, cx| {
-        root.update_snapshot(Domain::Device, cx, |snapshot| {
-            snapshot.devices[0].connection_state = "offline".into();
-        });
-    });
-    cx.run_until_parked();
-    let card = cx.debug_bounds("device-card-0").unwrap();
-    assert_eq!(card.size.height, px(82.0));
-    assert!(cx.debug_bounds("mishare-send-0").is_some());
-}
-
-#[gpui::test]
 fn mishare_external_send_stages_files_expands_devices_and_sends_without_prompt(
     cx: &mut TestAppContext,
 ) {
@@ -1060,4 +1045,107 @@ fn mishare_external_send_rejects_directory_only_and_logged_out_state(cx: &mut Te
     });
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[gpui::test]
+fn mishare_offline_device_blocks_click_and_drop_without_triggering_send(cx: &mut TestAppContext) {
+    let temp_file = std::env::temp_dir().join(format!(
+        "xi-mishare-offline-{}.txt",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(&temp_file, "demo").expect("创建离线测试文件");
+
+    let backend = TestBackend::new();
+    let (root, cx) = cx.add_window_view(|_, cx| workspace(&backend, 2, cx));
+    root.update(cx, |root, cx| {
+        root.update_snapshot(Domain::Device, cx, |snapshot| {
+            snapshot.devices[0].connection_state = "offline".into();
+        });
+    });
+    cx.run_until_parked();
+
+    // 离线设备卡片点击不触发文件选择器，也不改变当前选中设备。
+    let offline_send = cx.debug_bounds("mishare-send-0").unwrap().center();
+    cx.simulate_click(offline_send, Default::default());
+    cx.run_until_parked();
+    assert!(!cx.did_prompt_for_paths());
+    root.read_with(cx, |root, cx| {
+        assert_eq!(
+            root.mishare.read(cx).selected_device_for_test(),
+            Some("example-0")
+        );
+    });
+
+    // 先切换到在线设备，验证点击或拖放到离线设备不会抢占目标或消耗暂存文件。
+    let online_send = cx.debug_bounds("mishare-send-1").unwrap().center();
+    cx.simulate_click(online_send, Default::default());
+    cx.run_until_parked();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+
+    root.update(cx, |root, cx| {
+        root.open_mishare_send(vec![temp_file.clone()], cx);
+    });
+    cx.run_until_parked();
+    let offline_card = cx.debug_bounds("device-card-0").unwrap().center();
+    cx.simulate_click(offline_card, Default::default());
+    cx.run_until_parked();
+    root.read_with(cx, |root, cx| {
+        assert_eq!(root.mishare.read(cx).pending_send_count_for_test(), 1);
+        assert_eq!(
+            root.mishare.read(cx).selected_device_for_test(),
+            Some("example-1")
+        );
+    });
+
+    cx.simulate_event(FileDropEvent::Entered {
+        position: offline_card,
+        paths: Default::default(),
+    });
+    cx.simulate_event(FileDropEvent::Submit {
+        position: offline_card,
+    });
+    cx.run_until_parked();
+    root.read_with(cx, |root, cx| {
+        assert_eq!(root.mishare.read(cx).pending_send_count_for_test(), 1);
+        assert_eq!(
+            root.mishare.read(cx).selected_device_for_test(),
+            Some("example-1")
+        );
+    });
+
+    let _ = std::fs::remove_file(&temp_file);
+}
+
+#[gpui::test]
+fn mishare_direct_warning_wraps_without_truncating_on_narrow_viewport(cx: &mut TestAppContext) {
+    let backend = TestBackend::new();
+    backend.client.system().shutdown();
+    let (_, cx) = cx.add_window_view(|_, cx| {
+        let snapshot = AppSnapshot {
+            logged_in: true,
+            cross_device_flow_enabled: true,
+            ..Default::default()
+        };
+        let services = ViewServices::with_snapshot(backend.client.clone(), snapshot, cx);
+        crate::gpui_app::views::mishare::MiShareView::new(services, cx)
+    });
+    cx.simulate_resize(size(px(720.0), px(420.0)));
+    cx.run_until_parked();
+
+    let direct = cx.debug_bounds("mishare-direct").unwrap().center();
+    cx.simulate_click(direct, Default::default());
+    cx.run_until_parked();
+    let wide_warning = cx.debug_bounds("mishare-direct-warning").unwrap();
+
+    // 收窄至 280px 视图后，直连断网风险提示不再单行截断，而是自然折行并撑高横幅。
+    cx.simulate_resize(size(px(280.0), px(420.0)));
+    cx.run_until_parked();
+
+    let narrow_banner = cx.debug_bounds("mishare-pending-send-banner").unwrap();
+    let narrow_warning = cx.debug_bounds("mishare-direct-warning").unwrap();
+    assert!(narrow_banner.size.height >= px(52.0));
+    assert!(narrow_warning.bottom() <= narrow_banner.bottom());
+    assert!(narrow_warning.size.height > wide_warning.size.height);
 }

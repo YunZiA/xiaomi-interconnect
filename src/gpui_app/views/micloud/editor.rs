@@ -90,6 +90,8 @@ pub(super) fn tool(
     div()
         .id(id)
         .debug_selector(move || id.into())
+        .role(gpui::Role::Button)
+        .aria_label(hint)
         .size(px(28.0))
         .flex_shrink_0()
         .flex()

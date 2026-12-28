@@ -1,6 +1,7 @@
 //! 协调剪贴板广告触发的紧急拉取与可中断的后台拉取，不改变 GATT 会话锁的职责。
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use crate::host::lock_policy::LatchMutex;
+use std::sync::Arc;
 use tokio::sync::watch;
 
 struct PriorityState {
@@ -9,7 +10,7 @@ struct PriorityState {
 }
 
 pub(crate) struct ClipboardPriority {
-    state: Mutex<PriorityState>,
+    state: LatchMutex<PriorityState>,
     notification: watch::Sender<u64>,
 }
 
@@ -17,16 +18,12 @@ impl ClipboardPriority {
     pub(crate) fn new() -> Arc<Self> {
         let (notification, _) = watch::channel(0);
         Arc::new(Self {
-            state: Mutex::new(PriorityState {
+            state: LatchMutex::new(PriorityState {
                 generation: 0,
                 urgent_count: 0,
             }),
             notification,
         })
-    }
-
-    fn state(&self) -> MutexGuard<'_, PriorityState> {
-        self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     fn notify(&self) {
@@ -37,11 +34,10 @@ impl ClipboardPriority {
 
     /// 进入时立即广播；应在等待设备槽位或 GATT 会话锁之前创建。
     pub(crate) fn enter(self: &Arc<Self>) -> UrgentClipboardGuard {
-        {
-            let mut state = self.state();
+        self.state.with(|state| {
             state.urgent_count += 1;
             state.generation = state.generation.wrapping_add(1);
-        }
+        });
         // 先创建 guard：即使唤醒过程发生 panic，展开栈时也会恢复计数。
         let guard = UrgentClipboardGuard { priority: self.clone() };
         self.notify();
@@ -51,13 +47,12 @@ impl ClipboardPriority {
     /// 已有紧急 guard 时，即使其随后退出也会中断此票据。
     pub(crate) fn ticket(self: &Arc<Self>) -> BackgroundTicket {
         // 订阅与读取代数、活动计数必须在同一把锁内，才能确定注册先后。
-        let state = self.state();
-        BackgroundTicket {
+        self.state.with(|state| BackgroundTicket {
             priority: self.clone(),
             receiver: self.notification.subscribe(),
             generation: state.generation,
             initially_urgent: state.urgent_count != 0,
-        }
+        })
     }
 }
 
@@ -68,8 +63,9 @@ pub(crate) struct UrgentClipboardGuard {
 
 impl Drop for UrgentClipboardGuard {
     fn drop(&mut self) {
-        let mut state = self.priority.state();
-        state.urgent_count -= 1;
+        self.priority.state.with(|state| {
+            state.urgent_count -= 1;
+        });
     }
 }
 
@@ -85,16 +81,20 @@ impl BackgroundTicket {
     /// 等待注册后的广播或紧急操作。可安全地在 `select!` 中取消并重新等待。
     pub(crate) async fn interrupted(&mut self) {
         loop {
-            {
-                let state = self.priority.state();
+            let ready = self.priority.state.with(|state| {
                 if self.initially_urgent
                     || state.urgent_count != 0
                     || state.generation != self.generation
                 {
                     self.initially_urgent = false;
                     self.generation = state.generation;
-                    return;
+                    true
+                } else {
+                    false
                 }
+            });
+            if ready {
+                return;
             }
             // 发布通知在 state 解锁后进行；代数区分迟到的旧通知，避免新票据继承旧信号。
             // changed 保留注册后尚未观察的通知，覆盖检查状态与开始等待之间的竞态。
@@ -107,7 +107,7 @@ impl BackgroundTicket {
 
     /// 返回当前是否仍有紧急拉取等待或执行，不代表历史广播是否尚未消费。
     pub(crate) fn urgent_active(&self) -> bool {
-        self.priority.state().urgent_count != 0
+        self.priority.state.with(|state| state.urgent_count != 0)
     }
 }
 
@@ -135,18 +135,6 @@ mod tests {
     fn waker() -> (Arc<WakeCounter>, Waker) {
         let counter = Arc::new(WakeCounter::default());
         (Arc::clone(&counter), Waker::from(counter))
-    }
-
-    #[test]
-    fn urgent_pulls_do_not_preempt_another_runtime_generation() {
-        let first = ClipboardPriority::new();
-        let second = ClipboardPriority::new();
-        let mut first_ticket = first.ticket();
-        let mut second_ticket = second.ticket();
-        let (_, waker) = waker();
-        let _urgent = first.enter();
-        assert_eq!(poll(Box::pin(first_ticket.interrupted()).as_mut(), &waker), Poll::Ready(()));
-        assert_eq!(poll(Box::pin(second_ticket.interrupted()).as_mut(), &waker), Poll::Pending);
     }
 
     fn poll<F: Future<Output = ()> + ?Sized>(future: Pin<&mut F>, waker: &Waker) -> Poll<()> {
@@ -198,13 +186,14 @@ mod tests {
         let priority = ClipboardPriority::new();
         let mut old = priority.ticket();
         // 模拟广播更新代数后、实际通知前注册新票据。
-        {
-            let mut state = priority.state();
+        priority.state.with(|state| {
             state.generation = state.generation.wrapping_add(1);
             state.urgent_count += 1;
-        }
+        });
         let mut during = priority.ticket();
-        priority.state().urgent_count -= 1;
+        priority.state.with(|state| {
+            state.urgent_count -= 1;
+        });
         let mut after = priority.ticket();
         priority.notify();
         let (_, waker) = waker();

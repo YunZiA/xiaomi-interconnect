@@ -168,7 +168,7 @@ fn strip_signed_query_for_post(
 
 impl MiCloudAccountClient {
     pub(super) fn build_http_client(timeout_secs: u64) -> anyhow::Result<reqwest::Client> {
-        crate::tls::client_builder()
+        crate::host::tls::client_builder()
             .timeout(Duration::from_secs(timeout_secs))
             .build()
             .context("构建小米云 HTTP 客户端失败")
@@ -189,7 +189,7 @@ impl MiCloudAccountClient {
         params: &BTreeMap<String, String>,
     ) -> anyhow::Result<Value> {
         // 跨机房重定向需由本客户端重新签名，不能由 HTTP 客户端自动跟随。
-        let client = crate::tls::client_builder()
+        let client = crate::host::tls::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .build()?;
@@ -406,7 +406,7 @@ impl MiCloudAccountClient {
         query: &BTreeMap<String, String>,
         post_form: Option<&BTreeMap<String, String>>,
     ) -> anyhow::Result<Value> {
-        let client = crate::tls::client_builder()
+        let client = crate::host::tls::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .build()?;

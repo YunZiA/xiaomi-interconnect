@@ -6,7 +6,6 @@ use crate::application_api::{
 };
 use crate::gpui_app::store::Confirmable;
 use crate::gpui_app::views::page::WorkspacePage;
-use crate::gpui_app::workspace::ControlTab;
 use crate::gpui_app::{
     components::{
         tokens::{FONT_BODY_LG, FONT_CAPTION},
@@ -27,7 +26,7 @@ fn macbook_status(state: MacBookCredentials) -> &'static str {
     }
 }
 
-pub(super) fn diagnostic_rows(state: DeviceProfileState) -> [(&'static str, String); 3] {
+pub(super) fn diagnostic_rows(state: DeviceProfileState) -> [(&'static str, String); 4] {
     let mode_label = match state.mode {
         DeviceMode::XiaomiPc => crate::i18n::tr("小米电脑", "Xiaomi PC"),
         DeviceMode::MacBook => "MacBook",
@@ -64,8 +63,12 @@ pub(super) fn diagnostic_rows(state: DeviceProfileState) -> [(&'static str, Stri
     [
         (crate::i18n::tr("当前身份", "Identity"), mode_display),
         (
-            crate::i18n::tr("独立证书", "Standalone Cert"),
+            crate::i18n::tr("MacBook 证书", "MacBook Certificate"),
             macbook_status(state.macbook_credentials).into(),
+        ),
+        (
+            crate::i18n::tr("局域网接收", "LAN Receiver"),
+            super::lan_receiver::status(state.lan_receiver).into(),
         ),
         (crate::i18n::tr("网络策略", "Network Policy"), network.into()),
     ]
@@ -302,12 +305,19 @@ impl ControlCenterModal {
     }
 
     pub(super) fn network_preferences(&self, palette: ThemePalette, cx: &Context<Self>) -> Div {
-        let state = self.snapshot(cx).device_profile;
+        let snapshot = self.snapshot(cx);
+        let state = snapshot.device_profile;
+        let p2p = &snapshot.p2p;
+        let show_self_test_status = !matches!(
+            p2p.self_test.phase,
+            crate::application_api::WifiSelfTestPhase::Idle
+        ) || self.is_wifi_self_test_running(&p2p.self_test);
+        let self_test_status =
+            show_self_test_status.then(|| self.wifi_self_test_grade_display(p2p, palette));
         let current_mode = state.wifi_direct_mode;
         let advanced = state.network_advanced;
         let show_macbook_lan_hint =
-            matches!(state.mode, DeviceMode::XiaomiPc | DeviceMode::XiaomiPad)
-                && current_mode != WifiDirectMode::AllowSwitch;
+            state.mode == DeviceMode::XiaomiPad && current_mode != WifiDirectMode::AllowSwitch;
 
         let mode_options = [
             (
@@ -474,6 +484,9 @@ impl ControlCenterModal {
                     );
                 }),
             ))
+            .when(state.mode == DeviceMode::XiaomiPc, |card| {
+                card.child(self.lan_receiver_row(state, palette, cx))
+            })
             .when(show_macbook_lan_hint, |card| {
                 card.child(
                     div()
@@ -484,8 +497,8 @@ impl ControlCenterModal {
                         .text_size(px(FONT_CAPTION))
                         .text_color(palette.text_secondary)
                         .child(crate::i18n::tr(
-                            "提示：小米电脑 / 平板身份下手机发起互传仍会请求 P2P 直连；如需纯局域网无切网互传，建议在上方申请独立证书后切换为「MacBook」身份。",
-                            "Tip: Phone transfers to Xiaomi PC/Pad identities may still request P2P. For pure LAN transfers without switching Wi-Fi, enrol and switch to MacBook identity above.",
+                            "手机向平板身份发送文件时可能请求直连。可切换到小米电脑并开启「纯局域网接收」，或使用 MacBook 身份。",
+                            "Transfers to Xiaomi Pad may request Wi-Fi Direct. For LAN transfers, switch to Xiaomi PC and enable LAN-only receiving, or use the MacBook identity.",
                         )),
                 )
             })
@@ -493,6 +506,8 @@ impl ControlCenterModal {
                 div()
                     .id("ctrl-open-wifi-diagnostics")
                     .debug_selector(|| "settings-open-wifi-diagnostics".into())
+                    .role(gpui::Role::Button)
+                    .aria_label(super::wifi_self_test::wifi_self_test_title())
                     .group("ctrl-wifi-diag-entry")
                     .w_full()
                     .h(px(44.0))
@@ -501,29 +516,45 @@ impl ControlCenterModal {
                     .justify_between()
                     .gap_2()
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.select_tab(ControlTab::Diagnostics, cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_wifi_self_test_modal(cx);
+                        window.focus(&this.wifi_self_test.focus_handle, cx);
                     }))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(FONT_BODY_LG))
+                            .text_color(palette.text_primary)
+                            .child(super::wifi_self_test::wifi_self_test_title()),
+                    )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(FONT_BODY_LG))
-                            .text_color(palette.text_primary)
-                            .child(crate::i18n::tr(
-                                "无线网卡兼容性诊断",
-                                "Wi-Fi Compatibility Diagnostics",
-                            )),
-                    )
-                    .child(
-                        svg()
-                            .path("icons/chevron_right.svg")
-                            .size(px(16.0))
-                            .flex_shrink_0()
-                            .text_color(palette.text_muted)
-                            .group_hover("ctrl-wifi-diag-entry", move |s| {
-                                s.text_color(palette.text_primary)
-                            }),
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_1p5()
+                            .when_some(self_test_status, |row, (label, color, _)| {
+                                row.child(
+                                    div()
+                                        .max_w_full()
+                                        .truncate()
+                                        .text_size(px(FONT_CAPTION))
+                                        .text_color(color)
+                                        .child(label),
+                                )
+                            })
+                            .child(
+                                svg()
+                                    .path("icons/chevron_right.svg")
+                                    .size(px(16.0))
+                                    .flex_shrink_0()
+                                    .text_color(palette.text_muted)
+                                    .group_hover("ctrl-wifi-diag-entry", move |s| {
+                                        s.text_color(palette.text_primary)
+                                    }),
+                            ),
                     ),
             );
 

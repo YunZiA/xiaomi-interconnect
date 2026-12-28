@@ -1,77 +1,78 @@
-//! 宽窗保持单行工具栏，窄窗按文字和段落分组换行，右端预留文件操作与窗口控件。
+//! 云笔记单行收敛工具栏：标题样式下拉、高频字形组、插入/列表/更多格式下拉，以及固定在右端的保存状态与文档操作。
 
-use gpui::{div, prelude::*, px, Context, Div, Focusable, MouseButton};
+use gpui::{deferred, div, prelude::*, px, Context, Div, Focusable, FontWeight, MouseButton, Role};
 
-use super::{editor, CloudNoteView, CloudNotesView, PageLayout, ThemePalette};
+use super::super::icon_svg;
+use super::{editor, CloudNoteView, CloudNotesView, NoteFormatMenu, PageLayout, ThemePalette};
 use crate::gpui_app::components::{
-    ui_button, ButtonSize, ButtonVariant, WIN_CONTROLS_SAFE_RIGHT_PX,
+    ui_button, ui_popover_surface, ButtonSize, ButtonVariant, ToolHint, FONT_BODY_LG, FONT_BODY_SM,
+    FONT_CAPTION, RADIUS_CARD_SM, RADIUS_CONTROL, RADIUS_SM, WIN_CONTROLS_SAFE_RIGHT_PX,
 };
 use crate::gpui_app::store::Confirmable;
 use crate::i18n::tr;
 use crate::note_document::Format;
 
-const FORMATS: [(Format, &str, &str, &str, &str); 18] = [
+type FormatEntry = (
+    Format,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+);
+
+/// 全部 18 项格式图标清单，保留给图标嵌入回归测试校验。
+#[cfg(test)]
+const FORMATS: [FormatEntry; 18] = [
     (Format::Image, "note-image", "notes/image.svg", "插入图片", "Insert image"),
-    (
-        Format::Highlight,
-        "note-highlight",
-        "notes/highlight.svg",
-        "荧光笔",
-        "Highlight",
-    ),
+    (Format::Highlight, "note-highlight", "notes/highlight.svg", "荧光笔", "Highlight"),
     (Format::Heading(1), "note-h1", "notes/h1.svg", "一级标题", "Heading 1"),
     (Format::Heading(2), "note-h2", "notes/h2.svg", "二级标题", "Heading 2"),
     (Format::Heading(3), "note-h3", "notes/h3.svg", "三级标题", "Heading 3"),
     (Format::Bold, "note-bold", "notes/bold.svg", "粗体", "Bold"),
     (Format::Italic, "note-italic", "notes/italic.svg", "斜体", "Italic"),
-    (
-        Format::Underline,
-        "note-underline",
-        "notes/underline.svg",
-        "下划线",
-        "Underline",
-    ),
+    (Format::Underline, "note-underline", "notes/underline.svg", "下划线", "Underline"),
     (Format::Task, "note-task", "notes/task.svg", "任务清单", "Checklist"),
     (Format::Strike, "note-strike", "notes/strike.svg", "删除线", "Strikethrough"),
-    (
-        Format::Bullet,
-        "note-bullet",
-        "notes/bullet.svg",
-        "无序列表",
-        "Bulleted list",
-    ),
-    (
-        Format::Number,
-        "note-number",
-        "notes/number.svg",
-        "有序列表",
-        "Numbered list",
-    ),
+    (Format::Bullet, "note-bullet", "notes/bullet.svg", "无序列表", "Bulleted list"),
+    (Format::Number, "note-number", "notes/number.svg", "有序列表", "Numbered list"),
     (Format::Rule, "note-rule", "notes/rule.svg", "分隔线", "Divider"),
     (Format::Quote, "note-quote", "notes/quote.svg", "引用", "Quote"),
-    (
-        Format::Center,
-        "note-center",
-        "notes/center.svg",
-        "居中对齐",
-        "Align center",
-    ),
+    (Format::Center, "note-center", "notes/center.svg", "居中对齐", "Align center"),
     (Format::Right, "note-right", "notes/right.svg", "右对齐", "Align right"),
-    (
-        Format::Indent,
-        "note-indent",
-        "notes/indent.svg",
-        "增加缩进",
-        "Increase indent",
-    ),
-    (
-        Format::Outdent,
-        "note-outdent",
-        "notes/outdent.svg",
-        "减少缩进",
-        "Decrease indent",
-    ),
+    (Format::Indent, "note-indent", "notes/indent.svg", "增加缩进", "Increase indent"),
+    (Format::Outdent, "note-outdent", "notes/outdent.svg", "减少缩进", "Decrease indent"),
 ];
+
+const INLINE_FORMATS: [FormatEntry; 3] = [
+    (Format::Bold, "note-bold", "notes/bold.svg", "粗体", "Bold"),
+    (Format::Italic, "note-italic", "notes/italic.svg", "斜体", "Italic"),
+    (Format::Underline, "note-underline", "notes/underline.svg", "下划线", "Underline"),
+];
+
+const HEADING_ITEMS: [FormatEntry; 3] = [
+    (Format::Heading(1), "note-h1", "notes/h1.svg", "一级标题", "Heading 1"),
+    (Format::Heading(2), "note-h2", "notes/h2.svg", "二级标题", "Heading 2"),
+    (Format::Heading(3), "note-h3", "notes/h3.svg", "三级标题", "Heading 3"),
+];
+
+const LIST_ITEMS: [FormatEntry; 2] = [
+    (Format::Bullet, "note-bullet", "notes/bullet.svg", "无序列表", "Bulleted list"),
+    (Format::Number, "note-number", "notes/number.svg", "有序列表", "Numbered list"),
+];
+
+const MORE_FORMATS: [FormatEntry; 8] = [
+    (Format::Highlight, "note-highlight", "notes/highlight.svg", "荧光笔", "Highlight"),
+    (Format::Strike, "note-strike", "notes/strike.svg", "删除线", "Strikethrough"),
+    (Format::Quote, "note-quote", "notes/quote.svg", "引用", "Quote"),
+    (Format::Rule, "note-rule", "notes/rule.svg", "分隔线", "Divider"),
+    (Format::Center, "note-center", "notes/center.svg", "居中对齐", "Align center"),
+    (Format::Right, "note-right", "notes/right.svg", "右对齐", "Align right"),
+    (Format::Indent, "note-indent", "notes/indent.svg", "增加缩进", "Increase indent"),
+    (Format::Outdent, "note-outdent", "notes/outdent.svg", "减少缩进", "Decrease indent"),
+];
+
+/// 单行收敛工具栏在顶栏内联排布所需的最小宽度（逻辑像素）。
+const SINGLE_ROW_MIN_WIDTH_PX: f32 = 264.0;
 
 #[cfg(test)]
 #[test]
@@ -95,8 +96,10 @@ fn note_icons_are_embedded_and_render_at_toolbar_size() {
             image
                 .as_bytes(0)
                 .unwrap()
-                .chunks_exact(4)
-                .any(|pixel| pixel[3] > 0),
+                .iter()
+                .skip(3)
+                .step_by(4)
+                .any(|&alpha| alpha > 0),
             "{path}"
         );
     }
@@ -129,90 +132,495 @@ impl CloudNotesView {
         let inset = f32::from(layout.inset);
         let right = layout.content_width - editor::list_width(layout);
         let safe = (WIN_CONTROLS_SAFE_RIGHT_PX - inset).max(0.0);
-        // 预留栏间距、组间距和三个文件按钮。新建笔记保存后不改变格式按钮位置。
+        // 预留栏间距、组间距、保存状态文本和三个文件按钮；窄窗自动退避至正文上方单行显示。
         let controls = if self.confirm.is_confirming("note_reload_discard") {
-            160.0
+            212.0
         } else {
-            92.0
+            152.0
         };
         let available = right - inset * 1.2 - safe - 12.0 - controls;
-        let width = right - inset * 1.2;
         let enabled = draft || self.note_editor_base.is_some();
-        let min_width = 24.0 * FORMATS.len() as f32 + 10.0;
-        let row = |items, width| self.format_bar(items, width, enabled, palette, cx);
+        let format_row = self
+            .single_row_format_bar(enabled, palette, cx)
+            .debug_selector(|| "note-formats".into());
         let left = px(inset * 1.2 - 8.0);
-        if available >= min_width {
-            let all = row(&FORMATS, available).debug_selector(|| "note-formats".into());
-            (tools.child(all.ml(left)).child(actions), None)
-        } else if width < min_width && available >= 8.0 * 24.0 + 10.0 {
-            let top = row(&FORMATS[..8], available).debug_selector(|| "note-formats".into());
-            let bottom = row(&FORMATS[8..], width);
-            (
-                tools.child(top.ml(left)).child(actions),
-                Some(bottom.mb_2()),
-            )
+        if available >= SINGLE_ROW_MIN_WIDTH_PX {
+            (tools.child(format_row.ml(left)).child(actions), None)
         } else {
-            let all = row(&FORMATS, width).debug_selector(|| "note-formats".into());
-            (tools.child(actions), Some(all.mb_2()))
+            (tools.child(actions), Some(format_row.mb_2()))
         }
     }
 
-    fn format_bar(
+    /// 单行主格式工具栏：标题样式下拉 | 加粗/斜体/下划线 | 图片/任务清单/列表下拉/更多格式下拉。
+    fn single_row_format_bar(
         &self,
-        items: &[(Format, &'static str, &'static str, &'static str, &'static str)],
-        width: f32,
         enabled: bool,
         palette: ThemePalette,
         cx: &Context<Self>,
     ) -> Div {
-        let columns = if width < 24.0 * items.len() as f32 + 10.0 {
-            10
-        } else {
-            items.len()
-        };
-        let button_width = ((width - 10.0) / columns as f32).floor().min(37.0);
-        let input = self.note_body_input.read(cx);
-        let mut bar = div()
+        let sep = || div().mx(px(3.0)).w(px(1.0)).h(px(16.0)).bg(palette.border);
+        let mut row = div()
             .flex()
-            .flex_col()
+            .items_center()
             .flex_shrink_0()
-            .gap_1()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        for group in items.chunks(columns) {
-            let mut row = div().flex().items_center();
-            for &(format, id, path, label_zh, label_en) in group {
-                let enabled = enabled && input.can_format(format);
-                let active = input.format_active(format);
-                let tint = if active {
-                    palette.accent
-                } else {
-                    palette.text_primary
-                };
-                if format == Format::Highlight {
-                    row = row.child(div().mx(px(4.0)).w(px(1.0)).h(px(16.0)).bg(palette.border));
-                }
-                row = row.child(
-                    editor::tool(id, path, tr(label_zh, label_en), tint, palette)
-                        .when(active, |b| b.bg(palette.accent_bg))
-                        .w(px(button_width))
-                        .when(!enabled, |b| b.opacity(0.38).cursor_default())
-                        .when(enabled, |b| {
-                            b.on_click(cx.listener(move |this, _, window, cx| {
-                                if format == Format::Image {
-                                    this.pick_note_image(window, cx);
-                                    return;
-                                }
-                                this.note_body_input.update(cx, |input, cx| {
-                                    input.apply_format(format, window, cx);
-                                    window.focus(&input.focus_handle(cx), cx);
-                                });
-                            }))
-                        }),
-                );
-            }
-            bar = bar.child(row);
+            .gap_0p5()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(self.heading_dropdown(enabled, palette, cx))
+            .child(sep());
+
+        for entry in INLINE_FORMATS {
+            row = row.child(self.format_icon_tool(entry, enabled, palette, cx));
         }
-        bar
+
+        row.child(sep())
+            .child(self.format_icon_tool(
+                (
+                    Format::Image,
+                    "note-image",
+                    "notes/image.svg",
+                    "插入图片",
+                    "Insert image",
+                ),
+                enabled,
+                palette,
+                cx,
+            ))
+            .child(self.format_icon_tool(
+                (
+                    Format::Task,
+                    "note-task",
+                    "notes/task.svg",
+                    "任务清单",
+                    "Checklist",
+                ),
+                enabled,
+                palette,
+                cx,
+            ))
+            .child(self.list_dropdown(enabled, palette, cx))
+            .child(self.more_formats_dropdown(enabled, palette, cx))
+    }
+
+    fn format_icon_tool(
+        &self,
+        (format, id, path, label_zh, label_en): FormatEntry,
+        enabled: bool,
+        palette: ThemePalette,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let input = self.note_body_input.read(cx);
+        let can_apply = enabled && input.can_format(format);
+        let active = input.format_active(format);
+        let tint = if active {
+            palette.accent
+        } else {
+            palette.text_primary
+        };
+        editor::tool(id, path, tr(label_zh, label_en), tint, palette)
+            .w(px(26.0))
+            .when(active, |b| b.bg(palette.accent_bg))
+            .when(!can_apply, |b| b.opacity(0.38).cursor_default())
+            .when(can_apply, |b| {
+                b.on_click(cx.listener(move |this, _, window, cx| {
+                    this.note_format_menu = None;
+                    if format == Format::Image {
+                        this.pick_note_image(window, cx);
+                        return;
+                    }
+                    this.note_body_input.update(cx, |input, cx| {
+                        input.apply_format(format, window, cx);
+                        window.focus(&input.focus_handle(cx), cx);
+                    });
+                    cx.notify();
+                }))
+            })
+    }
+
+    /// 标题样式下拉按钮与浮层菜单（正文 / H1 / H2 / H3）。
+    fn heading_dropdown(
+        &self,
+        enabled: bool,
+        palette: ThemePalette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let input = self.note_body_input.read(cx);
+        let active_level = [1u8, 2, 3]
+            .into_iter()
+            .find(|&lvl| input.format_active(Format::Heading(lvl)));
+        let label = match active_level {
+            Some(1) => "H1",
+            Some(2) => "H2",
+            Some(3) => "H3",
+            _ => tr("正文", "Text"),
+        };
+        let can_apply = enabled && input.can_format(Format::Heading(1));
+        let open = !self.note_scope_menu_open
+            && self.note_format_menu == Some(NoteFormatMenu::Heading);
+        let highlighted = active_level.is_some() || open;
+        let fg = if highlighted {
+            palette.accent
+        } else {
+            palette.text_primary
+        };
+        let hint = tr("标题样式", "Heading style");
+
+        let trigger = div()
+            .id("note-heading-btn")
+            .debug_selector(|| "note-heading-btn".into())
+            .role(Role::Button)
+            .aria_label(hint)
+            .h(px(28.0))
+            .px_2()
+            .rounded(px(RADIUS_CONTROL))
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_size(px(FONT_CAPTION))
+            .font_weight(if active_level.is_some() {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(fg)
+            .when(highlighted, |b| b.bg(palette.accent_bg))
+            .when(!can_apply, |b| b.opacity(0.38).cursor_default())
+            .when(can_apply, |b| {
+                b.cursor_pointer()
+                    .hover(move |s| s.bg(palette.surface_hover))
+                    .active(move |s| s.bg(palette.selection_overlay))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.note_scope_menu_open = false;
+                        this.note_format_menu =
+                            if this.note_format_menu == Some(NoteFormatMenu::Heading) {
+                                None
+                            } else {
+                                Some(NoteFormatMenu::Heading)
+                            };
+                        cx.notify();
+                    }))
+            })
+            .tooltip(move |_, cx| cx.new(|_| ToolHint(hint.into(), palette)).into())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(label)
+            .child(icon_svg(
+                if open {
+                    "icons/chevron_up.svg"
+                } else {
+                    "icons/chevron_down.svg"
+                },
+                11.0,
+                fg,
+            ));
+
+        let menu = open.then(|| {
+            let mut pop = ui_popover_surface("note-heading-popover", palette)
+                .debug_selector(|| "note-heading-popover".into())
+                .left_0()
+                .w(px(144.0))
+                .p_1p5()
+                .rounded(px(RADIUS_CARD_SM))
+                .gap_0p5()
+                .child(self.heading_body_menu_row(active_level, palette, cx));
+
+            for entry in HEADING_ITEMS {
+                pop = pop.child(self.format_menu_row(entry, enabled, palette, cx));
+            }
+            deferred(pop.absolute().top_full().mt_1p5()).with_priority(1)
+        });
+
+        div().relative().child(trigger).children(menu)
+    }
+
+    fn heading_body_menu_row(
+        &self,
+        active_level: Option<u8>,
+        palette: ThemePalette,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let active = active_level.is_none();
+        let label = tr("正文", "Text");
+        div()
+            .id("note-heading-body")
+            .debug_selector(|| "note-heading-body".into())
+            .role(Role::Button)
+            .aria_label(label)
+            .w_full()
+            .h(px(30.0))
+            .px_2()
+            .rounded(px(RADIUS_SM))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .cursor_pointer()
+            .when(active, |r| r.bg(palette.accent_bg))
+            .hover(move |s| s.bg(palette.surface_hover))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.note_format_menu = None;
+                this.note_body_input.update(cx, |input, cx| {
+                    if let Some(level) = active_level {
+                        input.apply_format(Format::Heading(level), window, cx);
+                    }
+                    window.focus(&input.focus_handle(cx), cx);
+                });
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(16.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(FONT_CAPTION))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if active {
+                                palette.accent
+                            } else {
+                                palette.text_secondary
+                            })
+                            .child("T"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(FONT_BODY_SM))
+                            .text_color(if active {
+                                palette.accent
+                            } else {
+                                palette.text_primary
+                            })
+                            .child(label),
+                    ),
+            )
+            .when(active, |r| {
+                r.child(icon_svg("icons/check.svg", 13.0, palette.accent))
+            })
+    }
+
+    /// 列表下拉按钮（无序列表 / 有序列表）。
+    fn list_dropdown(
+        &self,
+        enabled: bool,
+        palette: ThemePalette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let input = self.note_body_input.read(cx);
+        let bullet_active = input.format_active(Format::Bullet);
+        let number_active = input.format_active(Format::Number);
+        let any_active = bullet_active || number_active;
+        let can_apply =
+            enabled && (input.can_format(Format::Bullet) || input.can_format(Format::Number));
+        let open = !self.note_scope_menu_open
+            && self.note_format_menu == Some(NoteFormatMenu::List);
+        let highlighted = any_active || open;
+        let fg = if highlighted {
+            palette.accent
+        } else {
+            palette.text_primary
+        };
+        let icon = if number_active {
+            "notes/number.svg"
+        } else {
+            "notes/bullet.svg"
+        };
+        let hint = tr("列表样式", "List style");
+
+        let trigger = div()
+            .id("note-list-btn")
+            .debug_selector(|| "note-list-btn".into())
+            .role(Role::Button)
+            .aria_label(hint)
+            .h(px(28.0))
+            .px_1p5()
+            .rounded(px(RADIUS_CONTROL))
+            .flex()
+            .items_center()
+            .gap_0p5()
+            .when(highlighted, |b| b.bg(palette.accent_bg))
+            .when(!can_apply, |b| b.opacity(0.38).cursor_default())
+            .when(can_apply, |b| {
+                b.cursor_pointer()
+                    .hover(move |s| s.bg(palette.surface_hover))
+                    .active(move |s| s.bg(palette.selection_overlay))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.note_scope_menu_open = false;
+                        this.note_format_menu =
+                            if this.note_format_menu == Some(NoteFormatMenu::List) {
+                                None
+                            } else {
+                                Some(NoteFormatMenu::List)
+                            };
+                        cx.notify();
+                    }))
+            })
+            .tooltip(move |_, cx| cx.new(|_| ToolHint(hint.into(), palette)).into())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(icon_svg(icon, 18.0, fg))
+            .child(icon_svg(
+                if open {
+                    "icons/chevron_up.svg"
+                } else {
+                    "icons/chevron_down.svg"
+                },
+                10.0,
+                fg,
+            ));
+
+        let menu = open.then(|| {
+            let mut pop = ui_popover_surface("note-list-popover", palette)
+                .debug_selector(|| "note-list-popover".into())
+                .left_0()
+                .w(px(144.0))
+                .p_1p5()
+                .rounded(px(RADIUS_CARD_SM))
+                .gap_0p5();
+            for entry in LIST_ITEMS {
+                pop = pop.child(self.format_menu_row(entry, enabled, palette, cx));
+            }
+            deferred(pop.absolute().top_full().mt_1p5()).with_priority(1)
+        });
+
+        div().relative().child(trigger).children(menu)
+    }
+
+    /// 更多格式下拉按钮（荧光笔、删除线、引用、分隔线、居中/右对齐、增减缩进）。
+    fn more_formats_dropdown(
+        &self,
+        enabled: bool,
+        palette: ThemePalette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let input = self.note_body_input.read(cx);
+        let any_active = MORE_FORMATS
+            .iter()
+            .any(|item| input.format_active(item.0));
+        let can_apply = enabled && MORE_FORMATS.iter().any(|item| input.can_format(item.0));
+        let open = !self.note_scope_menu_open
+            && self.note_format_menu == Some(NoteFormatMenu::More);
+        let highlighted = any_active || open;
+        let fg = if highlighted {
+            palette.accent
+        } else {
+            palette.text_primary
+        };
+        let hint = tr("更多格式", "More formats");
+
+        let trigger = div()
+            .id("note-more-formats")
+            .debug_selector(|| "note-more-formats".into())
+            .role(Role::Button)
+            .aria_label(hint)
+            .size(px(28.0))
+            .rounded(px(RADIUS_CONTROL))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(FONT_BODY_LG))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(fg)
+            .when(highlighted, |b| b.bg(palette.accent_bg))
+            .when(!can_apply, |b| b.opacity(0.38).cursor_default())
+            .when(can_apply, |b| {
+                b.cursor_pointer()
+                    .hover(move |s| s.bg(palette.surface_hover))
+                    .active(move |s| s.bg(palette.selection_overlay))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.note_scope_menu_open = false;
+                        this.note_format_menu =
+                            if this.note_format_menu == Some(NoteFormatMenu::More) {
+                                None
+                            } else {
+                                Some(NoteFormatMenu::More)
+                            };
+                        cx.notify();
+                    }))
+            })
+            .tooltip(move |_, cx| cx.new(|_| ToolHint(hint.into(), palette)).into())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child("···");
+
+        let menu = open.then(|| {
+            let mut pop = ui_popover_surface("note-more-popover", palette)
+                .debug_selector(|| "note-more-popover".into())
+                .right_0()
+                .w(px(164.0))
+                .p_1p5()
+                .rounded(px(RADIUS_CARD_SM))
+                .gap_0p5();
+            for entry in MORE_FORMATS {
+                pop = pop.child(self.format_menu_row(entry, enabled, palette, cx));
+            }
+            deferred(pop.absolute().top_full().mt_1p5()).with_priority(1)
+        });
+
+        div().relative().child(trigger).children(menu)
+    }
+
+    fn format_menu_row(
+        &self,
+        (format, id, path, label_zh, label_en): FormatEntry,
+        enabled: bool,
+        palette: ThemePalette,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let input = self.note_body_input.read(cx);
+        let can_apply = enabled && input.can_format(format);
+        let active = input.format_active(format);
+        let label = tr(label_zh, label_en);
+        let fg = if active {
+            palette.accent
+        } else {
+            palette.text_primary
+        };
+        div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .role(Role::Button)
+            .aria_label(label)
+            .w_full()
+            .h(px(30.0))
+            .px_2()
+            .rounded(px(RADIUS_SM))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .when(active, |r| r.bg(palette.accent_bg))
+            .when(!can_apply, |r| r.opacity(0.38).cursor_default())
+            .when(can_apply, |r| {
+                r.cursor_pointer()
+                    .hover(move |s| s.bg(palette.surface_hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.note_format_menu = None;
+                        this.note_body_input.update(cx, |input, cx| {
+                            input.apply_format(format, window, cx);
+                            window.focus(&input.focus_handle(cx), cx);
+                        });
+                        cx.notify();
+                    }))
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icon_svg(path, 16.0, fg))
+                    .child(
+                        div()
+                            .text_size(px(FONT_BODY_SM))
+                            .text_color(fg)
+                            .child(label),
+                    ),
+            )
+            .when(active, |r| {
+                r.child(icon_svg("icons/check.svg", 13.0, palette.accent))
+            })
     }
 
     fn document_actions(
@@ -222,30 +630,52 @@ impl CloudNotesView {
         cx: &Context<Self>,
     ) -> Div {
         let dirty = self.is_dirty(cx);
-        let mut bar = PageLayout::actions().ml_auto().child(
-            editor::tool(
-                "ntb-save-icon",
-                "notes/save.svg",
-                if self.note_saving {
-                    tr("保存中…", "Saving…")
-                } else {
-                    tr("保存笔记", "Save note")
-                },
-                if dirty {
-                    palette.accent
-                } else {
-                    palette.text_primary
-                },
-                palette,
+        let save_status = if self.note_saving {
+            tr("保存中…", "Saving…")
+        } else if dirty {
+            tr("未保存", "Unsaved")
+        } else {
+            tr("已保存", "Saved")
+        };
+        let mut bar = PageLayout::actions()
+            .ml_auto()
+            .child(
+                div()
+                    .debug_selector(|| "note-save-status".into())
+                    .mr_1()
+                    .text_size(px(FONT_CAPTION))
+                    .whitespace_nowrap()
+                    .text_color(if self.note_saving || dirty {
+                        palette.accent
+                    } else {
+                        palette.text_muted
+                    })
+                    .child(save_status),
             )
-            .when(dirty, |b| b.bg(palette.accent_bg))
-            .when(!dirty || self.note_saving, |b| {
-                b.opacity(0.45).cursor_default()
-            })
-            .when(dirty && !self.note_saving, |b| {
-                b.on_click(cx.listener(|this, _, _, cx| this.save_current_cloud_note(cx)))
-            }),
-        );
+            .child(
+                editor::tool(
+                    "ntb-save-icon",
+                    "notes/save.svg",
+                    if self.note_saving {
+                        tr("保存中…", "Saving…")
+                    } else {
+                        tr("保存笔记", "Save note")
+                    },
+                    if dirty {
+                        palette.accent
+                    } else {
+                        palette.text_primary
+                    },
+                    palette,
+                )
+                .when(dirty, |b| b.bg(palette.accent_bg))
+                .when(!dirty || self.note_saving, |b| {
+                    b.opacity(0.45).cursor_default()
+                })
+                .when(dirty && !self.note_saving, |b| {
+                    b.on_click(cx.listener(|this, _, _, cx| this.save_current_cloud_note(cx)))
+                }),
+            );
         if let Some(note) = note {
             let id = note.sync_id.clone();
             let tag = note.sync_tag.clone();

@@ -597,6 +597,7 @@ mod unix {
         {
             let mut euid: libc::uid_t = 0;
             let mut egid: libc::gid_t = 0;
+            // SAFETY: `stream.as_raw_fd()` 为已连接的 Unix 域套接字，`&mut euid` 与 `&mut egid` 为有效栈指针。
             let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
             if rc != 0 {
                 return Err(io::Error::last_os_error());
@@ -611,6 +612,7 @@ mod unix {
                 gid: 0,
             };
             let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+            // SAFETY: `stream.as_raw_fd()` 为已连接 Unix 域套接字，`&mut cred` 长度与 `SO_PEERCRED` 期望的 `libc::ucred` 匹配。
             let rc = unsafe {
                 libc::getsockopt(
                     stream.as_raw_fd(),
@@ -628,6 +630,7 @@ mod unix {
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = stream;
+            // SAFETY: `libc::geteuid` 为无前提条件的 POSIX 只读系统调用。
             Ok(unsafe { libc::geteuid() })
         }
     }
@@ -669,6 +672,7 @@ mod unix {
             timeout: Duration,
         ) -> io::Result<(MirrorIpcReader, MirrorIpcWriter)> {
             let deadline = Instant::now() + timeout;
+            // SAFETY: `libc::geteuid` 为无前提条件的 POSIX 只读系统调用，获取当前进程有效用户 ID。
             let expected_uid = unsafe { libc::geteuid() };
 
             loop {
@@ -715,6 +719,7 @@ mod unix {
                             events: libc::POLLIN,
                             revents: 0,
                         };
+                        // SAFETY: `&mut pfd` 指向单个有效 `pollfd`，监听未关闭的 `self.listener` 描述符。
                         unsafe {
                             let _ = libc::poll(&mut pfd, 1, wait_ms);
                         }
@@ -778,6 +783,7 @@ mod windows_pipe {
     impl Drop for HandleGuard {
         fn drop(&mut self) {
             if !self.0.is_invalid() {
+                // SAFETY: `self.0` 为本守卫独占的有效 Win32 内核句柄，在 `Drop` 时仅关闭一次。
                 let _ = unsafe { CloseHandle(self.0) };
             }
         }
@@ -787,6 +793,7 @@ mod windows_pipe {
     impl Drop for LocalAllocGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
+                // SAFETY: `self.0` 由 `LocalAlloc` 系列 Win32 API（如 `ConvertSidToStringSidW` / `ConvertStringSecurityDescriptorToSecurityDescriptorW`）分配，仅在此处释放一次。
                 unsafe {
                     let _ = LocalFree(Some(HLOCAL(self.0)));
                 }
@@ -796,6 +803,8 @@ mod windows_pipe {
 
     fn query_current_user_sid() -> io::Result<String> {
         let mut token_handle = HANDLE::default();
+        // SAFETY: `GetCurrentProcess()` 返回伪句柄，按 `TOKEN_QUERY` 权限打开当前进程令牌；
+        // 成功后立即交由 `HandleGuard` 管理释放。
         unsafe {
             OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_handle)
                 .map_err(|err| io::Error::other(format!("OpenProcessToken 失败: {err}")))?;
@@ -803,6 +812,7 @@ mod windows_pipe {
         let _token_guard = HandleGuard(token_handle);
 
         let mut required_len = 0u32;
+        // SAFETY: `token_handle` 有效，首轮传入 `None` 与 0 长度以查询所需缓冲区字节数。
         let first = unsafe {
             GetTokenInformation(token_handle, TokenUser, None, 0, &mut required_len)
         };
@@ -812,6 +822,7 @@ mod windows_pipe {
             }
         }
         let mut buffer = vec![0u8; required_len as usize];
+        // SAFETY: `buffer` 容量精确等于系统返回的 `required_len`，接收 `TOKEN_USER` 结构体及尾随 SID。
         unsafe {
             GetTokenInformation(
                 token_handle,
@@ -822,13 +833,17 @@ mod windows_pipe {
             )
             .map_err(|err| io::Error::other(format!("读取 TokenUser 失败: {err}")))?;
         }
+        // SAFETY: `GetTokenInformation(TokenUser)` 成功写入有效 `TOKEN_USER` 头且 `buffer` 保持存活；
+        // `ConvertSidToStringSidW` 分配的宽字符串立即由 `LocalAllocGuard` 托管，并在释放前转为 Rust `String`。
         let token_user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
         let mut sid_pwstr = PWSTR::null();
+        // SAFETY: `token_user.User.Sid` 由系统填充有效，`&mut sid_pwstr` 接收输出指针。
         unsafe {
             ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr)
                 .map_err(|err| io::Error::other(format!("ConvertSidToStringSidW 失败: {err}")))?;
         }
         let _sid_guard = LocalAllocGuard(sid_pwstr.0 as *mut c_void);
+        // SAFETY: `sid_pwstr` 由 `ConvertSidToStringSidW` 成功写入以 NUL 结尾的 UTF-16 字符串，且 `_sid_guard` 尚未释放。
         unsafe {
             sid_pwstr
                 .to_string()
@@ -951,6 +966,7 @@ mod windows_pipe {
             let sddl_wide: Vec<u16> = sddl.encode_utf16().collect();
 
             let mut sec_desc = PSECURITY_DESCRIPTOR::default();
+            // SAFETY: `sddl_wide` 为以 NUL 结尾的有效 UTF-16 SDDL 字符串，分配的 `sec_desc` 立即交由 `LocalAllocGuard` 托管。
             unsafe {
                 ConvertStringSecurityDescriptorToSecurityDescriptorW(
                     PCWSTR::from_raw(sddl_wide.as_ptr()),
@@ -972,6 +988,8 @@ mod windows_pipe {
             let _enter = rt.enter();
             let mut opts = ServerOptions::new();
             opts.first_pipe_instance(true).reject_remote_clients(true);
+            // SAFETY: `sec_attrs` 及其指向的 `sec_desc` 在 `create_with_security_attributes_raw` 同步调用期间有效，
+            // 且 `nLength` 等于 `size_of::<SECURITY_ATTRIBUTES>()`。
             let server = unsafe {
                 opts.create_with_security_attributes_raw(
                     &pipe_name,

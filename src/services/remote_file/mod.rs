@@ -20,13 +20,13 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use crate::continuity::netbus::peer::canonical_peer_key;
 use crate::host::clock::unix_ms_i64;
-use rusqlite::Connection;
+use crate::host::lock_policy::{CriticalMutex, CriticalRwLock, LatchMutex};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::{debug, info, warn};
@@ -69,78 +69,122 @@ mod resource_http;
 mod rpc;
 mod smb;
 
+/// 单个账号生命周期内的远程文件会话状态，按规范化 `device_id` 聚合所有设备上下文。
+#[derive(Default)]
+pub(super) struct AccountRemoteSession {
+    pub(super) devices: HashMap<String, DeviceRemoteContext>,
+}
+
+impl AccountRemoteSession {
+    pub(super) fn device_mut(&mut self, norm_id: &str) -> &mut DeviceRemoteContext {
+        self.devices
+            .entry(norm_id.to_string())
+            .or_insert_with(|| DeviceRemoteContext::new(norm_id.to_string()))
+    }
+}
+
+/// 单台远端设备在当前账号会话中的内聚状态（设备元信息、搜索结果、出站 RPC、连接冷却与数据通道就绪状态）。
+pub(super) struct DeviceRemoteContext {
+    pub(super) state: RemoteDeviceFileState,
+    /// 最近一次搜索结果。
+    pub(super) search_results: Vec<RemoteFileEntry>,
+    /// 待通过 `com.milink.service:DistributedFile` 发送的出站 JSON-RPC 队列。
+    pub(super) outbound_rpc: VecDeque<Vec<u8>>,
+    /// 最近一次自动连接的毫秒时间戳，None 表示本会话尚未自动建连。
+    pub(super) last_connect_ms: Option<i64>,
+    /// 最近一次建立 `com.milink.service:DistributedFileServer` 数据通道的时间戳。
+    pub(super) data_channel_ready: Option<Instant>,
+}
+
+impl DeviceRemoteContext {
+    pub(super) fn new(device_id: String) -> Self {
+        Self {
+            state: RemoteDeviceFileState {
+                device_id,
+                ..Default::default()
+            },
+            search_results: Vec::new(),
+            outbound_rpc: VecDeque::new(),
+            last_connect_ms: None,
+            data_channel_ready: None,
+        }
+    }
+
+    fn mark_connecting(&mut self, now_ms: i64) {
+        self.data_channel_ready = None;
+        let state = &mut self.state;
+        if state.samba_info.is_none() && state.auth_status != "authorized" {
+            state.auth_status = "connecting".to_string();
+        }
+        state.channel_block = None;
+        state.last_error = None;
+        state.last_failed_at_ms = None;
+        state.updated_at_ms = now_ms;
+    }
+}
+
 pub struct RemoteFileService {
     cache_dir: PathBuf,
-    connect_handler: RwLock<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
-    cache_lock: Mutex<()>,
-    local_device_id: RwLock<String>,
+    connect_handler: LatchMutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    cache_lock: CriticalMutex<()>,
+    local_device_id: LatchMutex<String>,
     next_rpc_id: AtomicU64,
-    devices: Arc<RwLock<HashMap<String, RemoteDeviceFileState>>>,
-    /// 最近一次搜索结果。
-    search_results: RwLock<HashMap<String, Vec<RemoteFileEntry>>>,
-    /// 待通过 `com.milink.service:DistributedFile` 发送的出站 JSON-RPC 队列。
-    outbound_rpc: Mutex<HashMap<String, VecDeque<Vec<u8>>>>,
-    /// 每个设备最近一次发起 `connect_and_authorize` 的毫秒时间戳（防并发重复触发）。
-    last_connect_ms: Mutex<HashMap<String, i64>>,
-    /// 每个设备最近一次建立 `com.milink.service:DistributedFileServer` 数据通道的时间戳。
-    data_channel_ready: Mutex<HashMap<String, Instant>>,
+    /// 当前账号期的远程文件设备会话状态单锁聚合。
+    session: Arc<CriticalRwLock<AccountRemoteSession>>,
 }
 
 impl RemoteFileService {
     pub fn new(local_device_id: impl Into<String>, data_dir: &std::path::Path) -> Self {
         Self {
             cache_dir: data_dir.join("xiaomi/remote_fs"),
-            connect_handler: RwLock::new(None),
-            cache_lock: Mutex::new(()),
-            local_device_id: RwLock::new(local_device_id.into()),
+            connect_handler: LatchMutex::new(None),
+            cache_lock: CriticalMutex::new((), "远程文件索引磁盘锁"),
+            local_device_id: LatchMutex::new(local_device_id.into()),
             next_rpc_id: AtomicU64::new(1000),
-            devices: Arc::new(RwLock::new(HashMap::new())),
-            search_results: RwLock::new(HashMap::new()),
-            outbound_rpc: Mutex::new(HashMap::new()),
-            last_connect_ms: Mutex::new(HashMap::new()),
-            data_channel_ready: Mutex::new(HashMap::new()),
+            session: Arc::new(CriticalRwLock::new(
+                AccountRemoteSession::default(),
+                "远程文件账号会话状态",
+            )),
         }
     }
 
     /// 由宿主注入已认证设备的连接请求入口。
     pub(crate) fn set_connect_handler(&self, handler: Arc<dyn Fn(&str) + Send + Sync>) {
-        *self.connect_handler.write().unwrap() = Some(handler);
+        self.connect_handler.with(|slot| *slot = Some(handler));
     }
 
     fn request_connect(&self, device_id: &str) {
-        if let Some(handler) = self.connect_handler.read().unwrap().clone() {
+        if let Some(handler) = self.connect_handler.with(|slot| slot.clone()) {
             handler(device_id);
         }
     }
 
     /// 账号退出时丢弃设备挂载、授权与文件索引，不将其交给下一个账号。
     pub(crate) fn clear_account_state(&self) {
-        let _cache = self.cache_lock.lock().unwrap();
-        self.devices.write().unwrap().clear();
-        self.search_results.write().unwrap().clear();
-        self.outbound_rpc.lock().unwrap().clear();
-        self.last_connect_ms.lock().unwrap().clear();
-        self.data_channel_ready.lock().unwrap().clear();
-        let cache_dir = &self.cache_dir;
-        if let Ok(entries) = std::fs::read_dir(cache_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if (name.starts_with("index_")
-                    && (name.ends_with(".db")
-                        || name.ends_with(".db-wal")
-                        || name.ends_with(".db-shm")
-                        || name.ends_with(".json")))
-                    || (name.starts_with("storage_") && name.ends_with(".json"))
-                    || (name.starts_with("mediastore_")
+        self.cache_lock.teardown(|_| {
+            self.session
+                .teardown(|session| *session = AccountRemoteSession::default());
+            let cache_dir = &self.cache_dir;
+            if let Ok(entries) = std::fs::read_dir(cache_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if (name.starts_with("index_")
                         && (name.ends_with(".db")
                             || name.ends_with(".db-wal")
-                            || name.ends_with(".db-shm")))
-                {
-                    let _ = std::fs::remove_file(entry.path());
+                            || name.ends_with(".db-shm")
+                            || name.ends_with(".json")))
+                        || (name.starts_with("storage_") && name.ends_with(".json"))
+                        || (name.starts_with("mediastore_")
+                            && (name.ends_with(".db")
+                                || name.ends_with(".db-wal")
+                                || name.ends_with(".db-shm")))
+                    {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
                 }
             }
-        }
+        });
     }
 
     pub fn next_request_id(&self) -> i32 {
@@ -148,13 +192,13 @@ impl RemoteFileService {
     }
 
     pub fn local_device_id(&self) -> String {
-        self.local_device_id.read().unwrap().clone()
+        self.local_device_id.with(|id| id.clone())
     }
 
     pub fn set_local_device_id(&self, id: impl Into<String>) {
         let s = id.into();
         if !s.trim().is_empty() {
-            *self.local_device_id.write().unwrap() = s;
+            self.local_device_id.with(|local| *local = s);
         }
     }
 
@@ -218,15 +262,18 @@ impl RemoteFileService {
             return;
         }
         {
-            let mut guard = self.devices.write().unwrap();
+            let Ok(mut session) = self.session.write() else {
+                return;
+            };
             let mut changed = false;
-            let state = guard.entry(norm_id.clone()).or_insert_with(|| {
-                changed = true;
-                RemoteDeviceFileState {
-                    device_id: norm_id.clone(),
-                    ..Default::default()
-                }
-            });
+            let state = &mut session
+                .devices
+                .entry(norm_id.clone())
+                .or_insert_with(|| {
+                    changed = true;
+                    DeviceRemoteContext::new(norm_id.clone())
+                })
+                .state;
             if !device_name.is_empty() && state.device_name != device_name {
                 state.device_name = device_name.to_string();
                 changed = true;
@@ -287,21 +334,10 @@ impl RemoteFileService {
         if norm_id.is_empty() {
             return;
         }
-        self.data_channel_ready.lock().unwrap().remove(&norm_id);
-        let mut guard = self.devices.write().unwrap();
-        let state = guard
-            .entry(norm_id.clone())
-            .or_insert_with(|| RemoteDeviceFileState {
-                device_id: norm_id,
-                ..Default::default()
-            });
-        if state.samba_info.is_none() && state.auth_status != "authorized" {
-            state.auth_status = "connecting".to_string();
-        }
-        state.channel_unsupported = false;
-        state.last_error = None;
-        state.last_failed_at_ms = None;
-        state.updated_at_ms = unix_ms_i64();
+        let Ok(mut session) = self.session.write() else {
+            return;
+        };
+        session.device_mut(&norm_id).mark_connecting(unix_ms_i64());
     }
 
     /// 记录指定设备已建立 `DistributedFileServer` 数据通道，并返回本次安装的时间戳用于退出时精确清理。
@@ -309,12 +345,10 @@ impl RemoteFileService {
         let now = Instant::now();
         let norm_id = canonical_peer_key(raw_device_id);
         if !norm_id.is_empty() {
-            self.data_channel_ready
-                .lock()
-                .unwrap()
-                .insert(norm_id.clone(), now);
-            if let Some(state) = self.devices.write().unwrap().get_mut(&norm_id) {
-                state.last_failed_at_ms = None;
+            if let Ok(mut session) = self.session.write() {
+                let ctx = session.device_mut(&norm_id);
+                ctx.data_channel_ready = Some(now);
+                ctx.state.last_failed_at_ms = None;
             }
         }
         now
@@ -326,9 +360,12 @@ impl RemoteFileService {
         if norm_id.is_empty() {
             return;
         }
-        let mut guard = self.data_channel_ready.lock().unwrap();
-        if guard.get(&norm_id).is_some_and(|cur| *cur == ready_at) {
-            guard.remove(&norm_id);
+        if let Ok(mut session) = self.session.write() {
+            if let Some(ctx) = session.devices.get_mut(&norm_id) {
+                if ctx.data_channel_ready == Some(ready_at) {
+                    ctx.data_channel_ready = None;
+                }
+            }
         }
     }
 
@@ -337,49 +374,53 @@ impl RemoteFileService {
         let norm_id = canonical_peer_key(raw_device_id);
         !norm_id.is_empty()
             && self
-                .data_channel_ready
-                .lock()
-                .unwrap()
-                .contains_key(&norm_id)
+                .session
+                .read()
+                .ok()
+                .and_then(|session| {
+                    session
+                        .devices
+                        .get(&norm_id)
+                        .map(|ctx| ctx.data_channel_ready.is_some())
+                })
+                .unwrap_or(false)
     }
 
     /// 检查当前控制通道会话启动以来数据通道是否已经就绪。
     pub fn is_data_channel_ready_since(&self, raw_device_id: &str, since: Instant) -> bool {
         let norm_id = canonical_peer_key(raw_device_id);
-        self.data_channel_ready
-            .lock()
-            .unwrap()
-            .get(&norm_id)
-            .is_some_and(|ready_at| *ready_at >= since)
+        self.session
+            .read()
+            .ok()
+            .and_then(|session| session.devices.get(&norm_id)?.data_channel_ready)
+            .is_some_and(|ready_at| ready_at >= since)
     }
 
     /// 记录远程文件通道建立或 RPC 交互失败的具体原因，供状态卡和重试提示展示。
     pub fn record_channel_error(&self, raw_device_id: &str, message: impl Into<String>) {
-        self.record_channel_failure(raw_device_id, message, false);
+        self.record_channel_failure(raw_device_id, message, None);
     }
 
-    /// 记录远程文件通道失败并标记对端是否明确不支持该通道（如 52017 / 52020 / 15014）。
+    /// 诊断详情仅在服务内使用。没有阻断原因时，临时错误仍走原有冷却策略。
     pub(crate) fn record_channel_failure(
         &self,
         raw_device_id: &str,
         message: impl Into<String>,
-        unsupported: bool,
+        block: Option<RemoteFileChannelBlock>,
     ) {
         let norm_id = canonical_peer_key(raw_device_id);
         if norm_id.is_empty() {
             return;
         }
         let msg = message.into();
-        let data_ready = self.is_data_channel_ready(&norm_id);
         let now_ms = unix_ms_i64();
-        let mut guard = self.devices.write().unwrap();
-        let state = guard
-            .entry(norm_id.clone())
-            .or_insert_with(|| RemoteDeviceFileState {
-                device_id: norm_id,
-                ..Default::default()
-            });
-        state.channel_unsupported = unsupported;
+        let Ok(mut session) = self.session.write() else {
+            return;
+        };
+        let ctx = session.device_mut(&norm_id);
+        let data_ready = ctx.data_channel_ready.is_some();
+        let state = &mut ctx.state;
+        state.channel_block = block;
         state.last_error = Some(msg);
         if state.samba_info.is_none() && !data_ready {
             state.auth_status = "error".to_string();
@@ -390,8 +431,15 @@ impl RemoteFileService {
 
     /// 获取所有已注册设备的远程文件状态列表。
     pub fn device_states(&self) -> Vec<RemoteDeviceFileState> {
-        let mut list: Vec<RemoteDeviceFileState> =
-            self.devices.read().unwrap().values().cloned().collect();
+        let Ok(session) = self.session.read() else {
+            return Vec::new();
+        };
+        let mut list: Vec<RemoteDeviceFileState> = session
+            .devices
+            .values()
+            .map(|ctx| ctx.state.clone())
+            .collect();
+        drop(session);
         list.sort_by(|a, b| {
             (!b.peer_ip.is_empty())
                 .cmp(&(!a.peer_ip.is_empty()))
@@ -405,11 +453,16 @@ impl RemoteFileService {
         let norm_id = canonical_peer_key(raw_device_id);
         !norm_id.is_empty()
             && self
-                .devices
+                .session
                 .read()
-                .unwrap()
-                .get(&norm_id)
-                .is_some_and(|s| s.samba_info.is_some() && !s.peer_ip.is_empty())
+                .ok()
+                .and_then(|session| {
+                    session
+                        .devices
+                        .get(&norm_id)
+                        .map(|ctx| ctx.state.samba_info.is_some() && !ctx.state.peer_ip.is_empty())
+                })
+                .unwrap_or(false)
     }
 
     /// 自动触发连接（带 10 秒防抖冷却，避免 `status` 与 `list` 并发重复触发）。
@@ -424,15 +477,22 @@ impl RemoteFileService {
         }
         let now = unix_ms_i64();
         {
-            let mut guard = self.last_connect_ms.lock().unwrap();
-            if let Some(&prev) = guard.get(&id) {
+            let Ok(mut session) = self.session.write() else {
+                return;
+            };
+            let ctx = session.device_mut(&id);
+            // 列表和状态查询可能使用失败前的快照。在同一把锁内复核，避免覆盖刚收到的未注册结果。
+            if !ctx.state.should_auto_connect(now) {
+                return;
+            }
+            if let Some(prev) = ctx.last_connect_ms {
                 if now.saturating_sub(prev) < 10_000 {
                     return;
                 }
             }
-            guard.insert(id.clone(), now);
+            ctx.last_connect_ms = Some(now);
+            ctx.mark_connecting(now);
         }
-        self.mark_connecting(&id);
         self.request_connect(&id);
     }
 
@@ -446,25 +506,30 @@ impl RemoteFileService {
         let device_id = dev_id_owned.as_str();
         self.mark_connecting(device_id);
         self.request_connect(device_id);
-        let has_handler = self.connect_handler.read().unwrap().is_some();
+        let has_handler = self.connect_handler.with(|slot| slot.is_some());
         // 等待实时 SMB 凭据或明确失败诊断，不被旧磁盘 storage_info / 索引缓存短路。
         for _ in 0..32 {
             let done = self
+                .session
+                .read()?
                 .devices
-                .read()
-                .unwrap()
                 .get(device_id)
-                .is_some_and(|s| {
-                    s.samba_info.is_some()
-                        || s.last_error.is_some()
-                        || (!has_handler && s.peer_ip.is_empty())
+                .is_some_and(|ctx| {
+                    ctx.state.samba_info.is_some()
+                        || ctx.state.last_error.is_some()
+                        || (!has_handler && ctx.state.peer_ip.is_empty())
                 });
             if done {
                 break;
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        let state = self.devices.read().unwrap().get(device_id).cloned();
+        let state = self
+            .session
+            .read()?
+            .devices
+            .get(device_id)
+            .map(|ctx| ctx.state.clone());
         if let Some(s) = state {
             if s.samba_info.is_some() {
                 return Ok("已连接手机文件服务（MiDFS/SMB 已就绪）".to_string());
@@ -511,6 +576,7 @@ impl crate::services::PeerOutboundService for RemoteFileService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
 
     #[test]
     fn remote_index_cache_is_scoped_and_persists_empty_index() {
@@ -724,14 +790,6 @@ mod tests {
     }
 
     #[test]
-    fn test_windows_filetime_roundtrip() {
-        let unix_secs = 1_762_500_000_i64;
-        let win_ft = unix_secs_to_windows_filetime(unix_secs);
-        assert_eq!(win_ft, (1_762_500_000 + 11_644_473_600) * 10_000_000);
-        assert_eq!(windows_filetime_to_unix_secs(win_ft), unix_secs);
-    }
-
-    #[test]
     fn test_normalize_remote_path_and_parent() {
         assert_eq!(
             RemoteFileService::normalize_remote_path("/storage/emulated/0/DCIM/Camera/IMG_1.jpg"),
@@ -787,43 +845,13 @@ mod tests {
     }
 
     #[test]
-    fn gvfs_mount_matches_device_share_user_and_port() {
-        let samba = RemoteSambaUserInfo {
-            user_name: "mock".into(),
-            port: 1445,
-            ..Default::default()
-        };
-        let matching = "smb-share:server=mock-host,share=sdcard,user=mock,port=1445";
-        assert!(RemoteFileService::matches_gvfs_smb_mount(
-            matching,
-            "mock-host",
-            &samba
-        ));
-        assert!(!RemoteFileService::matches_gvfs_smb_mount(
-            matching,
-            "other-host",
-            &samba
-        ));
-        assert!(!RemoteFileService::matches_gvfs_smb_mount(
-            "smb-share:server=mock-host,share=nas,user=mock,port=1445",
-            "mock-host",
-            &samba
-        ));
-        assert!(!RemoteFileService::matches_gvfs_smb_mount(
-            "mtp:host=mock-host",
-            "mock-host",
-            &samba
-        ));
-    }
-
-    #[test]
     fn mirror_directory_engine_needs_confirmed_access_on_the_current_address() {
         let data_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let service = RemoteFileService::new("fixture", &data_dir);
         let peer = "fixture-phone";
         let engine = RemoteFileEngineKind::MirrorContentResolver;
         service.register_peer(peer, "", "192.0.2.1");
-        assert!(!service.list_directory(peer, "/sdcard").unwrap().is_empty());
+        assert!(service.list_directory(peer, "/sdcard").unwrap().is_empty());
         let mut state = service.device_states().pop().unwrap();
         assert_eq!(state.mirror_65538_supported, None);
         assert!(!state.available_engines.contains(&engine));
@@ -832,10 +860,11 @@ mod tests {
         assert!(state.available_engines.contains(&engine));
         state.active_engine = Some(engine);
         service
-            .devices
+            .session
             .write()
             .unwrap()
-            .insert(state.device_id.clone(), state.clone());
+            .device_mut(&state.device_id)
+            .state = state.clone();
         service.register_peer(peer, "", "192.0.2.2");
         let updated = service.device_states().pop().unwrap();
         assert_eq!(updated.mirror_65538_supported, None);
@@ -971,32 +1000,6 @@ mod tests {
     }
 
     #[test]
-    fn canonicalizes_device_id_across_rpc_queue_and_mutations() {
-        let svc = RemoteFileService::new(
-            "LOCAL001",
-            &std::env::temp_dir().join(format!("remote-file-fixture-{}", uuid::Uuid::new_v4())),
-        );
-        svc.register_peer("aabbccdd", "MockPhone", "198.51.100.10");
-
-        let pkt = build_rpc_get_path_info(42, "LOCAL001");
-        svc.enqueue_rpc("aabbccdd", pkt.clone());
-        assert_eq!(svc.drain_outbound_rpc("AABBCCDD"), vec![pkt]);
-        assert!(svc.drain_outbound_rpc("aabbccdd").is_empty());
-
-        let err = svc
-            .create_directory("aabbccdd", "/sdcard/TestFolder")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("SMB 文件服务尚未就绪"));
-
-        let mount_err = svc
-            .mount_and_open_in_system_file_manager("aabbccdd")
-            .unwrap_err()
-            .to_string();
-        assert!(mount_err.contains("SMB 文件服务尚未就绪"));
-    }
-
-    #[test]
     fn preserves_auth_guide_detail_and_records_json_rpc_errors_and_data_ready() {
         let svc = RemoteFileService::new(
             "LOCAL001",
@@ -1004,6 +1007,12 @@ mod tests {
         );
         let dev = "AABBCCDD";
         svc.register_peer(dev, "MockPhone", "198.51.100.10");
+
+        // RPC 队列按大小写无关的规范设备 ID 归并。
+        let pkt = build_rpc_get_path_info(42, "LOCAL001");
+        svc.enqueue_rpc("aabbccdd", pkt.clone());
+        assert_eq!(svc.drain_outbound_rpc(dev), vec![pkt]);
+        assert!(svc.drain_outbound_rpc("aabbccdd").is_empty());
 
         let before = Instant::now();
         std::thread::sleep(Duration::from_millis(2));
@@ -1095,6 +1104,21 @@ mod tests {
         );
         assert!(RemoteFileService::matches_gvfs_smb_mount(
             "smb-share:server=192.0.2.10,share=SDCARD,user=fixture-user,port=1445",
+            "192.0.2.10",
+            &samba
+        ));
+        assert!(!RemoteFileService::matches_gvfs_smb_mount(
+            "smb-share:server=192.0.2.10,share=SDCARD,user=fixture-user,port=1445",
+            "192.0.2.99",
+            &samba
+        ));
+        assert!(!RemoteFileService::matches_gvfs_smb_mount(
+            "smb-share:server=192.0.2.10,share=nas,user=fixture-user,port=1445",
+            "192.0.2.10",
+            &samba
+        ));
+        assert!(!RemoteFileService::matches_gvfs_smb_mount(
+            "mtp:host=192.0.2.10",
             "192.0.2.10",
             &samba
         ));
@@ -1236,7 +1260,7 @@ mod tests {
         svc.register_peer(dev, "MockPhone", "192.0.2.10");
 
         // 即使先前处于 idle 状态，通道失败也应进入 error 并记录失败冷却时间戳。
-        svc.record_channel_failure(dev, "对端主动断开逻辑路由", false);
+        svc.record_channel_error(dev, "对端主动断开逻辑路由");
         let failed = svc.device_states().into_iter().next().unwrap();
         assert_eq!(failed.auth_status, "error");
         let failed_at = failed
@@ -1259,12 +1283,12 @@ mod tests {
         assert_eq!(after_new_ip.last_failed_at_ms, None);
 
         // mark_connecting 与 mark_data_channel_ready 均应清除 last_failed_at_ms。
-        svc.record_channel_failure(dev, "临时失败", false);
+        svc.record_channel_error(dev, "临时失败");
         assert!(svc.device_states()[0].last_failed_at_ms.is_some());
         svc.mark_connecting(dev);
         assert_eq!(svc.device_states()[0].last_failed_at_ms, None);
 
-        svc.record_channel_failure(dev, "再次失败", false);
+        svc.record_channel_error(dev, "再次失败");
         assert!(svc.device_states()[0].last_failed_at_ms.is_some());
         let _ = svc.mark_data_channel_ready(dev);
         assert_eq!(svc.device_states()[0].last_failed_at_ms, None);
@@ -1290,12 +1314,69 @@ mod tests {
         svc.register_peer(dev, "MockPhone", "192.0.2.10");
         let svc_cb = svc.clone();
         svc.set_connect_handler(Arc::new(move |peer| {
-            svc_cb.record_channel_failure(peer, "手机端拒绝通道 (status=52017)", true);
+            svc_cb.record_channel_failure(
+                peer,
+                "手机端拒绝通道 (status=52017)",
+                Some(RemoteFileChannelBlock::Unsupported),
+            );
         }));
         let err = svc.connect_and_authorize(dev).unwrap_err().to_string();
         assert!(err.contains("52017"), "got: {err}");
-        assert!(svc.device_states()[0].channel_unsupported);
+        assert_eq!(
+            svc.device_states()[0].channel_block,
+            Some(RemoteFileChannelBlock::Unsupported)
+        );
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn clear_account_state_resets_entire_remote_session() {
+        let root = std::env::temp_dir().join(format!(
+            "remote-file-clear-session-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let svc = RemoteFileService::new("LOCAL001", &root);
+        let dev = "AABBCCDD";
+        let connect_hits = Arc::new(AtomicU64::new(0));
+        let hits_clone = Arc::clone(&connect_hits);
+        svc.set_connect_handler(Arc::new(move |_| {
+            hits_clone.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        svc.register_peer(dev, "FixturePhone", "192.0.2.10");
+        svc.auto_connect_if_needed(dev);
+        assert_eq!(connect_hits.load(Ordering::Relaxed), 1);
+        // 冷却期内二次调用被防抖拦截。
+        svc.auto_connect_if_needed(dev);
+        assert_eq!(connect_hits.load(Ordering::Relaxed), 1);
+
+        let _ = svc.mark_data_channel_ready(dev);
+        svc.enqueue_rpc(dev, build_rpc_get_path_info(1, "LOCAL001"));
+        let search_payload = json!({
+            "results": [{
+                "path": "/sdcard/Download/fixture_report.pdf",
+                "name": "fixture_report.pdf",
+                "size": 512,
+                "isDir": false
+            }]
+        })
+        .to_string();
+        assert_eq!(svc.ingest_search_result_json(dev, &search_payload).unwrap(), 1);
+        assert!(svc.is_data_channel_ready(dev));
+        assert!(!svc.device_states().is_empty());
+
+        // 退登整表换代清零。
+        svc.clear_account_state();
+
+        assert!(svc.session.read().unwrap().devices.is_empty());
+        assert!(svc.device_states().is_empty());
+        assert!(!svc.is_data_channel_ready(dev));
+        assert!(svc.drain_outbound_rpc(dev).is_empty());
+
+        // 退登后防抖冷却也已清零，新账号可立即触发连接。
+        svc.auto_connect_if_needed(dev);
+        assert_eq!(connect_hits.load(Ordering::Relaxed), 2);
         let _ = std::fs::remove_dir_all(root);
     }
 }

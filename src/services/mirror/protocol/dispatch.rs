@@ -161,7 +161,7 @@ impl MirrorCastChannelService {
         let _display_change = DisplayChanged(self);
         let signaling_lease = sender.map(|sender| sender.lease_id().key());
         {
-            let mut sessions = self.sessions.write().unwrap();
+            let mut sessions = self.sessions.write()?;
             if let Some(sender) = sender {
                 if !sender.is_open() {
                     return Ok(Vec::new());
@@ -206,7 +206,7 @@ impl MirrorCastChannelService {
                 );
                 let peer_ip = self.peer_ip(peer_id);
                 {
-                    let mut sessions = self.sessions.write().unwrap();
+                    let mut sessions = self.sessions.write()?;
                     let entry = sessions.entry(peer_id.to_string()).or_insert_with(|| {
                         MirrorCastPeerSession {
                             peer_id: peer_id.to_string(),
@@ -230,7 +230,7 @@ impl MirrorCastChannelService {
                     peer = trace::anonymous(peer_id),
                     "com.xiaomi.mirror:cast DeviceInfo received"
                 );
-                let mut sessions = self.sessions.write().unwrap();
+                let mut sessions = self.sessions.write()?;
                 let entry =
                     sessions
                         .entry(peer_id.to_string())
@@ -292,7 +292,7 @@ impl MirrorCastChannelService {
                         };
                         let route_to_sink = {
                             let default_audio = self.default_audio_to_sink.load(Ordering::Relaxed);
-                            let mut sessions = self.sessions.write().unwrap();
+                            let mut sessions = self.sessions.write()?;
                             let entry = sessions.entry(peer_id.to_string()).or_insert_with(|| {
                                 MirrorCastPeerSession {
                                     peer_id: peer_id.to_string(),
@@ -392,13 +392,13 @@ impl MirrorCastChannelService {
                                 .encode(),
                             );
                         }
-                        if let Some(cb) = self.on_screen_ready.lock().unwrap().clone() {
+                        if let Some(cb) = self.on_screen_ready.with(|slot| slot.clone()) {
                             cb(peer_id, &display_cfg, peer_ip.as_deref())?;
                         }
                     }
                     ScreenConfigKind::Resize => {
                         let updated = {
-                            let mut sessions = self.sessions.write().unwrap();
+                            let mut sessions = self.sessions.write()?;
                             let entry = sessions.entry(peer_id.to_string()).or_insert_with(|| {
                                 MirrorCastPeerSession {
                                     peer_id: peer_id.to_string(),
@@ -459,7 +459,7 @@ impl MirrorCastChannelService {
                             is_landscape = updated.is_landscape,
                             "com.xiaomi.mirror:cast SIZE_CHANGED display updated"
                         );
-                        if let Some(cb) = self.on_screen_resize.lock().unwrap().clone() {
+                        if let Some(cb) = self.on_screen_resize.with(|slot| slot.clone()) {
                             cb(peer_id, &updated);
                         }
                     }
@@ -470,7 +470,7 @@ impl MirrorCastChannelService {
                             "com.xiaomi.mirror:cast ON_HIDE received"
                         );
                         let removed = {
-                            let mut sessions = self.sessions.write().unwrap();
+                            let mut sessions = self.sessions.write()?;
                             sessions.get_mut(peer_id).is_some_and(|sess| {
                                 if sess.signaling_lease_key() == signaling_lease
                                     && !sender.is_some_and(|sender| !sender.is_open())
@@ -488,7 +488,7 @@ impl MirrorCastChannelService {
                             })
                         };
                         if removed {
-                            if let Some(cb) = self.on_screen_closed.lock().unwrap().clone() {
+                            if let Some(cb) = self.on_screen_closed.with(|slot| slot.clone()) {
                                 cb(&MirrorScreenKey {
                                     peer_id: peer_id.into(),
                                     signaling_lease,
@@ -506,7 +506,7 @@ impl MirrorCastChannelService {
                     }
                     ScreenConfigKind::OpenRejected => {
                         let removed_screen = {
-                            let mut sessions = self.sessions.write().unwrap();
+                            let mut sessions = self.sessions.write()?;
                             sessions.get_mut(peer_id).is_some_and(|entry| {
                                 if entry.signaling_lease_key() != signaling_lease
                                     || sender.is_some_and(|sender| !sender.is_open())
@@ -536,7 +536,7 @@ impl MirrorCastChannelService {
                             })
                         };
                         if removed_screen {
-                            if let Some(cb) = self.on_screen_closed.lock().unwrap().clone() {
+                            if let Some(cb) = self.on_screen_closed.with(|slot| slot.clone()) {
                                 cb(&MirrorScreenKey {
                                     peer_id: peer_id.into(),
                                     signaling_lease,
@@ -586,7 +586,7 @@ impl MirrorCastChannelService {
                 );
                 let peer_ip = self.peer_ip(peer_id);
                 let display_cfg = {
-                    let mut sessions = self.sessions.write().unwrap();
+                    let mut sessions = self.sessions.write()?;
                     let entry = sessions.entry(peer_id.to_string()).or_insert_with(|| {
                         MirrorCastPeerSession {
                             peer_id: peer_id.to_string(),
@@ -651,7 +651,7 @@ impl MirrorCastChannelService {
                     disp.rtsp_port = port;
                     disp.clone()
                 };
-                if let Some(cb) = self.on_screen_ready.lock().unwrap().clone() {
+                if let Some(cb) = self.on_screen_ready.with(|slot| slot.clone()) {
                     cb(peer_id, &display_cfg, peer_ip.as_deref())?;
                 }
             }
@@ -696,7 +696,7 @@ impl MirrorCastChannelService {
 
                 // 仅在手机处于锁屏状态时发送一次 VerifyAction；已解锁状态或同一锁屏周期内重推均不触发弹窗。
                 let should_verify = {
-                    let mut sessions = self.sessions.write().unwrap();
+                    let mut sessions = self.sessions.write()?;
                     let entry = sessions.entry(peer_id.to_string()).or_insert_with(|| {
                         MirrorCastPeerSession {
                             peer_id: peer_id.to_string(),
@@ -818,7 +818,7 @@ impl MirrorCastChannelService {
                         session_id = ev.session_id,
                         "com.xiaomi.mirror:cast received MiPlay mirrorCallKey"
                     );
-                    let mut sessions = self.sessions.write().unwrap();
+                    let mut sessions = self.sessions.write()?;
                     let entry = sessions.entry(peer_id.to_string()).or_insert_with(|| {
                         MirrorCastPeerSession {
                             peer_id: peer_id.to_string(),
@@ -866,7 +866,7 @@ impl MirrorCastChannelService {
                 } else if ev.event == 32 {
                     if let Some(proto_simple_event::Value::VBool(phone_sound_on)) = ev.value {
                         let route_to_sink = !phone_sound_on;
-                        let mut sessions = self.sessions.write().unwrap();
+                        let mut sessions = self.sessions.write()?;
                         let entry = sessions.entry(peer_id.to_string()).or_insert_with(|| {
                             MirrorCastPeerSession {
                                 peer_id: peer_id.to_string(),
@@ -890,7 +890,7 @@ impl MirrorCastChannelService {
                 }
             }
             MirrorCastMessage::VolumeValue(vol) => {
-                let mut sessions = self.sessions.write().unwrap();
+                let mut sessions = self.sessions.write()?;
                 let entry =
                     sessions
                         .entry(peer_id.to_string())
@@ -921,7 +921,7 @@ impl MirrorCastChannelService {
             } => {
                 let caps = app_relay::Capabilities::decode(payload.as_slice())?;
                 if !caps.is_handshake {
-                    let mut sessions = self.sessions.write().unwrap();
+                    let mut sessions = self.sessions.write()?;
                     let entry =
                         sessions
                             .entry(peer_id.into())
@@ -1052,10 +1052,6 @@ mod tests {
                 ScreenConfigKind::BenignRuntimeEvent(_)
             ));
         }
-    }
-
-    #[test]
-    fn screen_config_outside_0_to_14_classified_as_unknown() {
         for code in [-1, 15, 16, 99, i32::MAX] {
             assert_eq!(
                 classify_screen_config(code),

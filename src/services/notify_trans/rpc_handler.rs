@@ -1,13 +1,14 @@
 //! 通知流转数据通道的 JSON-RPC 控制面。握手、密钥回调和订阅仍使用既有业务线路。
 
 use super::NotifyTransService;
+use crate::host::lock_policy::CriticalMutex;
 use interconnect_core::sdk::{
     ChannelContext, ChannelDirection, ChannelProfile, ChannelSender, CloseReason, MediumPolicy,
     DeliveryReceipt, DeliveryState, RpcChannelHandler, RpcWorkerPoll, ServiceRegistry, ServiceSpec, TrustPolicy,
 };
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 
@@ -18,13 +19,13 @@ type RouteKey = (String, u32, bool);
 struct RouteState {
     sender: ChannelSender,
     _route: super::ClientRouteGuard,
-    subscription: Arc<Mutex<Option<DeliveryReceipt>>>,
+    subscription: Arc<CriticalMutex<Option<DeliveryReceipt>>>,
 }
 
 struct NotificationRpcHandler {
     service: Arc<NotifyTransService>,
     local_device_id: Arc<dyn Fn() -> String + Send + Sync>,
-    routes: Mutex<HashMap<RouteKey, RouteState>>,
+    routes: CriticalMutex<HashMap<RouteKey, RouteState>>,
 }
 
 fn route_key(ctx: &ChannelContext) -> RouteKey {
@@ -37,20 +38,24 @@ fn route_key(ctx: &ChannelContext) -> RouteKey {
 
 impl RpcChannelHandler for NotificationRpcHandler {
     fn on_open(&self, ctx: &ChannelContext) {
-        let mut routes = self.routes.lock().unwrap();
+        let Ok(mut routes) = self.routes.lock() else {
+            return;
+        };
         routes.retain(|_, state| state.sender.is_open());
         routes.insert(
             route_key(ctx),
             RouteState {
                 sender: ctx.sender.clone(),
                 _route: self.service.attach_client_route(&ctx.peer.short_id.to_string()),
-                subscription: Arc::new(Mutex::new(None)),
+                subscription: Arc::new(CriticalMutex::new(None, "通知 RPC 订阅凭据")),
             },
         );
     }
 
     fn on_close(&self, ctx: &ChannelContext, _: CloseReason) {
-        let mut routes = self.routes.lock().unwrap();
+        let Ok(mut routes) = self.routes.lock() else {
+            return;
+        };
         let key = route_key(ctx);
         // 替换通道可能恰好复用线路标识，旧关闭回调不得删除仍有效的新租约。
         if routes
@@ -66,7 +71,7 @@ impl RpcChannelHandler for NotificationRpcHandler {
     }
 
     fn worker_poll(&self, ctx: &ChannelContext) -> Option<RpcWorkerPoll> {
-        self.routes.lock().unwrap().get(&route_key(ctx))?;
+        self.routes.lock().ok()?.get(&route_key(ctx))?;
         let service = self.service.clone();
         let sender = ctx.sender.clone();
         let peer = ctx.peer.short_id.to_string();
@@ -112,7 +117,7 @@ impl RpcChannelHandler for NotificationRpcHandler {
                     .unwrap_or(0) as i32;
                 if let Ok(key) = super::decode_encryption_key(encoded) {
                     let subscription = {
-                        let mut routes = self.routes.lock().unwrap();
+                        let mut routes = self.routes.lock()?;
                         let Some(state) = routes
                             .get_mut(&route_key(ctx))
                             .filter(|state| state.sender.lease_id() == ctx.sender.lease_id() && ctx.sender.is_open())
@@ -123,7 +128,7 @@ impl RpcChannelHandler for NotificationRpcHandler {
                     };
                     self.service.install_peer_encryption_key(&peer, key, number);
                     self.service.mark_peer_subscribing(&peer);
-                    let mut pending = subscription.lock().unwrap();
+                    let mut pending = subscription.lock()?;
                     if pending.as_ref().is_none_or(|receipt| receipt.snapshot().state == DeliveryState::NotSent) {
                         let id = (self.local_device_id)();
                         let id = if id.is_empty() {
@@ -186,7 +191,7 @@ pub(crate) fn register(
         Arc::new(NotificationRpcHandler {
             service,
             local_device_id,
-            routes: Mutex::new(HashMap::new()),
+            routes: CriticalMutex::new(HashMap::new(), "通知 RPC 路由表"),
         }),
     )?;
     registry.set_wlan_profile(

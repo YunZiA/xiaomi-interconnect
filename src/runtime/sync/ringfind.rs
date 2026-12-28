@@ -1,6 +1,7 @@
 //! 显式绑定到 [`Runtime`] 的出站查找响铃（RingFind，`com.milink.service:shared_channel`）路由（WLAN KCP + BLE GATT）。
 
 use super::ble_credentials::BleBusinessCredentials;
+use super::ServiceGeneration;
 use crate::continuity::identity::bootstrap::BootstrapPaths;
 use crate::runtime::Runtime;
 use crate::host::logging::{FallbackRoute, Reason, Stage, Timer};
@@ -9,20 +10,22 @@ use crate::services::ringfind::remote_state::{BleRingAttempt, RemoteRingPhase, R
 use std::sync::Arc;
 
 struct BleRingfindSessionGuard {
-    runtime: Arc<Runtime>,
+    generation: Arc<ServiceGeneration>,
     device_id_upper: String,
     attempt: Arc<BleRingAttempt>,
 }
 
 impl Drop for BleRingfindSessionGuard {
     fn drop(&mut self) {
-        let mut sessions = self.runtime.transport.ble_ringfind_sessions.lock().unwrap();
-        if sessions
-            .get(&self.device_id_upper)
-            .is_some_and(|existing| Arc::ptr_eq(existing, &self.attempt))
-        {
-            sessions.remove(&self.device_id_upper);
-        }
+        self.generation.sessions.with(|sessions| {
+            if sessions
+                .ble_ringfind_sessions
+                .get(&self.device_id_upper)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.attempt))
+            {
+                sessions.ble_ringfind_sessions.remove(&self.device_id_upper);
+            }
+        });
     }
 }
 impl Runtime {
@@ -37,8 +40,14 @@ impl Runtime {
             return;
         }
         if !start {
-            let active_ble = self.transport.ble_ringfind_sessions.lock().unwrap()
-                .get(&dev_id_upper).cloned();
+            let active_ble = self
+                .transport
+                .current_generation()
+                .and_then(|generation| {
+                    generation.sessions.with(|sessions| {
+                        sessions.ble_ringfind_sessions.get(&dev_id_upper).cloned()
+                    })
+                });
             if active_ble.is_some_and(|attempt| attempt.request_stop(token.clone())) {
                 return;
             }
@@ -48,27 +57,30 @@ impl Runtime {
         let mut sent_to_kcp = false;
         if kcp_route_available {
             // 账号切换先停总线再替换凭据，构造和入队须处于同一个宿主账号上下文。
-            let _account = self.account.credential_update.lock().unwrap();
-            let mut slot = self.transport.xiaomi_inbound.lock().unwrap();
-            if ring.remote_is_current(&token) && self.inbound_service_is_running(&mut slot) {
-                if let (Some(credential), Some(peer), Some(routes)) = (
-                    self.current_credential(),
-                    self.resolve_sdk_peer(target_device_id),
-                    self.engine.routing_handle(),
-                ) {
-                    let payload = crate::services::ringfind::packet::shared_command(
-                        &credential.user_id, &self.device_name(), crate::host::clock::unix_ms().to_string(), start,
-                    );
-                    // 直接确认 SDK 邮箱是否接收指令，宿主事件总线入队成功不代表真实路由可用。
-                    sent_to_kcp = match ring.queue_remote_delivery(&token, || Ok(routes.send_or_open_with_receipt(
-                        peer, "com.milink.service:shared_channel", payload, Some(0x30),
-                    )?)) {
-                        Ok(accepted) => accepted,
-                        Err(_) => {
-                            tracing::warn!("SDK 响铃通道未接受出站指令");
-                            false
-                        }
-                    };
+            if let (Ok(_account), Ok(mut slot)) = (
+                self.account.credential_update.lock(),
+                self.transport.xiaomi_inbound.lock(),
+            ) {
+                if ring.remote_is_current(&token) && self.inbound_service_is_running(&mut slot) {
+                    if let (Some(credential), Some(peer), Some(routes)) = (
+                        self.current_credential(),
+                        self.resolve_sdk_peer(target_device_id),
+                        self.engine.routing_handle(),
+                    ) {
+                        let payload = crate::services::ringfind::packet::shared_command(
+                            &credential.user_id, &self.device_name(), crate::host::clock::unix_ms().to_string(), start,
+                        );
+                        // 直接确认 SDK 邮箱是否接收指令，宿主事件总线入队成功不代表真实路由可用。
+                        sent_to_kcp = match ring.queue_remote_delivery(&token, || Ok(routes.send_or_open_with_receipt(
+                            peer, "com.milink.service:shared_channel", payload, Some(0x30),
+                        )?)) {
+                            Ok(accepted) => accepted,
+                            Err(_) => {
+                                tracing::warn!("SDK 响铃通道未接受出站指令");
+                                false
+                            }
+                        };
+                    }
                 }
             }
         }
@@ -109,11 +121,12 @@ impl Runtime {
             // 若本次响铃会话仍在同一连接上保活等待，直接唤醒它发送 StopRing，避免重连竞争 BLE。
             if let Some(attempt) = self
                 .transport
-                .ble_ringfind_sessions
-                .lock()
-                .unwrap()
-                .get(&dev_id_upper)
-                .cloned()
+                .current_generation()
+                .and_then(|generation| {
+                    generation.sessions.with(|sessions| {
+                        sessions.ble_ringfind_sessions.get(&dev_id_upper).cloned()
+                    })
+                })
             {
                 tracing::info!(%dev_id_upper, "Waking active BLE RingFind session to send StopRing");
                 if attempt.request_stop(token.clone()) { return; }
@@ -122,18 +135,24 @@ impl Runtime {
         let ble_endpoint = self.admitted_ble_route_endpoint(&dev_id_upper);
         let adapter = self.ble_central();
         let has_adapter = adapter.is_some();
-        if let (Some(endpoint), Some(adapter), Some(stop)) = (ble_endpoint.clone(), adapter, self.engine.stop_token()) {
+        if let (Some(endpoint), Some(adapter), Some(stop), Some(generation)) = (
+            ble_endpoint.clone(),
+            adapter,
+            self.engine.stop_token(),
+            self.transport.current_generation(),
+        ) {
             let runtime = Arc::clone(self);
             let account_generation = self.account_session_generation();
             let attempt = Arc::new(BleRingAttempt::new(ring.clone(), token.clone(), start));
             if start {
-                self.transport
-                    .ble_ringfind_sessions
-                    .lock()
-                    .unwrap()
-                    .insert(dev_id_upper.clone(), attempt.clone());
+                generation.sessions.with(|sessions| {
+                    sessions
+                        .ble_ringfind_sessions
+                        .insert(dev_id_upper.clone(), attempt.clone());
+                });
             }
             let worker_attempt = attempt.clone();
+            let worker_generation = Arc::clone(&generation);
             let thread_dev_id = dev_id_upper.clone();
             let trace = token.trace;
             let spawned = std::thread::Builder::new()
@@ -142,7 +161,7 @@ impl Runtime {
                     let timer = Timer::start(Stage::Ble);
                     let dev_id_upper = thread_dev_id;
                     let _session_guard = start.then(|| BleRingfindSessionGuard {
-                        runtime: Arc::clone(&runtime),
+                        generation: Arc::clone(&worker_generation),
                         device_id_upper: dev_id_upper.clone(),
                         attempt: worker_attempt.clone(),
                     });
@@ -206,9 +225,11 @@ impl Runtime {
                             }
                             let _ = stop.with_running(|| {
                                 anyhow::ensure!(runtime.account_session_generation() == account_generation, "响铃所属账号代次已撤销");
-                                runtime.transport.ble_authenticated_devices.lock().unwrap().insert(dev_id_upper.clone());
+                                let mut peers = worker_generation.peers.write()?;
+                                peers.ble_authenticated_devices.insert(dev_id_upper.clone());
                                 if let Some(learned) = learned_auth {
-                                    runtime.transport.ble_learned_d2d.lock().unwrap()
+                                    peers
+                                        .ble_learned_d2d
                                         .insert(dev_id_upper, (learned.session_key, learned.peer_key_index));
                                 }
                                 Ok(())
@@ -221,9 +242,15 @@ impl Runtime {
                 }));
             if let Err(err) = spawned {
                 tracing::warn!(%dev_id_upper, ?err, "无法创建 BLE 响铃后台线程");
-                let mut sessions = self.transport.ble_ringfind_sessions.lock().unwrap();
-                if sessions.get(&dev_id_upper).is_some_and(|current| Arc::ptr_eq(current, &attempt)) { sessions.remove(&dev_id_upper); }
-                drop(sessions);
+                generation.sessions.with(|sessions| {
+                    if sessions
+                        .ble_ringfind_sessions
+                        .get(&dev_id_upper)
+                        .is_some_and(|current| Arc::ptr_eq(current, &attempt))
+                    {
+                        sessions.ble_ringfind_sessions.remove(&dev_id_upper);
+                    }
+                });
                 ring.remote_failure(&token, RemoteRingPhase::Failed, format!("无法启动蓝牙响铃任务：{err}"));
             }
         } else {

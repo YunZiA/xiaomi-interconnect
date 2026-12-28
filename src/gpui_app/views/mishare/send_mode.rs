@@ -102,6 +102,11 @@ impl MiShareView {
             return None;
         };
         let tint = if direct { palette.warning } else { palette.accent };
+        let hint_color = if direct {
+            palette.warning_fg
+        } else {
+            palette.accent
+        };
         let hint = if direct {
             tr(
                 "仅本次使用 P2P，可能断开当前 Wi-Fi，结束后尝试恢复",
@@ -115,7 +120,8 @@ impl MiShareView {
                 div()
                     .debug_selector(|| "mishare-pending-send-banner".into())
                     .w_full()
-                    .h(px(52.0))
+                    .min_h(px(52.0))
+                    .py_2()
                     .px_3()
                     .rounded(px(RADIUS_CARD))
                     .bg(if direct { palette.warning_bg } else { palette.accent_bg })
@@ -133,8 +139,15 @@ impl MiShareView {
                                     .child(title),
                             )
                             .child(
-                                div().w_full().truncate().text_size(px(FONT_CAPTION)).text_color(tint)
-                                    .when(direct, |row| row.debug_selector(|| "mishare-direct-warning".into()))
+                                // 直连断网风险提示允许自然折行，完整展示风险内容并使用高对比度前景色。
+                                div()
+                                    .w_full()
+                                    .when(!direct, |row| row.truncate())
+                                    .text_size(px(FONT_CAPTION))
+                                    .text_color(hint_color)
+                                    .when(direct, |row| {
+                                        row.debug_selector(|| "mishare-direct-warning".into())
+                                    })
                                     .child(hint),
                             ),
                     )

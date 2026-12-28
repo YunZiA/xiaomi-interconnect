@@ -2,7 +2,6 @@
 
 use super::{corewlan_wifi_interface_name, ipv4_interfaces, preferred_lan_ssid, run_command_bounded};
 use anyhow::{ensure, Result};
-use objc2::{msg_send, rc::autoreleasepool, runtime::{AnyClass, AnyObject, Bool}};
 use std::{process::Command, time::Duration};
 
 /// 一次性恢复线索。没有原 SSID 或用户后续更换了网络时，不可猜测应该连接哪个网络。
@@ -37,17 +36,10 @@ impl WifiReturnPath {
         if cancelled() {
             return Ok(());
         }
-        let idle = autoreleasepool(|_| {
-            let cls = AnyClass::get(c"CWWiFiClient")?;
-            let client: *mut AnyObject = unsafe { msg_send![cls, sharedWiFiClient] };
-            if client.is_null() { return None; }
-            let iface: *mut AnyObject = unsafe { msg_send![client, interface] };
-            if iface.is_null() { return None; }
-            let power: Bool = unsafe { msg_send![iface, powerOn] };
-            if !power.as_bool() { return None; }
-            let channel: *mut AnyObject = unsafe { msg_send![iface, wlanChannel] };
-            Some(channel.is_null())
-        });
+        let idle = crate::corewlan::with_default_interface(|iface| {
+            iface.power_on().then(|| !iface.has_wlan_channel())
+        })
+        .flatten();
         let Some(no_channel) = idle else { return Ok(()) };
         let idle = no_channel && ipv4_interfaces().is_ok_and(|interfaces| {
             !interfaces.iter().any(|iface| iface.name == self.iface)

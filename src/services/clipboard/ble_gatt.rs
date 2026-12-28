@@ -1710,10 +1710,7 @@ mod tests {
             .unwrap(),
             (9, vec![0x22; 32])
         );
-    }
 
-    #[test]
-    fn missing_or_rejected_proxy_cannot_open_a_clipboard_channel() {
         let missing = ResponseOfCreateProxyChannel::default();
         assert!(decode_proxy_response(
             CHANNEL_PROTOCOL_RESPONSE_CREATE_PROXY_CHANNEL,

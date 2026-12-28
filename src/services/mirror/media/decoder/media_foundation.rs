@@ -13,23 +13,29 @@ pub struct WindowsMfDecoder {
     layout: Option<MfLayout>,
 }
 
+// SAFETY: `WindowsMfDecoder` 在多线程 COM 套间（MTA）中创建并独占 `IMFTransform` 实例，
+// 所有配置与解码调用均经由 `&mut self` 串行访问，跨线程转移所有权安全。
 unsafe impl Send for WindowsMfDecoder {}
 
 /// 参照 Microsoft Learn 的 MF_MT_MINIMUM_DISPLAY_APERTURE 和 MF_MT_DEFAULT_STRIDE。
 /// IMFMediaBuffer::Lock 读取连续表示，按媒体类型给出的默认行距解释。
 fn output_layout(media: &IMFMediaType, nv12: bool) -> Option<MfLayout> {
+    // SAFETY: `media` 为有效 `IMFMediaType` COM 引用，查询已知静态属性 GUID。
     let size = unsafe { media.GetUINT64(&MF_MT_FRAME_SIZE) }.ok()?;
+    // SAFETY: `media` 为有效 `IMFMediaType` COM 引用，查询默认行距属性。
     let stride = unsafe { media.GetUINT32(&MF_MT_DEFAULT_STRIDE) }.ok();
     let areas = [MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_GEOMETRIC_APERTURE]
         .into_iter()
         .filter_map(|key| {
             let mut bytes = [0u8; std::mem::size_of::<MFVideoArea>()];
             let mut len = 0;
+            // SAFETY: `bytes` 缓冲区长度等于 `size_of::<MFVideoArea>()`，用于接收只读属性字节。
             unsafe { media.GetBlob(&key, &mut bytes, Some(&mut len)) }.ok()?;
             if len as usize != bytes.len() {
                 return None;
             }
             // MFVideoArea 只有整数成员，字节数组不保证结构体对齐。小数起点向内取整。
+            // SAFETY: 已校验 `len == size_of::<MFVideoArea>()`，`MFVideoArea` 为纯整数 POD 布局，非对齐读取安全。
             let area = unsafe { bytes.as_ptr().cast::<MFVideoArea>().read_unaligned() };
             let dx = i32::from(area.OffsetX.fract != 0);
             let dy = i32::from(area.OffsetY.fract != 0);
@@ -51,16 +57,21 @@ fn output_layout(media: &IMFMediaType, nv12: bool) -> Option<MfLayout> {
 
 /// 仅在锁有效期间借用解码缓冲区，空指针或残帧也必须释放成功取得的锁。
 fn copy_sample(sample: &IMFSample, layout: &MfLayout) -> Option<DecodedYuvFrame> {
+    // SAFETY: `sample` 为有效 `IMFSample` COM 引用，转换为连续 `IMFMediaBuffer`。
     let buffer = unsafe { sample.ConvertToContiguousBuffer() }.ok()?;
     let mut ptr = std::ptr::null_mut();
     let mut len = 0;
+    // SAFETY: `buffer` 有效，锁定后将在本函数返回前配对调用 `Unlock`。
     unsafe { buffer.Lock(&mut ptr, None, Some(&mut len)) }.ok()?;
     let frame = if !ptr.is_null() && len >= layout.buffer_size() {
+        // SAFETY: `buffer.Lock` 刚成功返回且校验 `!ptr.is_null() && len >= layout.buffer_size()`，
+        // 切片借用严格限定在 `Unlock()` 之前。
         let bytes = unsafe { std::slice::from_raw_parts(ptr, layout.buffer_size() as usize) };
         layout.copy_frame(bytes)
     } else {
         None
     };
+    // SAFETY: 与上方成功的 `buffer.Lock` 严格成对释放。
     let _ = unsafe { buffer.Unlock() };
     frame
 }
@@ -78,6 +89,8 @@ impl WindowsMfDecoder {
             CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
         };
 
+        // SAFETY: 初始化多线程 COM 套间与 Media Foundation 运行时，按 H.264/HEVC MFT CLSID 创建
+        // 进程内 `IMFTransform` 并完成输入/输出媒体类型协商。
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup((2 << 16) | MF_API_VERSION, MFSTARTUP_NOSOCKET).ok()?;
@@ -127,20 +140,29 @@ impl WindowsMfDecoder {
         }
     }
 
-    unsafe fn negotiate_output_type(&mut self) -> Option<()> {
+    fn negotiate_output_type(&mut self) -> Option<()> {
         self.layout = None;
         let mut idx = 0u32;
-        while let Ok(out_type) = unsafe { self.transform.GetOutputAvailableType(0, idx) } {
+        loop {
+            // SAFETY: `self.transform` 为有效 `IMFTransform` COM 实例，枚举第 `idx` 个可用输出类型。
+            let Ok(out_type) = (unsafe { self.transform.GetOutputAvailableType(0, idx) }) else {
+                break;
+            };
             idx += 1;
+            // SAFETY: `out_type` 为刚获取的有效 `IMFMediaType` COM 引用。
             let Ok(sub) = (unsafe { out_type.GetGUID(&MF_MT_SUBTYPE) }) else {
                 continue;
             };
-            if (sub == MFVideoFormat_IYUV || sub == MFVideoFormat_NV12)
-                && unsafe { self.transform.SetOutputType(0, &out_type, 0) }.is_ok()
-            {
-                let current = unsafe { self.transform.GetOutputCurrentType(0) }.unwrap_or(out_type);
-                self.layout = output_layout(&current, sub == MFVideoFormat_NV12);
-                return Some(());
+            if sub == MFVideoFormat_IYUV || sub == MFVideoFormat_NV12 {
+                // SAFETY: `self.transform` 与 `out_type` 均为有效 COM 对象，设置输出流媒体类型。
+                let set_ok = unsafe { self.transform.SetOutputType(0, &out_type, 0) }.is_ok();
+                if set_ok {
+                    // SAFETY: 设置输出类型成功后查询当前生效的输出 `IMFMediaType`。
+                    let current =
+                        unsafe { self.transform.GetOutputCurrentType(0) }.unwrap_or(out_type);
+                    self.layout = output_layout(&current, sub == MFVideoFormat_NV12);
+                    return Some(());
+                }
             }
         }
         None
@@ -166,6 +188,8 @@ impl WindowsMfDecoder {
         if annex_b.is_empty() {
             return true;
         }
+        // SAFETY: `self.transform` 由 `self` 独占且有效；输入缓冲区按 `annex_b.len()` 精确分配、加锁拷贝后立即解锁，
+        // `ManuallyDrop` 持有的输出 COM 样本在同轮迭代通过 `ManuallyDrop::take` 回收所有权。
         unsafe {
             let Ok(len) = u32::try_from(annex_b.len()) else {
                 return false;

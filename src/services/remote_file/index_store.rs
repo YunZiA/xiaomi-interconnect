@@ -303,10 +303,12 @@ impl RemoteFileService {
     }
 
     fn update_indexed_file_count(&self, norm_id: &str, total: usize) {
-        let mut dev_guard = self.devices.write().unwrap();
-        if let Some(state) = dev_guard.get_mut(norm_id) {
-            state.indexed_file_count = total;
-            state.updated_at_ms = unix_ms_i64();
+        let Ok(mut session) = self.session.write() else {
+            return;
+        };
+        if let Some(ctx) = session.devices.get_mut(norm_id) {
+            ctx.state.indexed_file_count = total;
+            ctx.state.updated_at_ms = unix_ms_i64();
         }
     }
 
@@ -321,16 +323,20 @@ impl RemoteFileService {
         if paths.is_empty() {
             return;
         }
-        if let Some(state) = self.devices.write().unwrap().get_mut(norm_id) {
-            if state.storage_info.is_empty() {
-                state.storage_info = paths;
+        if let Ok(mut session) = self.session.write() {
+            if let Some(ctx) = session.devices.get_mut(norm_id) {
+                if ctx.state.storage_info.is_empty() {
+                    ctx.state.storage_info = paths;
+                }
             }
         }
     }
 
     /// 仅加载轻量存储卷信息和磁盘索引存在性/条数，不在 `register_peer` 时解析全量索引。
     pub(super) fn load_disk_metadata_only(&self, raw_device_id: &str) {
-        let _cache = self.cache_lock.lock().unwrap();
+        let Ok(_cache) = self.cache_lock.lock() else {
+            return;
+        };
         let norm_id = canonical_peer_key(raw_device_id);
         if norm_id.is_empty() {
             return;
@@ -341,8 +347,10 @@ impl RemoteFileService {
         if db_path.is_file() {
             if let Ok(conn) = open_ro_at(&db_path) {
                 if let Ok(count) = count_entries_in_conn(&conn) {
-                    if let Some(state) = self.devices.write().unwrap().get_mut(&norm_id) {
-                        state.indexed_file_count = count;
+                    if let Ok(mut session) = self.session.write() {
+                        if let Some(ctx) = session.devices.get_mut(&norm_id) {
+                            ctx.state.indexed_file_count = count;
+                        }
                     }
                     return;
                 }
@@ -356,8 +364,10 @@ impl RemoteFileService {
         let has_media_db =
             std::fs::metadata(&media_db).is_ok_and(|meta| meta.is_file() && meta.len() > 0);
         if has_legacy_json || has_media_db {
-            if let Some(state) = self.devices.write().unwrap().get_mut(&norm_id) {
-                state.indexed_file_count = state.indexed_file_count.max(1);
+            if let Ok(mut session) = self.session.write() {
+                if let Some(ctx) = session.devices.get_mut(&norm_id) {
+                    ctx.state.indexed_file_count = ctx.state.indexed_file_count.max(1);
+                }
             }
         }
     }
@@ -411,7 +421,9 @@ impl RemoteFileService {
     }
 
     pub(super) fn ensure_index_ready(&self, raw_device_id: &str) -> bool {
-        let _cache = self.cache_lock.lock().unwrap();
+        let Ok(_cache) = self.cache_lock.lock() else {
+            return false;
+        };
         let norm_id = canonical_peer_key(raw_device_id);
         if norm_id.is_empty() {
             return false;
@@ -457,7 +469,7 @@ impl RemoteFileService {
         entries: impl IntoIterator<Item = RemoteFileEntry>,
         ensure_ancestors: bool,
     ) -> Result<usize> {
-        let _cache = self.cache_lock.lock().unwrap();
+        let _cache = self.cache_lock.lock()?;
         let norm_id = canonical_peer_key(raw_device_id);
         if norm_id.is_empty() {
             return Ok(0);
@@ -476,7 +488,7 @@ impl RemoteFileService {
         removals: &[String],
         additions: Vec<RemoteFileEntry>,
     ) -> Result<usize> {
-        let _cache = self.cache_lock.lock().unwrap();
+        let _cache = self.cache_lock.lock()?;
         let norm_id = canonical_peer_key(raw_device_id);
         if norm_id.is_empty() || (removals.is_empty() && additions.is_empty()) {
             return Ok(0);
@@ -650,7 +662,7 @@ impl RemoteFileService {
         norm_path: &str,
         is_dir: bool,
     ) -> Result<usize> {
-        let _cache = self.cache_lock.lock().unwrap();
+        let _cache = self.cache_lock.lock()?;
         let norm_id = canonical_peer_key(raw_device_id);
         if norm_id.is_empty() || !self.ensure_index_ready_locked(&norm_id) {
             return Ok(0);
@@ -679,7 +691,7 @@ impl RemoteFileService {
         dst: &str,
         mount: Option<&str>,
     ) -> Result<usize> {
-        let _cache = self.cache_lock.lock().unwrap();
+        let _cache = self.cache_lock.lock()?;
         let norm_id = canonical_peer_key(raw_device_id);
         if norm_id.is_empty() || !self.ensure_index_ready_locked(&norm_id) {
             return Ok(0);

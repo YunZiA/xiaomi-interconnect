@@ -3,6 +3,9 @@
 //! 负责进程单实例仲裁、后台 Runtime 生命周期、本地 IPC 服务端、三端原生系统托盘，
 //! 以及按需拉起/唤醒/回收独立 `--ui` 界面进程。
 
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 mod confirm_spawn;
 mod event_loop;
 mod single_instance;

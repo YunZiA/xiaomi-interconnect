@@ -365,4 +365,12 @@ mod tests {
         };
         assert!(!idle_wifi.switches_primary_wifi_for(P2pAction::JoinLegacySwitchSta));
     }
+
+    #[test]
+    fn physical_interface_lease_is_exclusive_and_released() {
+        let token = P2pSessionToken::acquire().unwrap();
+        assert!(P2pSessionToken::acquire().is_err());
+        drop(token);
+        assert!(P2pSessionToken::acquire().is_ok());
+    }
 }

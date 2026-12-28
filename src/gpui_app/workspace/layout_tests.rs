@@ -471,5 +471,117 @@ fn clipboard_header_groups_actions_and_aligns_trailing_icon(cx: &mut TestAppCont
         cx.debug_bounds("clipboard-clear").is_none(),
         "点击尾端图标按钮应正常切换为确认清空按钮"
     );
+    assert!(
+        cx.debug_bounds("clipboard-clear-confirm").is_some(),
+        "确认态应展示写明范围与条数的清空胶囊"
+    );
     let _ = root;
+}
+
+#[gpui::test]
+fn clipboard_clear_hides_on_filter_or_search_and_when_only_favorites_remain(
+    cx: &mut TestAppContext,
+) {
+    let backend = TestBackend::new();
+    backend.client.system().shutdown();
+    let items = vec![
+        crate::application_api::ClipboardItemView::from_json(&serde_json::json!({
+            "id": 1,
+            "content": "示例非收藏记录一",
+            "mime_type": "text/plain",
+            "is_favorite": false,
+        })),
+        crate::application_api::ClipboardItemView::from_json(&serde_json::json!({
+            "id": 2,
+            "content": "示例收藏记录",
+            "mime_type": "text/plain",
+            "is_favorite": true,
+        })),
+    ];
+    let initial_items = items.clone();
+    let (root, cx) = cx.add_window_view(|_, cx| {
+        let services = ViewServices::with_snapshot(
+            backend.client.clone(),
+            AppSnapshot {
+                logged_in: true,
+                history: initial_items.into(),
+                history_clearable_count: 1,
+                history_has_favorites: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        let mut root = InterconnectWorkspace::with_services(services, cx);
+        root.route.nav = SidebarNavItem::Clipboard;
+        root
+    });
+    let restore_history = |root: &Entity<InterconnectWorkspace>,
+                           cx: &mut gpui::VisualTestContext| {
+        root.update(cx, |root, cx| {
+            root.update_snapshot(Domain::Clipboard, cx, |snapshot| {
+                snapshot.history = items.clone().into();
+                snapshot.history_clearable_count = 1;
+                snapshot.history_has_favorites = true;
+            });
+        });
+        cx.run_until_parked();
+    };
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
+    cx.run_until_parked();
+
+    // 默认「全部」且无搜索词时展示清空按钮，点击进入确认态。
+    let clear = cx.debug_bounds("clipboard-clear").unwrap();
+    cx.simulate_click(clear.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("clipboard-clear").is_none());
+    assert!(cx.debug_bounds("clipboard-clear-confirm").is_some());
+
+    // 切换分类筛选后隐藏清空入口并重置确认态（即便筛选结果仍有非收藏项）。
+    let second_filter = cx.debug_bounds("page-filter-label-1").unwrap();
+    cx.simulate_click(second_filter.center(), Default::default());
+    cx.run_until_parked();
+    restore_history(&root, cx);
+    assert!(cx.debug_bounds("clipboard-clear").is_none());
+    assert!(cx.debug_bounds("clipboard-clear-confirm").is_none());
+
+    // 切回「全部」并收到查询结果后恢复图标态，不再停留在确认态。
+    let all_filter = cx.debug_bounds("page-filter-label-0").unwrap();
+    cx.simulate_click(all_filter.center(), Default::default());
+    cx.run_until_parked();
+    restore_history(&root, cx);
+    let clear = cx.debug_bounds("clipboard-clear").unwrap();
+    assert!(cx.debug_bounds("clipboard-clear-confirm").is_none());
+
+    // 进入确认态后输入搜索词，清空入口隐藏并重置确认态。
+    cx.simulate_click(clear.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("clipboard-clear-confirm").is_some());
+    let search = cx.debug_bounds("page-search").unwrap();
+    cx.simulate_click(search.center(), Default::default());
+    cx.simulate_keystrokes("x");
+    cx.run_until_parked();
+    restore_history(&root, cx);
+    assert!(cx.debug_bounds("clipboard-clear").is_none());
+    assert!(cx.debug_bounds("clipboard-clear-confirm").is_none());
+
+    // 清空搜索词并收到查询结果后恢复图标态。
+    let search_clear = cx.debug_bounds("page-search-clear").unwrap();
+    cx.simulate_click(search_clear.center(), Default::default());
+    cx.run_until_parked();
+    restore_history(&root, cx);
+    assert!(cx.debug_bounds("clipboard-clear").is_some());
+
+    // 当剩余记录全部为收藏（无可清空项）时隐藏清空入口。
+    root.update(cx, |root, cx| {
+        root.update_snapshot(Domain::Clipboard, cx, |snapshot| {
+            for item in snapshot.history.iter_mut() {
+                item.is_favorite = true;
+            }
+            snapshot.history_clearable_count = 0;
+            snapshot.history_has_favorites = true;
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("clipboard-clear").is_none());
+    assert!(cx.debug_bounds("clipboard-clear-confirm").is_none());
 }

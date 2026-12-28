@@ -65,6 +65,14 @@ pub fn ui_switch_row_enabled(
     div()
         .id(id)
         .debug_selector(|| id.into())
+        .role(gpui::Role::Switch)
+        .aria_label(title)
+        .when_some(subtitle, |s, sub| s.aria_description(sub))
+        .aria_toggled(if checked {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
         .w_full()
         .py_2()
         .min_h(px(46.0))
@@ -112,4 +120,78 @@ pub fn ui_switch_row_enabled(
                 })
             })
         }))
+}
+
+/// 高危开关行：左侧标题与风险副标题不可点击，仅右侧开关滑轨本身响应点击并承载 Switch 语义，
+/// 降低误触整行文字导致破坏性状态切换的概率。
+#[allow(clippy::too_many_arguments)]
+pub fn ui_switch_control_row(
+    id: &'static str,
+    title: &'static str,
+    subtitle: Option<&'static str>,
+    checked: bool,
+    enabled: bool,
+    last: bool,
+    palette: ThemePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let track = switch_track(checked, palette)
+        .id(id)
+        .debug_selector(|| id.into())
+        .role(gpui::Role::Switch)
+        .aria_label(title)
+        .when_some(subtitle, |s, sub| s.aria_description(sub))
+        .aria_toggled(if checked {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
+        .when(enabled, |track| {
+            track
+                .cursor_pointer()
+                .hover(move |s| {
+                    s.bg(if checked {
+                        palette.accent_hover
+                    } else {
+                        palette.switch_off_bg.blend(palette.selection_overlay)
+                    })
+                })
+                .on_click(on_click)
+        });
+
+    div()
+        .w_full()
+        .py_2()
+        .min_h(px(46.0))
+        .when(!last, |row| {
+            row.border_b_1().border_color(palette.surface_hover)
+        })
+        .when(!enabled, |s| s.opacity(0.45))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_size(px(FONT_BODY_LG))
+                        .text_color(palette.text_primary)
+                        .child(title),
+                )
+                .when_some(subtitle, |el, sub| {
+                    el.child(
+                        div()
+                            .text_size(px(FONT_CAPTION))
+                            .text_color(palette.text_secondary)
+                            .child(sub),
+                    )
+                }),
+        )
+        .child(track)
 }

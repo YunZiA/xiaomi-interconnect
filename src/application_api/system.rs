@@ -5,7 +5,7 @@ impl SystemApi<'_> {
     pub(crate) fn shutdown(&self) {
         if let Some(ipc) = self.0.ipc_client() {
             // 服务端可能在处理退出命令时立即断开连接，忽略断连错误即可。
-            let _ = ipc.request_blocking(crate::ipc::protocol::RpcRequest::SystemShutdown);
+            let _ = ipc.call_blocking(crate::ipc::protocol::system_rpc::SystemShutdown);
             return;
         }
         if let Some(rt) = self.0.runtime() {
@@ -48,7 +48,7 @@ impl SystemApi<'_> {
 
         if let Some(ipc) = self.0.ipc_client() {
             let _ = ipc
-                .request_async(crate::ipc::protocol::RpcRequest::SystemRefreshFirewallCache)
+                .call_async(crate::ipc::protocol::system_rpc::RefreshFirewallCache)
                 .await;
         } else if let Some(rt) = self.0.runtime() {
             crate::platform::firewall::invalidate_firewall_cache();

@@ -6,11 +6,11 @@ use super::{
 use crate::{
     delivery::{ClaimedDelivery, DeliveryFailure, DeliveryReceipt, PendingDelivery},
     domain::channel::{ChannelLeaseKey, ChannelSnapshot, ChannelState, CloseReason},
-    util::state_watch::StateWatch,
+    util::{lock_policy::LatchMutex, state_watch::StateWatch},
 };
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, Weak, atomic::{AtomicU64, Ordering}},
+    sync::{Arc, Weak, atomic::{AtomicU64, Ordering}},
     time::Duration,
 };
 
@@ -19,7 +19,7 @@ static NEXT_LEASE_KEY: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct ChannelMailbox {
     key: ChannelLeaseKey,
-    queue: Mutex<VecDeque<QueuedRpc>>,
+    queue: LatchMutex<VecDeque<QueuedRpc>>,
     state: StateWatch<ChannelSnapshot>,
 }
 
@@ -33,7 +33,7 @@ impl Default for ChannelMailbox {
     fn default() -> Self {
         Self {
             key: ChannelLeaseKey(NEXT_LEASE_KEY.fetch_add(1, Ordering::Relaxed)),
-            queue: Mutex::default(),
+            queue: LatchMutex::default(),
             state: StateWatch::new(ChannelSnapshot::default()),
         }
     }
@@ -52,7 +52,7 @@ pub(super) type RouteKey = (String, String, RouteSlot);
 #[derive(Clone)]
 pub struct ChannelLeaseId(
     Weak<ChannelMailbox>,
-    Weak<Mutex<HashMap<RouteKey, Mailbox>>>,
+    Weak<LatchMutex<HashMap<RouteKey, Mailbox>>>,
     ChannelLeaseKey,
 );
 
@@ -71,7 +71,7 @@ impl std::fmt::Debug for ChannelLeaseId {
 impl ChannelLeaseId {
     pub(super) fn new(
         mailbox: &Mailbox,
-        routes: &Arc<Mutex<HashMap<RouteKey, Mailbox>>>,
+        routes: &Arc<LatchMutex<HashMap<RouteKey, Mailbox>>>,
     ) -> Self {
         Self(Arc::downgrade(mailbox), Arc::downgrade(routes), mailbox.key)
     }
@@ -84,9 +84,10 @@ impl ChannelLeaseId {
     }
     pub(crate) fn failed(&self, status: Option<u32>, detail: String) {
         if let (Some(mailbox), Some(routes)) = (self.0.upgrade(), self.1.upgrade()) {
-            let mut routes = routes.lock().unwrap_or_else(|e| e.into_inner());
-            mailbox.fail(status, detail);
-            routes.retain(|_, entry| !Arc::ptr_eq(entry, &mailbox));
+            routes.with(|routes| {
+                mailbox.fail(status, detail);
+                routes.retain(|_, entry| !Arc::ptr_eq(entry, &mailbox));
+            });
         }
     }
 }
@@ -130,9 +131,10 @@ impl ChannelMailbox {
         })
     }
     pub(super) fn can_accept(&self, limits: QueueLimits, size: usize) -> bool {
-        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        queue.retain(|item| item.delivery.is_queued());
-        !self.snapshot().state.is_terminal() && Self::fits(&queue, limits, size)
+        self.queue.with(|queue| {
+            queue.retain(|item| item.delivery.is_queued());
+            !self.snapshot().state.is_terminal() && Self::fits(queue, limits, size)
+        })
     }
     fn fits(queue: &VecDeque<QueuedRpc>, limits: QueueLimits, size: usize) -> bool {
         let used = queue
@@ -154,42 +156,43 @@ impl ChannelMailbox {
         bytes: Vec<u8>,
         allow_handoff: bool,
     ) -> Result<DeliveryReceipt, ChannelSendError> {
-        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if self.snapshot().state.is_terminal() {
-            return Err(ChannelSendError::Closed(bytes));
-        }
-        queue.retain(|item| item.delivery.is_queued());
-        if !Self::fits(&queue, limits, bytes.len()) {
-            return Err(ChannelSendError::Backpressure(bytes));
-        }
-        let pending = PendingDelivery::new(bytes);
-        let receipt = pending.receipt();
-        queue.push_back(QueuedRpc { delivery: pending, allow_handoff });
-        Ok(receipt)
+        self.queue.with(|queue| {
+            if self.snapshot().state.is_terminal() {
+                return Err(ChannelSendError::Closed(bytes));
+            }
+            queue.retain(|item| item.delivery.is_queued());
+            if !Self::fits(queue, limits, bytes.len()) {
+                return Err(ChannelSendError::Backpressure(bytes));
+            }
+            let pending = PendingDelivery::new(bytes);
+            let receipt = pending.receipt();
+            queue.push_back(QueuedRpc { delivery: pending, allow_handoff });
+            Ok(receipt)
+        })
     }
     pub(super) fn claim(&self, lease: ChannelLeaseKey) -> Vec<ClaimedDelivery> {
-        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if self.snapshot().state.is_terminal() {
-            return Vec::new();
-        }
-        queue.drain(..).filter_map(|item| item.delivery.claim_for(Some(lease))).collect()
+        self.queue.with(|queue| {
+            if self.snapshot().state.is_terminal() {
+                return Vec::new();
+            }
+            queue.drain(..).filter_map(|item| item.delivery.claim_for(Some(lease))).collect()
+        })
     }
     pub(super) fn replace_with(&self, next: &Self) {
-        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        queue.retain(|item| {
-            if !item.allow_handoff {
-                item.delivery.not_sent(DeliveryFailure::ChannelClosed {
-                    reason: Some(CloseReason::Replaced), wire_status: None, detail: None,
-                });
-                return false;
-            }
-            item.delivery.is_queued()
+        let (mut handed, handed_off) = self.queue.with(|queue| {
+            queue.retain(|item| {
+                if !item.allow_handoff {
+                    item.delivery.not_sent(DeliveryFailure::ChannelClosed {
+                        reason: Some(CloseReason::Replaced), wire_status: None, detail: None,
+                    });
+                    return false;
+                }
+                item.delivery.is_queued()
+            });
+            let handed_off = !queue.is_empty();
+            (std::mem::take(queue), handed_off)
         });
-        let handed_off = !queue.is_empty();
-        next.queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .append(&mut queue);
+        next.queue.with(|target| target.append(&mut handed));
         self.finish(
             ChannelState::Superseded,
             CloseReason::Replaced,
@@ -199,45 +202,48 @@ impl ChannelMailbox {
         );
     }
     pub(super) fn close(&self, reason: CloseReason) {
-        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        self.finish(ChannelState::Closed, reason, None, None, false);
-        self.settle_queue(&mut queue);
+        self.queue.with(|queue| {
+            self.finish(ChannelState::Closed, reason, None, None, false);
+            self.settle_queue(queue);
+        });
     }
     pub(super) fn abandoned(&self) {
-        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if self.snapshot().was_established {
-            self.finish(
-                ChannelState::Closed,
-                CloseReason::LocalClosed,
-                None,
-                None,
-                false,
-            );
-        } else {
-            self.finish(
-                ChannelState::Failed,
-                CloseReason::TransportError,
-                None,
-                None,
-                false,
-            );
-        }
-        self.settle_queue(&mut queue);
+        self.queue.with(|queue| {
+            if self.snapshot().was_established {
+                self.finish(
+                    ChannelState::Closed,
+                    CloseReason::LocalClosed,
+                    None,
+                    None,
+                    false,
+                );
+            } else {
+                self.finish(
+                    ChannelState::Failed,
+                    CloseReason::TransportError,
+                    None,
+                    None,
+                    false,
+                );
+            }
+            self.settle_queue(queue);
+        });
     }
     fn fail(&self, status: Option<u32>, detail: String) {
-        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        self.state.update(|s| {
-            // 工作者未能调度时守卫可能先析构；只允许补全本租约尚未记录的失败详情。
-            if s.state.is_terminal() && !(s.state == ChannelState::Failed && s.detail.is_none()) {
-                return;
-            }
-            s.revision += 1;
-            s.state = ChannelState::Failed;
-            s.close_reason = Some(CloseReason::TransportError);
-            s.wire_status = status;
-            s.detail = Some(detail);
+        self.queue.with(|queue| {
+            self.state.update(|s| {
+                // 工作者未能调度时守卫可能先析构；只允许补全本租约尚未记录的失败详情。
+                if s.state.is_terminal() && !(s.state == ChannelState::Failed && s.detail.is_none()) {
+                    return;
+                }
+                s.revision += 1;
+                s.state = ChannelState::Failed;
+                s.close_reason = Some(CloseReason::TransportError);
+                s.wire_status = status;
+                s.detail = Some(detail);
+            });
+            self.settle_queue(queue);
         });
-        self.settle_queue(&mut queue);
     }
     fn settle_queue(&self, queue: &mut VecDeque<QueuedRpc>) {
         let snapshot = self.snapshot();

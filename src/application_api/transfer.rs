@@ -1,8 +1,8 @@
 use super::{
     client::{ClientBackend, TransferApi},
-    AppClient, AppError, AppResult, MiShareSendMode, MiShareTransferView, TransferState, Update,
+    AppError, AppResult, MiShareSendMode, MiShareTransferView, TransferState, Update,
 };
-use crate::ipc::protocol::{RpcRequest, RpcResponse};
+use crate::ipc::protocol::transfer_rpc;
 use std::path::PathBuf;
 
 /// 已登记的本地任务号。对端同意接收、业务完成分别由任务的传输阶段和终态表示。
@@ -21,15 +21,20 @@ impl TransferApi<'_> {
             return Err(AppError::InvalidInput);
         }
         if let Some(ipc) = self.0.ipc_client() {
-            let request = match mode {
-                MiShareSendMode::Auto => RpcRequest::TransferSendFiles { target, paths },
-                MiShareSendMode::P2pOnly { device_mode, account_generation } => RpcRequest::TransferSendDirect {
-                    target: target.ok_or(AppError::InvalidInput)?, paths, device_mode, account_generation,
-                },
-            };
-            return match ipc.request_async(request).await? {
-                RpcResponse::AcceptedTransfers { ids } => Ok(AcceptedTransfers { ids }),
-                _ => Err(AppClient::unexpected_ipc_response()),
+            return match mode {
+                MiShareSendMode::Auto => ipc.call_async(transfer_rpc::SendFiles { target, paths }).await,
+                MiShareSendMode::P2pOnly {
+                    device_mode,
+                    account_generation,
+                } => {
+                    ipc.call_async(transfer_rpc::SendDirect {
+                        target: target.ok_or(AppError::InvalidInput)?,
+                        paths,
+                        device_mode,
+                        account_generation,
+                    })
+                    .await
+                }
             };
         }
         self.0
@@ -44,10 +49,7 @@ impl TransferApi<'_> {
 
     pub(crate) fn list(&self) -> Vec<MiShareTransferView> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_blocking(RpcRequest::TransferList) {
-                Ok(RpcResponse::Transfers(items)) => items,
-                _ => Vec::new(),
-            };
+            return ipc.call_blocking(transfer_rpc::List).unwrap_or_default();
         }
         self.0
             .runtime()
@@ -61,10 +63,10 @@ impl TransferApi<'_> {
 
     pub(crate) fn task(&self, id: &str) -> Option<MiShareTransferView> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_blocking(RpcRequest::TransferTask { id: id.to_owned() }) {
-                Ok(RpcResponse::TransferTask(item)) => item,
-                _ => None,
-            };
+            return ipc
+                .call_blocking(transfer_rpc::Task { id: id.to_owned() })
+                .ok()
+                .flatten();
         }
         self.0
             .runtime()
@@ -108,20 +110,14 @@ impl TransferApi<'_> {
 
     pub(crate) async fn clear(&self) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_async(RpcRequest::TransferClear).await? {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(transfer_rpc::Clear).await;
         }
         self.0.run(|rt| Ok(rt.clear_mishare_transfers()?)).await
     }
 
     pub(crate) async fn cancel(&self, id: String) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_async(RpcRequest::TransferCancel { id }).await? {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(transfer_rpc::Cancel { id }).await;
         }
         self.0
             .run(move |rt| Ok(rt.cancel_mishare_transfer(&id)?))
@@ -130,10 +126,7 @@ impl TransferApi<'_> {
 
     pub(crate) async fn remove(&self, id: String) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_async(RpcRequest::TransferRemove { id }).await? {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(transfer_rpc::Remove { id }).await;
         }
         self.0
             .run(move |rt| Ok(rt.remove_mishare_transfer(&id)?))
@@ -147,16 +140,12 @@ impl TransferApi<'_> {
         accepted: bool,
     ) -> AppResult<bool> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::TransferReplyReceivePrompt {
+            return ipc
+                .call_async(transfer_rpc::ReplyReceivePrompt {
                     prompt_id,
                     accepted,
                 })
-                .await?
-            {
-                RpcResponse::Bool(decided) => Ok(decided),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+                .await;
         }
         Ok(false)
     }

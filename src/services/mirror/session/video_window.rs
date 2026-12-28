@@ -1,6 +1,7 @@
 //! 媒体输出窗口及 FFmpeg/X11 回退。
 
 use super::*;
+use std::sync::Mutex;
 use crate::services::mirror::wgpu_window::{
     MIRROR_HOST_READY_WAIT_TIMEOUT, MIRROR_IPC_ACCEPT_TIMEOUT, MirrorSessionContext,
     MirrorWindowBackend, MirrorWindowControl, dispatch_remote_window_event,
@@ -239,11 +240,15 @@ impl SubprocessMirrorWindowHandle {
                 let (lock, cvar) = &*q_writer;
                 loop {
                     let (aus, stopped) = {
-                        let mut guard = lock.lock().unwrap();
+                        let Ok(mut guard) = lock.lock() else {
+                            break;
+                        };
                         if guard.0.is_empty() && !guard.1 {
-                            let (next_guard, _) = cvar
-                                .wait_timeout(guard, Duration::from_millis(80))
-                                .unwrap();
+                            let Ok((next_guard, _)) =
+                                cvar.wait_timeout(guard, Duration::from_millis(80))
+                            else {
+                                break;
+                            };
                             guard = next_guard;
                         }
                         let stopped = guard.1;
@@ -353,7 +358,9 @@ impl SubprocessMirrorWindowHandle {
         }
 
         let (lock, cvar) = &*self.au_queue;
-        let mut guard = lock.lock().unwrap();
+        let Ok(mut guard) = lock.lock() else {
+            return false;
+        };
         if guard.1 {
             return false;
         }
@@ -506,9 +513,14 @@ impl FfplayWindowProcess {
                     let (lock, cvar) = &*q_clone;
                     loop {
                         let chunk = {
-                            let mut guard = lock.lock().unwrap();
+                            let Ok(mut guard) = lock.lock() else {
+                                break;
+                            };
                             while guard.0.is_empty() && !guard.1 {
-                                guard = cvar.wait(guard).unwrap();
+                                let Ok(next_guard) = cvar.wait(guard) else {
+                                    return;
+                                };
+                                guard = next_guard;
                             }
                             if guard.1 && guard.0.is_empty() {
                                 break;
@@ -578,7 +590,9 @@ impl FfplayWindowProcess {
         payload.resize(payload.len() + 1024, 0u8);
 
         let (lock, cvar) = &*self.queue;
-        let mut guard = lock.lock().unwrap();
+        let Ok(mut guard) = lock.lock() else {
+            return false;
+        };
         if guard.1 {
             return false;
         }
@@ -603,10 +617,11 @@ impl FfplayWindowProcess {
         self.alive.store(false, Ordering::Release);
         {
             let (lock, cvar) = &*self.queue;
-            let mut guard = lock.lock().unwrap();
-            guard.0.clear();
-            guard.1 = true;
-            cvar.notify_all();
+            if let Ok(mut guard) = lock.lock() {
+                guard.0.clear();
+                guard.1 = true;
+                cvar.notify_all();
+            }
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -627,7 +642,7 @@ fn spawn_x11_touch_listener(
 ) {
     std::thread::Builder::new()
         .name("mirror-x11-touch".into())
-        .spawn(move || unsafe {
+        .spawn(move || {
             run_x11_touch_loop(source_ip, alive, stop_flag, context);
         })
         .ok();
@@ -657,7 +672,7 @@ struct XIEventMask {
 }
 
 #[cfg(target_os = "linux")]
-unsafe fn run_x11_touch_loop(
+fn run_x11_touch_loop(
     source_ip: String,
     alive: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
@@ -666,12 +681,7 @@ unsafe fn run_x11_touch_loop(
     use crate::services::mirror::protocol::{
         command_type, FingerCoord, MirrorCastMessage, ProtoCommand, ProtoFinger,
     };
-
-    let x11 = libc::dlopen(b"libX11.so.6\0".as_ptr() as *const _, libc::RTLD_LAZY);
-    let xi = libc::dlopen(b"libXi.so.6\0".as_ptr() as *const _, libc::RTLD_LAZY);
-    if x11.is_null() || xi.is_null() {
-        return;
-    }
+    use libloading::os::unix::{Library, RTLD_LAZY};
 
     type XOpenDisplayFn = unsafe extern "C" fn(*const libc::c_char) -> *mut libc::c_void;
     type XCloseDisplayFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
@@ -710,101 +720,242 @@ unsafe fn run_x11_touch_loop(
         libc::c_int,
     ) -> libc::c_int;
 
-    macro_rules! sym {
-        ($lib:expr, $name:literal, $ty:ty) => {{
-            let p = libc::dlsym($lib, concat!($name, "\0").as_ptr() as *const _);
-            if p.is_null() {
-                return;
-            }
-            std::mem::transmute::<*mut libc::c_void, $ty>(p)
-        }};
-    }
-
-    let x_open_display = sym!(x11, "XOpenDisplay", XOpenDisplayFn);
-    let x_close_display = sym!(x11, "XCloseDisplay", XCloseDisplayFn);
-    let x_default_root = sym!(x11, "XDefaultRootWindow", XDefaultRootWindowFn);
-    let x_query_tree = sym!(x11, "XQueryTree", XQueryTreeFn);
-    let x_get_class_hint = sym!(x11, "XGetClassHint", XGetClassHintFn);
-    let x_free = sym!(x11, "XFree", XFreeFn);
-    let x_get_geometry = sym!(x11, "XGetGeometry", XGetGeometryFn);
-    let x_pending = sym!(x11, "XPending", XPendingFn);
-    let x_next_event = sym!(x11, "XNextEvent", XNextEventFn);
-    let x_get_event_data = sym!(x11, "XGetEventData", XGetEventDataFn);
-    let x_free_event_data = sym!(x11, "XFreeEventData", XFreeEventDataFn);
-    let x_flush = sym!(x11, "XFlush", XFlushFn);
-    let xi_select_events = sym!(xi, "XISelectEvents", XISelectEventsFn);
-
-    let dpy = x_open_display(std::ptr::null());
-    if dpy.is_null() {
-        return;
-    }
-    let root = x_default_root(dpy);
-
-    unsafe fn find_ffplay_window(
+    struct X11TouchApi {
+        _x11: Library,
+        _xi: Library,
         dpy: *mut libc::c_void,
-        win: libc::c_ulong,
+        x_close_display: XCloseDisplayFn,
+        x_default_root: XDefaultRootWindowFn,
         x_query_tree: XQueryTreeFn,
         x_get_class_hint: XGetClassHintFn,
         x_free: XFreeFn,
-    ) -> Option<libc::c_ulong> {
-        let mut hint = XClassHint {
-            res_name: std::ptr::null_mut(),
-            res_class: std::ptr::null_mut(),
-        };
-        if x_get_class_hint(dpy, win, &mut hint) != 0 {
-            let mut matched = false;
-            if !hint.res_name.is_null() {
-                let s = std::ffi::CStr::from_ptr(hint.res_name).to_bytes();
-                if s == b"ffplay" {
-                    matched = true;
+        x_get_geometry: XGetGeometryFn,
+        x_pending: XPendingFn,
+        x_next_event: XNextEventFn,
+        x_get_event_data: XGetEventDataFn,
+        x_free_event_data: XFreeEventDataFn,
+        x_flush: XFlushFn,
+        xi_select_events: XISelectEventsFn,
+    }
+
+    impl X11TouchApi {
+        fn open() -> Option<Self> {
+            // SAFETY: 仅按已知系统库名加载 `libX11.so.6` 与 `libXi.so.6`，并使用 `Option<Fn>` 校验非空符号；
+            // 库句柄随 `X11TouchApi` 持有，保证所有函数指针在 `Drop` 结束前有效。
+            unsafe {
+                let x11 = Library::open(Some("libX11.so.6"), RTLD_LAZY).ok()?;
+                let xi = Library::open(Some("libXi.so.6"), RTLD_LAZY).ok()?;
+                let x_open_display =
+                    (*x11.get::<Option<XOpenDisplayFn>>(b"XOpenDisplay\0").ok()?)?;
+                let x_close_display = (*x11
+                    .get::<Option<XCloseDisplayFn>>(b"XCloseDisplay\0")
+                    .ok()?)?;
+                let x_default_root = (*x11
+                    .get::<Option<XDefaultRootWindowFn>>(b"XDefaultRootWindow\0")
+                    .ok()?)?;
+                let x_query_tree = (*x11.get::<Option<XQueryTreeFn>>(b"XQueryTree\0").ok()?)?;
+                let x_get_class_hint = (*x11
+                    .get::<Option<XGetClassHintFn>>(b"XGetClassHint\0")
+                    .ok()?)?;
+                let x_free = (*x11.get::<Option<XFreeFn>>(b"XFree\0").ok()?)?;
+                let x_get_geometry = (*x11
+                    .get::<Option<XGetGeometryFn>>(b"XGetGeometry\0")
+                    .ok()?)?;
+                let x_pending = (*x11.get::<Option<XPendingFn>>(b"XPending\0").ok()?)?;
+                let x_next_event = (*x11.get::<Option<XNextEventFn>>(b"XNextEvent\0").ok()?)?;
+                let x_get_event_data = (*x11
+                    .get::<Option<XGetEventDataFn>>(b"XGetEventData\0")
+                    .ok()?)?;
+                let x_free_event_data = (*x11
+                    .get::<Option<XFreeEventDataFn>>(b"XFreeEventData\0")
+                    .ok()?)?;
+                let x_flush = (*x11.get::<Option<XFlushFn>>(b"XFlush\0").ok()?)?;
+                let xi_select_events = (*xi
+                    .get::<Option<XISelectEventsFn>>(b"XISelectEvents\0")
+                    .ok()?)?;
+                let dpy = x_open_display(std::ptr::null());
+                if dpy.is_null() {
+                    return None;
                 }
-                x_free(hint.res_name as *mut _);
+                Some(Self {
+                    _x11: x11,
+                    _xi: xi,
+                    dpy,
+                    x_close_display,
+                    x_default_root,
+                    x_query_tree,
+                    x_get_class_hint,
+                    x_free,
+                    x_get_geometry,
+                    x_pending,
+                    x_next_event,
+                    x_get_event_data,
+                    x_free_event_data,
+                    x_flush,
+                    xi_select_events,
+                })
             }
-            if !hint.res_class.is_null() {
-                x_free(hint.res_class as *mut _);
-            }
+        }
+
+        fn default_root(&self) -> libc::c_ulong {
+            // SAFETY: `self.dpy` 非空且由当前 X11 监听线程独占使用。
+            unsafe { (self.x_default_root)(self.dpy) }
+        }
+
+        fn find_ffplay_window(&self, win: libc::c_ulong) -> Option<libc::c_ulong> {
+            let mut hint = XClassHint {
+                res_name: std::ptr::null_mut(),
+                res_class: std::ptr::null_mut(),
+            };
+            // SAFETY: `self.dpy` 非空有效，`&mut hint` 为有效栈结构；返回的 `res_name`/`res_class` 非空时
+            // 按 X11 契约通过 `XFree` 立即释放。
+            let matched = unsafe {
+                if (self.x_get_class_hint)(self.dpy, win, &mut hint) != 0 {
+                    let mut is_ffplay = false;
+                    if !hint.res_name.is_null() {
+                        let s = std::ffi::CStr::from_ptr(hint.res_name).to_bytes();
+                        if s == b"ffplay" {
+                            is_ffplay = true;
+                        }
+                        (self.x_free)(hint.res_name as *mut _);
+                    }
+                    if !hint.res_class.is_null() {
+                        (self.x_free)(hint.res_class as *mut _);
+                    }
+                    is_ffplay
+                } else {
+                    false
+                }
+            };
             if matched {
                 return Some(win);
             }
-        }
-        let mut root_ret = 0;
-        let mut parent_ret = 0;
-        let mut children: *mut libc::c_ulong = std::ptr::null_mut();
-        let mut nchildren = 0;
-        if x_query_tree(
-            dpy,
-            win,
-            &mut root_ret,
-            &mut parent_ret,
-            &mut children,
-            &mut nchildren,
-        ) == 0
-        {
-            return None;
-        }
-        let mut found = None;
-        if !children.is_null() {
-            for i in (0..nchildren as usize).rev() {
-                let child = *children.add(i);
-                if let Some(w) =
-                    find_ffplay_window(dpy, child, x_query_tree, x_get_class_hint, x_free)
+
+            let mut root_ret = 0;
+            let mut parent_ret = 0;
+            let mut children: *mut libc::c_ulong = std::ptr::null_mut();
+            let mut nchildren = 0;
+            // SAFETY: `self.dpy` 非空有效，若 `XQueryTree` 成功且 `children` 非空，则其指向 `nchildren` 个窗口 ID，
+            // 拷贝或遍历后通过 `XFree` 释放。
+            let child_ids = unsafe {
+                if (self.x_query_tree)(
+                    self.dpy,
+                    win,
+                    &mut root_ret,
+                    &mut parent_ret,
+                    &mut children,
+                    &mut nchildren,
+                ) == 0
                 {
-                    found = Some(w);
-                    break;
+                    return None;
+                }
+                if children.is_null() {
+                    Vec::new()
+                } else {
+                    let slice = std::slice::from_raw_parts(children, nchildren as usize);
+                    let ids = slice.to_vec();
+                    (self.x_free)(children as *mut _);
+                    ids
+                }
+            };
+
+            for child in child_ids.into_iter().rev() {
+                if let Some(w) = self.find_ffplay_window(child) {
+                    return Some(w);
                 }
             }
-            x_free(children as *mut _);
+            None
         }
-        found
+
+        fn select_xi_touch_events(&self, win: libc::c_ulong) {
+            // XInput 事件号：XI_ButtonPress = 4，XI_ButtonRelease = 5，XI_Motion = 6。
+            let mut mask_bytes = [0u8; 4];
+            mask_bytes[0] = (1 << 4) | (1 << 5) | (1 << 6);
+            let evmask = XIEventMask {
+                deviceid: 1, // XIAllMasterDevices
+                mask_len: 4,
+                mask: mask_bytes.as_mut_ptr(),
+            };
+            // SAFETY: `self.dpy` 非空有效，`evmask.mask` 指向长度 4 的栈数组并同步消费。
+            unsafe {
+                (self.xi_select_events)(self.dpy, win, &evmask, 1);
+                (self.x_flush)(self.dpy);
+            }
+        }
+
+        fn pending(&self) -> libc::c_int {
+            // SAFETY: `self.dpy` 非空且由当前线程独占。
+            unsafe { (self.x_pending)(self.dpy) }
+        }
+
+        fn next_event(&self, xev: &mut [u8; 192]) {
+            // SAFETY: `self.dpy` 非空有效，`xev` 为 192 字节对齐足够的 `XEvent` 缓冲区。
+            unsafe {
+                (self.x_next_event)(self.dpy, xev);
+            }
+        }
+
+        fn get_event_data(&self, xev: &mut [u8; 192]) -> bool {
+            // SAFETY: `self.dpy` 非空有效，`xev` 为刚由 `XNextEvent` 填充的 `GenericEvent`。
+            unsafe { (self.x_get_event_data)(self.dpy, xev.as_mut_ptr()) != 0 }
+        }
+
+        fn free_event_data(&self, xev: &mut [u8; 192]) {
+            // SAFETY: 与成功返回 `true` 的 `get_event_data` 配对调用，释放 XInput2 扩展事件载荷。
+            unsafe {
+                (self.x_free_event_data)(self.dpy, xev.as_mut_ptr());
+            }
+        }
+
+        fn window_size(&self, win: libc::c_ulong) -> (f64, f64) {
+            let mut root_r = 0;
+            let mut x_r = 0;
+            let mut y_r = 0;
+            let mut win_w = 540u32;
+            let mut win_h = 1200u32;
+            let mut bw_r = 0;
+            let mut depth_r = 0;
+            // SAFETY: `self.dpy` 非空有效，所有出参均为栈上局部可变引用。
+            unsafe {
+                let _ = (self.x_get_geometry)(
+                    self.dpy,
+                    win,
+                    &mut root_r,
+                    &mut x_r,
+                    &mut y_r,
+                    &mut win_w,
+                    &mut win_h,
+                    &mut bw_r,
+                    &mut depth_r,
+                );
+            }
+            (win_w.max(1) as f64, win_h.max(1) as f64)
+        }
     }
+
+    impl Drop for X11TouchApi {
+        fn drop(&mut self) {
+            if !self.dpy.is_null() {
+                // SAFETY: `self.dpy` 由 `XOpenDisplay` 创建且仅在 `Drop` 时关闭一次，此时 `_x11` 尚未卸载。
+                unsafe {
+                    (self.x_close_display)(self.dpy);
+                }
+                self.dpy = std::ptr::null_mut();
+            }
+        }
+    }
+
+    let Some(api) = X11TouchApi::open() else {
+        return;
+    };
+    let root = api.default_root();
 
     let mut target_win = None;
     for _ in 0..80 {
         if !alive.load(Ordering::Acquire) || stop_flag.load(Ordering::Acquire) {
-            x_close_display(dpy);
             return;
         }
-        if let Some(w) = find_ffplay_window(dpy, root, x_query_tree, x_get_class_hint, x_free) {
+        if let Some(w) = api.find_ffplay_window(root) {
             target_win = Some(w);
             break;
         }
@@ -812,20 +963,10 @@ unsafe fn run_x11_touch_loop(
     }
 
     let Some(ffplay_win) = target_win else {
-        x_close_display(dpy);
         return;
     };
 
-    // XInput 事件号：XI_ButtonPress = 4，XI_ButtonRelease = 5，XI_Motion = 6。
-    let mut mask_bytes = [0u8; 4];
-    mask_bytes[0] = (1 << 4) | (1 << 5) | (1 << 6);
-    let evmask = XIEventMask {
-        deviceid: 1, // XIAllMasterDevices
-        mask_len: 4,
-        mask: mask_bytes.as_mut_ptr(),
-    };
-    xi_select_events(dpy, ffplay_win, &evmask, 1);
-    x_flush(dpy);
+    api.select_xi_touch_events(ffplay_win);
     info!(
         window_id = format_args!("0x{ffplay_win:x}"),
         "Attached XInput2 reverse touch listener to mirror window"
@@ -836,46 +977,38 @@ unsafe fn run_x11_touch_loop(
     let mut xev = [0u8; 192];
 
     while alive.load(Ordering::Acquire) && !stop_flag.load(Ordering::Acquire) {
-        if x_pending(dpy) <= 0 {
+        if api.pending() <= 0 {
             std::thread::sleep(Duration::from_millis(5));
             continue;
         }
-        x_next_event(dpy, &mut xev);
-        let ev_type = *(xev.as_ptr() as *const libc::c_int);
+        api.next_event(&mut xev);
+        // SAFETY: `xev` 首部为 `XEvent.type`（`c_int`），长度 192 字节满足偏移 0 读取。
+        let ev_type = unsafe { (xev.as_ptr() as *const libc::c_int).read_unaligned() };
         // GenericEvent 事件编号为 35。
         if ev_type != 35 {
             continue;
         }
-        if x_get_event_data(dpy, xev.as_mut_ptr()) == 0 {
+        if !api.get_event_data(&mut xev) {
             continue;
         }
-        let evtype = *(xev.as_ptr().add(36) as *const libc::c_int);
-        let data_ptr = *(xev.as_ptr().add(48) as *const *const u8);
+        // SAFETY: `XGetEventData` 成功填充 `XGenericEventCookie`（64 位 Linux ABI 下偏移 36 为 `evtype`，
+        // 偏移 48 为 `data` 指针）；使用 `read_unaligned` 避免字节数组对齐假设。
+        let (evtype, data_ptr) = unsafe {
+            let evtype = (xev.as_ptr().add(36) as *const libc::c_int).read_unaligned();
+            let data_ptr = (xev.as_ptr().add(48) as *const *const u8).read_unaligned();
+            (evtype, data_ptr)
+        };
         if !data_ptr.is_null() && (evtype == 4 || evtype == 5 || evtype == 6) {
-            let detail = *(data_ptr.add(56) as *const libc::c_int);
-            let event_x = *(data_ptr.add(104) as *const f64);
-            let event_y = *(data_ptr.add(112) as *const f64);
+            // SAFETY: `evtype` 为 `XI_ButtonPress/Release/Motion` 且 `data_ptr` 非空，指向 `XIDeviceEvent`
+            // （64 位 Linux ABI 偏移 56 为 `detail`，104/112 为 `event_x/event_y`），在 `free_event_data` 前有效。
+            let (detail, event_x, event_y) = unsafe {
+                let detail = (data_ptr.add(56) as *const libc::c_int).read_unaligned();
+                let event_x = (data_ptr.add(104) as *const f64).read_unaligned();
+                let event_y = (data_ptr.add(112) as *const f64).read_unaligned();
+                (detail, event_x, event_y)
+            };
 
-            let mut root_r = 0;
-            let mut x_r = 0;
-            let mut y_r = 0;
-            let mut win_w = 540u32;
-            let mut win_h = 1200u32;
-            let mut bw_r = 0;
-            let mut depth_r = 0;
-            let _ = x_get_geometry(
-                dpy,
-                ffplay_win,
-                &mut root_r,
-                &mut x_r,
-                &mut y_r,
-                &mut win_w,
-                &mut win_h,
-                &mut bw_r,
-                &mut depth_r,
-            );
-            let win_w = win_w.max(1) as f64;
-            let win_h = win_h.max(1) as f64;
+            let (win_w, win_h) = api.window_size(ffplay_win);
 
             let (phone_w, phone_h, screen_id) = context
                 .handles()
@@ -1054,8 +1187,6 @@ unsafe fn run_x11_touch_loop(
                 }
             }
         }
-        x_free_event_data(dpy, xev.as_mut_ptr());
+        api.free_event_data(&mut xev);
     }
-
-    x_close_display(dpy);
 }

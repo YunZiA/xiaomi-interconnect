@@ -7,8 +7,9 @@
 //! - `com.xiaomi.miplay.lan.CmdSessionUtil`（`_miplay_lan._tcp.local.` 5 字节 TLV 帧）
 //! - `com.xiaomi.miplay.utils.CmdUtils`（`[39, 61, 9, cmd_type]` 旧版命令帧）
 
+use crate::host::lock_policy::{CriticalRwLock, LatchMutex};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -394,10 +395,10 @@ pub struct MiPlaySignalingService {
     local_miplay_id: std::sync::atomic::AtomicU16,
     local_mac: String,
     require_pin_verify: bool,
-    expected_pin: RwLock<Option<i32>>,
-    sessions: RwLock<HashMap<String, PeerSignalingSession>>,
-    on_display_ready: Mutex<Option<DisplayReadyCallback>>,
-    on_aspect_ratio: Mutex<Option<AspectRatioCallback>>,
+    expected_pin: LatchMutex<Option<i32>>,
+    sessions: CriticalRwLock<HashMap<String, PeerSignalingSession>>,
+    on_display_ready: LatchMutex<Option<DisplayReadyCallback>>,
+    on_aspect_ratio: LatchMutex<Option<AspectRatioCallback>>,
 }
 
 impl MiPlaySignalingService {
@@ -406,10 +407,10 @@ impl MiPlaySignalingService {
             local_miplay_id: local_miplay_id.into(),
             local_mac: local_mac.into(),
             require_pin_verify: false,
-            expected_pin: RwLock::new(None),
-            sessions: RwLock::new(HashMap::new()),
-            on_display_ready: Mutex::new(None),
-            on_aspect_ratio: Mutex::new(None),
+            expected_pin: LatchMutex::new(None),
+            sessions: CriticalRwLock::new(HashMap::new(), "MiPlay 信令会话表"),
+            on_display_ready: LatchMutex::new(None),
+            on_aspect_ratio: LatchMutex::new(None),
         }
     }
 
@@ -424,20 +425,23 @@ impl MiPlaySignalingService {
     }
 
     pub fn set_display_ready_callback(&self, cb: DisplayReadyCallback) {
-        *self.on_display_ready.lock().unwrap() = Some(cb);
+        self.on_display_ready.with(|slot| *slot = Some(cb));
     }
 
     pub fn set_aspect_ratio_callback(&self, cb: AspectRatioCallback) {
-        *self.on_aspect_ratio.lock().unwrap() = Some(cb);
+        self.on_aspect_ratio.with(|slot| *slot = Some(cb));
     }
 
     pub fn sessions_snapshot(&self) -> Vec<PeerSignalingSession> {
-        self.sessions.read().unwrap().values().cloned().collect()
+        self.sessions
+            .read()
+            .map(|sessions| sessions.values().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// 清理全部 `miplayService` 信令会话状态（关闭投屏流转开关或总开关时调用）。
     pub fn clear_sessions(&self) {
-        self.sessions.write().unwrap().clear();
+        self.sessions.teardown(|sessions| sessions.clear());
     }
 
     fn build_verify_code_msg(&self, target_device_id: i32, step: i32) -> LyraTransMessage {
@@ -509,7 +513,7 @@ impl MiPlaySignalingService {
                     replies.push(self.build_request_display_msg(reply_device_id).encode()?);
                     SignalingPhase::AwaitingDisplayReady
                 };
-                self.sessions.write().unwrap().insert(
+                self.sessions.write()?.insert(
                     peer_id.to_string(),
                     PeerSignalingSession {
                         peer_id: peer_id.to_string(),
@@ -530,9 +534,7 @@ impl MiPlaySignalingService {
                 if verify.verify_step == verify_step::CONFIRM {
                     let pin_ok = self
                         .expected_pin
-                        .read()
-                        .unwrap()
-                        .map_or(true, |expected| expected == verify.verify_code);
+                        .with(|pin| pin.map_or(true, |expected| expected == verify.verify_code));
                     if pin_ok {
                         replies.push(
                             self.build_verify_code_msg(
@@ -542,7 +544,7 @@ impl MiPlaySignalingService {
                             .encode()?,
                         );
                         replies.push(self.build_request_display_msg(reply_device_id).encode()?);
-                        if let Some(session) = self.sessions.write().unwrap().get_mut(peer_id) {
+                        if let Some(session) = self.sessions.write()?.get_mut(peer_id) {
                             session.phase = SignalingPhase::AwaitingDisplayReady;
                         }
                     } else {
@@ -550,7 +552,7 @@ impl MiPlaySignalingService {
                             self.build_verify_code_msg(reply_device_id, verify_step::CONFIRM_FAIL)
                                 .encode()?,
                         );
-                        if let Some(session) = self.sessions.write().unwrap().get_mut(peer_id) {
+                        if let Some(session) = self.sessions.write()?.get_mut(peer_id) {
                             session.phase = SignalingPhase::Disconnected;
                         }
                     }
@@ -565,7 +567,7 @@ impl MiPlaySignalingService {
                     "MiPlay phone RTSP display server ready"
                 );
                 let client_info = {
-                    let mut guard = self.sessions.write().unwrap();
+                    let mut guard = self.sessions.write()?;
                     let entry = guard.entry(peer_id.to_string()).or_insert(PeerSignalingSession {
                         peer_id: peer_id.to_string(),
                         phase: SignalingPhase::AwaitingDisplayReady,
@@ -578,7 +580,7 @@ impl MiPlaySignalingService {
                     entry.client_info.clone()
                 };
 
-                if let Some(cb) = self.on_display_ready.lock().unwrap().clone() {
+                if let Some(cb) = self.on_display_ready.with(|slot| slot.clone()) {
                     if let Err(err) = cb(peer_id, &ready, client_info.as_ref()) {
                         warn!(peer_id, ?err, "DisplayReadyCallback failed to start RTSP sink");
                     }
@@ -597,10 +599,10 @@ impl MiPlaySignalingService {
                 if cmd.cmd == cmd_type::CONFIGURATION_CHANGED {
                     if let Ok(ratio) = cmd.extra_data.trim().parse::<f32>() {
                         if ratio > 0.0 {
-                            if let Some(session) = self.sessions.write().unwrap().get_mut(peer_id) {
+                            if let Some(session) = self.sessions.write()?.get_mut(peer_id) {
                                 session.screen_aspect_ratio = Some(ratio);
                             }
-                            if let Some(cb) = self.on_aspect_ratio.lock().unwrap().clone() {
+                            if let Some(cb) = self.on_aspect_ratio.with(|slot| slot.clone()) {
                                 cb(peer_id, ratio);
                             }
                         }
@@ -671,7 +673,7 @@ mod tests {
     #[test]
     fn signaling_state_machine_auto_confirms_and_triggers_rtsp() {
         let svc = MiPlaySignalingService::new(0x4A2B, "AA:BB:CC:11:22:33");
-        let triggered = Arc::new(Mutex::new(None));
+        let triggered = Arc::new(std::sync::Mutex::new(None));
         let triggered_clone = Arc::clone(&triggered);
         svc.set_display_ready_callback(Arc::new(move |peer, ready, _info| {
             *triggered_clone.lock().unwrap() =

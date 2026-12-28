@@ -125,7 +125,16 @@ impl Runtime {
         let spawned = std::thread::Builder::new()
             .name("mishare-send-batch".into())
             .spawn(move || trace.run(|| {
-                let _serial = owner.mishare_send_lock.lock().unwrap();
+                let _serial = match owner.mishare_send_lock.lock() {
+                    Ok(guard) => guard,
+                    Err(error) => {
+                        tracing::error!(%error, "互传发送串行锁已中毒，中止本批发送");
+                        for (_, meta) in tasks {
+                            ft.mark_failed(&meta.transfer_id, format!("互传发送串行锁已异常中断：{error}"));
+                        }
+                        return;
+                    }
+                };
                 for (path_buf, meta) in tasks {
                     let tid = meta.transfer_id.clone();
                     let timer = Timer::start(Stage::BatchItem);

@@ -1,6 +1,6 @@
 //! 单进程运行时装配与生命周期管理。
 //!
-//! 本模块负责组装并持有唯一的 [`Runtime`] 实例与 [`interconnect_core::sdk::InterconnectEngine`]，
+//! 本模块持有主引擎和可选的局域网接收引擎，两者由同一 [`Runtime`] 管理，
 //! 统一协调桌面宿主适配、身份提供、插件业务总线、剪贴板/历史存储及跨设备传输状态。
 pub mod sync_state;
 
@@ -9,23 +9,21 @@ use self::clipboard_store::ClipboardState;
 use self::history::clear_ephemeral_clipboard_content;
 use self::history::HistoryState;
 use self::sync::TransportState;
-use self::sync_lock::MutexExt;
 use crate::application_events::{Changes, Domain};
 use crate::continuity::identity::bootstrap::BootstrapPaths;
 use crate::continuity::identity::profile::LinuxDeviceProfile;
 use crate::continuity::identity::profile::HardwareDescriptor;
 use crate::host::clipboard::ClipboardMonitor;
 use crate::host::config::AppConfig;
+use crate::host::lock_policy::{CacheMutex, CriticalMutex, CriticalRwLock, LatchMutex};
 use crate::host::storage::Database;
 use crate::runtime::sync_state::MilinkClient;
-use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::sync::Mutex;
 #[cfg(test)]
 use std::time::Duration;
 
@@ -40,6 +38,7 @@ mod join_code;
 pub(crate) mod clipboard_store;
 pub(crate) use self::clipboard_store as clipboard;
 pub(crate) mod control_plane;
+pub(crate) mod radio_diagnostics;
 mod history;
 mod host_adapter;
 mod driver_factory;
@@ -62,7 +61,6 @@ pub(crate) mod updater;
 mod wifi_self_test;
 pub(crate) use ui_commands::{CommandError, CommandResult};
 pub(crate) mod sync;
-pub(crate) mod sync_lock;
 
 pub use self::service_bus::{XiaomiInboundClipboardEvent, XiaomiServiceMessage};
 
@@ -90,11 +88,11 @@ impl From<&AppConfig> for RuntimeStaticConfig {
 pub(crate) struct Runtime {
     pub(crate) config: RuntimeStaticConfig,
     pub(crate) service_bus: Arc<service_bus::RuntimeServiceBus>,
-    p2p_client: Mutex<Option<interconnect_core::sdk::protocol::p2p::P2pClient>>,
     p2p_driver: Arc<crate::platform::wifi_p2p::PlatformWifiP2pDriver>,
     p2p_policy: Arc<interconnect_core::sdk::P2pPolicy>,
-    pcmanager_lan_probe: bool,
+    pcmanager_lan_probe: Option<interconnect_core::sdk::LanFallbackProbeStatus>,
     engine: Arc<interconnect_core::sdk::InterconnectEngine>,
+    lan_receiver: device_profile::lan_receiver::LanReceiver,
     settings: Arc<configuration::Configuration>,
     sdk_host: Arc<host_adapter::ApplicationHostAdapter>,
     identity_provider: Arc<identity_provider::ApplicationIdentityProvider>,
@@ -102,10 +100,10 @@ pub(crate) struct Runtime {
     history: HistoryState,
     clipboard: ClipboardState,
     transport: TransportState,
-    last_error: Mutex<Option<String>>,
+    last_error: CacheMutex<Option<String>>,
     pub(crate) file_transfer: Arc<crate::services::file_transfer::FileTransferEngine>,
     /// 手机互传服务一次只接受一个发送任务，跨批次也必须串行。
-    mishare_send_lock: Mutex<()>,
+    mishare_send_lock: CriticalMutex<()>,
     /// 由插件宿主承载的业务服务（`shared_channel`、`deviceprofile` 等）。
     pub(crate) plugin_host: Arc<crate::runtime::plugins::PluginHost>,
     notification_icons: Arc<crate::host::app_icon_cache::AppIconCache>,
@@ -113,7 +111,7 @@ pub(crate) struct Runtime {
     updater: Arc<updater::RuntimeUpdater>,
     wifi_self_test: Arc<wifi_self_test::WifiSelfTestManager>,
     idle_memory: Arc<crate::host::memory::IdleMemoryCoordinator>,
-    _idle_trim_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    _idle_trim_hook: LatchMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     closed: AtomicBool,
     pub(crate) changes: Arc<Changes>,
 }
@@ -269,13 +267,18 @@ impl Runtime {
             service_bus.clone(),
             config.device_mode,
         );
-        let pcmanager_lan_probe = !test_isolation
+        let pcmanager_lan_probe = if !test_isolation
             && engine_config.network.p2p_preference == interconnect_core::sdk::P2pPreference::Auto
-            && std::env::var("MISHARE_PCMANAGER_LAN_PROBE").as_deref() == Ok("1");
+        {
+            crate::services::file_transfer::channel_adapter::pcmanager_probe_from_env(
+                std::env::var("MISHARE_PCMANAGER_LAN_PROBE").ok().as_deref(),
+            )
+        } else {
+            None
+        };
         crate::services::file_transfer::channel_adapter::register(
             &plugin_host.registry,
             file_transfer.clone(),
-            false,
         )?;
         let initial_direct_mode = config.network_direct.wifi_direct_mode(config.device_mode);
         let initial_advanced = config.network_direct.network_advanced(config.device_mode);
@@ -312,13 +315,20 @@ impl Runtime {
         let clipboard_sync_enabled = config.clipboard_sync_enabled;
         plugin_host.registry.set_enabled("universalClipboard", cross_device_flow_enabled && clipboard_sync_enabled)?;
         let settings = Arc::new(configuration::Configuration::new(config.clone()));
-        let p2p_driver = Arc::new(crate::platform::wifi_p2p::PlatformWifiP2pDriver::default());
+        let p2p_driver = crate::platform::wifi_p2p::PlatformWifiP2pDriver::default();
+        #[cfg(all(target_os = "windows", not(test)))]
+        let p2p_driver = if std::env::var("MISHARE_WINDOWS_VIRTUAL_GO").as_deref() == Ok("0") {
+            p2p_driver.without_virtual_go()
+        } else {
+            p2p_driver
+        };
+        let p2p_driver = Arc::new(p2p_driver);
         let sdk_host = Arc::new(host_adapter::ApplicationHostAdapter::new(
             &config,
             local_lyra_device_id.as_deref(),
             p2p_driver.clone(),
         ).with_transfer(settings.clone(), &file_transfer));
-        let credential = Arc::new(Mutex::new(None));
+        let credential = Arc::new(CriticalMutex::new(None, "账号授权凭据"));
         let identity_provider = Arc::new(identity_provider::ApplicationIdentityProvider {
             data_dir: config.data_dir.clone(),
             host: sdk_host.clone(),
@@ -391,69 +401,61 @@ impl Runtime {
         };
         let runtime = Arc::new(Self {
             service_bus,
-            p2p_client: Mutex::new(None),
             p2p_driver,
             p2p_policy,
             engine: engine.clone(),
+            lan_receiver: Default::default(),
             plugin_host,
             notification_icons,
             device_images: crate::host::device_image_cache::DeviceImageCache::new(&config.data_dir),
             updater: Arc::new(updater::RuntimeUpdater::new(&config.data_dir)),
             wifi_self_test: Arc::new(wifi_self_test::WifiSelfTestManager::default()),
             idle_memory: Arc::clone(&idle_memory),
-            _idle_trim_hook: Mutex::new(None),
+            _idle_trim_hook: LatchMutex::new(None),
             config: RuntimeStaticConfig::from(&config),
             settings: settings.clone(),
             sdk_host,
             identity_provider,
             pcmanager_lan_probe,
             file_transfer,
-            mishare_send_lock: Mutex::new(()),
-            last_error: Mutex::new(None),
+            mishare_send_lock: CriticalMutex::new((), "互传发送串行锁"),
+            last_error: CacheMutex::new(None, "运行时诊断"),
             closed: AtomicBool::new(false),
             changes,
             account: AccountState::new(&config, db.clone(), credential, test_isolation),
             history: HistoryState::new(db, config.data_dir.clone(), config.max_history, settings.clone()),
             clipboard: ClipboardState {
-                monitor: Mutex::new(monitor),
+                monitor: CriticalMutex::new(monitor, "系统剪贴板监听器"),
                 clipboard_monitor_running: AtomicBool::new(false),
-                clipboard_monitor_thread: Mutex::new(None),
+                clipboard_monitor_thread: CriticalMutex::new(None, "剪贴板监听线程"),
                 clipboard_polling_suspended: AtomicBool::new(false),
-                recent_xiaomi_events: Mutex::new(clipboard_delivery::ClipboardDeliveryBook::default()),
+                recent_xiaomi_events: CacheMutex::new(
+                    clipboard_delivery::ClipboardDeliveryBook::default(),
+                    "剪贴板近期去重缓存",
+                ),
                 outbound: clipboard_publication::ClipboardPublisher::new(engine, settings),
                 tray_flash_requested: AtomicBool::new(false),
                 tray_flash_changed: tokio::sync::Notify::new(),
-                restore_state: Mutex::new(Default::default()),
+                restore_state: CacheMutex::new_default("剪贴板恢复状态"),
                 screen_locked: AtomicBool::new(false),
-                pending_screen_lock_events: Mutex::new(VecDeque::new()),
+                pending_screen_lock_events: CacheMutex::new(
+                    VecDeque::new(),
+                    "锁屏暂存剪贴板事件",
+                ),
             },
             transport: TransportState {
-                lifecycle: Mutex::new(()),
+                lifecycle: CriticalMutex::new((), "互联服务生命周期"),
                 client,
-                discovery: Mutex::new(None),
                 ble_roles,
-                ble_refresh_tx: Mutex::new(None),
-                ble_native_fetch_tx: Mutex::new(None),
-                connected_xiaomi_devices: Mutex::new(HashSet::new()),
-                sdk_peer_aliases: Mutex::new(std::collections::HashMap::new()),
-                ble_authenticated_devices: Mutex::new(HashSet::new()),
-                ble_device_endpoints: Mutex::new(std::collections::HashMap::new()),
-                ble_admission: Mutex::new(None),
                 ble_outbound_clipboard: Default::default(),
-                ble_learned_d2d: Mutex::new(std::collections::HashMap::new()),
-                ble_ringfind_sessions: Mutex::new(std::collections::HashMap::new()),
-                ble_hotspot_sessions: Mutex::new(std::collections::HashMap::new()),
-                hotspot_wifi_tasks: Mutex::new(std::collections::HashMap::new()),
-                #[cfg(target_os = "macos")]
-                hotspot_return: Mutex::new(None),
-                xiaomi_inbound: Mutex::new(None),
-                service_start_count: AtomicU64::new(0),
+                mishare_tcp_listener: CriticalMutex::new(Default::default(), "互传 TCP 监听"),
                 service_requested: AtomicBool::new(false),
-                mishare_tcp_listener: Mutex::new(Default::default()),
-                ble_run_state: Default::default(),
-                ble_clipboard_peers: Default::default(),
+                service_start_count: AtomicU64::new(0),
                 ble_long_text_refusals: AtomicU64::new(0),
-                lan_cast_takeover: Mutex::new(std::collections::HashMap::new()),
+                #[cfg(target_os = "macos")]
+                hotspot_return: LatchMutex::new(None),
+                xiaomi_inbound: CriticalMutex::new(None, "小米入站服务"),
+                generation: CriticalRwLock::new(None, "服务运行代次"),
             },
         });
         if config.device_mode == crate::host::device_profile::DeviceMode::MacBook {
@@ -469,13 +471,13 @@ impl Runtime {
             }
         });
         idle_memory.register_trim_hook(Arc::downgrade(&trim_hook));
-        *runtime._idle_trim_hook.lock().unwrap() = Some(trim_hook);
+        runtime._idle_trim_hook.with(|slot| *slot = Some(trim_hook));
         runtime.plugin_host.notify_trans.set_notification_sink(Arc::new(plugins::DesktopNotificationSink(Arc::downgrade(&runtime))));
         Ok(runtime)
     }
 
     pub(crate) fn set_last_error(self: &Arc<Self>, error: impl Into<String>) {
-        *crate::host::lock_policy::reset_cache(&self.last_error, "运行时诊断") = Some(error.into());
+        *self.last_error.lock() = Some(error.into());
         self.changes.notify(Domain::Device);
     }
 
@@ -564,6 +566,10 @@ impl Runtime {
         }
         self.update_config(|config| config.device_name.clone_from(&device_name))?;
         self.plugin_host.set_local_device_name(&device_name);
+        {
+            let _lifecycle = self.transport.lifecycle.lock()?;
+            self.refresh_lan_receiver();
+        }
         self.refresh_ble_device_advertisement();
         Ok(())
     }
@@ -581,15 +587,6 @@ impl Runtime {
         let path_str = path.to_string_lossy().into_owned();
         self.update_config(|config| config.mishare_save_dir = Some(path_str))?;
         self.file_transfer.set_download_dir(path.to_path_buf());
-        Ok(())
-    }
-
-    pub(crate) fn notifications_enabled(&self) -> bool {
-        self.settings.read().is_ok_and(|config| config.notifications_enabled)
-    }
-
-    pub(crate) fn set_notifications_enabled(&self, enabled: bool) -> anyhow::Result<()> {
-        self.update_config(|config| config.notifications_enabled = enabled)?;
         Ok(())
     }
 
@@ -753,24 +750,26 @@ impl Runtime {
             return;
         }
         // 仅等待或接管当前实例名下的工作状态，确保关闭过程幂等。
-        let _credential_update = self.account.credential_update.lock();
-        self.plugin_host.ringfind.impl_handle().clear_remote();
-        self.account.bootstrap_epoch.invalidate();
-        crate::services::notify_trans::mipush_cloud::deactivate_account_session(&self.plugin_host.notify_trans.cloud);
-        self.stop_unified_service();
-        self.stop_clipboard_monitor();
-        let _ = self.cleanup_ephemeral_history();
-        self.service_changed();
+        self.account.credential_update.teardown(|_| {
+            self.plugin_host.ringfind.impl_handle().clear_remote();
+            self.account.bootstrap_epoch.invalidate();
+            crate::services::notify_trans::mipush_cloud::deactivate_account_session(&self.plugin_host.notify_trans.cloud);
+            self.stop_unified_service();
+            self.stop_clipboard_monitor();
+            let _ = self.cleanup_ephemeral_history();
+            self.service_changed();
+        });
     }
 }
 
 pub(crate) fn runtime_build_id() -> &'static str {
-    option_env!("CLIPBOARD_SYNC_BUILD_ID").unwrap_or(env!("CARGO_PKG_VERSION"))
+    option_env!("INTERCONNECT_BUILD_ID").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
 #[cfg(test)]
 mod native_mode_tests {
     use super::*;
+    use std::sync::Mutex;
 
     #[test]
     fn desktop_runtime_defaults_to_sdk_owned_transport_before_start() {
@@ -783,12 +782,12 @@ mod native_mode_tests {
         assert_eq!(runtime.engine.snapshot().state, interconnect_core::sdk::EngineState::Created);
         assert!(runtime.engine.sessions().is_none());
         assert!(runtime.transport.xiaomi_inbound.lock().unwrap().is_none());
-        assert!(runtime.p2p_client.lock().unwrap().is_none());
+        assert!(runtime.transport.generation.read().unwrap().is_none());
         assert!(runtime.engine.topics().is_enabled(&interconnect_core::sdk::TopicKey::Static(u32::from(crate::services::clipboard::topic_wire::UNIVERSAL_CLIPBOARD_TOPIC_ID)))
             == (runtime.cross_device_flow_enabled() && runtime.clipboard_sync_enabled()));
         assert!(runtime.p2p_client().is_err(), "未启动时不能凭空装配独立的业务代次");
-        let response = runtime.dispatch_daemon_value("clipboard.set_screen_locked", serde_json::json!({"locked": true}));
-        assert!(response.ok);
+        assert!(!runtime.is_screen_locked());
+        runtime.set_screen_locked(true);
         assert!(runtime.is_screen_locked());
         drop(runtime);
         std::fs::remove_dir_all(dir).unwrap();
@@ -810,7 +809,7 @@ mod native_mode_tests {
             source_device_name: "测试设备".into(), source_device_type: "phone".into(),
             path: String::new(), file_name: String::new(), mime_type: "text/plain".into(), sequence_id: 1, sequence_known: true, created_at_ms: 1,
         }));
-        assert_eq!(runtime.clipboard.pending_screen_lock_events.lock().unwrap().len(), 1);
+        assert_eq!(runtime.clipboard.pending_screen_lock_events.lock().len(), 1);
         stop.request_stop();
         assert_eq!(runtime.set_screen_locked(false), 0);
         assert!(runtime.daemon_history_records().unwrap().is_empty());
@@ -904,7 +903,13 @@ mod native_mode_tests {
         assert!(runtime.transport.service_requested.load(Ordering::Acquire));
         assert_eq!(snapshot.state, interconnect_core::sdk::EngineState::Running);
         assert_eq!(snapshot.identity_revision, 3);
-        assert!(runtime.transport.discovery.lock().unwrap().is_some());
+        assert!(runtime
+            .transport
+            .generation
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|g| g.discovery.is_some()));
         assert_eq!(factory.call_count(), 2);
 
         runtime.shutdown_daemon_runtime();
@@ -1164,7 +1169,6 @@ mod native_mode_tests {
             !runtime
                 .last_error
                 .lock()
-                .unwrap()
                 .as_deref()
                 .unwrap_or_default()
                 .contains("Start Xiaomi realtime service after identity bootstrap failed")
@@ -1201,7 +1205,6 @@ mod native_mode_tests {
             !runtime
                 .last_error
                 .lock()
-                .unwrap()
                 .as_deref()
                 .unwrap_or_default()
                 .contains("Start Xiaomi realtime service after identity bootstrap failed")

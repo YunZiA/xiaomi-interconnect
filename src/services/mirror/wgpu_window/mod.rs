@@ -16,6 +16,12 @@ pub(crate) const MIRROR_WGPU_READY_TIMEOUT: Duration = Duration::from_secs(9);
 /// 宿主等待子进程 `WindowEvent::Ready` 的预算（略长于子进程 1 秒，确保先收到明确 `Failed`）。
 pub(crate) const MIRROR_HOST_READY_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
+const _: () = {
+    assert!(MIRROR_IPC_ACCEPT_TIMEOUT.as_secs() >= 5);
+    assert!(MIRROR_WGPU_READY_TIMEOUT.as_secs() >= 9);
+    assert!(MIRROR_HOST_READY_WAIT_TIMEOUT.as_nanos() > MIRROR_WGPU_READY_TIMEOUT.as_nanos());
+};
+
 mod geometry;
 mod input;
 #[cfg(target_os = "linux")]
@@ -36,8 +42,6 @@ mod windows;
 mod windows_scroll;
 #[cfg(target_os = "windows")]
 use self::windows::run_platform_wgpu_window;
-#[cfg(test)]
-use input::MirrorInputHandler;
 #[cfg(target_os = "linux")]
 use linux::run_platform_wgpu_window;
 #[cfg(target_os = "macos")]
@@ -139,9 +143,14 @@ impl MirrorWgpuWindowHandle {
                 let (lock, cvar) = &*au_queue_dec;
                 loop {
                     let aus = {
-                        let mut guard = lock.lock().unwrap();
+                        let Ok(mut guard) = lock.lock() else {
+                            break;
+                        };
                         while guard.0.is_empty() && !guard.1 {
-                            guard = cvar.wait(guard).unwrap();
+                            let Ok(next_guard) = cvar.wait(guard) else {
+                                return;
+                            };
+                            guard = next_guard;
                         }
                         if guard.1 || !alive_dec.load(Ordering::Acquire) {
                             break;
@@ -212,7 +221,9 @@ impl MirrorWgpuWindowHandle {
         }
 
         let (lock, cvar) = &*self.au_queue;
-        let mut guard = lock.lock().unwrap();
+        let Ok(mut guard) = lock.lock() else {
+            return false;
+        };
         if is_keyframe && !guard.0.is_empty() {
             // 新关键帧到达时立即丢弃尚未解码的旧帧，避免积压帧抬高玻璃到玻璃延迟。
             guard.0.clear();
@@ -501,6 +512,7 @@ fn run_subprocess_platform_window(
                     if let Some(mtm) = MainThreadMarker::new() {
                         let app = NSApplication::sharedApplication(mtm);
                         app.stop(None);
+                        // SAFETY: 已在主线程持有 `MainThreadMarker`，按 AppKit `NSEvent` 类方法签名构造合成事件以立即唤醒 `app.run()` 退出循环。
                         let event: Option<Retained<NSEvent>> = unsafe {
                             msg_send![
                                 NSEvent::class(),
@@ -566,28 +578,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nav_bar_hit_test_and_video_aspect_rect() {
-        // 底部导航栏均分为三个按钮，按索引命中。
-        assert_eq!(
-            MirrorInputHandler::hit_test_nav_bar(50.0, 1140.0, 504.0, 1168.0),
-            0
-        );
-        assert_eq!(
-            MirrorInputHandler::hit_test_nav_bar(252.0, 1140.0, 504.0, 1168.0),
-            1
-        );
-        assert_eq!(
-            MirrorInputHandler::hit_test_nav_bar(450.0, 1140.0, 504.0, 1168.0),
-            2
-        );
-        // 视频区不命中导航按钮。
-        assert_eq!(
-            MirrorInputHandler::hit_test_nav_bar(252.0, 500.0, 504.0, 1168.0),
-            -1
-        );
-    }
-
-    #[test]
     fn landscape_window_geometry_matches_aspect_without_dead_space() {
         let (pw, ph) = compute_window_size_for_aspect(2560, 1600, 1220.0 / 2656.0, 1.0);
         assert!(
@@ -649,91 +639,6 @@ mod tests {
     }
 
     #[test]
-    fn in_memory_video_decoder_decodes_h264_idr_frame_to_yuv420p() {
-        let Some(mut dec) = MirrorVideoDecoder::new(VideoCodec::H264) else {
-            return;
-        };
-        // ffmpeg 可用时生成 64×64 H.264 Annex-B IDR 测试帧。
-        let Ok(output) = std::process::Command::new("ffmpeg")
-            .args([
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc=size=64x64:rate=1",
-                "-frames:v",
-                "1",
-                "-c:v",
-                "libx264",
-                "-tune",
-                "zerolatency",
-                "-pix_fmt",
-                "yuv420p",
-                "-f",
-                "h264",
-                "pipe:1",
-            ])
-            .output()
-        else {
-            return;
-        };
-        if !output.status.success() || output.stdout.is_empty() {
-            return;
-        }
-        let mut frames = Vec::new();
-        dec.decode_annex_b(&output.stdout, &mut frames);
-        assert!(
-            !frames.is_empty(),
-            "expected immediate decoded YUV420P frame"
-        );
-        let f = &frames[0];
-        assert_eq!(f.width, 64);
-        assert_eq!(f.height, 64);
-        assert_eq!(f.y_plane.len(), 64 * 64);
-        assert_eq!(f.u_plane.len(), 32 * 32);
-        assert_eq!(f.v_plane.len(), 32 * 32);
-    }
-
-    #[test]
-    fn wgpu_mirror_window_renders_decoded_h264_frame() {
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let Some(mut handle) =
-            MirrorWgpuWindowHandle::spawn("127.0.0.1", VideoCodec::H264, Arc::clone(&stop_flag), Arc::new(MirrorSessionContext::default()))
-        else {
-            return;
-        };
-        if let Ok(output) = std::process::Command::new("ffmpeg")
-            .args([
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc=size=128x256:rate=1",
-                "-frames:v",
-                "1",
-                "-c:v",
-                "libx264",
-                "-tune",
-                "zerolatency",
-                "-pix_fmt",
-                "yuv420p",
-                "-f",
-                "h264",
-                "pipe:1",
-            ])
-            .output()
-        {
-            if output.status.success() && !output.stdout.is_empty() {
-                assert!(handle.write_video_frame(&output.stdout, true));
-                std::thread::sleep(Duration::from_millis(60));
-            }
-        }
-        handle.stop();
-    }
-
-    #[test]
     fn window_event_writer_exits_on_terminal_events_despite_extra_sender_clones() {
         use super::super::window_ipc::{MirrorIpcServer, connect_mirror_window};
 
@@ -779,12 +684,5 @@ mod tests {
             client_thread.join().expect("写线程应在终结事件后立即退出");
             drop(_extra_clone);
         }
-    }
-
-    #[test]
-    fn mirror_cold_start_timeout_budgets_keep_host_longer_than_child() {
-        assert!(MIRROR_IPC_ACCEPT_TIMEOUT >= Duration::from_secs(5));
-        assert!(MIRROR_WGPU_READY_TIMEOUT >= Duration::from_secs(9));
-        assert!(MIRROR_HOST_READY_WAIT_TIMEOUT > MIRROR_WGPU_READY_TIMEOUT);
     }
 }

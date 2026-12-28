@@ -1,7 +1,41 @@
 mod inbound_fallback;
+mod local_close_reap;
 mod p2p_upgrade_tests;
 
 use super::*;
+use crate::{
+    channel_rpc::ChannelRpcServer,
+    service_contract::registry::WlanChannelProfile,
+    session::shared_routes::send_subroute_accept_response_with_upgrade,
+    wire::{
+        logical_channel::{encode_connected_payload_v2, encode_protocol_miconnect_frame},
+        netbus_frame::{
+            request_inner_frame, response_ack_inner_frame, LogiConnResponseAckFrame,
+            LogiConnUpgradeFrame,
+        },
+    },
+};
+
+/// 为测试端 `auth` 分配 `N` 个不与本端根线路 `route_ids().0` 冲突的非零子路由 `local_id`。
+fn test_subroute_local_ids<const N: usize>(auth: &AuthenticatedWlan) -> [u8; N] {
+    let root_local = auth.route_ids().0;
+    let mut iter = (1..=u8::MAX).filter(|&id| id != root_local);
+    std::array::from_fn(|_| iter.next().expect("测试子路由 local_id 耗尽"))
+}
+
+/// 按 `auth` 记录的对端根线路 `route_ids().1` 分配 `N` 个不冲突的模拟对端子路由 `peer_id`。
+fn test_peer_subroute_ids<const N: usize>(auth: &AuthenticatedWlan) -> [u8; N] {
+    let root_peer = auth.route_ids().1;
+    let mut iter = (1..=u8::MAX).filter(|&id| id != root_peer);
+    std::array::from_fn(|_| iter.next().expect("测试对端子路由 peer_id 耗尽"))
+}
+
+/// 分配 `N` 个从 `base` 起递增且不与根线路 `route_ids().2` 冲突的非零 `logi_conn_id`。
+fn test_subroute_conn_ids<const N: usize>(auth: &AuthenticatedWlan, base: u32) -> [u32; N] {
+    let root_conn = auth.route_ids().2;
+    let mut iter = (base..=u32::MAX).filter(|&id| id != 0 && id != root_conn);
+    std::array::from_fn(|_| iter.next().expect("测试子路由 logi_conn_id 耗尽"))
+}
 use crate::{
     channel_rpc::{receive_encrypted_business_packet_with_fallback, send_encrypted_packet,
         unwrap_packet_bytes, wrap_packet_bytes},
@@ -16,7 +50,7 @@ use std::thread;
 
 const SERVICE: &str = "fixture.pkg:fixture-rpc";
 
-fn local_info(identity: &DeviceIdentity) -> TrustedDeviceInfoFrame {
+pub(super) fn local_info(identity: &DeviceIdentity) -> TrustedDeviceInfoFrame {
     TrustedDeviceInfoFrame {
         trusted_group: Some(TrustedGroupInfoFrame {
             trusted_types: SAME_ACCOUNT_TRUSTED_TYPE,
@@ -27,17 +61,17 @@ fn local_info(identity: &DeviceIdentity) -> TrustedDeviceInfoFrame {
     }
 }
 
-struct FixtureHandler;
+pub(super) struct FixtureHandler;
 impl RpcChannelHandler for FixtureHandler {
     fn on_message(&self, _: &ChannelContext, _: &[u8]) -> Result<Vec<Vec<u8>>> {
         unreachable!("逻辑协商不得直接调用业务处理器");
     }
 }
 
-fn registry(medium: MediumPolicy) -> ServiceRegistry {
+pub(super) fn test_registry_for(service: &str, medium: MediumPolicy) -> ServiceRegistry {
     let registry = ServiceRegistry::default();
     registry.register_rpc(ServiceSpec {
-        canonical_name: SERVICE.into(),
+        canonical_name: service.into(),
         aliases: vec![],
         capability_mask: 0,
         profile: ChannelProfile {
@@ -48,6 +82,10 @@ fn registry(medium: MediumPolicy) -> ServiceRegistry {
         mdns_extensions: vec![],
     }, Arc::new(FixtureHandler)).unwrap();
     registry
+}
+
+fn registry(medium: MediumPolicy) -> ServiceRegistry {
+    test_registry_for(SERVICE, medium)
 }
 
 #[test]
@@ -298,15 +336,16 @@ fn validate_sync_rejects_zero_selector_wrong_account_and_tampered_cred() {
 
 #[test]
 fn hyperos_reciprocal_sync_with_alternate_key_selector_and_trust_level_succeeds() {
-    reciprocal_sync_roundtrip(false);
+    reciprocal_sync_roundtrip(false, 0x10, None);
+    reciprocal_sync_roundtrip(false, 0, Some(0));
 }
 
 #[test]
 fn typed_wlan_route_preserves_certificate_kind_and_separate_application_fields() {
-    reciprocal_sync_roundtrip(true);
+    reciprocal_sync_roundtrip(true, 0x10, None);
 }
 
-fn reciprocal_sync_roundtrip(typed: bool) {
+fn reciprocal_sync_roundtrip(typed: bool, reciprocal_trust_level: u32, reciprocal_timeout: Option<u32>) {
     let authority = TestAuthority::new();
     let (server_profile, server_identity) = authority.identity_with_device_type("fixture-account", if typed { 1 } else { 4 });
     let (client_profile, client_identity) = authority.identity_with_device_type("fixture-account", if typed { 14 } else { 4 });
@@ -370,7 +409,7 @@ fn reciprocal_sync_roundtrip(typed: bool) {
                             }
                             let rpc_server = ChannelRpcServer::from_connection_private_data(&req.private_data).unwrap();
                             let [server_local_id] = test_subroute_local_ids(&auth);
-                            // 模拟真实 HyperOS：remote_id=0、device_key=对端索引、trust_level=0x10、非证书凭据
+                            // 模拟真实 HyperOS：remote_id=0、device_key=对端索引、非默认 trust_level（含 0）与非证书凭据
                             let reciprocal = encode_quick_reciprocal_sync_info(
                                 server_local_id,
                                 0,
@@ -380,8 +419,8 @@ fn reciprocal_sync_roundtrip(typed: bool) {
                                 client_selector,
                                 &psk_cred,
                                 auth.keys(),
-                                sync.timeout,
-                                0x10,
+                                reciprocal_timeout.unwrap_or(sync.timeout),
+                                reciprocal_trust_level,
                             ).unwrap();
                             send_packet(&mut auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &reciprocal).unwrap();
                             let keys = auth.keys().clone();
@@ -1348,7 +1387,7 @@ fn hyperos_outbound_empty_reciprocal_service_and_plain_v2_port_response_succeed(
             keys: auth.keys().clone(),
             request: None,
             used_fallback_auth: false,
-            stage: RouteStage::AwaitingPort(dummy_client),
+            stage: RouteStage::Handshaking(AuthPhase::AwaitingPort(dummy_client)),
             sender: None,
             lease: None,
             alive: Arc::new(AtomicBool::new(true)),
@@ -1378,7 +1417,7 @@ fn hyperos_outbound_empty_reciprocal_service_and_plain_v2_port_response_succeed(
             keys: auth.keys().clone(),
             request: None,
             used_fallback_auth: false,
-            stage: RouteStage::AwaitingPort(ChannelRpcClient::new()),
+            stage: RouteStage::Handshaking(AuthPhase::AwaitingPort(ChannelRpcClient::new())),
             sender: None,
             lease: None,
             alive: Arc::new(AtomicBool::new(true)),
@@ -1779,153 +1818,6 @@ fn route_request_params_allow_zero_conn_type_on_authenticated_wlan_and_reject_bl
     assert!(!is_accepted_route_request_params(&ble_request, &None, &profile, false));
     profile.accept_p2p_upgrade_fallback = false;
     assert!(!is_accepted_route_request_params(&ble_request, &None, &profile, false));
-}
-
-#[test]
-fn outbound_subroute_accepts_zero_trust_level_in_reciprocal_sync_info() {
-    let authority = TestAuthority::new();
-    let (server_profile, server_identity) = authority.identity("fixture-account");
-    let (client_profile, client_identity) = authority.identity("fixture-account");
-    let root = std::env::temp_dir().join(format!("sdk-rpc-zero-trust-{}", uuid::Uuid::new_v4()));
-    let server_root = root.clone();
-    let listener = XiaomiKcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let endpoint = listener.local_addr().unwrap();
-    let server_stop = StopToken::default();
-    let client_stop = StopToken::default();
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-
-    let server = thread::spawn(move || {
-        let mut stores = IdentityStores::load_for_generation(
-            BootstrapPaths::for_data_dir(&server_root.join("server")),
-            &server_identity,
-            server_stop.clone(),
-        )
-        .unwrap();
-        let socket = listener.accept(Duration::from_secs(5)).unwrap();
-        let mut auth = accept_authenticated(
-            socket,
-            &server_identity,
-            &server_profile,
-            "测试服务端",
-            &mut stores,
-            &P2pPolicy::default(),
-            &server_stop,
-            Duration::from_secs(5),
-        )
-        .unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            for msg in auth.poll_messages().unwrap() {
-                let pkt = decode_trans_packet(&msg).unwrap();
-                if pkt.data_type != TRANS_DATA_TYPE_LOGICAL_PROTOCOL {
-                    continue;
-                }
-                for logical in decode_miconnect_frame(pkt.payload)
-                    .unwrap()
-                    .frame_v0
-                    .unwrap()
-                    .logi_conn_frames
-                {
-                    let inner = decode_protocol_logical_frame(&logical, Some(auth.keys())).unwrap();
-                    if let Some(Frame::SyncInfo(sync)) = inner.frame {
-                        if sync.service_name == SERVICE {
-                            let peer_id = logical.local_id as u8;
-                            let [server_local_id] = test_subroute_local_ids(&auth);
-                            let info = local_info(&server_identity);
-                            let cred = info.trusted_group.unwrap().encode_to_vec();
-                            let reciprocal = encode_quick_reciprocal_sync_info(
-                                server_local_id,
-                                peer_id,
-                                logical.logi_conn_id,
-                                &server_identity.uid,
-                                SERVICE,
-                                auth.key_indices().0,
-                                &cred,
-                                auth.keys(),
-                                0,
-                                0,
-                            )
-                            .unwrap();
-                            send_packet(&mut auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &reciprocal)
-                                .unwrap();
-                            let peer_keys = auth.keys().clone();
-                            send_subroute_accept_response_with_upgrade(
-                                auth.transport(),
-                                server_local_id,
-                                peer_id,
-                                logical.logi_conn_id,
-                                &peer_keys,
-                                None,
-                            )
-                            .unwrap();
-                            let _ = done_rx.recv_timeout(Duration::from_secs(5));
-                            return;
-                        }
-                    }
-                }
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        panic!("未收到测试子路由 SyncInfo");
-    });
-
-    let mut stores = IdentityStores::load_for_generation(
-        BootstrapPaths::for_data_dir(&root.join("client")),
-        &client_identity,
-        client_stop.clone(),
-    )
-    .unwrap();
-    let mut auth = connect_authenticated(
-        endpoint,
-        &client_identity,
-        &client_profile,
-        "测试客户端",
-        &mut stores,
-        &P2pPolicy::default(),
-        &client_stop,
-        Duration::from_secs(5),
-    )
-    .unwrap();
-    let peer = auth.peer_identity().unwrap();
-    let routes = PluginRoutes::new(Arc::new(RoutePolicy::default()));
-    let sender = routes.register(&peer.short_id.to_string(), SERVICE);
-    let mut session = WlanRpcSession::new(&auth);
-    let reg = roundtrip_registry(0x10, false, true);
-    let info = local_info(&client_identity);
-    session
-        .poll(
-            &mut auth,
-            &client_identity.uid,
-            &info,
-            &reg,
-            vec![PendingPluginChannel {
-                service_name: SERVICE.into(),
-                sender,
-                wire_trust: Some(0x10),
-            }],
-            &client_stop,
-        )
-        .unwrap();
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut confirmed = false;
-    while Instant::now() < deadline && !confirmed {
-        session
-            .poll(&mut auth, &client_identity.uid, &info, &reg, Vec::new(), &client_stop)
-            .unwrap();
-        for event in session.take_route_events() {
-            if let EngineEvent::LogicalChannelConfirmed { service_name, .. } = event {
-                assert_eq!(service_name, SERVICE);
-                confirmed = true;
-            }
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    assert!(confirmed, "trust_level=0 的互惠 SyncInfo 应推进到已确认应答");
-    let _ = done_tx.send(());
-    server.join().unwrap();
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

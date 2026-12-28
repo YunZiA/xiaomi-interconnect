@@ -88,6 +88,7 @@ rust-embed = { version = "8.13", features = ["debug-embed"] }
 # （x11/wayland → gpui_linux，font-kit/runtime_shaders → gpui_macos/ios），
 # 未参与当前目标平台的转发是空操作，所以两个平台可以共用同一份声明。
 gpui = "=0.3.0"  # GPUI 桌面 UI 框架
+accesskit = "=0.24.1"  # 模态对话框与背景惰性化所需的底层无障碍节点属性
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders", "x11", "wayland"] }  # 平台后端与字体/着色器特性
 raw-window-handle = "0.6"  # 独立投屏窗口原生句柄桥接
 bytemuck = { version = "1", features = ["derive"] }  # wgpu uniform / vertex 零拷贝转换

@@ -61,14 +61,15 @@ pub(super) fn initiating(adapter: &str, address: BleAddress) -> Option<bool> {
         count: CAPACITY as u16,
         entries: [Connection::default(); CAPACITY],
     };
-    // 安全性：socket 成功后仅由 OwnedFd 持有，任何退出路径都会关闭它。
+    // SAFETY: `libc::socket` 仅创建只读查询用的 AF_BLUETOOTH HCI 原始套接字并设置 CLOEXEC；若失败返回负值将直接返回 `None`。
     let fd = unsafe { libc::socket(libc::AF_BLUETOOTH, libc::SOCK_RAW | libc::SOCK_CLOEXEC, BTPROTO_HCI) };
     if fd < 0 {
         return None;
     }
+    // SAFETY: 已确认 `fd >= 0` 且为本次刚创建的独立文件描述符，所有权立即转移给 `OwnedFd`，确保任意路径退出时自动关闭。
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    // 安全性：请求头及连接数组均为内核 C 布局，count 不超过已分配且已初始化的数组容量。
     let request = libc::_IOR::<libc::c_int>(b'H' as u32, 212);
+    // SAFETY: `fd` 为已打开的有效 HCI 套接字，`list` 为与内核 C 结构体一致的 `#[repr(C)]` 栈变量且已按 `CAPACITY` 初始化。
     if unsafe { libc::ioctl(fd.as_raw_fd(), request, &mut list) } < 0 {
         return None;
     }

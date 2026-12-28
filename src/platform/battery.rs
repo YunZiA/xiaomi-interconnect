@@ -149,6 +149,7 @@ mod tests {
 pub(crate) fn local_battery() -> Option<(u8, bool)> {
     use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     let mut power = SYSTEM_POWER_STATUS::default();
+    // SAFETY: `&mut power` 为有效对齐的可写栈变量指针，`GetSystemPowerStatus` 仅写入该结构体。
     unsafe {
         GetSystemPowerStatus(&mut power).ok()?;
     }
@@ -203,6 +204,7 @@ pub(crate) fn local_battery() -> Option<(u8, bool)> {
     if blob_raw.is_null() {
         return None;
     }
+    // SAFETY: 已确认 `blob_raw` 非空且由 `IOPSCopyPowerSourcesInfo` 按 Create Rule 分配，所有权安全转移给 `CFType`。
     let blob = unsafe { CFType::wrap_under_create_rule(blob_raw) };
 
     // SAFETY: `IOPSCopyPowerSourcesList` 遵循 Create Rule，返回非空时交由 `CFArray` 自动释放。
@@ -210,6 +212,7 @@ pub(crate) fn local_battery() -> Option<(u8, bool)> {
     if list_raw.is_null() {
         return None;
     }
+    // SAFETY: 已确认 `list_raw` 非空且由 `IOPSCopyPowerSourcesList` 按 Create Rule 分配，所有权安全转移给 `CFArray`。
     let list: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(list_raw) };
 
     let key_type = CFString::from_static_string("Type");
@@ -224,6 +227,7 @@ pub(crate) fn local_battery() -> Option<(u8, bool)> {
         if desc_raw.is_null() {
             continue;
         }
+        // SAFETY: 已确认 `desc_raw` 非空且由 `IOPSGetPowerSourceDescription` 按 Get Rule 返回，`blob` 仍在作用域内存活。
         let desc: CFDictionary<CFString, CFType> =
             unsafe { CFDictionary::wrap_under_get_rule(desc_raw) };
 

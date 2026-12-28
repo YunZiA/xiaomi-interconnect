@@ -1,12 +1,12 @@
 //! 日志文件由同数据目录的各进程共享。文件操作只在阻塞池执行，界面不能指定待读取的文件。
 use super::{
     client::{ClientBackend, DiagnosticsApi},
-    AppClient, AppError, AppResult, AppSnapshot, BleView, FirewallView, LogReport, LogSettings,
-    P2pView, WifiSelfTestReport,
+    AppError, AppResult, AppSnapshot, BleView, FirewallView, LogReport, LogSettings, P2pView,
+    WifiSelfTestReport,
 };
 use crate::host::logging;
-use crate::ipc::protocol::{RpcRequest, RpcResponse};
-use crate::runtime::control_plane::snapshot::ServiceApiSnapshot;
+use crate::ipc::protocol::system_rpc;
+use crate::runtime::radio_diagnostics::ServiceApiSnapshot;
 use std::path::{Path, PathBuf};
 
 impl DiagnosticsApi<'_> {
@@ -15,7 +15,7 @@ impl DiagnosticsApi<'_> {
         format!(
             "version={} build={} platform={} service_running={}\n{}\n{}\n{}",
             env!("CARGO_PKG_VERSION"),
-            env!("CLIPBOARD_SYNC_BUILD_ID"),
+            env!("INTERCONNECT_BUILD_ID"),
             std::env::consts::OS,
             snapshot.service_running,
             self.ble_summary(&snapshot.ble),
@@ -54,29 +54,23 @@ impl DiagnosticsApi<'_> {
         include_stage2: bool,
     ) -> AppResult<WifiSelfTestReport> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::DiagnosticsRunWifiSelfTest { include_stage2 })
-                .await?
-            {
-                RpcResponse::WifiSelfTestReport(report) => Ok(report),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc
+                .call_async(system_rpc::RunWifiSelfTest { include_stage2 })
+                .await;
         }
         self.0
-            .run(move |rt| Ok(rt.run_wifi_self_test(include_stage2)?))
+            .run_slow(crate::host::slow_io::SlowSubsystem::WifiSelfTest, move |rt| {
+                Ok(rt.run_wifi_self_test(include_stage2)?)
+            })
             .await
     }
 
     /// 取消正在执行的无线网卡并发实测并返回最新自检报告。
+    ///
+    /// 取消路径绝不能获取 `WifiSelfTest` 信号量，否则当自检占用唯一槽位时会发生死锁。
     pub(crate) async fn cancel_wifi_self_test(&self) -> AppResult<WifiSelfTestReport> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::DiagnosticsCancelWifiSelfTest)
-                .await?
-            {
-                RpcResponse::WifiSelfTestReport(report) => Ok(report),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(system_rpc::CancelWifiSelfTest).await;
         }
         self.0.run(|rt| Ok(rt.cancel_wifi_self_test())).await
     }

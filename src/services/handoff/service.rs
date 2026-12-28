@@ -7,9 +7,10 @@
 //!   `/handoff_exec/notify_cast_on_result` 回传 `CastResultMessage`；
 //! - 出站报文按对端设备入队，由传输层调用 `drain_outbound_for` 取出发送。
 
+use crate::host::lock_policy::{CriticalMutex, LatchMutex};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 use prost::Message;
@@ -85,10 +86,10 @@ pub struct HandoffTask {
 
 /// `miHandoff` 服务：接续任务执行与结果回传。
 pub struct HandoffService {
-    local_device_id: std::sync::RwLock<String>,
+    local_device_id: LatchMutex<String>,
     executor: Arc<dyn HandoffExecutor>,
-    tasks: Mutex<HashMap<(String, i32), HandoffTask>>,
-    outbound: Mutex<HashMap<String, VecDeque<MessengerPacket>>>,
+    tasks: CriticalMutex<HashMap<(String, i32), HandoffTask>>,
+    outbound: LatchMutex<HashMap<String, VecDeque<MessengerPacket>>>,
 }
 
 impl HandoffService {
@@ -99,25 +100,26 @@ impl HandoffService {
 
     pub fn with_executor(local_device_id: impl Into<String>, executor: Arc<dyn HandoffExecutor>) -> Self {
         Self {
-            local_device_id: std::sync::RwLock::new(local_device_id.into()),
+            local_device_id: LatchMutex::new(local_device_id.into()),
             executor,
-            tasks: Mutex::new(HashMap::new()),
-            outbound: Default::default(),
+            tasks: CriticalMutex::new(HashMap::new(), "接续任务状态"),
+            outbound: LatchMutex::default(),
         }
     }
 
     /// 旧身份发起的接续任务和回包不得进入新会话。
     pub(crate) fn replace_local_id(&self, id: &str) {
-        self.tasks.lock().unwrap().clear();
-        self.outbound.lock().unwrap().clear();
-        *self.local_device_id.write().unwrap() = id.to_owned();
+        self.tasks.teardown(|tasks| tasks.clear());
+        self.outbound.with(|outbound| outbound.clear());
+        self.local_device_id.with(|local| *local = id.to_owned());
     }
 
     /// 将包装在 `CrossDeviceData.Packet`（`MESSAGE` 类型）中的出站 `MessagePacket` 入队。
     fn enqueue(&self, peer: &str, packet: MessagePacket) {
+        let local_id = self.local_device_id.with(|id| id.clone());
         let env = MessengerPacket::message(
             HANDOFF_MESSENGER_CATEGORY,
-            &self.local_device_id.read().unwrap(),
+            &local_id,
             packet.encode_to_vec(),
         );
         self.enqueue_envelope(peer, env);
@@ -125,15 +127,23 @@ impl HandoffService {
 
     fn enqueue_envelope(&self, peer: &str, packet: MessengerPacket) {
         let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
-        self.outbound.lock().unwrap().entry(peer).or_default().push_back(packet);
+        self.outbound.with(|outbound| {
+            outbound.entry(peer).or_default().push_back(packet);
+        });
     }
 
     /// 向请求方回传本地执行完成结果（`/handoff_exec/notify_cast_on_result`）；
     /// 当同一 `(session_id, task_id)` 无法唯一确定对端路由时返回 `false`。
     pub fn report_result(&self, session_id: i32, task_id: i32, code: i32, msg: &str) -> bool {
-        let peers = self.tasks.lock().unwrap().iter()
+        let Ok(tasks) = self.tasks.lock() else {
+            return false;
+        };
+        let peers = tasks
+            .iter()
             .filter(|((_, id), task)| *id == task_id && task.session_id == session_id)
-            .map(|((peer, _), _)| peer.clone()).collect::<Vec<_>>();
+            .map(|((peer, _), _)| peer.clone())
+            .collect::<Vec<_>>();
+        drop(tasks);
         if let [peer] = peers.as_slice() {
             self.report_result_for(peer, session_id, task_id, code, msg);
             true
@@ -178,20 +188,27 @@ impl HandoffService {
     /// 取出待发往指定对端的出站 `CrossDeviceData.Packet` 信封。
     pub fn drain_outbound_for(&self, peer: &str) -> Vec<MessengerPacket> {
         let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
-        self.outbound.lock().unwrap().remove(&peer).map_or_else(Vec::new, |queue| queue.into_iter().collect())
+        self.outbound.with(|outbound| {
+            outbound
+                .remove(&peer)
+                .map_or_else(Vec::new, |queue| queue.into_iter().collect())
+        })
     }
 
     pub(crate) fn requeue_outbound_for(&self, peer: &str, packets: Vec<MessengerPacket>) {
         if packets.is_empty() { return; }
         let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
-        let mut outbound = self.outbound.lock().unwrap();
-        let queue = outbound.entry(peer).or_default();
-        for packet in packets.into_iter().rev() {
-            queue.push_front(packet);
-        }
+        self.outbound.with(|outbound| {
+            let queue = outbound.entry(peer).or_default();
+            for packet in packets.into_iter().rev() {
+                queue.push_front(packet);
+            }
+        });
     }
     fn upsert_task(&self, peer: &str, session_id: i32, task_id: i32, state: HandoffTaskState, code: i32) {
-        let mut tasks = self.tasks.lock().unwrap();
+        let Ok(mut tasks) = self.tasks.lock() else {
+            return;
+        };
         let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
         let entry = tasks.entry((peer, task_id)).or_insert(HandoffTask {
             session_id,
@@ -258,11 +275,12 @@ impl HandoffService {
         let msg = LinkInfoRequest::decode(body)?;
         debug!(peer_id, session_id = msg.session_id, "handoff link_info request");
         // 尚无真实会话链接，明确应答不支持，不以空链接冒充成功。
+        let local_id = self.local_device_id.with(|id| id.clone());
         self.enqueue_envelope(peer_id, MessengerPacket::response(
             seq_id,
             HANDOFF_MESSENGER_CATEGORY,
             result_code::NOT_SUPPORT,
-            &self.local_device_id.read().unwrap(),
+            &local_id,
             LinkInfoResponse::default().encode_to_vec(),
         ));
         Ok(())
@@ -282,11 +300,12 @@ impl HandoffService {
     fn handle_state_data(&self, peer_id: &str, seq_id: i32, body: &[u8]) -> Result<()> {
         let req = StateDataRequest::decode(body)?;
         debug!(peer_id, session_id = req.session_id, "handoff state_data request");
+        let local_id = self.local_device_id.with(|id| id.clone());
         self.enqueue_envelope(peer_id, MessengerPacket::response(
             seq_id,
             HANDOFF_MESSENGER_CATEGORY,
             result_code::NOT_SUPPORT,
-            &self.local_device_id.read().unwrap(),
+            &local_id,
             StateDataResponse::default().encode_to_vec(),
         ));
         Ok(())

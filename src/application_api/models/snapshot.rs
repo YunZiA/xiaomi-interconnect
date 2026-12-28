@@ -2,7 +2,7 @@
 
 use super::*;
 
-use crate::application_api::{events::Domain, DeviceProfileState};
+use crate::application_api::{events::Domain, DeviceProfileState, NotificationPreferences};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -60,13 +60,28 @@ impl<T: Clone> std::ops::DerefMut for SharedList<T> {
 }
 
 // 每个字段只属于一个业务。沿用工作台的平铺读取方式，局部更新只比较、移动该业务的字段。
+// 文档同时保留在两种快照上，序列化属性只用于参与 IPC 的业务状态。
 macro_rules! states {
-    ($($domain:ident($state:ident) { $($(#[$attr:meta])* $field:ident: $ty:ty,)+ })+) => {
-        $(#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-        pub(crate) struct $state { $($(#[$attr])* pub $field: $ty,)+ })+
+    ($($domain:ident($state:ident) {
+        $(
+            $(#[doc = $doc:literal])*
+            $(#[serde($wire:meta)])?
+            $field:ident: $ty:ty,
+        )+
+    })+) => {
+        $(
+            #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+            pub(crate) struct $state {
+                $(
+                    $(#[doc = $doc])*
+                    $(#[serde($wire)])?
+                    pub $field: $ty,
+                )+
+            }
+        )+
 
         #[derive(Clone, Debug, PartialEq, Eq)]
-        pub struct AppSnapshot { $($($(#[$attr])* pub $field: $ty,)+)+ }
+        pub struct AppSnapshot { $($($(#[doc = $doc])* pub $field: $ty,)+)+ }
 
         #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
         pub(crate) enum Update {
@@ -113,6 +128,7 @@ states! {
     }
     Clipboard(ClipboardState) {
         history: SharedList<ClipboardItemView>, history_more: bool,
+        history_clearable_count: usize, history_has_favorites: bool,
     }
     Transfer(TransferState) { transfers: SharedList<MiShareTransferView>, }
     Notification(NotificationState) {
@@ -122,7 +138,9 @@ states! {
     Relay(RelayState) { notification_relay: Vec<ClientStatus>, }
     Settings(SettingsState) {
         device_profile: DeviceProfileState,
-        device_name: String, notifications_enabled: bool, tray_flash_enabled: bool,
+        device_name: String, tray_flash_enabled: bool,
+        #[serde(flatten)]
+        notification_preferences: NotificationPreferences,
         cross_device_flow_enabled: bool, notification_relay_enabled: bool, mirror_relay_enabled: bool,
         spoof_as_pad: bool, history_persistence_enabled: bool, history_ttl_seconds: i32,
         autostart_enabled: bool, clipboard_sync_enabled: bool, mishare_save_dir: String,
@@ -165,12 +183,14 @@ impl Default for AppSnapshot {
             devices: Vec::new().into(),
             history: Vec::new().into(),
             history_more: false,
+            history_clearable_count: 0,
+            history_has_favorites: false,
             transfers: Vec::new().into(),
             notifications: Vec::new().into(),
             notifications_more: false,
             notification_sources: Vec::new().into(),
             notification_relay: Vec::new(),
-            notifications_enabled: true,
+            notification_preferences: NotificationPreferences::default(),
             tray_flash_enabled: true,
             cross_device_flow_enabled: true,
             notification_relay_enabled: true,

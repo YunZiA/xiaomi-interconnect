@@ -157,6 +157,8 @@ pub struct ThemePalette {
     pub connected_bg: Hsla,
     pub warning: Hsla,
     pub warning_bg: Hsla,
+    /// 警告底色上的高对比度文字与图标前景色（浅/深色主题下均满足 WCAG AA ≥ 4.5:1）。
+    pub warning_fg: Hsla,
     pub danger: Hsla,
     pub danger_bg: Hsla,
     // 侧边栏与头像语义色
@@ -261,6 +263,7 @@ impl ThemePalette {
                 connected_bg: rgba(0x34C75924).into(),
                 warning: rgb(0xFFB340).into(),
                 warning_bg: rgba(0xFF9F0A26).into(),
+                warning_fg: rgb(0xFCD34D).into(),
                 danger: rgb(0xF05252).into(),
                 danger_bg: rgba(0xE01B2428).into(),
                 sidebar_title: rgb(0xF5F5F7).into(),
@@ -340,6 +343,7 @@ impl ThemePalette {
                 connected_bg: rgba(0x34C7591A).into(),
                 warning: rgb(0xD97706).into(),
                 warning_bg: rgb(0xFEF3C7).into(),
+                warning_fg: rgb(0x92400E).into(),
                 danger: rgb(0xC82838).into(),
                 danger_bg: rgb(0xF6E4E7).into(),
                 sidebar_title: rgb(0x1B1D1F).into(),
@@ -451,5 +455,40 @@ mod tests {
         let light = ThemePalette::resolve(ThemeMode::Light, WindowAppearance::Dark);
         assert!(dark.is_dark);
         assert!(!light.is_dark);
+    }
+
+    fn srgb_channel_to_linear(c: f32) -> f64 {
+        let c = f64::from(c.clamp(0.0, 1.0));
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn relative_luminance(color: gpui::Rgba) -> f64 {
+        0.2126 * srgb_channel_to_linear(color.r)
+            + 0.7152 * srgb_channel_to_linear(color.g)
+            + 0.0722 * srgb_channel_to_linear(color.b)
+    }
+
+    fn wcag_contrast_ratio(fg: Hsla, bg: Hsla) -> f64 {
+        let l1 = relative_luminance(fg.to_rgb());
+        let l2 = relative_luminance(bg.to_rgb());
+        let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    #[test]
+    fn warning_fg_meets_wcag_aa_contrast_on_warning_bg() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let palette = ThemePalette::resolve(mode, WindowAppearance::Light);
+            let effective_bg = palette.elevated_bg.blend(palette.warning_bg);
+            let ratio = wcag_contrast_ratio(palette.warning_fg, effective_bg);
+            assert!(
+                ratio >= 4.5,
+                "warning_fg contrast ratio {ratio:.2} < 4.5 for mode {mode:?}"
+            );
+        }
     }
 }

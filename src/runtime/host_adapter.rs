@@ -8,10 +8,10 @@ use crate::continuity::{
 use crate::host::config::AppConfig;
 use crate::host::device_profile::{DeviceMode, NetworkAdvancedSettings, WifiDirectMode};
 use crate::services::file_transfer::FileTransferEngine;
-use crate::host::lock_policy::lock_required;
+use crate::host::lock_policy::CriticalMutex;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use interconnect_core::driver_api::wifi_p2p::{
     AdapterCompatibilityRecord, P2pAction, WifiP2pDriver,
 };
@@ -27,11 +27,11 @@ fn direct_mode_permits_action(mode: WifiDirectMode, switches_primary_wifi: bool)
 }
 
 pub(super) struct ApplicationHostAdapter {
-    state: Mutex<HostSnapshot>,
+    state: CriticalMutex<HostSnapshot>,
     // 不读取中毒的身份快照；隔离快照永久撤销账号及能力声明，版本号使旧代次失效。
     quarantined: HostSnapshot,
     enrolled: std::sync::atomic::AtomicBool,
-    bluetooth_identity: crate::bluetooth::local_identity::LocalBluetoothIdentity,
+    bluetooth_identity: crate::platform::bluetooth_identity::LocalBluetoothIdentity,
     wifi: Arc<dyn WifiP2pDriver>,
     compatibility_cache_path: PathBuf,
     transfer: Option<(Arc<super::configuration::Configuration>, std::sync::Weak<FileTransferEngine>)>,
@@ -80,7 +80,7 @@ impl ApplicationHostAdapter {
         quarantined.local_device.capabilities.mdns_extensions.clear();
         Self {
             enrolled: std::sync::atomic::AtomicBool::new(false),
-            state: Mutex::new(initial),
+            state: CriticalMutex::new(initial, "宿主身份快照"),
             quarantined,
             bluetooth_identity: Default::default(),
             wifi,
@@ -102,7 +102,7 @@ impl ApplicationHostAdapter {
     }
 
     pub(super) fn update_config(&self, config: &AppConfig) -> anyhow::Result<()> {
-        let mut state = lock_required(&self.state, "宿主身份快照")?;
+        let mut state = self.state.lock()?;
         let mut next = local_descriptor(config, state.local_device.local_ble_short_id);
         if config.device_mode == DeviceMode::MacBook {
             if next.device_type == state.local_device.device_type {
@@ -139,7 +139,7 @@ impl ApplicationHostAdapter {
     /// 账号授权上下文更换后，旧快照中的认证代次立即失效。
     pub(super) fn replace_account(&self, user_id: Option<&str>) -> anyhow::Result<()> {
         self.enrolled.store(false, std::sync::atomic::Ordering::Release);
-        let mut state = lock_required(&self.state, "宿主身份快照")?;
+        let mut state = self.state.lock()?;
         if state.local_device.device_type == DeviceMode::MacBook.device_type() {
             Self::unbind_macbook(&mut state.local_device);
         }
@@ -153,7 +153,7 @@ impl ApplicationHostAdapter {
     }
 
     pub(super) fn bind_profile(&self, profile: &crate::continuity::identity::profile::LinuxDeviceProfile) -> anyhow::Result<()> {
-        let mut state = lock_required(&self.state, "宿主身份快照")?;
+        let mut state = self.state.lock()?;
         if state.local_device.device_type == DeviceMode::MacBook.device_type() {
             state.local_device.device_id = profile.did().to_owned();
         }
@@ -167,7 +167,7 @@ impl ApplicationHostAdapter {
 
     /// 证书引导成功后，已有证书材料及信任密钥可能已换代，旧任务须重新读取。
     pub(super) fn identity_ready(&self, short_id: Option<ShortDeviceId>) -> anyhow::Result<()> {
-        let mut state = lock_required(&self.state, "宿主身份快照")?;
+        let mut state = self.state.lock()?;
         if let Some(short_id) = short_id { state.local_device.local_ble_short_id = short_id; }
         state.revision += 1;
         state.identity_revision += 1;

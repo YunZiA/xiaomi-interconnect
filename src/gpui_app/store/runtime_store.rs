@@ -304,7 +304,7 @@ mod tests {
     ) {
         let backend = crate::gpui_app::store::test_support::TestBackend::new();
         let mut initial = backend.initial();
-        let previous = initial.notifications_enabled;
+        let previous = initial.notification_preferences.enabled;
         initial.device_id = "fixture-no-device-read".into();
         let feedback = cx.new(|_| FeedbackBus::default());
         let store = cx.new(|cx| {
@@ -322,13 +322,13 @@ mod tests {
             .advance_clock(Duration::from_millis(60));
         cx.run_until_parked();
         store.read_with(cx, |store, _| {
-            assert_eq!(store.snapshot().notifications_enabled, previous);
+            assert_eq!(store.snapshot().notification_preferences.enabled, previous);
             assert_eq!(store.snapshot().transfers[0].transferred_bytes, 42);
         });
         drop(command);
         cx.run_until_parked();
         store.read_with(cx, |store, _| {
-            assert_eq!(store.snapshot().notifications_enabled, !previous);
+            assert_eq!(store.snapshot().notification_preferences.enabled, !previous);
             assert_eq!(store.snapshot().device_id, "fixture-no-device-read");
         });
     }

@@ -1,17 +1,35 @@
 //! 工作台实例持有的账号资料缓存；读取仅访问内存，后台刷新按账号去重。
 
+use crate::host::lock_policy::CacheMutex;
 use reqwest::header::USER_AGENT;
 use serde_json::{json, Value};
-use std::{fs, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use std::{fs, path::{Path, PathBuf}, sync::Arc, time::{Duration, Instant}};
 
 type Profile = (String, Option<PathBuf>);
 /// 第二项表示资料可展示，但头像等部分内容失败，需在冷却后重试。
 type ProfileFetch = (Profile, bool);
 const PROFILE_RETRY_DELAY: Duration = Duration::from_secs(30);
 
-#[derive(Default)]
+fn repair_profile_state(state: &mut ProfileState) {
+    // 新代次和空账号一起发布，旧异步请求即使迟到也不能填入刚清空的缓存。
+    let generation = state.generation.wrapping_add(1);
+    *state = ProfileState { generation, ..Default::default() };
+}
+
 pub(super) struct ProfileCache {
-    state: Mutex<ProfileState>,
+    state: CacheMutex<ProfileState, fn(&mut ProfileState)>,
+}
+
+impl Default for ProfileCache {
+    fn default() -> Self {
+        Self {
+            state: CacheMutex::with_repair(
+                ProfileState::default(),
+                "账号资料",
+                repair_profile_state as fn(&mut ProfileState),
+            ),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -25,11 +43,7 @@ struct ProfileState {
 
 impl ProfileCache {
     fn state(&self) -> std::sync::MutexGuard<'_, ProfileState> {
-        crate::host::lock_policy::repair_cache(&self.state, "账号资料", |state| {
-            // 新代次和空账号一起发布，旧异步请求即使迟到也不能填入刚清空的缓存。
-            let generation = state.generation.wrapping_add(1);
-            *state = ProfileState { generation, ..Default::default() };
-        })
+        self.state.lock()
     }
 
     pub(super) fn get(&self, uid: &str) -> Profile {
@@ -113,7 +127,7 @@ mod tests {
     fn poisoned_profile_drops_account_data_and_rejects_old_completion() {
         let cache = ProfileCache::default();
         assert!(catch_unwind(AssertUnwindSafe(|| {
-            let mut state = cache.state.lock().unwrap();
+            let mut state = cache.state.lock();
             state.user_id = "fixture-account".into();
             state.generation = 5;
             state.value = Some(("旧资料".into(), Some(PathBuf::from("fixture-avatar"))));
@@ -189,7 +203,7 @@ async fn load_profile(data_dir: &Path, user_id: &str) -> anyhow::Result<ProfileF
     if let Some(cached) = cached {
         return Ok((cached, false));
     }
-    let client = crate::tls::client_builder().timeout(Duration::from_secs(8)).build()?;
+    let client = crate::host::tls::client_builder().timeout(Duration::from_secs(8)).build()?;
     let url = format!("https://api.account.xiaomi.com/pass/usersCard?ids={user_id}");
     let resp = client.get(&url).header(USER_AGENT, crate::services::micloud::passport::PASSPORT_UA).send().await?.error_for_status()?;
     let text = resp.text().await?;

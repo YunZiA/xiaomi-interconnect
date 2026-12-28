@@ -146,11 +146,13 @@ fn enumerate_present_net_device_ids() -> Vec<String> {
     let filter = HSTRING::from(GUID_DEVCLASS_NET);
     let flags = CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT;
     let mut len = 0u32;
+    // SAFETY: `&mut len` 与 `&filter` 均为有效栈变量，`CM_Get_Device_ID_List_SizeW` 为只读长度查询。
     let ret = unsafe { CM_Get_Device_ID_List_SizeW(&mut len, &filter, flags) };
     if ret != CR_SUCCESS || len == 0 {
         return Vec::new();
     }
     let mut buffer = vec![0u16; len as usize];
+    // SAFETY: `buffer` 已按上一步返回的 UTF-16 码元长度 `len` 分配且独占可写，`&filter` 在调用期间有效。
     let ret = unsafe { CM_Get_Device_ID_ListW(&filter, &mut buffer, flags) };
     if ret != CR_SUCCESS {
         return Vec::new();
@@ -162,6 +164,7 @@ fn enumerate_present_net_device_ids() -> Vec<String> {
 fn locate_devnode(instance_id: &str) -> Option<u32> {
     let id_wide = HSTRING::from(instance_id);
     let mut devinst = 0u32;
+    // SAFETY: `&mut devinst` 与 `&id_wide` 均为有效栈变量，查询不转移任何堆内存所有权。
     let ret = unsafe { CM_Locate_DevNodeW(&mut devinst, &id_wide, CM_LOCATE_DEVNODE_NORMAL) };
     (ret == CR_SUCCESS && devinst != 0).then_some(devinst)
 }
@@ -186,12 +189,14 @@ fn read_devnode_string_list_property(devinst: u32, key: &DEVPROPKEY) -> Option<V
 fn read_devnode_property_bytes(devinst: u32, key: &DEVPROPKEY) -> Option<Vec<u8>> {
     let mut prop_type = DEVPROPTYPE::default();
     let mut size = 0u32;
+    // SAFETY: 首段查询仅传入 `None` 缓冲区探测所需字节数，`prop_type` 与 `size` 为有效栈变量输出指针。
     let first =
         unsafe { CM_Get_DevNode_PropertyW(devinst, key, &mut prop_type, None, &mut size, 0) };
     if (first != CR_BUFFER_SMALL && first != CR_SUCCESS) || size == 0 {
         return None;
     }
     let mut buffer = vec![0u8; size as usize];
+    // SAFETY: `buffer` 已按 `size` 字节分配且独占可写，长度与传入的 `&mut size` 严格一致。
     let second = unsafe {
         CM_Get_DevNode_PropertyW(
             devinst,
@@ -228,6 +233,7 @@ fn read_devnode_registry_multi_string(devinst: u32, property: u32) -> Option<Vec
 /// 两段式调用 `CM_Get_DevNode_Registry_PropertyW` 读取设备节点注册表属性字节。
 fn read_devnode_registry_bytes(devinst: u32, property: u32) -> Option<Vec<u8>> {
     let mut size = 0u32;
+    // SAFETY: 首段查询传入 `None` 缓冲区仅探测所需字节长度，`&mut size` 为有效栈变量输出指针。
     let first = unsafe {
         CM_Get_DevNode_Registry_PropertyW(devinst, property, None, None, &mut size, 0)
     };
@@ -235,6 +241,7 @@ fn read_devnode_registry_bytes(devinst: u32, property: u32) -> Option<Vec<u8>> {
         return None;
     }
     let mut buffer = vec![0u8; size as usize];
+    // SAFETY: `buffer` 已按 `size` 字节分配且独占可写，指针与传入的 `&mut size` 严格匹配。
     let second = unsafe {
         CM_Get_DevNode_Registry_PropertyW(
             devinst,
@@ -271,6 +278,7 @@ fn query_wlan_hardware_traits() -> (CapabilityState, Vec<WifiBand>) {
         }
         Some((dual_sta, bands))
     })();
+    // SAFETY: `handle` 由本函数通过 `native::open_handle()` 打开并独占，所有查询已结束，此处仅关闭一次。
     unsafe {
         let _ = WlanCloseHandle(handle, None);
     }
@@ -283,6 +291,7 @@ fn query_wlan_hardware_traits() -> (CapabilityState, Vec<WifiBand>) {
 fn query_dual_sta_capability(handle: HANDLE, guid: &GUID) -> CapabilityState {
     let mut size = 0u32;
     let mut data: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `handle` 与 `guid` 在调用期间有效，`size` 与 `data` 为有效输出指针；非空 `data` 均在下方通过 `WlanFreeMemory` 释放。
     let code = unsafe {
         WlanQueryInterface(
             handle,
@@ -295,7 +304,9 @@ fn query_dual_sta_capability(handle: HANDLE, guid: &GUID) -> CapabilityState {
         )
     };
     if code == ERROR_SUCCESS.0 && !data.is_null() && size >= 4 {
+        // SAFETY: 已确认 `WlanQueryInterface` 成功、`data` 非空且 `size >= 4`，该操作码返回 `BOOL`/`u32` 值。
         let supported = unsafe { *(data as *const u32) } != 0;
+        // SAFETY: `data` 由本次 `WlanQueryInterface` 分配，读取完成后仅释放一次。
         unsafe { WlanFreeMemory(data) };
         if supported {
             CapabilityState::Advertised
@@ -304,6 +315,7 @@ fn query_dual_sta_capability(handle: HANDLE, guid: &GUID) -> CapabilityState {
         }
     } else {
         if !data.is_null() {
+            // SAFETY: `data` 由 `WlanQueryInterface` 分配且非空，异常路径同样需释放一次防泄漏。
             unsafe { WlanFreeMemory(data) };
         }
         if code == ERROR_NOT_SUPPORTED.0 {
@@ -317,13 +329,16 @@ fn query_dual_sta_capability(handle: HANDLE, guid: &GUID) -> CapabilityState {
 /// 通过 `WlanGetInterfaceCapability` 推导接口支持的无线频段。
 fn query_interface_bands(handle: HANDLE, guid: &GUID) -> Vec<WifiBand> {
     let mut cap_ptr: *mut WLAN_INTERFACE_CAPABILITY = std::ptr::null_mut();
+    // SAFETY: `handle` 与 `guid` 在调用期间有效，`&mut cap_ptr` 为有效输出指针；非空结果由下方 `WlanFreeMemory` 释放。
     let code = unsafe { WlanGetInterfaceCapability(handle, guid, None, &mut cap_ptr) };
     if code != ERROR_SUCCESS.0 || cap_ptr.is_null() {
         if !cap_ptr.is_null() {
+            // SAFETY: `cap_ptr` 由 `WlanGetInterfaceCapability` 分配且非空，失败路径释放一次防泄漏。
             unsafe { WlanFreeMemory(cap_ptr as *const core::ffi::c_void) };
         }
         return Vec::new();
     }
+    // SAFETY: 已确认返回 `ERROR_SUCCESS` 且 `cap_ptr` 非空，指向有效对齐的 `WLAN_INTERFACE_CAPABILITY`。
     let cap = unsafe { &*cap_ptr };
     let count = (cap.dwNumberOfSupportedPhys as usize).min(cap.dot11PhyTypes.len());
     let mut has_24 = false;
@@ -351,6 +366,7 @@ fn query_interface_bands(handle: HANDLE, guid: &GUID) -> Vec<WifiBand> {
             _ => {}
         }
     }
+    // SAFETY: `cap_ptr` 由本次 `WlanGetInterfaceCapability` 分配，此前对 `cap` 的借用已结束，此处仅释放一次。
     unsafe { WlanFreeMemory(cap_ptr as *const core::ffi::c_void) };
 
     let mut bands = Vec::new();

@@ -72,66 +72,108 @@ async fn pending_native_connect_releases_priority_without_restarting_or_submitti
     assert!(!manager.is_interactive_pending());
 }
 
-#[tokio::test]
-async fn interactive_retry_preserves_priority_and_does_not_repeat_refused_or_single_attempt_tasks() {
-    let connector = Arc::new(FixtureConnector::default());
-    let manager = BleSessionManager::new(connector.clone());
-    let address = BleAddress([2, 0, 0, 0, 0, 1]);
-    let endpoint = connector.endpoint_for_address(address).unwrap();
+/// 对带地址端点与不透明端点共用同一套交互重试、租约交接与单次执行校验。
+async fn assert_interactive_retry_lease_and_once(
+    manager: &BleSessionManager,
+    endpoint: BleEndpoint,
+    opens: &AtomicUsize,
+    retry_err: &'static str,
+    once_err: &'static str,
+) {
     let policy = BleInteractiveRetryPolicy {
         operation: "fixture",
         delay: Duration::ZERO,
         retry_timeout: true,
     };
+
+    // 1. 瞬态断链错误自动重试一次并保持交互优先级，完成后复位。
     let calls = AtomicUsize::new(0);
-    let result = run_interactive_gatt_retry(&manager, endpoint.clone(), &|| true, policy, |_| async {
+    let value = run_interactive_gatt_retry(manager, endpoint.clone(), &|| true, policy, |_| async {
         assert!(manager.is_interactive_pending());
         if calls.fetch_add(1, Ordering::AcqRel) == 0 {
-            anyhow::bail!("Not Connected");
+            anyhow::bail!("{retry_err}");
         }
-        Ok(7)
-    }).await.unwrap();
-    assert_eq!(result, 7);
+        Ok(42)
+    })
+    .await
+    .unwrap();
+    assert_eq!(value, 42);
     assert_eq!(calls.load(Ordering::Acquire), 2);
-    assert_eq!(connector.opens.load(Ordering::Acquire), 2);
+    assert_eq!(opens.load(Ordering::Acquire), 2);
     assert!(!manager.is_interactive_pending());
 
-    let result: anyhow::Result<()> = run_interactive_gatt_retry(&manager, endpoint.clone(), &|| true, policy, |_| async {
-        Err(crate::gatt_wire::GattPeerDisconnected.into())
-    }).await;
-    assert!(result.is_err());
-    assert_eq!(connector.opens.load(Ordering::Acquire), 3);
-    let result: anyhow::Result<()> = run_interactive_gatt_once(&manager, endpoint, &|| true, "fixture", |_| async {
-        anyhow::bail!("Not Connected");
-    }).await;
-    assert!(result.is_err());
-    assert_eq!(connector.opens.load(Ordering::Acquire), 4);
+    // 2. 不可重试的明确对端断开错误直接失败不重连。
+    let peer_disc: anyhow::Result<()> =
+        run_interactive_gatt_retry(manager, endpoint.clone(), &|| true, policy, |_| async {
+            Err(crate::gatt_wire::GattPeerDisconnected.into())
+        })
+        .await;
+    assert!(peer_disc.is_err());
+    assert_eq!(opens.load(Ordering::Acquire), 3);
+
+    // 3. 租约交接在释放前持续持有设备锁与交互优先级。
+    let (weak_client, lease) = run_interactive_gatt_retry_with_lease(
+        manager,
+        endpoint.clone(),
+        &|| true,
+        policy,
+        |client| async move { Ok(Arc::downgrade(&client)) },
+    )
+    .await
+    .unwrap();
+    assert!(weak_client.upgrade().is_some());
+    assert!(manager.is_interactive_pending());
+    assert!(
+        tokio::time::timeout(Duration::ZERO, manager.acquire_endpoint(&endpoint))
+            .await
+            .is_err()
+    );
+    assert_eq!(opens.load(Ordering::Acquire), 4);
+    drop(lease);
+    assert!(weak_client.upgrade().is_none());
+    assert!(!manager.is_interactive_pending());
+    assert!(
+        tokio::time::timeout(Duration::ZERO, manager.acquire_endpoint(&endpoint))
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    // 4. 单次交互成功与失败均不重试且不残留交互标志。
+    let ok = run_interactive_gatt_once(manager, endpoint.clone(), &|| true, "fixture", |_| async {
+        Ok("ok")
+    })
+    .await
+    .unwrap();
+    assert_eq!(ok, "ok");
+    assert_eq!(opens.load(Ordering::Acquire), 5);
+    assert!(!manager.is_interactive_pending());
+
+    let err: anyhow::Result<()> =
+        run_interactive_gatt_once(manager, endpoint, &|| true, "fixture", |_| async {
+            anyhow::bail!("{once_err}")
+        })
+        .await;
+    assert!(err.is_err());
+    assert_eq!(opens.load(Ordering::Acquire), 6);
     assert!(!manager.is_interactive_pending());
 }
 
 #[tokio::test]
-async fn interactive_handoff_retains_client_priority_and_device_lock_until_release() {
+async fn interactive_retry_lease_and_once_work_for_addressed_endpoints() {
     let connector = Arc::new(FixtureConnector::default());
     let manager = BleSessionManager::new(connector.clone());
-    let address = BleAddress([2, 0, 0, 0, 0, 1]);
-    let endpoint = connector.endpoint_for_address(address).unwrap();
-    let policy = BleInteractiveRetryPolicy {
-        operation: "fixture-handoff",
-        delay: Duration::ZERO,
-        retry_timeout: false,
-    };
-    let (client, lease) = run_interactive_gatt_retry_with_lease(&manager, endpoint.clone(), &|| true, policy, |client| async move {
-        Ok(Arc::downgrade(&client))
-    }).await.unwrap();
-    assert!(client.upgrade().is_some());
-    assert!(manager.is_interactive_pending());
-    assert!(tokio::time::timeout(Duration::ZERO, manager.acquire_endpoint(&endpoint)).await.is_err());
-    assert_eq!(connector.opens.load(Ordering::Acquire), 1);
-
-    drop(lease);
-    assert!(client.upgrade().is_none());
-    assert!(!manager.is_interactive_pending());
-    assert!(tokio::time::timeout(Duration::ZERO, manager.acquire_endpoint(&endpoint)).await.unwrap().is_ok());
+    let endpoint = connector
+        .endpoint_for_address(BleAddress([2, 0, 0, 0, 0, 1]))
+        .unwrap();
+    assert_interactive_retry_lease_and_once(
+        &manager,
+        endpoint,
+        &connector.opens,
+        "Not Connected",
+        "Not Connected",
+    )
+    .await;
 }
 
 /// 模拟 macOS CoreBluetooth：不暴露六字节 MAC，仅通过签发域识别不透明端点。
@@ -182,82 +224,14 @@ async fn opaque_endpoint_without_address_supports_interactive_retry_lease_and_on
     let endpoint = connector
         .scope
         .issue(vec![0x11; 16], None, BleAddressKind::Unknown);
-    let policy = BleInteractiveRetryPolicy {
-        operation: "fixture-opaque",
-        delay: Duration::ZERO,
-        retry_timeout: true,
-    };
-
-    // 验证不透明端点在 CoreBluetooth 中文断链错误下可正常重试并建链。
-    let calls = AtomicUsize::new(0);
-    let value = run_interactive_gatt_retry(&manager, endpoint.clone(), &|| true, policy, |_| async {
-        assert!(manager.is_interactive_pending());
-        if calls.fetch_add(1, Ordering::AcqRel) == 0 {
-            anyhow::bail!("GATT 链路已失效");
-        }
-        Ok(42)
-    })
-    .await
-    .unwrap();
-    assert_eq!(value, 42);
-    assert_eq!(calls.load(Ordering::Acquire), 2);
-    assert_eq!(connector.opens.load(Ordering::Acquire), 2);
-    assert!(!manager.is_interactive_pending());
-
-    // 验证不透明端点的租约持有与释放语义。
-    let (weak_client, lease) = run_interactive_gatt_retry_with_lease(
-        &manager,
-        endpoint.clone(),
-        &|| true,
-        policy,
-        |client| async move { Ok(Arc::downgrade(&client)) },
-    )
-    .await
-    .unwrap();
-    assert!(weak_client.upgrade().is_some());
-    assert!(manager.is_interactive_pending());
-    assert!(
-        tokio::time::timeout(Duration::ZERO, manager.acquire_endpoint(&endpoint))
-            .await
-            .is_err()
-    );
-    assert_eq!(connector.opens.load(Ordering::Acquire), 3);
-
-    drop(lease);
-    assert!(weak_client.upgrade().is_none());
-    assert!(!manager.is_interactive_pending());
-    assert!(
-        tokio::time::timeout(Duration::ZERO, manager.acquire_endpoint(&endpoint))
-            .await
-            .unwrap()
-            .is_ok()
-    );
-
-    // 验证单次交互建链与失败不重试语义。
-    let once_ok = run_interactive_gatt_once(
-        &manager,
-        endpoint.clone(),
-        &|| true,
-        "fixture-opaque-once",
-        |_| async { Ok("ok") },
-    )
-    .await
-    .unwrap();
-    assert_eq!(once_ok, "ok");
-    assert_eq!(connector.opens.load(Ordering::Acquire), 4);
-    assert!(!manager.is_interactive_pending());
-
-    let once_err: anyhow::Result<()> = run_interactive_gatt_once(
+    assert_interactive_retry_lease_and_once(
         &manager,
         endpoint,
-        &|| true,
-        "fixture-opaque-once-err",
-        |_| async { anyhow::bail!("外设已断开") },
+        &connector.opens,
+        "GATT 链路已失效",
+        "外设已断开",
     )
     .await;
-    assert!(once_err.is_err());
-    assert_eq!(connector.opens.load(Ordering::Acquire), 5);
-    assert!(!manager.is_interactive_pending());
 }
 
 #[tokio::test]

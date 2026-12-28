@@ -4,14 +4,21 @@
 use gpui::px;
 use gpui::{
     div, prelude::*, App, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Window,
+    ParentElement, Render, StatefulInteractiveElement, Styled, StyledImage, Window,
 };
 
-use super::{display_album_name, render_cloud_error_banner};
-use crate::application_api::CloudContentScope;
+use super::{
+    display_album_name, format_bytes, format_duration_sec, format_timestamp_ms,
+    render_cloud_error_banner,
+};
+use crate::application_api::{CloudContentScope, CloudMediaView};
+use crate::gpui_app::assets::sidebar_icon;
+use crate::gpui_app::components::tokens::{
+    FONT_BODY_COMPACT, FONT_CAPTION, RADIUS_CARD_SM, RADIUS_SM,
+};
 use crate::gpui_app::components::{
-    render_popover_menu_row, reset_scroll, ui_button, ui_icon_button, ui_scope_button, ButtonSize,
-    ButtonVariant,
+    render_popover_menu_row, reset_scroll, ui_a11y_inert, ui_button, ui_confirm_dialog,
+    ui_icon_button, ui_scope_button, ButtonSize, ButtonVariant, ConfirmDialogProps, IconButtonExt,
 };
 use crate::gpui_app::store::{ConfirmGuard, ViewServices};
 use crate::gpui_app::text_input::{TextInput, TextInputEvent};
@@ -56,12 +63,19 @@ pub(crate) struct CloudGalleryView {
     gallery_subtab: CloudGalleryTab,
     lightbox_media_id: Option<String>,
     lightbox_info_open: bool,
+    /// 回收站永久删除的待确认目标；非空时显示独立确认弹窗。
+    pending_purge_media: Option<CloudMediaView>,
+    purge_dialog_focus: FocusHandle,
+    purge_cancel_focus: FocusHandle,
+    purge_confirm_focus: FocusHandle,
     transfer_subtab: u8,
     gallery_scope_menu_open: bool,
     index: index::GalleryIndex,
     timeline: crate::gpui_app::components::MeasuredList,
     #[cfg(test)]
     tiles_built: std::cell::Cell<usize>,
+    #[cfg(test)]
+    purged_file_ids: Vec<String>,
 }
 
 impl_page_services!(CloudGalleryView);
@@ -93,6 +107,7 @@ impl CloudGalleryView {
                 this.selected_album_id = None;
                 this.lightbox_media_id = None;
                 this.lightbox_info_open = false;
+                this.pending_purge_media = None;
                 this.gallery_busy_id = None;
                 this.upload_generation = this.upload_generation.wrapping_add(1);
                 this.gallery_scope_menu_open = false;
@@ -119,13 +134,31 @@ impl CloudGalleryView {
             gallery_subtab: CloudGalleryTab::Photos,
             lightbox_media_id: None,
             lightbox_info_open: false,
+            pending_purge_media: None,
+            purge_dialog_focus: cx.focus_handle(),
+            purge_cancel_focus: cx.focus_handle(),
+            purge_confirm_focus: cx.focus_handle(),
             transfer_subtab: 2,
             gallery_scope_menu_open: false,
             index: Default::default(),
             timeline: Default::default(),
             #[cfg(test)]
             tiles_built: Default::default(),
+            #[cfg(test)]
+            purged_file_ids: Vec::new(),
         }
+    }
+
+    /// 打开回收站永久删除独立确认弹窗，并将初始焦点落在「取消」按钮以防误确认。
+    pub(super) fn open_purge_dialog(
+        &mut self,
+        media: CloudMediaView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_purge_media = Some(media);
+        window.focus(&self.purge_cancel_focus, cx);
+        cx.notify();
     }
 }
 
@@ -158,6 +191,7 @@ impl WorkspacePage for CloudGalleryView {
         self.close_popovers(cx);
         self.clear_confirmation(cx);
         self.album_create_open = false;
+        self.pending_purge_media = None;
         self.lightbox_media_id = None;
         self.lightbox_info_open = false;
         cx.notify();
@@ -173,7 +207,9 @@ impl WorkspacePage for CloudGalleryView {
         }
     }
     fn handle_escape(&mut self, _: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.lightbox_info_open {
+        if self.pending_purge_media.is_some() {
+            self.pending_purge_media = None;
+        } else if self.lightbox_info_open {
             self.lightbox_info_open = false;
         } else if self.lightbox_media_id.is_some() {
             self.lightbox_media_id = None;
@@ -205,18 +241,26 @@ impl Render for CloudGalleryView {
             crate::gpui_app::theme::current_theme_mode(),
             window.appearance(),
         );
+        let purge_open = self.pending_purge_media.is_some();
+        let base = self.render_cloud_gallery_view(
+            palette,
+            f32::from(window.bounds().size.width),
+            cx,
+        );
+        let purge_dialog = self
+            .pending_purge_media
+            .clone()
+            .map(|media| self.render_purge_confirm_dialog(media, palette, window, cx));
         div()
             .id("cloud-gallery-page")
+            .relative()
             .size_full()
             .track_focus(&self.focus_handle(cx))
-            .when(self.lightbox_media_id.is_some(), |el| {
+            .when(self.lightbox_media_id.is_some() && !purge_open, |el| {
                 el.key_context("GalleryLightbox")
             })
-            .child(self.render_cloud_gallery_view(
-                palette,
-                f32::from(window.bounds().size.width),
-                cx,
-            ))
+            .child(ui_a11y_inert("cloud-gallery-base-inert", purge_open, base))
+            .children(purge_dialog)
     }
 }
 
@@ -366,6 +410,14 @@ impl CloudGalleryView {
                                     },
                                     palette,
                                 )
+                                .with_hint(
+                                    if self.cloud_syncing(cx) {
+                                        tr("正在同步", "Syncing")
+                                    } else {
+                                        tr("刷新云相册", "Refresh cloud photos")
+                                    },
+                                    palette,
+                                )
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.sync_cloud_all(cx);
@@ -419,6 +471,150 @@ impl CloudGalleryView {
                     }),
                 )
             }),
+        )
+    }
+
+    /// 渲染回收站永久删除独立确认弹窗，展示 56×56 缩略图、文件名、元信息与不可恢复说明。
+    fn render_purge_confirm_dialog(
+        &self,
+        media: CloudMediaView,
+        palette: ThemePalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let is_video = media.media_type == "video";
+        let type_label = if is_video {
+            tr("视频", "Video")
+        } else {
+            tr("照片", "Photo")
+        };
+        let display_name = if media.file_name.trim().is_empty() {
+            format!("{} · {}", type_label, format_timestamp_ms(media.date_taken))
+        } else {
+            media.file_name.clone()
+        };
+        let mut meta_parts = vec![type_label.to_owned()];
+        if is_video && media.duration > 0 {
+            meta_parts.push(format_duration_sec(media.duration));
+        }
+        if media.size > 0 {
+            meta_parts.push(format_bytes(media.size));
+        }
+        let thumb_source = media
+            .local_download_path
+            .clone()
+            .filter(|p| p.is_file() && !is_video)
+            .map(gpui::ImageSource::from)
+            .or_else(|| self.thumbnail(&media, cx));
+
+        let preview = div()
+            .debug_selector(|| "gal-purge-preview".into())
+            .w_full()
+            .p_2p5()
+            .rounded(gpui::px(RADIUS_CARD_SM))
+            .bg(palette.surface_subtle)
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .size(gpui::px(56.0))
+                    .flex_shrink_0()
+                    .rounded(gpui::px(RADIUS_SM))
+                    .bg(palette.card_bg)
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(if let Some(thumb) = thumb_source {
+                        gpui::img(thumb)
+                            .size(gpui::px(56.0))
+                            .object_fit(gpui::ObjectFit::Cover)
+                            .into_any_element()
+                    } else {
+                        gpui::img(sidebar_icon(if is_video {
+                            "file_type_video.png"
+                        } else {
+                            "file_type_image.png"
+                        }))
+                        .size(gpui::px(28.0))
+                        .object_fit(gpui::ObjectFit::Contain)
+                        .into_any_element()
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(gpui::px(FONT_BODY_COMPACT))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(palette.text_primary)
+                            .child(display_name),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(gpui::px(FONT_CAPTION))
+                            .text_color(palette.text_muted)
+                            .child(meta_parts.join(" · ")),
+                    ),
+            )
+            .into_any_element();
+
+        let weak_cancel = cx.weak_entity();
+        let weak_confirm = cx.weak_entity();
+        let file_id = media.file_id.clone();
+        let tag = media.tag.clone();
+
+        ui_confirm_dialog(
+            ConfirmDialogProps {
+                backdrop_id: "gal-purge-backdrop".into(),
+                dialog_id: "gal-purge-dialog-modal".into(),
+                dialog_selector: "gal-purge-dialog",
+                cancel_selector: "gal-purge-cancel",
+                confirm_selector: "gal-purge-confirm",
+                group_index: 50,
+                trap_focus: self.purge_dialog_focus.clone(),
+                cancel_focus: self.purge_cancel_focus.clone(),
+                confirm_focus: self.purge_confirm_focus.clone(),
+                title: tr("永久删除此项目？", "Permanently Delete Item?").into(),
+                preview: Some(preview),
+                body: tr(
+                    "永久删除后将从小米云相册彻底移除，无法恢复。",
+                    "This item will be permanently removed from Xiaomi Cloud Photos and cannot be recovered.",
+                )
+                .into(),
+                cancel_label: tr("取消", "Cancel").into(),
+                confirm_label: tr("永久删除", "Delete Permanently").into(),
+                destructive: true,
+                palette,
+            },
+            window,
+            cx,
+            move |window, cx| {
+                let _ = weak_cancel.update(cx, |this, cx| {
+                    this.pending_purge_media = None;
+                    if this.lightbox_media_id.is_some() {
+                        window.focus(&this.focus_handle, cx);
+                    }
+                    cx.notify();
+                });
+            },
+            move |_, cx| {
+                let _ = weak_confirm.update(cx, |this, cx| {
+                    this.pending_purge_media = None;
+                    this.purge_cloud_media(file_id.clone(), tag.clone(), cx);
+                    cx.notify();
+                });
+            },
         )
     }
 }

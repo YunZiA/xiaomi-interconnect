@@ -12,7 +12,6 @@ use crate::gpui_app::components::tokens::{
 use crate::gpui_app::components::{
     ui_button, ui_kv_row, ui_popover_backdrop, ui_popover_surface, ButtonSize, ButtonVariant,
 };
-use crate::gpui_app::store::Confirmable;
 use crate::gpui_app::theme::ThemePalette;
 use crate::i18n::{current_locale, tr, Locale};
 use chrono::{Local, TimeZone, Timelike};
@@ -52,12 +51,9 @@ impl CloudGalleryView {
         let dl_media_cta = media.clone();
         let del_id = media.file_id.clone();
         let del_tag = media.tag.clone();
-        let purge_id = media.file_id.clone();
-        let purge_tag = media.tag.clone();
+        let purge_media = media.clone();
         let rec_id = media.file_id.clone();
         let rec_tag = media.tag.clone();
-        let purge_confirm_key = format!("media_purge:{del_id}");
-        let purge_confirming = self.confirm.as_deref() == Some(purge_confirm_key.as_str());
 
         let preview_path = media
             .local_download_path
@@ -216,27 +212,22 @@ impl CloudGalleryView {
                                 .child(
                                     ui_button(
                                         "lightbox-action-purge",
-                                        if purge_confirming {
-                                            tr("确认永久删除", "Confirm Permanent Delete")
-                                        } else {
-                                            tr("永久删除", "Delete Permanently")
-                                        },
+                                        tr("永久删除", "Delete Permanently"),
                                         ButtonVariant::DangerTint,
                                         ButtonSize::Sm,
                                         palette,
                                     )
+                                    .debug_selector(|| "lightbox-action-purge".into())
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
                                     .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            if this.request_confirm(purge_confirm_key.clone(), cx) {
-                                                this.purge_cloud_media(
-                                                    purge_id.clone(),
-                                                    purge_tag.clone(),
-                                                    cx,
-                                                );
-                                            }
+                                        move |this, _, window, cx| {
+                                            this.open_purge_dialog(
+                                                purge_media.clone(),
+                                                window,
+                                                cx,
+                                            );
                                         },
                                     )),
                                 )

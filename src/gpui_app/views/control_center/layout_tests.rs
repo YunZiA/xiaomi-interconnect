@@ -25,6 +25,25 @@ fn click(id: &'static str, cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+// GPUI 能返回滚动区外的布局坐标。先让历史设置进入可点击区域，避免禁用态测试因点击落空而通过。
+fn scroll_to_clipboard_history(cx: &mut VisualTestContext) {
+    let panel = cx.debug_bounds("settings-panel").unwrap();
+    let header = cx.debug_bounds("settings-title").unwrap();
+    cx.simulate_event(ScrollEvent {
+        position: panel.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-2000.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    for id in ["ctrl-persist-switch", "settings-retention"] {
+        let bounds = cx.debug_bounds(id).unwrap();
+        assert!(
+            bounds.top() >= header.bottom() && bounds.bottom() <= panel.bottom(),
+            "{id} 未进入设置页可见区域：{bounds:?}"
+        );
+    }
+}
+
 #[gpui::test]
 fn device_mode_selector_centers_on_title_and_status(cx: &mut TestAppContext) {
     use crate::application_api::{DeviceMode, MacBookCredentials};
@@ -64,12 +83,14 @@ fn device_mode_selector_centers_on_title_and_status(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn first_click_only_requests_separate_enrolment_confirmation(cx: &mut TestAppContext) {
+fn first_lan_receiver_click_requires_explicit_certificate_confirmation(cx: &mut TestAppContext) {
     let backend = TestBackend::new();
     let (view, cx) = cx.add_window_view(|_, cx| settings(backend.client.clone(), cx));
     cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).0);
     view.update(cx, |view, cx| {
         view.update_snapshot(Domain::Settings, cx, |snapshot| {
+            snapshot.device_profile.identity_ready = true;
+            snapshot.device_profile.lan_receiver = crate::application_api::LanReceiverState::Missing;
             snapshot.device_profile.macbook_credentials = crate::application_api::MacBookCredentials::Missing;
         });
         view.select_tab(ControlTab::Interconnect, cx);
@@ -82,11 +103,42 @@ fn first_click_only_requests_separate_enrolment_confirmation(cx: &mut TestAppCon
     });
     click("ctrl-nav-account", cx);
     assert!(view.read_with(cx, |view, _| view.confirm.as_deref().is_none()));
+
+    click("ctrl-nav-interconnect", cx);
+    let panel = cx.debug_bounds("settings-panel").unwrap();
+    cx.simulate_event(ScrollEvent {
+        position: panel.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-1000.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    click("ctrl-lan-receiver", cx);
+    let confirm = cx.debug_bounds("settings-enrol-lan").unwrap();
+    assert!(confirm.bottom() <= panel.bottom() && confirm.right() <= panel.right());
+    view.read_with(cx, |view, _| {
+        assert!(view.confirm.as_deref().is_some_and(|key| key.starts_with("lan-receiver-")));
+        assert!(!view.setting_in_progress && view.pending_settings.is_empty());
+    });
+    click("ctrl-nav-account", cx);
+    assert!(view.read_with(cx, |view, _| view.confirm.as_deref().is_none()));
 }
 
 #[gpui::test]
-fn join_code_is_limited_to_the_ready_macbook_profile(cx: &mut TestAppContext) {
+async fn join_code_is_limited_to_the_ready_macbook_profile(cx: &mut TestAppContext) {
     use crate::application_api::DeviceMode;
+    use gpui::{Image, ImageFormat};
+    use std::sync::Arc;
+
+    cx.background_executor.allow_parking();
+
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
     let backend = TestBackend::new();
     let (view, cx) = cx.add_window_view(|_, cx| settings(backend.client.clone(), cx));
     cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).0);
@@ -103,9 +155,40 @@ fn join_code_is_limited_to_the_ready_macbook_profile(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     let button = cx.debug_bounds("settings-join-toggle").unwrap();
+    let folder_before = cx.debug_bounds("settings-change-folder").unwrap();
     assert!(button.top() >= cx.debug_bounds("settings-device-mode").unwrap().bottom());
     assert!(button.right() <= cx.debug_bounds("settings-panel").unwrap().right());
+    assert!(cx.debug_bounds("settings-join-dialog").is_none());
     assert!(cx.debug_bounds("settings-join-image").is_none());
+
+    // 点击「显示二维码」弹出居中弹窗，不推挤下方「互传接收目录」位置。
+    click("settings-join-toggle", cx);
+    assert!(cx.debug_bounds("settings-join-dialog").is_some());
+    assert_eq!(cx.debug_bounds("settings-change-folder"), Some(folder_before));
+
+    // 注入虚构 1x1 PNG 后弹窗内居中渲染二维码与刷新按钮，Esc 仅收起二维码弹窗。
+    view.update(cx, |view, cx| {
+        view.join_code
+            .seed_image_for_test(Arc::new(Image::from_bytes(ImageFormat::Png, PNG_1X1.to_vec())));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let mask = cx.debug_bounds("settings-join-backdrop").unwrap();
+    let dialog = cx.debug_bounds("settings-join-dialog").unwrap();
+    assert!((dialog.center() - mask.center()).magnitude() <= 1.);
+    assert!(cx.debug_bounds("settings-join-image").is_some());
+    assert!(cx.debug_bounds("settings-join-security-hint").is_some());
+    assert!(cx.debug_bounds("settings-join-refresh").is_some());
+
+    let handled = cx.update(|window, app| {
+        view.update(app, |view, cx| view.handle_escape(window, cx))
+    });
+    cx.run_until_parked();
+    assert!(handled);
+    assert!(cx.debug_bounds("settings-join-dialog").is_none());
+    assert!(cx.debug_bounds("settings-join-image").is_none());
+    assert!(cx.debug_bounds("settings-panel").is_some());
+
     view.update(cx, |view, cx| {
         view.update_snapshot(Domain::Account, cx, |snapshot| snapshot.logged_in = false);
         cx.notify();
@@ -147,7 +230,7 @@ fn settings_keep_actions_visible_and_clear_confirmation_when_switching(cx: &mut 
             (
                 "ctrl-nav-diagnostics",
                 ControlTab::Diagnostics,
-                "settings-copy-ble",
+                "diag-logs",
             ),
             ("ctrl-nav-about", ControlTab::About, "settings-check-update"),
         ] {
@@ -158,6 +241,14 @@ fn settings_keep_actions_visible_and_clear_confirmation_when_switching(cx: &mut 
                 header.left()
             );
             assert_eq!(cx.debug_bounds("settings-close"), Some(close));
+            if tab == ControlTab::General {
+                let theme = cx.debug_bounds("settings-theme").unwrap();
+                let startup = cx.debug_bounds("ctrl-autostart-switch").unwrap();
+                assert_eq!(header.left(), startup.left());
+                assert_eq!(theme.right(), startup.right());
+                assert!(theme.top() >= header.bottom() && theme.bottom() < startup.top());
+                scroll_to_clipboard_history(cx);
+            }
             let bounds = cx.debug_bounds(action).unwrap();
             assert!(
                 bounds.top() >= header.bottom() && bounds.bottom() < panel.bottom(),
@@ -192,13 +283,6 @@ fn settings_keep_actions_visible_and_clear_confirmation_when_switching(cx: &mut 
                 );
             } else {
                 assert!(bounds.left() >= header.left(), "{tab:?}");
-            }
-            if tab == ControlTab::General {
-                let theme = cx.debug_bounds("settings-theme").unwrap();
-                let startup = cx.debug_bounds("ctrl-autostart-switch").unwrap();
-                assert_eq!(header.left(), startup.left());
-                assert_eq!(theme.right(), startup.right());
-                assert!(theme.top() >= header.bottom() && theme.bottom() < startup.top());
             }
         }
     }
@@ -339,11 +423,71 @@ fn disabled_preferences_ignore_clicks_and_keep_their_values(cx: &mut TestAppCont
     cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
     cx.run_until_parked();
     click("ctrl-nav-general", cx);
+    scroll_to_clipboard_history(cx);
     click("settings-retention", cx);
     assert!(!view.read_with(cx, |view, _| view.has_open_popover()));
     click("ctrl-nav-interconnect", cx);
     click("ctrl-clipboard-sync-switch", cx);
     assert!(view.read_with(cx, |view, cx| view.snapshot(cx).clipboard_sync_enabled));
+}
+
+#[gpui::test]
+async fn notification_categories_follow_master_switch_and_keep_preferences(
+    cx: &mut TestAppContext,
+) {
+    use crate::application_api::{NotificationCategory::*, NotificationPreferences};
+
+    let switches = [
+        ("ctrl-clipboard-notification-switch", Clipboard),
+        ("ctrl-mishare-notification-switch", MiShare),
+        ("ctrl-phone-notification-switch", PhoneNotification),
+        ("ctrl-ringfind-notification-switch", RingFind),
+    ];
+    // 设置命令使用共享阻塞池，允许停放并等待写入完成后再校验界面与后端。
+    cx.background_executor.allow_parking();
+    let backend = TestBackend::new();
+    let (view, cx) = cx.add_window_view(|_, cx| settings(backend.client.clone(), cx));
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
+    cx.run_until_parked();
+    click("ctrl-nav-general", cx);
+
+    let mut expected = NotificationPreferences::default();
+    for (selector, category) in switches {
+        click(selector, cx);
+        expected.set(category, false);
+        cx.condition(&view, |view, _| {
+            !view.setting_in_progress && view.pending_settings.is_empty()
+        })
+        .await;
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, cx| view.snapshot(cx).notification_preferences),
+            expected,
+            "{selector}"
+        );
+        assert_eq!(backend.client.settings().snapshot().notification_preferences, expected);
+    }
+
+    // 连续点击不同开关，验证串行写入和总开关隐藏期间的混合偏好。
+    click("ctrl-clipboard-notification-switch", cx);
+    expected.set(Clipboard, true);
+    for enabled in [false, true] {
+        click("ctrl-notify-switch", cx);
+        expected.enabled = enabled;
+        cx.condition(&view, |view, _| {
+            !view.setting_in_progress && view.pending_settings.is_empty()
+        })
+        .await;
+        cx.run_until_parked();
+        for (selector, _) in switches {
+            assert_eq!(cx.debug_bounds(selector).is_some(), enabled, "{selector}");
+        }
+        assert_eq!(
+            view.read_with(cx, |view, cx| view.snapshot(cx).notification_preferences),
+            expected
+        );
+        assert_eq!(backend.client.settings().snapshot().notification_preferences, expected);
+    }
 }
 
 #[gpui::test]
@@ -353,6 +497,7 @@ fn retention_menu_opens_above_its_button_and_blocks_navigation(cx: &mut TestAppC
     cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
     cx.run_until_parked();
     click("ctrl-nav-general", cx);
+    scroll_to_clipboard_history(cx);
     click("settings-retention", cx);
     let trigger = cx.debug_bounds("settings-retention").unwrap();
     let menu = cx.debug_bounds("settings-retention-menu").unwrap();
@@ -374,19 +519,45 @@ fn retention_menu_opens_above_its_button_and_blocks_navigation(cx: &mut TestAppC
 #[gpui::test]
 fn diagnostics_scroll_keeps_copy_all_and_resets_on_tab_change(cx: &mut TestAppContext) {
     let backend = TestBackend::new();
-    let (_, cx) = cx.add_window_view(|_, cx| settings(backend.client.clone(), cx));
+    let (view, cx) = cx.add_window_view(|_, cx| settings(backend.client.clone(), cx));
+    view.update(cx, |view, cx| {
+        view.update_snapshot(Domain::Settings, cx, |snapshot| {
+            snapshot.device_profile.identity_ready = true;
+            snapshot.cross_device_flow_enabled = true;
+        });
+        view.update_snapshot(Domain::Device, cx, |snapshot| {
+            snapshot.service_running = true;
+            snapshot.transport_ready = true;
+        });
+        cx.notify();
+    });
     cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
     cx.run_until_parked();
     click("ctrl-nav-diagnostics", cx);
+
     let all = cx.debug_bounds("settings-copy-all").unwrap();
     let close = cx.debug_bounds("settings-close").unwrap();
+    let panel = cx.debug_bounds("settings-panel").unwrap();
+    let conclusion = cx.debug_bounds("diag-conclusion-card").unwrap();
+    let wifi_entry = cx.debug_bounds("diag-wifi-selftest-entry").unwrap();
     let logs_entry = cx.debug_bounds("diag-logs").unwrap();
     let export_entry = cx.debug_bounds("diag-export").unwrap();
-    let ble = cx.debug_bounds("settings-copy-ble").unwrap();
-    let panel = cx.debug_bounds("settings-panel").unwrap();
+    let tech_toggle = cx.debug_bounds("diag-tech-details-toggle").unwrap();
+    // 健康状态下不展示异常原因卡，首屏直达检测结论、三大可执行操作与技术详情折叠开关。
+    assert!(cx.debug_bounds("diag-causes-card").is_none());
+    assert!(conclusion.bottom() < wifi_entry.top());
+    assert!(wifi_entry.bottom() <= logs_entry.top());
     assert!(logs_entry.bottom() <= export_entry.top());
     assert!(export_entry.bottom() < panel.bottom());
-    assert!(ble.bottom() < panel.bottom());
+    assert!(tech_toggle.bottom() <= panel.bottom());
+    // 默认折叠底层技术参数。
+    assert!(cx.debug_bounds("settings-copy-ble").is_none());
+    assert!(cx.debug_bounds("settings-copy-wifi").is_none());
+    assert!(cx.debug_bounds("settings-copy-identity").is_none());
+
+    // 展开技术详情后可查看蓝牙、Wi-Fi 与设备身份，滚动期间顶栏「复制全部」保持固定。
+    click("diag-tech-details-toggle", cx);
+    assert!(cx.debug_bounds("settings-copy-ble").is_some());
     cx.simulate_event(ScrollEvent {
         position: panel.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(-2000.))),
@@ -398,9 +569,12 @@ fn diagnostics_scroll_keeps_copy_all_and_resets_on_tab_change(cx: &mut TestAppCo
     let identity = cx.debug_bounds("settings-copy-identity").unwrap();
     assert!(wifi.top() < panel.bottom() && wifi.right() <= close.right());
     assert!(identity.top() < panel.bottom() && identity.right() <= close.right());
+
+    // 切换分页后自动收起技术详情并复位滚动位置。
     click("ctrl-nav-interconnect", cx);
     click("ctrl-nav-diagnostics", cx);
-    assert_eq!(cx.debug_bounds("settings-copy-ble"), Some(ble));
+    assert!(cx.debug_bounds("settings-copy-ble").is_none());
+    assert_eq!(cx.debug_bounds("diag-conclusion-card"), Some(conclusion));
 }
 
 #[gpui::test]
@@ -658,56 +832,125 @@ async fn interconnect_network_modes_advanced_switches_and_diagnostics_shortcut(
         })
     );
 
-    // 点击「无线网卡兼容性诊断」入口应切换到诊断页。
+    // 点击「无线网卡兼容性诊断」入口应原地弹出自检弹窗并保持在「设备互联」分页。
     click("settings-open-wifi-diagnostics", cx);
     assert_eq!(
         view.read_with(cx, |view, _| view.tab()),
-        ControlTab::Diagnostics
+        ControlTab::Interconnect
+    );
+    assert!(cx.debug_bounds("diag-wifi-selftest-dialog").is_some());
+    cx.condition(&view, |view, _| !view.is_wifi_self_test_running_for_test())
+        .await;
+    cx.run_until_parked();
+    view.read_with(cx, |view, cx| {
+        assert_eq!(view.snapshot(cx).p2p.self_test.steps.len(), 7);
+    });
+    assert!(cx.debug_bounds("diag-wifi-selftest-steps").is_some());
+    assert!(cx.debug_bounds("diag-wifi-selftest-stage1").is_some());
+    assert!(cx.debug_bounds("diag-wifi-selftest-stage2").is_some());
+
+    // 点击遮罩空白处仅关闭自检弹窗，设置弹窗保持在原分页。
+    let mask = cx.debug_bounds("diag-wifi-selftest-backdrop").unwrap();
+    let dialog = cx.debug_bounds("diag-wifi-selftest-dialog").unwrap();
+    let outside = point(mask.left() + px(8.), (mask.top() + dialog.top()) / 2.);
+    cx.simulate_click(outside, Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("diag-wifi-selftest-dialog").is_none());
+    assert!(cx.debug_bounds("settings-panel").is_some());
+    assert_eq!(
+        view.read_with(cx, |view, _| view.tab()),
+        ControlTab::Interconnect
     );
 }
 
 #[gpui::test]
 fn diagnostics_wifi_card_renders_two_stage_self_test_controls(cx: &mut TestAppContext) {
-    use crate::application_api::{SelfTestStepStatus, WifiSelfTestPhase, WifiSelfTestReport, WifiSelfTestStep};
+    use crate::application_api::{
+        SelfTestStepStatus, WifiSelfTestPhase, WifiSelfTestReport, WifiSelfTestStep,
+    };
 
     let backend = TestBackend::new();
     let (view, cx) = cx.add_window_view(|_, cx| settings(backend.client.clone(), cx));
-    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).0);
+    let minimum = crate::gpui_app::workspace_window_sizes(true).1;
+    cx.simulate_resize(minimum);
     cx.run_until_parked();
     click("ctrl-nav-diagnostics", cx);
 
-    let panel = cx.debug_bounds("settings-panel").unwrap();
-    cx.simulate_event(ScrollEvent {
-        position: panel.center(),
-        delta: ScrollDelta::Pixels(point(px(0.), px(-2000.))),
-        ..Default::default()
-    });
-    cx.run_until_parked();
+    // 诊断页首屏即直接展示无线网卡兼容性自检入口与状态摘要，无需滚动且不内联展开步骤。
+    assert!(cx.debug_bounds("diag-wifi-selftest-entry").is_some());
+    assert!(cx.debug_bounds("diag-wifi-selftest-grade").is_some());
+    assert!(cx.debug_bounds("diag-wifi-selftest-dialog").is_none());
 
-    assert!(cx.debug_bounds("diag-wifi-selftest-panel").is_some());
-    assert!(cx.debug_bounds("diag-wifi-selftest-stage1").is_some());
-    assert!(cx.debug_bounds("diag-wifi-selftest-stage2").is_some());
-    assert!(cx.debug_bounds("diag-wifi-selftest-cancel").is_none());
-
-    // 模拟阶段 2 运行中，按钮应切换为「取消实测」并展示步骤列表。
+    // 注入已有阶段 1 报告（含超长详情与多条步骤），打开弹窗时不再重复触发阶段 1 且支持内部滚动。
+    let steps = (1..=10)
+        .map(|index| WifiSelfTestStep {
+            index,
+            title: format!("检查步骤 {index}"),
+            status: if index == 3 {
+                SelfTestStepStatus::Warning
+            } else {
+                SelfTestStepStatus::Passed
+            },
+            detail: format!(
+                "STA+GO=unsupported, STA+GC=unsupported, 同信道=unsupported, 跨信道=unsupported, 完整信息序号={index}"
+            ),
+        })
+        .collect();
     view.update(cx, |view, cx| {
         view.update_snapshot(Domain::Device, cx, |snapshot| {
             snapshot.p2p.vendor = "Intel".into();
             snapshot.p2p.bus_type = "PCIe".into();
             snapshot.p2p.sta_go_state = "verified".into();
             snapshot.p2p.self_test = WifiSelfTestReport {
-                phase: WifiSelfTestPhase::RunningStage2,
-                stage: 2,
-                steps: vec![WifiSelfTestStep {
-                    index: 1,
-                    title: "主网基线快照".into(),
-                    status: SelfTestStepStatus::Passed,
-                    detail: "主网已连接".into(),
-                }],
-                verification_grade: "LocalGoVerified".into(),
+                phase: WifiSelfTestPhase::Stage1Ready,
+                stage: 1,
+                steps,
+                verification_grade: "Stage1Ready".into(),
                 primary_interruptions: 0,
-                summary: "正在验证虚拟接口并发建组".into(),
+                summary: "阶段 1 基础静态与环境检测完成（零断网风险）".into(),
             };
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    click("diag-wifi-selftest-entry", cx);
+    assert!(!view.read_with(cx, |view, _| view.is_wifi_self_test_running_for_test()));
+
+    let mask = cx.debug_bounds("diag-wifi-selftest-backdrop").unwrap();
+    let dialog = cx.debug_bounds("diag-wifi-selftest-dialog").unwrap();
+    let title = cx.debug_bounds("diag-wifi-selftest-title").unwrap();
+    let close = cx.debug_bounds("diag-wifi-selftest-close").unwrap();
+    let steps_box = cx.debug_bounds("diag-wifi-selftest-steps").unwrap();
+    let stage1 = cx.debug_bounds("diag-wifi-selftest-stage1").unwrap();
+    let stage2 = cx.debug_bounds("diag-wifi-selftest-stage2").unwrap();
+    assert!((dialog.center() - mask.center()).magnitude() <= 1.);
+    assert!(dialog.top() >= mask.top() && dialog.bottom() <= minimum.height);
+    assert!(close.left() > title.right());
+    assert!(stage1.right() < stage2.left());
+    assert!(stage2.top() > steps_box.bottom() && stage2.bottom() < dialog.bottom());
+    assert!(cx.debug_bounds("diag-wifi-selftest-cancel").is_none());
+    assert!(cx.debug_bounds("diag-wifi-selftest-step-last").unwrap().top() > steps_box.bottom());
+
+    cx.simulate_event(ScrollEvent {
+        position: steps_box.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("diag-wifi-selftest-step-last").unwrap().bottom() <= steps_box.bottom()
+    );
+    assert_eq!(cx.debug_bounds("diag-wifi-selftest-close"), Some(close));
+    assert_eq!(cx.debug_bounds("diag-wifi-selftest-stage2"), Some(stage2));
+
+    // 模拟阶段 2 运行中：底部切换为「取消实测」；Esc 收起弹窗后后台状态保持且可重开查看。
+    view.update(cx, |view, cx| {
+        view.update_snapshot(Domain::Device, cx, |snapshot| {
+            snapshot.p2p.self_test.phase = WifiSelfTestPhase::RunningStage2;
+            snapshot.p2p.self_test.stage = 2;
+            snapshot.p2p.self_test.verification_grade = "LocalGoVerified".into();
+            snapshot.p2p.self_test.summary = "正在验证虚拟接口并发建组".into();
         });
         cx.notify();
     });
@@ -715,7 +958,23 @@ fn diagnostics_wifi_card_renders_two_stage_self_test_controls(cx: &mut TestAppCo
 
     assert!(cx.debug_bounds("diag-wifi-selftest-cancel").is_some());
     assert!(cx.debug_bounds("diag-wifi-selftest-stage2").is_none());
-    assert!(cx.debug_bounds("diag-wifi-selftest-grade").is_some());
+    assert!(cx.debug_bounds("diag-wifi-selftest-modal-grade").is_some());
+
+    let handled = cx.update(|window, app| {
+        view.update(app, |view, cx| view.handle_escape(window, cx))
+    });
+    cx.run_until_parked();
+    assert!(handled);
+    assert!(cx.debug_bounds("diag-wifi-selftest-dialog").is_none());
+    assert!(cx.debug_bounds("settings-panel").is_some());
+    assert_eq!(
+        view.read_with(cx, |view, cx| view.snapshot(cx).p2p.self_test.phase),
+        WifiSelfTestPhase::RunningStage2
+    );
+
+    click("diag-wifi-selftest-entry", cx);
+    assert!(cx.debug_bounds("diag-wifi-selftest-dialog").is_some());
+    assert!(cx.debug_bounds("diag-wifi-selftest-cancel").is_some());
 }
 
 #[gpui::test]
@@ -768,4 +1027,208 @@ async fn language_switch_updates_settings_placeholder_and_bounds_live(cx: &mut T
         LanguagePreference::ZhCn
     );
     set_language_preference(LanguagePreference::System);
+}
+
+#[gpui::test]
+async fn disable_clipboard_history_requires_switch_click_and_confirmation(
+    cx: &mut TestAppContext,
+) {
+    cx.background_executor.allow_parking();
+    let backend = TestBackend::new();
+    let (view, cx) = cx.add_window_view(|_, cx| settings(backend.client.clone(), cx));
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
+    cx.run_until_parked();
+
+    click("ctrl-nav-general", cx);
+    scroll_to_clipboard_history(cx);
+    let row = cx.debug_bounds("ctrl-persist-row").unwrap();
+    let track = cx.debug_bounds("ctrl-persist-switch").unwrap();
+    // 仅右侧开关滑轨可点击，左侧标题与风险副标题区域不响应点击。
+    assert!(track.left() > row.left() + px(100.0));
+    cx.simulate_click(point(row.left() + px(24.0), row.center().y), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ctrl-disable-history-dialog").is_none());
+    assert!(view.read_with(cx, |view, cx| view.snapshot(cx).history_persistence_enabled));
+
+    // 点击右侧开关滑轨时弹出独立确认弹窗，不立即关闭历史记录。
+    click("ctrl-persist-switch", cx);
+    assert!(cx.debug_bounds("ctrl-disable-history-dialog").is_some());
+    assert!(cx.debug_bounds("ctrl-disable-history-cancel").is_some());
+    assert!(cx.debug_bounds("ctrl-disable-history-confirm").is_some());
+    assert!(view.read_with(cx, |view, _| view.has_submodal_open()));
+    assert!(view.read_with(cx, |view, cx| view.snapshot(cx).history_persistence_enabled));
+
+    // Esc 优先关闭确认弹窗而不关闭设置，且保留开启状态。
+    let handled = cx.update(|window, app| {
+        view.update(app, |view, cx| view.handle_escape(window, cx))
+    });
+    cx.run_until_parked();
+    assert!(handled);
+    assert!(cx.debug_bounds("ctrl-disable-history-dialog").is_none());
+    assert!(cx.debug_bounds("settings-panel").is_some());
+    assert!(view.read_with(cx, |view, cx| view.snapshot(cx).history_persistence_enabled));
+
+    // 点击「取消」同样保留开启状态。
+    click("ctrl-persist-switch", cx);
+    click("ctrl-disable-history-cancel", cx);
+    assert!(cx.debug_bounds("ctrl-disable-history-dialog").is_none());
+    assert!(view.read_with(cx, |view, cx| view.snapshot(cx).history_persistence_enabled));
+
+    // 点击「关闭并删除」后才真正关闭并落盘。
+    click("ctrl-persist-switch", cx);
+    click("ctrl-disable-history-confirm", cx);
+    cx.condition(&view, |view, _| {
+        !view.setting_in_progress && view.pending_settings.is_empty()
+    })
+    .await;
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ctrl-disable-history-dialog").is_none());
+    assert!(!view.read_with(cx, |view, cx| view.snapshot(cx).history_persistence_enabled));
+
+    // 从关闭切回开启无需弹窗确认，直接生效。
+    click("ctrl-persist-switch", cx);
+    cx.condition(&view, |view, _| {
+        !view.setting_in_progress && view.pending_settings.is_empty()
+    })
+    .await;
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ctrl-disable-history-dialog").is_none());
+    assert!(view.read_with(cx, |view, cx| view.snapshot(cx).history_persistence_enabled));
+}
+
+#[gpui::test]
+fn diagnostics_shows_causes_and_contextual_actions_when_degraded(cx: &mut TestAppContext) {
+    let backend = TestBackend::new();
+    let (view, cx) = cx.add_window_view(|_, cx| settings(backend.client.clone(), cx));
+    view.update(cx, |view, cx| {
+        view.update_snapshot(Domain::Settings, cx, |snapshot| {
+            snapshot.cross_device_flow_enabled = false;
+            snapshot.device_profile.identity_ready = false;
+        });
+        view.update_snapshot(Domain::Device, cx, |snapshot| {
+            snapshot.ble.radio_on = Some(false);
+        });
+        cx.notify();
+    });
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
+    cx.run_until_parked();
+
+    click("ctrl-nav-diagnostics", cx);
+    assert!(cx.debug_bounds("diag-conclusion-card").is_some());
+    assert!(cx.debug_bounds("diag-causes-card").is_some());
+    assert!(cx.debug_bounds("diag-goto-interconnect").is_some());
+
+    // 点击上下文修复入口直接切换到「设备互联」分页。
+    click("diag-goto-interconnect", cx);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.tab()),
+        ControlTab::Interconnect
+    );
+}
+
+#[gpui::test]
+fn control_center_focus_trap_keeps_tab_inside_modal_and_confirm_submodal(
+    cx: &mut TestAppContext,
+) {
+    struct ModalFocusHost {
+        outside_input: Entity<TextInput>,
+        modal: Entity<ControlCenterModal>,
+    }
+
+    impl Render for ModalFocusHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .relative()
+                .size_full()
+                .child(self.outside_input.clone())
+                .child(self.modal.clone())
+        }
+    }
+
+    cx.update(crate::gpui_app::components::focus::bind_keys);
+    let backend = TestBackend::new();
+    let (host, cx) = cx.add_window_view(|_, cx| {
+        let outside_input =
+            cx.new(|cx| TextInput::new(cx, "outside", false).with_tab_index(0));
+        let modal = cx.new(|cx| settings(backend.client.clone(), cx));
+        ModalFocusHost {
+            outside_input,
+            modal,
+        }
+    });
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
+    cx.run_until_parked();
+
+    let (outside_focus, modal, modal_focus, cancel_focus, confirm_focus, trap_focus) =
+        host.read_with(cx, |host, cx| {
+            let outside_focus = host.outside_input.read(cx).focus_handle(cx);
+            let modal = host.modal.clone();
+            let (modal_focus, cancel_focus, confirm_focus, trap_focus) =
+                modal.read_with(cx, |m, _| {
+                    (
+                        m.focus_handle.clone(),
+                        m.disable_history_cancel_focus.clone(),
+                        m.disable_history_confirm_focus.clone(),
+                        m.disable_history_focus.clone(),
+                    )
+                });
+            (
+                outside_focus,
+                modal,
+                modal_focus,
+                cancel_focus,
+                confirm_focus,
+                trap_focus,
+            )
+        });
+
+    // 焦点位于设置弹窗内时，连续按 Tab / Shift+Tab 不会逃逸到底层宿主输入框。
+    cx.update(|window, app| window.focus(&modal_focus, app));
+    cx.run_until_parked();
+    for key in ["tab", "tab", "shift-tab", "shift-tab"] {
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            assert!(!outside_focus.is_focused(window), "{key} 逃逸到弹窗外");
+            assert!(
+                modal_focus.contains_focused(window, app),
+                "{key} 未留在设置弹窗焦点陷阱内"
+            );
+        });
+    }
+
+    // 打开高危确认子弹窗后，Tab / Shift+Tab 仅在「取消」与「关闭并删除」间循环，不逃逸到设置底层。
+    click("ctrl-nav-general", cx);
+    scroll_to_clipboard_history(cx);
+    click("ctrl-persist-switch", cx);
+    assert!(cx.debug_bounds("ctrl-disable-history-dialog").is_some());
+    cx.update(|window, app| {
+        assert!(cancel_focus.is_focused(window));
+        assert!(trap_focus.contains_focused(window, app));
+    });
+
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        assert!(confirm_focus.is_focused(window));
+        assert!(!outside_focus.is_focused(window));
+        assert!(trap_focus.contains_focused(window, app));
+    });
+
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        assert!(cancel_focus.is_focused(window));
+        assert!(trap_focus.contains_focused(window, app));
+    });
+
+    cx.simulate_keystrokes("shift-tab");
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        assert!(confirm_focus.is_focused(window));
+        assert!(trap_focus.contains_focused(window, app));
+    });
+
+    // 避免未使用绑定告警。
+    assert!(modal.read_with(cx, |m, _| m.has_submodal_open()));
 }

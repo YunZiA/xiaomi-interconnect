@@ -154,7 +154,7 @@ impl ConnectionTask {
             }
         });
     }
-    /// 与任务取消互斥提交实际就绪注册，不允许已取消任务短暂取得业务邮箱。
+    /// 与任务取消互斥。回调须在唤醒 Ready 等待者前完成邮箱注册和引擎就绪快照更新。
     pub(crate) fn commit_ready<T>(
         &self,
         commit: impl FnOnce() -> anyhow::Result<T>,

@@ -1,18 +1,17 @@
-use super::{client::RingApi, AppClient, AppResult, RingOperation, RingState};
-use crate::ipc::protocol::{RpcRequest, RpcResponse};
+use super::{client::RingApi, AppResult, RingOperation, RingState};
+use crate::ipc::protocol::ring_rpc;
 
 impl RingApi<'_> {
     pub(crate) fn snapshot(&self) -> RingState {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_blocking(RpcRequest::RingSnapshot) {
-                Ok(RpcResponse::RingState(state)) => state,
-                _ => RingState {
+            return ipc
+                .call_blocking(ring_rpc::Snapshot)
+                .unwrap_or_else(|_| RingState {
                     ringfind_active: false,
                     ringfind_status_event_id: 0,
                     ringfind_status_message: None,
                     ringfind_operations: Vec::new(),
-                },
-            };
+                });
         }
         let service = self
             .0
@@ -42,13 +41,7 @@ impl RingApi<'_> {
     /// 成功只表示已发起请求。手机确认后阶段才变为 Ringing。
     pub(crate) async fn start(&self, device_id: String, name: String) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::RingStart { device_id, name })
-                .await?
-            {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(ring_rpc::Start { device_id, name }).await;
         }
         self.0
             .run(move |rt| {
@@ -60,10 +53,7 @@ impl RingApi<'_> {
 
     pub(crate) async fn stop(&self, device_id: String) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_async(RpcRequest::RingStop { device_id }).await? {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(ring_rpc::Stop { device_id }).await;
         }
         self.0
             .run(move |rt| {

@@ -7,13 +7,6 @@ use interconnect_core::sdk::topic::{
 };
 pub const UNIVERSAL_CLIPBOARD_TOPIC_ID: u8 = 2;
 
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UniversalClipboardMessage {
-    pub topic_sequence: u8,
-    pub payload: MessageDataPayload,
-}
-
 /// 校验剪贴板业务载荷后交给通用静态 Topic 编码。
 pub fn build_universal_clipboard_sync_frame(
     topic_sequence: u8,
@@ -37,17 +30,34 @@ pub(super) fn universal_clipboard_record(sync_bytes: &[u8]) -> anyhow::Result<Op
 }
 
 #[cfg(test)]
-fn parse_universal_clipboard_sync_frame(sync_bytes: &[u8]) -> anyhow::Result<UniversalClipboardMessage> {
-    let record = universal_clipboard_record(sync_bytes)?.ok_or_else(|| anyhow::anyhow!("expected universalClipboard topic ID {UNIVERSAL_CLIPBOARD_TOPIC_ID} in MessageCenter frame"))?;
-    let payload = MessageDataPayload { base_data: record.base_data, extend_data: record.extend_data };
-    TopicMessage::from_message_data(&payload).context("validate universalClipboard payload")?;
-    Ok(UniversalClipboardMessage { topic_sequence: record.sequence, payload })
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::services::clipboard::topic_payload::{MimeCode, INLINE_TEXT_LIMIT_BYTES};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct UniversalClipboardMessage {
+        topic_sequence: u8,
+        payload: MessageDataPayload,
+    }
+
+    fn parse_universal_clipboard_sync_frame(
+        sync_bytes: &[u8],
+    ) -> anyhow::Result<UniversalClipboardMessage> {
+        let record = universal_clipboard_record(sync_bytes)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "expected universalClipboard topic ID {UNIVERSAL_CLIPBOARD_TOPIC_ID} in MessageCenter frame"
+            )
+        })?;
+        let payload = MessageDataPayload {
+            base_data: record.base_data,
+            extend_data: record.extend_data,
+        };
+        TopicMessage::from_message_data(&payload).context("validate universalClipboard payload")?;
+        Ok(UniversalClipboardMessage {
+            topic_sequence: record.sequence,
+            payload,
+        })
+    }
 
     #[test]
     fn clipboard_text_boundary_preserves_inline_and_reverse_fetch() {

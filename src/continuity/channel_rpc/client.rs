@@ -626,6 +626,16 @@ mod tests {
         let bare = client.connection_private_data_for_app("com.milink.service");
         let bare_info = ChannelUserInfo::decode(bare.as_slice()).expect("ChannelUserInfo");
         assert_eq!(bare_info.platform_type, 1);
+
+        // 互传与跨设备剪贴板同样保持规范 app_id 归属。
+        for (svc, expected_app_id) in [
+            ("com.miui.mishare.connectivity:miShareBasic", "com.miui.mishare.connectivity"),
+            ("com.milink.service:universalClipboard", "com.milink.service"),
+        ] {
+            let encoded = client.connection_private_data_for_app(svc);
+            let info = ChannelUserInfo::decode(encoded.as_slice()).expect("ChannelUserInfo");
+            assert_eq!(info.app_id, expected_app_id);
+        }
     }
 
     #[test]

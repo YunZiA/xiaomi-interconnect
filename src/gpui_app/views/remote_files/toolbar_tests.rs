@@ -200,6 +200,31 @@ fn storage_follows_its_device_and_reading_it_preserves_the_directory(cx: &mut Te
 }
 
 #[gpui::test]
+fn unregistered_file_service_keeps_manual_retry_on_an_empty_page(cx: &mut TestAppContext) {
+    let backend = TestBackend::new();
+    let (page, cx) = open_page(&backend, cx);
+    let generation = page.update(cx, |page, cx| {
+        let mut state = page.remote_file_states[0].clone();
+        state.auth_status = "error".into();
+        state.last_error = Some(crate::i18n::errors::REMOTE_FILE_UNREGISTERED.into());
+        let id = state.device_id.clone();
+        let current = page.request_generation;
+        assert!(!page.apply_connection_snapshot(current, &id, Ok(vec![state]), false, cx));
+        assert!(page.remote_file_entries.is_empty());
+        current
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("empty-state-card").is_some());
+    assert!(cx.debug_bounds("rf-rename-0").is_none());
+    // 这里只验证按钮派发新请求，关闭测试后端以免外部线程唤醒 GPUI 的确定性调度器。
+    backend.client.system().shutdown();
+    click("rf-retry", cx);
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.request_generation, generation + 1);
+    });
+}
+
+#[gpui::test]
 fn cached_directory_keeps_the_connection_error_and_retry_visible(cx: &mut TestAppContext) {
     let backend = TestBackend::new();
     let (page, cx) = open_page(&backend, cx);
@@ -394,4 +419,159 @@ fn add_menu_opens_file_picker_or_edits_folder_in_current_directory(cx: &mut Test
     click("rf-mkdir", cx);
     assert!(cx.debug_bounds("rf-add-menu").is_none());
     assert!(cx.debug_bounds("rf-name-cancel").is_none());
+}
+
+#[gpui::test]
+fn no_eligible_devices_disables_add_and_drop_zone(cx: &mut TestAppContext) {
+    let backend = TestBackend::new();
+    let (pane, cx) = cx.add_window_view(|_, cx| {
+        FilePane(cx.new(|cx| {
+            let services =
+                ViewServices::with_snapshot(backend.client.clone(), AppSnapshot::default(), cx);
+            RemoteFilesView::new(services, cx)
+        }))
+    });
+    let page = pane.read_with(cx, |pane, _| pane.0.clone());
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
+    cx.run_until_parked();
+
+    // 无可选设备时点击「+」不会展开添加菜单，正文也不挂载拖放目标提示。
+    click("rf-add", cx);
+    assert!(cx.debug_bounds("rf-add-menu").is_none());
+    assert!(cx.debug_bounds("rf-drop-target-banner").is_none());
+
+    // 即使先前菜单处于打开态，无设备时也会自动收起。
+    page.update(cx, |page, cx| {
+        page.toolbar_menu = Some(ToolbarMenu::Add);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rf-add-menu").is_none());
+
+    // 向禁用状态的拖放区投递外部文件不会触发上传。
+    let drop_center = cx.debug_bounds("page-body").unwrap().center();
+    cx.simulate_event(gpui::FileDropEvent::Entered {
+        position: drop_center,
+        paths: Default::default(),
+    });
+    cx.simulate_event(gpui::FileDropEvent::Submit {
+        position: drop_center,
+    });
+    cx.run_until_parked();
+    page.update(cx, |page, cx| {
+        assert!(page.busy_message(cx).is_none());
+        assert!(page.last_upload_report.is_none());
+    });
+}
+
+#[gpui::test]
+fn category_view_shows_upload_target_dir_and_resets_to_root(cx: &mut TestAppContext) {
+    let backend = TestBackend::new();
+    let (page, cx) = open_page(&backend, cx);
+    page.update(cx, |page, cx| {
+        page.remote_file_current_path = "/sdcard/DCIM/Camera".into();
+        page.remote_file_category = Some(RemoteFileCategory::Image);
+        cx.notify();
+    });
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("rf-upload-target-dir").is_some());
+    assert!(cx.debug_bounds("rf-reset-upload-root").is_some());
+    assert!(cx.debug_bounds("rf-drop-target-banner").is_some());
+
+    // 点击切回根目录后，上传目标重置为 /sdcard 且保留当前分类筛选。
+    click("rf-reset-upload-root", cx);
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.remote_file_current_path, "/sdcard");
+        assert_eq!(page.remote_file_category, Some(RemoteFileCategory::Image));
+    });
+    assert!(cx.debug_bounds("rf-upload-target-dir").is_some());
+    assert!(cx.debug_bounds("rf-reset-upload-root").is_none());
+}
+
+#[gpui::test]
+fn upload_batch_report_handles_all_failed_and_partial_failure_with_retry(cx: &mut TestAppContext) {
+    let backend = TestBackend::new();
+    backend.client.system().shutdown();
+    let (page, cx) = open_page(&backend, cx);
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
+    cx.run_until_parked();
+
+    // 1. 全部失败：绝不提示「已上传 0 个文件」，并展示失败原因与重试入口。
+    page.update(cx, |page, cx| {
+        page.apply_upload_batch_result(
+            "fixture-phone".into(),
+            "示例手机".into(),
+            "/sdcard/示例".into(),
+            0,
+            vec![
+                (PathBuf::from("/tmp/example-a.txt"), "磁盘空间不足".into()),
+                (PathBuf::from("/tmp/example-b.txt"), "连接断开".into()),
+            ],
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rf-upload-report").is_some());
+    assert!(cx.debug_bounds("rf-upload-retry").is_some());
+    assert!(cx.debug_bounds("rf-upload-report-close").is_some());
+    page.read_with(cx, |page, cx| {
+        let msg = page.feedback.read(cx).message().unwrap_or_default();
+        assert!(!msg.contains("已上传 0 个文件"), "不应提示已上传 0 个文件: {msg}");
+        assert!(msg.contains("上传失败（共 2 个文件）：磁盘空间不足"), "{msg}");
+    });
+
+    // 2. 部分失败：展示成功数、失败数与首条失败原因，并保留失败项重试按钮。
+    page.update(cx, |page, cx| {
+        page.apply_upload_batch_result(
+            "fixture-phone".into(),
+            "示例手机".into(),
+            "/sdcard/示例".into(),
+            2,
+            vec![(PathBuf::from("/tmp/example-c.txt"), "权限不足".into())],
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rf-upload-report").is_some());
+    assert!(cx.debug_bounds("rf-upload-retry").is_some());
+    page.read_with(cx, |page, cx| {
+        let msg = page.feedback.read(cx).message().unwrap_or_default();
+        assert!(msg.contains("已上传 2 个文件，1 个失败：权限不足"), "{msg}");
+    });
+
+    // 3. 点击关闭按钮清除上传结果条。
+    click("rf-upload-report-close", cx);
+    assert!(cx.debug_bounds("rf-upload-report").is_none());
+    page.read_with(cx, |page, _| {
+        assert!(page.last_upload_report.is_none());
+    });
+
+    // 4. 全部成功自动清理旧报告并提示成功数与目标目录。
+    page.update(cx, |page, cx| {
+        page.apply_upload_batch_result(
+            "fixture-phone".into(),
+            "示例手机".into(),
+            "/sdcard/示例".into(),
+            0,
+            vec![(PathBuf::from("/tmp/example-d.txt"), "超时".into())],
+            cx,
+        );
+        page.apply_upload_batch_result(
+            "fixture-phone".into(),
+            "示例手机".into(),
+            "/sdcard/示例".into(),
+            2,
+            Vec::new(),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rf-upload-report").is_none());
+    page.read_with(cx, |page, cx| {
+        assert!(page.last_upload_report.is_none());
+        let msg = page.feedback.read(cx).message().unwrap_or_default();
+        assert_eq!(msg, "已上传 2 个文件至 /sdcard/示例");
+    });
 }

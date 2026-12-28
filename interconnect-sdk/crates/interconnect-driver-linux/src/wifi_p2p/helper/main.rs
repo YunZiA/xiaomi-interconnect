@@ -39,7 +39,7 @@ fn parse_request(line: &str) -> Option<Request<'_>> {
 
 fn parent_present() -> bool {
     let mut fd = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
-    // 标准输入只允许一个请求；关闭、额外数据和轮询错误均撤销租约。
+    // SAFETY: `&mut fd` 指向单个已初始化的栈上 `libc::pollfd`，`nfds = 1` 与缓冲区长度严格一致。
     unsafe { libc::poll(&mut fd, 1, 0) == 0 }
 }
 
@@ -134,6 +134,7 @@ impl Drop for Group<'_> {
 fn run() -> Result<(), Failure> {
     use std::io::Read;
     // 仅允许经系统授权单独执行，无需 setuid 安装。
+    // SAFETY: `libc::geteuid` 为无前置条件的只读 POSIX 系统调用，线程安全且无内存安全风险。
     if unsafe { libc::geteuid() } != 0 || std::env::args_os().len() != 1 { return Err(Failure::Unsafe) }
     let mut out = io::stdout().lock();
     let mut input = io::stdin().lock();

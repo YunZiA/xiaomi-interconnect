@@ -96,7 +96,10 @@ impl InterconnectView {
         let row_height = f32::from(ClipboardRowScope::SingleDevice.row_height());
         let extra_rows = ((extra - (extra * 0.5).min(96.0)) / row_height).round();
         let extra_gap = (extra - extra_rows * row_height) / 2.0;
-        let has_sessions = !windows.is_empty() || hotspot.is_some();
+        let show_cloud_peer = snapshot.device_profile.mode
+            == crate::application_api::DeviceMode::MacBook
+            && device.supports_ringfind();
+        let has_sessions = !windows.is_empty() || hotspot.is_some() || show_cloud_peer;
         let recent_apps = snapshot.recent_apps_for_device(device_id);
         let apps_expanded =
             self.recent_apps_expanded && recent_apps.len() > recents::APP_PREVIEW_LIMIT;
@@ -116,8 +119,9 @@ impl InterconnectView {
                 cx,
             ))
             .children(windows)
-            .when(snapshot.device_profile.mode == crate::application_api::DeviceMode::MacBook && device.supports_ringfind(),
-                |body| body.child(self.cloud_peer_card(device, palette, cx)))
+            .when(show_cloud_peer, |body| {
+                body.child(self.cloud_peer_entry_row(device, palette, cx))
+            })
             .when_some(hotspot, |body, hs| {
                 body.child(detail.hotspot_status(hs, cx))
             })

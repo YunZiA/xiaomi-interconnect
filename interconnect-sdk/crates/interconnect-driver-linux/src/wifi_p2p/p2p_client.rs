@@ -33,7 +33,10 @@ pub(super) fn probe(iface: &str) -> (bool, bool) {
     let iw = Path::new("/usr/sbin/iw");
     let can_elevate = has_capability(field("CapBnd:")) && field("NoNewPrivs:") == "0";
     let direct = iw.is_file() && (has_capability(field("CapAmb:"))
-        || (unsafe { libc::geteuid() } == 0 && has_capability(field("CapEff:")))
+        || (
+            // SAFETY: `libc::geteuid` 为无前置条件的只读 POSIX 系统调用，线程安全且无内存安全风险。
+            unsafe { libc::geteuid() } == 0 && has_capability(field("CapEff:"))
+        )
         || (can_elevate && iw_has_admin_capability()));
     let native = valid_interface(iface) && !iface.starts_with("p2p-")
         && iw.is_file() && Path::new("/usr/bin/ip").is_file() && helper().is_some()
@@ -78,6 +81,7 @@ fn authorization_available() -> bool {
 fn iw_has_admin_capability() -> bool {
     // linux/capability.h 的 VFS_CAP_DATA：首字为标志，其后是低 32 位 permitted 掩码。
     let mut data = [0u8; 24];
+    // SAFETY: 路径与属性名均为静态以 NUL 结尾的 C 字符串字面量，`data` 为长度 24 字节的有效可写栈缓冲区。
     let size = unsafe { libc::getxattr(c"/usr/sbin/iw".as_ptr(), c"security.capability".as_ptr(),
         data.as_mut_ptr().cast(), data.len()) };
     size >= 12 && data[0] & 1 != 0 && data[5] & 0x10 != 0
@@ -168,6 +172,7 @@ impl Lease {
             if Instant::now() >= deadline { return Err(helper_failure(Some(14))) }
             let mut fd = libc::pollfd { fd: output.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             // 管道只有单一读者，限时等待以便响应取消；回复只有就绪标志或新接口名。
+            // SAFETY: `output` 在当前借用期内有效，`&mut fd` 指向单个已初始化的栈上 `libc::pollfd` 且 `nfds = 1`。
             match unsafe { libc::poll(&mut fd, 1, 100) } {
                 0 => continue,
                 -1 => return Err(io::Error::last_os_error().into()),

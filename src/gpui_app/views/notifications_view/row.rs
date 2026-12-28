@@ -1,11 +1,12 @@
-//! 日期分组与单条通知的绘制。组标题不进入复制热区，行内操作独立处理点击。
+//! 日期分组与单条通知的绘制。单击卡片展开完整正文，复制、验证码与删除操作独立拦截点击。
 
 use super::{presentation::NotificationRow, NotificationsView};
 use crate::application_api::events::Domain;
 use crate::gpui_app::components::{
     record_delete_button, record_meta, record_row, record_text, record_title, ui_button,
-    ButtonSize, ButtonVariant, FONT_BODY_COMPACT, FONT_CAPTION, FONT_CAPTION_COMPACT, FONT_TITLE,
-    RADIUS_CARD_SM, RADIUS_CONTROL, RECORD_GAP_PX, RECORD_ICON_PX, RECORD_SIDE_PADDING_PX,
+    ui_icon_button, ButtonSize, ButtonVariant, IconButtonExt, FONT_BODY_COMPACT, FONT_CAPTION,
+    FONT_CAPTION_COMPACT, FONT_TITLE, RADIUS_CARD_SM, RADIUS_CONTROL, RECORD_GAP_PX,
+    RECORD_ICON_PX, RECORD_SIDE_PADDING_PX,
 };
 use crate::gpui_app::theme::ThemePalette;
 use crate::i18n::{current_locale, tr, Locale};
@@ -153,7 +154,12 @@ impl NotificationsView {
         #[cfg(test)]
         self.cards_built.set(self.cards_built.get() + 1);
         let item = row.item;
-        let single_line = item.content.is_empty() && item.verify_code.is_empty();
+        let item_id = item.id;
+        let expanded = self.expanded_ids.contains(&item_id);
+        let can_expand = !item.content.is_empty() || row.title.chars().count() > 18;
+        let show_expanded_title = expanded && item.content.is_empty() && !row.title.is_empty();
+        let single_line =
+            item.content.is_empty() && item.verify_code.is_empty() && !show_expanded_title;
         let text = row.copy_text().to_string();
         let summary = record_text()
             .child(
@@ -164,7 +170,15 @@ impl NotificationsView {
                     .items_center()
                     .gap_2()
                     .child(title(idx, &row, palette))
-                    .child(self.delete_button(idx, item.id, palette, cx))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(self.copy_button(idx, text, palette, cx))
+                            .child(self.delete_button(idx, item_id, palette, cx)),
+                    )
                     .child(timestamp(idx, &row, palette)),
             )
             .when(!item.content.is_empty(), |col| {
@@ -172,12 +186,22 @@ impl NotificationsView {
                     div()
                         .debug_selector(|| format!("notif-preview-{idx}"))
                         .w_full()
-                        .text_ellipsis()
-                        .line_clamp(2)
+                        .when(!expanded, |el| el.text_ellipsis().line_clamp(2))
                         .text_size(px(FONT_BODY_COMPACT))
                         .line_height(px(20.0))
                         .text_color(palette.text_secondary)
                         .child(item.content.clone()),
+                )
+            })
+            .when(show_expanded_title, |col| {
+                col.child(
+                    div()
+                        .debug_selector(|| format!("notif-preview-{idx}"))
+                        .w_full()
+                        .text_size(px(FONT_BODY_COMPACT))
+                        .line_height(px(20.0))
+                        .text_color(palette.text_secondary)
+                        .child(item.title.clone()),
                 )
             })
             .when(!item.verify_code.is_empty(), |col| {
@@ -216,10 +240,11 @@ impl NotificationsView {
         let card = record_row(("notif-history-row", idx), palette)
             .debug_selector(|| format!("notif-card-{idx}"))
             .py_2p5()
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.copy_notification(&text, tr("已复制通知内容", "Notification copied"), cx);
-            }))
+            .when(can_expand, |el| {
+                el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_expanded(item_id, cx);
+                }))
+            })
             .when(!single_line, |el| el.items_start())
             .child(
                 app_icon(&row, palette)
@@ -253,6 +278,37 @@ impl NotificationsView {
             }))
     }
 
+    fn toggle_expanded(&mut self, id: i64, cx: &mut Context<Self>) {
+        if !self.expanded_ids.remove(&id) {
+            self.expanded_ids.insert(id);
+        }
+        self.list_dirty = true;
+        cx.notify();
+    }
+
+    fn copy_button(
+        &self,
+        idx: usize,
+        text: String,
+        palette: ThemePalette,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        ui_icon_button(
+            ("notif-copy", idx),
+            "icons/copy.svg",
+            palette.text_secondary,
+            palette,
+        )
+        .with_hint(tr("复制通知内容", "Copy notification"), palette)
+        .debug_selector(|| format!("notif-copy-{idx}"))
+        .size(px(24.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.copy_notification(&text, tr("已复制通知内容", "Notification copied"), cx);
+        }))
+    }
+
     fn delete_button(
         &self,
         idx: usize,
@@ -265,13 +321,14 @@ impl NotificationsView {
             tr("删除这条通知", "Delete notification"),
             palette,
         )
-            .debug_selector(|| format!("notif-delete-{idx}"))
-            .size(px(24.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.delete_notification(id, cx);
-            }))
+        .with_hint(tr("删除这条通知", "Delete notification"), palette)
+        .debug_selector(|| format!("notif-delete-{idx}"))
+        .size(px(24.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.delete_notification(id, cx);
+        }))
     }
 
     fn copy_notification(&self, text: &str, toast: impl Into<String>, cx: &mut Context<Self>) {
@@ -287,6 +344,8 @@ impl NotificationsView {
 
     fn delete_notification(&mut self, id: i64, cx: &mut Context<Self>) {
         let client = self.client.clone();
+        self.expanded_ids.remove(&id);
+        self.list_dirty = true;
         self.update_snapshot(Domain::Notification, cx, |snapshot| {
             snapshot.notifications.retain(|n| n.id != id);
             snapshot.notification_sources.retain(|n| n.id != id);

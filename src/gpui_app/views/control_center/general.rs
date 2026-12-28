@@ -7,10 +7,12 @@ use gpui::{
 };
 
 use super::{layout::card, ControlCenterModal};
-use crate::application_api::{retention_label, LanguagePreference, RETENTION_SECONDS};
+use crate::application_api::{
+    retention_label, LanguagePreference, NotificationCategory, RETENTION_SECONDS,
+};
 use crate::gpui_app::components::{
     render_compact_popover_menu_row, ui_popover_surface, ui_section_label, ui_segmented_control,
-    ui_switch_row, SegmentedOption, SegmentedSize,
+    ui_switch_control_row, ui_switch_row, SegmentedOption, SegmentedSize,
 };
 use crate::gpui_app::theme::{self, ThemeMode, ThemePalette};
 
@@ -20,11 +22,12 @@ impl ControlCenterModal {
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let notifications = self.snapshot(cx).notification_preferences;
         div()
             .w_full()
             .flex()
             .flex_col()
-            .gap_2p5()
+            .gap_2()
             .child(
                 card(palette)
                     .child(self.language_row(palette, cx))
@@ -65,13 +68,13 @@ impl ControlCenterModal {
                                 "ctrl-notify-switch",
                                 crate::i18n::tr("系统桌面通知", "Desktop Notifications"),
                                 None,
-                                self.snapshot(cx).notifications_enabled,
+                                notifications.enabled,
                                 false,
                                 palette,
                                 cx.listener(|this, _, _, cx| {
-                                    let next = !this.snapshot(cx).notifications_enabled;
+                                    let next = !this.snapshot(cx).notification_preferences.enabled;
                                     this.update_setting(
-                                        |snapshot| snapshot.notifications_enabled = next,
+                                        |snapshot| snapshot.notification_preferences.enabled = next,
                                         move |client| async move {
                                             client.settings().set_notifications(next).await
                                         },
@@ -84,6 +87,16 @@ impl ControlCenterModal {
                                     );
                                 }),
                             ))
+                            .when(notifications.enabled, |card| {
+                                card.children(NotificationCategory::ALL.map(|category| {
+                                    self.notification_category_switch(
+                                        category,
+                                        notifications.is_enabled(category),
+                                        palette,
+                                        cx,
+                                    )
+                                }))
+                            })
                             .child(ui_switch_row(
                                 "ctrl-flash-switch",
                                 crate::i18n::tr("状态栏图标闪烁", "Flash Tray Icon"),
@@ -120,35 +133,121 @@ impl ControlCenterModal {
                     ))
                     .child(
                         card(palette)
-                            .child(ui_switch_row(
-                                "ctrl-persist-switch",
-                                crate::i18n::tr("保存剪贴板历史", "Save Clipboard History"),
-                                None,
-                                self.snapshot(cx).history_persistence_enabled,
-                                false,
-                                palette,
-                                cx.listener(|this, _, _, cx| {
-                                    let next = !this.snapshot(cx).history_persistence_enabled;
-                                    if !next {
-                                        this.ttl_dropdown_open = false;
-                                    }
-                                    this.update_setting(
-                                        |snapshot| snapshot.history_persistence_enabled = next,
-                                        move |client| async move {
-                                            client.settings().set_history_persistence(next).await
-                                        },
-                                        None,
-                                        crate::i18n::tr(
-                                            "保存历史记录开关失败",
-                                            "Failed to save history setting",
-                                        ),
-                                        cx,
-                                    );
-                                }),
-                            ))
+                            .child(
+                                ui_switch_control_row(
+                                    "ctrl-persist-switch",
+                                    crate::i18n::tr("保存剪贴板历史", "Save Clipboard History"),
+                                    Some(crate::i18n::tr(
+                                        "关闭后将清空本机保存的全部记录与收藏",
+                                        "Turning off deletes all saved history and favorites on this device",
+                                    )),
+                                    self.snapshot(cx).history_persistence_enabled,
+                                    true,
+                                    false,
+                                    palette,
+                                    cx.listener(|this, _, window, cx| {
+                                        if this.snapshot(cx).history_persistence_enabled {
+                                            this.ttl_dropdown_open = false;
+                                            this.wifi_self_test.open = false;
+                                            this.join_code.hide();
+                                            this.disable_history_confirm_open = true;
+                                            window.focus(&this.disable_history_cancel_focus, cx);
+                                            cx.notify();
+                                            return;
+                                        }
+                                        this.update_setting(
+                                            |snapshot| snapshot.history_persistence_enabled = true,
+                                            move |client| async move {
+                                                client
+                                                    .settings()
+                                                    .set_history_persistence(true)
+                                                    .await
+                                            },
+                                            None,
+                                            crate::i18n::tr(
+                                                "保存历史记录开关失败",
+                                                "Failed to save history setting",
+                                            ),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .debug_selector(|| "ctrl-persist-row".into()),
+                            )
                             .child(self.render_ttl_dropdown_row(palette, cx)),
                     ),
             )
+    }
+
+    fn notification_category_switch(
+        &self,
+        category: NotificationCategory,
+        enabled: bool,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        use crate::i18n::tr;
+
+        let (id, title, failure) = match category {
+            NotificationCategory::Clipboard => (
+                "ctrl-clipboard-notification-switch",
+                tr("剪贴板", "Clipboard"),
+                tr(
+                    "保存剪贴板通知设置失败",
+                    "Failed to save clipboard notification setting",
+                ),
+            ),
+            NotificationCategory::MiShare => (
+                "ctrl-mishare-notification-switch",
+                tr("小米互传", "MiShare"),
+                tr(
+                    "保存小米互传通知设置失败",
+                    "Failed to save MiShare notification setting",
+                ),
+            ),
+            NotificationCategory::PhoneNotification => (
+                "ctrl-phone-notification-switch",
+                tr("通知流转", "Notifications"),
+                tr(
+                    "保存通知流转提醒设置失败",
+                    "Failed to save notification relay alert setting",
+                ),
+            ),
+            NotificationCategory::RingFind => (
+                "ctrl-ringfind-notification-switch",
+                tr("设备查找", "Find Device"),
+                tr(
+                    "保存设备查找通知设置失败",
+                    "Failed to save find device notification setting",
+                ),
+            ),
+        };
+        ui_switch_row(
+            id,
+            title,
+            None,
+            enabled,
+            false,
+            palette,
+            cx.listener(move |this, _, _, cx| {
+                let next = !this
+                    .snapshot(cx)
+                    .notification_preferences
+                    .is_enabled(category);
+                this.update_setting(
+                    |snapshot| snapshot.notification_preferences.set(category, next),
+                    move |client| async move {
+                        client
+                            .settings()
+                            .set_notification_category(category, next)
+                            .await
+                    },
+                    None,
+                    failure,
+                    cx,
+                );
+            }),
+        )
     }
 
     fn language_row(&self, palette: ThemePalette, cx: &Context<Self>) -> gpui::Div {
@@ -181,7 +280,7 @@ impl ControlCenterModal {
             .collect();
         div()
             .w_full()
-            .h(px(48.))
+            .h(px(44.))
             .flex()
             .items_center()
             .justify_between()
@@ -220,7 +319,7 @@ impl ControlCenterModal {
             .collect();
         div()
             .w_full()
-            .h(px(48.))
+            .h(px(44.))
             .flex()
             .items_center()
             .justify_between()
@@ -251,7 +350,7 @@ impl ControlCenterModal {
 
         div()
             .w_full()
-            .h(px(48.0))
+            .h(px(44.0))
             .when(!enabled, |el| el.opacity(0.45))
             .flex()
             .items_center()

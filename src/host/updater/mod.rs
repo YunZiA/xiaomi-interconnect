@@ -60,7 +60,7 @@ impl UpdateChannel {
         matches!(self, Self::Release)
     }
 
-    /// 按当前运行二进制的 `CLIPBOARD_SYNC_BUILD_ID` 推断首次启动的默认通道。
+    /// 按当前运行二进制的 `INTERCONNECT_BUILD_ID` 推断首次启动的默认通道。
     pub fn default_for_build_id(app_version: &str, build_id: &str) -> Self {
         match version::BuildIdentity::parse(app_version, build_id).flavor {
             version::InstalledFlavor::Nightly { .. } => Self::Nightly,

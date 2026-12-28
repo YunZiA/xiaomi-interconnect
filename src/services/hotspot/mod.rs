@@ -7,10 +7,10 @@
 //! - `HCNCHotspotManager`（`0x957f40..0x963350`）
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, RwLock};
 use std::time::Instant;
 
 use anyhow::{bail, Result};
+use crate::host::lock_policy::{CacheMutex, CriticalMutex, CriticalRwLock, LatchMutex};
 use interconnect_core::sdk::{ChannelLeaseId, ChannelLeaseKey, DeliveryReceipt};
 use serde::{Deserialize, Serialize};
 use tracing::info;
@@ -413,12 +413,12 @@ pub struct HotspotDeviceState {
 /// 管理 `com.xiaomi.hyperConnect:LyraAccountApService` 的一键手机热点服务（对应 `HCNCHotspotManager`）。
 pub struct HotspotService {
     /// 锁顺序约定：始终先获取 `remote` 再获取 `devices`，并在释放全部锁后再调用 `self.changed()`。
-    remote: Mutex<remote_state::HotspotRemoteBook>,
-    devices: RwLock<HashMap<String, HotspotDeviceState>>,
-    peer_services: RwLock<HashMap<String, String>>,
+    remote: CriticalMutex<remote_state::HotspotRemoteBook>,
+    devices: CriticalRwLock<HashMap<String, HotspotDeviceState>>,
+    peer_services: CacheMutex<HashMap<String, String>>,
     observer: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
-    outbound: Mutex<VecDeque<Vec<u8>>>,
-    outbound_by_peer: Mutex<HashMap<String, VecDeque<Vec<u8>>>>,
+    outbound: LatchMutex<VecDeque<Vec<u8>>>,
+    outbound_by_peer: LatchMutex<HashMap<String, VecDeque<Vec<u8>>>>,
 }
 
 impl Default for HotspotService {
@@ -430,12 +430,12 @@ impl Default for HotspotService {
 impl HotspotService {
     pub fn new() -> Self {
         Self {
-            remote: Mutex::new(remote_state::HotspotRemoteBook::default()),
-            devices: RwLock::new(HashMap::new()),
-            peer_services: RwLock::new(HashMap::new()),
+            remote: CriticalMutex::new(remote_state::HotspotRemoteBook::default(), "热点远端操作账本"),
+            devices: CriticalRwLock::new(HashMap::new(), "热点设备状态表"),
+            peer_services: CacheMutex::new_default("热点对端服务名缓存"),
             observer: Default::default(),
-            outbound: Mutex::new(VecDeque::new()),
-            outbound_by_peer: Mutex::new(HashMap::new()),
+            outbound: LatchMutex::new(VecDeque::new()),
+            outbound_by_peer: LatchMutex::new(HashMap::new()),
         }
     }
 
@@ -457,15 +457,12 @@ impl HotspotService {
         if key.is_empty() || trimmed.is_empty() {
             return;
         }
-        self.peer_services
-            .write()
-            .unwrap()
-            .insert(key, trimmed.to_owned());
+        self.peer_services.lock().insert(key, trimmed.to_owned());
     }
 
     /// 解析发送给对端时使用的热点服务全名；若对端未宣告则回退至默认规范名。
     pub(crate) fn resolve_peer_service(&self, peer_id: &str, fallback_device_id: &str) -> String {
-        let services = self.peer_services.read().unwrap();
+        let services = self.peer_services.lock();
         let peer_key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
         if let Some(found) = services.get(&peer_key) {
             return found.clone();
@@ -478,17 +475,17 @@ impl HotspotService {
     }
 
     pub fn device_state(&self, device_id: &str) -> Option<HotspotDeviceState> {
-        let target = self.remote.lock().unwrap().resolve_target_key(device_id);
-        self.devices.read().unwrap().get(&target).cloned()
+        let target = self.remote.lock().ok()?.resolve_target_key(device_id);
+        self.devices.read().ok()?.get(&target).cloned()
     }
 
     /// 仅返回用户已发起关联的这轮操作和本机连接状态，不向互传暴露热点凭据。
     /// 关闭、重新开启或关联失败后，旧任务不能继续等待这台手机。
     pub(crate) fn wifi_session(&self, device_id: &str) -> Option<(u64, HotspotWifiState)> {
-        let remote = self.remote.lock().unwrap();
+        let remote = self.remote.lock().ok()?;
         let target = remote.resolve_target_key(device_id);
         let token = remote.current_token_id(&target)?;
-        let devices = self.devices.read().unwrap();
+        let devices = self.devices.read().ok()?;
         let device = devices.get(&target)?;
         (device.phase == HotspotPhase::Active
             && matches!(device.wifi_state, HotspotWifiState::Connecting | HotspotWifiState::Connected))
@@ -496,7 +493,10 @@ impl HotspotService {
     }
 
     pub fn all_device_states(&self) -> Vec<HotspotDeviceState> {
-        let mut states: Vec<_> = self.devices.read().unwrap().values().cloned().collect();
+        let Ok(devices) = self.devices.read() else {
+            return Vec::new();
+        };
+        let mut states: Vec<_> = devices.values().cloned().collect();
         states.sort_by(|a, b| a.device_id.cmp(&b.device_id));
         states
     }
@@ -516,22 +516,37 @@ impl HotspotService {
         })
         .encode();
         let token = {
-            let mut remote = self.remote.lock().unwrap();
+            let Ok(mut remote) = self.remote.lock() else {
+                return (
+                    HotspotToken {
+                        trace: crate::host::logging::Trace::background(
+                            crate::host::logging::Operation::Hotspot,
+                        ),
+                        peer: crate::continuity::netbus::peer::canonical_peer_key(canonical_peer),
+                        target: crate::continuity::netbus::peer::canonical_peer_key(
+                            target_device_id,
+                        ),
+                        id: 0,
+                    },
+                    frame,
+                );
+            };
             let token = remote.begin_open(
                 target_device_id,
                 canonical_peer,
                 frame.clone(),
                 Instant::now(),
             );
-            let mut devs = self.devices.write().unwrap();
-            let entry = devs
-                .entry(token.target.clone())
-                .or_insert_with(|| HotspotDeviceState {
-                    device_id: token.target.clone(),
-                    ..Default::default()
-                });
-            remote_state::reset_device_to_idle(entry);
-            entry.phase = HotspotPhase::Opening;
+            if let Ok(mut devs) = self.devices.write() {
+                let entry = devs
+                    .entry(token.target.clone())
+                    .or_insert_with(|| HotspotDeviceState {
+                        device_id: token.target.clone(),
+                        ..Default::default()
+                    });
+                remote_state::reset_device_to_idle(entry);
+                entry.phase = HotspotPhase::Opening;
+            }
             token
         };
         self.changed();
@@ -546,9 +561,33 @@ impl HotspotService {
     ) -> (HotspotToken, Vec<u8>, bool) {
         let frame = HotspotMessage::RequestCloseHotspot.encode();
         let (token, need_remote_close) = {
-            let mut remote = self.remote.lock().unwrap();
+            let Ok(mut remote) = self.remote.lock() else {
+                return (
+                    HotspotToken {
+                        trace: crate::host::logging::Trace::background(
+                            crate::host::logging::Operation::Hotspot,
+                        ),
+                        peer: crate::continuity::netbus::peer::canonical_peer_key(canonical_peer),
+                        target: crate::continuity::netbus::peer::canonical_peer_key(
+                            target_device_id,
+                        ),
+                        id: 0,
+                    },
+                    frame,
+                    false,
+                );
+            };
             let target_key = remote.resolve_target_key(target_device_id);
-            let mut devs = self.devices.write().unwrap();
+            let Ok(mut devs) = self.devices.write() else {
+                let (token, need_remote) = remote.begin_close(
+                    &target_key,
+                    canonical_peer,
+                    frame.clone(),
+                    false,
+                    Instant::now(),
+                );
+                return (token, frame, need_remote);
+            };
             let was_active = devs
                 .get(&target_key)
                 .is_some_and(|d| d.phase == HotspotPhase::Active);
@@ -572,7 +611,10 @@ impl HotspotService {
     }
 
     pub(crate) fn is_operation_current(&self, token: &HotspotToken) -> bool {
-        self.remote.lock().unwrap().is_current(token)
+        self.remote
+            .lock()
+            .map(|remote| remote.is_current(token))
+            .unwrap_or(false)
     }
 
     pub(crate) fn bind_wlan_delivery(
@@ -583,11 +625,15 @@ impl HotspotService {
         trust: u32,
     ) -> bool {
         let bound = {
-            let mut remote = self.remote.lock().unwrap();
+            let Ok(mut remote) = self.remote.lock() else {
+                return false;
+            };
             let bound = remote.bind_wlan_delivery(token, lease, receipt, trust);
             if bound {
-                if let Some(entry) = self.devices.write().unwrap().get_mut(&token.target) {
-                    entry.transport = Some("wlan".to_owned());
+                if let Ok(mut devs) = self.devices.write() {
+                    if let Some(entry) = devs.get_mut(&token.target) {
+                        entry.transport = Some("wlan".to_owned());
+                    }
                 }
             }
             bound
@@ -600,11 +646,15 @@ impl HotspotService {
 
     pub(crate) fn mark_ble_attempt(&self, token: &HotspotToken) {
         let marked = {
-            let mut remote = self.remote.lock().unwrap();
+            let Ok(mut remote) = self.remote.lock() else {
+                return;
+            };
             let marked = remote.mark_ble_attempt(token);
             if marked {
-                if let Some(entry) = self.devices.write().unwrap().get_mut(&token.target) {
-                    entry.transport = Some("ble".to_owned());
+                if let Ok(mut devs) = self.devices.write() {
+                    if let Some(entry) = devs.get_mut(&token.target) {
+                        entry.transport = Some("ble".to_owned());
+                    }
                 }
             }
             marked
@@ -622,17 +672,22 @@ impl HotspotService {
         status: Option<u32>,
         detail: String,
     ) {
-        let _ = self.remote.lock().unwrap().record_logical_channel_failure(
-            peer_id,
-            lease,
-            trust_level,
-            status,
-            detail,
-        );
+        if let Ok(mut remote) = self.remote.lock() {
+            let _ = remote.record_logical_channel_failure(
+                peer_id,
+                lease,
+                trust_level,
+                status,
+                detail,
+            );
+        }
     }
 
     pub(crate) fn last_route_failure(&self, token: &HotspotToken) -> (Option<u32>, Option<String>) {
-        self.remote.lock().unwrap().last_route_failure(token)
+        self.remote
+            .lock()
+            .map(|remote| remote.last_route_failure(token))
+            .unwrap_or((None, None))
     }
 
     pub(crate) fn mark_open_failed(
@@ -643,12 +698,16 @@ impl HotspotService {
     ) {
         let message = message.into();
         let updated = {
-            let mut remote = self.remote.lock().unwrap();
+            let Ok(mut remote) = self.remote.lock() else {
+                return;
+            };
             if !remote.mark_terminal(token) {
                 false
             } else {
                 let event_id = remote.next_status_event_id();
-                let mut devs = self.devices.write().unwrap();
+                let Ok(mut devs) = self.devices.write() else {
+                    return;
+                };
                 let entry = devs
                     .entry(token.target.clone())
                     .or_insert_with(|| HotspotDeviceState {
@@ -670,12 +729,17 @@ impl HotspotService {
 
     pub(crate) fn mark_close_finished(&self, token: &HotspotToken) {
         let updated = {
-            let mut remote = self.remote.lock().unwrap();
+            let Ok(mut remote) = self.remote.lock() else {
+                return;
+            };
             if remote.current_token_id(&token.target) != Some(token.id) {
                 return;
             }
             let _ = remote.mark_terminal(token);
-            if let Some(entry) = self.devices.write().unwrap().get_mut(&token.target) {
+            let Ok(mut devs) = self.devices.write() else {
+                return;
+            };
+            if let Some(entry) = devs.get_mut(&token.target) {
                 if matches!(entry.phase, HotspotPhase::Closing | HotspotPhase::Opening) {
                     remote_state::reset_device_to_idle(entry);
                     true
@@ -694,10 +758,16 @@ impl HotspotService {
     /// 旧关闭操作迟到或用户已重新请求开启时，不能再用旧的网络信息回连。
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn closed_for_return(&self, token: &HotspotToken) -> bool {
-        let remote = self.remote.lock().unwrap();
+        let Ok(remote) = self.remote.lock() else {
+            return false;
+        };
+        let Ok(devs) = self.devices.read() else {
+            return false;
+        };
         remote.current_token_id(&token.target) == Some(token.id)
             && !remote.is_current(token)
-            && self.devices.read().unwrap().get(&token.target)
+            && devs
+                .get(&token.target)
                 .is_some_and(|device| device.phase == HotspotPhase::Idle)
     }
 
@@ -705,10 +775,10 @@ impl HotspotService {
         &self,
         device_id: &str,
     ) -> Option<(String, u64, String, String, Option<u8>)> {
-        let remote = self.remote.lock().unwrap();
+        let remote = self.remote.lock().ok()?;
         let target = remote.resolve_target_key(device_id);
         let token_id = remote.current_token_id(&target).unwrap_or(0);
-        let devs = self.devices.read().unwrap();
+        let devs = self.devices.read().ok()?;
         let dev = devs.get(&target)?;
         if dev.phase != HotspotPhase::Active || dev.ssid.trim().is_empty() {
             return None;
@@ -723,29 +793,40 @@ impl HotspotService {
     }
 
     pub(crate) fn is_wifi_connect_still_valid(&self, device_id: &str, token_id: u64) -> bool {
-        let remote = self.remote.lock().unwrap();
+        let Ok(remote) = self.remote.lock() else {
+            return false;
+        };
         let target = remote.resolve_target_key(device_id);
         if token_id != 0 && remote.current_token_id(&target) != Some(token_id) {
             return false;
         }
         self.devices
             .read()
-            .unwrap()
-            .get(&target)
-            .is_some_and(|d| d.phase == HotspotPhase::Active && !d.ssid.trim().is_empty())
+            .ok()
+            .and_then(|devs| {
+                devs.get(&target)
+                    .map(|d| d.phase == HotspotPhase::Active && !d.ssid.trim().is_empty())
+            })
+            .unwrap_or(false)
     }
 
     pub(crate) fn mark_wifi_connecting(&self, device_id: &str, token_id: u64) -> bool {
         let updated = {
-            let remote = self.remote.lock().unwrap();
+            let Ok(remote) = self.remote.lock() else {
+                return false;
+            };
             let target = remote.resolve_target_key(device_id);
             if token_id != 0 && remote.current_token_id(&target) != Some(token_id) {
                 false
-            } else if let Some(entry) = self.devices.write().unwrap().get_mut(&target) {
-                if entry.phase == HotspotPhase::Active && !entry.ssid.trim().is_empty() {
-                    entry.wifi_state = HotspotWifiState::Connecting;
-                    entry.wifi_error = None;
-                    true
+            } else if let Ok(mut devs) = self.devices.write() {
+                if let Some(entry) = devs.get_mut(&target) {
+                    if entry.phase == HotspotPhase::Active && !entry.ssid.trim().is_empty() {
+                        entry.wifi_state = HotspotWifiState::Connecting;
+                        entry.wifi_error = None;
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 }
@@ -761,19 +842,25 @@ impl HotspotService {
 
     pub(crate) fn mark_wifi_connected(&self, device_id: &str, token_id: u64, ssid: &str) {
         let updated = {
-            let mut remote = self.remote.lock().unwrap();
+            let Ok(mut remote) = self.remote.lock() else {
+                return;
+            };
             let target = remote.resolve_target_key(device_id);
             if token_id != 0 && remote.current_token_id(&target) != Some(token_id) {
                 false
             } else {
                 let event_id = remote.next_status_event_id();
-                if let Some(entry) = self.devices.write().unwrap().get_mut(&target) {
-                    if entry.phase == HotspotPhase::Active {
-                        entry.wifi_state = HotspotWifiState::Connected;
-                        entry.wifi_error = None;
-                        entry.status_event_id = event_id;
-                        entry.status_message = Some(format!("已自动连接手机热点「{ssid}」"));
-                        true
+                if let Ok(mut devs) = self.devices.write() {
+                    if let Some(entry) = devs.get_mut(&target) {
+                        if entry.phase == HotspotPhase::Active {
+                            entry.wifi_state = HotspotWifiState::Connected;
+                            entry.wifi_error = None;
+                            entry.status_event_id = event_id;
+                            entry.status_message = Some(format!("已自动连接手机热点「{ssid}」"));
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     }
@@ -789,19 +876,25 @@ impl HotspotService {
 
     pub(crate) fn mark_wifi_failed(&self, device_id: &str, token_id: u64, error: String) {
         let updated = {
-            let mut remote = self.remote.lock().unwrap();
+            let Ok(mut remote) = self.remote.lock() else {
+                return;
+            };
             let target = remote.resolve_target_key(device_id);
             if token_id != 0 && remote.current_token_id(&target) != Some(token_id) {
                 false
             } else {
                 let event_id = remote.next_status_event_id();
-                if let Some(entry) = self.devices.write().unwrap().get_mut(&target) {
-                    if entry.phase == HotspotPhase::Active {
-                        entry.wifi_state = HotspotWifiState::Failed;
-                        entry.wifi_error = Some(error.clone());
-                        entry.status_event_id = event_id;
-                        entry.status_message = Some(error);
-                        true
+                if let Ok(mut devs) = self.devices.write() {
+                    if let Some(entry) = devs.get_mut(&target) {
+                        if entry.phase == HotspotPhase::Active {
+                            entry.wifi_state = HotspotWifiState::Failed;
+                            entry.wifi_error = Some(error.clone());
+                            entry.status_event_id = event_id;
+                            entry.status_message = Some(error);
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     }
@@ -817,8 +910,12 @@ impl HotspotService {
 
     pub(crate) fn reconcile(&self) -> (Vec<HotspotAction>, bool) {
         let (actions, changed) = {
-            let mut remote = self.remote.lock().unwrap();
-            let mut devs = self.devices.write().unwrap();
+            let Ok(mut remote) = self.remote.lock() else {
+                return (Vec::new(), false);
+            };
+            let Ok(mut devs) = self.devices.write() else {
+                return (Vec::new(), false);
+            };
             remote.reconcile(&mut devs, Instant::now())
         };
         if changed {
@@ -828,15 +925,15 @@ impl HotspotService {
     }
 
     pub(crate) fn clear_runtime_state(&self) {
-        let had_any = {
-            let mut remote = self.remote.lock().unwrap();
+        let mut had_any = false;
+        self.remote.teardown(|remote| {
             remote.clear();
-            let mut devs = self.devices.write().unwrap();
-            let non_empty = !devs.is_empty();
-            devs.clear();
-            self.peer_services.write().unwrap().clear();
-            non_empty
-        };
+            self.devices.teardown(|devs| {
+                had_any = !devs.is_empty();
+                devs.clear();
+            });
+            self.peer_services.lock().clear();
+        });
         if had_any {
             self.changed();
         }
@@ -845,8 +942,7 @@ impl HotspotService {
     /// 入队开启手机个人热点请求（`messageType = 1`）。
     pub fn queue_start_hotspot(&self, device_id: &str, auto_type: u8, frequency_band: u8) -> Vec<u8> {
         let device_id = crate::continuity::netbus::peer::canonical_peer_key(device_id);
-        {
-            let mut devs = self.devices.write().unwrap();
+        if let Ok(mut devs) = self.devices.write() {
             let entry = devs
                 .entry(device_id.clone())
                 .or_insert_with(|| HotspotDeviceState {
@@ -870,17 +966,17 @@ impl HotspotService {
     /// 入队关闭手机个人热点请求（`messageType = 20`），并将本地状态复位为 `Idle`。
     pub fn queue_close_hotspot(&self, device_id: &str) -> Vec<u8> {
         let device_id = crate::continuity::netbus::peer::canonical_peer_key(device_id);
-        let mut devs = self.devices.write().unwrap();
-        if let Some(entry) = devs.get_mut(&device_id) {
-            entry.phase = HotspotPhase::Idle;
-        } else {
-            for entry in devs.values_mut() {
-                if entry.device_id.eq_ignore_ascii_case(&device_id) {
-                    entry.phase = HotspotPhase::Idle;
+        if let Ok(mut devs) = self.devices.write() {
+            if let Some(entry) = devs.get_mut(&device_id) {
+                entry.phase = HotspotPhase::Idle;
+            } else {
+                for entry in devs.values_mut() {
+                    if entry.device_id.eq_ignore_ascii_case(&device_id) {
+                        entry.phase = HotspotPhase::Idle;
+                    }
                 }
             }
         }
-        drop(devs);
         let frame = HotspotMessage::RequestCloseHotspot.encode();
         self.queue_for_peer(&device_id, frame.clone());
         self.changed();
@@ -890,7 +986,7 @@ impl HotspotService {
     /// 入队查询手机网络状态请求（`messageType = 6`）。
     pub fn queue_query_networking_status(&self) -> Vec<u8> {
         let frame = HotspotMessage::RequestNetworkingStatus.encode();
-        self.outbound.lock().unwrap().push_back(frame.clone());
+        self.outbound.with(|q| q.push_back(frame.clone()));
         frame
     }
 
@@ -904,7 +1000,7 @@ impl HotspotService {
     /// 入队开启手机自动热点开关请求（`messageType = 8`）。
     pub fn queue_enable_auto_hotspot_switch(&self) -> Vec<u8> {
         let frame = HotspotMessage::RequestOpenAutoHotspotSwitch.encode();
-        self.outbound.lock().unwrap().push_back(frame.clone());
+        self.outbound.with(|q| q.push_back(frame.clone()));
         frame
     }
 
@@ -918,7 +1014,7 @@ impl HotspotService {
     /// 入队查询手机热点已连接设备数请求（`messageType = 23`）。
     pub fn queue_query_linked_devices(&self) -> Vec<u8> {
         let frame = HotspotMessage::RequestLinkedDeviceNumbers.encode();
-        self.outbound.lock().unwrap().push_back(frame.clone());
+        self.outbound.with(|q| q.push_back(frame.clone()));
         frame
     }
 
@@ -930,32 +1026,42 @@ impl HotspotService {
     }
 
     pub fn drain_outbound(&self) -> Vec<Vec<u8>> {
-        self.outbound.lock().unwrap().drain(..).collect()
+        self.outbound.with(|q| q.drain(..).collect())
     }
 
     pub(crate) fn requeue_outbound(&self, packets: Vec<Vec<u8>>) {
-        let mut queue = self.outbound.lock().unwrap();
-        for packet in packets.into_iter().rev() {
-            queue.push_front(packet);
-        }
+        self.outbound.with(|queue| {
+            for packet in packets.into_iter().rev() {
+                queue.push_front(packet);
+            }
+        });
     }
 
     fn queue_for_peer(&self, peer: &str, bytes: Vec<u8>) {
         let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
-        self.outbound_by_peer.lock().unwrap().entry(peer).or_default().push_back(bytes);
+        self.outbound_by_peer.with(|queues| {
+            queues.entry(peer).or_default().push_back(bytes);
+        });
     }
 
     /// 定向热点控制不得被其他设备上的通道消费。
     pub(crate) fn drain_outbound_for(&self, peer: &str) -> Vec<Vec<u8>> {
         let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
-        self.outbound_by_peer.lock().unwrap().remove(&peer).map_or_else(Vec::new, |queue| queue.into_iter().collect())
+        self.outbound_by_peer.with(|queues| {
+            queues
+                .remove(&peer)
+                .map_or_else(Vec::new, |queue| queue.into_iter().collect())
+        })
     }
 
     pub(crate) fn requeue_outbound_for(&self, peer: &str, packets: Vec<Vec<u8>>) {
         let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
-        let mut queues = self.outbound_by_peer.lock().unwrap();
-        let queue = queues.entry(peer).or_default();
-        for packet in packets.into_iter().rev() { queue.push_front(packet); }
+        self.outbound_by_peer.with(|queues| {
+            let queue = queues.entry(peer).or_default();
+            for packet in packets.into_iter().rev() {
+                queue.push_front(packet);
+            }
+        });
     }
 
     /// 处理来自对端 `peer_id` 的 `LyraAccountApService` 入站载荷。
@@ -974,9 +1080,9 @@ impl HotspotService {
         let body = &payload[HOTSPOT_HEADER_LEN..];
         let msg = HotspotMessage::decode(payload)?;
         {
-            let mut remote = self.remote.lock().unwrap();
+            let mut remote = self.remote.lock()?;
             let target_key = remote.resolve_target_key(peer_id);
-            let mut devs = self.devices.write().unwrap();
+            let mut devs = self.devices.write()?;
             let entry = devs
                 .entry(target_key.clone())
                 .or_insert_with(|| HotspotDeviceState {

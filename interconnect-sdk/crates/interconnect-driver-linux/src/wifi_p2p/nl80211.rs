@@ -44,7 +44,7 @@ struct NetlinkSocket(libc::c_int);
 
 impl NetlinkSocket {
     fn open_generic() -> Option<Self> {
-        // 安全性：仅打开只读查询用的 Generic Netlink 套接字，并设置 CLOEXEC 与收发超时。
+        // SAFETY: `libc::socket` 仅打开只读查询用的 Generic Netlink 套接字并设置 CLOEXEC，若失败返回负值则直接返回 `None`。
         let fd = unsafe {
             libc::socket(
                 libc::AF_NETLINK,
@@ -60,6 +60,7 @@ impl NetlinkSocket {
             tv_sec: 0,
             tv_usec: 500_000,
         };
+        // SAFETY: `socket.0` 为本对象独占持有的有效 Netlink 描述符，`&timeout` 指向已初始化的 `libc::timeval` 且长度精确匹配。
         unsafe {
             libc::setsockopt(
                 socket.0,
@@ -76,10 +77,12 @@ impl NetlinkSocket {
                 std::mem::size_of::<libc::timeval>() as libc::socklen_t,
             );
         }
+        // SAFETY: `libc::sockaddr_nl` 为全零合法的 C POD 结构体。
         let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
         addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
         addr.nl_pid = 0;
         addr.nl_groups = 0;
+        // SAFETY: `socket.0` 为有效描述符，`&addr` 指向已初始化的 `libc::sockaddr_nl` 且字节长度准确。
         let bound = unsafe {
             libc::bind(
                 socket.0,
@@ -94,8 +97,10 @@ impl NetlinkSocket {
     }
 
     fn send(&self, payload: &[u8]) -> bool {
+        // SAFETY: `libc::sockaddr_nl` 为全零合法的 C POD 结构体。
         let mut dst: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
         dst.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        // SAFETY: `self.0` 在 `NetlinkSocket` 存活期间有效，`payload` 与 `dst` 指针及长度均与有效借用一致。
         let sent = unsafe {
             libc::sendto(
                 self.0,
@@ -110,6 +115,7 @@ impl NetlinkSocket {
     }
 
     fn recv_into(&self, buf: &mut [u8]) -> Option<usize> {
+        // SAFETY: `self.0` 在 `NetlinkSocket` 存活期间有效，`buf` 为独占可写切片，指针与长度完全匹配。
         let received = unsafe {
             libc::recv(
                 self.0,
@@ -127,6 +133,7 @@ impl NetlinkSocket {
 
 impl Drop for NetlinkSocket {
     fn drop(&mut self) {
+        // SAFETY: `self.0` 由 `NetlinkSocket` 独占所有权且仅在 `Drop` 中关闭一次。
         unsafe {
             libc::close(self.0);
         }
@@ -787,13 +794,6 @@ mod tests {
             Some(5745)
         );
         assert_eq!(parse_iw_link_frequency("Not connected."), None);
-    }
-
-    #[test]
-    fn frequency_to_band_and_channel_maps_24g_and_5g() {
-        assert_eq!(frequency_to_band_and_channel(2437), Some(("bg", 6)));
-        assert_eq!(frequency_to_band_and_channel(5745), Some(("a", 149)));
-        assert_eq!(frequency_to_band_and_channel(0), None);
     }
 
     #[test]

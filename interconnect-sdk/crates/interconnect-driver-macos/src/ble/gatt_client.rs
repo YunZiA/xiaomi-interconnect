@@ -2,8 +2,11 @@
 
 use super::objc_util::{
     CB_CHARACTERISTIC_WRITE_WITH_RESPONSE, CB_CHARACTERISTIC_WRITE_WITHOUT_RESPONSE, SendObj,
-    cbuuid_from_uuid, cbuuid_to_uuid, nsarray_from_objects, nsdata_from_bytes, nsdata_to_vec,
-    nserror_description,
+    cb_attribute_uuid, cb_central_cancel_connection, cb_characteristic_value,
+    cb_peripheral_can_send_write_without_response, cb_peripheral_discover_characteristics,
+    cb_peripheral_discover_services, cb_peripheral_max_write_length, cb_peripheral_services,
+    cb_peripheral_set_notify_value, cb_peripheral_write_value, cb_service_characteristics,
+    cb_set_delegate, nserror_description,
 };
 use super::scanner::CentralContext;
 use anyhow::{Context, Result, bail};
@@ -12,10 +15,9 @@ use interconnect_core::driver_api::{
     GattClientProfile, GattConnection, GattLink, GattNotifications,
 };
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyObject, Bool, NSObject};
+use objc2::runtime::{AnyObject, NSObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use std::collections::HashMap;
-use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -95,7 +97,10 @@ define_class!(
             let result = if error.is_null() {
                 Ok(())
             } else {
-                Err(unsafe { nserror_description(error) })
+                autoreleasepool(|_| {
+                    // SAFETY: `error` 非空有效 `NSError`，且位于 `autoreleasepool` 内。
+                    Err(unsafe { nserror_description(error) })
+                })
             };
             let waiter = self
                 .ivars()
@@ -119,25 +124,28 @@ define_class!(
             if service.is_null() {
                 return;
             }
-            let cbuuid: *const AnyObject = unsafe { msg_send![service, UUID] };
-            let Some(service_uuid) = (unsafe { cbuuid_to_uuid(cbuuid) }) else {
-                return;
-            };
-            let result = if error.is_null() {
-                Ok(())
-            } else {
-                Err(unsafe { nserror_description(error) })
-            };
-            let waiter = self
-                .ivars()
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .chars_waiters
-                .remove(&service_uuid);
-            if let Some(tx) = waiter {
-                let _ = tx.send(result);
-            }
+            autoreleasepool(|_| {
+                // SAFETY: `service` 非空有效 `CBService`，且位于 `autoreleasepool` 内。
+                let Some(service_uuid) = (unsafe { cb_attribute_uuid(service) }) else {
+                    return;
+                };
+                let result = if error.is_null() {
+                    Ok(())
+                } else {
+                    // SAFETY: `error` 非空有效 `NSError`，且位于 `autoreleasepool` 内。
+                    Err(unsafe { nserror_description(error) })
+                };
+                let waiter = self
+                    .ivars()
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .chars_waiters
+                    .remove(&service_uuid);
+                if let Some(tx) = waiter {
+                    let _ = tx.send(result);
+                }
+            });
         }
 
         #[unsafe(method(peripheral:didWriteValueForCharacteristic:error:))]
@@ -150,7 +158,10 @@ define_class!(
             let result = if error.is_null() {
                 Ok(())
             } else {
-                Err(unsafe { nserror_description(error) })
+                autoreleasepool(|_| {
+                    // SAFETY: `error` 非空有效 `NSError`，且位于 `autoreleasepool` 内。
+                    Err(unsafe { nserror_description(error) })
+                })
             };
             let waiter = self
                 .ivars()
@@ -188,7 +199,10 @@ define_class!(
             let result = if error.is_null() {
                 Ok(())
             } else {
-                Err(unsafe { nserror_description(error) })
+                autoreleasepool(|_| {
+                    // SAFETY: `error` 非空有效 `NSError`，且位于 `autoreleasepool` 内。
+                    Err(unsafe { nserror_description(error) })
+                })
             };
             let waiter = self
                 .ivars()
@@ -213,11 +227,10 @@ define_class!(
                 return;
             }
             autoreleasepool(|_| {
-                let value: *const AnyObject = unsafe { msg_send![characteristic, value] };
-                if value.is_null() {
+                // SAFETY: `characteristic` 非空有效，且当前位于中心角色串行队列回调内。
+                let Some(bytes) = (unsafe { cb_characteristic_value(characteristic) }) else {
                     return;
-                }
-                let bytes = unsafe { nsdata_to_vec(value) };
+                };
                 let tx = self
                     .ivars()
                     .inner
@@ -247,17 +260,13 @@ fn compute_fragment_capacity(max_with: usize, max_without: usize, requested: usi
 fn query_write_limits(central: &Arc<CentralContext>, peripheral: &SendObj) -> (usize, usize) {
     let p = peripheral.clone();
     central.exec_on_queue(move |_| {
-        let with_resp: usize = unsafe {
-            msg_send![
-                p.as_ref(),
-                maximumWriteValueLengthForType: CB_CHARACTERISTIC_WRITE_WITH_RESPONSE
-            ]
+        // SAFETY: 当前闭包在中心角色专属 GCD 串行队列内执行，`p` 为已 retain 的有效 `CBPeripheral`。
+        let with_resp = unsafe {
+            cb_peripheral_max_write_length(p.as_ref(), CB_CHARACTERISTIC_WRITE_WITH_RESPONSE)
         };
-        let without_resp: usize = unsafe {
-            msg_send![
-                p.as_ref(),
-                maximumWriteValueLengthForType: CB_CHARACTERISTIC_WRITE_WITHOUT_RESPONSE
-            ]
+        // SAFETY: 当前闭包在中心角色专属 GCD 串行队列内执行，`p` 为已 retain 的有效 `CBPeripheral`。
+        let without_resp = unsafe {
+            cb_peripheral_max_write_length(p.as_ref(), CB_CHARACTERISTIC_WRITE_WITHOUT_RESPONSE)
         };
         (
             with_resp.max(MIN_ATT_PAYLOAD),
@@ -290,8 +299,8 @@ impl MacosGattLink {
         self.central.unregister_link(self.uuid_bytes, &self.state);
         let peripheral = self.peripheral.clone();
         self.central.exec_on_queue(move |_| {
-            let nil: *const AnyObject = ptr::null();
-            let _: () = unsafe { msg_send![peripheral.as_ref(), setDelegate: nil] };
+            // SAFETY: 当前闭包在中心角色专属 GCD 串行队列内执行，`peripheral` 有效。
+            unsafe { cb_set_delegate(peripheral.as_ref(), None) };
         });
         self.central
             .cancel_peripheral_connection(self.uuid_bytes, &self.peripheral);
@@ -337,15 +346,15 @@ impl GattLink for MacosGattLink {
                     guard.write_waiter = Some(tx);
                 }
                 self.central.exec_on_queue(move |_| {
-                    let data = nsdata_from_bytes(&payload);
-                    let _: () = unsafe {
-                        msg_send![
+                    // SAFETY: 当前闭包在中心角色专属 GCD 串行队列的 `autoreleasepool` 内执行，`peripheral` 与 `write_char` 均有效。
+                    unsafe {
+                        cb_peripheral_write_value(
                             peripheral.as_ref(),
-                            writeValue: &*data,
-                            forCharacteristic: write_char.as_ref(),
-                            type: CB_CHARACTERISTIC_WRITE_WITH_RESPONSE
-                        ]
-                    };
+                            &payload,
+                            write_char.as_ref(),
+                            CB_CHARACTERISTIC_WRITE_WITH_RESPONSE,
+                        );
+                    }
                 });
                 match tokio::time::timeout(GATT_OP_TIMEOUT, rx).await {
                     Ok(Ok(Ok(()))) => Ok(()),
@@ -383,18 +392,19 @@ impl GattLink for MacosGattLink {
                         if st.is_invalidated() {
                             return WithoutResponseStep::Invalidated;
                         }
-                        let can_send: Bool =
-                            unsafe { msg_send![p.as_ref(), canSendWriteWithoutResponse] };
-                        if can_send.as_bool() {
-                            let data = nsdata_from_bytes(&data_bytes);
-                            let _: () = unsafe {
-                                msg_send![
+                        // SAFETY: 当前闭包在中心角色专属 GCD 串行队列内执行，`p` 有效。
+                        let can_send =
+                            unsafe { cb_peripheral_can_send_write_without_response(p.as_ref()) };
+                        if can_send {
+                            // SAFETY: 当前闭包在中心角色专属 GCD 串行队列的 `autoreleasepool` 内执行，`p` 与 `ch` 均有效。
+                            unsafe {
+                                cb_peripheral_write_value(
                                     p.as_ref(),
-                                    writeValue: &*data,
-                                    forCharacteristic: ch.as_ref(),
-                                    type: CB_CHARACTERISTIC_WRITE_WITHOUT_RESPONSE
-                                ]
-                            };
+                                    &data_bytes,
+                                    ch.as_ref(),
+                                    CB_CHARACTERISTIC_WRITE_WITHOUT_RESPONSE,
+                                );
+                            }
                             WithoutResponseStep::Sent
                         } else {
                             WithoutResponseStep::WaitReady
@@ -457,13 +467,14 @@ impl GattLink for MacosGattLink {
             let peripheral = self.peripheral.clone();
             let notify_char = self.notify_char.clone();
             self.central.exec_on_queue(move |_| {
-                let _: () = unsafe {
-                    msg_send![
+                // SAFETY: 当前闭包在中心角色专属 GCD 串行队列内执行，`peripheral` 与 `notify_char` 均有效。
+                unsafe {
+                    cb_peripheral_set_notify_value(
                         peripheral.as_ref(),
-                        setNotifyValue: Bool::YES,
-                        forCharacteristic: notify_char.as_ref()
-                    ]
-                };
+                        true,
+                        notify_char.as_ref(),
+                    );
+                }
             });
             match tokio::time::timeout(GATT_OP_TIMEOUT, state_rx).await {
                 Ok(Ok(Ok(()))) => {
@@ -548,10 +559,11 @@ impl ConnectCleanupOps for Arc<CentralContext> {
 
     fn cancel_pending_async(&self, peripheral: SendObj) {
         self.exec_async_on_queue(move |manager| {
-            let nil: *const AnyObject = ptr::null();
-            let _: () = unsafe { msg_send![peripheral.as_ref(), setDelegate: nil] };
-            let _: () =
-                unsafe { msg_send![manager, cancelPeripheralConnection: peripheral.as_ref()] };
+            // SAFETY: 当前闭包在中心角色专属 GCD 串行队列内执行，`manager` 与 `peripheral` 均有效。
+            unsafe {
+                cb_set_delegate(peripheral.as_ref(), None);
+                cb_central_cancel_connection(manager, peripheral.as_ref());
+            }
         });
     }
 }
@@ -623,15 +635,19 @@ pub(crate) async fn open_gatt_link(
     let state = PeripheralLinkState::new();
     let delegate_obj = autoreleasepool(|_| {
         let this = PeripheralDelegate::alloc().set_ivars(state.clone());
+        // SAFETY: `this` 为已设置 ivars 的有效 `Allocated<PeripheralDelegate>`，调用父类 `init` 遵循 Create Rule。
         let delegate: Retained<PeripheralDelegate> = unsafe { msg_send![super(this), init] };
-        SendObj::new(unsafe { Retained::cast_unchecked(delegate) })
+        // SAFETY: `PeripheralDelegate` 继承自 `NSObject`，可安全向上转型为 `AnyObject`。
+        let erased = unsafe { Retained::cast_unchecked(delegate) };
+        SendObj::new(erased)
     });
 
     {
         let p = peripheral.clone();
         let d = delegate_obj.clone();
         central.exec_on_queue(move |_| {
-            let _: () = unsafe { msg_send![p.as_ref(), setDelegate: d.as_ref()] };
+            // SAFETY: 当前闭包在中心角色专属 GCD 串行队列内执行，`p` 与 `d` 均有效。
+            unsafe { cb_set_delegate(p.as_ref(), Some(d.as_ref())) };
         });
     }
 
@@ -663,11 +679,8 @@ pub(crate) async fn open_gatt_link(
         let p = peripheral.clone();
         let uuids = service_uuids.clone();
         central.exec_on_queue(move |_| {
-            let cbuuids: Vec<Retained<AnyObject>> =
-                uuids.iter().map(|u| cbuuid_from_uuid(*u)).collect();
-            let refs: Vec<&AnyObject> = cbuuids.iter().map(|u| &**u).collect();
-            let array = nsarray_from_objects(&refs);
-            let _: () = unsafe { msg_send![p.as_ref(), discoverServices: &*array] };
+            // SAFETY: 当前闭包在中心角色专属 GCD 串行队列的 `autoreleasepool` 内执行，`p` 有效。
+            unsafe { cb_peripheral_discover_services(p.as_ref(), &uuids) };
         });
     }
     match wait_with_admission(svc_rx, GATT_OP_TIMEOUT, admission).await {
@@ -740,25 +753,10 @@ async fn discover_matching_profile(
     let discovered_services: HashMap<Uuid, SendObj> = {
         let p = peripheral.clone();
         central.exec_on_queue(move |_| {
-            let mut map = HashMap::new();
-            let services: *const AnyObject = unsafe { msg_send![p.as_ref(), services] };
-            if services.is_null() {
-                return map;
-            }
-            let count: usize = unsafe { msg_send![services, count] };
-            for idx in 0..count {
-                let svc: *mut AnyObject = unsafe { msg_send![services, objectAtIndex: idx] };
-                if svc.is_null() {
-                    continue;
-                }
-                let cbuuid: *const AnyObject = unsafe { msg_send![svc, UUID] };
-                if let (Some(uuid), Some(obj)) =
-                    (unsafe { cbuuid_to_uuid(cbuuid) }, unsafe { SendObj::retain_ptr(svc) })
-                {
-                    map.insert(uuid, obj);
-                }
-            }
-            map
+            // SAFETY: 当前闭包在中心角色专属 GCD 串行队列的 `autoreleasepool` 内执行，`p` 有效。
+            unsafe { cb_peripheral_services(p.as_ref()) }
+                .into_iter()
+                .collect()
         })
     };
 
@@ -781,12 +779,14 @@ async fn discover_matching_profile(
             let write_uuid = profile.write_uuid;
             let notify_uuid = profile.notify_uuid;
             central.exec_on_queue(move |_| {
-                let w = cbuuid_from_uuid(write_uuid);
-                let n = cbuuid_from_uuid(notify_uuid);
-                let arr = nsarray_from_objects(&[&*w, &*n]);
-                let _: () = unsafe {
-                    msg_send![p.as_ref(), discoverCharacteristics: &*arr, forService: svc.as_ref()]
-                };
+                // SAFETY: 当前闭包在中心角色专属 GCD 串行队列的 `autoreleasepool` 内执行，`p` 与 `svc` 均有效。
+                unsafe {
+                    cb_peripheral_discover_characteristics(
+                        p.as_ref(),
+                        svc.as_ref(),
+                        &[write_uuid, notify_uuid],
+                    );
+                }
             });
         }
         match wait_with_admission(rx, GATT_OP_TIMEOUT, admission).await? {
@@ -799,27 +799,16 @@ async fn discover_matching_profile(
             let write_uuid = profile.write_uuid;
             let notify_uuid = profile.notify_uuid;
             central.exec_on_queue(move |_| {
-                let chars: *const AnyObject = unsafe { msg_send![svc.as_ref(), characteristics] };
-                if chars.is_null() {
-                    return None;
-                }
-                let count: usize = unsafe { msg_send![chars, count] };
+                // SAFETY: 当前闭包在中心角色专属 GCD 串行队列的 `autoreleasepool` 内执行，`svc` 有效。
+                let chars = unsafe { cb_service_characteristics(svc.as_ref()) };
                 let mut write_obj = None;
                 let mut notify_obj = None;
-                for idx in 0..count {
-                    let ch: *mut AnyObject = unsafe { msg_send![chars, objectAtIndex: idx] };
-                    if ch.is_null() {
-                        continue;
-                    }
-                    let cbuuid: *const AnyObject = unsafe { msg_send![ch, UUID] };
-                    let Some(uuid) = (unsafe { cbuuid_to_uuid(cbuuid) }) else {
-                        continue;
-                    };
+                for (uuid, obj) in chars {
                     if uuid == write_uuid {
-                        write_obj = unsafe { SendObj::retain_ptr(ch) };
+                        write_obj = Some(obj.clone());
                     }
                     if uuid == notify_uuid {
-                        notify_obj = unsafe { SendObj::retain_ptr(ch) };
+                        notify_obj = Some(obj);
                     }
                 }
                 match (write_obj, notify_obj) {

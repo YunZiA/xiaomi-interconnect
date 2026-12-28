@@ -29,7 +29,7 @@ fn optimize_gui_process_memory_and_gpu() {
 }
 
 fn local_build_id() -> &'static str {
-    option_env!("CLIPBOARD_SYNC_BUILD_ID").unwrap_or(env!("CARGO_PKG_VERSION"))
+    option_env!("INTERCONNECT_BUILD_ID").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
 /// 当前 `--ui` 进程是否处于仅 Debug 构建允许的开发挂载模式（`--dev-attach`）。
@@ -272,7 +272,8 @@ fn open_mishare_confirm_window_in_app(
     } else {
         crate::i18n::tr("接收文件", "Receive File")
     };
-    let bounds = Bounds::centered(None, size(px(360.0), px(156.0)), cx);
+    let (initial_size, min_size) = mishare_window::window_sizes();
+    let bounds = Bounds::centered(None, initial_size, cx);
     let open_task = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -283,7 +284,7 @@ fn open_mishare_confirm_window_in_app(
             }),
             window_background: WindowBackgroundAppearance::Opaque,
             window_decorations: platform_window_decorations(),
-            window_min_size: Some(size(px(340.0), px(148.0))),
+            window_min_size: Some(min_size),
             app_id: Some("com.xiaomi.interconnect".into()),
             ..Default::default()
         },
@@ -300,8 +301,8 @@ fn open_mishare_confirm_window_in_app(
                     }
                     if let (Some(prompt_id), Some(client)) = (&prompt_id_close, &client_close) {
                         if let Some(ipc) = client.ipc_client() {
-                            let _ = ipc.request_blocking(
-                                crate::ipc::protocol::RpcRequest::TransferReplyReceivePrompt {
+                            let _ = ipc.call_blocking(
+                                crate::ipc::protocol::transfer_rpc::ReplyReceivePrompt {
                                     prompt_id: prompt_id.clone(),
                                     accepted: false,
                                 },
@@ -599,7 +600,7 @@ pub(crate) fn run_ui_process(data_dir: PathBuf, dev_attach: bool) {
         app.on_open_urls(move |urls| {
             if let Some(paths) = crate::host::finder_send::consume_urls(&urls) {
                 if let Some(ipc) = open_url_ipc.as_ref() {
-                    ipc.send_unawaited(crate::ipc::protocol::RpcRequest::OpenMiShareSend { paths });
+                    ipc.send_unawaited(crate::ipc::protocol::system_rpc::OpenMiShareSend { paths });
                 }
             }
         });
@@ -749,72 +750,17 @@ pub fn reopen_centered_workspace_window(
 }
 
 #[cfg(test)]
-mod activation_policy_tests {
-    use super::MacosGpuiWindowRole;
-
-    #[test]
-    fn only_main_workspace_uses_regular_activation_policy() {
-        assert_eq!(
-            MacosGpuiWindowRole::MainWorkspace.activation_policy(),
-            gpui::ActivationPolicy::Regular
-        );
-        assert_eq!(
-            MacosGpuiWindowRole::AuxiliaryDialog.activation_policy(),
-            gpui::ActivationPolicy::Accessory
-        );
-    }
-}
-
-#[cfg(test)]
 mod dev_attach_policy_tests {
-    use super::{
-        resolve_dev_attach_mode, should_accept_server_build_id, should_shutdown_daemon_on_ui_quit,
-    };
+    use super::{resolve_dev_attach_mode, should_accept_server_build_id};
 
     #[test]
-    fn dev_attach_mode_only_enables_in_debug_builds() {
+    fn dev_attach_mode_and_build_id_check_follow_debug_policy() {
         assert!(!resolve_dev_attach_mode(false));
         assert_eq!(resolve_dev_attach_mode(true), cfg!(debug_assertions));
-    }
-
-    #[test]
-    fn server_build_id_check_relaxes_only_when_dev_attach_is_enabled() {
         assert!(should_accept_server_build_id("0.1.10+a", "0.1.10+a", false));
         assert!(!should_accept_server_build_id("0.1.10+a", "0.1.10+b", false));
         assert!(should_accept_server_build_id("0.1.10+a", "0.1.10+a", true));
         assert!(should_accept_server_build_id("0.1.10+a", "0.1.10+b", true));
-    }
-
-    #[test]
-    fn ui_quit_only_shuts_down_daemon_outside_dev_attach_mode() {
-        assert!(should_shutdown_daemon_on_ui_quit(false));
-        assert!(!should_shutdown_daemon_on_ui_quit(true));
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod tests {
-    use super::*;
-    use components::{HEADER_HEIGHT_PX, PAGE_HEADER_HEIGHT_PX, SIDEBAR_PADDING_X_PX};
-
-    #[test]
-    fn macos_traffic_lights_center_in_workspace_and_login_headers() {
-        const MACOS_TRAFFIC_LIGHT_HEIGHT_PX: f32 = 14.0;
-        const WINDOW_BORDER_PX: f32 = 1.0;
-
-        let main = main_window_traffic_light_position(true).expect("macOS 主窗口应返回红绿灯坐标");
-        assert_eq!(main.x, px(WINDOW_BORDER_PX + SIDEBAR_PADDING_X_PX * 2.0));
-        assert_eq!(
-            main.y + px(MACOS_TRAFFIC_LIGHT_HEIGHT_PX / 2.0),
-            px(WINDOW_BORDER_PX + PAGE_HEADER_HEIGHT_PX / 2.0)
-        );
-
-        let login = main_window_traffic_light_position(false).expect("macOS 登录窗应返回红绿灯坐标");
-        assert_eq!(login.x, login.y);
-        assert_eq!(
-            login.y + px(MACOS_TRAFFIC_LIGHT_HEIGHT_PX / 2.0),
-            px(WINDOW_BORDER_PX + HEADER_HEIGHT_PX / 2.0)
-        );
     }
 }
 

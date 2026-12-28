@@ -113,20 +113,21 @@ fn modified_payload_returns_to_download_and_cannot_be_restored() {
         appimage_path: dir.join("fixture.AppImage"),
     };
     let meta = stage(dir, "linux-arm64.AppImage");
-    let inner = Mutex::new(UpdaterInner {
-        phase: restore(dir, "installed", "linux-arm64", &mode).unwrap(),
-        last_checked_unix_ms: None,
-        checking: false,
-        downloading: false,
-        cancel_tx: None,
-    });
+    let inner = CacheMutex::with_repair(
+        UpdaterInner {
+            phase: restore(dir, "installed", "linux-arm64", &mode).unwrap(),
+            last_checked_unix_ms: None,
+            checking: false,
+            downloading: false,
+            cancel_tx: None,
+        },
+        "自动更新状态测试",
+        crate::runtime::updater::repair_updater_state as fn(&mut UpdaterInner),
+    );
     assert_eq!(verified_path(&inner, dir).unwrap(), meta.staged_path);
     std::fs::write(&meta.staged_path, b"changed").unwrap();
     assert!(verified_path(&inner, dir).is_err());
-    assert_eq!(
-        inner.into_inner().unwrap().phase,
-        UpdaterPhase::Available(meta.target)
-    );
+    assert_eq!(inner.lock().phase, UpdaterPhase::Available(meta.target));
     assert!(restore(dir, "installed", "linux-arm64", &mode).is_none());
 }
 
@@ -145,7 +146,7 @@ fn staged_release(dir: &Path) -> (RuntimeUpdater, UpdateManifest) {
     let target = stage(dir, "linux-arm64.tar.gz").target;
     let updater = open_updater(dir);
     assert!(matches!(
-        updater.inner.lock().unwrap().phase,
+        updater.inner.lock().phase,
         UpdaterPhase::ReadyToInstall { .. }
     ));
     let manifest = UpdateManifest {
@@ -187,12 +188,12 @@ fn republished_digest_cannot_restore_the_previous_package_after_restart() {
         .finish_check(dir, &view, false, Ok(FetchOutcome::Manifest(manifest)))
         .is_none());
     assert!(matches!(
-        &updater.inner.lock().unwrap().phase,
+        &updater.inner.lock().phase,
         UpdaterPhase::Available(target) if target.asset_sha256 == new_digest
     ));
     drop(updater);
     let reopened = open_updater(dir);
-    assert_eq!(reopened.inner.lock().unwrap().phase, UpdaterPhase::Idle);
+    assert_eq!(reopened.inner.lock().phase, UpdaterPhase::Idle);
     assert!(verified_path(&reopened.inner, dir).is_err());
 }
 
@@ -216,14 +217,14 @@ fn manual_check_keeps_the_same_package_ready() {
     let dir = tmp.path();
     let (updater, manifest) = staged_release(dir);
     let view = UpdaterView {
-        phase: updater.inner.lock().unwrap().phase.clone(),
+        phase: updater.inner.lock().phase.clone(),
         ..Default::default()
     };
-    updater.inner.lock().unwrap().phase = UpdaterPhase::Checking;
+    updater.inner.lock().phase = UpdaterPhase::Checking;
     updater.finish_check(dir, &view, true, Ok(FetchOutcome::Manifest(manifest)));
-    assert_eq!(updater.inner.lock().unwrap().phase, view.phase);
+    assert_eq!(updater.inner.lock().phase, view.phase);
     drop(updater);
-    assert_eq!(open_updater(dir).inner.lock().unwrap().phase, view.phase);
+    assert_eq!(open_updater(dir).inner.lock().phase, view.phase);
 }
 
 #[test]
@@ -232,17 +233,17 @@ fn withdrawn_asset_invalidates_staging_even_during_manual_check() {
     let dir = tmp.path();
     let (updater, mut manifest) = staged_release(dir);
     let view = UpdaterView {
-        phase: updater.inner.lock().unwrap().phase.clone(),
+        phase: updater.inner.lock().phase.clone(),
         ..Default::default()
     };
-    updater.inner.lock().unwrap().phase = UpdaterPhase::Checking;
+    updater.inner.lock().phase = UpdaterPhase::Checking;
     manifest.assets.clear();
     updater.finish_check(dir, &view, true, Ok(FetchOutcome::Manifest(manifest)));
     assert!(matches!(
-        updater.inner.lock().unwrap().phase,
+        updater.inner.lock().phase,
         UpdaterPhase::Error { .. }
     ));
     drop(updater);
     let reopened = open_updater(dir);
-    assert_eq!(reopened.inner.lock().unwrap().phase, UpdaterPhase::Idle);
+    assert_eq!(reopened.inner.lock().phase, UpdaterPhase::Idle);
 }

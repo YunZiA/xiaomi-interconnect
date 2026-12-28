@@ -51,7 +51,7 @@ impl Runtime {
             (primary, ble)
         });
         if primary_ok || ble_dispatched {
-            *self.last_error.lock().unwrap() = None;
+            *self.last_error.lock() = None;
             self.changes.notify(crate::application_events::Domain::Device);
             return Ok(());
         }
@@ -139,7 +139,7 @@ impl Runtime {
         }], Some((file_name, mime_code)));
 
         if accepted {
-            *self.last_error.lock().unwrap() = None;
+            *self.last_error.lock() = None;
             self.changes.notify(crate::application_events::Domain::Device);
             return Ok(());
         }
@@ -224,7 +224,7 @@ impl Runtime {
         }
 
         if self.publish_clipboard_files(items, None) {
-            *self.last_error.lock().unwrap() = None;
+            *self.last_error.lock() = None;
             self.changes.notify(crate::application_events::Domain::Device);
             return Ok(());
         }

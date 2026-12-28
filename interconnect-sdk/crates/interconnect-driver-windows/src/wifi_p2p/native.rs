@@ -77,6 +77,7 @@ pub fn probe() -> P2pStatus {
     let interfaces = match enumerate_interfaces(handle) {
         Ok(list) => list,
         Err(err) => {
+            // SAFETY: `handle` 由上方 `open_handle()` 打开并独占，错误退出前关闭一次。
             unsafe {
                 let _ = WlanCloseHandle(handle, None);
             }
@@ -107,6 +108,7 @@ pub fn probe() -> P2pStatus {
             },
         },
     };
+    // SAFETY: `handle` 由本函数打开并独占，探测已结束，此处关闭一次。
     unsafe {
         let _ = WlanCloseHandle(handle, None);
     }
@@ -391,6 +393,7 @@ pub fn wlan_connection_state(
                 })
             })
             .ok();
+        // SAFETY: `handle` 由本闭包通过 `open_handle()` 打开并独占，枚举完成后关闭一次。
         unsafe {
             let _ = WlanCloseHandle(handle, None);
         }
@@ -460,6 +463,7 @@ pub fn live_wlan_association(
                 }
             }
         });
+        // SAFETY: `handle` 由本闭包通过 `open_handle()` 打开并独占，查询完成后关闭一次。
         unsafe {
             let _ = WlanCloseHandle(handle, None);
         }
@@ -520,6 +524,7 @@ fn compute_wifi_mac_and_freq() -> (String, u32) {
     let frequency = cochannel
         .and_then(|interface| bss_frequency_mhz(handle, &interface.guid))
         .unwrap_or(0);
+    // SAFETY: `handle` 由本函数通过 `open_handle()` 打开并独占，所有查询已结束，此处关闭一次。
     unsafe {
         let _ = WlanCloseHandle(handle, None);
     }
@@ -533,6 +538,7 @@ pub(super) fn bss_frequency_mhz(handle: HANDLE, guid: &GUID) -> Option<u32> {
         return None;
     }
     let mut list: *mut WLAN_BSS_LIST = std::ptr::null_mut();
+    // SAFETY: `handle` 与 `guid` 在调用期间有效，`&mut list` 为有效输出指针；非空列表由下方 `WlanFreeMemory` 释放。
     let code = unsafe {
         WlanGetNetworkBssList(
             handle,
@@ -546,18 +552,23 @@ pub(super) fn bss_frequency_mhz(handle: HANDLE, guid: &GUID) -> Option<u32> {
     };
     if code != ERROR_SUCCESS.0 || list.is_null() {
         if !list.is_null() {
+            // SAFETY: `list` 由 `WlanGetNetworkBssList` 分配且非空，异常路径释放一次防泄漏。
             unsafe { WlanFreeMemory(list as *const core::ffi::c_void) };
         }
         return None;
     }
+    // SAFETY: 已确认返回 `ERROR_SUCCESS` 且 `list` 非空，指向有效对齐的 `WLAN_BSS_LIST`。
     let count = unsafe { (*list).dwNumberOfItems } as usize;
+    // SAFETY: `list` 有效且非空，获取变长数组首元素指针用于按 `dwNumberOfItems` 边界遍历。
     let entries = unsafe { (*list).wlanBssEntries.as_ptr() };
     let frequency = (0..count)
         .find_map(|index| {
+            // SAFETY: `index < dwNumberOfItems`，`entries.add(index)` 位于 `wlanapi` 分配的 `WLAN_BSS_LIST` 有效范围内。
             let entry = unsafe { &*entries.add(index) };
             (entry.dot11Bssid == bssid).then_some(entry.ulChCenterFrequency)
         })
         .and_then(frequency_mhz_from_khz);
+    // SAFETY: `list` 由本次 `WlanGetNetworkBssList` 分配，此前所有借用已结束，此处仅释放一次。
     unsafe { WlanFreeMemory(list as *const core::ffi::c_void) };
     frequency
 }
@@ -577,6 +588,7 @@ pub(super) fn open_handle() -> anyhow::Result<HANDLE> {
     let mut negotiated = 0u32;
     let mut handle = HANDLE::default();
     // 2 = 客户端支持的最高版本（Windows Vista+）。
+    // SAFETY: `&mut negotiated` 与 `&mut handle` 为有效栈变量输出指针；调用方负责最终调用 `WlanCloseHandle` 关闭返回的句柄。
     let code = unsafe { WlanOpenHandle(2, None, &mut negotiated, &mut handle) };
     if code != ERROR_SUCCESS.0 {
         bail!("WLAN API 不可用（WlanOpenHandle code {code}）");
@@ -600,6 +612,7 @@ pub(super) struct WlanInterface {
 /// 枚举 WLAN 接口；API 调用失败时返回错误，空指针列表表示没有接口。
 pub(super) fn enumerate_interfaces(handle: HANDLE) -> anyhow::Result<Vec<WlanInterface>> {
     let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+    // SAFETY: `handle` 由调用方保证有效，`&mut list` 为有效输出指针；成功分配的列表在函数末尾释放。
     let code = unsafe { WlanEnumInterfaces(handle, None, &mut list) };
     if code != ERROR_SUCCESS.0 {
         bail!("WlanEnumInterfaces code {code}");
@@ -607,10 +620,13 @@ pub(super) fn enumerate_interfaces(handle: HANDLE) -> anyhow::Result<Vec<WlanInt
     if list.is_null() {
         return Ok(Vec::new());
     }
+    // SAFETY: 已确认返回 `ERROR_SUCCESS` 且 `list` 非空，指向有效对齐的 `WLAN_INTERFACE_INFO_LIST`。
     let count = unsafe { (*list).dwNumberOfItems } as usize;
+    // SAFETY: `list` 有效且非空，获取变长数组 `InterfaceInfo` 的首元素指针用于按 `count` 遍历。
     let base = unsafe { (*list).InterfaceInfo.as_ptr() };
     let mut interfaces = Vec::with_capacity(count);
     for index in 0..count {
+        // SAFETY: `index < dwNumberOfItems`，`base.add(index)` 位于 `WlanEnumInterfaces` 分配的合法范围内。
         let info = unsafe { &*base.add(index) };
         interfaces.push(WlanInterface {
             guid: info.InterfaceGuid,
@@ -619,6 +635,7 @@ pub(super) fn enumerate_interfaces(handle: HANDLE) -> anyhow::Result<Vec<WlanInt
             ready: info.isState != wlan_interface_state_not_ready,
         });
     }
+    // SAFETY: `list` 由本次 `WlanEnumInterfaces` 分配，所有借用已结束，此处仅释放一次。
     unsafe { WlanFreeMemory(list as *const core::ffi::c_void) };
     Ok(interfaces)
 }
@@ -671,6 +688,7 @@ fn survey_network(
     let deadline = Instant::now() + budget;
     let mut saw = false;
     while Instant::now() < deadline && !stop.is_stopped() && active() {
+        // SAFETY: `guard.handle` 与 `&guard.guid` 在守卫借用期内有效，`WlanScan` 为异步触发调用不持有指针借用。
         unsafe {
             let _ = WlanScan(guard.handle, &guard.guid, None, None, None);
         }
@@ -696,6 +714,7 @@ fn survey_network(
 /// 查询指定接口可见的网络，返回 `(SSID, 是否可连接, 不可连接原因)`；API 失败时返回错误。
 fn available_networks(guard: &P2pWlanGuard) -> anyhow::Result<Vec<(String, bool, u32)>> {
     let mut list: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
+    // SAFETY: `guard.handle` 与 `&guard.guid` 在守卫借用期内有效，`&mut list` 为有效输出指针；非空列表在下方释放。
     let code = unsafe {
         WlanGetAvailableNetworkList(
             guard.handle,
@@ -708,11 +727,14 @@ fn available_networks(guard: &P2pWlanGuard) -> anyhow::Result<Vec<(String, bool,
     if code != ERROR_SUCCESS.0 || list.is_null() {
         bail!("WlanGetAvailableNetworkList code {code}");
     }
+    // SAFETY: 已确认返回 `ERROR_SUCCESS` 且 `list` 非空，指向有效对齐的 `WLAN_AVAILABLE_NETWORK_LIST`。
     let count = unsafe { (*list).dwNumberOfItems } as usize;
     // `Network` 是长度为 1 的定长数组，按指针步进读取第 N 项。
+    // SAFETY: `list` 有效且非空，获取变长数组 `Network` 首元素指针用于按 `count` 遍历。
     let base = unsafe { (*list).Network.as_ptr() };
     let mut networks = Vec::with_capacity(count);
     for index in 0..count {
+        // SAFETY: `index < dwNumberOfItems`，`base.add(index)` 位于 `WlanGetAvailableNetworkList` 分配的合法范围内。
         let network = unsafe { &*base.add(index) };
         networks.push((
             ssid_to_string(&network.dot11Ssid),
@@ -720,6 +742,7 @@ fn available_networks(guard: &P2pWlanGuard) -> anyhow::Result<Vec<(String, bool,
             network.wlanNotConnectableReason,
         ));
     }
+    // SAFETY: `list` 由本次 `WlanGetAvailableNetworkList` 分配，所有借用已结束，此处仅释放一次。
     unsafe { WlanFreeMemory(list as *const core::ffi::c_void) };
     Ok(networks)
 }
@@ -783,6 +806,7 @@ fn profile_xml(profile_name: &str, ssid: &str, pwd: &str, security: Security) ->
 fn set_profile(guard: &P2pWlanGuard, xml: &str) -> anyhow::Result<()> {
     let xml = HSTRING::from(xml);
     let mut reason = 0u32;
+    // SAFETY: `guard.handle`、`&guard.guid`、`&xml` 与 `&mut reason` 在同步调用期间均有效。
     let code = unsafe {
         WlanSetProfile(
             guard.handle,
@@ -811,6 +835,7 @@ fn connect_profile(guard: &P2pWlanGuard, profile: &HSTRING) -> anyhow::Result<()
         dot11BssType: dot11_BSS_type_infrastructure,
         dwFlags: 0,
     };
+    // SAFETY: `guard.handle`、`&guard.guid` 与 `parameters`（引用当前存活的 `profile`）在 `WlanConnect` 同步返回前均有效。
     let code = unsafe { WlanConnect(guard.handle, &guard.guid, &parameters, None) };
     if code != ERROR_SUCCESS.0 {
         bail!("WlanConnect code {code}");
@@ -867,6 +892,7 @@ pub(super) fn current_state(
 ) -> Option<(WLAN_INTERFACE_STATE, String, [u8; 6], bool, String)> {
     let mut size = 0u32;
     let mut data: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `handle` 与 `guid` 在调用期间有效，`size` 与 `data` 为有效输出指针；非空结果在下方释放。
     let code = unsafe {
         WlanQueryInterface(
             handle,
@@ -882,10 +908,12 @@ pub(super) fn current_state(
         u32::try_from(std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>()).unwrap_or(u32::MAX);
     if code != ERROR_SUCCESS.0 || data.is_null() || size < expected {
         if !data.is_null() {
+            // SAFETY: `data` 由 `WlanQueryInterface` 分配且非空，异常路径释放一次防泄漏。
             unsafe { WlanFreeMemory(data) };
         }
         return None;
     }
+    // SAFETY: 已确认返回 `ERROR_SUCCESS`、`data` 非空且 `size >= size_of::<WLAN_CONNECTION_ATTRIBUTES>()`，按结构体只读解引用合法。
     let attributes = unsafe { &*(data as *const WLAN_CONNECTION_ATTRIBUTES) };
     let result = (
         attributes.isState,
@@ -894,6 +922,7 @@ pub(super) fn current_state(
         attributes.wlanSecurityAttributes.bSecurityEnabled.as_bool(),
         wide_to_string(&attributes.strProfileName),
     );
+    // SAFETY: `data` 由本次 `WlanQueryInterface` 分配，此前对 `attributes` 的借用已结束，此处仅释放一次。
     unsafe { WlanFreeMemory(data) };
     Some(result)
 }
@@ -901,10 +930,12 @@ pub(super) fn current_state(
 /// 将 WLAN 接口 GUID 转换为 IP Helper 使用的接口 LUID；Windows 转换失败时返回 `None`。
 pub(super) fn interface_luid_value(guid: &GUID) -> Option<u64> {
     let mut luid = NET_LUID_LH::default();
+    // SAFETY: `guid` 与 `&mut luid` 均为有效已初始化指针。
     let code = unsafe { ConvertInterfaceGuidToLuid(guid, &mut luid) };
     if code != ERROR_SUCCESS {
         return None;
     }
+    // SAFETY: `ConvertInterfaceGuidToLuid` 已成功写入 `luid`，按 64 位整数视图读取 `Value` 合法。
     Some(unsafe { luid.Value })
 }
 
@@ -1001,6 +1032,7 @@ pub(super) fn adapter_addresses() -> anyhow::Result<Vec<AdapterAddress>> {
     const ERROR_BUFFER_OVERFLOW: u32 = 111;
     let flags = GET_ADAPTERS_ADDRESSES_FLAGS(GAA_FLAG_SKIP_ANYCAST.0 | GAA_FLAG_SKIP_MULTICAST.0);
     let mut size = 0u32;
+    // SAFETY: 首段探测传入 `None` 缓冲区仅获取所需字节数，`&mut size` 为有效栈变量输出指针。
     let first = unsafe { GetAdaptersAddresses(AF_UNSPEC, flags, None, None, &mut size) };
     // 111 = ERROR_BUFFER_OVERFLOW（第一次探测尺寸的正常返回）。
     if first != ERROR_BUFFER_OVERFLOW && first != ERROR_SUCCESS.0 {
@@ -1015,6 +1047,7 @@ pub(super) fn adapter_addresses() -> anyhow::Result<Vec<AdapterAddress>> {
     let mut words = vec![0u64; (size as usize).div_ceil(8)];
     for attempt in 0..2 {
         size = u32::try_from(words.len() * 8).unwrap_or(u32::MAX);
+        // SAFETY: `words` 满足 8 字节对齐（满足 `IP_ADAPTER_ADDRESSES_LH` 对齐要求）且独占可写，字节容量与 `size` 一致。
         let code = unsafe {
             GetAdaptersAddresses(
                 AF_UNSPEC,
@@ -1038,29 +1071,43 @@ pub(super) fn adapter_addresses() -> anyhow::Result<Vec<AdapterAddress>> {
     let mut adapters = Vec::new();
     let mut current = words.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
     while !current.is_null() {
+        // SAFETY: `current` 非空且指向 `GetAdaptersAddresses` 写入到 `words` 缓冲区内的有效链表节点，在 `words` 存活期只读有效。
         let adapter = unsafe { &*current };
         let mut ipv4 = Vec::new();
         let mut unicast = adapter.FirstUnicastAddress;
         while !unicast.is_null() {
+            // SAFETY: `unicast` 非空且指向 `words` 缓冲区内的有效单播地址链表节点。
             let entry = unsafe { &*unicast };
             let sockaddr = entry.Address.lpSockaddr;
-            if !sockaddr.is_null() && unsafe { (*sockaddr).sa_family } == AF_INET {
-                let sin = unsafe { &*(sockaddr as *const SOCKADDR_IN) };
-                let bytes = unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes();
-                let ip = Ipv4Addr::from(bytes);
-                if !ip.is_loopback() {
-                    ipv4.push(ip);
+            if !sockaddr.is_null() {
+                // SAFETY: 已确认 `sockaddr` 非空且位于 `words` 缓冲区内，读取 `SOCKADDR` 首字段 `sa_family` 合法。
+                let family = unsafe { (*sockaddr).sa_family };
+                if family == AF_INET {
+                    // SAFETY: 已验证地址族为 `AF_INET`，按 `SOCKADDR_IN` 只读解引用合法。
+                    let sin = unsafe { &*(sockaddr as *const SOCKADDR_IN) };
+                    // SAFETY: `IN_ADDR_0` 联合体按 32 位 `S_addr` 视图读取 IPv4 地址合法。
+                    let bytes = unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes();
+                    let ip = Ipv4Addr::from(bytes);
+                    if !ip.is_loopback() {
+                        ipv4.push(ip);
+                    }
                 }
             }
             unicast = entry.Next;
         }
+        // SAFETY: `NET_LUID_LH` 联合体中 `Value` 为 64 位整数视图，`adapter` 已由 `GetAdaptersAddresses` 初始化。
+        let interface_luid = unsafe { adapter.Luid.Value };
+        // SAFETY: `adapter.FriendlyName` 为 `GetAdaptersAddresses` 写入到 `words` 缓冲区内的以 NUL 结尾的 UTF-16 字符串指针。
+        let friendly_name = unsafe { adapter.FriendlyName.to_string() }.unwrap_or_default();
+        // SAFETY: `adapter.Description` 为 `GetAdaptersAddresses` 写入到 `words` 缓冲区内的以 NUL 结尾的 UTF-16 字符串指针。
+        let description = unsafe { adapter.Description.to_string() }.unwrap_or_default();
         adapters.push(AdapterAddress {
-            interface_luid: unsafe { adapter.Luid.Value },
+            interface_luid,
             is_wireless: adapter.IfType == IF_TYPE_IEEE80211,
             is_up: adapter.OperStatus == IfOperStatusUp,
             if_type: adapter.IfType,
-            friendly_name: unsafe { adapter.FriendlyName.to_string() }.unwrap_or_default(),
-            description: unsafe { adapter.Description.to_string() }.unwrap_or_default(),
+            friendly_name,
+            description,
             mac: format_mac(&adapter.PhysicalAddress, adapter.PhysicalAddressLength),
             ipv4,
         });
@@ -1166,6 +1213,7 @@ impl Drop for P2pWlanGuard {
                 current_profile.as_deref(),
                 &owned_profile,
             );
+            // SAFETY: `self.handle`、`&self.guid` 与 `&self.profile` 在 `Drop` 期间有效，且句柄尚未关闭。
             unsafe {
                 if cancel {
                     let _ = WlanDisconnect(self.handle, &self.guid, None);
@@ -1182,6 +1230,7 @@ impl Drop for P2pWlanGuard {
             }
             info!(ssid = %self.ssid, "Left the phone's Wi-Fi Direct group and removed the temporary profile");
         }
+        // SAFETY: `self.handle` 由 `P2pWlanGuard` 独占所有权且仅在 `Drop` 末尾关闭一次。
         unsafe {
             let _ = WlanCloseHandle(self.handle, None);
         }
@@ -1628,61 +1677,5 @@ mod tests {
         let stop = StopToken::default();
         stop.request_stop();
         assert!(!wait_or_stop(&stop, Duration::from_secs(10)));
-    }
-    /// 手动回归（会动本机 WLAN 配置，默认忽略）：
-    /// 目标 SSID 不存在时，加入必须在预算内失败、分类正确、写入的临时 profile 被删掉。
-    ///
-    /// ```text
-    /// cargo test --bin xiaomi_interconnect join_attempt_without_group \
-    ///     -- --ignored --nocapture
-    /// ```
-    #[test]
-    #[ignore = "needs a real Wi-Fi adapter and writes to the WLAN profile store"]
-    fn join_attempt_without_group_fails_cleanly() {
-        let cfg = P2pJoinConfig {
-            ssid: "DIRECT-omp-nonexistent-p2p".to_owned(),
-            pwd: "12345678".to_owned(),
-            auth_type: 0,
-            band_type: 0,
-            channel: 2412,
-            peer_ipv4: Some("192.168.49.1".parse().unwrap()),
-            local_ip: String::new(),
-            mac_addr: String::new(),
-        };
-
-        use interconnect_core::driver_api::wifi_p2p::WifiP2pDriver;
-        let driver = super::super::WindowsWifiP2pDriver::default();
-        let (attempts_before, _) = driver.join_stats();
-        let started = Instant::now();
-        let outcome = driver.join_group(&cfg, StopToken::default());
-        let elapsed = started.elapsed();
-        println!(
-            "join outcome -> {:?} in {elapsed:?}",
-            outcome.as_ref().err()
-        );
-
-        assert!(outcome.is_err(), "joining a nonexistent group must fail");
-        assert!(
-            elapsed < Duration::from_secs(15),
-            "join took {elapsed:?}, must stay inside the phone's 15 s window"
-        );
-
-        // 诊断记录必须写明这次尝试与分类。
-        let record = driver.last_join().expect("join record");
-        assert_eq!(record.ssid, cfg.ssid);
-        assert_ne!(record.result, P2pJoinResult::Ok);
-        assert!(driver.join_stats().0 > attempts_before);
-
-        // 临时 profile 必须被清理，否则会一直留在首选网络列表里。
-        let profiles = std::process::Command::new("netsh")
-            .args(["wlan", "show", "profiles"])
-            .output()
-            .expect("netsh wlan show profiles");
-        let listing = String::from_utf8_lossy(&profiles.stdout);
-        let process_prefix = format!("{PROFILE_NAME}-{}", std::process::id());
-        assert!(
-            !listing.contains(&process_prefix),
-            "temporary profile prefix {process_prefix} leaked:\n{listing}"
-        );
     }
 }

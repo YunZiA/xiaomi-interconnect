@@ -62,17 +62,11 @@ impl InterconnectWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.route.escape_layer() != EscapeLayer::Page {
+        if self.active_escape_layer(cx) != EscapeLayer::Page || self.route.detail.is_some() {
             return;
         }
-        self.close_inline_detail(cx);
         let item = self.route.nav;
-        let handled = page_update!(self, item, cx, focus_search, window);
-        if !handled && matches!(item, SidebarNavItem::FindDevice | SidebarNavItem::MiShare) {
-            self.select_sidebar_item(SidebarNavItem::Clipboard, cx);
-            self.clipboard
-                .update(cx, |page, cx| page.focus_search(window, cx));
-        }
+        let _ = page_update!(self, item, cx, focus_search, window);
     }
 
     pub(super) fn on_refresh_state(
@@ -81,7 +75,7 @@ impl InterconnectWorkspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.route.escape_layer() != EscapeLayer::Page {
+        if self.active_escape_layer(cx) != EscapeLayer::Page {
             return;
         }
         page_update!(self, self.route.page(), cx, refresh);
@@ -89,7 +83,7 @@ impl InterconnectWorkspace {
 
     pub(super) fn on_save_note(&mut self, _: &SaveNote, _: &mut Window, cx: &mut Context<Self>) {
         if self.route.page() == SidebarNavItem::CloudNotes
-            && self.route.escape_layer() == EscapeLayer::Page
+            && self.active_escape_layer(cx) == EscapeLayer::Page
         {
             self.cloud_notes
                 .update(cx, |page, cx| page.save_current_cloud_note(cx));
@@ -113,7 +107,7 @@ impl InterconnectWorkspace {
         cx: &mut Context<Self>,
     ) {
         if self.route.page() == SidebarNavItem::CloudGallery
-            && self.route.escape_layer() == EscapeLayer::Page
+            && self.active_escape_layer(cx) == EscapeLayer::Page
         {
             self.cloud_gallery
                 .update(cx, |page, cx| page.step_lightbox_media(-1, cx));
@@ -127,7 +121,7 @@ impl InterconnectWorkspace {
         cx: &mut Context<Self>,
     ) {
         if self.route.page() == SidebarNavItem::CloudGallery
-            && self.route.escape_layer() == EscapeLayer::Page
+            && self.active_escape_layer(cx) == EscapeLayer::Page
         {
             self.cloud_gallery
                 .update(cx, |page, cx| page.step_lightbox_media(1, cx));
@@ -140,7 +134,7 @@ impl InterconnectWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.route.escape_layer() {
+        match self.active_escape_layer(cx) {
             EscapeLayer::Login => {
                 if !self
                     .login
@@ -159,6 +153,19 @@ impl InterconnectWorkspace {
                     modal.clear_confirmation(cx) || modal.handle_escape(window, cx)
                 }) {
                     self.close_control_modal(cx);
+                }
+            }
+            EscapeLayer::CloudAuth => {
+                self.cloud.update(cx, |store, cx| store.close_auth_modal(cx));
+                window.focus(&self.focus_handle, cx);
+            }
+            EscapeLayer::CloudPeer => {
+                if !self
+                    .interconnect
+                    .update(cx, |page, cx| page.clear_confirmation(cx))
+                {
+                    self.close_cloud_peer(cx);
+                    window.focus(&self.focus_handle, cx);
                 }
             }
             EscapeLayer::DeviceInfo => self.close_device_info(cx),
@@ -187,7 +194,7 @@ impl InterconnectWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.route.escape_layer() != EscapeLayer::Page { return; }
+        if self.active_escape_layer(cx) != EscapeLayer::Page { return; }
         self.select_sidebar_item(item, cx);
         window.focus(&self.focus_handle, cx);
     }
@@ -261,7 +268,7 @@ impl InterconnectWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.switch_nav_shortcut(SidebarNavItem::CloudFind, window, cx);
+        self.switch_nav_shortcut(SidebarNavItem::CloudTodos, window, cx);
     }
 
     pub(super) fn on_switch_nav_9(
@@ -270,7 +277,7 @@ impl InterconnectWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.switch_nav_shortcut(SidebarNavItem::CloudTodos, window, cx);
+        self.switch_nav_shortcut(SidebarNavItem::CloudFind, window, cx);
     }
 
     pub(super) fn on_switch_settings(

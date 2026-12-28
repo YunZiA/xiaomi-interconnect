@@ -216,6 +216,7 @@ fn enable_system_dark_menus() {
     const SET_PREFERRED_APP_MODE: usize = 135;
     const FLUSH_MENU_THEMES: usize = 136;
 
+    // SAFETY: `uxtheme.dll` 为系统核心 DLL，序号 135/136 自 Windows 10 1809 起对应 `SetPreferredAppMode(i32) -> i32` 与 `FlushMenuThemes()` 的 `extern "system"` 签名；仅在进程初始化主线程调用一次。
     unsafe {
         let Ok(uxtheme) = LoadLibraryA(s!("uxtheme.dll")) else {
             return;
@@ -414,34 +415,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tray_flash_state_alternates_and_restores_normal_icon() {
-        let mut state = TrayFlashState::default();
-        let now = Instant::now();
-        assert_eq!(state.next, None);
-        state.trigger(now);
-        for (i, on) in [false, true, false, true, false].into_iter().enumerate() {
-            let due = now + TrayFlashState::PHASE * (i as u32 + 1);
-            assert_eq!(state.next, Some(due));
-            assert_eq!(state.tick(due - Duration::from_millis(1)), None);
-            assert_eq!(state.tick(due), Some(on));
-        }
-        assert_eq!(state.next, None);
-        state.trigger(now);
-        assert!(state.cancel());
-        assert_eq!(state.next, None);
-        assert!(!state.cancel());
-    }
-
-    #[test]
     fn single_source_tray_flash_state_drives_visual_sequence_cancel_and_retrigger() {
         let mut state = TrayFlashState::default();
         let t0 = Instant::now();
+        assert_eq!(state.next_change(), None);
         let mut visuals = Vec::new();
 
-        // 触发首帧亮起，后续 5 跳严格交替并最终归回 false（单色模板图）。
+        // 触发首帧亮起，后续 5 跳严格交替（到期前 1ms 不变）并最终归回 false（单色模板图）。
         state.trigger(t0);
         visuals.push(true);
         while let Some(due) = state.next_change() {
+            assert_eq!(state.tick(due - Duration::from_millis(1)), None);
             if let Some(on) = state.tick(due) {
                 visuals.push(on);
             }

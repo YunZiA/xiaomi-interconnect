@@ -7,7 +7,8 @@ use crate::driver_api::{
     GattNotifyMode, GattPeripheralHandler, GattRequestError, GattResult, GattServiceDefinition,
     GattWriteContext, GattConnectionId,
 };
-use std::sync::{Arc, Mutex};
+use crate::util::lock_policy::CacheMutex;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -22,12 +23,12 @@ const FDAA_NOTIFY: u128 = GATT_CHAR_NOTIFY_UUID.as_u128();
 
 struct ContinuityPeripheralHandler {
     inbound: mpsc::Sender<InboundGattPacket>,
-    reassemblers: Mutex<PeerReassemblers>,
+    reassemblers: CacheMutex<PeerReassemblers>,
 }
 
 impl GattPeripheralHandler for ContinuityPeripheralHandler {
     fn on_disconnected(&self, connection: &GattConnectionId) {
-        self.reassemblers.lock().unwrap().remove(&connection.0);
+        self.reassemblers.lock().remove(&connection.0);
     }
 
     fn on_write<'a>(
@@ -45,7 +46,7 @@ impl GattPeripheralHandler for ContinuityPeripheralHandler {
             if !matches!((ctx.service_uuid, ctx.characteristic_uuid), (FCC0, FCC0_WRITE) | (FDAA, FDAA_WRITE)) {
                 return Err(GattRequestError::NotSupported);
             }
-            let completed = self.reassemblers.lock().unwrap().feed(&ctx.connection.id.0, data);
+            let completed = self.reassemblers.lock().feed(&ctx.connection.id.0, data);
             if let Some(packet) = completed {
                 self.inbound.send(packet).await.map_err(|_| GattRequestError::Disconnected)?;
             }
@@ -82,7 +83,7 @@ pub fn continuity_gatt_services(inbound: mpsc::Sender<InboundGattPacket>) -> Vec
             ],
             handler: Arc::new(ContinuityPeripheralHandler {
                 inbound: inbound.clone(),
-                reassemblers: Mutex::new(PeerReassemblers::default()),
+                reassemblers: CacheMutex::new_default("GATT 外设分片重组器"),
             }),
         })
         .collect()

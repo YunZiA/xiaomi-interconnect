@@ -5,13 +5,13 @@ use crate::application_api::{format_bytes, MiShareTransferView, TransferPhase};
 use crate::gpui_app::assets::resolve_file_name_icon;
 use crate::gpui_app::components::{
     record_delete_button, record_meta, record_text, record_title, ui_button, ui_danger_pill,
-    ui_file_icon_box, ui_icon_button, ui_progress_bar, ButtonSize, ButtonVariant, FONT_CAPTION,
-    RADIUS_CARD_LG, RECORD_CONTENT_GAP_PX, RECORD_HEIGHT_PX, RECORD_SIDE_PADDING_PX,
+    ui_file_icon_box, ui_icon_button, ui_progress_bar, ButtonSize, ButtonVariant, IconButtonExt,
+    FONT_CAPTION, RADIUS_CARD_LG, RECORD_CONTENT_GAP_PX, RECORD_HEIGHT_PX, RECORD_SIDE_PADDING_PX,
     RECORD_TITLE_OFFSET_PX,
 };
 use crate::gpui_app::theme::ThemePalette;
 use crate::i18n::{current_locale, tr, Locale};
-use gpui::{div, prelude::*, px, Context, Div, FontWeight, Role};
+use gpui::{div, prelude::*, px, Context, Div, FontWeight};
 
 fn direction(item: &MiShareTransferView) -> String {
     match (item.is_inbound, item.peer_device_name.as_str()) {
@@ -172,8 +172,7 @@ impl MiShareView {
                     palette.text_secondary,
                     palette,
                 )
-                .role(Role::Button)
-                .aria_label(tr("取消传输", "Cancel transfer"))
+                .with_hint(tr("取消传输", "Cancel transfer"), palette)
                 .rounded_full()
                 .bg(palette.subtle_btn_bg)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -220,9 +219,8 @@ impl MiShareView {
                             palette.text_muted,
                             palette,
                         )
-                        .role(Role::Button)
+                        .with_hint(tr("打开所在目录", "Show in folder"), palette)
                         .debug_selector(|| format!("mishare-directory-{idx}"))
-                        .aria_label(tr("打开所在目录", "Show in folder"))
                         .rounded_full()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_path(&dir, tr("目录", "folder"), cx);
@@ -238,10 +236,11 @@ impl MiShareView {
                 tr("删除记录", "Delete transfer"),
                 palette,
             )
-                .debug_selector(|| format!("mishare-delete-{idx}"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.run_action(TransferAction::Remove(id.clone()), cx);
-                })),
+            .with_hint(tr("删除记录", "Delete transfer"), palette)
+            .debug_selector(|| format!("mishare-delete-{idx}"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.run_action(TransferAction::Remove(id.clone()), cx);
+            })),
         )
     }
 }

@@ -2,14 +2,17 @@ pub mod confirm_window;
 
 pub use self::confirm_window::MiShareConfirmWindow;
 
-use std::path::PathBuf;
+use gpui::{actions, px, size, App, KeyBinding, Pixels, Size};
 
-use gpui::{App, KeyBinding, SharedString, actions};
+actions!(
+    mishare_send_window,
+    [CloseMiShareWindow, AcceptOrOpenMiShare]
+);
 
-use crate::gpui_app::assets::resolve_file_name_icon;
-
-
-actions!(mishare_send_window, [CloseMiShareWindow, AcceptOrOpenMiShare]);
+/// 接收弹窗的默认尺寸与最小尺寸（逻辑像素），各阶段共用同一窗口。
+pub(crate) fn window_sizes() -> (Size<Pixels>, Size<Pixels>) {
+    (size(px(360.0), px(172.0)), size(px(340.0), px(164.0)))
+}
 
 pub fn bind_mishare_window_keys(cx: &mut App) {
     cx.bind_keys([
@@ -29,12 +32,3 @@ pub fn bind_mishare_window_keys(cx: &mut App) {
         KeyBinding::new("enter", AcceptOrOpenMiShare, Some("MiShareConfirm")),
     ]);
 }
-
-pub(super) fn file_type_icon_path(files: &[PathBuf]) -> SharedString {
-    files
-        .first()
-        .and_then(|p| p.to_str())
-        .map(resolve_file_name_icon)
-        .unwrap_or_else(|| resolve_file_name_icon(""))
-}
-

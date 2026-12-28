@@ -73,7 +73,7 @@ impl WlanHandleGuard {
     fn open() -> anyhow::Result<Self> {
         let mut negotiated = 0u32;
         let mut handle = HANDLE::default();
-        // 安全性：输出参数为有效局部栈变量，成功返回的句柄在 Drop 中通过 WlanCloseHandle 释放。
+        // SAFETY: `negotiated` 与 `handle` 均为有效栈变量指针；成功返回的 WLAN 客户端句柄由 `WlanHandleGuard` 独占并在 `Drop` 中释放。
         let code = unsafe { WlanOpenHandle(2, None, &mut negotiated, &mut handle) };
         if code != ERROR_SUCCESS.0 {
             bail!("打开 Windows WLAN 句柄失败（code={code}）");
@@ -83,11 +83,12 @@ impl WlanHandleGuard {
 
     fn first_interface_guid(&self) -> anyhow::Result<GUID> {
         let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
-        // 安全性：list_ptr 由 WlanEnumInterfaces 分配，函数退出前通过 WlanFreeMemory 释放。
+        // SAFETY: `self.handle` 在守卫存活期内有效，`&mut list_ptr` 为有效输出指针；成功时由 `wlanapi` 分配内存并由下方 `WlanFreeMemory` 释放。
         let code = unsafe { WlanEnumInterfaces(self.handle, None, &mut list_ptr) };
         if code != ERROR_SUCCESS.0 || list_ptr.is_null() {
             bail!("枚举 Windows 无线网卡失败（code={code}）");
         }
+        // SAFETY: 已确认 `WlanEnumInterfaces` 返回 `ERROR_SUCCESS` 且 `list_ptr` 非空，`list_ptr` 指向有效对齐的 `WLAN_INTERFACE_INFO_LIST`。
         let result = unsafe {
             let count = (*list_ptr).dwNumberOfItems as usize;
             if count == 0 {
@@ -96,6 +97,7 @@ impl WlanHandleGuard {
                 Ok((*list_ptr).InterfaceInfo[0].InterfaceGuid)
             }
         };
+        // SAFETY: `list_ptr` 由本次 `WlanEnumInterfaces` 分配，此前所有引用已结束，此处仅释放一次。
         unsafe { WlanFreeMemory(list_ptr as *const _) };
         result
     }
@@ -103,7 +105,7 @@ impl WlanHandleGuard {
 
 impl Drop for WlanHandleGuard {
     fn drop(&mut self) {
-        // 安全性：仅在有效句柄上调用一次关闭。
+        // SAFETY: `self.handle` 由 `WlanHandleGuard` 独占所有权且仅在 `Drop` 中关闭一次。
         let _ = unsafe { WlanCloseHandle(self.handle, None) };
     }
 }
@@ -114,7 +116,7 @@ fn current_connection_ssid(
 ) -> Option<(windows::Win32::NetworkManagement::WiFi::WLAN_INTERFACE_STATE, String)> {
     let mut size = 0u32;
     let mut data_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-    // 安全性：成功时 data_ptr 指向 WLAN_CONNECTION_ATTRIBUTES，读取后通过 WlanFreeMemory 释放。
+    // SAFETY: `handle` 与 `guid` 在调用期间有效，`size` 与 `data_ptr` 为有效栈变量输出指针；成功分配的 `data_ptr` 在下方释放。
     let code = unsafe {
         WlanQueryInterface(
             handle,
@@ -129,6 +131,7 @@ fn current_connection_ssid(
     if code != ERROR_SUCCESS.0 || data_ptr.is_null() {
         return None;
     }
+    // SAFETY: 已确认 `WlanQueryInterface` 返回 `ERROR_SUCCESS` 且 `data_ptr` 非空，对应操作码返回有效对齐的 `WLAN_CONNECTION_ATTRIBUTES`。
     let res = unsafe {
         let attrs = &*(data_ptr as *const WLAN_CONNECTION_ATTRIBUTES);
         let raw_ssid = &attrs.wlanAssociationAttributes.dot11Ssid;
@@ -136,6 +139,7 @@ fn current_connection_ssid(
         let ssid = String::from_utf8_lossy(&raw_ssid.ucSSID[..len]).into_owned();
         (attrs.isState, ssid)
     };
+    // SAFETY: `data_ptr` 由本次 `WlanQueryInterface` 分配，此前借用已结束，此处仅释放一次。
     unsafe { WlanFreeMemory(data_ptr as *const _) };
     Some(res)
 }
@@ -165,7 +169,7 @@ pub fn connect_wifi_network(
         let xml = windows_hotspot_profile_xml(&profile_name, ssid, &request.password, sec);
         let xml_wide = HSTRING::from(xml);
         let mut reason = 0u32;
-        // 安全性：handle 与 guid 均在守卫生命周期内有效。
+        // SAFETY: `guard.handle`、`guid`、`xml_wide` 与 `&mut reason` 在同步调用期间均有效且存活。
         let code = unsafe {
             WlanSetProfile(
                 guard.handle,
@@ -200,7 +204,7 @@ pub fn connect_wifi_network(
         dot11BssType: dot11_BSS_type_infrastructure,
         dwFlags: 0,
     };
-    // 安全性：params 引用当前栈上的 profile_wide，在 WlanConnect 返回前始终有效。
+    // SAFETY: `guard.handle`、`guid` 与 `params`（含指向 `profile_wide` 的 `PCWSTR`）在 `WlanConnect` 同步返回前均有效。
     let code = unsafe { WlanConnect(guard.handle, &guid, &params, None) };
     if code != ERROR_SUCCESS.0 {
         bail!("请求 Windows 连接热点 Wi-Fi 失败（code={code}）");

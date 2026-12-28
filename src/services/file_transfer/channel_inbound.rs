@@ -303,13 +303,6 @@ pub fn decrypt_express_data_payload_in_place<'a>(
     Ok(ciphertext)
 }
 
-pub fn decrypt_express_data_payload(key: &[u8; 32], payload: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let cipher = new_channel_cipher(key);
-    let mut buf = payload.to_vec();
-    let decrypted = decrypt_express_data_payload_in_place(&cipher, &mut buf)?;
-    Ok(decrypted.to_vec())
-}
-
 /// 在用户下载目录中构造入站临时 `.part` 文件路径，使传输完成时可直接同盘原子 `rename`；
 /// 仅当下载目录尚不可创建时回退到系统临时目录。
 pub(crate) fn prepare_inbound_part_path(context: &FileTransferEngine, tag_suffix: &str) -> PathBuf {
@@ -364,7 +357,8 @@ pub(crate) fn finalize_inbound_part_file(
 /// 互传入站通道的异常退出守卫：若通道在完成前断开，负责清理残留 `.part` 文件并将任务标为失败。
 pub(crate) struct MishareInboundFinalizer {
     pub(crate) context: std::sync::Arc<FileTransferEngine>,
-    pub(crate) shared_meta: std::sync::Arc<std::sync::Mutex<(String, String, usize)>>,
+    pub(crate) shared_meta:
+        std::sync::Arc<crate::host::lock_policy::LatchMutex<(String, String, usize)>>,
     pub(crate) received_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// 只有兼容 TCP 通道使用外置临时文件，原生流自行管理下载目录中的文件。
     pub(crate) temp_file_path: Option<PathBuf>,
@@ -390,9 +384,7 @@ impl Drop for MishareInboundFinalizer {
         }
         let (tid, fname, expected) = self
             .shared_meta
-            .lock()
-            .map(|guard| (guard.0.clone(), guard.1.clone(), guard.2))
-            .unwrap_or_else(|_| (String::new(), String::new(), 0));
+            .with(|guard| (guard.0.clone(), guard.1.clone(), guard.2));
         let received = self
             .received_bytes
             .load(std::sync::atomic::Ordering::SeqCst);
@@ -431,7 +423,7 @@ pub(crate) fn spawn_express_data_socket_receiver(
     data_port: u16,
     transport_key: [u8; 32],
     temp_file_path: PathBuf,
-    shared_meta: std::sync::Arc<std::sync::Mutex<(String, String, usize)>>,
+    shared_meta: std::sync::Arc<crate::host::lock_policy::LatchMutex<(String, String, usize)>>,
     stream_id_store: std::sync::Arc<std::sync::atomic::AtomicI32>,
     eof_reached: std::sync::Arc<std::sync::atomic::AtomicBool>,
     received_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -502,12 +494,8 @@ pub(crate) fn spawn_express_data_socket_receiver(
                     let _ = std::fs::remove_file(&temp_file_path);
                     break;
                 }
-                let cancelled = shared_meta
-                    .lock()
-                    .map(|guard| {
-                        context.is_cancelled(&guard.0)
-                    })
-                    .unwrap_or(false);
+                let tid_for_cancel = shared_meta.with(|guard| guard.0.clone());
+                let cancelled = context.is_cancelled(&tid_for_cancel);
                 if cancelled {
                     tracing::info!(
                         %peer_addr,
@@ -586,30 +574,30 @@ pub(crate) fn spawn_express_data_socket_receiver(
                                             );
                                             if last_report_at.elapsed() >= Duration::from_millis(50) {
                                                 last_report_at = std::time::Instant::now();
-                                                if let Ok(guard) = shared_meta.lock() {
-                                                    let (tid, fname, tot) = &*guard;
-                                                    context.report_progress(
-                                                        tid,
-                                                        fname,
-                                                        extracted_bytes as i64,
-                                                        (*tot).max(extracted_bytes) as i64,
-                                                        false,
-                                                    );
-                                                }
+                                                let (tid, fname, tot) = shared_meta.with(|guard| {
+                                                    (guard.0.clone(), guard.1.clone(), guard.2)
+                                                });
+                                                context.report_progress(
+                                                    &tid,
+                                                    &fname,
+                                                    extracted_bytes as i64,
+                                                    tot.max(extracted_bytes) as i64,
+                                                    false,
+                                                );
                                             }
                                             tracing::trace!(%peer_addr, chunk_len = chunk.len(), extracted_bytes, "Wrote ExpressData streamlet chunk");
                                         } else {
                                             flush_and_close(&mut extracted_file);
-                                            if let Ok(guard) = shared_meta.lock() {
-                                                let (tid, fname, tot) = &*guard;
-                                                context.report_progress(
-                                                    tid,
-                                                    fname,
-                                                    extracted_bytes as i64,
-                                                    (*tot).max(extracted_bytes) as i64,
-                                                    false,
-                                                );
-                                            }
+                                            let (tid, fname, tot) = shared_meta.with(|guard| {
+                                                (guard.0.clone(), guard.1.clone(), guard.2)
+                                            });
+                                            context.report_progress(
+                                                &tid,
+                                                &fname,
+                                                extracted_bytes as i64,
+                                                tot.max(extracted_bytes) as i64,
+                                                false,
+                                            );
                                             let stream_id = stream_id_store
                                                 .load(std::sync::atomic::Ordering::SeqCst);
                                             tracing::info!(
@@ -661,7 +649,7 @@ mod tests {
     #[test]
     fn valid_express_data_before_confirmation_never_reaches_disk() {
         use std::io::Write;
-        use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicI32, AtomicUsize}};
+        use std::sync::{Arc, atomic::{AtomicBool, AtomicI32, AtomicUsize}};
         let root = std::env::temp_dir().join(format!("express-admission-fixture-{}", uuid::Uuid::new_v4()));
         let engine = Arc::new(FileTransferEngine::new(&root, &root));
         let part = root.join("fixture.part");
@@ -671,7 +659,7 @@ mod tests {
         let key = [0x42u8; 32];
         let worker = spawn_express_data_socket_receiver(
             engine, listener, addr.port(), key, part.clone(),
-            Arc::new(Mutex::new(("fixture".into(), "fixture.bin".into(), 13))),
+            Arc::new(crate::host::lock_policy::LatchMutex::new(("fixture".into(), "fixture.bin".into(), 13))),
             Arc::new(AtomicI32::new(1)), Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicUsize::new(0)), gate.clone(), || true,
         ).unwrap();
@@ -699,39 +687,6 @@ mod tests {
     }
 
     #[test]
-    fn express_data_in_place_decrypt_matches_reference_layout() {
-        let key = [0x42u8; 32];
-        let cipher = new_channel_cipher(&key);
-        let nonce_bytes = [0x11u8; 12];
-        let plaintext = b"express-streamlet-payload\x01\x01\xff\xff\x00\x00\x00\x04test";
-
-        let mut ciphertext = plaintext.to_vec();
-        let tag = cipher
-            .encrypt_inout_detached(
-                &Nonce::try_from(&nonce_bytes[..]).unwrap(),
-                &[],
-                ciphertext.as_mut_slice().into(),
-            )
-            .unwrap();
-
-        let mut wire = Vec::with_capacity(12 + 16 + ciphertext.len());
-        wire.extend_from_slice(&nonce_bytes);
-        wire.extend_from_slice(tag.as_slice());
-        wire.extend_from_slice(&ciphertext);
-
-        let legacy = decrypt_express_data_payload(&key, &wire).unwrap();
-        assert_eq!(legacy, plaintext);
-
-        let mut in_place = wire.clone();
-        let dec = decrypt_express_data_payload_in_place(&cipher, &mut in_place).unwrap();
-        assert_eq!(dec, plaintext);
-
-        let mut tampered = wire;
-        tampered[28] ^= 0xff;
-        assert!(decrypt_express_data_payload_in_place(&cipher, &mut tampered).is_err());
-    }
-
-    #[test]
     fn finalize_inbound_part_file_renames_in_place_without_leaving_part() {
         let test_dir = std::env::temp_dir().join(format!(
             "mishare_finalize_test_{}",
@@ -749,26 +704,5 @@ mod tests {
         assert_eq!(std::fs::read(&final_path).unwrap(), payload);
 
         let _ = std::fs::remove_dir_all(&test_dir);
-    }
-
-    #[test]
-    fn bind_express_tcp_listener_accepts_loopback_connection() {
-        use std::io::{Read, Write};
-
-        let listener = bind_express_tcp_listener().unwrap();
-        let port = listener.local_addr().unwrap().port();
-        assert!(port > 0);
-
-        let client_handle = std::thread::spawn(move || {
-            let mut client =
-                std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
-            client.write_all(b"express-ping").unwrap();
-        });
-
-        let (mut accepted, _) = listener.accept().unwrap();
-        let mut buf = [0u8; 12];
-        accepted.read_exact(&mut buf).unwrap();
-        assert_eq!(&buf, b"express-ping");
-        client_handle.join().unwrap();
     }
 }

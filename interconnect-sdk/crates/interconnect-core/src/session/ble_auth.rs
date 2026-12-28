@@ -16,8 +16,9 @@ use crate::{
         },
     },
 };
+use crate::util::lock_policy::CriticalMutex;
 use anyhow::{ensure, Result};
-use std::{collections::HashMap, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use std::{collections::HashMap, sync::Arc, time::{Duration, Instant}};
 
 mod session;
 pub use session::{GattAuthOutput, GattAuthSession};
@@ -134,8 +135,13 @@ pub struct AuthorizedRoute {
     binding: Arc<()>,
 }
 
-#[derive(Default)]
-pub struct AuthorizedRoutes(Mutex<HashMap<(String, u8), AuthorizedRoute>>);
+pub struct AuthorizedRoutes(CriticalMutex<HashMap<(String, u8), AuthorizedRoute>>);
+
+impl Default for AuthorizedRoutes {
+    fn default() -> Self {
+        Self(CriticalMutex::new(HashMap::new(), "BLE 已认证路由表"))
+    }
+}
 
 /// 入/出站共用的物理连接复用头校验。目的逻辑 ID 仍须由当前认证路由匹配。
 pub(crate) fn decode_ble_payload_header(data_type: u8, bytes: &[u8]) -> Result<(u8, bool, &[u8])> {
@@ -206,11 +212,11 @@ impl AuthorizedRoutes {
     }
 
     pub fn revoke(&self, source: &str, conn_id: Option<u32>) {
-        if let Ok(mut routes) = self.0.lock() {
+        self.0.teardown(|routes| {
             routes.retain(|(owner, _), route| {
                 owner != source || conn_id.is_some_and(|conn| conn != route.conn_id)
             });
-        }
+        });
     }
 
     pub fn expire(&self, generation: u64) {

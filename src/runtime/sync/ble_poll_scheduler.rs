@@ -1,5 +1,6 @@
 //! 维护 BLE 最新剪贴板回退拉取的待办、节流和中断重排。
 
+use crate::host::lock_policy::CacheMutex;
 use interconnect_core::driver_api::BleEndpoint;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -13,21 +14,6 @@ pub(super) const PERIODIC_PULL_INTERVAL_DEGRADED: Duration = Duration::from_secs
 /// 此时 GATT `RequestThumbnailInfo` 是唯一的手机→电脑剪贴板通道；单次轻量拉取实测约 1.5 s，
 /// 6 s 间隔兼顾约 3–4 s 的同步延迟与约 25% 的连接占空比，并在连续失败时自动退避。
 pub(super) const PERIODIC_PULL_INTERVAL_BLE_ONLY: Duration = Duration::from_secs(6);
-
-/// 按链路状态、本机 BLE 扩展广播能力及连续失败次数计算周期拉取间隔。
-#[cfg(test)]
-pub(super) fn resolve_periodic_pull_interval(
-    has_wlan_session: bool,
-    extended_advertising: bool,
-    consecutive_failures: u8,
-) -> Duration {
-    resolve_periodic_pull_interval_with_idle(
-        has_wlan_session,
-        extended_advertising,
-        consecutive_failures,
-        0,
-    )
-}
 
 /// 按链路状态、扩展广播能力、连续失败次数与连续空轮询次数计算周期拉取间隔。
 ///
@@ -61,8 +47,13 @@ pub(super) fn resolve_periodic_pull_interval_with_idle(
 }
 
 /// 按设备跟踪连续空剪贴板轮询次数；收到新广播、拉到正文或手动刷新时立即清零。
-#[derive(Default)]
-pub(super) struct IdlePollTracker(std::sync::Mutex<HashMap<String, u8>>);
+pub(super) struct IdlePollTracker(CacheMutex<HashMap<String, u8>>);
+
+impl Default for IdlePollTracker {
+    fn default() -> Self {
+        Self(CacheMutex::new_default("BLE 空闲轮询计数"))
+    }
+}
 
 impl IdlePollTracker {
     fn key(device_id: &str) -> String {
@@ -72,23 +63,19 @@ impl IdlePollTracker {
     pub(super) fn count(&self, device_id: &str) -> u8 {
         self.0
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&Self::key(device_id))
             .copied()
             .unwrap_or(0)
     }
 
     pub(super) fn record_empty(&self, device_id: &str) {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.0.lock();
         let entry = guard.entry(Self::key(device_id)).or_insert(0);
         *entry = entry.saturating_add(1);
     }
 
     pub(super) fn reset(&self, device_id: &str) {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&Self::key(device_id));
+        self.0.lock().remove(&Self::key(device_id));
     }
 }
 
@@ -382,30 +369,6 @@ mod tests {
     }
 
     #[test]
-    fn periodic_pull_interval_adapts_to_extended_advertising_and_failure_backoff() {
-        assert_eq!(
-            resolve_periodic_pull_interval(true, false, 0),
-            PERIODIC_PULL_INTERVAL_HEALTHY
-        );
-        assert_eq!(
-            resolve_periodic_pull_interval(false, true, 0),
-            PERIODIC_PULL_INTERVAL_DEGRADED
-        );
-        assert_eq!(
-            resolve_periodic_pull_interval(false, false, 0),
-            PERIODIC_PULL_INTERVAL_BLE_ONLY
-        );
-        assert_eq!(
-            resolve_periodic_pull_interval(false, false, 1),
-            Duration::from_secs(15)
-        );
-        assert_eq!(
-            resolve_periodic_pull_interval(false, false, 2),
-            PERIODIC_PULL_INTERVAL_DEGRADED
-        );
-    }
-
-    #[test]
     fn forget_started_makes_forced_pull_immediately_due() {
         let start = Instant::now();
         let mut scheduler = LatestPullScheduler::default();
@@ -510,13 +473,21 @@ mod tests {
             Duration::from_secs(120)
         );
 
-        // 纯蓝牙且不支持扩展广播：空轮询不退避，始终保持 6s。
+        // 纯蓝牙且不支持扩展广播：空轮询不退避，始终保持 6s；连续失败时阶梯退避。
         for empty in [0, 1, 2, 10] {
             assert_eq!(
                 resolve_periodic_pull_interval_with_idle(false, false, 0, empty),
                 PERIODIC_PULL_INTERVAL_BLE_ONLY
             );
         }
+        assert_eq!(
+            resolve_periodic_pull_interval_with_idle(false, false, 1, 0),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            resolve_periodic_pull_interval_with_idle(false, false, 2, 0),
+            PERIODIC_PULL_INTERVAL_DEGRADED
+        );
 
         // IdlePollTracker 大小写不敏感且支持复位。
         let tracker = IdlePollTracker::default();

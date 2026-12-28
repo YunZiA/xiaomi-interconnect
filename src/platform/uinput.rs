@@ -111,6 +111,7 @@ fn write_legacy_setup(fd: libc::c_int, setup: &libc::uinput_user_dev) -> std::io
     let size = std::mem::size_of_val(setup);
     loop {
         // 旧版 uinput 需要在一次 write 中收到完整的 uinput_user_dev。
+        // SAFETY: `fd` 为已打开的有效 `/dev/uinput` 文件描述符，`setup` 为已初始化的 `#[repr(C)]` 结构体，写入长度严格等于其字节大小。
         let written = unsafe { libc::write(fd, std::ptr::from_ref(setup).cast(), size) };
         if written == size as isize {
             return Ok(());
@@ -225,6 +226,7 @@ impl VirtualInputDevice {
 
         let fd = file.as_raw_fd();
 
+        // SAFETY: `fd` 为刚打开的有效 `/dev/uinput` 描述符，各 `UI_SET_*`、`UI_DEV_SETUP` 与 `UI_DEV_CREATE` 均按 Linux `uinput` UAPI 契约传入对应整型位或已初始化的 `uinput_setup` 指针。
         unsafe {
             // 启用按键事件
             if libc::ioctl(fd, UI_SET_EVBIT, EV_KEY as libc::c_int) < 0 {
@@ -310,6 +312,7 @@ impl VirtualInputDevice {
             value: 0,
         };
 
+        // SAFETY: `fd` 在 `self.device_file` 存活期内有效，`ev` 与 `syn` 均为与内核 `input_event` 一致的 `#[repr(C)]` 栈变量且长度精确匹配。
         unsafe {
             let ev_ptr = &ev as *const _ as *const libc::c_void;
             let syn_ptr = &syn as *const _ as *const libc::c_void;
@@ -402,6 +405,7 @@ impl Drop for VirtualInputDevice {
     fn drop(&mut self) {
         if let Some(file) = self.device_file.take() {
             if self.is_created.load(Ordering::Acquire) {
+                // SAFETY: `file` 为本设备独占持有的有效 `/dev/uinput` 描述符，关闭前仅执行一次 `UI_DEV_DESTROY`。
                 unsafe {
                     libc::ioctl(file.as_raw_fd(), UI_DEV_DESTROY);
                 }

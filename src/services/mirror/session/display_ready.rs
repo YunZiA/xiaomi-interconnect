@@ -54,17 +54,6 @@ fn resolve_ready_display_config(
     }
 }
 
-/// 显示就绪不等于鉴权参数已到齐；没有实际鉴权材料时不启动 cast RTSP。
-#[cfg(test)]
-fn wait_display_config(
-    service: &MirrorCastChannelService,
-    peer: &str,
-    initial: &MirrorScreenDisplayConfig,
-    grace: Duration,
-) -> Option<MirrorScreenDisplayConfig> {
-    service.wait_authenticated_display(peer, initial, grace, || false)
-}
-
 pub(crate) fn register_screen_ready(
     service: &Arc<MirrorCastChannelService>,
     cast: Arc<CastSession>,
@@ -130,10 +119,12 @@ pub(crate) fn register_screen_ready(
                 }
                 // 尺寸与密钥都随本次操作传递，同端点的其他屏幕不参与选择。
                 let endpoint = format!("{ip}:{}", cfg.rtsp_port);
-                if let Some(record) = cast.operations.lock().unwrap().by_token(&operation) {
-                    *record.aspect_ratio.lock().unwrap() = Some(cfg.aspect_ratio());
-                    if screen.screen_id == 0 {
-                        record.audio_enabled.store(service.is_audio_to_sink_for(&peer), Ordering::Release);
+                if let Ok(book) = cast.operations.lock() {
+                    if let Some(record) = book.by_token(&operation) {
+                        record.aspect_ratio.with(|slot| *slot = Some(cfg.aspect_ratio()));
+                        if screen.screen_id == 0 {
+                            record.audio_enabled.store(service.is_audio_to_sink_for(&peer), Ordering::Release);
+                        }
                     }
                 }
                 if let Err(error) = cast.start_cast_for_operation_with_auth(
@@ -194,16 +185,40 @@ mod tests {
                 }),
             )
             .unwrap();
-        let ready = wait_display_config(&service, peer, &initial, Duration::ZERO).unwrap();
+        let ready = resolve_ready_display_config(
+            &service,
+            peer,
+            &initial,
+            Duration::ZERO,
+            Duration::ZERO,
+            || false,
+        )
+        .unwrap();
         assert_eq!(ready.miplay_auth_params.unwrap().auth_key, b"fixture-auth");
         service
             .handle_message(peer, display_event(1, screen_config::ON_HIDE))
             .unwrap();
-        assert!(wait_display_config(&service, peer, &initial, Duration::ZERO).is_none());
+        assert!(resolve_ready_display_config(
+            &service,
+            peer,
+            &initial,
+            Duration::ZERO,
+            Duration::ZERO,
+            || false,
+        )
+        .is_none());
         service
             .handle_message(peer, display_event(2, screen_config::ON_CREATE))
             .unwrap();
-        assert!(wait_display_config(&service, peer, &initial, Duration::ZERO).is_none());
+        assert!(resolve_ready_display_config(
+            &service,
+            peer,
+            &initial,
+            Duration::ZERO,
+            Duration::ZERO,
+            || false,
+        )
+        .is_none());
         assert!(service
             .screen_config(peer, 0)
             .unwrap()

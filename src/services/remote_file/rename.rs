@@ -16,7 +16,12 @@ impl RemoteFileService {
         if dst == src || dst.starts_with(&format!("{src}/")) {
             bail!("目标路径不能是原路径或其子目录");
         }
-        let state = self.devices.read().unwrap().get(&device).cloned()
+        let state = self
+            .session
+            .read()?
+            .devices
+            .get(&device)
+            .map(|ctx| ctx.state.clone())
             .context("手机文件服务尚未连接")?;
         let mount = state.local_mount_path.as_deref();
         if let Some(root) = mount {
@@ -42,8 +47,8 @@ impl RemoteFileService {
 
         let prefix = format!("{src}/");
         let _ = self.rename_indexed_entry_or_subtree(&device, &src, &dst, mount);
-        if let Some(hits) = self.search_results.write().unwrap().get_mut(&device) {
-            for entry in hits {
+        if let Some(ctx) = self.session.write()?.devices.get_mut(&device) {
+            for entry in &mut ctx.search_results {
                 if entry.path == src || entry.path.starts_with(&prefix) {
                     relocate(entry, &src, &dst, mount);
                 }
@@ -55,11 +60,13 @@ impl RemoteFileService {
     #[cfg(test)]
     pub(crate) fn bind_test_mount(&self, id: &str, root: &Path) {
         let device_id = canonical_peer_key(id);
-        self.devices.write().unwrap().insert(device_id.clone(), RemoteDeviceFileState {
+        let mut session = self.session.write().expect("fixture session lock");
+        let ctx = session.device_mut(&device_id);
+        ctx.state = RemoteDeviceFileState {
             device_id,
             local_mount_path: Some(root.to_string_lossy().into_owned()),
             ..Default::default()
-        });
+        };
     }
 }
 
@@ -91,7 +98,7 @@ fn rename_exclusive(from: &Path, to: &Path) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
     let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
-    // 两个以 NUL 结尾的路径在系统调用返回前均保持有效。
+    // SAFETY: `from` 与 `to` 为以 NUL 结尾的有效 C 字符串指针，在 `renameat2` 返回前保持存活，`RENAME_NOREPLACE` 原子拒绝覆盖已有目标。
     let result = unsafe {
         libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE)
     };
@@ -112,7 +119,7 @@ fn rename_exclusive(from: &Path, to: &Path) -> Result<()> {
     };
     let from = HSTRING::from(from.as_os_str());
     let to = HSTRING::from(to.as_os_str());
-    // 路径缓冲区在调用期间有效，MoveFileW 不启用替换标志。
+    // SAFETY: `from` 与 `to` 为有效以 NUL 结尾的 UTF-16 `HSTRING`，在 `MoveFileW` 同步返回前保持存活。
     unsafe { MoveFileW(&from, &to) }.map_err(|error| {
         if error.code() == ERROR_ALREADY_EXISTS.to_hresult()
             || error.code() == ERROR_FILE_EXISTS.to_hresult()

@@ -1,6 +1,8 @@
 //! Windows 硬件驱动，只通过 SDK 的 `interconnect_core::driver_api` 契约向引擎提供硬件能力。
 
 #![cfg(target_os = "windows")]
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 /// 基于 WinRT 的 BLE 扫描、广播、GATT 客户端与外设服务端驱动。
 pub mod ble;

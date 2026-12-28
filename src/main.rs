@@ -1,5 +1,7 @@
 // GUI 应用：Windows 下不创建控制台窗口（测试二进制保留控制台以便看输出）。
 #![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 //! 小米互联互通（Xiaomi Interconnect）——多角色单二进制桌面客户端。
 //!
@@ -8,7 +10,6 @@
 
 mod application_api;
 pub(crate) mod application_events;
-mod bluetooth;
 mod bootstrap;
 mod continuity;
 mod daemon;
@@ -22,7 +23,6 @@ mod platform;
 mod runtime;
 mod service_api;
 mod services;
-mod tls;
 
 use std::path::PathBuf;
 

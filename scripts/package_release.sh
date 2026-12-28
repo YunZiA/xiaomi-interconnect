@@ -36,9 +36,9 @@ mkdir -p "$DIST_DIR"
 
 echo "构建 Linux ${ARCH} 二进制与 GPUI 客户端..."
 GIT_REVISION=$(git -C "$ROOT_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo source)
-BUILD_ID="${CLIPBOARD_SYNC_BUILD_ID:-${PACKAGE_VERSION}+${GIT_REVISION}.$(date -u +%Y%m%d%H%M%S)}"
+BUILD_ID="${INTERCONNECT_BUILD_ID:-${CLIPBOARD_SYNC_BUILD_ID:-${PACKAGE_VERSION}+${GIT_REVISION}.$(date -u +%Y%m%d%H%M%S)}}"
 
-(cd "$ROOT_DIR" && CLIPBOARD_SYNC_BUILD_ID="$BUILD_ID" cargo build --release \
+(cd "$ROOT_DIR" && INTERCONNECT_BUILD_ID="$BUILD_ID" cargo build --release \
   --features linux-p2p-helper --bin xiaomi_interconnect --bin xiaomi-p2p-client "${TARGET_ARGS[@]}")
 
 mkdir -p "$BUNDLE_DIR/data/assets/desktop" "$BUNDLE_DIR/data/assets/images"

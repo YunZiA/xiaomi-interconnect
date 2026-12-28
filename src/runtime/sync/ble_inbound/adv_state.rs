@@ -1,28 +1,27 @@
 //! BLE 广播去重、拉取槽位与状态机跟踪。
 
+use crate::host::lock_policy::LatchMutex;
 use crate::runtime::sync::ble_poll_scheduler::InterruptedLatestPull;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// 两种拉取共用设备槽位；任务退出时释放，避免新广播被在途回退遮蔽。
-pub(super) struct PullSlot(
-    Arc<std::sync::Mutex<HashSet<String>>>,
-    String,
-);
+pub(super) struct PullSlot(Arc<LatchMutex<HashSet<String>>>, String);
 
 impl PullSlot {
-    pub(super) fn acquire(active: &Arc<std::sync::Mutex<HashSet<String>>>, device_id: &str) -> Option<Self> {
-        let mut guard = active.lock().ok()?;
+    pub(super) fn acquire(active: &Arc<LatchMutex<HashSet<String>>>, device_id: &str) -> Option<Self> {
         let key = device_id.to_ascii_uppercase();
-        guard.insert(key.clone()).then(|| Self(Arc::clone(active), key))
+        active
+            .with(|guard| guard.insert(key.clone()))
+            .then(|| Self(Arc::clone(active), key))
     }
 }
 
 impl Drop for PullSlot {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.0.lock() {
+        self.0.with(|active| {
             active.remove(&self.1);
-        }
+        });
     }
 }
 

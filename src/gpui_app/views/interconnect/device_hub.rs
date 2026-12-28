@@ -10,7 +10,7 @@ use super::InterconnectView;
 use crate::application_api::{AppSnapshot, DeviceInfo};
 use crate::gpui_app::assets::embedded_image_source;
 use crate::gpui_app::components::{
-    ui_icon_button, FONT_CAPTION, FONT_LG, FONT_TITLE, RADIUS_CONTROL,
+    ui_icon_button, IconButtonExt, FONT_CAPTION, FONT_LG, FONT_TITLE, RADIUS_CONTROL,
 };
 use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page::PageEvent;
@@ -107,8 +107,7 @@ impl InterconnectView {
         let arrow = |key: &'static str, icon, label: &'static str, page: usize| {
             let id = devices[page * PAGE_SIZE].id.clone();
             ui_icon_button(key, icon, palette.text_secondary, palette)
-                .role(Role::Button)
-                .aria_label(label)
+                .with_hint(label, palette)
                 .on_click(cx.listener(move |this, _, _, cx| this.select_device(&id, cx)))
         };
         Some(

@@ -6,19 +6,19 @@ use crate::{
     driver_api::StopToken,
     identity::{bootstrap::BootstrapPaths, cert_enrol::DeviceIdentity, profile::LinuxDeviceProfile},
     session::identity::{build_local_trusted_device_info, current_device_info_state_version, IdentityStores},
-    util::lock_policy::lock_required,
+    util::lock_policy::CriticalMutex,
     wire::sync_frame::TrustedDeviceInfoFrame,
 };
 use anyhow::{ensure, Result};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub(super) struct AuthenticatedGeneration {
     pub(super) identity: DeviceIdentity,
     pub(super) profile: LinuxDeviceProfile,
     pub(super) paths: BootstrapPaths,
     adv_key: [u8; 32],
-    pub(super) published: Mutex<(String, TrustedDeviceInfoFrame)>,
-    pub(super) stores: Mutex<IdentityStores>,
+    pub(super) published: CriticalMutex<(String, TrustedDeviceInfoFrame)>,
+    pub(super) stores: CriticalMutex<IdentityStores>,
 }
 
 impl AuthenticatedGeneration {
@@ -48,7 +48,14 @@ impl AuthenticatedGeneration {
         info.kcp_port = 0;
         let device_name = info.device_name.clone();
         stop.check()?;
-        Ok(Some(Arc::new(Self { identity, profile, paths, adv_key, published: Mutex::new((device_name, info)), stores: Mutex::new(stores) })))
+        Ok(Some(Arc::new(Self {
+            identity,
+            profile,
+            paths,
+            adv_key,
+            published: CriticalMutex::new((device_name, info), "运行代次身份属性"),
+            stores: CriticalMutex::new(stores, "运行代次可信存储"),
+        })))
     }
 
     pub(super) fn build_info(&self, inner: &EngineInner, snapshot: &HostSnapshot, port: Option<u16>) -> Result<TrustedDeviceInfoFrame> {
@@ -58,14 +65,14 @@ impl AuthenticatedGeneration {
     }
 
     pub(super) fn publish_info(&self, info: TrustedDeviceInfoFrame, stop: &StopToken) -> Result<()> {
-        let mut published = lock_required(&self.published, "运行代次身份属性")?;
+        let mut published = self.published.lock()?;
         stop.check()?;
         *published = (info.device_name.clone(), info);
         Ok(())
     }
 
     pub(super) fn refresh_version(&self, stop: &StopToken) -> Result<()> {
-        let mut published = lock_required(&self.published, "运行代次身份属性")?;
+        let mut published = self.published.lock()?;
         stop.check()?;
         let version = current_device_info_state_version();
         published.1.state_version = version;

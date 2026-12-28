@@ -1,3 +1,5 @@
+// 仅作早期逆向字段对照，实际编解码位于 src/services/clipboard/topic_wire.rs
+
 syntax = "proto3";
 
 package com.xiaomi.dist.universalclipboardservice.proto;

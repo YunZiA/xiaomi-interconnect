@@ -1,7 +1,8 @@
 //! 远程文件业务的 Runtime 门面，保持发现资格、身份解析和业务授权职责在后端。
 use super::{CommandError, CommandResult, Runtime};
 use crate::services::remote_file::{
-    RemoteDeviceFileState, RemoteFileCategory, RemoteFileEntry, RemoteFileService,
+    RemoteDeviceFileState, RemoteFileCategory, RemoteFileChannelBlock, RemoteFileEntry,
+    RemoteFileService,
 };
 use std::{
     path::{Path, PathBuf},
@@ -139,8 +140,12 @@ impl Runtime {
                 )
             });
         let detail = err.to_string();
-        if state.as_ref().is_some_and(|s| s.channel_unsupported) {
-            return CommandError::new("device_not_supported", detail);
+        if let Some(block) = state.as_ref().and_then(|s| s.channel_block) {
+            let code = match block {
+                RemoteFileChannelBlock::Unregistered => "remote_file_service_unregistered",
+                RemoteFileChannelBlock::Unsupported => "device_not_supported",
+            };
+            return CommandError::new(code, detail);
         }
         if state.as_ref().is_some_and(|s| s.peer_ip.is_empty())
             || !self.has_remote_file_wlan_route(device_id)
@@ -423,7 +428,7 @@ mod tests {
 
         // 对端明确不支持时即使超过冷却窗口也不再自动重连。
         state.auth_status = "error".into();
-        state.channel_unsupported = true;
+        state.channel_block = Some(RemoteFileChannelBlock::Unsupported);
         assert!(!state.should_auto_connect(1_000_000 + AUTO_RECONNECT_ERROR_COOLDOWN_MS * 10));
     }
 
@@ -462,7 +467,7 @@ mod tests {
                 rf_unsupported.record_channel_failure(
                     peer,
                     "手机端不支持或未开启 DistributedFile 通道 (status=52017)",
-                    true,
+                    Some(RemoteFileChannelBlock::Unsupported),
                 );
             }));
         let err_unsupported = runtime
@@ -473,17 +478,22 @@ mod tests {
             .unwrap_err();
         assert_eq!(err_unsupported.code, "device_not_supported");
 
+        runtime.plugin_host.remote_file.record_channel_failure(
+            dev,
+            "未注册",
+            Some(RemoteFileChannelBlock::Unregistered),
+        );
+        let unregistered = runtime.map_remote_file_connect_error(dev, anyhow::anyhow!("未注册"));
+        assert_eq!(unregistered.code, "remote_file_service_unregistered");
+
         // 3. 通道重试耗尽 / 对端瞬时断开 -> remote_file_connect_failed
         let rf_failed = runtime.plugin_host.remote_file.clone();
         runtime
             .plugin_host
             .remote_file
             .set_connect_handler(Arc::new(move |peer| {
-                rf_failed.record_channel_failure(
-                    peer,
-                    "对端主动断开逻辑路由 (status=0, elapsed_ms=95)",
-                    false,
-                );
+                rf_failed
+                    .record_channel_error(peer, "对端主动断开逻辑路由 (status=0, elapsed_ms=95)");
             }));
         let err_failed = runtime
             .plugin_host

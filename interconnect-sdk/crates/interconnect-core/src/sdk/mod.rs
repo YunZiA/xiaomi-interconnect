@@ -31,7 +31,7 @@ pub mod topic {
 }
 pub use topic::{TopicContext, TopicEnvelope, TopicHandler, TopicKey, TopicRegistry, TopicRouteContext, TopicSequencer};
 pub use crate::domain::topic::TopicAudience;
-pub use registry::{AdvExtensionRecord, ChannelProfile, MediumPolicy, RpcChannel, RpcChannelHandler, RpcWorkerPoll, ServiceRegistry, ServiceSpec, TrustPolicy, ServiceChannelKind, StreamChannelHandler, WlanChannelProfile};
+pub use registry::{AdvExtensionRecord, ChannelProfile, LanFallbackProbeStatus, MediumPolicy, RpcChannel, RpcChannelHandler, RpcWorkerPoll, ServiceRegistry, ServiceSpec, TrustPolicy, ServiceChannelKind, StreamChannelHandler, WlanChannelProfile};
 pub use crate::channel_rpc::{
     ChannelStreamLiveness, EncryptedChannelStream, OutboundStreamControlAction,
 };

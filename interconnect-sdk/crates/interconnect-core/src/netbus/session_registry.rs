@@ -1,8 +1,9 @@
 //! 插件出站队列只投递给已注册的、同设备同服务的通道。
 
+use crate::util::lock_policy::LatchMutex;
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use crate::netbus::peer::{canonical_peer_key, PeerIdentity, ShortDeviceId};
@@ -81,7 +82,7 @@ pub(crate) use crate::domain::failure::RouteRequestError;
 
 #[derive(Clone)]
 pub struct PluginRoutes {
-    routes: Arc<Mutex<HashMap<RouteKey, Mailbox>>>,
+    routes: Arc<LatchMutex<HashMap<RouteKey, Mailbox>>>,
     active: Arc<AtomicBool>,
     policy: Arc<RoutePolicy>,
 }
@@ -128,13 +129,11 @@ impl ChannelSender {
 
     pub fn is_open(&self) -> bool {
         self.registry.is_active()
-            && self
-                .registry
-                .routes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&self.key)
-                .is_some_and(|current| Arc::ptr_eq(current, &self.mailbox) && !current.snapshot().state.is_terminal())
+            && self.registry.routes.with(|routes| {
+                routes.get(&self.key).is_some_and(|current| {
+                    Arc::ptr_eq(current, &self.mailbox) && !current.snapshot().state.is_terminal()
+                })
+            })
     }
 
     /// 当前租约是否曾实际进入已准入的数据工作线程。与邮箱入队和控制面应答不同，
@@ -164,19 +163,17 @@ impl ChannelSender {
     }
 
     fn enqueue_tracked(&self, payload: Vec<u8>, allow_handoff: bool) -> Result<DeliveryReceipt, ChannelSendError> {
-        let routes = self
-            .registry
-            .routes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if !self.registry.is_active()
-            || !routes
-                .get(&self.key)
-                .is_some_and(|current| Arc::ptr_eq(current, &self.mailbox))
-        {
-            return Err(ChannelSendError::Closed(payload));
-        }
-        self.mailbox.push_with_handoff(self.registry.policy.limits, payload, allow_handoff)
+        self.registry.routes.with(|routes| {
+            if !self.registry.is_active()
+                || !routes
+                    .get(&self.key)
+                    .is_some_and(|current| Arc::ptr_eq(current, &self.mailbox))
+            {
+                return Err(ChannelSendError::Closed(payload));
+            }
+            self.mailbox
+                .push_with_handoff(self.registry.policy.limits, payload, allow_handoff)
+        })
     }
 
     pub fn close(&self) {
@@ -184,18 +181,15 @@ impl ChannelSender {
     }
 
     pub(crate) fn close_with_reason(&self, reason: CloseReason) {
-        let mut routes = self
-            .registry
-            .routes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if routes
-            .get(&self.key)
-            .is_some_and(|current| Arc::ptr_eq(current, &self.mailbox))
-        {
-            self.mailbox.close(reason);
-            routes.remove(&self.key);
-        }
+        self.registry.routes.with(|routes| {
+            if routes
+                .get(&self.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.mailbox))
+            {
+                self.mailbox.close(reason);
+                routes.remove(&self.key);
+            }
+        });
     }
 }
 
@@ -223,18 +217,19 @@ impl PluginRoutes {
 
     fn register_in(&self, peer: &str, service: &str, slot: RouteSlot) -> PluginRouteGuard {
         let key = (canonical_peer_key(peer), self.policy.key(service), slot);
-        let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         let mailbox = Arc::new(ChannelMailbox::default());
-        if let Some(previous) = self
-            .is_active()
-            .then(|| routes.insert(key.clone(), mailbox.clone()))
-            .flatten()
-        {
-            // 路由切换只迁移尚未领取的请求，保留原交付凭据。
-            previous.replace_with(&mailbox);
-        } else if !self.is_active() {
-            mailbox.close(CloseReason::GenerationStopped);
-        }
+        self.routes.with(|routes| {
+            if let Some(previous) = self
+                .is_active()
+                .then(|| routes.insert(key.clone(), mailbox.clone()))
+                .flatten()
+            {
+                // 路由切换只迁移尚未领取的请求，保留原交付凭据。
+                previous.replace_with(&mailbox);
+            } else if !self.is_active() {
+                mailbox.close(CloseReason::GenerationStopped);
+            }
+        });
         PluginRouteGuard {
             registry: self.clone(),
             key,
@@ -243,29 +238,30 @@ impl PluginRoutes {
     }
 
     pub fn active(&self) -> Vec<(String, String)> {
-        self.routes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .map(|(peer, service, _)| (peer.clone(), service.clone()))
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect()
+        self.routes.with(|routes| {
+            routes
+                .keys()
+                .map(|(peer, service, _)| (peer.clone(), service.clone()))
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect()
+        })
     }
 
     /// 查询当前通道的受限发送句柄；应用在锁外读取业务队列。
     pub fn sender_for(&self, peer: &str, service: &str) -> Option<ChannelSender> {
         let key = (canonical_peer_key(peer), self.policy.key(service), RouteSlot::Send);
-        let routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.is_active() {
-            return None;
-        }
-        let mailbox = routes.get(&key)?.clone();
-        if mailbox.snapshot().state.is_terminal() { return None; }
-        Some(ChannelSender {
-            registry: self.clone(),
-            key,
-            mailbox,
+        self.routes.with(|routes| {
+            if !self.is_active() {
+                return None;
+            }
+            let mailbox = routes.get(&key)?.clone();
+            if mailbox.snapshot().state.is_terminal() { return None; }
+            Some(ChannelSender {
+                registry: self.clone(),
+                key,
+                mailbox,
+            })
         })
     }
 
@@ -277,24 +273,25 @@ impl PluginRoutes {
         payload: Vec<u8>,
     ) -> Result<usize, ChannelSendError> {
         let key = self.policy.key(service);
-        let routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
-        let matching: Vec<_> = routes
-            .iter()
-            .filter(|((_, name, slot), mailbox)| {
-                *slot == RouteSlot::Send && *name == key && !mailbox.snapshot().state.is_terminal()
-            })
-            .map(|(_, mailbox)| mailbox)
-            .collect();
-        if !self.is_active() || matching.is_empty() {
-            return Err(ChannelSendError::Closed(payload));
-        }
-        if matching.iter().any(|mailbox| !mailbox.can_accept(self.policy.limits, payload.len())) {
-            return Err(ChannelSendError::Backpressure(payload));
-        }
-        for mailbox in &matching {
-            mailbox.push(self.policy.limits, payload.clone())?;
-        }
-        Ok(matching.len())
+        self.routes.with(|routes| {
+            let matching: Vec<_> = routes
+                .iter()
+                .filter(|((_, name, slot), mailbox)| {
+                    *slot == RouteSlot::Send && *name == key && !mailbox.snapshot().state.is_terminal()
+                })
+                .map(|(_, mailbox)| mailbox)
+                .collect();
+            if !self.is_active() || matching.is_empty() {
+                return Err(ChannelSendError::Closed(payload));
+            }
+            if matching.iter().any(|mailbox| !mailbox.can_accept(self.policy.limits, payload.len())) {
+                return Err(ChannelSendError::Backpressure(payload));
+            }
+            for mailbox in &matching {
+                mailbox.push(self.policy.limits, payload.clone())?;
+            }
+            Ok(matching.len())
+        })
     }
 }
 
@@ -317,17 +314,21 @@ struct PeerMailbox {
 }
 
 impl PeerMailbox {
-    fn append(&mut self, previous: &mut Self) {
-        self.opens.append(&mut previous.opens);
+    fn take_opens(&mut self) -> VecDeque<PendingPluginChannel> {
+        std::mem::take(&mut self.opens)
+    }
+
+    fn append_opens(&mut self, opens: &mut VecDeque<PendingPluginChannel>) {
+        self.opens.append(opens);
     }
 }
 
-type OpenMailbox = Arc<Mutex<PeerMailbox>>;
+type OpenMailbox = Arc<LatchMutex<PeerMailbox>>;
 
 /// 宿主可跨线程请求业务通道，真正的握手及 I/O 仍由已认证的物理会话线程执行。
 #[derive(Clone, Default)]
 pub struct SessionHandle {
-    sessions: Arc<Mutex<HashMap<ShortDeviceId, PeerSessions>>>,
+    sessions: Arc<LatchMutex<HashMap<ShortDeviceId, PeerSessions>>>,
     pub routes: PluginRoutes,
 }
 
@@ -382,74 +383,65 @@ impl SessionHandle {
 
     /// 服务停止/账号切换后，所有旧物理会话和子通道注册失效。
     pub fn invalidate(&self) {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        {
-            let mut routes = self.routes
-            .routes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-            self.routes.active.store(false, Ordering::Release);
-            for mailbox in routes.values() { mailbox.close(CloseReason::GenerationStopped); }
-            routes.clear();
-        }
-        sessions.clear();
+        self.sessions.with(|sessions| {
+            self.routes.routes.with(|routes| {
+                self.routes.active.store(false, Ordering::Release);
+                for mailbox in routes.values() {
+                    mailbox.close(CloseReason::GenerationStopped);
+                }
+                routes.clear();
+            });
+            sessions.clear();
+        });
     }
 
     /// 禁用服务时清理所有具体通道及尚未协商的请求；之后重新启用不会复活旧句柄。
     pub fn close_service(&self, service: &str) {
         let key = self.routes.policy.key(service);
-        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        self.routes
-            .routes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(_, name, _), mailbox| {
-                if name != &key { return true; }
-                mailbox.close(CloseReason::ServiceDisabled);
-                false
+        self.sessions.with(|sessions| {
+            self.routes.routes.with(|routes| {
+                routes.retain(|(_, name, _), mailbox| {
+                    if name != &key { return true; }
+                    mailbox.close(CloseReason::ServiceDisabled);
+                    false
+                });
             });
-        for entry in sessions.values() {
-            for mailbox in &entry.connections {
-                mailbox
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .opens
-                    .retain(|pending| self.routes.policy.key(&pending.service_name) != key);
+            for entry in sessions.values() {
+                for mailbox in &entry.connections {
+                    mailbox.with(|pending| {
+                        pending
+                            .opens
+                            .retain(|pending| self.routes.policy.key(&pending.service_name) != key);
+                    });
+                }
             }
-        }
+        });
     }
 
     pub fn active_peers(&self) -> Vec<ShortDeviceId> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .copied()
-            .collect()
+        self.sessions.with(|sessions| sessions.keys().copied().collect())
     }
 
     pub fn peer_identity(&self, peer: ShortDeviceId) -> Option<PeerIdentity> {
         self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&peer)
-            .map(|entry| entry.identity.clone())
+            .with(|sessions| sessions.get(&peer).map(|entry| entry.identity.clone()))
     }
 
     /// 兼容旧字符串调用。完整证书标识优先精确匹配，不把未知 DID 的前四字节当成其他已认证对端。
     pub fn resolve_authenticated_peer(&self, value: &str) -> Option<PeerIdentity> {
-        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.is_active() {
-            return None;
-        }
-        let mut exact = sessions
-            .values()
-            .filter(|entry| entry.identity.cert_did == value.trim());
-        if let Some(peer) = exact.next() {
-            return exact.next().is_none().then(|| peer.identity.clone());
-        }
-        let id = ShortDeviceId::from_hex(value)?;
-        sessions.get(&id).map(|entry| entry.identity.clone())
+        self.sessions.with(|sessions| {
+            if !self.is_active() {
+                return None;
+            }
+            let mut exact = sessions
+                .values()
+                .filter(|entry| entry.identity.cert_did == value.trim());
+            if let Some(peer) = exact.next() {
+                return exact.next().is_none().then(|| peer.identity.clone());
+            }
+            let id = ShortDeviceId::from_hex(value)?;
+            sessions.get(&id).map(|entry| entry.identity.clone())
+        })
     }
 
     /// 只有已完成认证的物理会话才可注册。不同证书身份占用同一短 ID 时拒绝歧义。
@@ -490,49 +482,48 @@ impl SessionHandle {
         mode: RegistrationMode,
         prefer_topics: bool,
     ) -> anyhow::Result<SessionRegistration> {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        anyhow::ensure!(self.is_active(), "会话运行代次已经结束");
-        anyhow::ensure!(!peer.cert_did.trim().is_empty(), "缺少已认证对端的完整身份");
-        let mailbox = Arc::new(Mutex::new(PeerMailbox {
-            prefer_topics,
-            ..Default::default()
-        }));
-        let entry = sessions
-            .entry(peer.short_id)
-            .or_insert_with(|| PeerSessions {
-                identity: peer.clone(),
-                connections: Vec::new(),
-                initializing: Vec::new(),
-                topic_only: Vec::new(),
-                direct_only: Vec::new(),
-                topics: VecDeque::new(),
-            });
-        anyhow::ensure!(
-            entry.identity.cert_did == peer.cert_did,
-            "对端短 ID 对应多个证书身份"
-        );
-        if matches!(mode, RegistrationMode::Full | RegistrationMode::Topics)
-            || (entry.connections.is_empty() && entry.topic_only.is_empty() && entry.direct_only.is_empty()) {
-            entry.identity = peer.clone();
-        }
-        let connections = match mode {
-            RegistrationMode::Full => &mut entry.connections,
-            RegistrationMode::Initializing => &mut entry.initializing,
-            RegistrationMode::Topics => &mut entry.topic_only,
-            RegistrationMode::Direct => &mut entry.direct_only,
-        };
-        if let Some(previous) = connections.last().filter(|_| mode == RegistrationMode::Full) {
-            mailbox
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .append(&mut previous.lock().unwrap_or_else(|e| e.into_inner()));
-        }
-        connections.push(mailbox.clone());
-        Ok(SessionRegistration {
-            owner: self.clone(),
-            peer: peer.short_id,
-            mailbox,
-            mode,
+        self.sessions.with(|sessions| {
+            anyhow::ensure!(self.is_active(), "会话运行代次已经结束");
+            anyhow::ensure!(!peer.cert_did.trim().is_empty(), "缺少已认证对端的完整身份");
+            let mailbox = Arc::new(LatchMutex::new(PeerMailbox {
+                prefer_topics,
+                ..Default::default()
+            }));
+            let entry = sessions
+                .entry(peer.short_id)
+                .or_insert_with(|| PeerSessions {
+                    identity: peer.clone(),
+                    connections: Vec::new(),
+                    initializing: Vec::new(),
+                    topic_only: Vec::new(),
+                    direct_only: Vec::new(),
+                    topics: VecDeque::new(),
+                });
+            anyhow::ensure!(
+                entry.identity.cert_did == peer.cert_did,
+                "对端短 ID 对应多个证书身份"
+            );
+            if matches!(mode, RegistrationMode::Full | RegistrationMode::Topics)
+                || (entry.connections.is_empty() && entry.topic_only.is_empty() && entry.direct_only.is_empty()) {
+                entry.identity = peer.clone();
+            }
+            let connections = match mode {
+                RegistrationMode::Full => &mut entry.connections,
+                RegistrationMode::Initializing => &mut entry.initializing,
+                RegistrationMode::Topics => &mut entry.topic_only,
+                RegistrationMode::Direct => &mut entry.direct_only,
+            };
+            if let Some(previous) = connections.last().filter(|_| mode == RegistrationMode::Full) {
+                let mut opens = previous.with(PeerMailbox::take_opens);
+                mailbox.with(|current| current.append_opens(&mut opens));
+            }
+            connections.push(mailbox.clone());
+            Ok(SessionRegistration {
+                owner: self.clone(),
+                peer: peer.short_id,
+                mailbox,
+                mode,
+            })
         })
     }
 
@@ -595,52 +586,46 @@ impl SessionHandle {
         bytes: Vec<u8>,
         wire_trust: Option<u32>,
     ) -> Result<(ChannelSender, DeliveryReceipt), ChannelSendError> {
-        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.is_active() {
-            return Err(ChannelSendError::Closed(bytes));
-        }
-        let key = (peer.to_string(), self.routes.policy.key(service), RouteSlot::Send);
-        let mut routes = self.routes.routes.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mailbox) = routes.get(&key) {
-            let receipt = mailbox.push(self.routes.policy.limits, bytes)?;
-            return Ok((ChannelSender { registry: self.routes.clone(), key, mailbox: mailbox.clone() }, receipt));
-        }
-        if !self.routes.policy.auto_open.contains(&key.1) {
-            return Err(ChannelSendError::Closed(bytes));
-        }
-        let Some(open_mailbox) = sessions
-            .get(&peer)
-            .and_then(|entry| entry.connections.last())
-        else {
-            return Err(ChannelSendError::Closed(bytes));
-        };
-        let mut pending = open_mailbox.lock().unwrap_or_else(|e| e.into_inner());
-        if pending.opens.len() >= self.routes.policy.limits.messages {
-            return Err(ChannelSendError::Backpressure(bytes));
-        }
-        let mailbox = Arc::new(ChannelMailbox::default());
-        let receipt = mailbox.push(self.routes.policy.limits, bytes)?;
-        let sender = ChannelSender { registry: self.routes.clone(), key: key.clone(), mailbox: mailbox.clone() };
-        routes.insert(key.clone(), mailbox.clone());
-        pending.opens.push_back(PendingPluginChannel {
-            service_name: service.into(),
-            wire_trust,
-            sender: PluginRouteGuard {
-                registry: self.routes.clone(),
-                key,
-                mailbox,
-            },
-        });
-        Ok((sender, receipt))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn open_stream(
-        &self,
-        peer: ShortDeviceId,
-        service: &str,
-    ) -> anyhow::Result<ChannelSender> {
-        self.open_channel(peer, service, None, None)
+        self.sessions.with(|sessions| {
+            if !self.is_active() {
+                return Err(ChannelSendError::Closed(bytes));
+            }
+            let key = (peer.to_string(), self.routes.policy.key(service), RouteSlot::Send);
+            self.routes.routes.with(|routes| {
+                if let Some(mailbox) = routes.get(&key) {
+                    let receipt = mailbox.push(self.routes.policy.limits, bytes)?;
+                    return Ok((ChannelSender { registry: self.routes.clone(), key, mailbox: mailbox.clone() }, receipt));
+                }
+                if !self.routes.policy.auto_open.contains(&key.1) {
+                    return Err(ChannelSendError::Closed(bytes));
+                }
+                let Some(open_mailbox) = sessions
+                    .get(&peer)
+                    .and_then(|entry| entry.connections.last())
+                else {
+                    return Err(ChannelSendError::Closed(bytes));
+                };
+                open_mailbox.with(|pending| {
+                    if pending.opens.len() >= self.routes.policy.limits.messages {
+                        return Err(ChannelSendError::Backpressure(bytes));
+                    }
+                    let mailbox = Arc::new(ChannelMailbox::default());
+                    let receipt = mailbox.push(self.routes.policy.limits, bytes)?;
+                    let sender = ChannelSender { registry: self.routes.clone(), key: key.clone(), mailbox: mailbox.clone() };
+                    routes.insert(key.clone(), mailbox.clone());
+                    pending.opens.push_back(PendingPluginChannel {
+                        service_name: service.into(),
+                        wire_trust,
+                        sender: PluginRouteGuard {
+                            registry: self.routes.clone(),
+                            key,
+                            mailbox,
+                        },
+                    });
+                    Ok((sender, receipt))
+                })
+            })
+        })
     }
 
     /// 请求新通道，不发送占位消息；租约可用于取消尚未完成的协商。
@@ -651,42 +636,45 @@ impl SessionHandle {
         initial_payload: Option<Vec<u8>>,
         wire_trust: Option<u32>,
     ) -> anyhow::Result<ChannelSender> {
-        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        anyhow::ensure!(self.is_active(), RouteRequestError::Inactive);
-        let key = (peer.to_string(), self.routes.policy.key(service), RouteSlot::Send);
-        anyhow::ensure!(
-            self.routes.policy.auto_open.contains(&key.1),
-            RouteRequestError::ServiceUnavailable
-        );
-        let open_mailbox = sessions
-            .get(&peer)
-            .ok_or(RouteRequestError::Unauthenticated)?
-            .connections.last()
-            .ok_or(RouteRequestError::NotReady)?;
-        let mut routes = self.routes.routes.lock().unwrap_or_else(|e| e.into_inner());
-        anyhow::ensure!(!routes.contains_key(&key), RouteRequestError::AlreadyOpen);
-        let mut pending = open_mailbox.lock().unwrap_or_else(|e| e.into_inner());
-        anyhow::ensure!(
-            pending.opens.len() < self.routes.policy.limits.messages,
-            RouteRequestError::QueueFull
-        );
-        let mailbox = Arc::new(ChannelMailbox::default());
-        if let Some(payload) = initial_payload {
-            mailbox.push(self.routes.policy.limits, payload)?;
-        }
-        routes.insert(key.clone(), mailbox.clone());
-        let guard = PluginRouteGuard {
-            registry: self.routes.clone(),
-            key,
-            mailbox,
-        };
-        let sender = guard.sender();
-        pending.opens.push_back(PendingPluginChannel {
-            service_name: service.into(),
-            sender: guard,
-            wire_trust,
-        });
-        Ok(sender)
+        self.sessions.with(|sessions| {
+            anyhow::ensure!(self.is_active(), RouteRequestError::Inactive);
+            let key = (peer.to_string(), self.routes.policy.key(service), RouteSlot::Send);
+            anyhow::ensure!(
+                self.routes.policy.auto_open.contains(&key.1),
+                RouteRequestError::ServiceUnavailable
+            );
+            let open_mailbox = sessions
+                .get(&peer)
+                .ok_or(RouteRequestError::Unauthenticated)?
+                .connections.last()
+                .ok_or(RouteRequestError::NotReady)?;
+            self.routes.routes.with(|routes| {
+                anyhow::ensure!(!routes.contains_key(&key), RouteRequestError::AlreadyOpen);
+                open_mailbox.with(|pending| {
+                    anyhow::ensure!(
+                        pending.opens.len() < self.routes.policy.limits.messages,
+                        RouteRequestError::QueueFull
+                    );
+                    let mailbox = Arc::new(ChannelMailbox::default());
+                    if let Some(payload) = initial_payload {
+                        mailbox.push(self.routes.policy.limits, payload)?;
+                    }
+                    routes.insert(key.clone(), mailbox.clone());
+                    let guard = PluginRouteGuard {
+                        registry: self.routes.clone(),
+                        key,
+                        mailbox,
+                    };
+                    let sender = guard.sender();
+                    pending.opens.push_back(PendingPluginChannel {
+                        service_name: service.into(),
+                        sender: guard,
+                        wire_trust,
+                    });
+                    Ok(sender)
+                })
+            })
+        })
     }
 
     pub(crate) fn enqueue_topic(
@@ -694,18 +682,19 @@ impl SessionHandle {
         peer: ShortDeviceId,
         envelope: crate::domain::topic::TopicEnvelope,
     ) -> anyhow::Result<DeliveryReceipt> {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        anyhow::ensure!(self.is_active(), RouteRequestError::Inactive);
-        let entry = sessions
-            .get_mut(&peer)
-            .ok_or(RouteRequestError::Unauthenticated)?;
-        anyhow::ensure!(!entry.connections.is_empty() || !entry.topic_only.is_empty(), RouteRequestError::NotReady);
-        ensure_topic_capacity(entry, &envelope, self.routes.policy.limits)?;
-        entry.topics.retain(|topic| topic.delivery.is_queued());
-        let pending = PendingDelivery::new(envelope);
-        let receipt = pending.receipt();
-        entry.topics.push_back(PendingTopic { delivery: pending, audience: crate::domain::topic::TopicAudience::All });
-        Ok(receipt)
+        self.sessions.with(|sessions| {
+            anyhow::ensure!(self.is_active(), RouteRequestError::Inactive);
+            let entry = sessions
+                .get_mut(&peer)
+                .ok_or(RouteRequestError::Unauthenticated)?;
+            anyhow::ensure!(!entry.connections.is_empty() || !entry.topic_only.is_empty(), RouteRequestError::NotReady);
+            ensure_topic_capacity(entry, &envelope, self.routes.policy.limits)?;
+            entry.topics.retain(|topic| topic.delivery.is_queued());
+            let pending = PendingDelivery::new(envelope);
+            let receipt = pending.receipt();
+            entry.topics.push_back(PendingTopic { delivery: pending, audience: crate::domain::topic::TopicAudience::All });
+            Ok(receipt)
+        })
     }
 
     /// 一次广播在当前认证对端集合中全有或全无入队；返回接受发布的对端数量。
@@ -726,29 +715,31 @@ impl SessionHandle {
     pub(crate) fn broadcast_topic_to(
         &self, local_id: &str, envelope: crate::domain::topic::TopicEnvelope, audience: crate::domain::topic::TopicAudience,
     ) -> anyhow::Result<Vec<(ShortDeviceId, DeliveryReceipt)>> {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        anyhow::ensure!(self.is_active(), RouteRequestError::Inactive);
-        let has_topics = |entry: &PeerSessions| !entry.connections.is_empty()
-            || (audience == crate::domain::topic::TopicAudience::All && !entry.topic_only.is_empty());
-        for (peer, entry) in sessions.iter().filter(|(_, entry)| has_topics(entry)) {
-            ensure_topic_capacity(entry, &envelope, self.routes.policy.limits)?;
-            envelope.encode_sync(local_id, &[peer.to_string()])?;
-        }
-        let mut accepted = Vec::new();
-        for (peer, entry) in sessions.iter_mut().filter(|(_, entry)| has_topics(entry)) {
-            entry.topics.retain(|topic| topic.delivery.is_queued());
-            let pending = PendingDelivery::new(envelope.clone());
-            accepted.push((*peer, pending.receipt()));
-            entry.topics.push_back(PendingTopic { delivery: pending, audience });
-        }
-        Ok(accepted)
+        self.sessions.with(|sessions| {
+            anyhow::ensure!(self.is_active(), RouteRequestError::Inactive);
+            let has_topics = |entry: &PeerSessions| !entry.connections.is_empty()
+                || (audience == crate::domain::topic::TopicAudience::All && !entry.topic_only.is_empty());
+            for (peer, entry) in sessions.iter().filter(|(_, entry)| has_topics(entry)) {
+                ensure_topic_capacity(entry, &envelope, self.routes.policy.limits)?;
+                envelope.encode_sync(local_id, &[peer.to_string()])?;
+            }
+            let mut accepted = Vec::new();
+            for (peer, entry) in sessions.iter_mut().filter(|(_, entry)| has_topics(entry)) {
+                entry.topics.retain(|topic| topic.delivery.is_queued());
+                let pending = PendingDelivery::new(envelope.clone());
+                accepted.push((*peer, pending.receipt()));
+                entry.topics.push_back(PendingTopic { delivery: pending, audience });
+            }
+            Ok(accepted)
+        })
     }
 
     pub(crate) fn clear_topic(&self, key: &crate::domain::topic::TopicKey) {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        for entry in sessions.values_mut() {
-            entry.topics.retain(|topic| &topic.delivery.payload().key != key);
-        }
+        self.sessions.with(|sessions| {
+            for entry in sessions.values_mut() {
+                entry.topics.retain(|topic| &topic.delivery.payload().key != key);
+            }
+        });
     }
 }
 
@@ -781,33 +772,29 @@ impl SessionRegistration {
     pub(crate) fn mark_message_center_ready(&mut self, peer: &PeerIdentity) -> anyhow::Result<()> {
         anyhow::ensure!(self.mode == RegistrationMode::Initializing && self.peer == peer.short_id,
             "MessageCenter 就绪与待初始化连接不匹配");
-        let mut sessions = self.owner.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        anyhow::ensure!(self.owner.is_active(), "会话运行代次已经结束");
-        let entry = sessions.get_mut(&self.peer).ok_or_else(|| anyhow::anyhow!("待初始化连接已失效"))?;
-        anyhow::ensure!(entry.identity.cert_did == peer.cert_did, "MessageCenter 就绪证书身份不匹配");
-        let index = entry.initializing.iter().position(|mailbox| Arc::ptr_eq(mailbox, &self.mailbox))
-            .ok_or_else(|| anyhow::anyhow!("待初始化连接已失效"))?;
-        entry.initializing.remove(index);
-        if let Some(previous) = entry.connections.last() {
-            self.mailbox.lock().unwrap_or_else(|e| e.into_inner())
-                .append(&mut previous.lock().unwrap_or_else(|e| e.into_inner()));
-        }
-        entry.connections.push(self.mailbox.clone());
-        entry.identity = peer.clone();
-        self.mode = RegistrationMode::Full;
-        Ok(())
+        self.owner.sessions.with(|sessions| {
+            anyhow::ensure!(self.owner.is_active(), "会话运行代次已经结束");
+            let entry = sessions.get_mut(&self.peer).ok_or_else(|| anyhow::anyhow!("待初始化连接已失效"))?;
+            anyhow::ensure!(entry.identity.cert_did == peer.cert_did, "MessageCenter 就绪证书身份不匹配");
+            let index = entry.initializing.iter().position(|mailbox| Arc::ptr_eq(mailbox, &self.mailbox))
+                .ok_or_else(|| anyhow::anyhow!("待初始化连接已失效"))?;
+            entry.initializing.remove(index);
+            if let Some(previous) = entry.connections.last() {
+                let mut opens = previous.with(PeerMailbox::take_opens);
+                self.mailbox.with(|current| current.append_opens(&mut opens));
+            }
+            entry.connections.push(self.mailbox.clone());
+            entry.identity = peer.clone();
+            self.mode = RegistrationMode::Full;
+            Ok(())
+        })
     }
 
     pub fn take_open_requests(&self) -> Vec<PendingPluginChannel> {
         if !self.owner.is_active() || self.mode != RegistrationMode::Full {
             return Vec::new();
         }
-        self.mailbox
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .opens
-            .drain(..)
-            .collect()
+        self.mailbox.with(|mailbox| mailbox.opens.drain(..).collect())
     }
 
     pub fn take_topics(&self) -> Vec<crate::domain::topic::TopicEnvelope> {
@@ -816,78 +803,63 @@ impl SessionRegistration {
 
     pub fn claim_topics(&self) -> Vec<ClaimedDelivery<crate::domain::topic::TopicEnvelope>> {
         if !matches!(self.mode, RegistrationMode::Full | RegistrationMode::Topics) { return Vec::new(); }
-        let mut sessions = self
-            .owner
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if !self.owner.is_active() {
-            return Vec::new();
-        }
-        let Some(entry) = sessions.get_mut(&self.peer) else {
-            return Vec::new();
-        };
-        if !entry
-            .connections
-            .iter()
-            .rev()
-            .find(|mailbox| {
-                mailbox
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .prefer_topics
-            })
-            .or_else(|| entry.connections.last())
-            .or_else(|| entry.topic_only.last())
-            .is_some_and(|mailbox| Arc::ptr_eq(mailbox, &self.mailbox))
-        {
-            return Vec::new();
-        }
-        entry.topics.drain(..).filter_map(|topic| topic.delivery.claim()).collect()
+        self.owner.sessions.with(|sessions| {
+            if !self.owner.is_active() {
+                return Vec::new();
+            }
+            let Some(entry) = sessions.get_mut(&self.peer) else {
+                return Vec::new();
+            };
+            if !entry
+                .connections
+                .iter()
+                .rev()
+                .find(|mailbox| mailbox.with(|m| m.prefer_topics))
+                .or_else(|| entry.connections.last())
+                .or_else(|| entry.topic_only.last())
+                .is_some_and(|mailbox| Arc::ptr_eq(mailbox, &self.mailbox))
+            {
+                return Vec::new();
+            }
+            entry.topics.drain(..).filter_map(|topic| topic.delivery.claim()).collect()
+        })
     }
 }
 
 impl Drop for SessionRegistration {
     fn drop(&mut self) {
-        let mut sessions = self
-            .owner
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = sessions.get_mut(&self.peer) {
-            let connections = match self.mode {
-                RegistrationMode::Full => &mut entry.connections,
-                RegistrationMode::Initializing => &mut entry.initializing,
-                RegistrationMode::Topics => &mut entry.topic_only,
-                RegistrationMode::Direct => &mut entry.direct_only,
-            };
-            connections.retain(|mailbox| !Arc::ptr_eq(mailbox, &self.mailbox));
-            if let Some(next) = connections.last().filter(|_| self.mode == RegistrationMode::Full) {
-                next.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .append(&mut self.mailbox.lock().unwrap_or_else(|e| e.into_inner()));
-            }
-            // 只支持 Topic 的 BLE 链路仍在时，也不能继续使用最后一条 WLAN 物理会话的 RPC/Stream 邮箱。
-            if entry.connections.is_empty() && entry.direct_only.is_empty() && self.mode != RegistrationMode::Topics {
-                let peer = self.peer.to_string();
-                self.owner
-                    .routes
-                    .routes
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(|(key, _, _), mailbox| {
-                        if key != &peer { return true; }
-                        mailbox.close(CloseReason::PeerClosed);
-                        false
+        self.owner.sessions.with(|sessions| {
+            if let Some(entry) = sessions.get_mut(&self.peer) {
+                let connections = match self.mode {
+                    RegistrationMode::Full => &mut entry.connections,
+                    RegistrationMode::Initializing => &mut entry.initializing,
+                    RegistrationMode::Topics => &mut entry.topic_only,
+                    RegistrationMode::Direct => &mut entry.direct_only,
+                };
+                connections.retain(|mailbox| !Arc::ptr_eq(mailbox, &self.mailbox));
+                if let Some(next) = connections.last().filter(|_| self.mode == RegistrationMode::Full) {
+                    let mut opens = self.mailbox.with(PeerMailbox::take_opens);
+                    next.with(|target| target.append_opens(&mut opens));
+                }
+                // 只支持 Topic 的 BLE 链路仍在时，也不能继续使用最后一条 WLAN 物理会话的 RPC/Stream 邮箱。
+                if entry.connections.is_empty() && entry.direct_only.is_empty() && self.mode != RegistrationMode::Topics {
+                    let peer = self.peer.to_string();
+                    self.owner.routes.routes.with(|routes| {
+                        routes.retain(|(key, _, _), mailbox| {
+                            if key != &peer { return true; }
+                            mailbox.close(CloseReason::PeerClosed);
+                            false
+                        });
                     });
+                }
+                if entry.connections.is_empty() {
+                    entry.topics.retain(|topic| !entry.topic_only.is_empty() && topic.audience == crate::domain::topic::TopicAudience::All);
+                }
+                if entry.connections.is_empty() && entry.initializing.is_empty() && entry.topic_only.is_empty() && entry.direct_only.is_empty() {
+                    sessions.remove(&self.peer);
+                }
             }
-            if entry.connections.is_empty() {
-                entry.topics.retain(|topic| !entry.topic_only.is_empty() && topic.audience == crate::domain::topic::TopicAudience::All);
-            }
-            if entry.connections.is_empty() && entry.initializing.is_empty() && entry.topic_only.is_empty() && entry.direct_only.is_empty() {
-                sessions.remove(&self.peer);
-            }
-        }
+        });
     }
 }
 
@@ -906,11 +878,12 @@ impl PluginRouteGuard {
 
     /// 只允许当前数据工作者确认租约建立。过期或被替换的工作者不得发布成功状态。
     pub fn mark_established(&self) -> bool {
-        let routes = self.registry.routes.lock().unwrap_or_else(|error| error.into_inner());
-        if !self.registry.is_active() || !routes.get(&self.key).is_some_and(|current| Arc::ptr_eq(current, &self.mailbox)) {
-            return false;
-        }
-        self.mailbox.advance(ChannelState::Open)
+        self.registry.routes.with(|routes| {
+            if !self.registry.is_active() || !routes.get(&self.key).is_some_and(|current| Arc::ptr_eq(current, &self.mailbox)) {
+                return false;
+            }
+            self.mailbox.advance(ChannelState::Open)
+        })
     }
 
     pub(crate) fn mark_negotiating(&self) -> bool {
@@ -923,12 +896,13 @@ impl PluginRouteGuard {
 
     /// 领取后载荷不参与通道替换，工作者必须提交或由凭据自动结算。
     pub fn claim_pending(&self) -> Vec<ClaimedDelivery> {
-        let routes = self.registry.routes.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.registry.is_active() || !routes.get(&self.key)
-            .is_some_and(|current| Arc::ptr_eq(current, &self.mailbox)) {
-            return Vec::new();
-        }
-        self.mailbox.claim(self.sender().lease_id().key())
+        self.registry.routes.with(|routes| {
+            if !self.registry.is_active() || !routes.get(&self.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.mailbox)) {
+                return Vec::new();
+            }
+            self.mailbox.claim(self.sender().lease_id().key())
+        })
     }
 
     /// 旧消费者不能报告提交结果；仅保留兼容行为，凭据保守结算为未知。
@@ -939,18 +913,15 @@ impl PluginRouteGuard {
 
 impl Drop for PluginRouteGuard {
     fn drop(&mut self) {
-        let mut routes = self
-            .registry
-            .routes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if routes
-            .get(&self.key)
-            .is_some_and(|mailbox| Arc::ptr_eq(mailbox, &self.mailbox))
-        {
-            self.mailbox.abandoned();
-            routes.remove(&self.key);
-        }
+        self.registry.routes.with(|routes| {
+            if routes
+                .get(&self.key)
+                .is_some_and(|mailbox| Arc::ptr_eq(mailbox, &self.mailbox))
+            {
+                self.mailbox.abandoned();
+                routes.remove(&self.key);
+            }
+        });
     }
 }
 
@@ -1470,17 +1441,17 @@ mod tests {
         ));
         let peer = PeerIdentity::from_authenticated(Some("ABCDEF01"), "fixture-did", None).unwrap();
         let registration = handle.register(&peer).unwrap();
-        let first = handle.open_stream(peer.short_id, "fixture-stream").unwrap();
+        let first = handle.open_channel(peer.short_id, "fixture-stream", None, None).unwrap();
         first.close();
-        let second = handle.open_stream(peer.short_id, "fixture-stream").unwrap();
+        let second = handle.open_channel(peer.short_id, "fixture-stream", None, None).unwrap();
         second.close();
-        assert!(handle.open_stream(peer.short_id, "fixture-stream").is_err());
+        assert!(handle.open_channel(peer.short_id, "fixture-stream", None, None).is_err());
         let requests = registration.take_open_requests();
         assert_eq!(requests.len(), 2);
         assert!(requests.iter().all(
             |request| !request.sender.is_current() && request.sender.take_pending().is_empty()
         ));
-        let third = handle.open_stream(peer.short_id, "fixture-stream").unwrap();
+        let third = handle.open_channel(peer.short_id, "fixture-stream", None, None).unwrap();
         let live = registration.take_open_requests().pop().unwrap();
         assert!(live.sender.is_current());
         assert!(live.sender.take_pending().is_empty());

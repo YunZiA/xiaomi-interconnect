@@ -565,6 +565,8 @@ fn real_phone_physical_sync_empty_private_data_and_initial_connected_state() {
 
 #[test]
 fn interactive_preemption_and_explicit_close_release_ble_central_slot() {
+    use crate::sdk::{ConnectionTaskState, MediumKind};
+
     let authority = TestAuthority::new();
     let (client_profile, client_identity) = authority.identity("fixture-preempt");
     let (server_profile, server_identity) = authority.identity("fixture-preempt");
@@ -605,24 +607,23 @@ fn interactive_preemption_and_explicit_close_release_ble_central_slot() {
     client.start().unwrap();
     let endpoint = wait_endpoint(&client, server_short);
 
+    let has_ble_peer = || {
+        client.snapshot().message_center_peers.iter().any(|p| {
+            p.medium == MediumKind::Ble && p.peer.short_id == server_short
+        })
+    };
+
     // 1. 交互任务 enter_interactive() 必须抢占后台 BLE Central 会话并释放 GATT 锁。
     let task = client.connect_ble_peer(server_short).unwrap();
-    assert_eq!(task.wait_ready(Duration::from_secs(12)).state, crate::sdk::ConnectionTaskState::Ready);
-    assert!(
-        client
-            .snapshot()
-            .message_center_peers
-            .iter()
-            .any(|p| p.peer.short_id == server_short)
-    );
+    let ready = task.wait_ready(Duration::from_secs(12));
+    assert_eq!(ready.state, ConnectionTaskState::Ready);
+    assert!(has_ble_peer());
 
     let manager = client.ble_sessions().unwrap();
     let interactive_guard = manager.enter_interactive();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while task.snapshot().state != crate::sdk::ConnectionTaskState::Closed {
-        assert!(Instant::now() < deadline, "交互抢占未在超时前关闭 BLE Central 会话");
-        std::thread::sleep(Duration::from_millis(15));
-    }
+    let closed = task.wait_for_change(ready.revision, Duration::from_secs(3));
+    assert_eq!(closed.state, ConnectionTaskState::Closed);
+    assert!(!has_ble_peer());
     let acquired = crate::util::async_rt::block_on_borrowed(async {
         tokio::time::timeout(Duration::from_secs(2), manager.acquire_endpoint(&endpoint)).await
     });
@@ -632,15 +633,17 @@ fn interactive_preemption_and_explicit_close_release_ble_central_slot() {
 
     // 2. 宿主显式调用 task.close() 必须关闭已就绪会话并清理双方路由表。
     let task2 = client.connect_ble_peer(server_short).unwrap();
-    assert_eq!(task2.wait_ready(Duration::from_secs(12)).state, crate::sdk::ConnectionTaskState::Ready);
+    let ready = task2.wait_ready(Duration::from_secs(12));
+    assert_eq!(ready.state, ConnectionTaskState::Ready);
+    assert!(has_ble_peer());
     assert!(task2.close());
     assert!(!task2.close());
 
     let deadline = Instant::now() + Duration::from_secs(3);
-    while task2.snapshot().state != crate::sdk::ConnectionTaskState::Closed
-        || !client.snapshot().message_center_peers.is_empty()
-        || server.snapshot().authenticated_peers.contains(&client_short)
-    {
+    let closed = task2.wait_for_change(ready.revision, Duration::from_secs(3));
+    assert_eq!(closed.state, ConnectionTaskState::Closed);
+    assert!(client.snapshot().message_center_peers.is_empty());
+    while server.snapshot().authenticated_peers.contains(&client_short) {
         assert!(Instant::now() < deadline, "显式 close 未清理 BLE Central 会话与对端路由");
         std::thread::sleep(Duration::from_millis(15));
     }

@@ -4,9 +4,11 @@
 
 ## 依赖和命令
 
-身份设置由 `SettingsApi` 提供 `set_device_mode`、`set_transfer_preferences`。偏好提交携带界面所见的身份，拒绝跨身份写入。普通切换只加载已有材料。首次独立签发用单独确认的 `enrol_new_macbook` 和账号代次。扫码使用 `device_join_code`、`is_join_code_current`，只返回图片和展示校验值。设备详情通过 `cloud_peer_options` 获取候选并按本轮范围关联或解绑。所有接口共用进程内与类型化 IPC 的运行时实现，JSON v1 不提供签发、二维码或云关联写入入口。
+身份设置由 `SettingsApi` 提供 `set_device_mode`、`set_transfer_preferences`。偏好提交携带界面所见的身份，拒绝跨身份写入。普通切换只加载已有材料。首次独立签发用单独确认的 `enrol_new_macbook` 和账号代次。扫码使用 `device_join_code`、`is_join_code_current`，只返回图片和展示校验值。设备详情通过 `cloud_peer_options` 获取候选并按本轮范围关联或解绑。所有写操作统一经由 `AppClient`（进程内或强类型本地 IPC）执行；JSON v1 控制面仅保留 4 个只读诊断查询与 Unix `"activate"` 单实例唤醒，不提供任何写入入口。
 
-`src/application_api/` 是应用内 Rust 模块。页面使用应用模型、`AppResult<T>` 和业务句柄。应用接口调用 Runtime 并将其 `CommandError` 转为 `AppError`。双方共享独立的 `src/application_events.rs` 事件契约，Runtime 不引用应用接口。Runtime 在装配服务时注入实例级回调，服务只发送变更信号。协议对象、媒体工作者和连接租约由后端持有。
+`SettingsApi` 通过 `enrol_lan_receiver` 单独确认局域网接收证书的申请，通过 `set_lan_receiver` 启停已有档案。两个命令均检查小米电脑身份和账号代次。设置快照中的 `lan_receiver` 区分未登录、缺少或损坏的档案、关闭、等待主服务、启动失败和监听中。JSON v1 不开放证书申请。
+
+`src/application_api/` 是应用内 Rust 模块，对 `src/runtime/control_plane/` 零依赖（无线电与设备实时采样统一下沉至 `src/runtime/radio_diagnostics.rs`）。页面使用应用模型、`AppResult<T>` 和业务句柄。应用接口调用 Runtime 并将其 `CommandError` 转为 `AppError`。双方共享独立的 `src/application_events.rs` 事件契约，Runtime 不引用应用接口。Runtime 在装配服务时注入实例级回调，服务只发送变更信号。协议对象、媒体工作者和连接租约由后端持有。
 
 | 入口 | 契约 |
 | --- | --- |
@@ -62,15 +64,15 @@
 
 互传返回本地任务号表示已受理。等待接收、正在传输和等待完成确认分别对应独立阶段。字节传输完毕仍须等待业务确认，明确拒收映射为 `TransferRejected`，未确认的结果保留未知状态。响铃请求由远端应答确认，设备刷新返回后由设备订阅展示结果。
 
-互传的普通发送和单批「大文件直连」使用独立 IPC 命令。直连必须指定设备 ID、选择时的设备身份与账号代次，运行时在读取文件和执行传输前复核许可。旧版普通命令及 JSON v1 的 `mishare.send` 均沿用常规网络设置，不能隐式获得本批的切网权限。
+互传的普通发送和单批「大文件直连」使用独立强类型 IPC 命令。直连必须指定设备 ID、选择时的设备身份与账号代次，运行时在读取文件和执行传输前复核许可。普通发送沿用常规网络设置，不能隐式获得本批的切网权限；JSON v1 不再受理写命令。
 
 投屏启动以设备为目标。实际分配的每个窗口拥有一个本地 `SessionId`，同时保留设备 ID、屏幕编号、声音开关和阶段。窗口命令在操作簿锁内校验身份，换端口后旧请求返回 `Cancelled`。导航使用实际屏幕编号，刷新画面只触发对应 RTSP 流。主屏可切换发声端，应用窗口只能切换本地静音。关闭子屏不能撤销父级信令或兄弟窗口。整机停止是独立的显式操作。
 
 `AppError` 按稳定业务码和底层错误类型转换。需要登录或启用服务时，统一反馈入口请求工作台打开对应界面。设备离线时校正设备状态，主动取消静默结束，超时提示重试。内部错误向用户展示通用提示，诊断日志省略原始凭据、响应正文等信息。
 
-## v1 兼容与验收
+## v1 只读诊断兼容与验收
 
-Unix 的 `application_api/compat.rs` 处理本地唤醒、同用户校验、大小与并发限制以及响应口令脱敏。v1 路由保留在 `runtime/control_plane/`，与 Rust 入口复用 Runtime 业务命令和状态。方法、可访问的数据及权限范围见 [服务 API](../service_api.md)。
+Unix 的 `application_api/compat.rs` 处理本地 `"activate"` 单实例唤醒、同用户校验、大小与并发限制、只读诊断查询转发以及响应口令脱敏。`runtime/control_plane/` 仅保留 `service.snapshot`、`service.capabilities`、`plugin.capabilities`、`ui.full_snapshot` 四个只读诊断方法（其余方法一律返回 `unsupported_method`），写操作全部收敛至 `AppClient` / 强类型 IPC。方法与权限范围见 [服务 API](../service_api.md)。
 
 - `bash scripts/check_arch.sh` 检查桌面、业务服务、应用接口与 SDK 的依赖方向。新增业务需同时声明订阅来源、快照字段、错误映射和回归测试。
 - `bash scripts/verify.sh` 覆盖应用、SDK 独立依赖、核心特性组合和当前平台驱动。回环测试需要允许本机套接字。

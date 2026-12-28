@@ -326,7 +326,7 @@ impl FileTransferEngine {
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_millis() as u64;
-                    self.active_progress.write().unwrap().insert(
+                    self.active_progress.write()?.insert(
                         transfer_id.clone(),
                         TransferProgress {
                             transfer_id: transfer_id.clone(),
@@ -412,7 +412,7 @@ impl FileTransferEngine {
                         .min(st.total_bytes.max(chunk.offset + chunk.data.len() as i64));
 
                     let is_done = st.total_bytes == 0 || st.received_bytes >= st.total_bytes;
-                    if let Some(p) = self.active_progress.write().unwrap().get_mut(&st.transfer_id) {
+                    if let Some(p) = self.active_progress.write()?.get_mut(&st.transfer_id) {
                         p.transferred_bytes = st.received_bytes;
                         p.received_chunks = p.received_chunks.saturating_add(1);
                         p.speed_bps = self.sample_rate(&st.transfer_id, st.received_bytes);
@@ -548,8 +548,8 @@ impl FileTransferEngine {
         }
 
         let response = {
-            let mut tasks = self.pc_tasks.lock().unwrap();
-            let thumbnails = self.pc_thumbnails.lock().unwrap();
+            let mut tasks = self.pc_tasks.lock()?;
+            let thumbnails = self.pc_thumbnails.lock();
             route(&request, &mut tasks, &thumbnails)
         };
         tokio::select! {
@@ -575,12 +575,11 @@ impl FileTransferEngine {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let send_request_frame = {
-            let tasks = self.pc_tasks.lock().unwrap_or_else(|e| e.into_inner());
+            let tasks = self.pc_tasks.lock()?;
             if let Some(task) = tasks.task() {
                 if !task.thumbnail.is_empty() {
                     self.pc_thumbnails
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .insert(task.task_id.clone(), task.thumbnail.clone());
                 }
                 Some(ws_send_request(task, &task.sender_id, &task.sender_name))
@@ -668,7 +667,7 @@ impl FileTransferEngine {
                                 .and_then(serde_json::Value::as_i64)
                                 .unwrap_or(0) as i32;
                             {
-                                let mut tasks = self.pc_tasks.lock().unwrap();
+                                let mut tasks = self.pc_tasks.lock()?;
                                 if let Some(task) = tasks.task_mut() {
                                     if task.task_id == task_id {
                                         task.state = match status_type {

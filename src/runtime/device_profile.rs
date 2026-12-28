@@ -5,12 +5,9 @@ use crate::continuity::{
     identity::{bootstrap::BootstrapPaths, profile::LinuxDeviceProfile},
     sdk::host_adapter::{HostAdapter, HostSnapshot},
 };
-use crate::host::{
-    device_profile::{
-        derive_legacy_preferences, DeviceMode, DeviceProfileState, MacBookCredentials,
-        NetworkAdvancedSettings, TransferPreferences, WifiDirectMode,
-    },
-    lock_policy::lock_required,
+use crate::host::device_profile::{
+    derive_legacy_preferences, DeviceMode, DeviceProfileState, MacBookCredentials,
+    NetworkAdvancedSettings, TransferPreferences, WifiDirectMode,
 };
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
@@ -37,6 +34,7 @@ impl Runtime {
         let snapshot = self.sdk_host.snapshot();
         let mode = DeviceMode::from_device_type(snapshot.local_device.device_type).unwrap_or_default();
         let identity_ready = self.sdk_host.identity_enrolled();
+        let lan_receiver = self.lan_receiver_state(snapshot.account.as_ref());
         let macbook_credentials = match snapshot.account {
             None => MacBookCredentials::SignedOut,
             Some(_) if mode == DeviceMode::MacBook && identity_ready => MacBookCredentials::Ready,
@@ -64,6 +62,7 @@ impl Runtime {
             mode,
             identity_ready,
             macbook_credentials,
+            lan_receiver,
             wifi_direct_mode,
             network_advanced,
             preferences: derive_legacy_preferences(wifi_direct_mode, network_advanced),
@@ -160,7 +159,7 @@ impl Runtime {
     }
 
     pub(crate) fn set_device_mode(self: &Arc<Self>, next: DeviceMode) -> Result<()> {
-        let _account = lock_required(&self.account.credential_update, "账号更新事务")?;
+        let _account = self.account.credential_update.lock()?;
         ensure!(!self.is_closed(), "互联服务已关闭");
         let old = self.device_mode();
         if old == next { return Ok(()); }
@@ -197,7 +196,7 @@ impl Runtime {
         } else {
             (None, None)
         };
-        let _lifecycle = lock_required(&self.transport.lifecycle, "互联服务生命周期")?;
+        let _lifecycle = self.transport.lifecycle.lock()?;
         if changes_store {
             self.account.bootstrap_epoch.invalidate();
         }
@@ -214,11 +213,11 @@ impl Runtime {
                 };
                 self.sdk_host.replace_account(Some(&account.user_id))?;
                 self.transport.client.mark_account_ready();
-                *lock_required(&self.account.same_account_hash, "账号发现状态")? = None;
+                *self.account.same_account_hash.lock()? = None;
                 if let Some(profile) = profile {
                     self.bind_profile(profile)?;
                     self.write_account_cache_owner(&account.user_id)?;
-                    *lock_required(&self.account.same_account_hash, "账号发现状态")? = Some(account.account_hash);
+                    *self.account.same_account_hash.lock()? = Some(account.account_hash);
                     self.transport.client.mark_identity_ready();
                 } else {
                     self.replace_plugin_identity();
@@ -249,11 +248,8 @@ impl Runtime {
         self.stop_all_mirror_sessions();
         self.file_transfer.cancel_active_transfers();
         self.stop_xiaomi_inbound_service();
-        self.transport.mishare_tcp_listener.lock().unwrap_or_else(|e| e.into_inner()).stop();
-        self.transport.lan_cast_takeover.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.transport.mishare_tcp_listener.teardown(|listener| listener.stop());
         if changes_store {
-            self.transport.ble_learned_d2d.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            self.transport.ble_clipboard_peers.lock().unwrap_or_else(|e| e.into_inner()).clear();
             self.plugin_host.remote_file.clear_account_state();
             self.plugin_host.ringfind.impl_handle().clear_remote();
             crate::services::notify_trans::mipush_cloud::deactivate_account_session(&self.plugin_host.notify_trans.cloud);
@@ -293,7 +289,7 @@ impl Runtime {
         mode: DeviceMode,
         direct_mode: WifiDirectMode,
     ) -> Result<()> {
-        let _account = lock_required(&self.account.credential_update, "账号更新事务")?;
+        let _account = self.account.credential_update.lock()?;
         ensure!(mode == self.device_mode(), "设备身份已切换，请刷新后再试");
         self.update_config(|c| c.network_direct.set_wifi_direct_mode(mode, direct_mode))?;
         self.configure_transfer_channels()
@@ -305,7 +301,7 @@ impl Runtime {
         mode: DeviceMode,
         advanced: NetworkAdvancedSettings,
     ) -> Result<()> {
-        let _account = lock_required(&self.account.credential_update, "账号更新事务")?;
+        let _account = self.account.credential_update.lock()?;
         ensure!(mode == self.device_mode(), "设备身份已切换，请刷新后再试");
         self.update_config(|c| c.network_direct.set_network_advanced(mode, advanced))?;
         self.configure_transfer_channels()
@@ -317,7 +313,7 @@ impl Runtime {
         mode: DeviceMode,
         preferences: TransferPreferences,
     ) -> Result<()> {
-        let _account = lock_required(&self.account.credential_update, "账号更新事务")?;
+        let _account = self.account.credential_update.lock()?;
         ensure!(mode == self.device_mode(), "设备身份已切换，请刷新后再试");
         self.update_config(|c| c.network_direct.set_from_legacy_preferences(mode, preferences))?;
         self.configure_transfer_channels()
@@ -327,3 +323,4 @@ impl Runtime {
 #[cfg(test)]
 mod tests;
 mod enrolment;
+pub(super) mod lan_receiver;

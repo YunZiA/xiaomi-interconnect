@@ -1,13 +1,15 @@
 //! 设置弹窗的双栏布局。分类和标题固定，只有当前分页的内容参与滚动。
 
 use gpui::{
-    div, point, prelude::*, px, BoxShadow, Context, Div, FontWeight, MouseButton, Stateful, Window,
+    div, point, prelude::*, px, BoxShadow, Context, Div, FontWeight, MouseButton, Role, Stateful,
+    Window,
 };
 
 use super::{ControlCenterModal, ControlTab};
 use crate::gpui_app::components::{
-    scroll_view, ui_button, ui_grouped_card, ui_icon_button, ButtonSize, ButtonVariant,
-    FONT_BODY_LG, FONT_MD, RADIUS_CARD, RADIUS_CARD_SM, RADIUS_DIALOG,
+    scroll_view, ui_button, ui_grouped_card, ui_icon_button, ui_modal_dialog, ButtonSize,
+    ButtonVariant, IconButtonExt, FONT_BODY_LG, FONT_MD, RADIUS_CARD, RADIUS_CARD_SM,
+    RADIUS_DIALOG,
 };
 use crate::gpui_app::theme::ThemePalette;
 
@@ -119,6 +121,10 @@ impl ControlCenterModal {
                                 palette.text_secondary,
                                 palette,
                             )
+                            .with_hint(
+                                crate::i18n::tr("返回诊断", "Back to Diagnostics"),
+                                palette,
+                            )
                             .debug_selector(|| "diag-logs".into())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_logs(cx);
@@ -166,12 +172,13 @@ impl ControlCenterModal {
                     palette.text_secondary,
                     palette,
                 )
+                .with_hint(crate::i18n::tr("关闭设置", "Close Settings"), palette)
                 .debug_selector(|| "settings-close".into())
                 .rounded_full()
                 .on_click(cx.listener(|this, _, _, cx| this.close_control_modal(cx))),
             );
 
-        div()
+        let card = div()
             .id("control-center-card")
             .debug_selector(|| "settings-panel".into())
             .occlude()
@@ -209,7 +216,13 @@ impl ControlCenterModal {
                         "control-center-scroll",
                         div().px(px(INSET)).pb_5().child(content),
                     ))),
-            )
+            );
+
+        ui_modal_dialog(
+            "control-center-modal-a11y",
+            crate::i18n::tr("设置", "Settings"),
+            card,
+        )
     }
 
     fn sidebar(&self, palette: ThemePalette, cx: &mut Context<Self>) -> Div {
@@ -260,6 +273,9 @@ impl ControlCenterModal {
         div()
             .id(id)
             .debug_selector(|| id.into())
+            .role(Role::Tab)
+            .aria_selected(selected)
+            .aria_label(tab.title())
             .h(px(38.0))
             .rounded(px(RADIUS_CARD_SM))
             .px_3()

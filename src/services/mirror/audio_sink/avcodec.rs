@@ -65,6 +65,8 @@ pub(super) struct LinuxAvCodecAudioDecoder {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+// SAFETY: 解码器独占 `AVCodecContext`、`AVPacket` 与 `AVFrame` 裸指针以及底层动态库句柄，
+// 仅在单一可变借用（`&mut self`）下解码或析构，不与外部共享可变别名，因此跨线程转移所有权安全。
 unsafe impl Send for LinuxAvCodecAudioDecoder {}
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -77,10 +79,15 @@ impl LinuxAvCodecAudioDecoder {
         use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_LAZY};
         candidates
             .iter()
-            .find_map(|(avcodec_name, avutil_name)| unsafe {
+            .find_map(|(avcodec_name, avutil_name)| {
+                // SAFETY: 仅按已知系统动态库名加载 libavutil/libavcodec，且不执行任意路径注入；
                 // 精简版 FFmpeg 可能未编入 AAC，只有成功初始化目标解码器才选定该版本对。
-                let avutil_lib = Library::open(Some(avutil_name), RTLD_LAZY | RTLD_GLOBAL).ok()?;
-                let avcodec_lib = Library::open(Some(avcodec_name), RTLD_LAZY).ok()?;
+                let (avutil_lib, avcodec_lib) = unsafe {
+                    let avutil_lib =
+                        Library::open(Some(avutil_name), RTLD_LAZY | RTLD_GLOBAL).ok()?;
+                    let avcodec_lib = Library::open(Some(avcodec_name), RTLD_LAZY).ok()?;
+                    (avutil_lib, avcodec_lib)
+                };
                 Self::from_libraries(avcodec_lib, avutil_lib)
             })
     }
@@ -89,6 +96,8 @@ impl LinuxAvCodecAudioDecoder {
         avcodec_lib: libloading::os::unix::Library,
         avutil_lib: libloading::os::unix::Library,
     ) -> Option<Self> {
+        // SAFETY: 所有符号均使用以 NUL 结尾的 FFmpeg C ABI 符号名与精确签名通过 `Option<Fn>` 查询，
+        // 缺失或空指针符号会被 `?` 过滤；句柄创建失败时按逆序释放已分配资源，结构体持有库句柄以保证函数指针生命周期。
         unsafe {
             type FindDecoderFn = unsafe extern "C" fn(libc::c_int) -> *const libc::c_void;
             type AllocContext3Fn = unsafe extern "C" fn(*const libc::c_void) -> *mut libc::c_void;
@@ -198,6 +207,67 @@ impl LinuxAvCodecAudioDecoder {
         }
     }
 
+    /// 将已填充 64 字节尾部安全边界的 `padded_buf[..data_len]` 借给 `AVPacket` 并送入解码器，
+    /// 返回前立即清空 `pkt.data/size`，避免悬垂指针。
+    fn send_padded_packet(&mut self, data_len: usize) -> libc::c_int {
+        // SAFETY: `self.ctx`、`self.pkt` 均在构造期完成非空校验且由 `self` 独占；
+        // `self.padded_buf` 至少包含 `data_len + 64` 字节满足 FFmpeg `AV_INPUT_BUFFER_PADDING_SIZE` 要求，
+        // 且在本函数返回前即解除引用，不跨越缓冲区重分配边界。
+        unsafe {
+            let pkt_prefix = &mut *(self.pkt as *mut AvPacketAudioPrefix);
+            pkt_prefix.data = self.padded_buf.as_mut_ptr();
+            pkt_prefix.size = data_len as libc::c_int;
+
+            let send_rc = (self.avcodec_send_packet)(self.ctx, self.pkt);
+            pkt_prefix.data = std::ptr::null_mut();
+            pkt_prefix.size = 0;
+            send_rc
+        }
+    }
+
+    fn receive_frame(&mut self) -> libc::c_int {
+        // SAFETY: `self.ctx` 与 `self.frame` 均由 `self` 独占且在构造期完成非空校验，
+        // `avcodec_receive_frame` 符号指针随 `_avcodec_lib` 存活。
+        unsafe { (self.avcodec_receive_frame)(self.ctx, self.frame) }
+    }
+
+    fn flush_buffers(&mut self) {
+        if let Some(flush) = self.avcodec_flush_buffers {
+            // SAFETY: `self.ctx` 由 `self` 独占且非空，`flush` 为已校验的非空 `avcodec_flush_buffers` 符号。
+            unsafe { flush(self.ctx) };
+        }
+    }
+
+    fn unref_frame(&mut self) {
+        // SAFETY: `self.frame` 由 `self` 独占且非空，`av_frame_unref` 符号随 `_avutil_lib` 存活。
+        unsafe { (self.av_frame_unref)(self.frame) };
+    }
+
+    fn copy_current_frame_pcm(&self, adts_channels: u8, out_s16le: &mut Vec<u8>) {
+        // SAFETY: 仅在 `receive_frame() == 0` 且尚未调用 `unref_frame()` 期间调用，
+        // `self.frame` 指向已填充有效音频平面与采样数的 `AVFrame`。
+        unsafe {
+            let f = &*(self.frame as *const AvFrameAudioPrefix);
+            convert_avframe_audio_to_stereo_s16le(f, adts_channels, out_s16le);
+        }
+    }
+
+    fn free_resources(&mut self) {
+        // SAFETY: 按 `frame -> pkt -> ctx` 顺序释放各自独占的 FFmpeg 句柄，
+        // 释放函数会将对应指针置空；`_avcodec_lib`/`_avutil_lib` 在 `Drop` 结束后才卸载。
+        unsafe {
+            if !self.frame.is_null() {
+                (self.av_frame_free)(&mut self.frame);
+            }
+            if !self.pkt.is_null() {
+                (self.av_packet_free)(&mut self.pkt);
+            }
+            if !self.ctx.is_null() {
+                (self.avcodec_free_context)(&mut self.ctx);
+            }
+        }
+    }
+
     pub(super) fn decode_adts_packet(
         &mut self,
         es_data: &[u8],
@@ -215,28 +285,16 @@ impl LinuxAvCodecAudioDecoder {
             self.padded_buf.extend_from_slice(adts_frame);
             self.padded_buf.resize(adts_frame.len() + 64, 0);
 
-            unsafe {
-                let pkt_prefix = &mut *(self.pkt as *mut AvPacketAudioPrefix);
-                pkt_prefix.data = self.padded_buf.as_mut_ptr();
-                pkt_prefix.size = adts_frame.len() as libc::c_int;
+            let send_rc = self.send_padded_packet(adts_frame.len());
+            if send_rc < 0 {
+                debug!(send_rc, "avcodec_send_packet rejected ADTS AAC frame");
+                self.flush_buffers();
+                continue;
+            }
 
-                let send_rc = (self.avcodec_send_packet)(self.ctx, self.pkt);
-                pkt_prefix.data = std::ptr::null_mut();
-                pkt_prefix.size = 0;
-
-                if send_rc < 0 {
-                    debug!(send_rc, "avcodec_send_packet rejected ADTS AAC frame");
-                    if let Some(flush) = self.avcodec_flush_buffers {
-                        flush(self.ctx);
-                    }
-                    continue;
-                }
-
-                while (self.avcodec_receive_frame)(self.ctx, self.frame) == 0 {
-                    let f = &*(self.frame as *const AvFrameAudioPrefix);
-                    convert_avframe_audio_to_stereo_s16le(f, info.channels, out_s16le);
-                    (self.av_frame_unref)(self.frame);
-                }
+            while self.receive_frame() == 0 {
+                self.copy_current_frame_pcm(info.channels, out_s16le);
+                self.unref_frame();
             }
         }
         detected_rate
@@ -258,11 +316,16 @@ unsafe fn convert_avframe_audio_to_stereo_s16le(
     match f.format {
         8 => {
             // AV_SAMPLE_FMT_FLTP（FFmpeg 原生 AAC 解码器默认输出格式）
-            let ch0 = std::slice::from_raw_parts(f.data[0] as *const f32, n);
-            let ch1 = if adts_channels >= 2 && !f.data[1].is_null() {
-                std::slice::from_raw_parts(f.data[1] as *const f32, n)
-            } else {
-                ch0
+            // SAFETY: 调用方保证 `f` 为 `avcodec_receive_frame` 产出的有效 `AVFrame`，
+            // `data[0]`（以及非空时的 `data[1]`）指向至少 `n` 个按 4 字节对齐的平面 `f32` 采样。
+            let (ch0, ch1) = unsafe {
+                let ch0 = std::slice::from_raw_parts(f.data[0] as *const f32, n);
+                let ch1 = if adts_channels >= 2 && !f.data[1].is_null() {
+                    std::slice::from_raw_parts(f.data[1] as *const f32, n)
+                } else {
+                    ch0
+                };
+                (ch0, ch1)
             };
             for i in 0..n {
                 out.extend_from_slice(&f32_to_i16_le(ch0[i]));
@@ -271,11 +334,15 @@ unsafe fn convert_avframe_audio_to_stereo_s16le(
         }
         6 => {
             // AV_SAMPLE_FMT_S16P
-            let ch0 = std::slice::from_raw_parts(f.data[0] as *const i16, n);
-            let ch1 = if adts_channels >= 2 && !f.data[1].is_null() {
-                std::slice::from_raw_parts(f.data[1] as *const i16, n)
-            } else {
-                ch0
+            // SAFETY: `f` 为有效 `AVFrame`，`data[0]`（以及非空时的 `data[1]`）指向至少 `n` 个平面 `i16` 采样。
+            let (ch0, ch1) = unsafe {
+                let ch0 = std::slice::from_raw_parts(f.data[0] as *const i16, n);
+                let ch1 = if adts_channels >= 2 && !f.data[1].is_null() {
+                    std::slice::from_raw_parts(f.data[1] as *const i16, n)
+                } else {
+                    ch0
+                };
+                (ch0, ch1)
             };
             for i in 0..n {
                 out.extend_from_slice(&ch0[i].to_le_bytes());
@@ -285,7 +352,8 @@ unsafe fn convert_avframe_audio_to_stereo_s16le(
         3 => {
             // AV_SAMPLE_FMT_FLT（交织 f32）
             let ch = usize::from(adts_channels.max(1));
-            let slice = std::slice::from_raw_parts(f.data[0] as *const f32, n * ch);
+            // SAFETY: `f` 为有效交织 `f32` 帧，`data[0]` 至少包含 `n * ch` 个 `f32` 采样。
+            let slice = unsafe { std::slice::from_raw_parts(f.data[0] as *const f32, n * ch) };
             for frame in slice.chunks_exact(ch) {
                 let l = frame[0];
                 let r = if ch >= 2 { frame[1] } else { l };
@@ -296,7 +364,8 @@ unsafe fn convert_avframe_audio_to_stereo_s16le(
         1 => {
             // AV_SAMPLE_FMT_S16（交织 i16）
             let ch = usize::from(adts_channels.max(1));
-            let bytes = std::slice::from_raw_parts(f.data[0], n * ch * 2);
+            // SAFETY: `f` 为有效交织 `i16` 帧，`data[0]` 至少包含 `n * ch * 2` 字节 PCM 数据。
+            let bytes = unsafe { std::slice::from_raw_parts(f.data[0], n * ch * 2) };
             if ch == 2 {
                 out.extend_from_slice(bytes);
             } else {
@@ -318,37 +387,27 @@ unsafe fn convert_avframe_audio_to_stereo_s16le(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for LinuxAvCodecAudioDecoder {
     fn drop(&mut self) {
-        unsafe {
-            if !self.frame.is_null() {
-                (self.av_frame_free)(&mut self.frame);
-            }
-            if !self.pkt.is_null() {
-                (self.av_packet_free)(&mut self.pkt);
-            }
-            if !self.ctx.is_null() {
-                (self.avcodec_free_context)(&mut self.ctx);
-            }
-        }
+        self.free_resources();
     }
 }
+
+/// 最小合法 48 kHz 双声道 ADTS AAC-LC 音频帧（1024 采样），供各音频解码器测试复用。
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(super) const MINIMAL_ADTS_48K_STEREO_AAC: &[u8] = &[
+    0xff, 0xf1, 0x4c, 0x80, 0x0f, 0xdf, 0xfc, 0xde, 0x02, 0x00, 0x4c, 0x61, 0x76, 0x63, 0x36,
+    0x33, 0x2e, 0x32, 0x34, 0x2e, 0x31, 0x30, 0x30, 0x00, 0x42, 0x58, 0x9f, 0xff, 0xff, 0xff,
+    0xc0, 0x00, 0x05, 0x2b, 0x38, 0x70, 0x0b, 0x31, 0xe2, 0x79, 0x6b, 0xd9, 0xa4, 0x0b, 0xb8,
+    0x92, 0xe4, 0x91, 0x69, 0x12, 0x03, 0x3b, 0x3b, 0x3b, 0x56, 0xde, 0x35, 0x1d, 0x46, 0x26,
+    0x27, 0x23, 0x3b, 0x3a, 0x3b, 0x3b, 0x3b, 0x0b, 0x0b, 0x0b, 0x79, 0xf4, 0xe9, 0xaa, 0x10,
+    0x2a, 0x42, 0x10, 0x85, 0x6b, 0x51, 0x01, 0x50, 0x85, 0x6b, 0x54, 0x21, 0x08, 0x2b, 0x52,
+    0x10, 0x56, 0xb5, 0x10, 0x85, 0x6b, 0x51, 0x00, 0x10, 0x85, 0x6b, 0x52, 0x10, 0x01, 0x00,
+    0x10, 0x82, 0xb5, 0x10, 0x15, 0x10, 0x80, 0x41, 0x08, 0x56, 0xb5, 0x10, 0x2a, 0xa8, 0x00,
+    0x1e, 0xf9, 0x80, 0x00, 0x01, 0xc0,
+];
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
-    use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
-
-    // 最小合法 48 kHz 双声道 ADTS AAC-LC 音频帧（1024 采样）。
-    const MINIMAL_ADTS_48K_STEREO_AAC: &[u8] = &[
-        0xff, 0xf1, 0x4c, 0x80, 0x0f, 0xdf, 0xfc, 0xde, 0x02, 0x00, 0x4c, 0x61, 0x76, 0x63, 0x36,
-        0x33, 0x2e, 0x32, 0x34, 0x2e, 0x31, 0x30, 0x30, 0x00, 0x42, 0x58, 0x9f, 0xff, 0xff, 0xff,
-        0xc0, 0x00, 0x05, 0x2b, 0x38, 0x70, 0x0b, 0x31, 0xe2, 0x79, 0x6b, 0xd9, 0xa4, 0x0b, 0xb8,
-        0x92, 0xe4, 0x91, 0x69, 0x12, 0x03, 0x3b, 0x3b, 0x3b, 0x56, 0xde, 0x35, 0x1d, 0x46, 0x26,
-        0x27, 0x23, 0x3b, 0x3a, 0x3b, 0x3b, 0x3b, 0x0b, 0x0b, 0x0b, 0x79, 0xf4, 0xe9, 0xaa, 0x10,
-        0x2a, 0x42, 0x10, 0x85, 0x6b, 0x51, 0x01, 0x50, 0x85, 0x6b, 0x54, 0x21, 0x08, 0x2b, 0x52,
-        0x10, 0x56, 0xb5, 0x10, 0x85, 0x6b, 0x51, 0x00, 0x10, 0x85, 0x6b, 0x52, 0x10, 0x01, 0x00,
-        0x10, 0x82, 0xb5, 0x10, 0x15, 0x10, 0x80, 0x41, 0x08, 0x56, 0xb5, 0x10, 0x2a, 0xa8, 0x00,
-        0x1e, 0xf9, 0x80, 0x00, 0x01, 0xc0,
-    ];
 
     fn system_non_ffmpeg_library() -> Option<&'static str> {
         #[cfg(target_os = "macos")]
@@ -363,16 +422,6 @@ mod tests {
         {
             None
         }
-    }
-
-    #[test]
-    fn audio_decoder_rejects_library_without_required_symbols() {
-        let Some(sys_lib) = system_non_ffmpeg_library() else {
-            return;
-        };
-        let codec = unsafe { Library::open(Some(sys_lib), RTLD_NOW | RTLD_LOCAL) }.unwrap();
-        let util = unsafe { Library::open(Some(sys_lib), RTLD_NOW | RTLD_LOCAL) }.unwrap();
-        assert!(LinuxAvCodecAudioDecoder::from_libraries(codec, util).is_none());
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub(super) fn enable_tcp_quickack(stream: &TcpStream) {
     {
         use std::os::fd::AsRawFd;
         let one: libc::c_int = 1;
+        // SAFETY: `stream.as_raw_fd()` 为当前存活 TCP 套接字描述符，`&one` 指向有效 `c_int` 选项值。
         unsafe {
             let _ = libc::setsockopt(
                 stream.as_raw_fd(),
@@ -241,8 +242,7 @@ pub(super) fn run_rtsp_sink_loop(
     stop_flag: Arc<AtomicBool>,
     idr_requested: Arc<AtomicBool>,
     audio_enabled: Arc<AtomicBool>,
-    rtsp_phase: Arc<RwLock<Option<RtspPhase>>>,
-    negotiated: Arc<RwLock<Option<NegotiatedWfdParams>>>,
+    metadata: Arc<CriticalRwLock<super::miplay_sink::StreamMetadata>>,
     video_frames: Arc<AtomicU64>,
     audio_frames: Arc<AtomicU64>,
     keyframes: Arc<AtomicU64>,
@@ -439,7 +439,9 @@ pub(super) fn run_rtsp_sink_loop(
                                     // 统计快照不持有实际解密所需的密钥或 IV。
                                     stats_params.aes_key = None;
                                     stats_params.aes_iv = None;
-                                    *negotiated.write().unwrap() = Some(stats_params);
+                                    if let Ok(mut meta) = metadata.write() {
+                                        meta.negotiated = Some(stats_params);
+                                    }
                                     ts_demux.set_default_video_codec(rtsp.negotiated().video_codec);
                                     let neg_audio_codec = if rtsp
                                         .negotiated()
@@ -502,7 +504,9 @@ pub(super) fn run_rtsp_sink_loop(
                                     }) {
                                         break;
                                     }
-                                    *rtsp_phase.write().unwrap() = Some(rtsp.phase());
+                                    if let Ok(mut meta) = metadata.write() {
+                                        meta.rtsp_phase = Some(rtsp.phase());
+                                    }
                                     played |= rtsp.phase() == RtspPhase::Playing;
                                 }
                                 Err(err) => {
@@ -582,7 +586,9 @@ pub(super) fn run_rtsp_sink_loop(
         let teardown = rtsp.build_teardown_request();
         let _ = stream.write_all(&teardown);
     }
-    *rtsp_phase.write().unwrap() = Some(RtspPhase::Teardown);
+    if let Ok(mut meta) = metadata.write() {
+        meta.rtsp_phase = Some(RtspPhase::Teardown);
+    }
     streaming.store(false, Ordering::Release);
     crate::services::mirror::wgpu_window::notify_mirror_window_closed(
         &context, &source_ip, &stop_flag,

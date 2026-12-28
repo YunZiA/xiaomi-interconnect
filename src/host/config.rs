@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use super::device_profile::{DeviceMode, NetworkDirectSettings, TransferSettings};
+use super::notification_preferences::NotificationPreferences;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -13,8 +14,8 @@ pub struct AppConfig {
     pub persist_clipboard_history: bool,
     #[serde(default = "default_ttl_seconds")]
     pub ttl_seconds: i64,
-    #[serde(default = "default_notifications_enabled")]
-    pub notifications_enabled: bool,
+    #[serde(flatten)]
+    pub(crate) notification_preferences: NotificationPreferences,
     #[serde(default = "default_tray_flash_enabled")]
     pub tray_flash_enabled: bool,
     /// 跨设备流转总开关：控制本地设备发现、广播与全部互联服务（剪贴板/互传/通知/投屏/响铃等）的启停。
@@ -73,10 +74,6 @@ fn default_persist_clipboard_history() -> bool {
 
 fn default_ttl_seconds() -> i64 {
     DEFAULT_TTL_SECONDS
-}
-
-fn default_notifications_enabled() -> bool {
-    true
 }
 
 fn default_tray_flash_enabled() -> bool {
@@ -199,7 +196,7 @@ impl AppConfig {
             max_history: DEFAULT_MAX_HISTORY,
             persist_clipboard_history: true,
             ttl_seconds: DEFAULT_TTL_SECONDS,
-            notifications_enabled: true,
+            notification_preferences: NotificationPreferences::default(),
             tray_flash_enabled: true,
             cross_device_flow_enabled: true,
             notification_relay_enabled: true,
@@ -340,6 +337,70 @@ mod tests {
         derive_legacy_preferences, migrate_legacy_preferences, NetworkAdvancedSettings,
         TransferPreferences, WifiDirectMode,
     };
+    use crate::host::notification_preferences::NotificationCategory;
+
+    #[test]
+    fn notification_preferences_preserve_legacy_keys_and_isolate_invalid_values() {
+        use NotificationCategory::{Clipboard, MiShare, PhoneNotification, RingFind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut config = AppConfig::load_or_default(dir.path().to_owned());
+        config.cross_device_flow_enabled = false;
+        config.notification_preferences.enabled = false;
+        let mut legacy = serde_json::to_value(&config).unwrap();
+        assert_eq!(legacy["notifications_enabled"], false);
+        assert!(legacy.get("notification_preferences").is_none());
+        let keys = [
+            ("clipboard_notification_enabled", Clipboard),
+            ("mishare_notification_enabled", MiShare),
+            ("phone_notification_enabled", PhoneNotification),
+            ("ringfind_notification_enabled", RingFind),
+        ];
+        for (key, _) in keys {
+            assert_eq!(
+                legacy.as_object_mut().unwrap().remove(key),
+                Some(true.into())
+            );
+        }
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        let loaded = AppConfig::load_or_default(dir.path().to_owned());
+        assert_eq!(
+            loaded.notification_preferences,
+            config.notification_preferences
+        );
+
+        let mut missing_master = legacy.clone();
+        missing_master
+            .as_object_mut()
+            .unwrap()
+            .remove("notifications_enabled");
+        let restored: AppConfig = serde_json::from_value(missing_master).unwrap();
+        assert_eq!(restored.notification_preferences, Default::default());
+        let mut invalid_master = legacy.clone();
+        invalid_master["notifications_enabled"] = serde_json::Value::Null;
+        let restored: AppConfig = serde_json::from_value(invalid_master).unwrap();
+        assert_eq!(
+            restored.notification_preferences,
+            config.notification_preferences
+        );
+
+        for (key, category) in keys {
+            for invalid in [serde_json::Value::Null, "false".into(), 1.into()] {
+                let mut damaged = legacy.clone();
+                damaged[key] = invalid;
+                let bytes = serde_json::to_vec(&damaged).unwrap();
+                std::fs::write(&path, &bytes).unwrap();
+                let restored = AppConfig::load_or_default(dir.path().to_owned());
+                assert_eq!(restored.device_id, config.device_id);
+                assert!(!restored.cross_device_flow_enabled);
+                let mut expected = config.notification_preferences;
+                expected.set(category, false);
+                assert_eq!(restored.notification_preferences, expected, "{key}");
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            }
+        }
+    }
 
     #[test]
     fn migration_preserves_unrelated_settings_and_legacy_files() {

@@ -10,7 +10,8 @@ use gpui::{
 use crate::application_api::{DeviceInfo, RemoteFileCategory};
 use crate::gpui_app::components::{
     reset_scroll, ui_button, ui_icon_button, ui_segmented_control, virtual_scroll_list_parts,
-    ButtonSize, ButtonVariant, SegmentedOption, SegmentedSize, FONT_CAPTION, RADIUS_CARD_SM,
+    ButtonSize, ButtonVariant, IconButtonExt, SegmentedOption, SegmentedSize, FONT_CAPTION,
+    RADIUS_CARD_SM,
 };
 use crate::gpui_app::store::{ConfirmGuard, ViewServices};
 use crate::gpui_app::text_input::{TextInput, TextInputEvent};
@@ -27,10 +28,18 @@ mod connection;
 mod name_editor;
 mod row;
 mod toolbar;
-#[cfg(all(test, debug_assertions))]
-mod toolbar_tests;
 use name_editor::NameEdit;
 use toolbar::ToolbarMenu;
+
+/// 批量上传完成后的结果摘要，用于部分失败或全部失败时保留原因并支持一键重试失败项。
+#[derive(Clone, Debug)]
+pub(super) struct UploadBatchReport {
+    pub(super) device_id: String,
+    pub(super) device_name: String,
+    pub(super) remote_dir: String,
+    pub(super) succeeded: usize,
+    pub(super) failures: Vec<(PathBuf, String)>,
+}
 
 pub(crate) struct RemoteFilesView {
     services: ViewServices,
@@ -43,6 +52,7 @@ pub(crate) struct RemoteFilesView {
     remote_file_states: Vec<crate::application_api::RemoteDeviceFileState>,
     remote_file_entries: Arc<Vec<crate::application_api::RemoteFileEntry>>,
     remote_file_loading: bool,
+    last_upload_report: Option<UploadBatchReport>,
     name_edit: Option<NameEdit>,
     toolbar_menu: Option<ToolbarMenu>,
     name_input: Entity<TextInput>,
@@ -102,6 +112,7 @@ impl RemoteFilesView {
                 this.remote_file_states.clear();
                 this.remote_file_entries = Arc::default();
                 this.remote_file_loading = false;
+                this.last_upload_report = None;
                 this.name_edit = None;
                 this.toolbar_menu = None;
                 this.confirm.clear();
@@ -110,6 +121,16 @@ impl RemoteFilesView {
                 this.name_input
                     .update(cx, |i, cx| i.set_text_silent("", cx));
                 this.set_busy_message(None, cx);
+            } else if *domain == Domain::Device && this.toolbar_menu == Some(ToolbarMenu::Add) {
+                let has_device = this
+                    .snapshot(cx)
+                    .devices
+                    .iter()
+                    .any(|d| d.supports_remote_files())
+                    || !this.remote_file_states.is_empty();
+                if !has_device {
+                    this.toolbar_menu = None;
+                }
             }
             cx.notify();
         })
@@ -125,6 +146,7 @@ impl RemoteFilesView {
             remote_file_states: Vec::new(),
             remote_file_entries: Arc::default(),
             remote_file_loading: false,
+            last_upload_report: None,
             name_edit: None,
             toolbar_menu: None,
             name_input,
@@ -182,6 +204,7 @@ impl WorkspacePage for RemoteFilesView {
         self.close_popovers(cx);
         self.request_generation = self.request_generation.wrapping_add(1);
         self.remote_file_loading = false;
+        self.last_upload_report = None;
         self.name_edit = None;
     }
     fn has_open_popover(&self) -> bool {
@@ -229,67 +252,6 @@ impl Render for RemoteFilesView {
             window.appearance(),
         );
         self.render_remote_files_view(palette, f32::from(window.bounds().size.width), cx)
-    }
-}
-
-#[cfg(test)]
-mod entity_tests {
-    use super::*;
-    use crate::application_api::AppSnapshot;
-    use crate::gpui_app::store::test_support::TestBackend;
-    use gpui::TestAppContext;
-
-    #[gpui::test]
-    fn directory_renderers_share_the_loaded_entries(cx: &mut TestAppContext) {
-        let backend = TestBackend::new();
-        let view = cx.new(|cx| {
-            let services =
-                ViewServices::with_snapshot(backend.client.clone(), AppSnapshot::default(), cx);
-            RemoteFilesView::new(services, cx)
-        });
-        view.update(cx, |view, cx| {
-            view.remote_file_entries = Arc::new(
-                (0..1000)
-                    .map(|i| crate::application_api::RemoteFileEntry {
-                        name: format!("示例-{i}"),
-                        path: format!("/sdcard/示例-{i}"),
-                        parent_path: "/sdcard".into(),
-                        is_dir: true,
-                        size: 0,
-                        category: RemoteFileCategory::All,
-                        mirror_resource_url: None,
-                        local_cache_path: None,
-                    })
-                    .collect(),
-            );
-            let entries = Arc::downgrade(&view.remote_file_entries);
-            let palette = ThemePalette::resolve(Default::default(), gpui::WindowAppearance::Light);
-            let _first = view.render_remote_files_view(palette, 850., cx);
-            let _second = view.render_remote_files_view(palette, 1000., cx);
-            // 两帧尚未绘制时，虚拟行回调与页面共同持有同一份目录。
-            assert_eq!(entries.strong_count(), 3);
-            view.remote_file_entries = Arc::default();
-            assert_eq!(entries.upgrade().unwrap().len(), 1000);
-            assert!(view.remote_file_entries.is_empty());
-        });
-    }
-
-    #[gpui::test]
-    fn stale_directory_results_cannot_replace_new_search(cx: &mut TestAppContext) {
-        let backend = TestBackend::new();
-        let view = cx.new(|cx| {
-            let services =
-                ViewServices::with_snapshot(backend.client.clone(), AppSnapshot::default(), cx);
-            RemoteFilesView::new(services, cx)
-        });
-        view.update(cx, |view, cx| {
-            let directory = view.begin_request(cx);
-            let search = view.begin_request(cx);
-            assert!(!view.finish_request(directory, cx));
-            assert!(view.remote_file_loading);
-            assert!(view.finish_request(search, cx));
-            assert!(!view.remote_file_loading);
-        });
     }
 }
 
@@ -430,6 +392,9 @@ impl RemoteFilesView {
         let dev_id_for_rows = selected_dev_id.clone();
 
         let has_eligible_devices = !device_options.is_empty();
+        let can_upload = has_eligible_devices && !selected_dev_id.is_empty();
+        let drop_dev_name = selected_dev_name.clone();
+        let drop_cur_path = cur_path.clone();
         let connection = div()
             .debug_selector(|| "rf-connection".into())
             .ml_auto()
@@ -487,8 +452,14 @@ impl RemoteFilesView {
             .scoped_page(
                 SidebarNavItem::RemoteFiles,
                 palette,
-                self.toolbar(selected_dev_name, active_state.as_ref(), palette, cx),
-                self.toolbar_menu(device_options, &selected_dev_id, palette, cx),
+                self.toolbar(
+                    selected_dev_name,
+                    active_state.as_ref(),
+                    can_upload,
+                    palette,
+                    cx,
+                ),
+                self.toolbar_menu(device_options, &selected_dev_id, can_upload, palette, cx),
                 cx,
             )
             .bg(palette.list_canvas)
@@ -535,6 +506,7 @@ impl RemoteFilesView {
                         palette.text_primary,
                         palette,
                     )
+                    .with_hint(tr("返回上一级目录", "Parent folder"), palette)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.navigate_remote_parent_dir(dev_id_for_up_bar.clone(), cx);
                     })),
@@ -599,7 +571,152 @@ impl RemoteFilesView {
                 )
             })
             .child(connection);
+        let upload_report_banner = self
+            .last_upload_report
+            .as_ref()
+            .filter(|report| !report.failures.is_empty())
+            .map(|report| {
+                let failed = report.failures.len();
+                let first_reason = report
+                    .failures
+                    .first()
+                    .map(|(_, reason)| reason.as_str())
+                    .unwrap_or_default();
+                let all_failed = report.succeeded == 0;
+                let summary = if all_failed {
+                    match current_locale() {
+                        Locale::ZhCn => format!("上传失败（共 {failed} 个文件）：{first_reason}"),
+                        Locale::EnUs => format!("Upload failed ({failed} file(s)): {first_reason}"),
+                    }
+                } else {
+                    match current_locale() {
+                        Locale::ZhCn => format!(
+                            "已上传 {} 个，{failed} 个失败（{} · {}）：{first_reason}",
+                            report.succeeded, report.device_name, report.remote_dir
+                        ),
+                        Locale::EnUs => format!(
+                            "Uploaded {}, {failed} failed ({} · {}): {first_reason}",
+                            report.succeeded, report.device_name, report.remote_dir
+                        ),
+                    }
+                };
+                div()
+                    .debug_selector(|| "rf-upload-report".into())
+                    .flex_shrink_0()
+                    .mx(layout.inset)
+                    .mb_3()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(RADIUS_CARD_SM))
+                    .bg(if all_failed {
+                        palette.danger_bg
+                    } else {
+                        palette.warning_bg
+                    })
+                    .border_1()
+                    .border_color(if all_failed {
+                        palette.danger.opacity(0.35)
+                    } else {
+                        palette.warning.opacity(0.35)
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(FONT_CAPTION))
+                            .text_color(if all_failed {
+                                palette.danger
+                            } else {
+                                palette.warning_fg
+                            })
+                            .child(summary),
+                    )
+                    .child(
+                        ui_button(
+                            "rf-upload-retry-btn",
+                            if all_failed {
+                                tr("重试", "Retry")
+                            } else {
+                                tr("重试失败项", "Retry Failed")
+                            },
+                            ButtonVariant::Subtle,
+                            ButtonSize::Sm,
+                            palette,
+                        )
+                        .debug_selector(|| "rf-upload-retry".into())
+                        .rounded_full()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.retry_failed_uploads(cx);
+                        })),
+                    )
+                    .child(
+                        ui_button(
+                            "rf-upload-report-close-btn",
+                            tr("关闭", "Dismiss"),
+                            ButtonVariant::Ghost,
+                            ButtonSize::Sm,
+                            palette,
+                        )
+                        .debug_selector(|| "rf-upload-report-close".into())
+                        .rounded_full()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.last_upload_report = None;
+                            cx.notify();
+                        })),
+                    )
+            });
+
         page.child(filters)
+            .when(selected_cat.is_some() && can_upload, |page| {
+                // 分类筛选视图下隐藏了面包屑，单独展示当前上传目标目录，非根目录支持一键切回 /sdcard。
+                page.child(
+                    div()
+                        .debug_selector(|| "rf-upload-target-dir".into())
+                        .flex_shrink_0()
+                        .mx(layout.inset)
+                        .mb_2p5()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(RADIUS_CARD_SM))
+                        .bg(palette.surface_subtle)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(FONT_CAPTION))
+                                .text_color(palette.text_secondary)
+                                .child(match current_locale() {
+                                    Locale::ZhCn => format!("目标目录：{cur_path}"),
+                                    Locale::EnUs => format!("Upload target: {cur_path}"),
+                                }),
+                        )
+                        .when(!is_root, |row| {
+                            row.child(
+                                ui_button(
+                                    "rf-reset-upload-root-btn",
+                                    tr("切回根目录", "Reset to /sdcard"),
+                                    ButtonVariant::Ghost,
+                                    ButtonSize::Sm,
+                                    palette,
+                                )
+                                .debug_selector(|| "rf-reset-upload-root".into())
+                                .rounded_full()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.remote_file_current_path = "/sdcard".to_string();
+                                    cx.notify();
+                                })),
+                            )
+                        }),
+                )
+            })
+            .children(upload_report_banner)
             .when_some(
                 connection_hint.as_deref().filter(|_| entry_count > 0),
                 |page, hint| {
@@ -630,22 +747,26 @@ impl RemoteFilesView {
                     )
                 },
             )
-            // 整个文件列表都可接收外部文件拖入。
+            // 仅在存在可用目标设备时接收外部文件拖入，并在拖拽悬停顶部展示目标设备与完整目录。
             .child(
                 PageLayout::body()
                     .id("rf-drop-zone")
-                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                        style.bg(palette.drag_over_bg)
+                    .relative()
+                    .when(can_upload, |body| {
+                        body.group("rf-drop")
+                            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                                style.bg(palette.drag_over_bg)
+                            })
+                            .on_drop(cx.listener(
+                                move |this, paths: &ExternalPaths, _window, cx| {
+                                    this.upload_remote_files_paths(
+                                        dev_id_for_drop.clone(),
+                                        paths.paths().to_vec(),
+                                        cx,
+                                    );
+                                },
+                            ))
                     })
-                    .on_drop(
-                        cx.listener(move |this, paths: &ExternalPaths, _window, cx| {
-                            this.upload_remote_files_paths(
-                                dev_id_for_drop.clone(),
-                                paths.paths().to_vec(),
-                                cx,
-                            );
-                        }),
-                    )
                     .child(if entry_count == 0 {
                         div()
                             .w_full()
@@ -726,7 +847,100 @@ impl RemoteFilesView {
                             ),
                         ))
                         .into_any_element()
+                    })
+                    .when(can_upload, |body| {
+                        body.child(
+                            div()
+                                .debug_selector(|| "rf-drop-target-banner".into())
+                                .absolute()
+                                .top_2()
+                                .left(layout.inset)
+                                .right(layout.inset)
+                                .px_3()
+                                .py_2()
+                                .rounded(px(RADIUS_CARD_SM))
+                                .bg(palette.accent_bg)
+                                .border_1()
+                                .border_color(palette.accent.opacity(0.45))
+                                .text_size(px(FONT_CAPTION))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(palette.accent)
+                                .invisible()
+                                .group_drag_over::<ExternalPaths>("rf-drop", |s| s.visible())
+                                .child(match current_locale() {
+                                    Locale::ZhCn => {
+                                        format!("松开上传至「{drop_dev_name}」：{drop_cur_path}")
+                                    }
+                                    Locale::EnUs => format!(
+                                        "Drop to upload to \"{drop_dev_name}\": {drop_cur_path}"
+                                    ),
+                                }),
+                        )
                     }),
             )
     }
 }
+
+#[cfg(test)]
+mod entity_tests {
+    use super::*;
+    use crate::application_api::AppSnapshot;
+    use crate::gpui_app::store::test_support::TestBackend;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn directory_renderers_share_the_loaded_entries(cx: &mut TestAppContext) {
+        let backend = TestBackend::new();
+        let view = cx.new(|cx| {
+            let services =
+                ViewServices::with_snapshot(backend.client.clone(), AppSnapshot::default(), cx);
+            RemoteFilesView::new(services, cx)
+        });
+        view.update(cx, |view, cx| {
+            view.remote_file_entries = Arc::new(
+                (0..1000)
+                    .map(|i| crate::application_api::RemoteFileEntry {
+                        name: format!("示例-{i}"),
+                        path: format!("/sdcard/示例-{i}"),
+                        parent_path: "/sdcard".into(),
+                        is_dir: true,
+                        size: 0,
+                        category: RemoteFileCategory::All,
+                        mirror_resource_url: None,
+                        local_cache_path: None,
+                    })
+                    .collect(),
+            );
+            let entries = Arc::downgrade(&view.remote_file_entries);
+            let palette = ThemePalette::resolve(Default::default(), gpui::WindowAppearance::Light);
+            let _first = view.render_remote_files_view(palette, 850., cx);
+            let _second = view.render_remote_files_view(palette, 1000., cx);
+            // 两帧尚未绘制时，虚拟行回调与页面共同持有同一份目录。
+            assert_eq!(entries.strong_count(), 3);
+            view.remote_file_entries = Arc::default();
+            assert_eq!(entries.upgrade().unwrap().len(), 1000);
+            assert!(view.remote_file_entries.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn stale_directory_results_cannot_replace_new_search(cx: &mut TestAppContext) {
+        let backend = TestBackend::new();
+        let view = cx.new(|cx| {
+            let services =
+                ViewServices::with_snapshot(backend.client.clone(), AppSnapshot::default(), cx);
+            RemoteFilesView::new(services, cx)
+        });
+        view.update(cx, |view, cx| {
+            let directory = view.begin_request(cx);
+            let search = view.begin_request(cx);
+            assert!(!view.finish_request(directory, cx));
+            assert!(view.remote_file_loading);
+            assert!(view.finish_request(search, cx));
+            assert!(!view.remote_file_loading);
+        });
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod toolbar_tests;

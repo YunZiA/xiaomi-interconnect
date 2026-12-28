@@ -91,6 +91,9 @@ impl AppError {
                 };
                 Self::PreconditionFailed(detail)
             }
+            "remote_file_service_unregistered" => Self::RemoteFileConnectFailed(
+                crate::i18n::errors::REMOTE_FILE_UNREGISTERED.to_owned(),
+            ),
             "remote_file_connect_failed" => {
                 let detail = if message.trim().is_empty() {
                     crate::i18n::errors::err_remote_file_connect_failed_default().to_string()

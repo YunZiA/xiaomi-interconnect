@@ -180,6 +180,28 @@ pub enum MacBookCredentials {
     Ready,
 }
 
+/// 局域网接收是小米电脑的独立副身份，开关按账号保存，不参与主身份切换。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LanReceiverState {
+    #[default]
+    SignedOut,
+    Missing,
+    Disabled,
+    /// 已启用，等待主身份认证、跨设备流转或切回小米电脑。
+    Waiting,
+    Listening,
+    /// 启动失败时保留启用意图，允许关闭后重试。
+    Failed,
+    Invalid,
+}
+
+impl LanReceiverState {
+    pub fn enabled(self) -> bool {
+        matches!(self, Self::Listening | Self::Waiting | Self::Failed)
+    }
+}
+
 /// 将旧版 `TransferPreferences` 无损迁移至单一事实源 `(WifiDirectMode, NetworkAdvancedSettings)`。
 ///
 /// 映射规则：
@@ -548,6 +570,8 @@ pub struct DeviceProfileState {
     pub identity_ready: bool,
     pub macbook_credentials: MacBookCredentials,
     #[serde(default)]
+    pub lan_receiver: LanReceiverState,
+    #[serde(default)]
     pub wifi_direct_mode: WifiDirectMode,
     #[serde(default)]
     pub network_advanced: NetworkAdvancedSettings,
@@ -563,6 +587,7 @@ impl Default for DeviceProfileState {
             mode: DeviceMode::default(),
             identity_ready: false,
             macbook_credentials: MacBookCredentials::SignedOut,
+            lan_receiver: LanReceiverState::SignedOut,
             wifi_direct_mode,
             network_advanced,
             preferences: derive_legacy_preferences(wifi_direct_mode, network_advanced),

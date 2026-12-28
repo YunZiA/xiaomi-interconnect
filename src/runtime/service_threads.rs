@@ -1,5 +1,6 @@
 //! 桌面应用监管 SDK 运行代次，并桥接业务事件与宿主命令。
 
+use super::sync::ServiceGeneration;
 use super::{Runtime, XiaomiInboundService};
 use crate::continuity::netbus::peer::ShortDeviceId;
 use crate::runtime::service_bus::{self, XiaomiServiceCommand, XiaomiServiceMessage};
@@ -37,7 +38,7 @@ impl Runtime {
 
     pub(super) fn start_xiaomi_inbound_service(self: &Arc<Self>) -> anyhow::Result<()> {
         const MAX_START_ATTEMPTS: usize = 4;
-        let mut slot = self.transport.xiaomi_inbound.lock().unwrap();
+        let mut slot = self.transport.xiaomi_inbound.lock()?;
         let (sdk_events, stop, snapshot) = {
             let mut attempt = 0;
             loop {
@@ -67,7 +68,7 @@ impl Runtime {
                         return Err(error.into());
                     }
                 }
-                self.clear_native_service_bindings();
+                self.teardown_active_generation();
                 anyhow::ensure!(
                     !self.is_closed() && self.transport.service_requested.load(Ordering::Acquire),
                     "互联服务已停止请求"
@@ -129,7 +130,6 @@ impl Runtime {
         if let Some(error) = &snapshot.wlan_listener_error {
             self.set_last_error(format!("WLAN 监听不可用，其他介质保持运行：{error}"));
         }
-        *self.transport.discovery.lock().unwrap() = self.engine.discovery();
         let (sender, receiver) = std::sync::mpsc::sync_channel(256);
         let events = service_bus::ServiceEventSink::new(
             sender,
@@ -142,23 +142,21 @@ impl Runtime {
         );
         self.plugin_host.clipboard_stream.install_generation(clipboard_history.clone(), stop.clone());
         let p2p = self.build_p2p_client(stop.clone(), clipboard_history);
-        if let Some(previous) = self
-            .p2p_client
-            .lock()
-            .unwrap()
-            .replace(p2p)
-        {
-            previous.stop_token().request_stop();
-        }
-        let owner = self.clone();
         let sdk_generation = snapshot.generation;
-        let worker_stop = stop.clone();
+        let generation = Arc::new(ServiceGeneration::new(
+            sdk_generation,
+            stop.clone(),
+            self.engine.discovery(),
+            p2p,
+        ));
+        self.transport.install_generation(Arc::clone(&generation));
+        let owner = self.clone();
+        let worker_generation = Arc::clone(&generation);
         let handle = match std::thread::Builder::new()
             .name("xiaomi-sdk-business".into())
             .spawn(move || {
                 owner.run_sdk_business(
-                    sdk_generation,
-                    worker_stop,
+                    worker_generation,
                     sdk_events,
                     receiver,
                     commands,
@@ -168,7 +166,7 @@ impl Runtime {
             Ok(handle) => handle,
             Err(error) => {
                 let _ = self.engine.stop();
-                self.clear_native_service_bindings();
+                self.teardown_active_generation();
                 return Err(error).context("启动 SDK 业务事件线程");
             }
         };
@@ -182,71 +180,41 @@ impl Runtime {
                 .service_start_count
                 .fetch_add(1, Ordering::AcqRel);
         }
-        self.start_ble_discovery();
+        self.start_ble_discovery(generation);
         Ok(())
     }
 
-    fn clear_native_service_bindings(&self) {
-        self.plugin_host.deviceprofile.clear_peer_status();
-        self.transport.ble_run_state.stop();
-        self.clear_pending_screen_lock_events();
-        self.clipboard.recent_xiaomi_events.lock().unwrap().clear();
-        self.clipboard.outbound.clear();
-        self.plugin_host.clipboard_stream.clear_generation();
-        let _ = crate::services::clipboard::history::clear_outbound_staging_dir(&self.config.data_dir);
-        self.transport.discovery.lock().unwrap().take();
-        *self.transport.ble_native_fetch_tx.lock().unwrap() = None;
-        *self.transport.ble_refresh_tx.lock().unwrap() = None;
-        *self.transport.ble_admission.lock().unwrap() = None;
-        self.transport.sdk_peer_aliases.lock().unwrap().clear();
-        self.plugin_host.invalidate_sessions();
+    /// 原子卸下当前服务运行代次，统一停止插件运行态并清空运行时事件队列。
+    fn teardown_active_generation(&self) {
+        self.transport.take_generation();
+        #[cfg(target_os = "macos")]
+        self.transport.hotspot_return.with(|slot| {
+            slot.take();
+        });
+        self.plugin_host.on_generation_stopped();
         self.service_bus.clear();
-        if let Some(client) = self.p2p_client.lock().unwrap().take() {
-            client.stop_token().request_stop();
-        }
-        self.transport
-            .connected_xiaomi_devices
-            .lock()
-            .unwrap()
-            .clear();
-        self.transport
-            .ble_authenticated_devices
-            .lock()
-            .unwrap()
-            .clear();
-        self.transport.ble_device_endpoints.lock().unwrap().clear();
-        self.transport.ble_clipboard_peers.lock().unwrap().clear();
-        self.transport.ble_learned_d2d.lock().unwrap().clear();
-        self.plugin_host.ringfind.impl_handle().clear_remote();
-        self.transport.ble_ringfind_sessions.lock().unwrap().clear();
-        self.cancel_all_hotspot_wifi_tasks();
-        self.transport.ble_hotspot_sessions.lock().unwrap().clear();
-        self.plugin_host.hotspot.clear_runtime_state();
-        self.transport
-            .client
-            .mark_transport_disconnected();
-        self.plugin_host.notify_trans.clear_reported_statuses();
-        self.plugin_host.cast.stop();
-        self.plugin_host.mirror_cast.clear_sessions();
-        self.plugin_host.miplay_signaling.clear_sessions();
-        self.transport
-            .lan_cast_takeover
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.clear_pending_screen_lock_events();
+        self.clipboard.recent_xiaomi_events.lock().clear();
+        self.clipboard.outbound.clear();
+        let _ = crate::services::clipboard::history::clear_outbound_staging_dir(&self.config.data_dir);
+        self.transport.client.mark_transport_disconnected();
     }
 
     pub(super) fn stop_xiaomi_inbound_service(self: &Arc<Self>) {
-        let mut slot = self.transport.xiaomi_inbound.lock().unwrap();
-        self.engine.request_stop();
-        if let Some(service) = slot.take() {
-            service.stop.request_stop();
-            let _ = service.handle.join();
-        }
-        if let Err(error) = self.engine.stop() {
-            tracing::warn!(%error, "SDK 关闭尚未完成");
-        }
-        self.clear_native_service_bindings();
+        self.transport.xiaomi_inbound.teardown(|slot| {
+            self.engine.request_stop();
+            // 先取出旧代次并显式触发 shutdown()，避免后台线程持有的 Arc 延后取消信号。
+            self.transport.take_generation();
+            self.stop_lan_receiver();
+            if let Some(service) = slot.take() {
+                service.stop.request_stop();
+                let _ = service.handle.join();
+            }
+            if let Err(error) = self.engine.stop() {
+                tracing::warn!(%error, "SDK 关闭尚未完成");
+            }
+            self.teardown_active_generation();
+        });
     }
 
     /// 业务命令可使用当前发现别名，发送仍由 SDK 认证路由验证。
@@ -262,9 +230,11 @@ impl Runtime {
         }
         let id = self
             .transport
+            .current_generation()?
+            .peers
+            .read()
+            .ok()?
             .sdk_peer_aliases
-            .lock()
-            .unwrap()
             .get(&target.to_ascii_uppercase())
             .copied()?;
         routes.resolve_peer(&id.to_string())
@@ -272,14 +242,17 @@ impl Runtime {
 
     fn run_sdk_business(
         self: &Arc<Self>,
-        generation: u64,
-        stop: service_bus::ServiceStopToken,
+        generation: Arc<ServiceGeneration>,
         sdk_events: std::sync::mpsc::Receiver<EngineEvent>,
         local_events: std::sync::mpsc::Receiver<XiaomiServiceMessage>,
         commands: Arc<service_bus::XiaomiServiceCommandBus>,
         events: service_bus::ServiceEventSink,
     ) {
+        let stop = generation.stop.clone();
+        let sdk_generation = generation.sdk_generation;
         let Some(routes) = self.engine.routing_handle() else {
+            stop.request_stop();
+            self.stop_lan_receiver();
             self.close_service_events(&events, local_events);
             return;
         };
@@ -291,6 +264,7 @@ impl Runtime {
         crate::services::notify_trans::session_activity::register(&mut route_activities, self.plugin_host.notify_trans.clone());
         let mut activities = super::native_activity::NativeActivities::new(route_activities, routes.clone());
         let mut attempts = RecentAttempts::default();
+        let mut receiver_attempts = reconnect::ReceiverAttempts::default();
         let mut pending_plans = HashMap::<String, Instant>::new();
         let mut observed_metadata = Vec::new();
         let mut next_cached_connection = Instant::now();
@@ -302,13 +276,13 @@ impl Runtime {
                         break;
                     }
                     if !matches!(event, EngineEvent::PeerMetadataUpdated { .. }) {
-                        self.consume_sdk_event(&stop, event);
+                        self.consume_sdk_event(&generation, event);
                     }
                 }
             }
             let snapshot = self.engine.snapshot();
             if stop.is_stopped()
-                || snapshot.generation != generation
+                || snapshot.generation != sdk_generation
                 || snapshot.state != EngineState::Running
             {
                 break;
@@ -317,7 +291,7 @@ impl Runtime {
             for entry in &snapshot.peer_metadata {
                 if !observed_metadata.contains(entry) {
                     self.consume_sdk_event(
-                        &stop,
+                        &generation,
                         EngineEvent::PeerMetadataUpdated {
                             peer: entry.peer.clone(),
                             medium: entry.medium,
@@ -334,9 +308,9 @@ impl Runtime {
                     }
                     break;
                 }
-                self.handle_xiaomi_service_message(&stop, message);
+                self.handle_xiaomi_service_message(&generation, message);
             }
-            self.sync_sdk_readiness(&snapshot);
+            self.sync_sdk_readiness(&generation, &snapshot);
             if Instant::now() >= next_cloud_battery && !snapshot.message_center_peers.is_empty() {
                 next_cloud_battery = Instant::now() + Duration::from_secs(120);
                 let peers = snapshot.message_center_peers.iter()
@@ -345,10 +319,11 @@ impl Runtime {
             }
             self.reconcile_ringfind();
             self.reconcile_hotspot();
-            self.auto_connect_sdk_peers(&snapshot, &mut attempts);
+            self.auto_connect_sdk_peers(&generation, &snapshot, &mut attempts);
             if Instant::now() >= next_cached_connection {
                 next_cached_connection = Instant::now() + Duration::from_secs(5);
                 self.auto_connect_cached_sdk_peers(&snapshot, &mut attempts);
+                self.connect_lan_receiver(&mut receiver_attempts);
             }
             for command in commands.take_commands() {
                 if stop.is_stopped() {
@@ -398,6 +373,7 @@ impl Runtime {
             self.plugin_host.flush_outbound();
         }
         stop.request_stop();
+        self.stop_lan_receiver();
         self.close_service_events(&events, local_events);
         self.service_changed();
     }
@@ -414,7 +390,7 @@ impl Runtime {
 
     fn consume_sdk_event(
         self: &Arc<Self>,
-        stop: &service_bus::ServiceStopToken,
+        generation: &Arc<ServiceGeneration>,
         event: EngineEvent,
     ) {
         match event {
@@ -438,12 +414,12 @@ impl Runtime {
                         })
                     });
                     if valid {
-                        self.transport
-                            .sdk_peer_aliases
-                            .lock()
-                            .unwrap()
-                            .entry(alias.to_ascii_uppercase())
-                            .or_insert(peer.short_id);
+                        if let Ok(mut peers) = generation.peers.write() {
+                            peers
+                                .sdk_peer_aliases
+                                .entry(alias.to_ascii_uppercase())
+                                .or_insert(peer.short_id);
+                        }
                     }
                 }
                 let (mut ip, mut port) = metadata
@@ -471,7 +447,7 @@ impl Runtime {
                     let valid_wlan =
                         !ip.is_empty() && port > 0 && super::sync::is_same_lan_subnet(&ip);
                     if valid_wlan {
-                        if let Some(disc) = self.transport.discovery.lock().unwrap().as_ref() {
+                        if let Some(disc) = generation.discovery.as_ref() {
                             disc.update_device_wlan_endpoint(
                                 &id,
                                 &metadata.device_name,
@@ -482,11 +458,9 @@ impl Runtime {
                     } else {
                         ip.clear();
                         port = 0;
-                        self.transport
-                            .connected_xiaomi_devices
-                            .lock()
-                            .unwrap()
-                            .remove(&id);
+                        if let Ok(mut peers) = generation.peers.write() {
+                            peers.connected_xiaomi_devices.remove(&id);
+                        }
                     }
                 }
                 if !ip.is_empty() && peer_caps.remote_files {
@@ -564,7 +538,7 @@ impl Runtime {
                     );
                 }
                 self.handle_xiaomi_service_message(
-                    stop,
+                    generation,
                     XiaomiServiceMessage::Route(service_bus::XiaomiServiceRouteEvent {
                         device_id: id,
                         connected: None,
@@ -722,7 +696,11 @@ impl Runtime {
         self.changes.notify(super::Domain::Device);
     }
 
-    fn sync_sdk_readiness(&self, snapshot: &interconnect_core::sdk::EngineSnapshot) {
+    fn sync_sdk_readiness(
+        &self,
+        generation: &Arc<ServiceGeneration>,
+        snapshot: &interconnect_core::sdk::EngineSnapshot,
+    ) {
         for device in &snapshot.peers {
             self.device_images.request(&device.model_name, &device.market_name, &device.device_name);
         }
@@ -739,12 +717,14 @@ impl Runtime {
             .map(|entry| entry.peer.short_id.to_string())
             .collect();
         let count = wlan.union(&ble).count();
-        for (alias, canonical) in self.transport.sdk_peer_aliases.lock().unwrap().iter() {
-            if wlan.contains(&canonical.to_string()) {
-                wlan.insert(alias.clone());
+        if let Ok(mut peers) = generation.peers.write() {
+            for (alias, canonical) in &peers.sdk_peer_aliases {
+                if wlan.contains(&canonical.to_string()) {
+                    wlan.insert(alias.clone());
+                }
             }
+            peers.connected_xiaomi_devices = wlan;
         }
-        *self.transport.connected_xiaomi_devices.lock().unwrap() = wlan;
         let client = &self.transport.client;
         if count > 0 {
             client.mark_message_center_ready(count);
@@ -757,10 +737,15 @@ impl Runtime {
     pub(super) fn authenticated_ble_device_ids(&self) -> HashSet<String> {
         let mut ids = self
             .transport
-            .ble_authenticated_devices
-            .lock()
-            .unwrap()
-            .clone();
+            .current_generation()
+            .and_then(|generation| {
+                generation
+                    .peers
+                    .read()
+                    .ok()
+                    .map(|peers| peers.ble_authenticated_devices.clone())
+            })
+            .unwrap_or_default();
         ids.extend(
             self.engine
                 .snapshot()
@@ -774,6 +759,7 @@ impl Runtime {
 
     fn auto_connect_sdk_peers(
         &self,
+        generation: &Arc<ServiceGeneration>,
         snapshot: &interconnect_core::sdk::EngineSnapshot,
         attempts: &mut RecentAttempts,
     ) {
@@ -792,6 +778,7 @@ impl Runtime {
         for candidate in &snapshot.peers {
             if !candidate.supports_automatic_session()
                 || !candidate.matches_account_hash(account.account_hash)
+                || self.lan_receiver.is_local(&candidate.device_id)
                 || candidate
                     .device_id
                     .eq_ignore_ascii_case(&host.local_device.local_ble_short_id.to_string())
@@ -820,8 +807,16 @@ impl Runtime {
                 })
                 .collect();
             let Some(&endpoint) = valid_addrs.first() else { continue };
-            let alias = self.transport.sdk_peer_aliases.lock().unwrap()
-                .get(&candidate.device_id.to_ascii_uppercase()).copied();
+            let alias = generation
+                .peers
+                .read()
+                .ok()
+                .and_then(|peers| {
+                    peers
+                        .sdk_peer_aliases
+                        .get(&candidate.device_id.to_ascii_uppercase())
+                        .copied()
+                });
             let ready = snapshot.message_center_peers.iter().any(|entry| {
                 entry.medium == MediumKind::Wlan
                     && (entry.peer.matches(&candidate.device_id)
@@ -845,11 +840,16 @@ impl Runtime {
     /// 仅当广播 ID 与证书短 ID 一致或存在已认证别名映射时返回 `Some`，否则回退完整同账号证书认证。
     pub(super) fn resolve_expected_cert_short_id(&self, advertised_id: &str) -> Option<ShortDeviceId> {
         self.transport
-            .sdk_peer_aliases
-            .lock()
-            .unwrap()
-            .get(&advertised_id.trim().to_ascii_uppercase())
-            .copied()
+            .current_generation()
+            .and_then(|generation| {
+                generation
+                    .peers
+                    .read()
+                    .ok()?
+                    .sdk_peer_aliases
+                    .get(&advertised_id.trim().to_ascii_uppercase())
+                    .copied()
+            })
             .or_else(|| {
                 let account = self.current_credential()?;
                 let short_id = ShortDeviceId::from_hex(advertised_id)?;

@@ -4,10 +4,8 @@
 //! 投屏活跃态与跨信道（MCC）状态执行低优先级退让（类 LEDBAT Scavenger 策略）。
 
 use crate::driver_api::wifi_p2p::NetworkAdvancedSettings;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Mutex,
-};
+use crate::util::lock_policy::CacheMutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const MIN_QUOTA_PCT: u8 = 15;
@@ -86,7 +84,7 @@ impl CoordinatorState {
 /// 跨业务（文件互传 KCP / Express TCP 与妙享投屏）共享的闭环速率与反压协调器。
 pub struct TransferRateCoordinator {
     mirror_streaming: AtomicBool,
-    state: Mutex<CoordinatorState>,
+    state: CacheMutex<CoordinatorState>,
 }
 
 impl Default for TransferRateCoordinator {
@@ -100,13 +98,17 @@ impl TransferRateCoordinator {
     pub fn new(settings: NetworkAdvancedSettings) -> Self {
         Self {
             mirror_streaming: AtomicBool::new(false),
-            state: Mutex::new(CoordinatorState::new(settings)),
+            state: CacheMutex::with_repair(
+                CoordinatorState::new(settings),
+                "传输速率协调器状态",
+                |state| *state = CoordinatorState::new(NetworkAdvancedSettings::default()),
+            ),
         }
     }
 
     /// 热更新高级网络体验设置（自适应限速、投屏优先等）。
     pub fn set_settings(&self, settings: NetworkAdvancedSettings) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock();
         guard.settings = settings;
         if !settings.adaptive_rate_limit {
             guard.dynamic_quota_pct = MAX_QUOTA_PCT;
@@ -117,7 +119,7 @@ impl TransferRateCoordinator {
     pub fn set_mirror_streaming(&self, active: bool) {
         self.mirror_streaming.store(active, Ordering::Release);
         if !active {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock();
             guard.mirror_congested_until = None;
         }
     }
@@ -129,27 +131,24 @@ impl TransferRateCoordinator {
 
     /// 标记当前并发直连是否落入跨频段时分多信道（MCC）模式。
     pub fn set_mcc_time_sliced(&self, time_sliced: bool) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock();
         guard.mcc_time_sliced = time_sliced;
     }
 
     /// 查询当前是否处于 MCC 时分多信道限速态。
     pub fn is_mcc_time_sliced(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .mcc_time_sliced
+        self.state.lock().mcc_time_sliced
     }
 
     /// 最后一个活跃 P2P 关联释放时复位会话级 MCC 限速标记，避免泄漏影响后续局域网互传。
     pub fn reset_p2p_session_state(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock();
         guard.mcc_time_sliced = false;
     }
 
     /// 应用来自兼容性修正规则的空口占空比上限（百分比）。
     pub fn set_compatibility_airtime_cap(&self, cap_pct: Option<u8>) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock();
         guard.compatibility_airtime_cap = cap_pct;
     }
 
@@ -166,7 +165,7 @@ impl TransferRateCoordinator {
         rtx_delta: u64,
         acked_delta: u64,
     ) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock();
         if !guard.settings.adaptive_rate_limit {
             guard.dynamic_quota_pct = MAX_QUOTA_PCT;
             return;
@@ -199,7 +198,7 @@ impl TransferRateCoordinator {
     /// 接收投屏媒体层的 RTP 丢包率（万分比 bps）与重排队列深度反馈，联动压低同机互传配额。
     pub fn observe_mirror_congestion(&self, rtp_loss_bps: u32, reorder_depth: usize) {
         if rtp_loss_bps >= 100 || reorder_depth >= 16 {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.lock();
             if guard.settings.prioritize_mirror {
                 guard.mirror_congested_until = Some(Instant::now() + Duration::from_secs(5));
                 guard.dynamic_quota_pct = guard.dynamic_quota_pct.min(MIRROR_CONGESTED_CAP_PCT);
@@ -209,7 +208,7 @@ impl TransferRateCoordinator {
 
     /// 接收主网络保护守卫上报的质量恶化退让系数（百分比）。
     pub fn notify_primary_quality_degraded(&self, factor_pct: u8) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock();
         let clamped = factor_pct.clamp(MIN_QUOTA_PCT, MAX_QUOTA_PCT);
         guard.dynamic_quota_pct = guard.dynamic_quota_pct.min(clamped);
     }
@@ -217,7 +216,7 @@ impl TransferRateCoordinator {
     /// 返回当前综合生效的互传带宽配额百分比（15..=100）。
     pub fn current_quota_pct(&self) -> u8 {
         let mirror = self.is_mirror_streaming();
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.state.lock();
         guard.effective_quota_pct(mirror, Instant::now())
     }
 
@@ -252,7 +251,7 @@ impl TransferRateCoordinator {
     pub(crate) fn acquire_outbound_budget_with_quota(&self, bytes: usize) -> (Duration, u8) {
         let mirror = self.is_mirror_streaming();
         let now = Instant::now();
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock();
         let quota = guard.effective_quota_pct(mirror, now);
 
         // 满载或空闲未受限时零等待，避免引入额外调度开销。

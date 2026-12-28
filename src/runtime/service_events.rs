@@ -97,7 +97,7 @@ fn register_xiaomi_clipboard_text_event(
 
 impl Runtime {
     fn record_clipboard_outcome(self: &Arc<Self>, plan: ApplyPlan, system: Option<&anyhow::Result<()>>, history: Option<&anyhow::Result<(ClipboardRecord, bool)>>, path: Option<&Path>) {
-        let mut book = self.clipboard.recent_xiaomi_events.lock().unwrap();
+        let mut book = self.clipboard.recent_xiaomi_events.lock();
         let outcome = match path {
             Some(path) => book.settle_file(plan, system, history, Instant::now(), Some(path)),
             None => book.settle(plan, system, history, Instant::now()),
@@ -109,7 +109,7 @@ impl Runtime {
             self.set_last_error(format!("剪贴板历史保存失败：{error}"));
         } else if outcome.as_ref().is_some_and(|outcome|
             outcome.system == ClipboardSinkState::Applied && outcome.history != ClipboardSinkState::Failed) {
-            *self.last_error.lock().unwrap() = None;
+            *self.last_error.lock() = None;
         }
         self.changes.notify(super::Domain::Clipboard);
     }
@@ -181,7 +181,7 @@ impl Runtime {
         start_key.update(event.mime_type.as_bytes());
         start_key.update([0]);
         start_key.update(file_name.as_bytes());
-        if !self.clipboard.recent_xiaomi_events.lock().unwrap().register_announcement(
+        if !self.clipboard.recent_xiaomi_events.lock().register_announcement(
             &source_device_id,
             Some(event.sequence_id),
             start_key.finalize().into(),
@@ -192,9 +192,7 @@ impl Runtime {
         if self.tray_flash_enabled() {
             self.trigger_tray_flash();
         }
-        if self.notifications_enabled() {
-            crate::host::notify::media_receiving("图片", &file_name, Some(&source_device_name));
-        }
+        crate::host::notify::media_receiving("图片", &file_name, Some(&source_device_name));
     }
 
     pub(super) fn handle_xiaomi_clipboard_text_event(
@@ -210,7 +208,7 @@ impl Runtime {
         let records = if event.sequence_known { Vec::new() } else { self.daemon_history_records().unwrap_or_default() };
         let received = Instant::now();
         let Some(plan) = register_xiaomi_clipboard_text_event(
-            &mut self.clipboard.recent_xiaomi_events.lock().unwrap(),
+            &mut self.clipboard.recent_xiaomi_events.lock(),
             &records,
             &event.source_device_id,
             event.sequence_known.then_some(event.sequence_id),
@@ -242,7 +240,7 @@ impl Runtime {
 
         let (clipboard_result, history_result) = plan.execute(|| {
             self.arm_remote_clipboard_restore_timer(Instant::now());
-            self.clipboard.monitor.lock().unwrap()
+            self.clipboard.monitor.lock()?
                 .write_and_suppress(&text, std::time::Duration::from_secs(3))
         }, || self.enqueue_record_with_storage(record));
         self.record_clipboard_outcome(plan, clipboard_result.as_ref(), history_result.as_ref(), None);
@@ -250,9 +248,7 @@ impl Runtime {
             if self.tray_flash_enabled() {
                 self.trigger_tray_flash();
             }
-            if self.notifications_enabled() {
-                crate::host::notify::text_received(&text, Some(&source_device_name));
-            }
+            crate::host::notify::text_received(&text, Some(&source_device_name));
         }
     }
 
@@ -327,7 +323,7 @@ impl Runtime {
         identity_digest.update(event.file_name.as_bytes());
         identity_digest.update([0]);
         identity_digest.update(event.mime_type.as_bytes());
-        let Some(plan) = self.clipboard.recent_xiaomi_events.lock().unwrap().begin(
+        let Some(plan) = self.clipboard.recent_xiaomi_events.lock().begin(
             &event.source_device_id,
             event.sequence_known.then_some(event.sequence_id),
             identity_digest.finalize().into(),
@@ -386,36 +382,36 @@ impl Runtime {
             if self.tray_flash_enabled() {
                 self.trigger_tray_flash();
             }
-            if self.notifications_enabled() {
-                let media_kind = if is_image {
-                    "图片"
-                } else if is_video {
-                    "视频"
-                } else {
-                    "文件"
-                };
-                crate::host::notify::media_received(media_kind, &file_name, Some(&source_device_name));
-            }
+            let media_kind = if is_image {
+                "图片"
+            } else if is_video {
+                "视频"
+            } else {
+                "文件"
+            };
+            crate::host::notify::media_received(media_kind, &file_name, Some(&source_device_name));
         }
     }
 
-    pub(super) fn handle_xiaomi_service_message(self: &Arc<Self>, stop: &interconnect_core::driver_api::StopToken, message: XiaomiServiceMessage) {
+    pub(super) fn handle_xiaomi_service_message(
+        self: &Arc<Self>,
+        generation: &Arc<super::sync::ServiceGeneration>,
+        message: XiaomiServiceMessage,
+    ) {
         match message {
             XiaomiServiceMessage::Clipboard(event) => {
-                self.handle_xiaomi_clipboard_event(stop, event);
+                self.handle_xiaomi_clipboard_event(&generation.stop, event);
                 return;
             }
             XiaomiServiceMessage::Route(event) => {
                 if !event.ip.is_empty() && event.kcp_port > 0 && event.kcp_port <= u32::from(u16::MAX) {
-                    if let Ok(guard) = self.transport.discovery.lock() {
-                        if let Some(disc) = guard.as_ref() {
-                            disc.update_device_wlan_endpoint(
-                                &event.device_id,
-                                &event.device_name,
-                                &event.ip,
-                                event.kcp_port as u16,
-                            );
-                        }
+                    if let Some(disc) = generation.discovery.as_ref() {
+                        disc.update_device_wlan_endpoint(
+                            &event.device_id,
+                            &event.device_name,
+                            &event.ip,
+                            event.kcp_port as u16,
+                        );
                     }
                 }
                 if !event.device_name.is_empty()
@@ -439,14 +435,19 @@ impl Runtime {
                     return;
                 };
                 let id_upper = event.device_id.trim().to_ascii_uppercase();
-                let active_devices = {
-                    let mut devices = self.transport.connected_xiaomi_devices.lock().unwrap();
-                    if connected {
-                        devices.insert(id_upper.clone());
-                    } else {
-                        devices.remove(&id_upper);
+                let active_devices = match generation.peers.write() {
+                    Ok(mut peers) => {
+                        if connected {
+                            peers.connected_xiaomi_devices.insert(id_upper.clone());
+                        } else {
+                            peers.connected_xiaomi_devices.remove(&id_upper);
+                        }
+                        peers.connected_xiaomi_devices.len()
                     }
-                    devices.len()
+                    Err(error) => {
+                        tracing::error!(%error, "服务代次对端路由表锁已中毒，跳过连接态更新");
+                        return;
+                    }
                 };
                 if !connected {
                     tracing::debug!(%id_upper, "Xiaomi helper route disconnected; retaining cached WLAN endpoint for reconnect");
@@ -459,7 +460,7 @@ impl Runtime {
                     self.transport
                         .client
                         .mark_message_center_ready(active_devices);
-                    *self.last_error.lock().unwrap() = None;
+                    *self.last_error.lock() = None;
                 }
             }
             XiaomiServiceMessage::Diagnostic(code) => {

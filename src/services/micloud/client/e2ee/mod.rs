@@ -11,12 +11,12 @@ mod ticket;
 pub(super) use records::Record;
 
 use super::{request, CloudContentScope, MiCloudAccountClient};
-use crate::host::lock_policy::{read_required, write_required};
+use crate::host::lock_policy::CriticalRwLock;
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 type Secret = Zeroizing<Vec<u8>>;
@@ -79,10 +79,18 @@ fn required() -> anyhow::Error {
 }
 
 /// 每个账号代次独享，密钥不进入快照、调试输出或持久化凭据。
-#[derive(Default)]
 pub(super) struct Session {
     operation: tokio::sync::Mutex<()>,
-    state: RwLock<Arc<State>>,
+    state: CriticalRwLock<Arc<State>>,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            operation: tokio::sync::Mutex::new(()),
+            state: CriticalRwLock::new(Arc::new(State::default()), "云内容授权"),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -96,12 +104,12 @@ pub(super) enum State {
 
 impl Session {
     fn state(&self) -> Result<Arc<State>> {
-        Ok(read_required(&self.state, "云内容授权")?.clone())
+        Ok(self.state.read()?.clone())
     }
 
     /// 身份、授权或密钥版本发生变化时作废所有已准备的请求，避免重放过期的上传。
     fn replace(&self, old: &Arc<State>, new: State) -> Result<Arc<State>> {
-        let mut state = write_required(&self.state, "云内容授权")?;
+        let mut state = self.state.write()?;
         if !Arc::ptr_eq(&state, old) {
             return Err(required());
         }

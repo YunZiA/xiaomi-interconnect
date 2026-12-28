@@ -3,12 +3,14 @@ use super::{
     events::Domain,
     AccountState, AppClient, AppError, AppResult,
 };
-use crate::ipc::protocol::{RpcRequest, RpcResponse};
+use crate::ipc::protocol::account_rpc;
+use crate::host::lock_policy::{CriticalMutex, LatchMutex};
 use crate::host::logging::{Operation, Trace};
+use crate::host::slow_io::{self, SlowSubsystem};
 use crate::services::micloud::{self, XiaomiLoginCredential};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, Mutex,
+    Arc,
 };
 
 static NEXT_IPC_LOGIN_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -113,11 +115,11 @@ struct QrLoginSessionInner {
     device_id: String,
     ipc_session_id: Option<u64>,
     cancel_tx: tokio::sync::watch::Sender<bool>,
-    commit_state: Mutex<QrCommitState>,
+    commit_state: LatchMutex<QrCommitState>,
     cancelled: AtomicBool,
     finished: AtomicBool,
-    abort_handle: Mutex<Option<tokio::task::AbortHandle>>,
-    qr_session: Mutex<Option<micloud::QrSession>>,
+    abort_handle: LatchMutex<Option<tokio::task::AbortHandle>>,
+    qr_session: LatchMutex<Option<micloud::QrSession>>,
 }
 
 impl QrLoginSessionInner {
@@ -140,36 +142,24 @@ impl QrLoginSessionInner {
 
     #[cfg(test)]
     fn test_driver(&self) -> Option<Arc<dyn QrLoginTestDriver>> {
-        self.client
-            .qr_test_driver
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.client.qr_test_driver.with(|guard| guard.clone())
     }
 
     fn cancel(&self) {
-        {
-            let mut state = self
-                .commit_state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.commit_state.with(|state| {
             if *state == QrCommitState::Active {
                 *state = QrCommitState::Cancelled;
             }
-        }
+        });
         let first_cancel = !self.cancelled.swap(true, Ordering::SeqCst);
         let _ = self.cancel_tx.send(true);
-        let handle = self
-            .abort_handle
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+        let handle = self.abort_handle.with(|guard| guard.take());
         if let Some(handle) = handle {
             handle.abort();
         }
         if first_cancel && !self.finished.load(Ordering::Acquire) {
             if let (Some(ipc), Some(session_id)) = (self.client.ipc_client(), self.ipc_session_id) {
-                ipc.send_unawaited(RpcRequest::AccountQrLoginCancel { session_id });
+                ipc.send_unawaited(account_rpc::QrLoginCancel { session_id });
             }
         }
     }
@@ -182,21 +172,19 @@ impl QrLoginSessionInner {
         let inner = Arc::clone(self);
         self.client
             .run(move |rt| {
-                let mut state = inner
-                    .commit_state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if *state != QrCommitState::Active
-                    || inner.generation != rt.account_session_generation()
-                {
-                    return Err(AppError::Cancelled);
-                }
-                inner
-                    .client
-                    .account()
-                    .store_credential(&cred, inner.generation)?;
-                *state = QrCommitState::Committed;
-                Ok(())
+                inner.commit_state.with(|state| {
+                    if *state != QrCommitState::Active
+                        || inner.generation != rt.account_session_generation()
+                    {
+                        return Err(AppError::Cancelled);
+                    }
+                    inner
+                        .client
+                        .account()
+                        .store_credential(&cred, inner.generation)?;
+                    *state = QrCommitState::Committed;
+                    Ok(())
+                })
             })
             .await
     }
@@ -207,31 +195,19 @@ impl QrLoginSessionInner {
         join: tokio::task::JoinHandle<AppResult<T>>,
     ) -> AppResult<T> {
         let abort_handle = join.abort_handle();
-        {
-            let mut guard = self
-                .abort_handle
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.abort_handle.with(|guard| {
             if let Some(prev) = guard.replace(abort_handle.clone()) {
                 prev.abort();
             }
-        }
+        });
         if self.cancelled.load(Ordering::SeqCst) {
             abort_handle.abort();
-            let _ = self
-                .abort_handle
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take();
+            let _ = self.abort_handle.with(|guard| guard.take());
             return Err(AppError::Cancelled);
         }
 
         let joined = join.await;
-        let _ = self
-            .abort_handle
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+        let _ = self.abort_handle.with(|guard| guard.take());
 
         match joined {
             Ok(result) => {
@@ -256,13 +232,12 @@ impl QrLoginSessionInner {
     ) -> AppResult<tokio::task::JoinHandle<AppResult<micloud::QrPollOutcome>>> {
         let qr_session = self
             .qr_session
-            .lock()
-            .map_err(|_| AppError::Internal("qr_login_session".into()))?
-            .take()
+            .with(|guard| guard.take())
             .ok_or_else(|| AppError::Internal("qr_session_missing".into()))?;
         let device_id = self.device_id.clone();
         let trace = Trace::background(Operation::Login);
         Ok(crate::host::async_rt::spawn(trace.scope(async move {
+            let _permit = slow_io::acquire_slow_permit(SlowSubsystem::CloudHttp).await;
             micloud::poll_qr_until_done(&qr_session, &device_id, cancel_rx)
                 .await
                 .map_err(AppError::from)
@@ -306,31 +281,19 @@ impl QrLoginSession {
                 let resp = tokio::select! {
                     biased;
                     _ = wait_for_local_cancel(&mut cancel_rx) => return Err(AppError::Cancelled),
-                    resp = ipc.request_async(RpcRequest::AccountQrLoginStart {
+                    resp = ipc.call_async(account_rpc::QrLoginStart {
                         session_id,
                         generation: inner.generation,
                     }) => resp,
                 };
                 return match resp {
-                    Ok(RpcResponse::QrCodeChallenge {
-                        image_bytes,
-                        image_format,
-                        expires_in,
-                    }) => {
+                    Ok(challenge) => {
                         inner.ensure_active()?;
-                        Ok(QrCodeChallenge {
-                            image_bytes: Arc::from(image_bytes),
-                            image_format,
-                            expires_in,
-                        })
+                        Ok(challenge)
                     }
                     Err(err) => {
                         inner.finished.store(true, Ordering::Release);
                         Err(err)
-                    }
-                    _ => {
-                        inner.finished.store(true, Ordering::Release);
-                        Err(AppClient::unexpected_ipc_response())
                     }
                 };
             }
@@ -339,6 +302,7 @@ impl QrLoginSession {
             let inner_for_task = Arc::clone(&inner);
             let trace = Trace::background(Operation::Login);
             let join = crate::host::async_rt::spawn(trace.scope(async move {
+                let _permit = slow_io::acquire_slow_permit(SlowSubsystem::CloudHttp).await;
                 let session = micloud::create_qr_session(&device_id)
                     .await
                     .map_err(AppError::from)?;
@@ -347,11 +311,9 @@ impl QrLoginSession {
                     image_format: session.qr_image_format.into(),
                     expires_in: session.expires_in,
                 };
-                if let Ok(mut guard) = inner_for_task.qr_session.lock() {
+                inner_for_task.qr_session.with(|guard| {
                     *guard = Some(session);
-                } else {
-                    return Err(AppError::Internal("qr_login_session".into()));
-                }
+                });
                 Ok(challenge)
             }));
 
@@ -396,7 +358,7 @@ impl QrLoginSession {
                 let resp = tokio::select! {
                     biased;
                     _ = wait_for_local_cancel(&mut cancel_rx) => return Err(AppError::Cancelled),
-                    resp = ipc.request_async(RpcRequest::AccountQrLoginWait {
+                    resp = ipc.call_async(account_rpc::QrLoginWait {
                         session_id,
                         generation: inner.generation,
                     }) => resp,
@@ -405,11 +367,7 @@ impl QrLoginSession {
                 if inner.cancelled.load(Ordering::SeqCst) {
                     return Err(AppError::Cancelled);
                 }
-                return match resp {
-                    Ok(RpcResponse::QrWaitOutcome { outcome, .. }) => Ok(outcome),
-                    Err(err) => Err(err),
-                    _ => Err(AppClient::unexpected_ipc_response()),
-                };
+                return resp;
             }
 
             let join = inner.spawn_real_poll(cancel_rx)?;
@@ -443,7 +401,7 @@ impl Drop for QrLoginSession {
 
 #[derive(Clone)]
 enum LoginSessionBackend {
-    InProcess(Arc<Mutex<micloud::PassportLoginSession>>),
+    InProcess(Arc<CriticalMutex<micloud::PassportLoginSession>>),
     Ipc { session_id: u64 },
 }
 
@@ -488,8 +446,8 @@ impl LoginSession {
     ) -> AppResult<LoginOutcome> {
         if let LoginSessionBackend::Ipc { session_id } = self.backend {
             let ipc = self.client.ipc_client().ok_or(AppError::Cancelled)?;
-            return match ipc
-                .request_async(RpcRequest::AccountLoginSubmit {
+            return ipc
+                .call_async(account_rpc::LoginSubmit {
                     session_id,
                     generation: self.generation,
                     action,
@@ -497,11 +455,7 @@ impl LoginSession {
                     secret,
                     remember,
                 })
-                .await?
-            {
-                RpcResponse::LoginOutcome { outcome, .. } => Ok(outcome),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+                .await;
         }
         let session = self.clone();
         let state = match &self.backend {
@@ -509,7 +463,7 @@ impl LoginSession {
             LoginSessionBackend::Ipc { .. } => unreachable!(),
         };
         self.client
-            .run(move |rt| {
+            .run_slow(SlowSubsystem::CloudHttp, move |rt| {
                 let mut guard = state
                     .lock()
                     .map_err(|_| AppError::Internal("login_session".into()))?;
@@ -560,9 +514,9 @@ impl LoginSession {
 impl AccountApi<'_> {
     pub(crate) fn login_session(&self) -> LoginSession {
         let backend = match &self.0.backend {
-            ClientBackend::InProcess(_) => {
-                LoginSessionBackend::InProcess(Arc::new(Mutex::new(micloud::PassportLoginSession::new())))
-            }
+            ClientBackend::InProcess(_) => LoginSessionBackend::InProcess(Arc::new(
+                CriticalMutex::new(micloud::PassportLoginSession::new(), "密码登录会话"),
+            )),
             ClientBackend::Ipc(_) => LoginSessionBackend::Ipc {
                 session_id: NEXT_IPC_LOGIN_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             },
@@ -591,23 +545,20 @@ impl AccountApi<'_> {
                     .unwrap_or_default(),
                 ipc_session_id,
                 cancel_tx,
-                commit_state: Mutex::new(QrCommitState::Active),
+                commit_state: LatchMutex::new(QrCommitState::Active),
                 cancelled: AtomicBool::new(false),
                 finished: AtomicBool::new(false),
-                abort_handle: Mutex::new(None),
-                qr_session: Mutex::new(None),
+                abort_handle: LatchMutex::new(None),
+                qr_session: LatchMutex::new(None),
             }),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn set_qr_test_driver(&self, driver: Arc<dyn QrLoginTestDriver>) {
-        let mut guard = self
-            .0
-            .qr_test_driver
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = Some(driver);
+        self.0.qr_test_driver.with(|guard| {
+            *guard = Some(driver);
+        });
     }
 
     #[cfg(test)]
@@ -624,15 +575,14 @@ impl AccountApi<'_> {
 
     pub(crate) fn snapshot(&self) -> AccountState {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_blocking(RpcRequest::AccountSnapshot) {
-                Ok(RpcResponse::AccountState(state)) => state,
-                _ => AccountState {
+            return ipc
+                .call_blocking(account_rpc::Snapshot)
+                .unwrap_or_else(|_| AccountState {
                     logged_in: false,
                     account_user_id: String::new(),
                     account_nickname: String::new(),
                     account_avatar_path: None,
-                },
-            };
+                });
         }
         let runtime = self
             .0
@@ -656,7 +606,7 @@ impl AccountApi<'_> {
     /// 资料刷新独立于快照，后台请求结束后只唤醒账号订阅。
     pub(crate) fn refresh_profile(&self) {
         if let Some(ipc) = self.0.ipc_client() {
-            let _ = ipc.request_blocking(RpcRequest::AccountRefreshProfile);
+            let _ = ipc.call_blocking(account_rpc::RefreshProfile);
             return;
         }
         let runtime = self
@@ -677,12 +627,11 @@ impl AccountApi<'_> {
 
     pub(crate) async fn logout(&self) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_async(RpcRequest::AccountLogout).await? {
-                RpcResponse::AccountLoggedOut { .. } => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(account_rpc::Logout).await;
         }
-        self.0.run(|rt| Ok(rt.logout_account()?)).await
+        self.0
+            .run_slow(SlowSubsystem::Keychain, |rt| Ok(rt.logout_account()?))
+            .await
     }
 
     /// 登录握手与凭据提交在同一个后台任务内执行，不能把凭据写入换代后的账号。
@@ -710,22 +659,20 @@ impl AccountApi<'_> {
 
     pub(crate) async fn migrate_saved_login(&self) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_async(RpcRequest::AccountMigrateSavedLogin).await? {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(account_rpc::MigrateSavedLogin).await;
         }
         self.0
-            .run(|rt| Ok(micloud::migrate_saved_login(&rt.config.data_dir)?))
+            .run_slow(SlowSubsystem::Keychain, |rt| {
+                Ok(micloud::migrate_saved_login(&rt.config.data_dir)?)
+            })
             .await
     }
 
     pub(crate) fn load_saved_login_metadata(&self) -> (String, bool) {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_blocking(RpcRequest::AccountLoadSavedLoginMetadata) {
-                Ok(RpcResponse::SavedLoginMetadata { account, remember }) => (account, remember),
-                _ => (String::new(), false),
-            };
+            return ipc
+                .call_blocking(account_rpc::LoadSavedLoginMetadata)
+                .unwrap_or_else(|_| (String::new(), false));
         }
         micloud::load_saved_login_metadata(
             &self
@@ -743,46 +690,31 @@ impl AccountApi<'_> {
             self.0
                 .saved_credentials_loads
                 .fetch_add(1, Ordering::AcqRel);
-            let has_qr_test_driver = self
-                .0
-                .qr_test_driver
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .is_some();
+            let has_qr_test_driver = self.0.qr_test_driver.with(|guard| guard.is_some());
             if has_qr_test_driver {
                 return Ok((String::new(), String::new(), false));
             }
         }
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::AccountLoadSavedLoginCredentials)
-                .await?
-            {
-                RpcResponse::SavedLoginCredentials {
-                    account,
-                    secret,
-                    remember,
-                } => Ok((account, secret, remember)),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc
+                .call_async(account_rpc::LoadSavedLoginCredentials)
+                .await;
         }
         self.0
-            .run(|rt| Ok(micloud::load_saved_login_credentials(&rt.config.data_dir)))
+            .run_slow(SlowSubsystem::Keychain, |rt| {
+                Ok(micloud::load_saved_login_credentials(&rt.config.data_dir))
+            })
             .await
     }
 
     pub(crate) async fn forget_saved_password(&self, account: String) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::AccountForgetSavedPassword { account })
-                .await?
-            {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc
+                .call_async(account_rpc::ForgetSavedPassword { account })
+                .await;
         }
         self.0
-            .run(move |rt| {
+            .run_slow(SlowSubsystem::Keychain, move |rt| {
                 Ok(micloud::save_login_credentials(
                     &rt.config.data_dir,
                     account.trim(),
@@ -807,6 +739,7 @@ impl AccountApi<'_> {
 mod tests {
     use super::*;
     use crate::application_api::test_support::TestBackend;
+    use std::sync::Mutex;
     use std::time::Duration;
 
     struct GateQrDriver {
@@ -1019,7 +952,7 @@ mod tests {
             .await
             .expect("活跃会话提交应成功");
         session2.cancel();
-        let state = *session2.inner.commit_state.lock().unwrap();
+        let state = session2.inner.commit_state.with(|s| *s);
         assert_eq!(state, QrCommitState::Committed);
         assert_eq!(backend.client.test_runtime().is_logged_in(), 1);
     }

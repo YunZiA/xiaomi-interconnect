@@ -72,12 +72,13 @@ impl MiShareView {
         let direct = self.send_mode != MiShareSendMode::Auto;
         let cards = visible.iter().map(|&idx| {
             let device = &snapshot.devices[idx];
+            let connected = device.connected();
             let drop_id = device.id.clone();
             let card = if targets.compact {
                 ui_device_drop_card(idx, device, scale, palette)
             } else {
                 let pending = self.mishare_sending_target.as_deref() == Some(&device.id);
-                let button = send_button(idx, pending, has_pending, direct, device.connected(), palette);
+                let button = send_button(idx, pending, has_pending, direct, connected, palette);
                 ui_device_card(idx, device, button, scale, palette)
             };
             let dev_name = device.display_name();
@@ -91,26 +92,53 @@ impl MiShareView {
                     (Locale::ZhCn, false) => format!("发送文件到{dev_name}"),
                     (Locale::EnUs, false) => format!("Send files to {dev_name}"),
                 })
-                .drag_over::<ExternalPaths>(move |style, _, _, _| drop_highlight(style, palette))
-                .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
-                    this.pending_send_files.clear();
-                    this.list.top();
-                    this.selected_mishare_device_id = Some(drop_id.clone());
-                    let mode = this.take_send_mode();
-                    this.send_files_to_target(paths.paths().to_vec(), Some(drop_id.clone()), mode, cx);
-                }))
-                .when(!targets.compact, |card| {
-                    let click_id = device.id.clone();
-                    card.on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.pending_send_files.is_empty() {
-                            let files = std::mem::take(&mut this.pending_send_files);
-                            this.selected_mishare_device_id = Some(click_id.clone());
+                // 离线设备不可投送：保持默认光标且不挂载点击和拖放回调。
+                .when(!connected, |card| {
+                    card.cursor_default().aria_description(tr(
+                        "设备未连接，暂不可发送",
+                        "Device disconnected",
+                    ))
+                })
+                .when(connected, |card| {
+                    card.drag_over::<ExternalPaths>(move |style, _, _, _| {
+                        drop_highlight(style, palette)
+                    })
+                    .on_drop(cx.listener(
+                        move |this, paths: &ExternalPaths, _, cx| {
+                            this.pending_send_files.clear();
+                            this.list.top();
+                            this.selected_mishare_device_id = Some(drop_id.clone());
                             let mode = this.take_send_mode();
-                            this.send_files_to_target(files, Some(click_id.clone()), mode, cx);
-                        } else {
-                            this.pick_and_send_files(Some(click_id.clone()), this.send_mode, cx);
-                        }
-                    }))
+                            this.send_files_to_target(
+                                paths.paths().to_vec(),
+                                Some(drop_id.clone()),
+                                mode,
+                                cx,
+                            );
+                        },
+                    ))
+                    .when(!targets.compact, |card| {
+                        let click_id = device.id.clone();
+                        card.on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.pending_send_files.is_empty() {
+                                let files = std::mem::take(&mut this.pending_send_files);
+                                this.selected_mishare_device_id = Some(click_id.clone());
+                                let mode = this.take_send_mode();
+                                this.send_files_to_target(
+                                    files,
+                                    Some(click_id.clone()),
+                                    mode,
+                                    cx,
+                                );
+                            } else {
+                                this.pick_and_send_files(
+                                    Some(click_id.clone()),
+                                    this.send_mode,
+                                    cx,
+                                );
+                            }
+                        }))
+                    })
                 })
         });
         let container = div().debug_selector(|| "device-list".into()).w_full();

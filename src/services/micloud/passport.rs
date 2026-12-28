@@ -346,7 +346,7 @@ impl PassportLoginSession {
     }
 
     async fn build_client() -> Result<reqwest::Client, PassportLoginError> {
-        crate::tls::client_builder()
+        crate::host::tls::client_builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
@@ -683,8 +683,17 @@ pub struct CloudSidToken {
     pub expires_at_ms: u64,
 }
 
-static CLOUD_SID_CACHE: std::sync::Mutex<BTreeMap<(PathBuf, String, String), CloudSidToken>> =
-    std::sync::Mutex::new(BTreeMap::new());
+fn clear_cloud_sid_cache(map: &mut BTreeMap<(PathBuf, String, String), CloudSidToken>) {
+    map.clear();
+}
+
+static CLOUD_SID_CACHE: crate::host::lock_policy::CacheMutex<
+    BTreeMap<(PathBuf, String, String), CloudSidToken>,
+> = crate::host::lock_policy::CacheMutex::with_repair(
+    BTreeMap::new(),
+    "小米云 SID 令牌缓存",
+    clear_cloud_sid_cache,
+);
 
 fn cloud_tokens_cache_path(data_dir: &Path, user_id: &str) -> PathBuf {
     data_dir
@@ -729,22 +738,20 @@ pub(super) fn compute_u_dev_id(user_id: &str, normalized_device_id: &str) -> Str
 #[cfg(test)]
 pub(crate) fn insert_test_cloud_sid_token(data_dir: &Path, token: CloudSidToken) {
     let key = (data_dir.to_path_buf(), token.user_id.clone(), token.sid.clone());
-    if let Ok(mut guard) = CLOUD_SID_CACHE.lock() {
-        guard.insert(key, token);
-    }
+    CLOUD_SID_CACHE.lock().insert(key, token);
 }
 
 pub fn clear_cached_cloud_tokens(data_dir: &Path, user_id: &str) {
-    if let Ok(mut guard) = CLOUD_SID_CACHE.lock() {
-        guard.retain(|(dir, uid, _), _| dir != data_dir || uid != user_id);
-    }
+    CLOUD_SID_CACHE
+        .lock()
+        .retain(|(dir, uid, _), _| dir != data_dir || uid != user_id);
     let _ = fs::remove_file(cloud_tokens_cache_path(data_dir, user_id));
 }
 
 pub fn invalidate_cached_cloud_sid(data_dir: &Path, user_id: &str, sid: &str) {
-    if let Ok(mut guard) = CLOUD_SID_CACHE.lock() {
-        guard.remove(&(data_dir.to_path_buf(), user_id.to_string(), sid.to_string()));
-    }
+    CLOUD_SID_CACHE
+        .lock()
+        .remove(&(data_dir.to_path_buf(), user_id.to_string(), sid.to_string()));
 }
 
 fn load_disk_cached_cloud_sid(data_dir: &Path, user_id: &str, sid: &str) -> Option<CloudSidToken> {
@@ -799,7 +806,8 @@ pub async fn exchange_pass_token_for_sid_async(
     }
     let key = (data_dir.to_path_buf(), user_id.to_string(), sid.to_string());
     if !force_refresh {
-        if let Ok(guard) = CLOUD_SID_CACHE.lock() {
+        {
+            let guard = CLOUD_SID_CACHE.lock();
             if let Some(cached) = guard.get(&key) {
                 if cached.expires_at_ms > now_ms() {
                     return Ok(cached.clone());
@@ -808,16 +816,14 @@ pub async fn exchange_pass_token_for_sid_async(
         }
         if let Some(disk_tok) = load_disk_cached_cloud_sid(data_dir, user_id, sid) {
             let write = || {
-                if let Ok(mut guard) = CLOUD_SID_CACHE.lock() {
-                    guard.insert(key, disk_tok.clone());
-                }
+                CLOUD_SID_CACHE.lock().insert(key, disk_tok.clone());
             };
             guarded_cache_write(cache_gate, write)?;
             return Ok(disk_tok);
         }
     }
 
-    let client = crate::tls::client_builder()
+    let client = crate::host::tls::client_builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(20))
@@ -973,9 +979,7 @@ pub async fn exchange_pass_token_for_sid_async(
         expires_at_ms: now_ms() + 6 * 3600 * 1000,
     };
     let write = || {
-        if let Ok(mut guard) = CLOUD_SID_CACHE.lock() {
-            guard.insert(key, token.clone());
-        }
+        CLOUD_SID_CACHE.lock().insert(key, token.clone());
         save_disk_cached_cloud_sid(data_dir, &token);
     };
     guarded_cache_write(cache_gate, write)?;

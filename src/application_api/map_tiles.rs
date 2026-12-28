@@ -2,7 +2,7 @@
 //!
 //! 职责边界：
 //! - 仅负责高德标准街道瓦片与卫星混合瓦片的网络拉取、图像后处理及本地缓存管理；
-//! - 所有网络请求均通过 `crate::tls::client_builder()` 复用全局 `rustls` ring 后端，
+//! - 所有网络请求均通过 `crate::host::tls::client_builder()` 复用全局 `rustls` ring 后端，
 //!   并通过 `tokio::sync::Semaphore` 限制并发数；
 //! - 写盘严格采用“同目录临时文件写入 -> `fs::rename` 原子替换”，避免 GPUI 读到半写入图片。
 
@@ -10,8 +10,10 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+use crate::host::lock_policy::{CacheMutex, CriticalMutex};
 
 use anyhow::{bail, Context, Result};
 use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage};
@@ -95,7 +97,7 @@ fn tile_http_client() -> Result<&'static reqwest::Client> {
     if let Some(client) = TILE_HTTP_CLIENT.get() {
         return Ok(client);
     }
-    let built = crate::tls::client_builder()
+    let built = crate::host::tls::client_builder()
         .timeout(Duration::from_secs(8))
         .user_agent("Mozilla/5.0 XiaomiInterconnect/0.1")
         .build()
@@ -126,8 +128,8 @@ pub(crate) struct TileRequest {
 /// 每个地图实例持有一份路径索引和请求租约，磁盘缓存和下载并发限制跨实例共享。
 pub(crate) struct TileCache {
     root_dir: PathBuf,
-    ready: Mutex<HashMap<TileKey, PathBuf>>,
-    requests: Mutex<TileRequests>,
+    ready: CacheMutex<HashMap<TileKey, PathBuf>>,
+    requests: CriticalMutex<TileRequests>,
 }
 
 impl TileCache {
@@ -152,8 +154,8 @@ impl TileCache {
     pub(crate) fn new(root_dir: PathBuf) -> Self {
         Self {
             root_dir,
-            ready: Mutex::new(HashMap::new()),
-            requests: Mutex::new(TileRequests::default()),
+            ready: CacheMutex::new_default("地图瓦片索引"),
+            requests: CriticalMutex::new(TileRequests::default(), "地图瓦片调度"),
         }
     }
 
@@ -166,16 +168,12 @@ impl TileCache {
 
     /// 绘制路径只查内存。文件在索引建立后仍可能被清理，解码失败时由调用者请求重载。
     pub(crate) fn get_ready_path(&self, key: TileKey) -> Option<PathBuf> {
-        crate::host::lock_policy::reset_cache(&self.ready, "地图瓦片索引")
-            .get(&key)
-            .cloned()
+        self.ready.lock().get(&key).cloned()
     }
 
     /// 用户主动重试时仅解除可见失败瓦片的冷却，不影响正在运行的请求。
     pub(crate) fn allow_retry(&self, keys: &HashSet<TileKey>) {
-        if let Ok(mut requests) =
-            crate::host::lock_policy::lock_required(&self.requests, "地图瓦片调度")
-        {
+        if let Ok(mut requests) = self.requests.lock() {
             requests.failed_until.retain(|key, _| !keys.contains(key));
         }
     }
@@ -186,7 +184,7 @@ impl TileCache {
     fn begin_fetch(&self, key: TileKey) -> bool {
         let now = Instant::now();
         // 请求去重是活跃任务租约，不能重置后让迟到的旧下载撤销新的请求。
-        let Ok(mut guard) = crate::host::lock_policy::lock_required(&self.requests, "地图瓦片调度") else {
+        let Ok(mut guard) = self.requests.lock() else {
             return false;
         };
         if guard.in_flight.contains(&key) {
@@ -203,17 +201,15 @@ impl TileCache {
     }
 
     fn finish_fetch_success(&self, key: TileKey, path: PathBuf) {
-        if let Ok(mut guard) = crate::host::lock_policy::lock_required(&self.requests, "地图瓦片调度") {
+        if let Ok(mut guard) = self.requests.lock() {
             guard.in_flight.remove(&key);
             guard.failed_until.remove(&key);
         }
-        Self::insert_ready_locked(
-            &mut crate::host::lock_policy::reset_cache(&self.ready, "地图瓦片索引"), key, path,
-        );
+        Self::insert_ready_locked(&mut self.ready.lock(), key, path);
     }
 
     fn finish_fetch_failure(&self, key: TileKey) {
-        let Ok(mut guard) = crate::host::lock_policy::lock_required(&self.requests, "地图瓦片调度") else {
+        let Ok(mut guard) = self.requests.lock() else {
             return;
         };
         guard.in_flight.remove(&key);
@@ -247,9 +243,7 @@ impl TileCache {
         tokio::select! {
             biased;
             _ = stop => {
-                if let Ok(mut requests) =
-                    crate::host::lock_policy::lock_required(&self.requests, "地图瓦片调度")
-                {
+                if let Ok(mut requests) = self.requests.lock() {
                     requests.in_flight.remove(&key);
                 }
                 None
@@ -340,7 +334,7 @@ impl TileCache {
 
     fn insert_aux_ready(&self, key: TileKey, path: PathBuf) {
         if is_non_empty_file(&path) {
-            let mut guard = crate::host::lock_policy::reset_cache(&self.ready, "地图瓦片索引");
+            let mut guard = self.ready.lock();
             Self::insert_ready_locked(&mut guard, key, path);
         }
     }
@@ -357,7 +351,7 @@ mod poison_tests {
         let key = TileKey { variant: TileVariant::RoadLight, z: 3, x: 0, y: 0 };
         assert!(cache.begin_fetch(key));
         assert!(catch_unwind(AssertUnwindSafe(|| {
-            let mut ready = cache.ready.lock().unwrap();
+            let mut ready = cache.ready.lock();
             ready.insert(key, PathBuf::from("fixture-incomplete-tile"));
             panic!("模拟瓦片索引更新中断");
         })).is_err());
@@ -379,7 +373,7 @@ mod poison_tests {
         assert!(!cache.begin_fetch(key));
         let path = PathBuf::from("fixture-completed-tile");
         cache.finish_fetch_success(key, path.clone());
-        assert_eq!(cache.ready.lock().unwrap().get(&key), Some(&path));
+        assert_eq!(cache.ready.lock().get(&key), Some(&path));
         assert!(cache.requests.is_poisoned());
     }
 }

@@ -6,6 +6,7 @@ use crate::i18n::{current_locale, tr, Locale};
 impl RemoteFilesView {
     pub(crate) fn select_remote_file_device(&mut self, device_id: String, cx: &mut Context<Self>) {
         self.confirm.clear();
+        self.last_upload_report = None;
         self.remote_file_device_id = Some(device_id.clone());
         self.remote_file_entries = Arc::default();
         self.remote_file_search_input
@@ -453,9 +454,105 @@ impl RemoteFilesView {
         .detach();
     }
 
+    fn resolve_device_name(&self, device_id: &str, cx: &App) -> String {
+        self.snapshot(cx)
+            .devices
+            .iter()
+            .find(|d| d.id.eq_ignore_ascii_case(device_id))
+            .map(|d| d.name.clone())
+            .or_else(|| {
+                self.remote_file_states
+                    .iter()
+                    .find(|s| s.device_id.eq_ignore_ascii_case(device_id))
+                    .map(|s| s.device_name.clone())
+            })
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| device_id.to_string())
+    }
+
+    /// 汇总批量上传结果：全部成功时清理报告；部分或全部失败时保留结果条与失败项重试入口。
+    pub(super) fn apply_upload_batch_result(
+        &mut self,
+        device_id: String,
+        device_name: String,
+        remote_dir: String,
+        succeeded: usize,
+        failures: Vec<(PathBuf, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if failures.is_empty() {
+            self.last_upload_report = None;
+            self.show_toast(
+                match current_locale() {
+                    Locale::ZhCn => format!("已上传 {succeeded} 个文件至 {remote_dir}"),
+                    Locale::EnUs => format!("Uploaded {succeeded} file(s) to {remote_dir}"),
+                },
+                cx,
+            );
+        } else {
+            let failed = failures.len();
+            let first_reason = failures
+                .first()
+                .map(|(_, reason)| reason.clone())
+                .unwrap_or_default();
+            self.last_upload_report = Some(UploadBatchReport {
+                device_id: device_id.clone(),
+                device_name,
+                remote_dir: remote_dir.clone(),
+                succeeded,
+                failures,
+            });
+            if succeeded == 0 {
+                self.show_toast(
+                    match current_locale() {
+                        Locale::ZhCn => format!("上传失败（共 {failed} 个文件）：{first_reason}"),
+                        Locale::EnUs => format!("Upload failed ({failed} file(s)): {first_reason}"),
+                    },
+                    cx,
+                );
+            } else {
+                self.show_toast(
+                    match current_locale() {
+                        Locale::ZhCn => {
+                            format!("已上传 {succeeded} 个文件，{failed} 个失败：{first_reason}")
+                        }
+                        Locale::EnUs => {
+                            format!("Uploaded {succeeded} file(s), {failed} failed: {first_reason}")
+                        }
+                    },
+                    cx,
+                );
+            }
+        }
+        if succeeded > 0 {
+            self.refresh_if_current(device_id, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn retry_failed_uploads(&mut self, cx: &mut Context<Self>) {
+        let Some(report) = self.last_upload_report.take() else {
+            return;
+        };
+        let paths: Vec<PathBuf> = report.failures.into_iter().map(|(path, _)| path).collect();
+        self.upload_remote_files_to_dir(report.device_id, report.remote_dir, paths, cx);
+    }
+
     pub(crate) fn upload_remote_files_paths(
         &mut self,
         device_id: String,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let remote_dir = self.remote_file_current_path.clone();
+        self.upload_remote_files_to_dir(device_id, remote_dir, paths, cx);
+    }
+
+    fn upload_remote_files_to_dir(
+        &mut self,
+        device_id: String,
+        remote_dir: String,
         paths: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) {
@@ -463,7 +560,7 @@ impl RemoteFilesView {
         if files.is_empty() || device_id.is_empty() {
             return;
         }
-        let remote_dir = self.remote_file_current_path.clone();
+        let device_name = self.resolve_device_name(&device_id, cx);
         let client = self.client.clone();
         self.set_busy_message(
             Some(match current_locale() {
@@ -477,21 +574,18 @@ impl RemoteFilesView {
         cx.spawn(async move |this, cx| {
             let dev_clone = device_id.clone();
             let dir_clone = remote_dir.clone();
-            let uploaded = cx
+            let (succeeded, failures) = cx
                 .background_executor()
                 .spawn(async move {
                     let mut ok_count = 0usize;
-                    for p in &files {
-                        if client
-                            .remote_file()
-                            .upload(&dev_clone, p, &dir_clone)
-                            .await
-                            .is_ok()
-                        {
-                            ok_count += 1;
+                    let mut failures = Vec::new();
+                    for p in files {
+                        match client.remote_file().upload(&dev_clone, &p, &dir_clone).await {
+                            Ok(_) => ok_count += 1,
+                            Err(err) => failures.push((p, err.to_string())),
                         }
                     }
-                    ok_count
+                    (ok_count, failures)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -499,14 +593,14 @@ impl RemoteFilesView {
                     return;
                 }
                 this.set_busy_message(None, cx);
-                this.show_toast(
-                    match current_locale() {
-                        Locale::ZhCn => format!("已上传 {uploaded} 个文件至 {remote_dir}"),
-                        Locale::EnUs => format!("Uploaded {uploaded} file(s) to {remote_dir}"),
-                    },
+                this.apply_upload_batch_result(
+                    device_id,
+                    device_name,
+                    remote_dir,
+                    succeeded,
+                    failures,
                     cx,
                 );
-                this.refresh_if_current(device_id, cx);
             });
         })
         .detach();

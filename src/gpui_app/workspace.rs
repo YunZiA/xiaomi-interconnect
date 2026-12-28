@@ -146,6 +146,9 @@ impl InterconnectWorkspace {
             if this.route.device_info_open && !this.has_detail_device(cx) {
                 this.route.device_info_open = false;
             }
+            if this.route.cloud_peer_open && !this.can_show_cloud_peer_modal(cx) {
+                this.route.cloud_peer_open = false;
+            }
             if *domain == Domain::Settings {
                 let pref = this.snapshot(cx).language;
                 if crate::i18n::current_language_preference() != pref {
@@ -175,6 +178,7 @@ impl InterconnectWorkspace {
         .detach();
         cx.observe(&services.feedback, |_, _, cx| cx.notify())
             .detach();
+        cx.observe(&services.cloud, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&services.feedback, |this, _, recovery, cx| {
             use crate::gpui_app::store::Recovery;
             match recovery {
@@ -240,7 +244,15 @@ impl InterconnectWorkspace {
             }
             PageEvent::OpenDeviceInfo => {
                 if self.has_detail_device(cx) {
+                    self.route.cloud_peer_open = false;
                     self.route.device_info_open = true;
+                    cx.notify();
+                }
+            }
+            PageEvent::OpenCloudPeer => {
+                if self.can_show_cloud_peer_modal(cx) {
+                    self.route.device_info_open = false;
+                    self.route.cloud_peer_open = true;
                     cx.notify();
                 }
             }
@@ -264,6 +276,15 @@ impl InterconnectWorkspace {
             PageEvent::CloseLogin => self.close_login_view(cx),
             PageEvent::OpenControl(tab, window) => {
                 self.open_control_modal(tab, cx);
+                let focus = self.focus_handle.clone();
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, window, cx| window.focus(&focus, cx));
+                });
+            }
+            PageEvent::OpenJoinCode(window) => {
+                self.open_control_modal(ControlTab::Interconnect, cx);
+                self.control
+                    .update(cx, |modal, cx| modal.open_join_code_modal(cx));
                 let focus = self.focus_handle.clone();
                 cx.defer(move |cx| {
                     let _ = window.update(cx, |_, window, cx| window.focus(&focus, cx));
@@ -367,8 +388,31 @@ impl InterconnectWorkspace {
                 .is_some()
     }
 
+    fn can_show_cloud_peer_modal(&self, cx: &App) -> bool {
+        if !self.has_detail_device(cx) {
+            return false;
+        }
+        let snapshot = self.snapshot(cx);
+        snapshot.device_profile.mode == crate::application_api::DeviceMode::MacBook
+            && self
+                .interconnect
+                .read(cx)
+                .detail_device(&snapshot)
+                .is_some_and(|device| device.supports_ringfind())
+    }
+
+    fn active_escape_layer(&self, cx: &App) -> EscapeLayer {
+        match self.route.escape_layer() {
+            EscapeLayer::Page if self.cloud.read(cx).is_auth_modal_open() => {
+                EscapeLayer::CloudAuth
+            }
+            other => other,
+        }
+    }
+
     fn close_device_detail(&mut self, cx: &mut Context<Self>) {
         self.route.device_info_open = false;
+        self.route.cloud_peer_open = false;
         self.interconnect
             .update(cx, |page, cx| page.close_detail(cx));
     }
@@ -402,6 +446,14 @@ impl InterconnectWorkspace {
 
     fn close_device_info(&mut self, cx: &mut Context<Self>) {
         self.route.device_info_open = false;
+        cx.notify();
+    }
+
+    fn close_cloud_peer(&mut self, cx: &mut Context<Self>) {
+        self.route.cloud_peer_open = false;
+        self.interconnect.update(cx, |page, cx| {
+            page.clear_confirmation(cx);
+        });
         cx.notify();
     }
 
@@ -448,7 +500,7 @@ impl InterconnectWorkspace {
     }
 
     pub(crate) fn has_open_scope_popover(&self, cx: &App) -> bool {
-        if self.route.escape_layer() != EscapeLayer::Page || self.route.detail.is_some() {
+        if self.active_escape_layer(cx) != EscapeLayer::Page || self.route.detail.is_some() {
             return false;
         }
         match self.route.nav {
@@ -473,6 +525,7 @@ impl InterconnectWorkspace {
     }
 
     fn navigate(&mut self, item: SidebarNavItem, cx: &mut Context<Self>) {
+        self.cloud.update(cx, |store, cx| store.close_auth_modal(cx));
         if self.route.login_open {
             self.close_login_view(cx);
         }
@@ -942,5 +995,139 @@ mod tests {
             );
             assert!(root.feedback.read(cx).message().is_some());
         });
+    }
+
+    #[gpui::test]
+    fn wifi_self_test_modal_closes_before_settings_on_escape(cx: &mut TestAppContext) {
+        use crate::application_api::{
+            SelfTestStepStatus, WifiSelfTestPhase, WifiSelfTestReport, WifiSelfTestStep,
+        };
+
+        let backend = TestBackend::new();
+        cx.update(bind_workspace_keys);
+        let (workspace, cx) = cx.add_window_view(|_, cx| {
+            let mut snapshot = AppSnapshot {
+                logged_in: true,
+                account_user_id: "fixture-user".into(),
+                ..Default::default()
+            };
+            snapshot.p2p.self_test = WifiSelfTestReport {
+                phase: WifiSelfTestPhase::Stage1Ready,
+                stage: 1,
+                steps: vec![WifiSelfTestStep {
+                    index: 1,
+                    title: "无线网卡硬件与驱动信息".into(),
+                    status: SelfTestStepStatus::Passed,
+                    detail: "示例驱动信息".into(),
+                }],
+                verification_grade: "Stage1Ready".into(),
+                primary_interruptions: 0,
+                summary: "阶段 1 检测完成".into(),
+            };
+            let services = ViewServices::with_snapshot(backend.client.clone(), snapshot, cx);
+            InterconnectWorkspace::with_services(services, cx)
+        });
+        cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
+        cx.update(|window, app| {
+            window.activate_window();
+            let focus = workspace.read(app).focus_handle.clone();
+            window.focus(&focus, app);
+        });
+        workspace.update(cx, |root, cx| {
+            root.open_control_modal(ControlTab::Interconnect, cx);
+        });
+        cx.run_until_parked();
+
+        let panel = cx.debug_bounds("settings-panel").unwrap();
+        cx.simulate_event(gpui::ScrollEvent {
+            position: panel.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-2000.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+
+        let entry = cx.debug_bounds("settings-open-wifi-diagnostics").unwrap();
+        cx.simulate_click(entry.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diag-wifi-selftest-dialog").is_some());
+        assert!(cx.debug_bounds("settings-panel").is_some());
+
+        // 第一次 Esc 仅关闭自检弹窗，设置弹窗保留在原分页。
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diag-wifi-selftest-dialog").is_none());
+        assert!(cx.debug_bounds("settings-panel").is_some());
+        assert!(workspace.read_with(cx, |root, _| root.is_control_open()));
+
+        // 第二次 Esc 关闭设置弹窗。
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("settings-panel").is_none());
+        assert!(!workspace.read_with(cx, |root, _| root.is_control_open()));
+    }
+
+    #[gpui::test]
+    fn cloud_auth_modal_opens_from_banner_focuses_code_input_and_closes_on_escape(
+        cx: &mut TestAppContext,
+    ) {
+        let backend = TestBackend::new();
+        cx.update(bind_workspace_keys);
+        let (workspace, cx) = cx.add_window_view(|_, cx| {
+            let services = ViewServices::with_snapshot(
+                backend.client.clone(),
+                AppSnapshot {
+                    logged_in: true,
+                    account_user_id: "fixture-user".into(),
+                    ..Default::default()
+                },
+                cx,
+            );
+            let mut root = InterconnectWorkspace::with_services(services, cx);
+            root.select_sidebar_item(SidebarNavItem::CloudNotes, cx);
+            root
+        });
+        let minimum = crate::gpui_app::workspace_window_sizes(true).1;
+        cx.simulate_resize(minimum);
+        cx.update(|window, app| {
+            window.activate_window();
+            let focus = workspace.read(app).focus_handle.clone();
+            window.focus(&focus, app);
+        });
+        workspace.update(cx, |root, cx| {
+            root.cloud.update(cx, |store, cx| {
+                store.seed_auth_notice_for_test(cx);
+            });
+        });
+        cx.run_until_parked();
+
+        // 窄左栏仅展示精简提示条与「立即验证」入口，点击后弹出整窗居中的安全验证弹窗。
+        let open_btn = cx.debug_bounds("cloud-auth-open").unwrap();
+        assert!(cx.debug_bounds("cloud-auth-dialog").is_none());
+        cx.simulate_click(open_btn.center(), Default::default());
+        cx.run_until_parked();
+
+        let mask = cx.debug_bounds("cloud-auth-backdrop").unwrap();
+        let dialog = cx.debug_bounds("cloud-auth-dialog").unwrap();
+        assert!(mask.size.width >= minimum.width - gpui::px(2.0));
+        assert!((dialog.center() - mask.center()).magnitude() <= 1.0);
+        assert!(cx.debug_bounds("cloud-auth-input").is_some());
+        assert!(cx.debug_bounds("cloud-auth-send").is_some());
+        assert!(cx.debug_bounds("cloud-auth-verify").is_some());
+
+        // 验证码框应已自动获焦；按 Esc 仅收起弹窗，底部精简验证横幅保留以便随时重开。
+        let input_focused = cx.update(|window, app| {
+            workspace
+                .read(app)
+                .cloud
+                .read(app)
+                .verification_input()
+                .is_some_and(|input| input.read(app).focus_handle(app).is_focused(window))
+        });
+        assert!(input_focused);
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("cloud-auth-dialog").is_none());
+        assert!(cx.debug_bounds("cloud-auth-open").is_some());
     }
 }

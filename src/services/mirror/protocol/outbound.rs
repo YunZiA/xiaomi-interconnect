@@ -10,7 +10,7 @@ impl MirrorCastChannelService {
         port: u16,
         control: ScreenControl,
     ) -> Option<()> {
-        let mut sessions = self.sessions.write().unwrap();
+        let mut sessions = self.sessions.write().ok()?;
         let peer = sessions.get_mut(&key.peer_id)?;
         let cfg = peer.screens.get(&key.screen_id)?;
         if !key.matches(cfg) || cfg.rtsp_port != port
@@ -41,8 +41,9 @@ impl MirrorCastChannelService {
             }
             // 无租约的本地分发沿用定向队列，先释放会话锁以保持队列锁顺序。
             drop(sessions);
-            self.outbound_by_peer.lock().unwrap()
-                .entry(key.peer_id.clone()).or_default().extend(frames);
+            self.outbound_by_peer.with(|by_peer| {
+                by_peer.entry(key.peer_id.clone()).or_default().extend(frames);
+            });
             return Some(());
         }
         if let ScreenControl::Audio(enabled) = control {
@@ -57,7 +58,7 @@ impl MirrorCastChannelService {
         key: &MirrorScreenKey,
         message: MirrorCastMessage,
     ) -> Option<interconnect_core::sdk::DeliveryReceipt> {
-        let sessions = self.sessions.read().unwrap();
+        let sessions = self.sessions.read().ok()?;
         let session = sessions.get(&key.peer_id)?;
         if !session
             .screens
@@ -76,7 +77,7 @@ impl MirrorCastChannelService {
     /// 将 `MirrorCastMessage` 入队到通用出站队列。
     pub fn queue_message(&self, message: &MirrorCastMessage) -> Vec<u8> {
         let encoded = message.encode();
-        self.outbound.lock().unwrap().push_back(encoded.clone());
+        self.outbound.with(|q| q.push_back(encoded.clone()));
         encoded
     }
 
@@ -131,15 +132,15 @@ impl MirrorCastChannelService {
             return self.queue_message(message);
         }
         let encoded = message.encode();
-        self.outbound_by_peer
-            .lock()
-            .unwrap()
-            .entry(
-                self.canonical_peer_for_target(trimmed)
-                    .unwrap_or_else(|| trimmed.to_string()),
-            )
-            .or_default()
-            .push_back(encoded.clone());
+        let target_key = self
+            .canonical_peer_for_target(trimmed)
+            .unwrap_or_else(|| trimmed.to_string());
+        self.outbound_by_peer.with(|by_peer| {
+            by_peer
+                .entry(target_key)
+                .or_default()
+                .push_back(encoded.clone());
+        });
         encoded
     }
 
@@ -176,30 +177,30 @@ impl MirrorCastChannelService {
         };
         let trimmed = Self::strip_port(target);
         if trimmed.is_empty() {
-            let mut q = self.outbound.lock().unwrap();
+            self.outbound.with(|q| {
+                if let Some(last) = q.back_mut() {
+                    if can_replace(last) {
+                        *last = encoded.clone();
+                        return;
+                    }
+                }
+                q.push_back(encoded.clone());
+            });
+            return encoded;
+        }
+        let target_key = self
+            .canonical_peer_for_target(trimmed)
+            .unwrap_or_else(|| trimmed.to_string());
+        self.outbound_by_peer.with(|by_peer| {
+            let q = by_peer.entry(target_key).or_default();
             if let Some(last) = q.back_mut() {
                 if can_replace(last) {
                     *last = encoded.clone();
-                    return encoded;
+                    return;
                 }
             }
             q.push_back(encoded.clone());
-            return encoded;
-        }
-        let mut by_peer = self.outbound_by_peer.lock().unwrap();
-        let q = by_peer
-            .entry(
-                self.canonical_peer_for_target(trimmed)
-                    .unwrap_or_else(|| trimmed.to_string()),
-            )
-            .or_default();
-        if let Some(last) = q.back_mut() {
-            if can_replace(last) {
-                *last = encoded.clone();
-                return encoded;
-            }
-        }
-        q.push_back(encoded.clone());
+        });
         encoded
     }
 
@@ -208,36 +209,38 @@ impl MirrorCastChannelService {
         let keys = self.candidate_keys_for(peer_id);
         let mut out = Vec::new();
         if !keys.is_empty() {
-            let mut by_peer = self.outbound_by_peer.lock().unwrap();
-            let matched_map_keys: Vec<String> = by_peer
-                .keys()
-                .filter(|map_k| {
-                    keys.iter().any(|k| {
-                        map_k.eq_ignore_ascii_case(k)
-                            || crate::continuity::netbus::peer::canonical_peer_key(map_k)
-                                == crate::continuity::netbus::peer::canonical_peer_key(k)
+            self.outbound_by_peer.with(|by_peer| {
+                let matched_map_keys: Vec<String> = by_peer
+                    .keys()
+                    .filter(|map_k| {
+                        keys.iter().any(|k| {
+                            map_k.eq_ignore_ascii_case(k)
+                                || crate::continuity::netbus::peer::canonical_peer_key(map_k)
+                                    == crate::continuity::netbus::peer::canonical_peer_key(k)
+                        })
                     })
-                })
-                .cloned()
-                .collect();
-            for mk in matched_map_keys {
-                if let Some(mut q) = by_peer.remove(&mk) {
-                    out.extend(q.drain(..));
+                    .cloned()
+                    .collect();
+                for mk in matched_map_keys {
+                    if let Some(mut q) = by_peer.remove(&mk) {
+                        out.extend(q.drain(..));
+                    }
                 }
-            }
+            });
         }
         out
     }
 
     pub fn drain_broadcast_outbound(&self) -> Vec<Vec<u8>> {
-        self.outbound.lock().unwrap().drain(..).collect()
+        self.outbound.with(|q| q.drain(..).collect())
     }
 
     pub(crate) fn requeue_broadcast_outbound(&self, packets: Vec<Vec<u8>>) {
-        let mut queue = self.outbound.lock().unwrap();
-        for packet in packets.into_iter().rev() {
-            queue.push_front(packet);
-        }
+        self.outbound.with(|queue| {
+            for packet in packets.into_iter().rev() {
+                queue.push_front(packet);
+            }
+        });
     }
 
     pub(crate) fn requeue_targeted_outbound_for(&self, peer_id: &str, packets: Vec<Vec<u8>>) {
@@ -247,18 +250,24 @@ impl MirrorCastChannelService {
         let peer = self
             .canonical_peer_for_target(peer_id)
             .unwrap_or_else(|| crate::continuity::netbus::peer::canonical_peer_key(peer_id));
-        let mut queues = self.outbound_by_peer.lock().unwrap();
-        let queue = queues.entry(peer).or_default();
-        for packet in packets.into_iter().rev() {
-            queue.push_front(packet);
-        }
+        self.outbound_by_peer.with(|queues| {
+            let queue = queues.entry(peer).or_default();
+            for packet in packets.into_iter().rev() {
+                queue.push_front(packet);
+            }
+        });
     }
 
     /// 兼容未接入宿主邮箱的通道，只有无多设备歧义时才消费全局消息。
     pub fn drain_outbound_for(&self, peer_id: &str) -> Vec<Vec<u8>> {
         let mut out = self.drain_targeted_outbound_for(peer_id);
         let keys = self.candidate_keys_for(peer_id);
-        let single_or_empty = self.sessions.read().unwrap().len() <= 1 || keys.is_empty();
+        let single_or_empty = self
+            .sessions
+            .read()
+            .map(|sessions| sessions.len() <= 1)
+            .unwrap_or(true)
+            || keys.is_empty();
         if single_or_empty {
             out.extend(self.drain_broadcast_outbound());
         }
@@ -267,11 +276,12 @@ impl MirrorCastChannelService {
 
     /// 取出全部待发送的 `MessageConvert` 帧（供单会话或测试使用）。
     pub fn drain_outbound(&self) -> Vec<Vec<u8>> {
-        let mut out: Vec<Vec<u8>> = self.outbound.lock().unwrap().drain(..).collect();
-        let mut by_peer = self.outbound_by_peer.lock().unwrap();
-        for (_, mut q) in by_peer.drain() {
-            out.extend(q.drain(..));
-        }
+        let mut out: Vec<Vec<u8>> = self.outbound.with(|q| q.drain(..).collect());
+        self.outbound_by_peer.with(|by_peer| {
+            for (_, mut q) in by_peer.drain() {
+                out.extend(q.drain(..));
+            }
+        });
         out
     }
 
@@ -295,10 +305,11 @@ impl MirrorCastChannelService {
         ));
         let trust_query = MirrorCastMessage::Trust(ProtoTrust::query_phone_auth_status());
         let frames = vec![open_mirror.encode(), trust_query.encode()];
-        let mut q = self.outbound.lock().unwrap();
-        for f in &frames {
-            q.push_back(f.clone());
-        }
+        self.outbound.with(|q| {
+            for f in &frames {
+                q.push_back(f.clone());
+            }
+        });
         frames
     }
 
@@ -348,7 +359,9 @@ impl MirrorCastChannelService {
     }
     /// 返回指定对端 `peer_id` 最近一次缓存的手机最近应用列表；忽略大小写匹配，若 `peer_id` 为空则返回首个非空会话结果。
     pub fn recent_apps(&self, peer_id: &str) -> Vec<RecentAppEntry> {
-        let sessions = self.sessions.read().unwrap();
+        let Ok(sessions) = self.sessions.read() else {
+            return Vec::new();
+        };
         if let Some(s) = sessions.get(peer_id) {
             return s.recent_apps.clone();
         }
@@ -369,7 +382,9 @@ impl MirrorCastChannelService {
 
     /// 返回所有会话缓存的 `(peer_id, RecentAppEntry)` 列表，供 UI 快照聚合展示。
     pub fn all_recent_apps(&self) -> Vec<(String, RecentAppEntry)> {
-        let sessions = self.sessions.read().unwrap();
+        let Ok(sessions) = self.sessions.read() else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
         for (peer_id, session) in sessions.iter() {
             for app in &session.recent_apps {

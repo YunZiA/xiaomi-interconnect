@@ -58,6 +58,7 @@ struct CGColorSpace {
     _priv: [u8; 0],
 }
 
+// SAFETY: `CGColorSpace` 为 CoreGraphics 不透明结构体指针，`RefEncode` 编码严格匹配 ObjC 运行时的 `^{CGColorSpace=}`。
 unsafe impl RefEncode for CGColorSpace {
     const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGColorSpace", &[]));
 }
@@ -77,11 +78,14 @@ extern "C" {
     fn CFEqual(cf1: *const std::ffi::c_void, cf2: *const std::ffi::c_void) -> u8;
 }
 
-/// 为单个 `CAMetalLayer` 显式绑定 `kCGColorSpaceSRGB` 并立即释放临时 `CGColorSpaceRef`。
+/// 为单个 `CAMetalLayer`（或已确认是 `CAMetalLayer` 的 `CALayer`）显式绑定 `kCGColorSpaceSRGB`
+/// 并立即释放临时 `CGColorSpaceRef`。
 ///
 /// `wgpu-hal` 在每次 `surface.configure` 时会将 `CAMetalLayer.colorspace` 重置为 `nil`
 ///（macOS 广色域屏幕上等价于未做色彩管理的 Display P3），因此需在创建与配置后显式重设。
-fn apply_srgb_colorspace_to_metal_layer(layer: &CAMetalLayer) {
+fn apply_srgb_colorspace_to_metal_layer_ref(layer: &CALayer) {
+    // SAFETY: `kCGColorSpaceSRGB` 为 CoreGraphics 静态常量，`CGColorSpaceCreateWithName` 返回非空引用后
+    // 经 `CAMetalLayer.setColorspace:` 传递并立即 `CGColorSpaceRelease` 避免泄漏。
     unsafe {
         let cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         if !cs.is_null() {
@@ -91,23 +95,25 @@ fn apply_srgb_colorspace_to_metal_layer(layer: &CAMetalLayer) {
     }
 }
 
+fn apply_srgb_colorspace_to_metal_layer(layer: &CAMetalLayer) {
+    apply_srgb_colorspace_to_metal_layer_ref(layer);
+}
+
 /// 递归扫描 `CALayer` 及其所有子层，为所有 `CAMetalLayer` 显式绑定 `kCGColorSpaceSRGB`，
 /// 同时兼容 `wgpu-hal` 复用宿主主层或挂载子 `CAMetalLayer` 两种模式。
 fn apply_srgb_colorspace_to_layer_tree(layer: &CALayer) {
-    unsafe {
+    // SAFETY: `layer` 为有效主线程 `CALayer` 引用，查询其 ObjC 运行时类型与子层数组。
+    let (is_metal, sublayers): (bool, Option<Retained<NSArray<CALayer>>>) = unsafe {
         let is_metal: bool = msg_send![layer, isKindOfClass: CAMetalLayer::class()];
-        if is_metal {
-            let cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-            if !cs.is_null() {
-                let _: () = msg_send![layer, setColorspace: cs];
-                CGColorSpaceRelease(cs);
-            }
-        }
         let sublayers: Option<Retained<NSArray<CALayer>>> = msg_send![layer, sublayers];
-        if let Some(sublayers) = sublayers {
-            for sub in sublayers.iter() {
-                apply_srgb_colorspace_to_layer_tree(&sub);
-            }
+        (is_metal, sublayers)
+    };
+    if is_metal {
+        apply_srgb_colorspace_to_metal_layer_ref(layer);
+    }
+    if let Some(sublayers) = sublayers {
+        for sub in sublayers.iter() {
+            apply_srgb_colorspace_to_layer_tree(&sub);
         }
     }
 }
@@ -235,6 +241,7 @@ impl Drop for TickCompleteGuard {
 /// 在无 GUI 的 `cargo test` 环境下 `NSApp` 为空或尚未进入运行态，
 /// 提前返回 `false` 以避免向未运行的主队列派发任务导致死锁或超时。
 pub(super) fn is_appkit_running() -> bool {
+    // SAFETY: 读取 AppKit 全局单例指针 `NSApp`；非空时调用只读属性 `-[NSApplication isRunning]`。
     unsafe {
         let app = NSApp;
         if app.is_null() {
@@ -302,7 +309,10 @@ type SharedController = Rc<RefCell<MirrorControllerState>>;
 #[derive(Clone, Copy)]
 struct MainThreadControllerHandle(usize);
 
+// SAFETY: `MainThreadControllerHandle` 仅存储不透明地址用于跨线程传递到主队列，
+// 所有解引用与引用计数操作均严格限定在主线程闭包中执行。
 unsafe impl Send for MainThreadControllerHandle {}
+// SAFETY: 同上，该包装类型不提供任何非主线程解引用能力，可安全在主队列任务间共享。
 unsafe impl Sync for MainThreadControllerHandle {}
 
 impl MainThreadControllerHandle {
@@ -316,6 +326,7 @@ impl MainThreadControllerHandle {
         if ptr.is_null() {
             return None;
         }
+        // SAFETY: 调用方保证当前位于主线程且 `into_rc` 尚未回收；先递增强引用计数再构造 `Rc`，保持原有强引用平衡。
         unsafe {
             Rc::increment_strong_count(ptr);
             Some(Rc::from_raw(ptr))
@@ -328,6 +339,7 @@ impl MainThreadControllerHandle {
         if ptr.is_null() {
             return None;
         }
+        // SAFETY: 调用方保证当前位于主线程且仅在退出阶段调用一次，精确匹配 `from_rc` 的 `Rc::into_raw`。
         unsafe { Some(Rc::from_raw(ptr)) }
     }
 }
@@ -525,6 +537,7 @@ impl MirrorMetalView {
         let this = mtm.alloc::<Self>().set_ivars(MirrorViewIvars {
             controller: RefCell::new(None),
         });
+        // SAFETY: 已持有主线程 `MainThreadMarker`，调用父类 `NSView` 的指定初始化器 `initWithFrame:`。
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 
@@ -586,8 +599,10 @@ define_class!(
     #[ivars = MirrorDelegateIvars]
     struct MirrorWindowDelegate;
 
+    // SAFETY: `MirrorWindowDelegate` 继承自 `NSObject`，满足 `NSObjectProtocol` 协议要求。
     unsafe impl NSObjectProtocol for MirrorWindowDelegate {}
 
+    // SAFETY: `MirrorWindowDelegate` 在主线程实现所需 `NSWindowDelegate` 回调且方法签名与 AppKit 协议一致。
     unsafe impl NSWindowDelegate for MirrorWindowDelegate {
         #[unsafe(method(windowDidResize:))]
         fn window_did_resize(&self, _notification: &NSNotification) {
@@ -639,6 +654,7 @@ impl MirrorWindowDelegate {
         let this = mtm.alloc::<Self>().set_ivars(MirrorDelegateIvars {
             controller: RefCell::new(Some(controller)),
         });
+        // SAFETY: 已持有主线程 `MainThreadMarker`，调用父类 `NSObject` 的 `init` 初始化器。
         unsafe { msg_send![super(this), init] }
     }
 
@@ -923,6 +939,7 @@ fn create_window_on_main(
         | NSTrackingAreaOptions::ActiveAlways
         | NSTrackingAreaOptions::InVisibleRect;
     let owner: &AnyObject = view.as_ref();
+    // SAFETY: 在主线程构造 `NSTrackingArea` 并绑定到 `view`；`view` 在移除/释放前持续持有该跟踪区域。
     let tracking_area = unsafe {
         NSTrackingArea::initWithRect_options_owner_userInfo(
             NSTrackingArea::alloc(),
@@ -941,6 +958,8 @@ fn create_window_on_main(
     let (phys_w, phys_h) =
         logical_size_to_physical_px(final_w_pt as f64, final_h_pt as f64, backing_scale);
 
+    // SAFETY: `view_ptr` 指向主线程已挂载 `CAMetalLayer` 的有效 `MirrorMetalView`，
+    // 且 `close_controller_on_main` 保证先释放 `renderer` 再释放 `view` 与 `window`。
     let mut renderer =
         match unsafe { WgpuMirrorRenderer::new(raw_display, raw_window, phys_w, phys_h) } {
             Ok(r) => r,
@@ -1071,6 +1090,7 @@ pub(super) fn run_platform_wgpu_window(
         DispatchQueue::main().exec_async(move || {
             autoreleasepool(|_| {
                 let mut guard = TickCompleteGuard::new(gate_for_main);
+                // SAFETY: 本闭包运行在 AppKit 主队列上，且泵循环结束后才派发 `into_rc` 清理闭包（主队列 FIFO 保序）。
                 if let Some(controller) = unsafe { handle.borrow_rc() } {
                     let (seq, anim) = tick_render_on_main(&controller);
                     guard.record(seq, anim);
@@ -1087,6 +1107,7 @@ pub(super) fn run_platform_wgpu_window(
     let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
     DispatchQueue::main().exec_async(move || {
         autoreleasepool(|_| {
+            // SAFETY: 泵循环已退出且主队列 FIFO 保证所有先前 `borrow_rc` 闭包均已执行完毕，此处唯一一次回收控制器强引用。
             if let Some(controller) = unsafe { handle.into_rc() } {
                 close_controller_on_main(&controller, true);
             }
@@ -1123,10 +1144,6 @@ mod tests {
             appkit_point_to_physical_px(100.0, 150.0, 500.0, 0.0),
             (100.0, 350.0)
         );
-    }
-
-    #[test]
-    fn logical_size_converts_to_physical_pixels_with_floor_clamp() {
         assert_eq!(logical_size_to_physical_px(390.0, 844.0, 2.0), (780, 1688));
         assert_eq!(logical_size_to_physical_px(0.0, 0.0, 2.0), (1, 1));
         assert_eq!(
@@ -1139,6 +1156,7 @@ mod tests {
     fn metal_layer_explicitly_uses_srgb_colorspace() {
         let layer = CAMetalLayer::new();
         apply_srgb_colorspace_to_metal_layer(&layer);
+        // SAFETY: 读取 `CAMetalLayer.colorspace` 并通过 CoreGraphics/CoreFoundation 只读函数校验其名称等于 `kCGColorSpaceSRGB`。
         unsafe {
             let cs: *const CGColorSpace = msg_send![&*layer, colorspace];
             assert!(!cs.is_null(), "CAMetalLayer 应显式设置 sRGB colorspace");

@@ -4,7 +4,9 @@ use gpui::{div, prelude::*, px, relative, svg, Context, Div, FontWeight, Role};
 
 use super::{DetailHint, DeviceDetail, InterconnectView};
 use crate::gpui_app::assets::device_model_image_sized;
-use crate::gpui_app::components::{ui_icon_button, FONT_BODY_SM, FONT_CAPTION, FONT_PAGE_TITLE};
+use crate::gpui_app::components::{
+    ui_icon_button, IconButtonExt, FONT_BODY_SM, FONT_CAPTION, FONT_PAGE_TITLE,
+};
 use crate::gpui_app::views::page::PageEvent;
 use crate::i18n::{current_locale, tr, Locale};
 
@@ -25,10 +27,8 @@ impl DeviceDetail<'_> {
             palette.accent,
             palette,
         )
+        .with_hint(info_action, palette)
         .debug_selector(|| "dev-detail-toggle-info".into())
-        .role(Role::Button)
-        .aria_label(info_action)
-        .tooltip(move |_, cx| cx.new(|_| DetailHint(info_action.into(), palette)).into())
         .rounded_full()
         .on_click(cx.listener(|_, _, _, cx| cx.emit(PageEvent::OpenDeviceInfo)));
         let name = div()

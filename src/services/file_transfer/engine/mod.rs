@@ -13,11 +13,12 @@ mod outbound_kcp;
 mod outbound_native;
 mod outbound_negotiated;
 
+use crate::host::lock_policy::{CacheMutex, CriticalMutex, CriticalRwLock, LatchMutex};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
@@ -161,40 +162,43 @@ type ProgressObserver = Box<dyn Fn(Option<&str>) + Send + Sync>;
 pub struct FileTransferEngine {
     progress_observer: std::sync::OnceLock<ProgressObserver>,
     pub(super) confirmation: super::confirmation::ConfirmationPort,
-    cancelled_transfers: std::sync::Mutex<HashSet<String>>,
-    native_sends: std::sync::Mutex<HashMap<interconnect_core::sdk::protocol::peer::ShortDeviceId, outbound_native::NativeSend>>,
-    pub(super) transfer_policy: RwLock<Arc<dyn protocol::TransferPolicy>>,
+    cancelled_transfers: LatchMutex<HashSet<String>>,
+    native_sends: CriticalMutex<HashMap<interconnect_core::sdk::protocol::peer::ShortDeviceId, outbound_native::NativeSend>>,
+    pub(super) transfer_policy: CriticalRwLock<Arc<dyn protocol::TransferPolicy>>,
     pub(crate) data_dir: PathBuf,
-    download_dir: RwLock<PathBuf>,
+    download_dir: LatchMutex<PathBuf>,
     transfers_path: PathBuf,
-    persistence_lock: std::sync::Mutex<()>,
-    inbound_transfers: Arc<RwLock<HashMap<String, InboundTransfer>>>,
-    pub(super) active_progress: Arc<RwLock<HashMap<String, TransferProgress>>>,
+    persistence_lock: CriticalMutex<()>,
+    inbound_transfers: Arc<CriticalRwLock<HashMap<String, InboundTransfer>>>,
+    pub(super) active_progress: Arc<CriticalRwLock<HashMap<String, TransferProgress>>>,
     /// 每个传输的速度采样窗口（上一次采样时刻与字节数）。
-    rate_samples: Arc<RwLock<HashMap<String, RateSample>>>,
+    rate_samples: Arc<CacheMutex<HashMap<String, RateSample>>>,
     /// 通过 `/api/1.0/*` 与 `/download` 提供的旧版 PC 推送任务。
-    pub(super) pc_tasks: std::sync::Mutex<super::pc_http::PcTaskRegistry>,
+    pub(super) pc_tasks: CriticalMutex<super::pc_http::PcTaskRegistry>,
     /// 按 task id 索引的 `/thumbnail?taskId=…` 缩略图载荷。
-    pub(super) pc_thumbnails: std::sync::Mutex<HashMap<String, Vec<u8>>>,
+    pub(super) pc_thumbnails: CacheMutex<HashMap<String, Vec<u8>>>,
     /// 是否允许接收外部 MiShare 入站连接（受跨设备流转总开关控制）。
     inbound_enabled: std::sync::atomic::AtomicBool,
     /// 允许旧版 Express 兼容入口。关闭时仍可在已认证的 WLAN 通道内协商一次性数据连接。
     pub(super) express_enabled: std::sync::atomic::AtomicBool,
     /// 与投屏与主网保护共用的闭环速率与入站反压协调器。
-    rate_coordinator: RwLock<Option<Arc<interconnect_core::sdk::TransferRateCoordinator>>>,
+    rate_coordinator: LatchMutex<Option<Arc<interconnect_core::sdk::TransferRateCoordinator>>>,
 }
 
 impl FileTransferEngine {
     fn save_persisted_transfers(&self) {
-        let _guard = self.persistence_lock.lock().unwrap();
-        let mut completed: Vec<TransferProgress> = self
-            .active_progress
-            .read()
-            .unwrap()
+        let Ok(_guard) = self.persistence_lock.lock() else {
+            return;
+        };
+        let Ok(progress) = self.active_progress.read() else {
+            return;
+        };
+        let mut completed: Vec<TransferProgress> = progress
             .values()
             .filter(|p| p.is_complete || p.failed)
             .cloned()
             .collect();
+        drop(progress);
         completed.sort_by(|a, b| b.start_time_ms.cmp(&a.start_time_ms));
         completed.truncate(30);
         if let Ok(bytes) = serde_json::to_vec(&completed) {
@@ -210,7 +214,7 @@ impl FileTransferEngine {
     /// 这里的锁顺序是 `active_progress` → `rate_samples`，与所有调用点一致。
     pub(super) fn sample_rate(&self, transfer_id: &str, transferred_bytes: i64) -> i64 {
         let now = std::time::Instant::now();
-        let mut samples = self.rate_samples.write().unwrap();
+        let mut samples = self.rate_samples.lock();
         let sample = samples
             .entry(transfer_id.to_string())
             .or_insert(RateSample {
@@ -254,21 +258,24 @@ impl FileTransferEngine {
         Self {
             progress_observer: Default::default(),
             confirmation: Default::default(),
-            cancelled_transfers: Default::default(),
-            native_sends: Default::default(),
-            transfer_policy: RwLock::new(Arc::new(protocol::DefaultTransferPolicy)),
+            cancelled_transfers: LatchMutex::default(),
+            native_sends: CriticalMutex::new(HashMap::new(), "互传原生发送队列"),
+            transfer_policy: CriticalRwLock::new(
+                Arc::new(protocol::DefaultTransferPolicy),
+                "互传控制策略",
+            ),
             data_dir: data_dir.to_path_buf(),
-            download_dir: RwLock::new(dir),
+            download_dir: LatchMutex::new(dir),
             transfers_path,
-            persistence_lock: std::sync::Mutex::new(()),
-            inbound_transfers: Arc::new(RwLock::new(HashMap::new())),
-            active_progress: Arc::new(RwLock::new(initial_map)),
-            rate_samples: Arc::new(RwLock::new(HashMap::new())),
-            pc_tasks: std::sync::Mutex::new(super::pc_http::PcTaskRegistry::new()),
-            pc_thumbnails: std::sync::Mutex::new(HashMap::new()),
+            persistence_lock: CriticalMutex::new((), "互传历史落盘锁"),
+            inbound_transfers: Arc::new(CriticalRwLock::new(HashMap::new(), "互传入站任务表")),
+            active_progress: Arc::new(CriticalRwLock::new(initial_map, "互传进度表")),
+            rate_samples: Arc::new(CacheMutex::new_default("互传速率采样缓存")),
+            pc_tasks: CriticalMutex::new(super::pc_http::PcTaskRegistry::new(), "PC 互传任务表"),
+            pc_thumbnails: CacheMutex::new_default("PC 互传缩略图缓存"),
             inbound_enabled: std::sync::atomic::AtomicBool::new(true),
             express_enabled: std::sync::atomic::AtomicBool::new(true),
-            rate_coordinator: RwLock::new(None),
+            rate_coordinator: LatchMutex::new(None),
         }
     }
 
@@ -277,14 +284,14 @@ impl FileTransferEngine {
         &self,
         coordinator: Arc<interconnect_core::sdk::TransferRateCoordinator>,
     ) {
-        *self.rate_coordinator.write().unwrap() = Some(coordinator);
+        self.rate_coordinator.with(|slot| *slot = Some(coordinator));
     }
 
     /// 读取已注入的速率协调器。
     pub(in crate::services::file_transfer) fn rate_coordinator(
         &self,
     ) -> Option<Arc<interconnect_core::sdk::TransferRateCoordinator>> {
-        self.rate_coordinator.read().unwrap().clone()
+        self.rate_coordinator.with(|slot| slot.clone())
     }
 
     /// 只控制兼容入口，保留认证后的 KCP 文件流。
@@ -306,20 +313,19 @@ impl FileTransferEngine {
 
     /// 目录设置仅作用于新接收任务，正在写入的临时文件继续使用原路径。
     pub fn set_download_dir(&self, path: PathBuf) {
-        *self.download_dir.write().unwrap() = path;
+        self.download_dir.with(|dir| *dir = path);
     }
 
     pub(crate) fn download_dir(&self) -> PathBuf {
-        self.download_dir.read().unwrap().clone()
+        self.download_dir.with(|dir| dir.clone())
     }
 
     /// 清除内存与持久化存储中的所有已完成或已失败传输记录。
     pub fn clear_transfers(&self) {
-        self.active_progress
-            .write()
-            .unwrap()
-            .retain(|_, p| !p.is_complete && !p.failed);
-        self.rate_samples.write().unwrap().clear();
+        if let Ok(mut progress) = self.active_progress.write() {
+            progress.retain(|_, p| !p.is_complete && !p.failed);
+        }
+        self.rate_samples.lock().clear();
         if let Some(observer) = self.progress_observer.get() { observer(None); }
         self.save_persisted_transfers();
     }
@@ -397,12 +403,10 @@ impl FileTransferEngine {
         };
 
         self.inbound_transfers
-            .write()
-            .unwrap()
+            .write()?
             .insert(transfer_id.clone(), inbound);
         self.active_progress
-            .write()
-            .unwrap()
+            .write()?
             .insert(transfer_id.clone(), progress);
         self.progress_changed(&transfer_id);
 
@@ -412,7 +416,7 @@ impl FileTransferEngine {
 
     /// 处理收到的单个分块数据包。
     pub fn process_chunk(&self, chunk: FileChunkPacket) -> Result<FileChunkAck> {
-        let mut transfers = self.inbound_transfers.write().unwrap();
+        let mut transfers = self.inbound_transfers.write()?;
         let inbound = match transfers.get_mut(&chunk.transfer_id) {
             Some(t) => t,
             None => bail!("Unknown transfer_id {}", chunk.transfer_id),
@@ -442,7 +446,7 @@ impl FileTransferEngine {
             inbound.received_mask[chunk_idx] = true;
             inbound.received_count += 1;
 
-            let mut progress_map = self.active_progress.write().unwrap();
+            let mut progress_map = self.active_progress.write()?;
             if let Some(p) = progress_map.get_mut(&chunk.transfer_id) {
                 p.received_chunks = inbound.received_count;
                 p.transferred_bytes += chunk.chunk_data.len() as i64;
@@ -531,20 +535,18 @@ impl FileTransferEngine {
     pub fn get_progress(&self, transfer_id: &str) -> Option<TransferProgress> {
         self.active_progress
             .read()
-            .unwrap()
+            .ok()?
             .get(transfer_id)
             .cloned()
     }
 
     /// 列出所有跟踪中的活跃与已结束传输记录，进行中优先，同级按时间倒序。
     pub fn list_transfers(&self) -> Vec<TransferProgress> {
-        let mut list: Vec<TransferProgress> = self
-            .active_progress
-            .read()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect();
+        let Ok(progress) = self.active_progress.read() else {
+            return Vec::new();
+        };
+        let mut list: Vec<TransferProgress> = progress.values().cloned().collect();
+        drop(progress);
         list.sort_by(|a, b| {
             // 进行中优先，其次已结束（完成或失败）按时间倒序。
             let rank = |p: &TransferProgress| u8::from(p.is_complete || p.failed);
@@ -569,7 +571,9 @@ impl FileTransferEngine {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let mut map = self.active_progress.write().unwrap();
+        let Ok(mut map) = self.active_progress.write() else {
+            return;
+        };
         // 与取消删除记录序列化：先取得进度锁再复核取消集合，避免迟到进度重新插入。
         if self.is_cancelled(transfer_id) {
             return;
@@ -634,8 +638,10 @@ impl FileTransferEngine {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        self.rate_samples.write().unwrap().remove(&meta.transfer_id);
-        let mut active = self.active_progress.write().unwrap();
+        self.rate_samples.lock().remove(&meta.transfer_id);
+        let Ok(mut active) = self.active_progress.write() else {
+            return;
+        };
         if active.contains_key(&meta.transfer_id) || self.is_cancelled(&meta.transfer_id) { return; }
         let (peer_device_name, transport_channel, local_path) = active
             .get(&meta.transfer_id)
@@ -680,17 +686,19 @@ impl FileTransferEngine {
         local_path: Option<&Path>,
     ) {
         let mut should_save = false;
-        if let Some(p) = self.active_progress.write().unwrap().get_mut(transfer_id) {
-            if !peer_device_name.is_empty() {
-                p.peer_device_name = peer_device_name.to_string();
+        if let Ok(mut progress) = self.active_progress.write() {
+            if let Some(p) = progress.get_mut(transfer_id) {
+                if !peer_device_name.is_empty() {
+                    p.peer_device_name = peer_device_name.to_string();
+                }
+                if !transport_channel.is_empty() {
+                    p.transport_channel = transport_channel.to_string();
+                }
+                if let Some(path) = local_path {
+                    p.local_path = path.to_string_lossy().into_owned();
+                }
+                should_save = p.is_complete;
             }
-            if !transport_channel.is_empty() {
-                p.transport_channel = transport_channel.to_string();
-            }
-            if let Some(path) = local_path {
-                p.local_path = path.to_string_lossy().into_owned();
-            }
-            should_save = p.is_complete;
         }
         self.progress_changed(transfer_id);
         if should_save {
@@ -705,21 +713,23 @@ impl FileTransferEngine {
         transferred_bytes: i64,
         is_complete: bool,
     ) {
-        if let Some(p) = self.active_progress.write().unwrap().get_mut(transfer_id) {
-            if p.phase.is_terminal() || p.failed || p.is_complete || self.is_cancelled(transfer_id) { return; }
-            p.transferred_bytes = p.transferred_bytes.max(transferred_bytes.min(p.total_bytes));
-            if p.phase != TransferPhase::AwaitingConfirmation { p.phase = TransferPhase::Transferring; }
-            if p.total_bytes > 0 {
-                p.received_chunks =
-                    ((p.transferred_bytes * p.total_chunks as i64) / p.total_bytes.max(1)) as i32;
-            }
-            p.speed_bps = self.sample_rate(transfer_id, p.transferred_bytes);
-            if is_complete {
-                p.transferred_bytes = p.total_bytes;
-                p.received_chunks = p.total_chunks;
-                p.is_complete = true;
-                p.phase = TransferPhase::Completed;
-                p.speed_bps = 0;
+        if let Ok(mut progress) = self.active_progress.write() {
+            if let Some(p) = progress.get_mut(transfer_id) {
+                if p.phase.is_terminal() || p.failed || p.is_complete || self.is_cancelled(transfer_id) { return; }
+                p.transferred_bytes = p.transferred_bytes.max(transferred_bytes.min(p.total_bytes));
+                if p.phase != TransferPhase::AwaitingConfirmation { p.phase = TransferPhase::Transferring; }
+                if p.total_bytes > 0 {
+                    p.received_chunks =
+                        ((p.transferred_bytes * p.total_chunks as i64) / p.total_bytes.max(1)) as i32;
+                }
+                p.speed_bps = self.sample_rate(transfer_id, p.transferred_bytes);
+                if is_complete {
+                    p.transferred_bytes = p.total_bytes;
+                    p.received_chunks = p.total_chunks;
+                    p.is_complete = true;
+                    p.phase = TransferPhase::Completed;
+                    p.speed_bps = 0;
+                }
             }
         }
         self.progress_changed(transfer_id);
@@ -729,21 +739,25 @@ impl FileTransferEngine {
     }
 
     pub(crate) fn set_transfer_phase(&self, id: &str, phase: TransferPhase) {
-        if let Some(progress) = self.active_progress.write().unwrap().get_mut(id) {
-            if !progress.phase.is_terminal() && !progress.is_complete && !progress.failed {
-                progress.phase = phase;
+        if let Ok(mut map) = self.active_progress.write() {
+            if let Some(progress) = map.get_mut(id) {
+                if !progress.phase.is_terminal() && !progress.is_complete && !progress.failed {
+                    progress.phase = phase;
+                }
             }
         }
         self.progress_changed(id);
     }
 
     pub(crate) fn mark_outcome_unknown(&self, id: &str, error: impl Into<String>) {
-        if let Some(progress) = self.active_progress.write().unwrap().get_mut(id) {
-            if progress.phase.is_terminal() || progress.is_complete || progress.failed { return; }
-            progress.phase = TransferPhase::OutcomeUnknown;
-            progress.failed = true;
-            progress.error_message = error.into();
-            progress.speed_bps = 0;
+        if let Ok(mut map) = self.active_progress.write() {
+            if let Some(progress) = map.get_mut(id) {
+                if progress.phase.is_terminal() || progress.is_complete || progress.failed { return; }
+                progress.phase = TransferPhase::OutcomeUnknown;
+                progress.failed = true;
+                progress.error_message = error.into();
+                progress.speed_bps = 0;
+            }
         }
         self.progress_changed(id);
         self.save_persisted_transfers();
@@ -751,8 +765,10 @@ impl FileTransferEngine {
 
     /// 移除已中止或失败的传输进度条目。
     pub fn remove_progress(&self, transfer_id: &str) {
-        self.active_progress.write().unwrap().remove(transfer_id);
-        self.rate_samples.write().unwrap().remove(transfer_id);
+        if let Ok(mut map) = self.active_progress.write() {
+            map.remove(transfer_id);
+        }
+        self.rate_samples.lock().remove(transfer_id);
         self.progress_changed(transfer_id);
     }
 
@@ -795,13 +811,15 @@ impl FileTransferEngine {
     }
 
     fn finish_failed(&self, transfer_id: &str, error: String, rejected: bool) {
-        if let Some(p) = self.active_progress.write().unwrap().get_mut(transfer_id) {
-            if p.phase.is_terminal() || p.is_complete || p.failed { return; }
-            p.failed = true;
-            p.rejected = rejected;
-            p.phase = TransferPhase::Failed;
-            p.error_message = error;
-            p.speed_bps = 0;
+        if let Ok(mut map) = self.active_progress.write() {
+            if let Some(p) = map.get_mut(transfer_id) {
+                if p.phase.is_terminal() || p.is_complete || p.failed { return; }
+                p.failed = true;
+                p.rejected = rejected;
+                p.phase = TransferPhase::Failed;
+                p.error_message = error;
+                p.speed_bps = 0;
+            }
         }
         self.progress_changed(transfer_id);
         self.save_persisted_transfers();
@@ -811,13 +829,17 @@ impl FileTransferEngine {
     ///
     /// 所有入站、出站与数据线程共享本传输引擎的取消状态，其他实例同名任务不受影响。
     pub fn request_cancel(&self, transfer_id: &str) {
-        self.cancelled_transfers.lock().unwrap_or_else(|e| e.into_inner()).insert(transfer_id.into());
-        if let Some(progress) = self.active_progress.write().unwrap().get_mut(transfer_id) {
-            if !progress.phase.is_terminal() && !progress.is_complete && !progress.failed {
-                progress.phase = TransferPhase::Cancelled;
-                progress.failed = true;
-                progress.error_message = "传输已取消".into();
-                progress.speed_bps = 0;
+        self.cancelled_transfers.with(|set| {
+            set.insert(transfer_id.into());
+        });
+        if let Ok(mut map) = self.active_progress.write() {
+            if let Some(progress) = map.get_mut(transfer_id) {
+                if !progress.phase.is_terminal() && !progress.is_complete && !progress.failed {
+                    progress.phase = TransferPhase::Cancelled;
+                    progress.failed = true;
+                    progress.error_message = "传输已取消".into();
+                    progress.speed_bps = 0;
+                }
             }
         }
         self.abort_inbound(transfer_id);
@@ -826,20 +848,29 @@ impl FileTransferEngine {
     }
 
     pub(crate) fn cancel_active_transfers(&self) {
-        let ids: Vec<_> = self.active_progress.read().unwrap().values()
-            .filter(|progress| !progress.is_complete && !progress.failed && !progress.phase.is_terminal())
-            .map(|progress| progress.transfer_id.clone()).collect();
+        let ids: Vec<_> = self
+            .active_progress
+            .read()
+            .map(|map| {
+                map.values()
+                    .filter(|progress| !progress.is_complete && !progress.failed && !progress.phase.is_terminal())
+                    .map(|progress| progress.transfer_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         for id in ids { self.request_cancel(&id); }
     }
 
     /// 该传输是否已被用户取消。
     pub fn is_cancelled(&self, transfer_id: &str) -> bool {
-        self.cancelled_transfers.lock().unwrap_or_else(|e| e.into_inner()).contains(transfer_id)
+        self.cancelled_transfers.with(|set| set.contains(transfer_id))
     }
 
     /// 传输结束后清掉取消标记，避免同一 id 复用时误判。
     pub fn clear_cancel(&self, transfer_id: &str) {
-        self.cancelled_transfers.lock().unwrap_or_else(|e| e.into_inner()).remove(transfer_id);
+        self.cancelled_transfers.with(|set| {
+            set.remove(transfer_id);
+        });
     }
 
     /// 删除单条记录（含已落盘的已完成记录）。
@@ -852,7 +883,10 @@ impl FileTransferEngine {
 
     /// 丢弃进行中的入站传输：关闭文件句柄并删除 `.part` 临时文件。
     pub(super) fn abort_inbound(&self, transfer_id: &str) {
-        let entry = self.inbound_transfers.write().unwrap().remove(transfer_id);
+        let mut entry = None;
+        self.inbound_transfers.teardown(|map| {
+            entry = map.remove(transfer_id);
+        });
         if let Some(entry) = entry {
             drop(entry.file);
             let _ = std::fs::remove_file(&entry.temp_path);

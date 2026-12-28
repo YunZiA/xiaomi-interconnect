@@ -18,20 +18,22 @@ impl HotspotReturn {
 
 impl Runtime {
     pub(super) fn prepare_hotspot_return(&self, token: &HotspotToken) {
-        let mut pending = self.transport.hotspot_return.lock().unwrap();
-        if let Some(previous) = pending.as_mut().filter(|old| old.target == token.target) {
-            previous.close = Some(token.clone());
-        }
+        self.transport.hotspot_return.with(|pending| {
+            if let Some(previous) = pending.as_mut().filter(|old| old.target == token.target) {
+                previous.close = Some(token.clone());
+            }
+        });
     }
 
     pub(super) fn reconcile_hotspot_return(self: &Arc<Self>) {
-        let (previous, token) = {
-            let mut pending = self.transport.hotspot_return.lock().unwrap();
-            let Some(token) = pending.as_ref().and_then(|item| item.close.clone()) else { return };
+        let Some((previous, token)) = self.transport.hotspot_return.with(|pending| {
+            let token = pending.as_ref().and_then(|item| item.close.clone())?;
             if self.plugin_host.hotspot.is_operation_current(&token) {
-                return;
+                return None;
             }
-            (pending.take().expect("已匹配关闭操作"), token)
+            Some((pending.take().expect("已匹配关闭操作"), token))
+        }) else {
+            return;
         };
         let Some(stop) = self.engine.stop_token() else { return };
         let runtime = self.clone();

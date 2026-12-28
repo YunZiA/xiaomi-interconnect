@@ -33,6 +33,7 @@ struct DelegateHolder(Retained<NotificationDelegate>);
 
 // SAFETY: `NotificationDelegate` 不含可变 Rust 状态，仅作为 Objective-C 静态代理句柄驻留。
 unsafe impl Send for DelegateHolder {}
+// SAFETY: `NotificationDelegate` 不含可变 Rust 状态，只读共享引用跨线程安全。
 unsafe impl Sync for DelegateHolder {}
 
 static NOTIFICATION_CENTER_INIT: OnceLock<Option<DelegateHolder>> = OnceLock::new();
@@ -53,8 +54,10 @@ define_class!(
     #[ivars = ()]
     struct NotificationDelegate;
 
+    // SAFETY: `NotificationDelegate` 继承自 `NSObject`，天然满足 `NSObjectProtocol` 协议契约。
     unsafe impl NSObjectProtocol for NotificationDelegate {}
 
+    // SAFETY: `NotificationDelegate` 按 Apple `UNUserNotificationCenterDelegate` 协议签名实现了可选代理回调方法。
     unsafe impl UNUserNotificationCenterDelegate for NotificationDelegate {
         #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
         fn will_present_notification(
@@ -311,6 +314,7 @@ fn deliver_native(
             let dict = NSDictionary::from_slices(&[&*key], &[&*val]);
             // SAFETY: `NSDictionary<NSString, NSString>` 与无类型 `NSDictionary` 布局完全一致。
             let untyped = unsafe { &*(&*dict as *const _ as *const NSDictionary) };
+            // SAFETY: `untyped` 仅含可属性列表序列化的 `NSString` 键值，满足 `UNMutableNotificationContent::setUserInfo` 契约。
             unsafe {
                 content.setUserInfo(untyped);
             }

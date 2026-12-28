@@ -79,6 +79,7 @@ fn should_dial_native_wlan_before_ble(
 impl Runtime {
     fn persist_mirror_d2d_key(
         &self,
+        generation: &Arc<super::ServiceGeneration>,
         stop: &StopToken,
         data_dir: &Path,
         dev_id_upper: &str,
@@ -87,10 +88,10 @@ impl Runtime {
     ) -> anyhow::Result<()> {
         stop.with_running(|| {
             self.check_native_mirror_run(stop)?;
-            self.transport
+            generation
+                .peers
+                .write()?
                 .ble_learned_d2d
-                .lock()
-                .unwrap()
                 .insert(dev_id_upper.to_string(), learned);
             if let Some(did) = peer_did {
                 save_peer_d2d_key(data_dir, did, learned.0, learned.1, None);
@@ -101,6 +102,9 @@ impl Runtime {
 
     /// 返回值表示投屏操作是否已提交。建链和播放失败由所属操作异步报告。
     pub(crate) fn send_xiaomi_mirror_cast(self: &Arc<Self>, target_device_id: &str) -> bool {
+        let Some(generation) = self.transport.current_generation() else {
+            return false;
+        };
         let Some(stop) = self.engine.stop_token() else {
             return false;
         };
@@ -160,9 +164,11 @@ impl Runtime {
             .name("xiaomi-mirror-initiator".into())
             .spawn(move || trace.run(|| {
                 let timer = Timer::start(Stage::Connect);
-                if let Err(err) =
-                    runtime.start_mirror_via_continuity_kcp(matched_device, &worker_operation)
-                {
+                if let Err(err) = runtime.start_mirror_via_continuity_kcp(
+                    &generation,
+                    matched_device,
+                    &worker_operation,
+                ) {
                     timer.finish(Some(if worker_operation.is_stopped() { Reason::Cancelled } else { Reason::Unavailable }));
                     tracing::warn!(%target, ?err, "投屏线路开通失败");
                     if !worker_operation.is_stopped() {
@@ -182,6 +188,7 @@ impl Runtime {
 
     fn start_mirror_via_continuity_kcp(
         self: &Arc<Self>,
+        generation: &Arc<super::ServiceGeneration>,
         matched_device: crate::continuity::discovery::mdns::DiscoveredXiaomiDevice,
         stop: &Arc<StopToken>,
     ) -> anyhow::Result<()> {
@@ -299,6 +306,7 @@ impl Runtime {
             };
             if let Some(learned) = learned {
                 self.persist_mirror_d2d_key(
+                    generation,
                     stop,
                     &data_dir,
                     &dev_id_upper,
@@ -361,6 +369,7 @@ impl Runtime {
                         || self.check_native_mirror_run(stop),
                         |key| {
                             self.persist_mirror_d2d_key(
+                                generation,
                                 stop,
                                 &data_dir,
                                 &dev_id_upper,
@@ -424,6 +433,7 @@ impl Runtime {
                         || self.check_native_mirror_run(stop),
                         |key| {
                             self.persist_mirror_d2d_key(
+                                generation,
                                 stop,
                                 &data_dir,
                                 &dev_id_upper,
@@ -456,7 +466,7 @@ impl Runtime {
         stop: &StopToken,
     ) -> anyhow::Result<()> {
         self.check_native_mirror_run(stop)?;
-        *self.last_error.lock().unwrap() = None;
+        *self.last_error.lock() = None;
         let ip = endpoint.ip().to_string();
         self.plugin_host.mirror_cast.set_peer_ip(dev_id, &ip);
         if let Some(did) = peer_did {

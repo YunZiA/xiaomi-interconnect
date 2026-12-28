@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::host::storage::ClipboardRecord;
-use crate::runtime::control_plane::snapshot::{
+use crate::runtime::radio_diagnostics::{
     ServiceApiSnapshot, UiNotificationHistoryItem, UiP2pLastJoin, UiP2pSnapshot,
     UiRecentAppSnapshot,
 };
@@ -96,33 +96,120 @@ mod mishare_transfer_tests {
 }
 
 #[cfg(test)]
+fn sample_p2p_snapshot() -> UiP2pSnapshot {
+    UiP2pSnapshot {
+        state: "unknown",
+        reason: String::new(),
+        backend: "",
+        interface: String::new(),
+        interface_guid: String::new(),
+        advertised_medium: false,
+        preference: "auto",
+        wifi_mac: String::new(),
+        wifi_frequency: 0,
+        winrt_p2p: false,
+        lan_peer: false,
+        lan_wifi: false,
+        joins: 0,
+        failures: 0,
+        last_join: None,
+        vendor: "unknown",
+        bus_type: "unknown",
+        driver_version: String::new(),
+        sta_go_state: "unknown",
+        sta_gc_state: "unknown",
+        same_channel_state: "unknown",
+        multi_channel_state: "unknown",
+        active_path: "idle",
+        wifi_direct_mode: Default::default(),
+        protection_healthy: true,
+        primary_interruptions: 0,
+        scan_suppressed: false,
+        self_test: crate::host::device_profile::WifiSelfTestReport {
+            phase: crate::host::device_profile::WifiSelfTestPhase::Idle,
+            stage: 0,
+            steps: Vec::new(),
+            verification_grade: String::new(),
+            primary_interruptions: 0,
+            summary: String::new(),
+        },
+    }
+}
+
+#[cfg(test)]
+fn sample_service_snapshot(ble: crate::host::ble_capabilities::BleStatus) -> ServiceApiSnapshot {
+    ServiceApiSnapshot {
+        running: false,
+        service_requested: false,
+        service_running: false,
+        engine_state: "created",
+        wlan_listener_error: None,
+        cross_device_flow_enabled: true,
+        notification_relay_enabled: true,
+        mirror_relay_enabled: true,
+        listener_running: false,
+        transport_ready: false,
+        clipboard_monitor_running: false,
+        connected_device_count: 0,
+        protocol: "",
+        platform: "",
+        app_version: "",
+        build_id: "",
+        ble,
+        ble_adapter_info: None,
+        ble_observed_devices: 0,
+        ble_observed: Vec::new(),
+        ble_authenticated_peers: 0,
+        ble_clipboard_ready: false,
+        ble_long_text_refusals: 0,
+        wlan_clipboard_deliveries: 0,
+        p2p: sample_p2p_snapshot(),
+        firewall: Default::default(),
+        service_start_count: 0,
+        pending_event_count: 0,
+        logged_in: false,
+        state: crate::runtime::sync_state::SyncState::DiscoveryOnly { observed_devices: 0 },
+        devices: Vec::new(),
+        last_error: None,
+    }
+}
+
+#[cfg(test)]
 mod ble_view_tests {
-    use super::BleView;
-    use serde_json::json;
+    use super::{sample_service_snapshot, BleView};
+    use crate::host::ble_capabilities::{BleCapabilities, BleStatus};
+    use crate::runtime::radio_diagnostics::{UiBleAdapterInfo, UiBleObservedRow};
 
     #[test]
-    fn parses_running_snapshot_with_adapter_info() {
-        let snapshot = json!({
-            "ble": {
-                "state": "running",
-                "capabilities": {
-                    "observe": true, "connect": true, "serve": true,
-                    "advertise_manufacturer": true, "advertise_connectable": false,
-                    "extended_advertising": true, "mtu_hint": 247
-                }
+    fn projects_running_and_unsupported_ble_snapshots() {
+        let mut running = sample_service_snapshot(BleStatus::Running {
+            capabilities: BleCapabilities {
+                observe: true,
+                connect: true,
+                serve: true,
+                advertise_manufacturer: true,
+                advertise_connectable: false,
+                extended_advertising: true,
+                mtu_hint: Some(247),
             },
-            "ble_adapter_info": {
-                "name": "蓝牙", "address": "AA:BB:CC:DD:EE:FF",
-                "powered": true, "discoverable": false, "pairable": false
-            },
-            "ble_observed_devices": 3,
-            "ble_authenticated_peers": 1,
-            "ble_clipboard_ready": true,
-            "ble_observed": [
-                { "device_id": "A1B2C3D4", "address": "AA:BB:CC:DD:EE:FF" }
-            ]
+            adapter: None,
         });
-        let view = BleView::from_snapshot(&snapshot);
+        running.ble_adapter_info = Some(UiBleAdapterInfo {
+            name: "蓝牙".into(),
+            address: "AA:BB:CC:DD:EE:FF".into(),
+            powered: true,
+            discoverable: false,
+            pairable: false,
+        });
+        running.ble_observed_devices = 3;
+        running.ble_authenticated_peers = 1;
+        running.ble_clipboard_ready = true;
+        running.ble_observed = vec![UiBleObservedRow {
+            device_id: "A1B2C3D4".into(),
+            address: "AA:BB:CC:DD:EE:FF".into(),
+        }];
+
+        let view = BleView::from_typed_snapshot(&running);
         assert_eq!(view.state, "running");
         assert_eq!(view.state_label(), "运行中");
         assert_eq!(view.adapter.as_deref(), Some("蓝牙"));
@@ -137,57 +224,32 @@ mod ble_view_tests {
         assert_eq!(view.observed.len(), 1);
         assert_eq!(view.observed[0].device_id, "A1B2C3D4");
         assert_eq!(view.observed[0].address, "AA:BB:CC:DD:EE:FF");
-    }
 
-    #[test]
-    fn parses_unsupported_snapshot_reason() {
-        let snapshot = json!({
-            "ble": { "state": "unsupported", "reason": "蓝牙无线电已关闭" }
+        let unsupported = sample_service_snapshot(BleStatus::Unsupported {
+            reason: "蓝牙无线电已关闭".into(),
         });
-        let view = BleView::from_snapshot(&snapshot);
-        assert_eq!(view.state_label(), "平台/硬件不支持");
-        assert_eq!(view.reason, "蓝牙无线电已关闭");
-        assert!(view.adapter.is_none());
-        assert_eq!(view.adapter_address, "");
-        assert_eq!(view.radio_on, None);
-    }
-
-    #[test]
-    fn missing_snapshot_fields_default_cleanly() {
-        let view = BleView::from_snapshot(&json!({}));
-        assert_eq!(view.state, "unknown");
-        assert_eq!(view.state_label(), "unknown");
-        assert_eq!(view.observed_devices, 0);
-        assert!(!view.clipboard_ready);
+        let uview = BleView::from_typed_snapshot(&unsupported);
+        assert_eq!(uview.state_label(), "平台/硬件不支持");
+        assert_eq!(uview.reason, "蓝牙无线电已关闭");
+        assert!(uview.adapter.is_none());
+        assert_eq!(uview.adapter_address, "");
+        assert_eq!(uview.radio_on, None);
     }
 }
 
 #[cfg(test)]
 mod p2p_view_tests {
-    use super::P2pView;
-    use serde_json::json;
-
-    #[test]
-    fn missing_section_is_unknown_not_unsupported() {
-        let view = P2pView::from_snapshot(&json!({}));
-        assert_eq!(view.state, "unknown");
-        assert_eq!(view.state_label(), "未探测");
-        assert!(!view.is_ready());
-        assert_eq!(view.last_join, None);
-        assert_eq!(view.last_join_label(), "未发生");
-        assert!(view.diagnostic_line().contains("p2p.state=unknown"));
-    }
+    use super::{sample_p2p_snapshot, P2pView};
+    use crate::runtime::radio_diagnostics::UiP2pLastJoin;
 
     #[test]
     fn unsupported_snapshot_shows_reason() {
-        let view = P2pView::from_snapshot(&json!({
-            "p2p": {
-                "state": "unsupported",
-                "reason": "未找到无线网卡（或 WLAN 服务未运行）",
-                "preference": "auto",
-                "advertised_medium": false
-            }
-        }));
+        let mut raw = sample_p2p_snapshot();
+        raw.state = "unsupported";
+        raw.reason = "未找到无线网卡（或 WLAN 服务未运行）".into();
+        raw.preference = "auto";
+        raw.advertised_medium = false;
+        let view = P2pView::from_typed_snapshot(&raw);
         assert_eq!(view.state_label(), "平台/硬件不支持");
         assert_eq!(view.reason, "未找到无线网卡（或 WLAN 服务未运行）");
         let line = view.diagnostic_line();
@@ -200,49 +262,39 @@ mod p2p_view_tests {
     }
 
     #[test]
-    fn ready_without_join_records() {
-        let view = P2pView::from_snapshot(&json!({
-            "p2p": {
-                "state": "ready",
-                "backend": "wlanapi",
-                "interface": "WLAN",
-                "advertised_medium": true,
-                "preference": "auto",
-                "wifi_mac": "AA:BB:CC:DD:EE:FF",
-                "wifi_frequency": 5745,
-                "joins": 0,
-                "failures": 0,
-                "last_join": null
-            }
-        }));
-        assert!(view.is_ready());
-        assert_eq!(view.backend_label(), "wlanapi");
-        assert_eq!(view.channel_label(), "5 GHz（信道 149）");
-        assert_eq!(view.preference_label(), "自动（同网不升级）");
-        assert_eq!(view.advertised_medium_label(), "是");
-        assert_eq!(view.join_stats_label(), "尝试 0 / 失败 0");
-    }
+    fn ready_and_failed_join_summaries_project_from_typed_snapshot() {
+        let mut ready_raw = sample_p2p_snapshot();
+        ready_raw.state = "ready";
+        ready_raw.backend = "wlanapi";
+        ready_raw.interface = "WLAN".into();
+        ready_raw.advertised_medium = true;
+        ready_raw.preference = "auto";
+        ready_raw.wifi_mac = "AA:BB:CC:DD:EE:FF".into();
+        ready_raw.wifi_frequency = 5745;
+        let ready = P2pView::from_typed_snapshot(&ready_raw);
+        assert!(ready.is_ready());
+        assert_eq!(ready.backend_label(), "wlanapi");
+        assert_eq!(ready.channel_label(), "5 GHz（信道 149）");
+        assert_eq!(ready.preference_label(), "自动（同网不升级）");
+        assert_eq!(ready.advertised_medium_label(), "是");
+        assert_eq!(ready.join_stats_label(), "尝试 0 / 失败 0");
 
-    #[test]
-    fn failed_join_is_summarised_with_reason() {
-        let view = P2pView::from_snapshot(&json!({
-            "p2p": {
-                "state": "ready",
-                "backend": "wlanapi",
-                "advertised_medium": true,
-                "preference": "always",
-                "wifi_frequency": 2437,
-                "joins": 3,
-                "failures": 1,
-                "last_join": {
-                    "ssid": "DIRECT-ab-AndroidShare_1234",
-                    "result": "auth_failed",
-                    "elapsed_ms": 5900,
-                    "error": "WlanConnect code 5",
-                    "at_ms": 1762400000000u64
-                }
-            }
-        }));
+        let mut failed_raw = sample_p2p_snapshot();
+        failed_raw.state = "ready";
+        failed_raw.backend = "wlanapi";
+        failed_raw.advertised_medium = true;
+        failed_raw.preference = "always";
+        failed_raw.wifi_frequency = 2437;
+        failed_raw.joins = 3;
+        failed_raw.failures = 1;
+        failed_raw.last_join = Some(UiP2pLastJoin {
+            ssid: "DIRECT-ab-AndroidShare_1234".into(),
+            result: "auth_failed",
+            elapsed_ms: 5900,
+            error: "WlanConnect code 5".into(),
+            at_ms: 1762400000000u64,
+        });
+        let view = P2pView::from_typed_snapshot(&failed_raw);
         assert_eq!(
             view.last_join_label(),
             "DIRECT-ab-AndroidShare_… 密钥错误（5.9 s）"
@@ -274,8 +326,8 @@ mod device_capability_tests {
     }
 
     #[test]
-    fn capabilities_render_in_fixed_order() {
-        // 手机上报顺序因机型而异，界面必须固定为白名单顺序。
+    fn capabilities_render_in_fixed_order_and_drop_unknown_or_duplicates() {
+        // 手机上报顺序因机型而异，界面必须固定为白名单顺序并去重过滤未知项。
         let view = device(serde_json::json!([
             "响铃查找",
             "跨端剪贴板",
@@ -286,18 +338,15 @@ mod device_capability_tests {
             view.effective_capabilities(),
             vec!["跨端剪贴板", "小米互传", "通知流转", "响铃查找"]
         );
-    }
 
-    #[test]
-    fn unknown_and_duplicate_capabilities_are_dropped() {
-        let view = device(serde_json::json!([
+        let dedup = device(serde_json::json!([
             "小米互传",
             "小米互传",
             "某个未知能力",
             "跨端剪贴板"
         ]));
         assert_eq!(
-            view.effective_capabilities(),
+            dedup.effective_capabilities(),
             vec!["跨端剪贴板", "小米互传"]
         );
     }
@@ -369,20 +418,24 @@ mod device_capability_tests {
 
 #[cfg(test)]
 mod hotspot_and_recent_apps_view_tests {
-    use super::{AppSnapshot, HotspotDeviceView, RecentAppView, DeviceInfo};
+    use super::{AppSnapshot, DeviceInfo, HotspotDeviceView, RecentAppView};
+    use crate::runtime::radio_diagnostics::UiRecentAppSnapshot;
+    use crate::services::hotspot::{HotspotDeviceState, HotspotPhase};
     use serde_json::json;
 
     #[test]
-    fn parses_hotspot_device_view_and_matches_case_insensitively() {
-        let hs = HotspotDeviceView::from_json(&json!({
-            "device_id": "a1b2c3d4",
-            "phase": "Active",
-            "ssid": "Xiaomi_Test_AP",
-            "password": "secret_password",
-            "battery": 86,
-            "frequency_band": 2,
-            "linked_device_numbers": 1,
-        }));
+    fn projects_hotspot_device_view_and_matches_case_insensitively() {
+        let raw = HotspotDeviceState {
+            device_id: "a1b2c3d4".into(),
+            phase: HotspotPhase::Active,
+            ssid: "Xiaomi_Test_AP".into(),
+            password: "secret_password".into(),
+            battery: Some(86),
+            frequency_band: Some(2),
+            linked_device_numbers: Some(1),
+            ..Default::default()
+        };
+        let hs = HotspotDeviceView::from_device_state(&raw);
         assert!(hs.is_active());
         assert!(hs.is_active_or_opening());
         assert_eq!(hs.band_label(), Some("5 GHz"));
@@ -400,19 +453,23 @@ mod hotspot_and_recent_apps_view_tests {
     }
 
     #[test]
-    fn parses_recent_apps_and_falls_back_to_package_name() {
-        let app1 = RecentAppView::from_json(&json!({
-            "device_id": "A1B2C3D4",
-            "package_name": "com.tencent.mm",
-            "app_name": "微信",
-            "sub_screen_enabled": true,
-            "support_out_screen": true,
-        }));
-        let app2 = RecentAppView::from_json(&json!({
-            "device_id": "A1B2C3D4",
-            "package_name": "com.xiaomi.notes",
-            "app_name": "",
-        }));
+    fn projects_recent_apps_and_falls_back_to_package_name() {
+        let app1 = RecentAppView::from_snapshot_item(&UiRecentAppSnapshot {
+            device_id: "A1B2C3D4".into(),
+            package_name: "com.tencent.mm".into(),
+            app_name: "微信".into(),
+            sub_screen_enabled: true,
+            support_out_screen: true,
+            app_icon_path: None,
+        });
+        let app2 = RecentAppView::from_snapshot_item(&UiRecentAppSnapshot {
+            device_id: "A1B2C3D4".into(),
+            package_name: "com.xiaomi.notes".into(),
+            app_name: String::new(),
+            sub_screen_enabled: false,
+            support_out_screen: false,
+            app_icon_path: None,
+        });
         assert_eq!(app1.display_name(), "微信");
         assert_eq!(app2.display_name(), "com.xiaomi.notes");
 
@@ -717,19 +774,16 @@ mod serde_roundtrip_tests {
     fn english_locale_localizes_labels_and_keeps_diagnostic_line_stable() {
         use crate::i18n::{with_test_locale, Locale};
 
-        let p2p = P2pView::from_snapshot(&serde_json::json!({
-            "p2p": {
-                "state": "ready",
-                "backend": "wlanapi",
-                "interface": "WLAN",
-                "advertised_medium": true,
-                "preference": "auto",
-                "wifi_frequency": 5745,
-                "joins": 2,
-                "failures": 1,
-                "last_join": null
-            }
-        }));
+        let mut raw = sample_p2p_snapshot();
+        raw.state = "ready";
+        raw.backend = "wlanapi";
+        raw.interface = "WLAN".into();
+        raw.advertised_medium = true;
+        raw.preference = "auto";
+        raw.wifi_frequency = 5745;
+        raw.joins = 2;
+        raw.failures = 1;
+        let p2p = P2pView::from_typed_snapshot(&raw);
         let zh_diag = p2p.diagnostic_line();
         with_test_locale(Locale::EnUs, || {
             assert_eq!(p2p.diagnostic_line(), zh_diag);

@@ -26,7 +26,7 @@ pub(crate) struct AppClient {
     pub(super) search_bodies: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     pub(super) qr_test_driver:
-        Arc<std::sync::Mutex<Option<Arc<dyn super::account::QrLoginTestDriver>>>>,
+        Arc<crate::host::lock_policy::LatchMutex<Option<Arc<dyn super::account::QrLoginTestDriver>>>>,
     #[cfg(test)]
     pub(super) saved_credentials_loads: Arc<std::sync::atomic::AtomicUsize>,
     /// 界面测试用它记录查询目标，避免真实阻塞线程唤醒 GPUI 的确定性调度器。
@@ -150,6 +150,31 @@ impl AppClient {
             .await
             .map_err(|error| {
                 tracing::error!(cancelled = error.is_cancelled(), "应用任务未正常返回");
+                if error.is_cancelled() {
+                    AppError::Cancelled
+                } else {
+                    AppError::Internal("worker_failed".into())
+                }
+            })?
+    }
+
+    /// 外部慢交互（系统密钥链、无线自检、SMB/远程文件、云端认证）经由子系统有界信号量隔离执行，
+    /// 避免阻塞突发池饥饿本地状态读写。
+    pub(super) async fn run_slow<T: Send + 'static>(
+        &self,
+        subsystem: crate::host::slow_io::SlowSubsystem,
+        work: impl FnOnce(&Arc<Runtime>) -> AppResult<T> + Send + 'static,
+    ) -> AppResult<T> {
+        self.active_runtime()?;
+        let client = self.clone();
+        crate::host::slow_io::run_slow_external(subsystem, move || work(client.active_runtime()?))
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    ?subsystem,
+                    cancelled = error.is_cancelled(),
+                    "外部慢交互应用任务未正常返回"
+                );
                 if error.is_cancelled() {
                     AppError::Cancelled
                 } else {

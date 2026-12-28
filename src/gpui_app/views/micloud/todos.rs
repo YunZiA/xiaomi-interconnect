@@ -15,7 +15,8 @@ use crate::application_api::CloudTodoView;
 use crate::gpui_app::components::reset_scroll;
 use crate::gpui_app::components::{
     card_bg as comp_card_bg, editor_search_box, ui_button, ui_checkbox, ui_icon_button,
-    ui_segmented_control, ButtonSize, ButtonVariant, CheckboxShape, SegmentedOption, SegmentedSize,
+    ui_segmented_control, ButtonSize, ButtonVariant, CheckboxShape, IconButtonExt,
+    SegmentedOption, SegmentedSize,
 };
 use crate::gpui_app::store::{ConfirmGuard, ViewServices};
 use crate::gpui_app::text_input::{TextInput, TextInputEvent};
@@ -409,6 +410,10 @@ impl CloudTodosView {
                                         palette.text_muted,
                                         palette,
                                     )
+                                    .with_hint(
+                                        tr("关闭待办详情", "Close task details"),
+                                        palette,
+                                    )
                                     .on_click(cx.listener(
                                         |this, _, _, cx| {
                                             this.select_cloud_todo(None, cx);
@@ -448,6 +453,7 @@ impl CloudTodosView {
                                         palette.text_secondary,
                                         palette,
                                     )
+                                    .with_hint(tr("删除待办", "Delete task"), palette)
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             this.delete_cloud_todo(

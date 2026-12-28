@@ -7,21 +7,27 @@ use crate::{
     driver_api::{BleEndpoint, StopToken},
     netbus::peer::ShortDeviceId,
     sdk::EngineEvent,
+    util::lock_policy::CacheMutex,
 };
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
 /// 发现端点只是连接候选，不能作为认证凭据。每运行代次拥有独立且有限的观察缓存。
-#[derive(Default)]
-pub(super) struct BleEndpointCache(Mutex<HashMap<ShortDeviceId, (BleEndpoint, [u8; 2], Instant)>>);
+pub(super) struct BleEndpointCache(CacheMutex<HashMap<ShortDeviceId, (BleEndpoint, [u8; 2], Instant)>>);
+
+impl Default for BleEndpointCache {
+    fn default() -> Self {
+        Self(CacheMutex::new_default("BLE 发现候选"))
+    }
+}
 
 impl BleEndpointCache {
     fn record(&self, peer: ShortDeviceId, endpoint: BleEndpoint, hash: [u8; 2]) {
-        let mut entries = crate::util::lock_policy::reset_cache(&self.0, "BLE 发现候选");
+        let mut entries = self.0.lock();
         entries.retain(|_, (_, _, observed)| observed.elapsed() <= Duration::from_secs(60));
         if entries.len() >= 1024 && !entries.contains_key(&peer) {
             if let Some(oldest) = entries
@@ -36,7 +42,8 @@ impl BleEndpointCache {
     }
 
     pub(super) fn get(&self, peer: ShortDeviceId, account_hash: [u8; 2]) -> Option<BleEndpoint> {
-        crate::util::lock_policy::reset_cache(&self.0, "BLE 发现候选")
+        self.0
+            .lock()
             .get(&peer)
             .filter(|(_, hash, observed)| {
                 *hash == account_hash && observed.elapsed() <= Duration::from_secs(60)

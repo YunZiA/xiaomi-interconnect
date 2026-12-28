@@ -3,11 +3,9 @@
 use super::FileTransferEngine;
 use crate::host::device_profile::DeviceMode;
 use interconnect_core::sdk::{
-    InlineBusinessHandler, InlineBusinessRegistry, InlineRouteContext, InlineTrustPolicy,
-};
-use interconnect_core::sdk::{
-    ChannelProfile, EncryptedChannelStream, MediumPolicy, ServiceRegistry, ServiceSpec,
-    StreamChannelHandler, StreamContext, TrustPolicy, WlanChannelProfile,
+    ChannelProfile, EncryptedChannelStream, InlineBusinessHandler, InlineBusinessRegistry,
+    InlineRouteContext, InlineTrustPolicy, LanFallbackProbeStatus, MediumPolicy, ServiceRegistry,
+    ServiceSpec, StreamChannelHandler, StreamContext, TrustPolicy, WlanChannelProfile,
 };
 use std::sync::Arc;
 
@@ -31,6 +29,51 @@ const MISHARE_ALIASES: &[&str] = &[
     "00370E2E",
 ];
 const CROSS_FILE_SERVICE_NAME: &str = "com.xiaomi.mirror:CrossFileShare";
+
+/// 独立接收端只注册两个完整线路名。协商端口的生命周期隶属本次认证流，
+/// 不改动主身份共享的 Express 监听、收件确认或出站任务。
+struct LanReceiverHandler(Arc<FileTransferEngine>);
+
+impl StreamChannelHandler for LanReceiverHandler {
+    fn on_stream(&self, ctx: StreamContext, stream: EncryptedChannelStream<'_>) -> anyhow::Result<()> {
+        use interconnect_core::sdk::{AuthenticatedTrust, ChannelDirection, MediumKind};
+        anyhow::ensure!(
+            ctx.direction == ChannelDirection::Inbound && ctx.medium == MediumKind::Wlan
+                && ctx.trust == AuthenticatedTrust::SameAccount && ctx.authenticated_account.is_some(),
+            "局域网接收只允许同账号 WLAN 入站通道"
+        );
+        super::channel_socket::serve_mishare_stream(
+            stream, ctx.channel_id, self.0.clone(), ctx.authenticated_account.as_deref(), true,
+        )
+    }
+}
+
+pub(crate) fn register_lan_receiver(
+    registry: &ServiceRegistry,
+    transfer: Arc<FileTransferEngine>,
+) -> anyhow::Result<()> {
+    const MOBILE_TRANSFER: &str = "com.miui.mishare.connectivity:miLyraShareTransfer";
+    registry.register_stream(ServiceSpec {
+        canonical_name: MOBILE_TRANSFER.into(),
+        aliases: vec![PCMANAGER_TRANSFER.into()],
+        capability_mask: 0,
+        profile: ChannelProfile {
+            trust_policy: TrustPolicy::SameAccount,
+            medium_policy: MediumPolicy::WlanOnly,
+            idle_timeout: crate::continuity::channel_rpc::BUSINESS_PACKET_TIMEOUT,
+        },
+        mdns_extensions: Vec::new(),
+    }, Arc::new(LanReceiverHandler(transfer)))?;
+    registry.set_wlan_profile(MOBILE_TRANSFER, WlanChannelProfile {
+        platform_type: 2,
+        allowed_wire_trust_levels: vec![0x30],
+        default_wire_trust: 0x30,
+        wire_timeout_ms: 15_000,
+        compatible_socket_response: true,
+        further_confirm: false,
+        ..Default::default()
+    })
+}
 
 impl InlineBusinessHandler for MiShareStreamHandler {
     fn on_payload(
@@ -120,6 +163,26 @@ fn mishare_wlan_profile() -> WlanChannelProfile {
     }
 }
 
+/// 小米电脑同网试探的默认失败状态。手机互传 5.5.1 会用该状态进入 WLAN 重试分支。
+pub(crate) const DEFAULT_PCMANAGER_PROBE_STATUS: LanFallbackProbeStatus =
+    LanFallbackProbeStatus::P2pInUse;
+
+/// 兼容原有的 1 开关。仅接受已核对的试探状态，避免把任意值写入建连应答。
+pub(crate) fn pcmanager_probe_status(value: &str) -> Option<LanFallbackProbeStatus> {
+    match value {
+        "1" | "52020" => Some(LanFallbackProbeStatus::ChannelNotSupported),
+        "26009" => Some(LanFallbackProbeStatus::P2pInUse),
+        "15035" => Some(LanFallbackProbeStatus::P2pCreatedByOther),
+        "26013" => Some(LanFallbackProbeStatus::LocalApInUse),
+        _ => None,
+    }
+}
+
+/// 解析电脑模式回退开关。未设置时启用默认的 `26009`，显式填写未知值可关闭试探。
+pub(crate) fn pcmanager_probe_from_env(value: Option<&str>) -> Option<LanFallbackProbeStatus> {
+    value.map_or(Some(DEFAULT_PCMANAGER_PROBE_STATUS), pcmanager_probe_status)
+}
+
 /// 注册表按裸服务名归并别名，处理器和租约一直归属 miShareBasic。线路目标由当前身份独立选择。
 ///
 /// `WlanChannelProfile.allow_p2p_upgrade` 仅表达业务协议契约能力（固定为 `true`），
@@ -127,7 +190,7 @@ fn mishare_wlan_profile() -> WlanChannelProfile {
 pub(crate) fn configure(
     registry: &ServiceRegistry,
     mode: DeviceMode,
-    pcmanager_lan_probe: bool,
+    pcmanager_lan_probe: Option<LanFallbackProbeStatus>,
 ) -> anyhow::Result<()> {
     let mut share = mishare_wlan_profile();
     let cross_file = mishare_wlan_profile();
@@ -138,11 +201,13 @@ pub(crate) fn configure(
         share.outbound_open_timeout = std::time::Duration::from_millis(share.wire_timeout_ms.into());
         share.accept_p2p_upgrade_fallback = false;
         share.lan_fallback_wire_service = None;
-    } else if mode == DeviceMode::XiaomiPc && pcmanager_lan_probe {
-        // 仅显式开启实验性 `pcmanager_lan_probe` 时才启用 `pcmanager` 52020 探测，
-        // 避免手机端无 `wlanConnect()` 回退时循环 7 次 P2P 失败。
-        share.accept_p2p_upgrade_fallback = true;
-        share.lan_fallback_probe_wire_service = Some(PCMANAGER_TRANSFER.into());
+    } else if mode == DeviceMode::XiaomiPc {
+        // 电脑模式默认试探 26009；环境变量可切换到其他已核对状态。
+        if let Some(status) = pcmanager_lan_probe {
+            share.lan_fallback_probe_wire_service = Some(PCMANAGER_TRANSFER.into());
+            share.lan_fallback_probe_status = status;
+            tracing::info!(status = status as u32, "已开启小米电脑互传同网回退试探");
+        }
     }
     registry.set_wlan_profile(MISHARE_SERVICE_NAME, share)?;
     registry.set_wlan_profile(CROSS_FILE_SERVICE_NAME, cross_file)
@@ -151,7 +216,6 @@ pub(crate) fn configure(
 pub(crate) fn register(
     registry: &ServiceRegistry,
     transfer: Arc<FileTransferEngine>,
-    pcmanager_lan_probe: bool,
 ) -> anyhow::Result<()> {
     let handler = Arc::new(MiShareStreamHandler(transfer));
     let profile = ChannelProfile {
@@ -182,7 +246,7 @@ pub(crate) fn register(
         },
         handler,
     )?;
-    configure(registry, DeviceMode::XiaomiPc, pcmanager_lan_probe)
+    configure(registry, DeviceMode::XiaomiPc, None)
 }
 
 #[cfg(test)]
@@ -219,7 +283,7 @@ mod inline_tests {
         let root =
             std::env::temp_dir().join(format!("inline-mishare-fixture-{}", uuid::Uuid::new_v4()));
         let transfer = Arc::new(FileTransferEngine::new(&root, &root));
-        register(&services, transfer.clone(), false).unwrap();
+        register(&services, transfer.clone()).unwrap();
         let mut inline = InlineBusinessRegistry::new(services.clone());
         register_inline(&mut inline, transfer.clone()).unwrap();
         let manual = Arc::new(AtomicUsize::new(0));
@@ -299,11 +363,34 @@ mod inline_tests {
     }
 
     #[test]
+    fn lan_receiver_requires_full_transfer_name_and_same_account_wlan_only() {
+        let services = ServiceRegistry::default();
+        let root = std::env::temp_dir().join(format!("mishare-lan-{}", uuid::Uuid::new_v4()));
+        let transfer = Arc::new(FileTransferEngine::new(&root, &root));
+        register_lan_receiver(&services, transfer).unwrap();
+        for name in [PCMANAGER_TRANSFER, "com.miui.mishare.connectivity:miLyraShareTransfer"] {
+            let profile = services.profile(name).unwrap();
+            assert_eq!(profile.trust_policy, TrustPolicy::SameAccount);
+            assert_eq!(profile.medium_policy, MediumPolicy::WlanOnly);
+            let wlan = services.wlan_profile(name).unwrap();
+            assert_eq!(wlan.allowed_wire_trust_levels, [0x30]);
+            assert!(!wlan.accept_p2p_upgrade_fallback && !wlan.allow_p2p_upgrade);
+        }
+        for name in [
+            "miLyraShareTransfer", "fixture:miLyraShareTransfer", "miLyraShare",
+            MISHARE_SERVICE_NAME, CROSS_FILE_SERVICE_NAME, "com.milink.service:universalClipboard",
+        ] {
+            assert!(!services.contains(name), "接收端不应注册 {name}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn mishare_and_cross_file_share_enable_wlan_p2p_upgrade_fallback() {
         let services = Arc::new(ServiceRegistry::default());
         let root = std::env::temp_dir().join(format!("mishare-profile-fixture-{}", uuid::Uuid::new_v4()));
         let transfer = Arc::new(FileTransferEngine::new(&root, &root));
-        register(&services, transfer.clone(), false).unwrap();
+        register(&services, transfer.clone()).unwrap();
         for name in [
             "com.miui.mishare.connectivity:miShareBasic",
             "com.miui.mishare.connectivity:miLyraShareTransfer",
@@ -320,10 +407,41 @@ mod inline_tests {
             assert_eq!(profile.allowed_wire_trust_levels, vec![0x10, 0x28, 0x30]);
         }
         let experimental = ServiceRegistry::default();
-        register(&experimental, transfer, true).unwrap();
+        register(&experimental, transfer).unwrap();
         let mut expected = services.wlan_profile(PCMANAGER_TRANSFER).unwrap();
         expected.lan_fallback_probe_wire_service = Some(PCMANAGER_TRANSFER.into());
-        assert_eq!(experimental.wlan_profile(PCMANAGER_TRANSFER), Some(expected));
+        for (value, code) in [
+            ("1", 52020),
+            ("52020", 52020),
+            ("26009", 26009),
+            ("15035", 15035),
+            ("26013", 26013),
+        ] {
+            let status = pcmanager_probe_status(value).unwrap();
+            assert_eq!(status as u32, code);
+            configure(&experimental, DeviceMode::XiaomiPc, Some(status)).unwrap();
+            expected.lan_fallback_probe_status = status;
+            assert_eq!(
+                experimental.wlan_profile(PCMANAGER_TRANSFER),
+                Some(expected.clone())
+            );
+        }
+        for value in ["", "0", "2", "26015", "36018", "invalid"] {
+            assert!(pcmanager_probe_status(value).is_none());
+        }
+        assert_eq!(
+            pcmanager_probe_from_env(None),
+            Some(DEFAULT_PCMANAGER_PROBE_STATUS)
+        );
+        assert_eq!(
+            pcmanager_probe_from_env(Some("15035")),
+            Some(LanFallbackProbeStatus::P2pCreatedByOther)
+        );
+        assert_eq!(
+            pcmanager_probe_from_env(Some("26013")),
+            Some(LanFallbackProbeStatus::LocalApInUse)
+        );
+        assert_eq!(pcmanager_probe_from_env(Some("0")), None);
         assert_eq!(
             experimental.wlan_profile(CROSS_FILE_SERVICE_NAME),
             services.wlan_profile(CROSS_FILE_SERVICE_NAME)
@@ -339,9 +457,9 @@ mod inline_tests {
             uuid::Uuid::new_v4()
         ));
         let transfer = Arc::new(FileTransferEngine::new(&root, &root));
-        register(&services, transfer, false).unwrap();
+        register(&services, transfer).unwrap();
 
-        configure(&services, DeviceMode::XiaomiPc, false).unwrap();
+        configure(&services, DeviceMode::XiaomiPc, None).unwrap();
         let pc_profile = services
             .wlan_profile(MISHARE_SERVICE_NAME)
             .expect("应登记电脑互传 WLAN 线路");
@@ -353,13 +471,20 @@ mod inline_tests {
         );
         assert!(pc_profile.lan_fallback_probe_wire_service.is_none());
 
-        configure(&services, DeviceMode::MacBook, false).unwrap();
+        let probe = pcmanager_probe_status("26009");
+        configure(&services, DeviceMode::XiaomiPc, probe).unwrap();
+        configure(&services, DeviceMode::XiaomiPad, probe).unwrap();
+        assert_eq!(services.wlan_profile(PCMANAGER_TRANSFER), Some(pc_profile));
+
+        configure(&services, DeviceMode::XiaomiPc, probe).unwrap();
+        configure(&services, DeviceMode::MacBook, probe).unwrap();
         let mac_profile = services
             .wlan_profile(MISHARE_SERVICE_NAME)
             .expect("应登记 MacBook 互传 WLAN 线路");
         assert!(mac_profile.allow_p2p_upgrade);
         assert!(!mac_profile.accept_p2p_upgrade_fallback);
         assert!(mac_profile.lan_fallback_wire_service.is_none());
+        assert!(mac_profile.lan_fallback_probe_wire_service.is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 }

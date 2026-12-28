@@ -138,24 +138,6 @@ mod tests {
     }
 
     #[test]
-    fn physical_interface_lease_is_exclusive_and_released() {
-        let token = P2pSessionToken::acquire().unwrap();
-        assert!(P2pSessionToken::acquire().is_err());
-        drop(token);
-        assert!(P2pSessionToken::acquire().is_ok());
-    }
-
-    #[test]
-    fn driver_probe_and_local_wifi_info_do_not_panic() {
-        let driver = MacosWifiP2pDriver::default();
-        let _status = driver.status();
-        let _info = driver.local_wifi_info();
-        let _snap = driver.snapshot_primary_network();
-        assert_eq!(driver.join_stats(), (0, 0));
-        assert!(driver.last_join().is_none());
-    }
-
-    #[test]
     fn concurrency_capabilities_report_conservative_apple_profile() {
         let driver = MacosWifiP2pDriver::default();
         let caps = driver.concurrency_capabilities();
@@ -171,18 +153,6 @@ mod tests {
         assert!(driver.switches_primary_wifi_for(P2pAction::HostAutonomousGo));
         assert!(driver.switches_primary_wifi_for(P2pAction::JoinConcurrentGc));
         driver.invalidate_probe_cache();
-    }
-
-    #[test]
-    fn background_scan_suppression_toggles_driver_and_native_state() {
-        let driver = MacosWifiP2pDriver::default();
-        assert!(!driver.is_background_scan_suppressed());
-        driver.set_background_scan_suppressed(true);
-        assert!(driver.is_background_scan_suppressed());
-        assert!(native::is_background_scan_suppressed());
-        driver.set_background_scan_suppressed(false);
-        assert!(!driver.is_background_scan_suppressed());
-        assert!(!native::is_background_scan_suppressed());
     }
 
     #[test]

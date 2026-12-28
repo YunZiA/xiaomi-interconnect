@@ -37,6 +37,7 @@ impl MirrorWindow {
             | NSWindowStyleMask::Miniaturizable
             | NSWindowStyleMask::Resizable
             | NSWindowStyleMask::FullSizeContentView;
+        // SAFETY: 在主线程持有 `MainThreadMarker`，调用父类 `NSWindow` 的指定初始化器 `initWithContentRect:styleMask:backing:defer:`。
         let window: Retained<Self> = unsafe {
             let this = mtm.alloc::<Self>().set_ivars(());
             msg_send![
@@ -48,6 +49,7 @@ impl MirrorWindow {
             ]
         };
         // 控制器持有强引用，关闭时由它释放窗口。
+        // SAFETY: 禁用关闭时自动释放，由 Rust 侧 `Retained<MirrorWindow>` 唯一管理窗口引用计数生命周期。
         unsafe { window.setReleasedWhenClosed(false) };
         // 保留 AppKit 的标准按钮和原生行为，透明标题栏让右侧工具直接接收视图事件。
         window.setTitleVisibility(NSWindowTitleVisibility::Hidden);

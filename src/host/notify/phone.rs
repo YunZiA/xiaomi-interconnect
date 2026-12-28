@@ -5,8 +5,8 @@ use std::path::Path;
 use notify_rust::Notification;
 
 use super::{
-    desktop_notification, desktop_notifications_allowed, session_has_desktop,
-    show_phone_desktop_notification, summarize_text,
+    deliver, desktop_notification, show_phone_desktop_notification, summarize_text,
+    NotificationCategory,
 };
 
 /// 已知应用使用常用名称；未知应用保留完整包名，避免末段重名造成误认。
@@ -22,16 +22,15 @@ pub fn phone_notification_received(
     verify_code: &str,
     app_icon: Option<&Path>,
 ) {
-    if !session_has_desktop() || !desktop_notifications_allowed() {
-        return;
-    }
-    show_phone_desktop_notification(&notification(
-        package_name,
-        title,
-        content,
-        verify_code,
-        app_icon,
-    ));
+    deliver(NotificationCategory::PhoneNotification, || {
+        show_phone_desktop_notification(&notification(
+            package_name,
+            title,
+            content,
+            verify_code,
+            app_icon,
+        ));
+    });
 }
 
 fn notification(

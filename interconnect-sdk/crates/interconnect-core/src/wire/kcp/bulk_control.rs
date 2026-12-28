@@ -754,144 +754,19 @@ mod tests {
     fn bulk_stream_scales_window_to_saturate_high_bdp_link() {
         // 模拟高带宽时延积 Wi-Fi 6 链路（RTT = 6 ms，物理带宽 76 包/ms ≈ 102 MB/s，BDP = 456 段），
         // 同时手机内核未读套接字缓冲仍严格限制为 85 包：验证自适应窗口能够突破静态 24 段上限跑满链路且零溢出。
-        const MAX_RECEIVER_QUEUE_DATAGRAMS: usize = 85;
-        const LINK_PKTS_PER_TICK_250US: usize = 19; // 76 包/ms ≈ 102 MB/s
-        const ONE_WAY_TICKS: u32 = 12; // 12 * 250 us = 3 ms 单向 -> 6 ms RTT
-        const CHUNK_COUNT: usize = 64; // 约 4 MiB
-        const CHUNK_LEN: usize = 64_592;
-
-        let s2r_wire = CaptureOutput::default();
-        let s2r_buf = Arc::clone(&s2r_wire.0);
-        let r2s_wire = CaptureOutput::default();
-        let r2s_buf = Arc::clone(&r2s_wire.0);
-
-        let mut sender = Kcp::new(XIAOMI_KCP_CONV, s2r_wire);
-        configure_kcp(&mut sender, XiaomiKcpConfig::default()).unwrap();
-        sender.set_nodelay(
-            true,
-            XIAOMI_STOCK_KCP_UPDATE_INTERVAL_MS,
-            BULK_STREAM_FAST_RESEND,
-            true,
-        );
-        sender.set_rx_minrto(BULK_STREAM_MIN_RTO_MS);
-        let mut ctrl = BulkStreamController::new(0, 0);
-
-        let mut receiver = Kcp::new(XIAOMI_KCP_CONV, r2s_wire);
-        configure_kcp(&mut receiver, XiaomiKcpConfig::default()).unwrap();
-
-        let mut tx_air_queue: VecDeque<Vec<u8>> = VecDeque::new();
-        let mut in_flight_s2r: VecDeque<(u32, Vec<u8>)> = VecDeque::new();
-        let mut in_flight_r2s: VecDeque<(u32, Vec<u8>)> = VecDeque::new();
-        let mut rx_socket_queue: VecDeque<Vec<u8>> = VecDeque::new();
-        let mut overflow_drops = 0usize;
-        let mut s2r_emitted_push = 0u64;
-        let mut peak_watermark = 0usize;
-
-        let mut next_chunk_idx = 0usize;
-        let mut received_chunks = 0usize;
-        let mut tick = 0u32; // 每 tick = 250 us
-
-        while received_chunks < CHUNK_COUNT && tick < 2_000 {
-            let now_us = u64::from(tick) * 250;
-            let now_ms = (now_us / 1_000) as u32;
-
-            while in_flight_r2s
-                .front()
-                .is_some_and(|(deliver_tick, _)| *deliver_tick <= tick)
-            {
-                let (_, pkt) = in_flight_r2s.pop_front().unwrap();
-                ctrl.observe_kcp_datagram(now_ms, &pkt);
-                sender.input(&pkt).unwrap();
-            }
-            sender.update(now_ms).unwrap();
-            sender.flush().unwrap();
-            for pkt in s2r_buf.lock().unwrap().drain(..) {
-                if pkt.len() >= KCP_OVERHEAD && pkt[4] == 81 {
-                    s2r_emitted_push += 1;
-                }
-                tx_air_queue.push_back(pkt);
-            }
-            ctrl.on_poll(now_us, sender.wait_snd(), s2r_emitted_push, sender.rmt_wnd());
-            sender.set_rx_minrto(ctrl.min_rto_ms(now_us, sender.wait_snd()));
-            peak_watermark = peak_watermark.max(ctrl.watermark);
-
-            while next_chunk_idx < CHUNK_COUNT
-                && ctrl.can_send(now_us, sender.wait_snd(), sender.rmt_wnd())
-            {
-                let chunk = vec![0xa5u8; CHUNK_LEN];
-                let before = sender.wait_snd();
-                assert_eq!(sender.send(&chunk).unwrap(), CHUNK_LEN);
-                let added = sender.wait_snd() - before;
-                sender.update(now_ms).unwrap();
-                sender.flush().unwrap();
-                for pkt in s2r_buf.lock().unwrap().drain(..) {
-                    if pkt.len() >= KCP_OVERHEAD && pkt[4] == 81 {
-                        s2r_emitted_push += 1;
-                    }
-                    tx_air_queue.push_back(pkt);
-                }
-                ctrl.on_segments_queued(now_us, added, sender.wait_snd(), s2r_emitted_push);
-                peak_watermark = peak_watermark.max(ctrl.watermark);
-                next_chunk_idx += 1;
-            }
-
-            // 物理空口串行化发送（每 250us 最多承载 19 个数据包 ≈ 102 MB/s）
-            for _ in 0..LINK_PKTS_PER_TICK_250US {
-                let Some(pkt) = tx_air_queue.pop_front() else {
-                    break;
-                };
-                in_flight_s2r.push_back((tick + ONE_WAY_TICKS, pkt));
-            }
-
-            while in_flight_s2r
-                .front()
-                .is_some_and(|(deliver_tick, _)| *deliver_tick <= tick)
-            {
-                let (_, pkt) = in_flight_s2r.pop_front().unwrap();
-                if rx_socket_queue.len() >= MAX_RECEIVER_QUEUE_DATAGRAMS {
-                    overflow_drops += 1;
-                } else {
-                    rx_socket_queue.push_back(pkt);
-                }
-            }
-
-            // 手机接收线程消费（每 0.5 ms 唤醒一次读取套接字缓冲并回发 ACK）
-            if tick % 2 == 0 {
-                let mut rx_any = false;
-                while let Some(pkt) = rx_socket_queue.pop_front() {
-                    receiver.input(&pkt).unwrap();
-                    rx_any = true;
-                }
-                receiver.update(now_ms).unwrap();
-                if rx_any {
-                    receiver.flush().unwrap();
-                }
-                for pkt in r2s_buf.lock().unwrap().drain(..) {
-                    in_flight_r2s.push_back((tick + ONE_WAY_TICKS, pkt));
-                }
-                while let Ok(sz) = receiver.peeksize() {
-                    let mut msg = vec![0u8; sz];
-                    let _ = receiver.recv(&mut msg).unwrap();
-                    received_chunks += 1;
-                }
-            }
-
-            tick += 1;
-        }
-
-        let elapsed_ms = (tick as f64) * 0.25;
-        let throughput_mb_s = ((CHUNK_COUNT * CHUNK_LEN) as f64 / (1024.0 * 1024.0))
-            / (elapsed_ms / 1_000.0);
-        assert_eq!(overflow_drops, 0, "high-BDP stream overflowed 85-pkt rx socket");
-        assert_eq!(received_chunks, CHUNK_COUNT);
+        let res = run_batched_wifi_simulation(64, 19, 12, None, |tick| tick % 2 == 0, None);
+        assert_eq!(res.overflow_drops, 0, "high-BDP stream overflowed 85-pkt rx socket");
+        assert_eq!(res.received_chunks, 64);
         assert!(
-            peak_watermark >= 200,
-            "adaptive watermark failed to scale up on high-BDP link: peak_watermark={peak_watermark}"
+            res.peak_watermark >= 200,
+            "adaptive watermark failed to scale up on high-BDP link: peak_watermark={}",
+            res.peak_watermark
         );
         // 静态 24 段水位在 6 ms RTT 下理论上限仅 ~11 MB/s；自适应扩窗后应远超该上限（实测仿真 > 55 MB/s，含慢启动阶段）。
         assert!(
-            throughput_mb_s > 55.0,
-            "expected high-BDP link saturation (> 55 MB/s including slow-start), got {throughput_mb_s:.1} MB/s in {elapsed_ms:.1} ms"
+            res.throughput_mb_s > 55.0,
+            "expected high-BDP link saturation (> 55 MB/s including slow-start), got {:.1} MB/s",
+            res.throughput_mb_s
         );
     }
 
@@ -908,12 +783,12 @@ mod tests {
     fn run_batched_wifi_simulation(
         chunk_count: usize,
         initial_pkts_per_250us: usize,
+        one_way_ticks: u32,
         drop_at_tick: Option<(u32, usize)>,
         flush_acks: impl Fn(u32) -> bool,
         drop_every_nth_push: Option<u64>,
     ) -> SimulatedLinkResult {
         const MAX_RECEIVER_QUEUE_DATAGRAMS: usize = 85;
-        const ONE_WAY_TICKS: u32 = 15; // 15 * 250 us = 3.75 ms 单向 -> 7.5 ms RTT
         const CHUNK_LEN: usize = 64_592;
 
         let s2r_wire = CaptureOutput::default();
@@ -1004,7 +879,7 @@ mod tests {
                 let Some(pkt) = tx_air_queue.pop_front() else {
                     break;
                 };
-                in_flight_s2r.push_back((tick + ONE_WAY_TICKS, pkt));
+                in_flight_s2r.push_back((tick + one_way_ticks, pkt));
             }
 
             while in_flight_s2r
@@ -1034,7 +909,7 @@ mod tests {
                 receiver.update(now_ms).unwrap();
                 receiver.flush().unwrap();
                 for pkt in r2s_buf.lock().unwrap().drain(..) {
-                    in_flight_r2s.push_back((tick + ONE_WAY_TICKS, pkt));
+                    in_flight_r2s.push_back((tick + one_way_ticks, pkt));
                 }
             }
 
@@ -1061,6 +936,7 @@ mod tests {
         let res = run_batched_wifi_simulation(
             256,
             11,
+            15,
             None,
             |tick| tick % 40 == 0 && !(480..720).contains(&tick),
             None,
@@ -1074,7 +950,7 @@ mod tests {
     fn bulk_stream_sustains_high_throughput_under_batched_acks() {
         // 模拟 60 MB/s（11 包/250us ≈ 59 MB/s）、7.5 ms RTT、接收端每 10 ms（40 ticks）批量回发 ACK：
         // 旧版 `MAX_BULK_SEND_BUDGET = 84` 会在此场景把速度锁死在 ~6 MB/s；新版应突破 35 MB/s 且零溢出。
-        let res = run_batched_wifi_simulation(256, 11, None, |tick| tick % 40 == 0, None);
+        let res = run_batched_wifi_simulation(256, 11, 15, None, |tick| tick % 40 == 0, None);
         assert_eq!(res.received_chunks, 256);
         assert_eq!(res.overflow_drops, 0);
         assert!(
@@ -1094,7 +970,7 @@ mod tests {
     fn bulk_stream_resists_isolated_random_wireless_loss() {
         // 60 MB/s、7.5 ms RTT、10 ms 批量 ACK 叠加约 1% 随机丢包（每 100 个 PUSH 丢 1 个）：
         // 验证偶发空口丢包不会触发窗口持续腰斩至 24 段。
-        let res = run_batched_wifi_simulation(256, 11, None, |tick| tick % 40 == 0, Some(100));
+        let res = run_batched_wifi_simulation(256, 11, 15, None, |tick| tick % 40 == 0, Some(100));
         assert_eq!(res.received_chunks, 256);
         assert_eq!(res.overflow_drops, 0);
         assert!(
@@ -1109,7 +985,8 @@ mod tests {
     fn bulk_stream_backs_off_on_sudden_bottleneck_drop() {
         // 先以 60 MB/s（11 包/250us）拉升窗口，在 150 ms（tick 600）骤降至 ~10 MB/s（2 包/250us）：
         // 验证控制器在真实瓶颈下降引发排队/拥塞时主动回退水位并完整交付全部数据块。
-        let res = run_batched_wifi_simulation(200, 11, Some((600, 2)), |tick| tick % 8 == 0, None);
+        let res =
+            run_batched_wifi_simulation(200, 11, 15, Some((600, 2)), |tick| tick % 8 == 0, None);
         assert_eq!(res.received_chunks, 200);
         assert!(
             res.peak_watermark >= 200,

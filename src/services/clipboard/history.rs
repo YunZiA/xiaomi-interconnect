@@ -2,13 +2,14 @@ use crate::continuity::channel_rpc::*;
 use super::topic_payload::{MimeCode, TopicMessage};
 use super::topic_wire::build_universal_clipboard_sync_frame;
 use crate::host::config::DEFAULT_MAX_HISTORY as MAX_HISTORY_ITEMS;
+use crate::host::lock_policy::CacheMutex;
 use anyhow::{bail, ensure, Context};
 use prost::Message;
 use std::{
     collections::{HashMap, VecDeque},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, MutexGuard},
     time::Duration,
 };
 
@@ -286,9 +287,14 @@ impl PublishedClipboard {
 /// 可克隆的每会话出站剪贴板目录，供对端专属剪贴板通道按需拉取。
 /// 剪贴板内容仅在已认证会话生命周期内常驻内存；Socket 工作线程持有其克隆句柄，
 /// 使新发布的记录在处理 RPC 时立即可见。
+fn repair_outbound_history(inner: &mut OutboundClipboardHistoryInner) {
+    inner.records.clear();
+    inner.prepared_commands.clear();
+}
+
 #[derive(Clone)]
 pub struct OutboundClipboardHistory {
-    pub(crate) inner: Arc<Mutex<OutboundClipboardHistoryInner>>,
+    pub(crate) inner: Arc<CacheMutex<OutboundClipboardHistoryInner>>,
 }
 
 #[derive(Clone)]
@@ -442,13 +448,17 @@ impl OutboundClipboardHistory {
     fn with_optional_data_dir(data_dir: Option<PathBuf>) -> Self {
         let seed = chrono::Utc::now().timestamp_millis().unsigned_abs();
         Self {
-            inner: Arc::new(Mutex::new(OutboundClipboardHistoryInner {
-                data_dir,
-                next_sequence_id: (seed % 127) as u8,
-                next_topic_sequence: (seed % 16) as u8,
-                records: VecDeque::new(),
-                prepared_commands: VecDeque::new(),
-            })),
+            inner: Arc::new(CacheMutex::with_repair(
+                OutboundClipboardHistoryInner {
+                    data_dir,
+                    next_sequence_id: (seed % 127) as u8,
+                    next_topic_sequence: (seed % 16) as u8,
+                    records: VecDeque::new(),
+                    prepared_commands: VecDeque::new(),
+                },
+                "出站剪贴板历史缓存",
+                repair_outbound_history as fn(&mut OutboundClipboardHistoryInner),
+            )),
         }
     }
 
@@ -486,9 +496,7 @@ impl OutboundClipboardHistory {
     }
 
     pub(crate) fn lock_inner(&self) -> MutexGuard<'_, OutboundClipboardHistoryInner> {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.inner.lock()
     }
 
     #[cfg(test)]

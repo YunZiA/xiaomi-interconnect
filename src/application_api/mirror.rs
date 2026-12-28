@@ -1,19 +1,19 @@
 //! 设备级命令负责启动和协商，已分配的窗口使用本地会话身份控制和关闭。
 
-use crate::ipc::protocol::{RpcRequest, RpcResponse};
+use crate::ipc::protocol::mirror_rpc;
 use crate::services::mirror::protocol::ScreenControl;
 
 use super::{
-    client::MirrorApi, events::Domain, AppClient, AppError, AppResult, MirrorNavigation,
-    MirrorSession, MirrorSnapshot, RecentAppView, SessionId,
+    client::MirrorApi, events::Domain, AppError, AppResult, MirrorNavigation, MirrorSession,
+    MirrorSnapshot, RecentAppView, SessionId,
 };
 
 impl MirrorApi<'_> {
     pub(crate) fn snapshot(&self) -> MirrorSnapshot {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_blocking(RpcRequest::MirrorSnapshot) {
-                Ok(RpcResponse::MirrorSnapshot(snapshot)) => snapshot,
-                _ => MirrorSnapshot {
+            return ipc
+                .call_blocking(mirror_rpc::Snapshot)
+                .unwrap_or_else(|_| MirrorSnapshot {
                     mirror_active: false,
                     mirror_device: None,
                     mirror_devices: Vec::new(),
@@ -24,8 +24,7 @@ impl MirrorApi<'_> {
                     mirror_audio_enabled: true,
                     mirror_device_audio: Default::default(),
                     recent_apps: Vec::new(),
-                },
-            };
+                });
         }
         let rt = self
             .0
@@ -72,13 +71,7 @@ impl MirrorApi<'_> {
     /// 受理后等待对端分配显示编号。媒体播放状态以对应会话为准。
     pub(crate) async fn open_screen(&self, device: String, ip: Option<String>) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::MirrorOpenScreen { device, ip })
-                .await?
-            {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(mirror_rpc::OpenScreen { device, ip }).await;
         }
         self.0
             .run(move |rt| {
@@ -93,13 +86,7 @@ impl MirrorApi<'_> {
             return Err(AppError::InvalidInput);
         }
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::MirrorStopDevice { device, ip })
-                .await?
-            {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(mirror_rpc::StopDevice { device, ip }).await;
         }
         self.0
             .run(move |rt| {
@@ -111,10 +98,7 @@ impl MirrorApi<'_> {
 
     pub(crate) async fn close_session(&self, id: SessionId) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_async(RpcRequest::MirrorCloseSession { id }).await? {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(mirror_rpc::CloseSession { id }).await;
         }
         self.0
             .run(move |rt| {
@@ -146,23 +130,14 @@ impl MirrorApi<'_> {
 
     pub(crate) async fn navigate(&self, id: SessionId, command: MirrorNavigation) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::MirrorNavigate { id, command })
-                .await?
-            {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(mirror_rpc::Navigate { id, command }).await;
         }
         self.control(id, ScreenControl::Navigate(command.wire_command())).await
     }
 
     pub(crate) async fn request_idr(&self, id: SessionId) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_async(RpcRequest::MirrorRequestIdr { id }).await? {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(mirror_rpc::RequestIdr { id }).await;
         }
         self.control(id, ScreenControl::RequestIdr).await
     }
@@ -174,13 +149,9 @@ impl MirrorApi<'_> {
         on_pc: bool,
     ) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::MirrorSetAudioRouting { id, on_pc })
-                .await?
-            {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc
+                .call_async(mirror_rpc::SetAudioRouting { id, on_pc })
+                .await;
         }
         self.control(id, ScreenControl::Audio(on_pc)).await
     }
@@ -188,17 +159,15 @@ impl MirrorApi<'_> {
     pub(crate) async fn query_recent_apps(&self, device: String) -> AppResult<()> {
         #[cfg(test)]
         if let Some(queries) = &self.0.recent_app_queries {
-            queries.lock().unwrap().push(device);
+            if let Ok(mut guard) = queries.lock() {
+                guard.push(device);
+            }
             return Ok(());
         }
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::MirrorQueryRecentApps { device })
-                .await?
-            {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc
+                .call_async(mirror_rpc::QueryRecentApps { device })
+                .await;
         }
         self.0
             .run(move |rt| {
@@ -210,13 +179,9 @@ impl MirrorApi<'_> {
 
     pub(crate) async fn open_app(&self, device: String, package: String) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::MirrorOpenApp { device, package })
-                .await?
-            {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc
+                .call_async(mirror_rpc::OpenApp { device, package })
+                .await;
         }
         self.0
             .run(move |rt| {

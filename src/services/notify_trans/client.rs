@@ -181,7 +181,9 @@ impl ClientRouteGuard {
 impl Drop for ClientRouteGuard {
     fn drop(&mut self) {
         {
-            let mut peers = self.service.peers.lock().unwrap();
+            let Ok(mut peers) = self.service.peers.lock() else {
+                return;
+            };
             if self.generation != self.service.route_generation.load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
@@ -255,7 +257,7 @@ impl NotifyTransService {
             return;
         }
         let affected_peers: Vec<String> = {
-            let Ok(mut peers) = crate::host::lock_policy::lock_required(&self.peers, "通知流转会话状态") else {
+            let Ok(mut peers) = self.peers.lock() else {
                 self.relay_enabled.store(false, std::sync::atomic::Ordering::Release);
                 self.clear_reported_statuses();
                 return;
@@ -311,7 +313,13 @@ impl NotifyTransService {
         let peer_id = peer_key(peer_id);
         let enabled = self.is_relay_enabled();
         let generation = {
-            let mut peers = self.peers.lock().unwrap();
+            let Ok(mut peers) = self.peers.lock() else {
+                return ClientRouteGuard {
+                    service: self.clone(),
+                    peer_id,
+                    generation: self.route_generation.load(std::sync::atomic::Ordering::Acquire),
+                };
+            };
             let state = peers.entry(peer_id.clone()).or_default();
             if state.client.as_ref().is_none_or(|c| c.routes == 0) {
                 if !enabled {
@@ -353,7 +361,9 @@ impl NotifyTransService {
         }
         let peer_id = peer_key(peer_id);
         {
-            let mut peers = self.peers.lock().unwrap();
+            let Ok(mut peers) = self.peers.lock() else {
+                return;
+            };
             let state = peers.entry(peer_id.clone()).or_default();
             let client = state
                 .client
@@ -371,7 +381,7 @@ impl NotifyTransService {
         if ready && !self.is_relay_enabled() { return; }
         let peer = peer_key(peer_id);
         let changed = {
-            let mut peers = self.peers.lock().unwrap();
+            let Ok(mut peers) = self.peers.lock() else { return; };
             let Some(client) = peers.get_mut(&peer).and_then(|state| state.client.as_mut()) else { return; };
             if client.routes == 0 || client.status.channel_ready == ready { false } else {
                 client.status.channel_ready = ready;
@@ -385,7 +395,7 @@ impl NotifyTransService {
         if !self.is_relay_enabled() { return; }
         let peer = peer_key(peer_id);
         let changed = {
-            let mut peers = self.peers.lock().unwrap();
+            let Ok(mut peers) = self.peers.lock() else { return; };
             let Some(client) = peers.get_mut(&peer).and_then(|state| state.client.as_mut()) else { return; };
             let delivery = SubscriptionDelivery::from(delivery);
             if client.routes == 0 || client.status.phase == ClientPhase::Ready || !client.subscription_receipts.is_empty()
@@ -401,7 +411,10 @@ impl NotifyTransService {
     pub(super) fn track_subscription(&self, peer_id: &str, receipt: interconnect_core::sdk::DeliveryReceipt) {
         let peer = peer_key(peer_id);
         {
-            let mut peers = self.peers.lock().unwrap();
+            let Ok(mut peers) = self.peers.lock() else {
+                receipt.cancel_queued();
+                return;
+            };
             let Some(client) = peers.get_mut(&peer).and_then(|state| state.client.as_mut()) else {
                 receipt.cancel_queued();
                 return;
@@ -421,7 +434,7 @@ impl NotifyTransService {
         if !self.is_relay_enabled() { return; }
         let peer = peer_key(peer_id);
         {
-            let mut peers = self.peers.lock().unwrap();
+            let Ok(mut peers) = self.peers.lock() else { return; };
             let Some(client) = peers.get_mut(&peer).and_then(|state| state.client.as_mut()) else { return; };
             if client.routes == 0 || client.status.phase == ClientPhase::Ready { return; }
             client.status.phase = ClientPhase::Subscribing;
@@ -435,7 +448,9 @@ impl NotifyTransService {
     pub fn poll_client(&self, peer_id: &str, now: Instant) -> Vec<Vec<u8>> {
         let peer_id = peer_key(peer_id);
         if !self.is_relay_enabled() {
-            let mut peers = self.peers.lock().unwrap();
+            let Ok(mut peers) = self.peers.lock() else {
+                return Vec::new();
+            };
             if let Some(client) = peers.get_mut(&peer_id).and_then(|s| s.client.as_mut()) {
                 if client.routes > 0 && client.pending_unsubscribe {
                     client.pending_unsubscribe = false;
@@ -445,7 +460,9 @@ impl NotifyTransService {
             return Vec::new();
         }
         let packets = {
-            let mut peers = self.peers.lock().unwrap();
+            let Ok(mut peers) = self.peers.lock() else {
+                return Vec::new();
+            };
             let Some(state) = peers.get_mut(&peer_id) else {
                 return Vec::new();
             };
@@ -506,9 +523,9 @@ impl NotifyTransService {
     }
 
     pub fn client_statuses(&self) -> Vec<ClientStatus> {
-        let mut statuses = crate::host::lock_policy::reset_cache(&self.reported_statuses, "通知流转诊断快照").clone();
+        let mut statuses = self.reported_statuses.lock().clone();
         // 对端表含认证协商状态；锁异常时不读内部值，也不展示可能已失效的诊断结果。
-        let Ok(peers) = crate::host::lock_policy::lock_required(&self.peers, "通知流转会话状态") else {
+        let Ok(peers) = self.peers.lock() else {
             return Vec::new();
         };
         for (id, state) in peers.iter() {
@@ -529,23 +546,27 @@ impl NotifyTransService {
         if status.phase == ClientPhase::Ready {
             super::mipush_cloud::ensure_mipush_cloud_subscriber(&self.cloud, &status.peer_id);
         }
-        crate::host::lock_policy::reset_cache(&self.reported_statuses, "通知流转诊断快照")
+        self.reported_statuses
+            .lock()
             .insert(status.peer_id.clone(), status);
     }
 
     pub fn clear_reported_statuses(&self) {
-        crate::host::lock_policy::reset_cache(&self.reported_statuses, "通知流转诊断快照").clear();
+        self.reported_statuses.lock().clear();
     }
 
     fn emit_client_status(&self, peer_id: &str) {
         let status = self
             .peers
             .lock()
-            .unwrap()
-            .get(peer_id)
-            .and_then(|state| state.client.as_ref().map(ClientHandshake::snapshot));
+            .ok()
+            .and_then(|peers| {
+                peers
+                    .get(peer_id)
+                    .and_then(|state| state.client.as_ref().map(ClientHandshake::snapshot))
+            });
         if let Some(status) = status {
-            let sink = self.sink.lock().unwrap().clone();
+            let sink = self.sink.with(|slot| slot.clone());
             if let Some(sink) = sink {
                 sink.on_status(&status);
             }
@@ -561,7 +582,9 @@ impl NotifyTransService {
         let now = Instant::now();
         let mut packets = Vec::new();
         {
-            let mut peers = self.peers.lock().unwrap();
+            let Ok(mut peers) = self.peers.lock() else {
+                return packets;
+            };
             let state = peers.entry(peer_id.clone()).or_default();
             let Some(client) = state.client.as_mut() else {
                 return packets;

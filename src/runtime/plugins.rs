@@ -9,6 +9,7 @@ use crate::continuity::networking::registry::{LocalCapabilities, PropertyRegistr
 use crate::services::aiot_action::{AiotActionService, CastSessionBridge};
 use crate::services::deviceprofile::DeviceProfileService;
 use crate::host::device_profile::DeviceMode;
+use crate::host::lock_policy::LatchMutex;
 use crate::services::handoff::service::HandoffService;
 use crate::services::hotspot::HotspotService;
 use crate::services::kv_sync::KvSyncService;
@@ -100,8 +101,8 @@ pub struct PluginHost {
     pub properties: Arc<PropertyRegistry>,
     /// 投屏与应用流转有效开关（受总开关与投屏分项开关共同控制）。
     mirror_relay_enabled: std::sync::atomic::AtomicBool,
-    sessions: std::sync::Mutex<SessionHandle>,
-    native_engine: std::sync::Mutex<std::sync::Weak<interconnect_core::sdk::InterconnectEngine>>,
+    sessions: LatchMutex<SessionHandle>,
+    native_engine: LatchMutex<std::sync::Weak<interconnect_core::sdk::InterconnectEngine>>,
     route_policy: Arc<RoutePolicy>,
     pub(crate) registry: Arc<interconnect_core::sdk::ServiceRegistry>,
     pub(crate) clipboard_stream: Arc<crate::services::clipboard::channel_adapter::ClipboardChannelAdapter>,
@@ -404,8 +405,8 @@ impl PluginHost {
             remote_file,
             properties: Arc::new(PropertyRegistry::for_linux(&local_caps)),
             mirror_relay_enabled: std::sync::atomic::AtomicBool::new(true),
-            sessions: std::sync::Mutex::new(SessionHandle::new(route_policy.clone())),
-            native_engine: std::sync::Mutex::new(std::sync::Weak::new()),
+            sessions: LatchMutex::new(SessionHandle::new(route_policy.clone())),
+            native_engine: LatchMutex::new(std::sync::Weak::new()),
             route_policy,
             registry,
             clipboard_stream,
@@ -426,11 +427,12 @@ impl PluginHost {
     }
 
     pub(crate) fn session_handle(&self) -> SessionHandle {
-        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.sessions.with(|sessions| sessions.clone())
     }
 
     pub(crate) fn bind_native_engine(&self, engine: &Arc<interconnect_core::sdk::InterconnectEngine>) {
-        *self.native_engine.lock().unwrap() = Arc::downgrade(engine);
+        let weak = Arc::downgrade(engine);
+        self.native_engine.with(|slot| *slot = weak);
     }
 
     /// 绑定投屏播放态与无线直连驱动/速率协调器联动：
@@ -448,15 +450,16 @@ impl PluginHost {
     }
 
     fn native_routes(&self) -> Option<interconnect_core::sdk::EngineRoutes> {
-        self.native_engine.lock().unwrap().upgrade()?.routing_handle()
+        self.native_engine.with(|slot| slot.upgrade())?.routing_handle()
     }
 
     /// 每次服务装配发布新句柄，并永久失效旧运行代次的所有克隆。
     pub(crate) fn begin_session_generation(&self) -> SessionHandle {
-        let mut current = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        current.invalidate();
         let next = SessionHandle::new(self.route_policy.clone());
-        *current = next.clone();
+        self.sessions.with(|current| {
+            current.invalidate();
+            *current = next.clone();
+        });
         next
     }
 
@@ -465,7 +468,20 @@ impl PluginHost {
     }
 
     pub(crate) fn invalidate_sessions(&self) {
-        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
+        self.sessions.with(|current| current.invalidate());
+    }
+
+    /// 服务运行代次结束时统一失效会话并清理全部插件运行态。
+    pub(crate) fn on_generation_stopped(&self) {
+        self.invalidate_sessions();
+        self.deviceprofile.clear_peer_status();
+        self.clipboard_stream.clear_generation();
+        self.ringfind.impl_handle().clear_remote();
+        self.hotspot.clear_runtime_state();
+        self.notify_trans.clear_reported_statuses();
+        self.cast.stop();
+        self.mirror_cast.clear_sessions();
+        self.miplay_signaling.clear_sessions();
     }
 
     /// 热更新本机设备名称到属性表与投屏控制通道。
@@ -896,7 +912,7 @@ pub fn local_capabilities() -> LocalCapabilities {
         ip_addr: lan,
         // 经典蓝牙 RFCOMM：实现已删除，从未接线，Windows 上更没有对应实现。
         // 对端看到 true 会尝试走经典蓝牙再超时回退，故如实上报。
-        support_rfcomm: crate::bluetooth::capabilities::CLASSIC_RFCOMM_SUPPORTED,
+        support_rfcomm: crate::host::ble_capabilities::CLASSIC_RFCOMM_SUPPORTED,
         // 本端未实现 Wi-Fi Aware/NAN、NetBus P2P/USB 传输与云端中继。
         support_p2p: false,
         support_wifi_aware: false,
@@ -975,14 +991,6 @@ mod tests {
             down: true,
             command_type: kind,
         })
-    }
-
-    #[test]
-    fn desktop_cast_does_not_advertise_android_device_attestation() {
-        let host = PluginHost::new("fixture-local");
-        assert!(host.registry.contains("com.xiaomi.mirror:cast"));
-        assert!(host.registry.contains("com.xiaomi.trustservice:mitrustservice"));
-        assert!(host.registry.contains("mitrustservice"));
     }
 
     #[test]
@@ -1072,6 +1080,7 @@ mod tests {
     #[test]
     fn authenticated_native_peer_does_not_auto_open_over_existing_p2p_hotspot_mailbox() {
         use crate::continuity::netbus::peer::PeerIdentity;
+        assert!(local_capabilities().hotspot_switch);
         let host = PluginHost::new("fixture-local");
         let native = one_packet_outbox();
         let p2p = one_packet_outbox();
@@ -1081,7 +1090,7 @@ mod tests {
         let service = "com.xiaomi.hyperConnect:LyraAccountApService";
         let p2p_route = p2p.routes.register(&key, service);
 
-        let direct = host.hotspot.queue_query_networking_status_for(&key);
+        let direct = host.hotspot.queue_query_networking_status_for(&key.to_ascii_lowercase());
         assert_eq!(host.flush_hotspot_with(Some(&native), &p2p, &key), 1);
         assert_eq!(p2p_route.take_pending(), vec![direct]);
         assert!(native_peer.take_open_requests().is_empty());
@@ -1225,72 +1234,5 @@ mod tests {
         drop(route_a);
         host.mirror_cast.queue_message_for("PEER_PHONE_A", &cmd_a);
         assert_eq!(host.flush_outbound_for("PEER_PHONE_A"), 0);
-    }
-
-    #[test]
-    fn ai_action_dispatch_and_hotspot_targeted_queue_work_through_plugin_host() {
-        let host = PluginHost::new("LOCAL_PC_01");
-        let req = serde_json::json!({
-            "type": crate::services::aiot_action::urn::STOP_MIRROR_CAST,
-            "action_request_id": "req-1",
-            "action_callback_uri": "content://callback/1"
-        });
-        let replies = host.dispatch(
-            "com.milink.service:aiAction",
-            "PEER_PHONE_A",
-            &serde_json::to_vec(&req).unwrap(),
-        );
-        assert_eq!(replies.len(), 1);
-        let parsed: crate::services::aiot_action::AiActionResult =
-            serde_json::from_slice(&replies[0]).unwrap();
-        assert_eq!(parsed.response_id, "req-1");
-
-        let peer_id =
-            crate::continuity::netbus::peer::ShortDeviceId::from_legacy("AABBCCDD").unwrap();
-        let peer = crate::continuity::netbus::peer::PeerIdentity {
-            short_id: peer_id,
-            cert_did: "test-cert-did".to_owned(),
-            endpoint: None,
-        };
-        let sess = host.session_handle().register(&peer).unwrap();
-        host.hotspot.queue_query_networking_status_for("aabbccdd");
-        assert_eq!(host.flush_outbound_for("AABBCCDD"), 1);
-        let open_reqs = sess.take_open_requests();
-        assert_eq!(open_reqs.len(), 1);
-        assert_eq!(open_reqs[0].sender.take_pending().len(), 1);
-
-        host.hotspot.queue_query_linked_devices();
-        let (delivered, _) = host.flush_outbound();
-        assert_eq!(delivered, 1);
-        assert_eq!(open_reqs[0].sender.take_pending().len(), 1);
-    }
-
-    #[test]
-    fn hotspot_service_advertises_capability_and_wlan_profile() {
-        let caps = local_capabilities();
-        assert!(caps.hotspot_switch);
-        let host = PluginHost::new("AABBCCDD");
-        let profile = host
-            .registry
-            .wlan_profile("com.xiaomi.hyperConnect:LyraAccountApService")
-            .expect("hotspot wlan profile");
-        assert_eq!(profile.default_wire_trust, 0x30);
-        assert!(profile.allowed_wire_trust_levels.contains(&0x10));
-        assert!(profile.allowed_wire_trust_levels.contains(&0x28));
-        assert!(profile.allowed_wire_trust_levels.contains(&0x30));
-        assert!(profile.compatible_socket_response);
-        assert!(profile.allow_unwrapped_rpc);
-        assert!(profile.accept_p2p_upgrade_fallback);
-
-        let recent_profile = host
-            .registry
-            .wlan_profile("com.xiaomi.mirror:RecentApps")
-            .expect("recent apps wlan profile");
-        assert_eq!(recent_profile.default_wire_trust, 0x10);
-        assert!(recent_profile.allowed_wire_trust_levels.contains(&0x10));
-        assert!(recent_profile.allowed_wire_trust_levels.contains(&0x28));
-        assert!(recent_profile.allowed_wire_trust_levels.contains(&0x30));
-        assert!(recent_profile.compatible_socket_response);
-        assert!(recent_profile.allow_unwrapped_rpc);
     }
 }

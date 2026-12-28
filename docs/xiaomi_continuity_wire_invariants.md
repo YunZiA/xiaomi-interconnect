@@ -10,6 +10,8 @@
 
 ### 1.1 小米电脑身份固定为 `4`（`PC`），不能改成 `21`（`OTHER_PC`）
 
+可选的[局域网接收端](modules/02_mishare_file_transfer.md#小米电脑双身份局域网接收)用独立设备 ID 和类型 21 的证书单独建链，只声明互传发现服务。禁止复用类型 4 的设备标识、认证库或已有会话。启用副身份不改变主身份的下列字段。
+
 下表限定电脑兼容路径。平板兼容将 BLE 编码和可信声明改为 2，mDNS 和物理帧沿用证书类型 4。独立 MacBook 的证书、物理帧、可信声明及通道设备类型均为 14，可信信息 `os_type=5`。只有互传使用对应平台 5。MacBook 的静态参考、离线回环和待验项目见[模块 13](modules/13_macbook_identity.md)，不沿用下表的电脑真机结论。
 
 | 字段 / 位置 | 必须取值 | 手机侧强制者 | 使用 `21`（`0x15`）的后果 |
@@ -316,10 +318,15 @@ HyperOS 4 互传组件的 `J1.q$a$a.onChannelCreateFailed` 支持在 P2P 失败�
 
 拒绝仅针对 P2P 子路由，保留父级 MessageCenter 会话和现有的文件接收界面及确认策略；
 接口未知、覆盖网络、通告端点不可用、跨子网或其他服务均不适用。
-其中 `pcmanager:miLyraShareTransfer` 默认继续使用电脑模式的 P2P 策略。
-仅在后台显式启用[电脑模式同网试探](modules/02_mishare_file_transfer.md#按服务区分的-p2p-升级与局域网策略)时，
-允许此完整服务名在自动模式下复用相同的同网判定。试探只拒绝该次升级，不能保证手机重试 WLAN。
-此行为不同于返回 `ServerQuery` 或 `ClientIntroductionAck`；后两者仍可能等待手机超时。
+其中 `pcmanager:miLyraShareTransfer` 在自动模式下默认使用电脑模式的 `26009` 同网试探。
+后台可通过 `MISHARE_PCMANAGER_LAN_PROBE=15035` 或 `26013` 切换实验码，显式设置 `26009` 保持默认行为；
+设置为 `0`、空值或未知值时关闭试探。试探仅拒绝该次升级，须发送带指定状态码的加密 `LogiConnResponse`，保留父会话。不能以断开父会话、清除 P2P 能力位或发送 `ServerQuery` 代替。
+
+小米互传 5.5.1 在电脑模式先请求 `P2P_ONLY`。2026-12-28 [同网收件实测](modules/02_mishare_file_transfer.md#小米电脑身份的同网接收实测)中，`26009`、`15035`、`26013` 分别原样到达手机失败回调，触发同一业务重新申请 WLAN 128 并成功接收。旧开关值 `1` 仍对应 `52020`，不属于该版本 `pcmanager` 的三个回退码。其他版本是否重试须独立验证。
+
+这里的常量含义必须保持分开：`connectMediumType=2` 是 BLE，`32` 是 Wi-Fi Direct，`128` 是现有 WLAN；`P2P_ONLY` 是只申请 P2P，`P2P_PREFER` 才是允许通用资源裁决回到 WLAN 的策略。类型 4（小米电脑）使用 `pcmanager` 和 `P2P_ONLY`，类型 21（其他电脑）静态路径首次选择 WLAN，类型 14（MacBook）使用独立的 `com.xiaomi.hyperConnect` 线路。类型 21 的完整互联兼容性仍待真机验证。
+
+2026-12-28 的成功应答对照实验在类型 4 上直接返回 `LogiConnResponse.status=0`，并省略全部 P2P 升级帧。手机仍进入 `kMediumUpgradeAsClient`，约 15 秒后报 `15006 timeout`，没有调用 `wlanConnect()`、没有出现 `mediumType=128`，文件没有落盘。两次有效分享结果一致，原 WLAN 连接在 782 次采样中没有变化。因此，类型 4 不能通过“接受 32 但继续复用 WLAN”实现收件。
 
 2026-11-09，REDMI K90 Pro Max / HyperOS 4 同网实测：原先约 15 秒后回落 WLAN；
 启用此策略后下一条 WLAN 请求间隔 23 ms，308 ms 后请求启动接收确认进程。

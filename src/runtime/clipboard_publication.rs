@@ -1,7 +1,7 @@
 //! 剪贴板出站历史、介质选择及发布回执由同一个业务代次持有。
 
 use super::configuration::Configuration;
-use crate::host::lock_policy::lock_required;
+use crate::host::lock_policy::{CriticalMutex, LatchMutex};
 use crate::services::clipboard::{
     history::{OUTBOUND_STAGING_DIR_NAME, OutboundClipboardHistory},
     publication::{self, ClipboardFilePublication},
@@ -23,7 +23,7 @@ use interconnect_core::{
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 const BLE_INLINE_LIMIT: usize = 40;
@@ -48,16 +48,14 @@ struct Generation {
     identity_revision: u64,
     stop: StopToken,
     history: Arc<OutboundClipboardHistory>,
-    publications: Mutex<VecDeque<Publication>>,
-    thumbnail_trim_timer: Mutex<Option<tokio::task::AbortHandle>>,
+    publications: CriticalMutex<VecDeque<Publication>>,
+    thumbnail_trim_timer: LatchMutex<Option<tokio::task::AbortHandle>>,
 }
 
 impl Drop for Generation {
     fn drop(&mut self) {
-        if let Ok(mut slot) = self.thumbnail_trim_timer.lock() {
-            if let Some(handle) = slot.take() {
-                handle.abort();
-            }
+        if let Some(handle) = self.thumbnail_trim_timer.with(Option::take) {
+            handle.abort();
         }
     }
 }
@@ -67,11 +65,7 @@ impl Generation {
     fn schedule_thumbnail_expiry_cleanup(self: &Arc<Self>) {
         let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
         let delay = self.history.next_thumbnail_expiry_delay(now_ms);
-        let mut slot = self
-            .thumbnail_trim_timer
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if let Some(old) = slot.take() {
+        if let Some(old) = self.thumbnail_trim_timer.with(Option::take) {
             old.abort();
         }
         let Some(delay) = delay else {
@@ -92,14 +86,19 @@ impl Generation {
             }
             crate::host::memory::request_background_idle_relief("thumbnail_window_expired");
         });
-        *slot = Some(handle.abort_handle());
+        let abort_handle = handle.abort_handle();
+        self.thumbnail_trim_timer.with(|slot| {
+            if let Some(old) = slot.replace(abort_handle) {
+                old.abort();
+            }
+        });
     }
 }
 
 pub(super) struct ClipboardPublisher {
     engine: Arc<InterconnectEngine>,
     settings: Arc<Configuration>,
-    generation: Mutex<Option<Arc<Generation>>>,
+    generation: CriticalMutex<Option<Arc<Generation>>>,
 }
 
 impl ClipboardPublisher {
@@ -107,7 +106,7 @@ impl ClipboardPublisher {
         Self {
             engine,
             settings,
-            generation: Mutex::new(None),
+            generation: CriticalMutex::new(None, "剪贴板出站代次"),
         }
     }
 
@@ -120,35 +119,29 @@ impl ClipboardPublisher {
         stop: StopToken,
     ) -> Arc<OutboundClipboardHistory> {
         let history = Arc::new(OutboundClipboardHistory::with_data_dir(data_dir));
-        *self
-            .generation
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(Generation {
-            data_dir: data_dir.to_path_buf(),
-            sdk_generation,
-            identity_revision,
-            stop,
-            history: history.clone(),
-            publications: Default::default(),
-            thumbnail_trim_timer: Mutex::new(None),
-        }));
+        if let Ok(mut slot) = self.generation.lock() {
+            *slot = Some(Arc::new(Generation {
+                data_dir: data_dir.to_path_buf(),
+                sdk_generation,
+                identity_revision,
+                stop,
+                history: history.clone(),
+                publications: CriticalMutex::new(VecDeque::new(), "剪贴板出站回执"),
+                thumbnail_trim_timer: LatchMutex::new(None),
+            }));
+        }
         history
     }
 
     pub(super) fn clear(&self) {
-        self.generation
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
+        self.generation.teardown(|slot| {
+            slot.take();
+        });
     }
 
     /// 收缩当前出站代次的过期/超预算缩略图与内部队列容量。
     pub(super) fn trim_idle_memory(&self) {
-        let generation = self
-            .generation
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
+        let generation = self.generation.lock().ok().and_then(|slot| slot.clone());
         if let Some(generation) = generation {
             generation.history.trim_idle_memory();
             if let Ok(mut publications) = generation.publications.lock() {
@@ -158,7 +151,9 @@ impl ClipboardPublisher {
     }
 
     fn generation(&self) -> Result<Arc<Generation>> {
-        let generation = lock_required(&self.generation, "剪贴板出站代次")?
+        let generation = self
+            .generation
+            .lock()?
             .clone()
             .ok_or_else(|| anyhow::anyhow!("剪贴板出站代次尚未启动"))?;
         generation.stop.check()?;
@@ -169,7 +164,7 @@ impl ClipboardPublisher {
         let Ok(generation) = self.generation() else {
             return Vec::new();
         };
-        let Ok(publications) = lock_required(&generation.publications, "剪贴板出站回执")
+        let Ok(publications) = generation.publications.lock()
         else {
             return Vec::new();
         };
@@ -380,7 +375,7 @@ impl ClipboardPublisher {
                 "剪贴板发布权限已变更"
             );
             generation.stop.check()?;
-            let mut ledger = lock_required(&generation.publications, "剪贴板出站回执")?;
+            let mut ledger = generation.publications.lock()?;
             let deliveries = self
                 .engine
                 .broadcast_topic_for_generation(generation.sdk_generation, topic, audience)

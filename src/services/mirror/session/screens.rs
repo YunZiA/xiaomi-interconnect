@@ -12,7 +12,12 @@ impl CastSession {
         port: u16,
     ) -> super::MediaTicket {
         let token = self.admit_screen(key, "fixture-host", port).unwrap();
-        let operation = self.operations.lock().unwrap().by_token(&token).unwrap();
+        let operation = self
+            .operations
+            .lock()
+            .expect("fixture operations lock")
+            .by_token(&token)
+            .expect("fixture operation");
         let ticket = operation.attach_media("fixture").unwrap();
         ticket.report_rtsp(super::RtspPhase::Playing);
         ticket
@@ -20,7 +25,9 @@ impl CastSession {
 
     /// 装配阶段注入。状态通知可能发生在操作簿锁内，回调只能发信号，不能同步查询会话。
     pub(crate) fn observe_state(&self, callback: impl Fn() + Send + Sync + 'static) {
-        self.operations.lock().unwrap().observer = Some(Arc::new(callback));
+        if let Ok(mut book) = self.operations.lock() {
+            book.observer = Some(Arc::new(callback));
+        }
     }
 
     pub(super) fn admit_screen(
@@ -29,7 +36,7 @@ impl CastSession {
         ip: &str,
         port: u16,
     ) -> Option<Arc<StopToken>> {
-        let mut book = self.operations.lock().unwrap();
+        let mut book = self.operations.lock().ok()?;
         if book.admission_closed {
             return None;
         }
@@ -77,12 +84,16 @@ impl CastSession {
     }
 
     pub(crate) fn stop_screen(&self, key: &MirrorScreenKey) {
-        self.stop_matching_screens(&mut self.operations.lock().unwrap(), |old, _| old == key);
+        if let Ok(mut book) = self.operations.lock() {
+            self.stop_matching_screens(&mut book, |old, _| old == key);
+        }
     }
 
     /// 仅暴露实际分配的屏幕操作，父级连接和地址别名不产生额外窗口。
     pub(crate) fn screen_sessions(&self) -> Vec<(uuid::Uuid, String, u32, super::CastSessionState, bool)> {
-        let book = self.operations.lock().unwrap();
+        let Ok(book) = self.operations.lock() else {
+            return Vec::new();
+        };
         book.screens.iter().filter_map(|(key, screen)| {
             let phase = screen.operation.phase();
             (phase != super::CastSessionState::Terminated).then(||
@@ -97,7 +108,7 @@ impl CastSession {
         service: &MirrorCastChannelService,
         control: ScreenControl,
     ) -> Option<String> {
-        let book = self.operations.lock().unwrap();
+        let book = self.operations.lock().ok()?;
         let (key, screen) = book.screens.iter().find(|(_, screen)| screen.id == id)?;
         screen.control(key, service, control)?;
         Some(key.peer_id.clone())
@@ -110,7 +121,7 @@ impl CastSession {
         service: &MirrorCastChannelService,
         control: ScreenControl,
     ) -> Option<()> {
-        let book = self.operations.lock().unwrap();
+        let book = self.operations.lock().ok()?;
         let key = ticket.screen()?;
         let screen = book.screens.get(key)?;
         if !ticket.belongs_to(&screen.operation) || !ticket.is_current() {
@@ -125,7 +136,7 @@ impl CastSession {
         id: uuid::Uuid,
         service: &crate::services::mirror::protocol::MirrorCastChannelService,
     ) -> Option<String> {
-        let mut book = self.operations.lock().unwrap();
+        let mut book = self.operations.lock().ok()?;
         let (key, port) = book.screens.iter().find(|(_, screen)| screen.id == id)
             .map(|(key, screen)| (key.clone(), screen.port))?;
         self.stop_matching_screens(&mut book, |_, screen| screen.id == id);
@@ -140,7 +151,9 @@ impl CastSession {
         token: &Arc<StopToken>,
         service: &crate::services::mirror::protocol::MirrorCastChannelService,
     ) {
-        let mut book = self.operations.lock().unwrap();
+        let Ok(mut book) = self.operations.lock() else {
+            return;
+        };
         if !book
             .screens
             .get(key)
@@ -154,20 +167,24 @@ impl CastSession {
     }
 
     pub(crate) fn stop_lease(&self, peer: &str, lease: ChannelLeaseKey) {
-        self.stop_matching_screens(&mut self.operations.lock().unwrap(), |key, _| {
-            key.peer_id == peer && key.signaling_lease == Some(lease)
-        });
+        if let Ok(mut book) = self.operations.lock() {
+            self.stop_matching_screens(&mut book, |key, _| {
+                key.peer_id == peer && key.signaling_lease == Some(lease)
+            });
+        }
     }
 
     pub(crate) fn lease_active(&self, peer: &str, lease: ChannelLeaseKey) -> bool {
         self.operations
             .lock()
-            .unwrap()
-            .screens
-            .iter()
-            .any(|(key, s)| {
-                key.peer_id == peer && key.signaling_lease == Some(lease) && s.operation.is_active()
+            .map(|book| {
+                book.screens.iter().any(|(key, s)| {
+                    key.peer_id == peer
+                        && key.signaling_lease == Some(lease)
+                        && s.operation.is_active()
+                })
             })
+            .unwrap_or(false)
     }
 
     pub(super) fn stop_matching_screens(

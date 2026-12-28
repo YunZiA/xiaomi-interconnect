@@ -1,14 +1,13 @@
 //! BLE 剪贴板主动连接的候选准入与对端拒连冷却。广播证据按端点不透明标识保存，不从名称或系统连接态继承。
 
-use crate::bluetooth::{
-    ble_scanner::XiaomiBleAdvertisement,
-    driver_api::{BleEndpoint, BlePeripheralId},
-};
 use crate::continuity::discovery::mdns::supports_ble_automatic_session_type;
+use crate::host::lock_policy::CacheMutex;
 use crate::runtime::sync::devices::peer_did_for_short_id_in_account;
 use crate::runtime::Runtime;
+use interconnect_core::driver_api::{BleEndpoint, BlePeripheralId};
+use interconnect_core::sdk::ble::XiaomiBleAdvertisement;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 // 与广播长文本状态的有效期一致；停播后只有同端点的认证设备信息交换才能续期。
@@ -217,33 +216,30 @@ impl AdmissionState {
 
 #[derive(Clone)]
 pub(in crate::runtime) struct BleAdmission {
-    state: Arc<Mutex<AdmissionState>>,
+    state: Arc<CacheMutex<AdmissionState>>,
     run_generation: u64,
     sdk_generation: u64,
 }
 
 impl BleAdmission {
-    pub(super) fn new(run_generation: u64, sdk_generation: u64) -> Self {
+    pub(in crate::runtime::sync) fn new(run_generation: u64, sdk_generation: u64) -> Self {
         Self {
-            state: Arc::new(Mutex::new(AdmissionState::default())),
+            state: Arc::new(CacheMutex::new_default("BLE 准入观测缓存")),
             run_generation,
             sdk_generation,
         }
     }
 
     pub(super) fn observe(&self, runtime: &Runtime, adv: &XiaomiBleAdvertisement, observed_at: Instant) {
-        if let Ok(mut state) = self.state.lock() {
-            state.observe(adv, runtime.account_session_generation(), observed_at);
-        }
+        self.state
+            .lock()
+            .observe(adv, runtime.account_session_generation(), observed_at);
     }
 
     /// 将观测到的 3 字节旧广播 ID 按当前账号已认证别名表归一为 8 位规范短 ID。
     pub(super) fn resolve_device_id(&self, runtime: &Runtime, raw_device_id: &str) -> String {
         let generation = runtime.account_session_generation();
-        self.state.lock().map_or_else(
-            |_| raw_device_id.trim().to_ascii_uppercase(),
-            |state| state.resolve_id(raw_device_id, generation),
-        )
+        self.state.lock().resolve_id(raw_device_id, generation)
     }
 
     /// 绑定经 X.509/D2D 认证确认的 6 位旧广播 ID 到 8 位规范短 ID，并原地提升端点观测身份。
@@ -256,17 +252,15 @@ impl BleAdmission {
         generation: u64,
         device_type: u8,
     ) {
-        if let Ok(mut state) = self.state.lock() {
-            state.bind_verified_alias(
-                legacy_id,
-                canonical_id,
-                target_endpoint,
-                actual_endpoint,
-                generation,
-                device_type,
-                Instant::now(),
-            );
-        }
+        self.state.lock().bind_verified_alias(
+            legacy_id,
+            canonical_id,
+            target_endpoint,
+            actual_endpoint,
+            generation,
+            device_type,
+            Instant::now(),
+        );
     }
 
     /// 在入队及实际建链前检查同一设备、同一端点的广播证据及当前账号。
@@ -279,7 +273,7 @@ impl BleAdmission {
     ) -> Option<u8> {
         let generation = runtime.account_session_generation();
         let (resolved_id, observation) = {
-            let state = self.state.lock().ok()?;
+            let state = self.state.lock();
             let resolved = state.resolve_id(device_id, generation);
             let obs = state.observation(&resolved, endpoint)?.clone();
             (resolved, obs)
@@ -310,10 +304,10 @@ impl BleAdmission {
             },
         )?;
         (runtime.account_session_generation() == generation
-            && runtime
-                .transport
-                .ble_run_state
-                .is_current(self.run_generation)
+            && runtime.transport.current_generation().is_some_and(|active| {
+                active.sdk_generation == self.sdk_generation
+                    && active.ble_run_state.is_current(self.run_generation)
+            })
             && runtime.transport.ble_roles.generation() == Some(self.sdk_generation)
             && !runtime.is_closed())
         .then_some(device_type)
@@ -326,9 +320,10 @@ impl BleAdmission {
         endpoint: &BleEndpoint,
     ) -> bool {
         let generation = runtime.account_session_generation();
-        let cooling_down = self.state.lock().map_or(true, |state| {
-            state.cooling_down(device_id, generation, Instant::now())
-        });
+        let cooling_down = self
+            .state
+            .lock()
+            .cooling_down(device_id, generation, Instant::now());
         !cooling_down && self.admitted_type(runtime, device_id, endpoint).is_some()
     }
 
@@ -340,22 +335,26 @@ impl BleAdmission {
         generation: u64,
         device_type: u8,
     ) {
-        if let Ok(mut state) = self.state.lock() {
-            state.confirm_activity(device_id, endpoint, generation, device_type, Instant::now());
-        }
+        self.state.lock().confirm_activity(
+            device_id,
+            endpoint,
+            generation,
+            device_type,
+            Instant::now(),
+        );
     }
 
     /// 对端主动结束会话时按设备冷却，新的广告或 RPA 轮换不应绕过冷却。
     pub(super) fn peer_disconnected(&self, account_generation: u64, device_id: &str) {
-        if let Ok(mut state) = self.state.lock() {
-            state.refuse(device_id, account_generation, Instant::now());
-        }
+        self.state
+            .lock()
+            .refuse(device_id, account_generation, Instant::now());
     }
 
     pub(super) fn expire(&self, runtime: &Runtime, now: Instant) {
-        if let Ok(mut state) = self.state.lock() {
-            state.expire(runtime.account_session_generation(), now);
-        }
+        self.state
+            .lock()
+            .expire(runtime.account_session_generation(), now);
     }
 }
 
@@ -450,7 +449,7 @@ mod tests {
 
     #[test]
     fn endpoint_replacement_and_expiration_do_not_inherit_old_identity() {
-        use crate::bluetooth::driver_api::{BleAddress, BleAddressKind, BleEndpointScope};
+        use interconnect_core::driver_api::{BleAddress, BleAddressKind, BleEndpointScope};
 
         let now = Instant::now();
         let mut state = AdmissionState::default();
@@ -485,7 +484,7 @@ mod tests {
 
     #[test]
     fn confirmed_device_info_renews_only_the_matching_current_endpoint() {
-        use crate::bluetooth::driver_api::{BleAddress, BleAddressKind, BleEndpointScope};
+        use interconnect_core::driver_api::{BleAddress, BleAddressKind, BleEndpointScope};
 
         let now = Instant::now();
         let scope = BleEndpointScope::default();
@@ -517,7 +516,7 @@ mod tests {
 
     #[test]
     fn opaque_macos_endpoint_without_address_is_admitted_and_isolated_by_scope() {
-        use crate::bluetooth::driver_api::{BleAddress, BleAddressKind, BleEndpointScope};
+        use interconnect_core::driver_api::{BleAddress, BleAddressKind, BleEndpointScope};
 
         let now = Instant::now();
         let scope_a = BleEndpointScope::default();
@@ -599,7 +598,7 @@ mod tests {
 
     #[test]
     fn verified_alias_promotes_legacy_endpoint_and_expires_on_account_change() {
-        use crate::bluetooth::driver_api::{BleAddress, BleAddressKind, BleEndpointScope};
+        use interconnect_core::driver_api::{BleAddress, BleAddressKind, BleEndpointScope};
 
         let now = Instant::now();
         let scope = BleEndpointScope::default();
@@ -646,7 +645,7 @@ mod tests {
 
     #[test]
     fn legacy_three_byte_packet_does_not_downgrade_fresh_four_byte_observation() {
-        use crate::bluetooth::driver_api::{BleAddress, BleAddressKind, BleEndpointScope};
+        use interconnect_core::driver_api::{BleAddress, BleAddressKind, BleEndpointScope};
 
         let now = Instant::now();
         let scope = BleEndpointScope::default();

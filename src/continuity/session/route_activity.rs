@@ -41,31 +41,28 @@ impl RouteActivityRegistry {
         self.factories.push(Arc::new(factory));
     }
 
-    #[cfg(test)]
-    pub(crate) fn create(&self, sessions: SessionHandle) -> RouteActivities {
+    pub(crate) fn create_with_admission(
+        &self,
+        admitted: impl Fn(&PeerIdentity) -> bool + Send + Sync + 'static,
+    ) -> RouteActivities {
         let activities: Vec<_> = self.factories.iter().map(|factory| factory()).collect();
         let count = activities.len();
         RouteActivities {
             activities,
             attached_activities: vec![false; count],
-            admitted: Arc::new(move |peer: &PeerIdentity| sessions.is_active()
-                && sessions.peer_identity(peer.short_id).is_some_and(|registered| registered.cert_did == peer.cert_did)),
+            admitted: Arc::new(admitted),
             attached: None,
             attachment_epoch: 0,
         }
     }
 
     pub(crate) fn create_native(&self, routes: interconnect_core::sdk::EngineRoutes) -> RouteActivities {
-        let activities: Vec<_> = self.factories.iter().map(|factory| factory()).collect();
-        let count = activities.len();
-        RouteActivities {
-            activities,
-            attached_activities: vec![false; count],
-            admitted: Arc::new(move |peer| routes.is_active() && routes.resolve_peer(&peer.short_id.to_string())
-                .is_some_and(|registered| registered.cert_did == peer.cert_did)),
-            attached: None,
-            attachment_epoch: 0,
-        }
+        self.create_with_admission(move |peer| {
+            routes.is_active()
+                && routes
+                    .resolve_peer(&peer.short_id.to_string())
+                    .is_some_and(|registered| registered.cert_did == peer.cert_did)
+        })
     }
 }
 
@@ -109,19 +106,6 @@ impl RouteActivities {
                 }
             }
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn attach(&mut self, peer: &PeerIdentity) {
-        self.detach();
-        if peer.cert_did.is_empty() || !(self.admitted)(peer) {
-            return;
-        }
-        for (activity, is_attached) in self.activities.iter_mut().zip(&mut self.attached_activities) {
-            *is_attached = true;
-            activity.attach(peer);
-        }
-        self.attached = Some(peer.clone());
     }
 
     /// 仅挂载支持目标对端能力集的周期活动，避免对电脑等对端发起手机专属订阅。
@@ -272,22 +256,33 @@ mod tests {
         }
     }
 
+    fn test_route_for_sessions(registry: &RouteActivityRegistry, sessions: SessionHandle) -> RouteActivities {
+        registry.create_with_admission(move |peer| {
+            sessions.is_active()
+                && sessions
+                    .peer_identity(peer.short_id)
+                    .is_some_and(|registered| registered.cert_did == peer.cert_did)
+        })
+    }
+
     #[test]
     fn receipts_do_not_cross_attachments_or_stopped_generation() {
+        use crate::continuity::device_type::DeviceKind;
+
         let reports = Arc::new(Mutex::new(Vec::new()));
         let mut registry = RouteActivityRegistry::default();
         let probe_reports = reports.clone();
         registry.register(move || Box::new(Probe { peer: None, reports: probe_reports.clone() }));
         let sessions = SessionHandle::default();
-        let mut route = registry.create(sessions.clone());
+        let mut route = test_route_for_sessions(&registry, sessions.clone());
         let peer = PeerIdentity::from_authenticated(Some("ABCDEF01"), "fixture-cert-did", None).unwrap();
         let _registration = sessions.register(&peer).unwrap();
         let now = Instant::now();
         assert!(route.due_channel_opens("fixture-local", now).is_empty());
-        route.attach(&peer);
+        route.attach_for_capabilities(&peer, DeviceKind::XiaomiPhone.capabilities());
         let first = route.due_channel_opens("fixture-local", now).pop().unwrap();
         route.detach();
-        route.attach(&peer);
+        route.attach_for_capabilities(&peer, DeviceKind::XiaomiPhone.capabilities());
         route.complete_open(first.receipt, true);
         assert!(reports.lock().unwrap().is_empty());
         let next = route.due_channel_opens("fixture-local", now).pop().unwrap();
@@ -338,7 +333,7 @@ mod tests {
         let mut registry = RouteActivityRegistry::default();
         registry.register(|| Box::new(NotificationOnlyProbe { peer: None }));
         let sessions = SessionHandle::default();
-        let mut route = registry.create(sessions.clone());
+        let mut route = test_route_for_sessions(&registry, sessions.clone());
         let peer =
             PeerIdentity::from_authenticated(Some("ABCDEF01"), "fixture-cert-did", None).unwrap();
         let _registration = sessions.register(&peer).unwrap();

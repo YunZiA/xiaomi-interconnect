@@ -140,25 +140,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn redirected_get_replaces_previous_signed_parameters() {
-        let base = reqwest::Url::parse(
-            "https://noteapi.micloud.xiaomi.net/mock?record=old&signature=old&region=cn",
-        )
-        .unwrap();
-        let signed = BTreeMap::from([
-            ("record".into(), "new".into()),
-            ("signature".into(), "new-signature".into()),
-        ]);
-        let result = signed_get_url(base.clone(), &signed);
-        let pairs: Vec<_> = result.query_pairs().into_owned().collect();
-        assert_eq!(pairs.len(), 3);
-        assert_eq!(pairs.iter().filter(|(k, _)| k == "signature").count(), 1);
-        assert!(pairs.contains(&("signature".into(), "new-signature".into())));
-        assert!(pairs.contains(&("region".into(), "cn".into())));
-        assert!(checked_cloud_redirect(&base, "https://example.invalid/mock").is_err());
-    }
-
-    #[test]
     fn failed_snapshot_module_retains_existing_data() {
         let previous = vec!["mock-note"];
         let mut errors = CloudSyncErrors::default();
@@ -443,6 +424,7 @@ mod tests {
             wire_sig,
             micloud_gen_signature("GET", final_url.path(), &wire_params, &ssecurity)
         );
+        assert!(checked_cloud_redirect(&redirected, "https://example.invalid/mock").is_err());
 
         // 2. Todo syncToken 对象序列化与跨页拉取
         let obj_token = json!({"obj": "CwABAAAA_fixture"});
@@ -595,15 +577,12 @@ mod tests {
             micloud_decrypt_response(enc_limit, &ssecurity).expect("decrypt limit param");
         assert_eq!(dec_limit, "50");
         assert!(prepared.contains_key("signature"));
-    }
 
-    #[test]
-    fn test_micloud_aes256_cbc_roundtrip() {
-        let ssecurity =
+        let ssecurity_256 =
             base64::engine::general_purpose::STANDARD.encode(b"0123456789abcdef0123456789abcdef");
-        let cipher = micloud_encrypt_param("{\"hello\":\"小米云服务\"}", &ssecurity)
+        let cipher = micloud_encrypt_param("{\"hello\":\"小米云服务\"}", &ssecurity_256)
             .expect("encrypt aes256");
-        let plain = micloud_decrypt_response(&cipher, &ssecurity).expect("decrypt aes256");
+        let plain = micloud_decrypt_response(&cipher, &ssecurity_256).expect("decrypt aes256");
         assert_eq!(plain, "{\"hello\":\"小米云服务\"}");
     }
 

@@ -10,14 +10,20 @@ pub(crate) use self::{
     find::CloudFindView, gallery::CloudGalleryView, notes::CloudNotesView, todos::CloudTodosView,
 };
 
-use crate::gpui_app::components::tokens::{FONT_CAPTION, RADIUS_CARD_SM};
+use crate::gpui_app::components::tokens::{
+    FONT_BODY_SM, FONT_CAPTION, RADIUS_CARD_SM, RADIUS_DIALOG,
+};
 use chrono::{Datelike, Local, TimeZone, Timelike};
 use gpui::{
-    div, px, svg, AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    div, prelude::*, px, svg, AnyElement, Context, FocusHandle, FontWeight, Global,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Stateful,
     StatefulInteractiveElement, Styled, Svg,
 };
 
-use crate::gpui_app::components::{ui_button, ButtonSize, ButtonVariant};
+use crate::gpui_app::components::{
+    ui_button, ui_icon_button, ui_input_frame, ui_modal_dialog, ui_popover_backdrop,
+    ui_popover_surface, ButtonSize, ButtonVariant, FocusScopeExt, IconButtonExt, InputFrameStyle,
+};
 use crate::gpui_app::store::ViewServices;
 use crate::gpui_app::theme::ThemePalette;
 use crate::i18n::{current_locale, tr, Locale};
@@ -141,7 +147,7 @@ pub(super) fn remain_days_from_delete_time(delete_time_ms: i64) -> i64 {
     (30 - elapsed_days).clamp(1, 30)
 }
 
-/// 验证入口共用账号会话，不改变当前笔记、待办或相册的导航栈。
+/// 云服务四页顶部的精简异常提示条；需可信设备授权时提供「立即验证」入口呼出独立居中弹窗。
 pub(super) fn render_cloud_error_banner<T: 'static>(
     services: &ViewServices,
     id_prefix: &'static str,
@@ -149,87 +155,58 @@ pub(super) fn render_cloud_error_banner<T: 'static>(
     cx: &mut Context<T>,
 ) -> Option<AnyElement> {
     let notice = services.cloud_error(cx)?;
-    let authorization = notice.needs_authorization.then(|| {
-        use crate::gpui_app::components::{ui_input_frame, FocusScopeExt, InputFrameStyle};
-        let send = services.cloud.clone();
-        let verify = send.clone();
-        let busy = send.read(cx).verifying();
-        let input = send.read(cx).verification_input();
-        let sent = input.is_some();
-        div()
-            .id((id_prefix, 3usize))
-            .focus_scope(30, cx)
-            .flex()
-            .flex_col()
-            .gap_1()
-            .w_full()
-            .children(
-                input.map(|input| ui_input_frame(InputFrameStyle::Editor, palette).child(input)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1p5()
-                    .child(
-                        ui_button(
-                            (id_prefix, 4usize),
-                            if busy {
-                                tr("处理中…", "Working…")
-                            } else if sent {
-                                tr("重新发送", "Resend")
-                            } else {
-                                tr("发送验证码", "Send code")
-                            },
-                            ButtonVariant::Subtle,
-                            ButtonSize::Sm,
-                            palette,
-                        )
-                        .debug_selector(|| "cloud-auth-send".into())
-                        .on_click(move |_, _, cx| send.update(cx, |s, cx| s.authorize(false, cx))),
-                    )
-                    .children(sent.then(|| {
-                        ui_button(
-                            (id_prefix, 5usize),
-                            tr("验证并同步", "Verify"),
-                            ButtonVariant::Primary,
-                            ButtonSize::Sm,
-                            palette,
-                        )
-                        .debug_selector(|| "cloud-auth-verify".into())
-                        .on_click(move |_, _, cx| verify.update(cx, |s, cx| s.authorize(true, cx)))
-                    })),
-            )
-    });
+    let auth_store = services.cloud.clone();
     let retry_store = services.cloud.clone();
     let dismiss_store = services.cloud.clone();
+    let is_auth_only = notice.needs_authorization && !notice.can_retry;
     Some(
         div()
             .w_full()
             .px_3()
             .py_2()
             .rounded(px(RADIUS_CARD_SM))
-            .bg(palette.danger_bg)
+            .bg(if is_auth_only {
+                palette.warning_bg
+            } else {
+                palette.danger_bg
+            })
             .flex()
             .flex_col()
-            .gap_1()
+            .gap_1p5()
             .child(
                 div()
                     .debug_selector(|| "cloud-sync-message".into())
                     .w_full()
                     .text_size(px(FONT_CAPTION))
-                    .text_color(palette.danger)
+                    .text_color(if is_auth_only {
+                        palette.warning
+                    } else {
+                        palette.danger
+                    })
                     .child(notice.message),
             )
-            .children(authorization)
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
+                    .flex_wrap()
                     .justify_end()
                     .items_center()
                     .gap_1p5()
+                    .children(notice.needs_authorization.then(|| {
+                        ui_button(
+                            (id_prefix, 3usize),
+                            tr("立即验证", "Verify"),
+                            ButtonVariant::Primary,
+                            ButtonSize::Sm,
+                            palette,
+                        )
+                        .debug_selector(|| "cloud-auth-open".into())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            auth_store.update(cx, |store, cx| store.open_auth_modal(cx))
+                        })
+                    }))
                     .children(notice.can_retry.then(|| {
                         ui_button(
                             (id_prefix, 1usize),
@@ -264,5 +241,241 @@ pub(super) fn render_cloud_error_banner<T: 'static>(
                     ),
             )
             .into_any_element(),
+    )
+}
+
+/// 跨帧复用云安全验证弹窗的模态焦点陷阱句柄，避免与窗口根节点共享同一 `FocusHandle`。
+struct CloudAuthTrapFocus(FocusHandle);
+impl Global for CloudAuthTrapFocus {}
+
+/// 工作台层级的云服务可信设备安全验证独立居中弹窗（覆盖侧栏，统一承接 6 位验证码发送与校验）。
+pub(crate) fn render_cloud_auth_modal(
+    services: &ViewServices,
+    palette: ThemePalette,
+    cx: &mut Context<crate::gpui_app::workspace::InterconnectWorkspace>,
+) -> Option<Stateful<gpui::Div>> {
+    let store = services.cloud.read(cx);
+    if !store.is_auth_modal_open() {
+        return None;
+    }
+    let notice = services.cloud_error(cx)?;
+    let busy = store.verifying();
+    let input = store.verification_input();
+    let hint = store
+        .auth_hint()
+        .map(|(text, is_error)| (text.to_owned(), is_error));
+    let sent = input.is_some();
+
+    let trap_focus = if let Some(existing) = cx.try_global::<CloudAuthTrapFocus>() {
+        existing.0.clone()
+    } else {
+        let handle = cx.focus_handle();
+        cx.set_global(CloudAuthTrapFocus(handle.clone()));
+        handle
+    };
+
+    let close_store = services.cloud.clone();
+    let backdrop_store = services.cloud.clone();
+    let later_store = services.cloud.clone();
+    let send_store = services.cloud.clone();
+    let verify_store = services.cloud.clone();
+
+    let header = div()
+        .w_full()
+        .flex_shrink_0()
+        .pl_5()
+        .pr_4()
+        .pt_4()
+        .pb_2()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .debug_selector(|| "cloud-auth-title".into())
+                .text_size(px(17.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.text_primary)
+                .child(tr("可信设备安全验证", "Trusted Device Verification")),
+        )
+        .child(
+            ui_icon_button(
+                "cloud-auth-close",
+                "icons/close.svg",
+                palette.text_secondary,
+                palette,
+            )
+            .debug_selector(|| "cloud-auth-close".into())
+            .with_hint(tr("关闭安全验证弹窗", "Close verification dialog"), palette)
+            .rounded_full()
+            .on_click(move |_, _, cx| {
+                close_store.update(cx, |s, cx| s.close_auth_modal(cx));
+            }),
+        );
+
+    let body = div()
+        .w_full()
+        .px_5()
+        .py_2()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .w_full()
+                .text_size(px(FONT_BODY_SM))
+                .line_height(px(19.0))
+                .text_color(palette.text_secondary)
+                .child(notice.message),
+        )
+        .when_some(hint, |col, (text, is_error)| {
+            col.child(
+                div()
+                    .debug_selector(|| "cloud-auth-hint".into())
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(RADIUS_CARD_SM))
+                    .bg(if is_error {
+                        palette.danger_bg
+                    } else {
+                        palette.accent_bg
+                    })
+                    .text_size(px(FONT_CAPTION))
+                    .line_height(px(18.0))
+                    .text_color(if is_error {
+                        palette.danger
+                    } else {
+                        palette.accent
+                    })
+                    .child(text),
+            )
+        })
+        .when_some(input, |col, code_input| {
+            col.child(
+                div()
+                    .debug_selector(|| "cloud-auth-input".into())
+                    .w_full()
+                    .child(ui_input_frame(InputFrameStyle::Editor, palette).child(code_input)),
+            )
+        });
+
+    let footer = div()
+        .w_full()
+        .flex_shrink_0()
+        .px_5()
+        .pt_3()
+        .pb_4()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap_2()
+        .when(!sent, |row| {
+            row.child(
+                ui_button(
+                    "cloud-auth-later",
+                    tr("稍后", "Later"),
+                    ButtonVariant::Subtle,
+                    ButtonSize::Lg,
+                    palette,
+                )
+                .on_click(move |_, _, cx| {
+                    later_store.update(cx, |s, cx| s.close_auth_modal(cx));
+                }),
+            )
+            .child(
+                ui_button(
+                    "cloud-auth-send",
+                    if busy {
+                        tr("正在发送…", "Sending…")
+                    } else {
+                        tr("发送验证码", "Send Code")
+                    },
+                    ButtonVariant::Primary,
+                    ButtonSize::Lg,
+                    palette,
+                )
+                .debug_selector(|| "cloud-auth-send".into())
+                .when(busy, |btn| btn.opacity(0.55))
+                .when(!busy, |btn| {
+                    let send_store = send_store.clone();
+                    btn.on_click(move |_, _, cx| {
+                        send_store.update(cx, |s, cx| s.authorize(false, cx));
+                    })
+                }),
+            )
+        })
+        .when(sent, |row| {
+            row.child(
+                ui_button(
+                    "cloud-auth-send",
+                    if busy {
+                        tr("处理中…", "Working…")
+                    } else {
+                        tr("重新发送", "Resend Code")
+                    },
+                    ButtonVariant::Subtle,
+                    ButtonSize::Lg,
+                    palette,
+                )
+                .debug_selector(|| "cloud-auth-send".into())
+                .when(busy, |btn| btn.opacity(0.55))
+                .when(!busy, |btn| {
+                    btn.on_click(move |_, _, cx| {
+                        send_store.update(cx, |s, cx| s.authorize(false, cx));
+                    })
+                }),
+            )
+            .child(
+                ui_button(
+                    "cloud-auth-verify",
+                    if busy {
+                        tr("正在验证…", "Verifying…")
+                    } else {
+                        tr("验证并同步", "Verify & Sync")
+                    },
+                    ButtonVariant::Primary,
+                    ButtonSize::Lg,
+                    palette,
+                )
+                .debug_selector(|| "cloud-auth-verify".into())
+                .when(busy, |btn| btn.opacity(0.55))
+                .when(!busy, |btn| {
+                    btn.on_click(move |_, _, cx| {
+                        verify_store.update(cx, |s, cx| s.authorize(true, cx));
+                    })
+                }),
+            )
+        });
+
+    let dialog = ui_popover_surface("cloud-auth-dialog-surface", palette)
+        .debug_selector(|| "cloud-auth-dialog".into())
+        .w(px(420.0))
+        .max_w_full()
+        .rounded(px(RADIUS_DIALOG))
+        .border_1()
+        .border_color(palette.border)
+        .child(header)
+        .child(body)
+        .child(footer);
+
+    Some(
+        ui_popover_backdrop("cloud-auth-backdrop", move |_, cx| {
+            backdrop_store.update(cx, |s, cx| s.close_auth_modal(cx));
+        })
+        .debug_selector(|| "cloud-auth-backdrop".into())
+        .bg(palette.scrim_light)
+        .px_4()
+        .py_6()
+        .flex()
+        .items_center()
+        .justify_center()
+        .focus_trap_scope(40, &trap_focus, cx)
+        .child(ui_modal_dialog(
+            "cloud-auth-dialog",
+            tr("可信设备安全验证", "Trusted Device Verification"),
+            dialog,
+        )),
     )
 }

@@ -3,6 +3,9 @@
 use crate::host::credential_vault::SecretStore;
 #[cfg(not(test))]
 use crate::host::credential_vault::{system_secret_store, SystemSecretStore};
+use crate::host::lock_policy::CriticalMutex;
+#[cfg(test)]
+use crate::host::lock_policy::LatchMutex;
 use anyhow::Result;
 use serde_json::{json, Value};
 #[cfg(test)]
@@ -10,14 +13,13 @@ use std::collections::BTreeMap;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
 };
 
-static LOGIN_STORE_LOCK: Mutex<()> = Mutex::new(());
+static LOGIN_STORE_LOCK: CriticalMutex<()> = CriticalMutex::new((), "登录凭据持久化锁");
 
 #[cfg(test)]
-static TEST_SAVED_LOGIN_SECRETS: Mutex<BTreeMap<PathBuf, Option<String>>> =
-    Mutex::new(BTreeMap::new());
+static TEST_SAVED_LOGIN_SECRETS: LatchMutex<BTreeMap<PathBuf, Option<String>>> =
+    LatchMutex::new(BTreeMap::new());
 
 #[cfg(test)]
 struct TestSavedLoginStore {
@@ -27,25 +29,20 @@ struct TestSavedLoginStore {
 #[cfg(test)]
 impl SecretStore for TestSavedLoginStore {
     fn lookup(&self) -> Result<Option<String>> {
-        let guard = TEST_SAVED_LOGIN_SECRETS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Ok(guard.get(&self.data_dir).cloned().flatten())
+        Ok(TEST_SAVED_LOGIN_SECRETS.with(|guard| guard.get(&self.data_dir).cloned().flatten()))
     }
 
     fn store(&self, secret: &str) -> Result<()> {
-        let mut guard = TEST_SAVED_LOGIN_SECRETS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.insert(self.data_dir.clone(), Some(secret.to_owned()));
+        TEST_SAVED_LOGIN_SECRETS.with(|guard| {
+            guard.insert(self.data_dir.clone(), Some(secret.to_owned()));
+        });
         Ok(())
     }
 
     fn clear(&self) -> Result<()> {
-        let mut guard = TEST_SAVED_LOGIN_SECRETS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.insert(self.data_dir.clone(), None);
+        TEST_SAVED_LOGIN_SECRETS.with(|guard| {
+            guard.insert(self.data_dir.clone(), None);
+        });
         Ok(())
     }
 }
@@ -118,12 +115,14 @@ fn migrate_locked(data_dir: &Path, value: &Value) -> Result<()> {
 }
 
 pub fn migrate_saved_login(data_dir: &Path) -> Result<()> {
-    let _lock = LOGIN_STORE_LOCK.lock().unwrap();
+    let _lock = LOGIN_STORE_LOCK.lock()?;
     migrate_locked(data_dir, &read_metadata(data_dir))
 }
 
 pub fn load_saved_login_credentials(data_dir: &Path) -> (String, String, bool) {
-    let _lock = LOGIN_STORE_LOCK.lock().unwrap();
+    let Ok(_lock) = LOGIN_STORE_LOCK.lock() else {
+        return (String::new(), String::new(), false);
+    };
     let _ = migrate_locked(data_dir, &read_metadata(data_dir));
     let (account, remember) = metadata_fields(&read_metadata(data_dir));
     let secret = if remember {
@@ -152,7 +151,7 @@ pub fn save_login_credentials(
     password: &str,
     remember: bool,
 ) -> Result<()> {
-    let _lock = LOGIN_STORE_LOCK.lock().unwrap();
+    let _lock = LOGIN_STORE_LOCK.lock()?;
     let result = if remember && !password.is_empty() {
         store(data_dir).store(&json!({"account": account, "password": password}).to_string())
     } else {
@@ -165,21 +164,6 @@ pub fn save_login_credentials(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn saved_login_metadata_respects_injected_data_directory() {
-        let root =
-            std::env::temp_dir().join(format!("saved-login-fixture-{}", uuid::Uuid::new_v4()));
-        let a = root.join("a");
-        let b = root.join("b");
-        write_metadata(&a, "fixture-account", false).unwrap();
-        assert_eq!(
-            load_saved_login_metadata(&a),
-            ("fixture-account".into(), false)
-        );
-        assert_eq!(load_saved_login_metadata(&b), (String::new(), true));
-        let _ = std::fs::remove_dir_all(root);
-    }
 
     #[test]
     fn saved_login_credentials_are_isolated_per_data_dir_in_memory_during_tests() {

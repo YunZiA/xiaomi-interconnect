@@ -146,11 +146,13 @@ fn field_padding_focuses_inputs_and_tab_follows_the_visible_form(cx: &mut TestAp
     let switch = cx.debug_bounds("login-mode-password").unwrap();
     cx.simulate_click(switch.center(), Default::default());
     cx.run_until_parked();
-    let (account, password, code) = view.read_with(cx, |view, cx| {
+    let (account, password, code, submit, mode_switch) = view.read_with(cx, |view, cx| {
         (
             view.account_input.read(cx).focus_handle(cx),
             view.password_input.read(cx).focus_handle(cx),
             view.code_input.read(cx).focus_handle(cx),
+            view.submit_focus.clone(),
+            view.mode_switch_focus.clone(),
         )
     });
     let field = cx.debug_bounds("login-account").unwrap();
@@ -171,6 +173,10 @@ fn field_padding_focuses_inputs_and_tab_follows_the_visible_form(cx: &mut TestAp
     cx.run_until_parked();
     let field = cx.debug_bounds("login-code").unwrap();
     cx.simulate_click(field.center(), Default::default());
+    cx.simulate_keystrokes("tab");
+    cx.update(|window, _| assert!(submit.is_focused(window)));
+    cx.simulate_keystrokes("tab");
+    cx.update(|window, _| assert!(mode_switch.is_focused(window)));
     cx.simulate_keystrokes("tab");
     cx.update(|window, _| assert!(code.is_focused(window)));
 }
@@ -245,10 +251,63 @@ fn qr_image_bleeds_past_clip_to_avoid_atlas_edge_artifacts(cx: &mut TestAppConte
     let card = cx.debug_bounds("login-qr-card").expect("二维码卡片");
     let clip = cx.debug_bounds("login-qr-clip").expect("二维码裁剪容器");
     let image = cx.debug_bounds("login-qr-image").expect("二维码图片容器");
+    let refresh = cx.debug_bounds("qr-refresh-btn").expect("可刷新二维码");
+    assert!(card.bottom() < refresh.top());
     assert!(clip.left() >= card.left() && clip.right() <= card.right());
     assert!(clip.top() >= card.top() && clip.bottom() <= card.bottom());
     assert_eq!(image.left(), clip.left() - px(1.0));
     assert_eq!(image.right(), clip.right() + px(1.0));
     assert_eq!(image.top(), clip.top() - px(1.0));
     assert_eq!(image.bottom(), clip.bottom() + px(1.0));
+}
+
+#[gpui::test]
+fn keyboard_tab_and_enter_switch_qr_to_password_and_toggle_remember(cx: &mut TestAppContext) {
+    cx.update(crate::gpui_app::components::focus::bind_keys);
+    let backend = TestBackend::new();
+    let (view, cx) = login_window(cx, &backend);
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(false).1);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+
+    let (root_focus, account, password, remember, mode_switch) = view.read_with(cx, |view, cx| {
+        assert_eq!(view.login_mode, LoginMode::Qr);
+        assert!(view.remember_password);
+        (
+            view.root_focus.clone(),
+            view.account_input.read(cx).focus_handle(cx),
+            view.password_input.read(cx).focus_handle(cx),
+            view.remember_focus.clone(),
+            view.mode_switch_focus.clone(),
+        )
+    });
+    cx.update(|window, app| {
+        window.focus(&root_focus, app);
+    });
+
+    // 默认扫码页：Tab 聚焦底部「密码登录」，按 Enter 切至密码登录并自动聚焦账号框。
+    cx.simulate_keystrokes("tab");
+    cx.update(|window, _| assert!(mode_switch.is_focused(window)));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.login_mode, LoginMode::Password);
+    });
+    cx.update(|window, _| assert!(account.is_focused(window)));
+
+    // 密码页：Tab 依次经过密码框与「记住密码」，按 Space 切换勾选状态。
+    // 关闭后台执行器，避免取消勾选触发 forget_saved_password 在测试调度器外唤醒 Tokio 线程。
+    backend.client.system().shutdown();
+    cx.simulate_keystrokes("tab");
+    cx.update(|window, _| assert!(password.is_focused(window)));
+    cx.simulate_keystrokes("tab");
+    cx.update(|window, _| assert!(remember.is_focused(window)));
+
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| assert!(!view.remember_password));
+
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| assert!(view.remember_password));
 }

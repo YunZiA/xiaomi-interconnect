@@ -112,6 +112,7 @@ async fn serve_connection(
     let Ok(peer) = stream.peer_cred() else {
         return;
     };
+    // SAFETY: `libc::geteuid()` 为 POSIX 无参只读系统调用，无指针解引用、无数据竞争且永不失败。
     if peer.uid() != unsafe { libc::geteuid() } {
         return;
     }
@@ -213,71 +214,77 @@ async fn read_command(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Optio
 mod tests {
     use super::*;
 
-    /// 仅在主动执行时查询已启动的桌面实例，输出统计值，不读取剪贴板、通知和账号凭据。
-    #[test]
-    #[ignore = "需要本机已启动的桌面实例"]
-    fn live_desktop_device_snapshot() {
-        use std::io::{BufRead, BufReader, Write};
-        let path =
-            std::env::var_os("INTERCONNECT_TEST_UI_SOCKET").expect("请指定待测实例的 ui.sock 路径");
-        let mut socket = std::os::unix::net::UnixStream::connect(path).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        writeln!(
-            socket,
-            "{}",
-            serde_json::json!({"version":1,"method":"service.snapshot","params":{}})
-        )
-        .unwrap();
-        let mut line = String::new();
-        BufReader::new(socket).read_line(&mut line).unwrap();
-        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(response["version"], 1);
-        assert_eq!(response["ok"], true);
-        let result = &response["result"];
-        let devices = result["devices"].as_array().unwrap();
-        let projected: Vec<_> = devices
-            .iter()
-            .map(crate::application_api::DeviceInfo::from_json)
-            .collect();
-        assert!(projected.iter().all(|device| !device.id.is_empty()));
-        println!(
-            "服务运行中 {}，可见设备数 {}，已连接数 {}",
-            result["service_running"].as_bool().unwrap(),
-            projected.len(),
-            projected.iter().filter(|device| device.connected()).count()
-        );
-    }
-
     #[tokio::test]
-    async fn same_user_socket_command_updates_only_settings() {
+    async fn same_user_socket_rejects_write_commands_and_allows_readonly_diagnostics_and_activate()
+    {
         use super::super::{events::Domain, test_support::TestBackend};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let backend = TestBackend::new();
         let settings = backend.client.subscribe(Domain::Settings);
         let history = backend.client.subscribe(Domain::Clipboard);
+        let runtime = backend.client.test_runtime();
+        let initial_notifications = backend.client.settings().snapshot().notification_preferences;
+
+        let send_json = |payload: &'static [u8]| {
+            let owner = Arc::downgrade(runtime);
+            async move {
+                let (server, mut peer) = tokio::net::UnixStream::pair().unwrap();
+                let task = tokio::spawn(serve_connection(server, owner, Arc::new(|| {})));
+                peer.write_all(payload).await.unwrap();
+                let mut reply = Vec::new();
+                peer.read_to_end(&mut reply).await.unwrap();
+                task.await.unwrap();
+                serde_json::from_slice::<serde_json::Value>(&reply).unwrap()
+            }
+        };
+
+        // 写命令必须统一返回 unsupported_method 且不改变运行态。
+        for payload in [
+            br#"{"version":1,"method":"config.notifications.set","params":{"enabled":false}}"#
+                .as_slice(),
+            br#"{"version":1,"method":"service.start","params":{}}"#.as_slice(),
+            br#"{"version":1,"method":"mishare.send","params":{"path":"/tmp/fixture.txt"}}"#
+                .as_slice(),
+        ] {
+            let response = send_json(payload).await;
+            assert_eq!(response["ok"], false, "{response}");
+            assert_eq!(
+                response["error"]["code"], "unsupported_method",
+                "{response}"
+            );
+        }
+        assert_eq!(
+            backend.client.settings().snapshot().notification_preferences,
+            initial_notifications
+        );
+        assert!(!settings.pending());
+        assert!(!history.pending());
+
+        // 四个只读诊断方法保持放行。
+        for payload in [
+            br#"{"version":1,"method":"service.snapshot","params":{}}"#.as_slice(),
+            br#"{"version":1,"method":"service.capabilities","params":{}}"#.as_slice(),
+            br#"{"version":1,"method":"plugin.capabilities","params":{}}"#.as_slice(),
+            br#"{"version":1,"method":"ui.full_snapshot","params":{}}"#.as_slice(),
+        ] {
+            let response = send_json(payload).await;
+            assert_eq!(response["version"], 1, "{response}");
+            assert_eq!(response["ok"], true, "{response}");
+        }
+
+        // 单实例唤醒 "activate" 保持放行。
+        let activated = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&activated);
         let (server, mut peer) = tokio::net::UnixStream::pair().unwrap();
-        let owner = Arc::downgrade(backend.client.test_runtime());
         let task = tokio::spawn(serve_connection(
             server,
-            owner,
-            Arc::new(|| {}),
+            Arc::downgrade(runtime),
+            Arc::new(move || flag.store(true, Ordering::SeqCst)),
         ));
-        peer.write_all(
-            br#"{"version":1,"method":"config.notifications.set","params":{"enabled":false}}"#,
-        )
-        .await
-        .unwrap();
-        let mut reply = Vec::new();
-        peer.read_to_end(&mut reply).await.unwrap();
+        peer.write_all(b"activate\n").await.unwrap();
         task.await.unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&reply).unwrap()["ok"],
-            true
-        );
-        assert!(!backend.client.settings().snapshot().notifications_enabled);
-        assert!(settings.pending());
-        assert!(!history.pending());
+        assert!(activated.load(Ordering::SeqCst));
     }
 
     #[test]

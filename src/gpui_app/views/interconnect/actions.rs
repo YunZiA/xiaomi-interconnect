@@ -349,7 +349,21 @@ impl InterconnectView {
                 this.refresh_now(Domain::Device, cx);
                 match result {
                     Ok(_) => {
-                        this.show_toast(tr("已请求刷新设备状态", "Device refresh requested"), cx)
+                        let snapshot = this.snapshot(cx);
+                        let toast = if snapshot.ble.radio_on == Some(false) {
+                            tr(
+                                "蓝牙未开启，请在系统设置中开启蓝牙后重试",
+                                "Bluetooth is off. Turn on Bluetooth in system settings and try again.",
+                            )
+                        } else if !snapshot.device_profile.identity_ready {
+                            tr(
+                                "本机互联证书未就绪，请在设备互联设置中检查证书",
+                                "Device certificate is not ready. Check it in Interconnect settings.",
+                            )
+                        } else {
+                            tr("已请求刷新设备状态", "Device refresh requested")
+                        };
+                        this.show_toast(toast, cx);
                     }
                     Err(error) => this.report_error(tr("强制刷新", "Refresh devices"), error, cx),
                 }

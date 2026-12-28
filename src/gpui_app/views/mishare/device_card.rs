@@ -81,14 +81,18 @@ pub(super) fn ui_device_card(
     device_surface(palette, connected)
         .debug_selector(|| format!("device-card-{idx}"))
         .group("mishare-device")
-        .cursor_pointer()
+        .when(connected, |card| card.cursor_pointer())
+        .when(!connected, |card| card.cursor_default())
         .child(target_image(idx, device, 46.0, scale_factor, connected))
         .child(ui_device_info(idx, device, connected, palette))
         .child(
             div()
                 .flex_shrink_0()
-                .cursor_pointer()
-                .group_drag_over::<ExternalPaths>("mishare-device", |s| s.opacity(0.0))
+                .when(connected, |el| {
+                    el.cursor_pointer()
+                        .group_drag_over::<ExternalPaths>("mishare-device", |s| s.opacity(0.0))
+                })
+                .when(!connected, |el| el.cursor_default())
                 .child(action),
         )
 }
@@ -104,6 +108,8 @@ pub(super) fn ui_device_drop_card(
     device_surface(palette, connected)
         .debug_selector(|| format!("device-card-{idx}"))
         .group("mishare-device")
+        .when(connected, |card| card.cursor_pointer())
+        .when(!connected, |card| card.cursor_default())
         .child(target_image(idx, device, 46.0, scale_factor, connected))
         .child(ui_device_info(idx, device, connected, palette))
 }
@@ -194,10 +200,11 @@ fn ui_device_info(idx: usize, device: &DeviceInfo, connected: bool, palette: The
                 })
                 .child(device.display_name().to_owned()),
         )
-        .child(with_drop_prompt(
-            status,
-            drop_prompt(idx, palette).inset_0(),
-        ))
+        .child(if connected {
+            with_drop_prompt(status, drop_prompt(idx, palette).inset_0())
+        } else {
+            status
+        })
 }
 
 /// 保留原内容占位，拖入悬停时在副标题处原位切换，避免卡片尺寸抖动。

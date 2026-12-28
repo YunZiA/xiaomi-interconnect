@@ -32,40 +32,38 @@ impl SecretStore for Box<dyn SecretStore + Send + Sync> {
 }
 
 /// 进程内内存凭据存储，供单元测试与隔离运行时使用，避免触碰宿主系统密钥环。
-#[derive(Default)]
 pub struct MemorySecretStore {
-    secret: std::sync::Mutex<Option<String>>,
+    secret: crate::host::lock_policy::CriticalMutex<Option<String>>,
+}
+
+impl Default for MemorySecretStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MemorySecretStore {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            secret: crate::host::lock_policy::CriticalMutex::new(None, "内存凭据存储"),
+        }
     }
 }
 
 impl SecretStore for MemorySecretStore {
     fn lookup(&self) -> anyhow::Result<Option<String>> {
-        let guard = self
-            .secret
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = self.secret.lock()?;
         Ok(guard.clone())
     }
 
     fn store(&self, secret: &str) -> anyhow::Result<()> {
-        let mut guard = self
-            .secret
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.secret.lock()?;
         *guard = Some(secret.to_owned());
         Ok(())
     }
 
     fn clear(&self) -> anyhow::Result<()> {
-        let mut guard = self
-            .secret
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.secret.lock()?;
         *guard = None;
         Ok(())
     }
@@ -222,8 +220,10 @@ mod linux {
                     ptr::null::<c_char>(),
                 )
             };
+            // SAFETY: `g_cancellable_new` 无前置条件，分配新的 GObject `GCancellable`（引用计数 1），由本对象或下方失败路径释放。
             let cancellable = unsafe { g_cancellable_new() };
             if schema.is_null() || cancellable.is_null() {
+                // SAFETY: 仅对非空指针释放一次，避免初始化部分失败时泄漏。
                 unsafe {
                     if !schema.is_null() {
                         secret_schema_unref(schema);
@@ -242,6 +242,7 @@ mod linux {
                     wait.recv_timeout(Duration::from_secs(8)),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                 ) {
+                    // SAFETY: `GCancellable` 为线程安全 GObject，且 `Session::drop` 先 `join` 本线程再调用 `g_object_unref`，指针必然有效。
                     unsafe {
                         g_cancellable_cancel(pointer as *mut c_void);
                     }
@@ -256,6 +257,7 @@ mod linux {
         }
         fn check(&self, error: *mut c_void) -> anyhow::Result<()> {
             if !error.is_null() {
+                // SAFETY: `error` 为 libsecret 失败时通过输出参数分配的 `GError*`，此处仅释放一次。
                 unsafe {
                     g_error_free(error);
                 }
@@ -272,6 +274,7 @@ mod linux {
             if let Some(timeout) = self.timeout.take() {
                 let _ = timeout.join();
             }
+            // SAFETY: 超时线程已 `join` 结束，`self.schema` 与 `self.cancellable` 均由本 `Session` 独占所有权且仅在析构中释放一次。
             unsafe {
                 secret_schema_unref(self.schema);
                 g_object_unref(self.cancellable);
@@ -283,6 +286,7 @@ mod linux {
             let session = Session::new()?;
             let scope = CString::new(self.scope.as_str())?;
             let mut error = ptr::null_mut();
+            // SAFETY: `session.schema` 与 `session.cancellable` 有效，键值对均为以 NUL 结尾的有效 C 字符串并以空指针哨兵终止。
             let value = unsafe {
                 secret_password_lookup_sync(
                     session.schema,
@@ -296,7 +300,9 @@ mod linux {
             let result = if value.is_null() {
                 None
             } else {
+                // SAFETY: 已确认 `value` 非空，指向 libsecret 分配的以 NUL 结尾的凭据字符串，在下方 `secret_password_free` 前有效。
                 let result = unsafe { CStr::from_ptr(value) }.to_str().map(str::to_owned);
+                // SAFETY: `value` 由 `secret_password_lookup_sync` 分配，拷贝完成后仅释放一次。
                 unsafe {
                     secret_password_free(value);
                 }
@@ -310,6 +316,7 @@ mod linux {
             let scope = CString::new(self.scope.as_str())?;
             let secret = CString::new(secret)?;
             let mut error = ptr::null_mut();
+            // SAFETY: `session.schema` 与 `session.cancellable` 有效，`secret`、`scope` 与静态标签均为有效 C 字符串且变参列表以空指针终止。
             let stored = unsafe {
                 secret_password_store_sync(
                     session.schema,
@@ -333,6 +340,7 @@ mod linux {
             let session = Session::new()?;
             let scope = CString::new(self.scope.as_str())?;
             let mut error = ptr::null_mut();
+            // SAFETY: `session.schema` 与 `session.cancellable` 有效，`scope` 为以 NUL 结尾的有效 C 字符串且变参列表以空指针终止。
             unsafe {
                 secret_password_clear_sync(
                     session.schema,

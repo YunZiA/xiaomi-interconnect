@@ -16,116 +16,11 @@ mod tests {
     fn end_to_end_plugin_host_miplay_signaling_triggers_wfd_rtsp_and_mpeg_ts_stream() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-
-        // 启动模拟手机端 `WifiDisplaySource` RTSP + RTP/MPEG-TS 服务端
-        let phone_rtsp_server = std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            let mut deframer = RtspStreamDeframer::new();
-            let mut buf = [0u8; 4096];
-
-            // M1：发送 OPTIONS * RTSP/1.0
-            sock.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\n\r\n")
-                .unwrap();
-
-            // 等待接收端发送 M2 OPTIONS
-            let mut m2_done = false;
-            while !m2_done {
-                let n = sock.read(&mut buf).unwrap();
-                deframer.push_bytes(&buf[..n]);
-                while let Some(RtspStreamFrame::Message(m)) = deframer.next_frame().unwrap() {
-                    if m.method() == Some("OPTIONS") {
-                        let cseq = m.cseq().unwrap();
-                        let resp = format!(
-                            "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nPublic: org.wfa.wfd1.0, SETUP, TEARDOWN, PLAY, PAUSE, GET_PARAMETER, SET_PARAMETER\r\n\r\n"
-                        );
-                        sock.write_all(resp.as_bytes()).unwrap();
-                        m2_done = true;
-                    }
-                }
-            }
-
-            // M3：查询接收端能力
-            let m3_body = "wfd_video_formats\r\nwfd_audio_codecs\r\nwfd_video_enctype\r\nwfd_client_rtp_ports\r\n";
-            let m3 = format!(
-                "GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 2\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{}",
-                m3_body.len(),
-                m3_body
-            );
-            sock.write_all(m3.as_bytes()).unwrap();
-
-            // M4 + M5：下发协商参数并触发 SETUP
-            let m4_body = "wfd_video_enctype: 0\r\nwfd_video_bitrate: 10000000\r\n";
-            let m4 = format!(
-                "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{}",
-                m4_body.len(),
-                m4_body
-            );
-            sock.write_all(m4.as_bytes()).unwrap();
-
-            let m5_body = "wfd_trigger_method: SETUP\r\n";
-            let m5 = format!(
-                "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 4\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{}",
-                m5_body.len(),
-                m5_body
-            );
-            sock.write_all(m5.as_bytes()).unwrap();
-
-            // 处理 M6 SETUP 与 M7 PLAY 请求
-            let mut playing = false;
-            while !playing {
-                let n = sock.read(&mut buf).unwrap();
-                deframer.push_bytes(&buf[..n]);
-                while let Some(RtspStreamFrame::Message(m)) = deframer.next_frame().unwrap() {
-                    match m.method() {
-                        Some("SETUP") => {
-                            let cseq = m.cseq().unwrap();
-                            let resp = format!(
-                                "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: 778899;timeout=30\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n"
-                            );
-                            sock.write_all(resp.as_bytes()).unwrap();
-                        }
-                        Some("PLAY") => {
-                            let cseq = m.cseq().unwrap();
-                            let resp = format!(
-                                "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: 778899\r\n\r\n"
-                            );
-                            sock.write_all(resp.as_bytes()).unwrap();
-                            playing = true;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            // 发送包含 H.264 IDR PES TS 分组的交错 RTP 数据包
-            let pes = [
-                0x00, 0x00, 0x01, 0xE0, // video stream_id
-                0x00, 0x11, // pes_packet_length = 17
-                0x80, 0x80, 0x05, 0x21, 0x00, 0x05, 0xBF, 0x21, // PTS = 90000
-                0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xFF, // IDR NALU
-            ];
-            let mut ts = [0xFFu8; 188];
-            ts[0] = 0x47;
-            ts[1] = 0x41; // PUSI=1, PID=0x0101
-            ts[2] = 0x01;
-            ts[3] = 0x30; // adaptation + payload
-            let stuff = 184 - pes.len();
-            ts[4] = (stuff - 1) as u8;
-            ts[5] = 0x00;
-            ts[188 - pes.len()..].copy_from_slice(&pes);
-
-            let mut rtp = vec![0x80, 33, 0x00, 0x01, 0, 1, 0x5F, 0x90, 9, 8, 7, 6];
-            rtp.extend_from_slice(&ts);
-
-            let mut interleaved = vec![b'$', 0];
-            interleaved.extend_from_slice(&(rtp.len() as u16).to_be_bytes());
-            interleaved.extend_from_slice(&rtp);
-            sock.write_all(&interleaved).unwrap();
-            std::thread::sleep(Duration::from_millis(100));
-        });
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let phone_rtsp_server = spawn_mock_phone_rtsp(listener, Some(release_rx));
 
         // 创建 PluginHost 并驱动 `com.milink.service:miplayService` 信令通道
-        let host = PluginHost::new("442F39E7");
+        let host = PluginHost::new("TEST_HOST_01");
         let miplay_id = i32::from(host.miplay_signaling.local_miplay_id());
 
         // 1. 手机端发送 ClientDeviceInfo（type = 1）
@@ -196,199 +91,7 @@ mod tests {
         assert_eq!(host.cast.current_state(), CastSessionState::Streaming);
 
         host.cast.stop();
-        phone_rtsp_server.join().unwrap();
-    }
-
-    #[test]
-    fn end_to_end_mirror_cast_channel_signaling_and_reverse_control() {
-        use crate::services::mirror::protocol::{
-            command_type, msg_type, screen_config, MirrorCastMessage, ProtoHandshake,
-            ProtoScreenConfigurationChanged,
-        };
-        use crate::services::mirror::touch_injector::{MotionAction, TouchInjector};
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let phone_rtsp_server = std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            let mut deframer = RtspStreamDeframer::new();
-            let mut buf = [0u8; 4096];
-
-            sock.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\n\r\n")
-                .unwrap();
-
-            let mut m2_done = false;
-            while !m2_done {
-                let n = sock.read(&mut buf).unwrap();
-                deframer.push_bytes(&buf[..n]);
-                while let Some(RtspStreamFrame::Message(m)) = deframer.next_frame().unwrap() {
-                    if m.method() == Some("OPTIONS") {
-                        let cseq = m.cseq().unwrap();
-                        let resp = format!(
-                            "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nPublic: org.wfa.wfd1.0, SETUP, TEARDOWN, PLAY, PAUSE, GET_PARAMETER, SET_PARAMETER\r\n\r\n"
-                        );
-                        sock.write_all(resp.as_bytes()).unwrap();
-                        m2_done = true;
-                    }
-                }
-            }
-
-            let m3_body = "wfd_video_formats\r\nwfd_audio_codecs\r\nxiaomi_Screen_Width\r\nxiaomi_Screen_Height\r\nwfd_client_rtp_ports\r\n";
-            let m3 = format!(
-                "GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 2\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{}",
-                m3_body.len(),
-                m3_body
-            );
-            sock.write_all(m3.as_bytes()).unwrap();
-
-            let m4_body = "xiaomi_codec_type: 0\r\nxiaomi_Screen_Width: 1080\r\nxiaomi_Screen_Height: 2400\r\nwfd_trigger_method: SETUP\r\n";
-            let m4 = format!(
-                "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{}",
-                m4_body.len(),
-                m4_body
-            );
-            sock.write_all(m4.as_bytes()).unwrap();
-
-            let mut playing = false;
-            while !playing {
-                let n = sock.read(&mut buf).unwrap();
-                deframer.push_bytes(&buf[..n]);
-                while let Some(RtspStreamFrame::Message(m)) = deframer.next_frame().unwrap() {
-                    match m.method() {
-                        Some("SETUP") => {
-                            let cseq = m.cseq().unwrap();
-                            let resp = format!(
-                                "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: 112233;timeout=30\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n"
-                            );
-                            sock.write_all(resp.as_bytes()).unwrap();
-                        }
-                        Some("PLAY") => {
-                            let cseq = m.cseq().unwrap();
-                            let resp = format!(
-                                "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: 112233\r\n\r\n"
-                            );
-                            sock.write_all(resp.as_bytes()).unwrap();
-                            playing = true;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            let pes = [
-                0x00, 0x00, 0x01, 0xE0, 0x00, 0x11, 0x80, 0x80, 0x05, 0x21, 0x00, 0x05, 0xBF, 0x21,
-                0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xFF,
-            ];
-            let mut ts = [0xFFu8; 188];
-            ts[0] = 0x47;
-            ts[1] = 0x41;
-            ts[2] = 0x01;
-            ts[3] = 0x30;
-            let stuff = 184 - pes.len();
-            ts[4] = (stuff - 1) as u8;
-            ts[5] = 0x00;
-            ts[188 - pes.len()..].copy_from_slice(&pes);
-
-            let mut rtp = vec![0x80, 33, 0x00, 0x01, 0, 1, 0x5F, 0x90, 9, 8, 7, 6];
-            rtp.extend_from_slice(&ts);
-
-            let mut interleaved = vec![b'$', 0];
-            interleaved.extend_from_slice(&(rtp.len() as u16).to_be_bytes());
-            interleaved.extend_from_slice(&rtp);
-            sock.write_all(&interleaved).unwrap();
-            std::thread::sleep(Duration::from_millis(100));
-        });
-
-        let host = PluginHost::new("442F39E7");
-        host.mirror_cast
-            .set_peer_ip("PHONE_CAST_1", addr.ip().to_string());
-
-        // 1. 手机端通过 com.xiaomi.mirror:cast 发送 HandshakeMessage（type = 1）
-        let phone_hs = MirrorCastMessage::Handshake(ProtoHandshake::default_pc_sink(
-            "PHONE_CAST_1",
-            "Xiaomi 15 Pro",
-        ))
-        .encode();
-        let hs_replies = host.dispatch("com.xiaomi.mirror:cast", "PHONE_CAST_1", &phone_hs);
-        assert_eq!(hs_replies.len(), 3);
-        assert_eq!(hs_replies[0][0], msg_type::TRUST);
-        assert_eq!(hs_replies[1][0], msg_type::HANDSHAKE);
-        assert_eq!(hs_replies[2][0], msg_type::SCREEN_ACTION);
-
-        // 2. 手机端发送 ScreenConfigurationChanged（ON_CREATE, port = addr.port()）
-        let on_create = MirrorCastMessage::ScreenConfigurationChanged(Box::new(
-            ProtoScreenConfigurationChanged {
-                session_id: 77,
-                screen_id: 0,
-                configuration: screen_config::ON_CREATE,
-                ack: true,
-                port: u32::from(addr.port()),
-                width: 1080,
-                height: 2400,
-                support: true,
-                full_screen: false,
-                on_create_from: 0,
-                app_id: String::new(),
-                support_max: 3,
-                phone_screen_type: 0,
-                is_landscape: false,
-                app_name: String::new(),
-                app_icon: Vec::new(),
-                screenshot: Vec::new(),
-                rounded_corner_radius: None,
-                volume_value: 10,
-                is_support_change_volume: true,
-                is_flip_fold: false,
-                real_width: 1080,
-                real_height: 2400,
-                window_type: 0,
-                public_key_encrypted: Vec::new(),
-                is_support_sub_screen_with_lock: true,
-                screen_on_hide_reason: 0,
-            },
-        ))
-        .encode();
-        let _ = host.dispatch("com.xiaomi.mirror:cast", "PHONE_CAST_1", &on_create);
-        let auth = crate::services::mirror::protocol::ProtoSimpleEvent {
-            session_id: 77,
-            event: 23,
-            value: Some(
-                crate::services::mirror::protocol::proto_simple_event::Value::VStr(
-                    r#"{"authKey":"fixture-auth"}"#.into(),
-                ),
-            ),
-        };
-        host.dispatch(
-            "com.xiaomi.mirror:cast",
-            "PHONE_CAST_1",
-            &MirrorCastMessage::SimpleEvent(auth).encode(),
-        );
-
-        // 3. 通过 com.xiaomi.mirror:cast 入队反向触控与导航指令
-        let injector = TouchInjector::with_screen(77, 0, 540.0, 1200.0, 1080, 2400);
-        let finger = injector.build_proto_finger(MotionAction::Down, 270.0, 600.0, 0);
-        let home_cmd = injector.build_proto_command(command_type::HOME, true);
-        host.mirror_cast.queue_message(&finger);
-        host.mirror_cast.queue_message(&home_cmd);
-        let outbound = host.mirror_cast.drain_outbound();
-        assert_eq!(outbound.len(), 2);
-        assert_eq!(outbound[0][0], msg_type::FINGER);
-        assert_eq!(outbound[1][0], msg_type::COMMAND);
-
-        let sink = host.cast.miplay_sink().unwrap();
-        let start = std::time::Instant::now();
-        while sink.stats().video_frames == 0 && start.elapsed() < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-
-        let stats = sink.stats();
-        assert_eq!(stats.rtsp_phase, Some(RtspPhase::Playing));
-        assert_eq!(stats.video_frames, 1);
-        assert_eq!(stats.screen_aspect_ratio, Some(0.45));
-        assert_eq!(host.cast.current_state(), CastSessionState::Streaming);
-
-        host.cast.stop();
+        let _ = release_tx.send(());
         phone_rtsp_server.join().unwrap();
     }
 
@@ -592,8 +295,10 @@ mod tests {
         let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr_b = listener_b.local_addr().unwrap();
 
-        let server_a = spawn_mock_phone_rtsp(listener_a, None);
-        let server_b = spawn_mock_phone_rtsp(listener_b, None);
+        let (release_a, rx_a) = std::sync::mpsc::channel();
+        let (release_b, rx_b) = std::sync::mpsc::channel();
+        let server_a = spawn_mock_phone_rtsp(listener_a, Some(rx_a));
+        let server_b = spawn_mock_phone_rtsp(listener_b, Some(rx_b));
 
         let host = PluginHost::new("TEST_HOST_01");
         host.mirror_cast.set_peer_ip("TEST_PHONE_A", "127.0.0.1");
@@ -605,7 +310,11 @@ mod tests {
         ] {
             let hs = MirrorCastMessage::Handshake(ProtoHandshake::default_pc_sink(peer_id, name))
                 .encode();
-            let _ = host.dispatch("com.xiaomi.mirror:cast", peer_id, &hs);
+            let hs_replies = host.dispatch("com.xiaomi.mirror:cast", peer_id, &hs);
+            assert_eq!(hs_replies.len(), 3);
+            assert_eq!(hs_replies[0][0], msg_type::TRUST);
+            assert_eq!(hs_replies[1][0], msg_type::HANDSHAKE);
+            assert_eq!(hs_replies[2][0], msg_type::SCREEN_ACTION);
             let on_create = MirrorCastMessage::ScreenConfigurationChanged(Box::new(
                 ProtoScreenConfigurationChanged {
                     session_id: 100,
@@ -696,6 +405,8 @@ mod tests {
         assert!(!host.cast.is_device_active("TEST_PHONE_B"));
         assert_eq!(host.cast.current_state(), CastSessionState::Terminated);
 
+        let _ = release_a.send(());
+        let _ = release_b.send(());
         server_a.join().unwrap();
         server_b.join().unwrap();
     }

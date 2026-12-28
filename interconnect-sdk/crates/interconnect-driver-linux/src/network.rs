@@ -14,25 +14,25 @@ pub fn ipv4_interfaces() -> anyhow::Result<Vec<LocalInterfaceInfo>> {
     use std::ptr;
 
     let mut head: *mut libc::ifaddrs = ptr::null_mut();
-    // getifaddrs 返回由 libc 持有的链表；结束时调用一次 freeifaddrs。
+    // SAFETY: `&mut head` 为有效可写指针；`libc::getifaddrs` 成功时分配由 libc 持有的链表，并在本函数末尾调用 `freeifaddrs` 释放。
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     let mut interfaces = Vec::new();
     let mut current = head;
     while !current.is_null() {
-        // current 指向 getifaddrs 返回的链表。
+        // SAFETY: `current` 已判空，且指向 `getifaddrs` 返回的有效链表节点，在 `freeifaddrs(head)` 调用前只读有效。
         let entry = unsafe { &*current };
         current = entry.ifa_next;
         if entry.ifa_addr.is_null() {
             continue;
         }
-        // sa_family 指明 ifa_addr 的地址类型。
+        // SAFETY: 已确认 `entry.ifa_addr` 非空，指向合法对齐的 `libc::sockaddr`，读取其首字段 `sa_family` 安全。
         let family = unsafe { (*entry.ifa_addr).sa_family as i32 };
         if family != libc::AF_INET {
             continue;
         }
-        // 安全性：已验证地址族为 AF_INET，可按 sockaddr_in 读取。
+        // SAFETY: 已验证地址族为 `AF_INET`，`entry.ifa_addr` 实际布局为 `libc::sockaddr_in` 且在链表释放前有效。
         let address = unsafe { &*(entry.ifa_addr as *const libc::sockaddr_in) };
         let raw = u32::from_be(address.sin_addr.s_addr);
         if raw == 0 || raw == u32::from(Ipv4Addr::LOCALHOST) {
@@ -41,7 +41,7 @@ pub fn ipv4_interfaces() -> anyhow::Result<Vec<LocalInterfaceInfo>> {
         let name = if entry.ifa_name.is_null() {
             continue;
         } else {
-            // ifa_name 是以 NUL 结尾的 C 字符串。
+            // SAFETY: 已确认 `entry.ifa_name` 非空，指向由 libc 持有的以 NUL 结尾的有效 C 字符串，在 `freeifaddrs` 前存活。
             unsafe { CStr::from_ptr(entry.ifa_name) }
                 .to_string_lossy()
                 .into_owned()
@@ -53,7 +53,7 @@ pub fn ipv4_interfaces() -> anyhow::Result<Vec<LocalInterfaceInfo>> {
         let netmask = if entry.ifa_netmask.is_null() {
             Ipv4Addr::UNSPECIFIED
         } else {
-            // ifa_netmask 使用 AF_INET 布局。
+            // SAFETY: 当前节点已确认为 `AF_INET` 且 `entry.ifa_netmask` 非空，按 `libc::sockaddr_in` 只读访问合法。
             let mask = unsafe { &*(entry.ifa_netmask as *const libc::sockaddr_in) };
             Ipv4Addr::from(u32::from_be(mask.sin_addr.s_addr))
         };
@@ -65,7 +65,7 @@ pub fn ipv4_interfaces() -> anyhow::Result<Vec<LocalInterfaceInfo>> {
             point_to_point: flags & libc::IFF_POINTOPOINT != 0,
         });
     }
-    // 释放 getifaddrs 返回的链表。
+    // SAFETY: `head` 由本次成功的 `libc::getifaddrs` 分配，此前已停止解引用链表节点，此处仅释放一次。
     unsafe { libc::freeifaddrs(head) };
     Ok(interfaces)
 }
@@ -74,21 +74,24 @@ pub fn ipv4_interfaces() -> anyhow::Result<Vec<LocalInterfaceInfo>> {
 pub fn network_interfaces() -> anyhow::Result<Vec<NetworkInterfaceInfo>> {
     use std::{ffi::CStr, ptr};
     let mut head: *mut libc::ifaddrs = ptr::null_mut();
+    // SAFETY: `&mut head` 为有效可写指针；`libc::getifaddrs` 成功时返回由 libc 持有的链表，在函数末尾释放。
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     let mut entries = std::collections::BTreeMap::new();
     let mut current = head;
     while !current.is_null() {
-        // 安全性：链表在 freeifaddrs 之前有效，名称由 libc 持有。
+        // SAFETY: `current` 已判空且指向 `getifaddrs` 返回的有效链表节点，在 `freeifaddrs(head)` 调用前存活。
         let entry = unsafe { &*current };
         current = entry.ifa_next;
         if !entry.ifa_name.is_null() {
+            // SAFETY: 已确认 `entry.ifa_name` 非空，指向由 libc 持有的以 NUL 结尾的有效 C 字符串。
             let name = unsafe { CStr::from_ptr(entry.ifa_name) }.to_string_lossy().into_owned();
             let point_to_point = entry.ifa_flags & libc::IFF_POINTOPOINT as u32 != 0;
             entries.entry(name).and_modify(|old| *old |= point_to_point).or_insert(point_to_point);
         }
     }
+    // SAFETY: `head` 由本次成功的 `libc::getifaddrs` 分配，所有借用已结束，此处仅释放一次。
     unsafe { libc::freeifaddrs(head) };
     Ok(entries.into_iter().map(|(name, point_to_point)| NetworkInterfaceInfo { name, point_to_point }).collect())
 }

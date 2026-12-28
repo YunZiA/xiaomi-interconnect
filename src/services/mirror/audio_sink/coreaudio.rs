@@ -192,8 +192,11 @@ unsafe extern "C" fn aac_input_data_proc(
     if in_user_data.is_null() || io_number_data_packets.is_null() || io_data.is_null() {
         return NO_MORE_INPUT_DATA_STATUS;
     }
+    // SAFETY: `in_user_data` 由 `decode_adts_packet` 同步传入栈上 `AacInputPacketContext` 指针，
+    // 仅在单次 `AudioConverterFillComplexBuffer` 同步调用栈期间借用且已校验非空。
     let ctx = unsafe { &mut *(in_user_data as *mut AacInputPacketContext) };
     if ctx.consumed {
+        // SAFETY: `io_number_data_packets` 与 `io_data` 由 CoreAudio 提供且已校验非空，指向可写缓冲列表。
         unsafe {
             *io_number_data_packets = 0;
             (*io_data).m_buffers[0].m_data = ptr::null_mut();
@@ -202,6 +205,8 @@ unsafe extern "C" fn aac_input_data_proc(
         return NO_MORE_INPUT_DATA_STATUS;
     }
     ctx.consumed = true;
+    // SAFETY: `io_number_data_packets`、`io_data` 已校验非空；`ctx.data` 指向仍在当前调用栈存活的裸 AAC 切片，
+    // CoreAudio 仅只读消费；`out_data_packet_description` 非空时写入指向 `ctx.packet_desc` 的有效指针。
     unsafe {
         *io_number_data_packets = 1;
         (*io_data).m_number_buffers = 1;
@@ -224,6 +229,7 @@ pub(super) struct CoreAudioAacDecoder {
     channels: u8,
 }
 
+// SAFETY: `CoreAudioAacDecoder` 独占 `AudioConverterRef` 句柄，仅经由 `&mut self` 串行解码与销毁，不共享可变状态。
 unsafe impl Send for CoreAudioAacDecoder {}
 
 impl CoreAudioAacDecoder {
@@ -242,6 +248,7 @@ impl CoreAudioAacDecoder {
 
     fn dispose_converter(&mut self) {
         if !self.converter.is_null() {
+            // SAFETY: `self.converter` 由 `AudioConverterNew` 创建且仅在此处释放一次并立即置空。
             unsafe {
                 let _ = AudioConverterDispose(self.converter);
             }
@@ -258,6 +265,7 @@ impl CoreAudioAacDecoder {
         let src = aac_lc_asbd(sample_rate, ch);
         let dst = s16le_stereo_asbd(sample_rate);
         let mut converter: AudioConverterRef = ptr::null_mut();
+        // SAFETY: `&src`、`&dst` 与 `&mut converter` 均为有效栈对象，符合 `AudioConverterNew` C ABI 契约。
         let status = unsafe { AudioConverterNew(&src, &dst, &mut converter) };
         if status != 0 || converter.is_null() {
             debug!(
@@ -318,6 +326,8 @@ impl CoreAudioAacDecoder {
                 }],
             };
 
+            // SAFETY: `self.converter` 已由 `ensure_converter` 校验非空；`input_ctx` 与 `pcm_buf`
+            // 在本次同步解码调用期间保持有效，输出缓冲容量精确为 `pcm_buf.len()` 字节。
             let status = unsafe {
                 AudioConverterFillComplexBuffer(
                     self.converter,
@@ -359,6 +369,8 @@ unsafe extern "C" fn audio_queue_output_callback(
     if in_user_data.is_null() || in_buffer.is_null() {
         return;
     }
+    // SAFETY: `in_user_data` 是 `CoreAudioOutputSink::open` 通过 `Arc::into_raw` 传入的 `BufferPool` 指针，
+    // 仅在 `Drop` 中同步 `AudioQueueDispose(queue, 1)` 终止全部回调后才回收，因此回调期间始终有效且线程安全。
     let pool = unsafe { &*(in_user_data as *const BufferPool) };
     if let Ok(mut free) = pool.free.lock() {
         let addr = in_buffer as usize;
@@ -378,6 +390,8 @@ pub(super) struct CoreAudioOutputSink {
     started: bool,
 }
 
+// SAFETY: `CoreAudioOutputSink` 独占 `AudioQueueRef` 控制权；回调线程仅通过 `Arc<BufferPool>` 内部互斥锁归还缓冲区，
+// 且 `Drop` 先同步 `AudioQueueDispose(queue, 1)` 停止回调后再回收 `callback_user_data`。
 unsafe impl Send for CoreAudioOutputSink {}
 
 impl CoreAudioOutputSink {
@@ -394,6 +408,8 @@ impl CoreAudioOutputSink {
         let callback_user_data = Arc::into_raw(Arc::clone(&pool));
 
         let mut queue: AudioQueueRef = ptr::null_mut();
+        // SAFETY: `&format` 与 `&mut queue` 为有效栈指针，`callback_user_data` 持有独立 `Arc` 强引用，
+        // 若创建失败会在下方立即通过 `Arc::from_raw` 回收。
         let status = unsafe {
             AudioQueueNewOutput(
                 &format,
@@ -407,6 +423,7 @@ impl CoreAudioOutputSink {
         };
         if status != 0 || queue.is_null() {
             debug!(status, sample_rate, "AudioQueueNewOutput 打开声卡输出失败");
+            // SAFETY: `AudioQueueNewOutput` 失败未注册回调，此处唯一一次回收 `Arc::into_raw` 强引用。
             unsafe {
                 let _ = Arc::from_raw(callback_user_data);
             }
@@ -416,9 +433,11 @@ impl CoreAudioOutputSink {
         let mut allocated = Vec::with_capacity(Self::BUFFER_COUNT);
         for _ in 0..Self::BUFFER_COUNT {
             let mut buf: AudioQueueBufferRef = ptr::null_mut();
+            // SAFETY: `queue` 非空有效，请求分配 `BUFFER_CAPACITY` 字节的 `AudioQueueBuffer`。
             let alloc_status =
                 unsafe { AudioQueueAllocateBuffer(queue, Self::BUFFER_CAPACITY as u32, &mut buf) };
             if alloc_status != 0 || buf.is_null() {
+                // SAFETY: `in_immediate = 1` 同步销毁队列及已分配缓冲并确保无回调在途，随后回收 `callback_user_data`。
                 unsafe {
                     let _ = AudioQueueDispose(queue, 1);
                     let _ = Arc::from_raw(callback_user_data);
@@ -461,6 +480,8 @@ impl CoreAudioOutputSink {
                 // 所有环形缓冲均在播放中且超时，丢弃本块避免累积高延迟。
                 return true;
             };
+            // SAFETY: `buf` 从本队列空闲池独占取出且未入队，其 `m_audio_data` 容量为 `BUFFER_CAPACITY >= chunk.len()`；
+            // 拷贝并入队后所有权交还 `AudioQueue`，若入队失败则立即放回空闲池。
             unsafe {
                 ptr::copy_nonoverlapping(chunk.as_ptr(), (*buf).m_audio_data.cast(), chunk.len());
                 (*buf).m_audio_data_byte_size = chunk.len() as u32;
@@ -484,6 +505,7 @@ impl CoreAudioOutputSink {
     }
 
     pub(super) fn flush_immediate(&mut self) {
+        // SAFETY: `self.queue` 非空且由 `self` 独占管理。
         unsafe {
             let _ = AudioQueueReset(self.queue);
         }
@@ -492,6 +514,8 @@ impl CoreAudioOutputSink {
 
 impl Drop for CoreAudioOutputSink {
     fn drop(&mut self) {
+        // SAFETY: 先同步停止并销毁 `AudioQueue`（`in_immediate = 1` 保证返回后不再触发任何输出回调），
+        // 随后唯一一次通过 `Arc::from_raw` 回收 `callback_user_data` 强引用。
         unsafe {
             let _ = AudioQueueStop(self.queue, 1);
             // `in_immediate = 1` 同步销毁队列并保证之后不再触发任何回调。
@@ -514,35 +538,10 @@ mod tests {
     }
 
     #[test]
-    fn coreaudio_aac_decoder_initializes_and_decodes_when_ffmpeg_available() {
+    fn coreaudio_aac_decoder_initializes_and_decodes_minimal_adts_frame() {
         let mut dec = CoreAudioAacDecoder::new().expect("CoreAudio AAC 解码器应可在 macOS 初始化");
-
-        let Ok(output) = std::process::Command::new("ffmpeg")
-            .args([
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:sample_rate=48000:duration=0.1",
-                "-ac",
-                "2",
-                "-c:a",
-                "aac",
-                "-f",
-                "adts",
-                "pipe:1",
-            ])
-            .output()
-        else {
-            return;
-        };
-        if !output.status.success() || output.stdout.is_empty() {
-            return;
-        }
-
         let mut pcm = Vec::new();
-        let rate = dec.decode_adts_packet(&output.stdout, &mut pcm);
+        let rate = dec.decode_adts_packet(super::super::avcodec::MINIMAL_ADTS_48K_STEREO_AAC, &mut pcm);
         assert_eq!(rate, Some(48_000));
         assert!(!pcm.is_empty(), "应解码出非空立体声 S16LE PCM 数据");
         assert_eq!(pcm.len() % 4, 0, "立体声 S16LE 应按 4 字节对齐");

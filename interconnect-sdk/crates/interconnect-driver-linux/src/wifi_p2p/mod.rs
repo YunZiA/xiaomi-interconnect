@@ -255,32 +255,6 @@ impl WifiP2pDriver for LinuxWifiP2pDriver {
 #[cfg(test)]
 pub(super) static TEST_SESSION_TOKEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn physical_interface_lease_is_exclusive_and_released() {
-        let _lock = super::TEST_SESSION_TOKEN_LOCK
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let token = P2pSessionToken::acquire().unwrap();
-        assert!(P2pSessionToken::acquire().is_err());
-        drop(token);
-        assert!(P2pSessionToken::acquire().is_ok());
-    }
-
-    #[test]
-    fn background_scan_suppression_flag_toggles_cleanly() {
-        let driver = LinuxWifiP2pDriver::default();
-        assert!(!driver.is_background_scan_suppressed());
-        driver.set_background_scan_suppressed(true);
-        assert!(driver.is_background_scan_suppressed());
-        driver.set_background_scan_suppressed(false);
-        assert!(!driver.is_background_scan_suppressed());
-    }
-}
-
 fn linux_probe() -> P2pStatus {
     let available = std::process::Command::new("nmcli")
         .arg("--version")

@@ -2,7 +2,7 @@
 
 > **定位与基线说明**：本规范面向仅配备**单张物理无线网卡**的 Windows、Linux 与 macOS 桌面设备，承接并扩展 [Windows Wi-Fi Direct（P2P）架构与验证规范](windows_wifi_direct_implementation_plan.md) §2.3，系统解决 Intel、Realtek、MediaTek、Qualcomm、Broadcom、Apple 及 USB 无线网卡在小米互传与妙享投屏时的兼容性、不断网并发直连、主网络保护与跨业务带宽调度问题。
 >
-> **当前状态**：阶段 1～9 工程实现、模拟驱动单元测试与离线防回退架构门禁已基于 `main` 在独立分支 `feat/single-nic-concurrent-direct` 全量落地；基于 `main` 时类型 21 副身份保持独立未混入（小米电脑/平板纯局域网无切网接收引导使用已验证的 MacBook 身份）。阶段 10 多品牌（Intel / Realtek / MediaTek / Qualcomm / Broadcom / Apple / USB）真机实测与定向兼容规则准入尚未执行，文中所列公开型号均为待验证重点，**不代表已在本项目通过真机认证**。
+> **当前状态** 阶段 1～9 已完成工程实现、模拟驱动测试与离线架构检查。小米电脑现可单独启用[类型 21 局域网接收副身份](modules/02_mishare_file_transfer.md#小米电脑双身份局域网接收)。阶段 10 多品牌（Intel / Realtek / MediaTek / Qualcomm / Broadcom / Apple / USB）真机实测与定向兼容规则准入尚未执行，文中所列公开型号均为待验证重点，**不代表已在本项目通过真机认证**。
 
 ---
 
@@ -84,7 +84,7 @@
 | macOS CoreWLAN 入组 | 已落地保守门控（[native.rs](../interconnect-sdk/crates/interconnect-driver-macos/src/wifi_p2p/native.rs)）：动作级切网判定与投屏禁扫描接入 | macOS 真机复核原网保持与 `AllowSwitch` 显式授权入组 |
 | 同网局域网互传与策略门控 | 已落地（`WifiDirectMode` 单源、`LanOnly` 零 P2P 零 BLE 文件回退、出站/入站双轨策略） | 多机型同网/异网双向互传与策略切换真机回归 |
 | 局域网投屏接管与禁扫描 | 已落地（[native.rs](../src/runtime/sync/mirror_cast/native.rs)）：播放期 `set_background_scan_suppressed(true)` 全局禁扫描、反向 `WLAN (128)` 接管与同对端物理直连共享 | 30 分钟连续投屏稳定性、禁扫描效果与投屏/互传并发退让实测 |
-| 纯局域网接收身份策略 | 基于 `main` 保持类型 21 副身份独立未混入；小米电脑/平板无切网纯局域网接收统一引导使用已验证的 MacBook（类型 14）身份 | 确认无切网引导文案与 MacBook 身份切换流程真机体验 |
+| 纯局域网接收身份策略 | 小米电脑可启用类型 21 副身份，平板用户可切换到小米电脑或 MacBook 身份 | 真机验证双身份发现、同网收件和主身份剪贴板共存 |
 | 无线芯片能力识别与五态模型 | 已落地（`WifiConcurrencyCapabilities`、免提权硬件/驱动探测、`CapabilityState` 五态迁移与脱敏持久化） | 多厂商 PCIe / USB 网卡 Vendor/Driver 采集准确性实测 |
 | 主网络健康监控 | 已落地（`PrimaryNetworkSnapshot` 与 `NetworkProtectionGuard` 7 类异常止损，模拟驱动单测覆盖） | 真机验证主网断开、路由抢占止损及用户手动换网不抢回 |
 | 厂商兼容性策略 | 已落地框架与匹配器（`WifiCompatibilityRule`，当前静态规则表保持空白待实测准入） | 仅在取得可复现真机证据后按 §4.3 铁律登记修正规则 |

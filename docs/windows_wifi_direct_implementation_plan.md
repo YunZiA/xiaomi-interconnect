@@ -514,10 +514,10 @@ ping 192.168.49.1
 该场景固化为手动回归：
 
 ```text
-cargo test --bin xiaomi_interconnect join_attempt_without_group -- --ignored --nocapture
+cargo run --manifest-path interconnect-sdk/Cargo.toml -p interconnect-driver-windows --example p2p_join_probe
 ```
 
-（默认 `#[ignore]`：会写本机 WLAN profile 存储。）
+（手动示例：会临时写入并清理本机 WLAN profile 存储。）
 
 ## 6. 风险与回退
 

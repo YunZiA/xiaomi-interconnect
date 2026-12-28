@@ -130,7 +130,7 @@ fn roundtrip(case: Case) {
                             );
                             assert!(matches!(
                                 router.routes[&id].stage,
-                                RouteStage::AwaitingAck(_)
+                                RouteStage::Handshaking(AuthPhase::AwaitingAck(_))
                             ));
                             return;
                         }

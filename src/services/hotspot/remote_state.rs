@@ -7,11 +7,12 @@
 //! - 维护规范化对端 ID 与 UI 设备 ID 的别名映射，并生成系统 Wi-Fi 自动连接动作。
 
 use super::{HotspotDeviceState, HotspotMessage, HotspotPhase, HotspotService, HotspotWifiState};
+use crate::host::lock_policy::LatchMutex;
 use crate::host::logging::{Operation, Trace};
 use interconnect_core::sdk::{ChannelLeaseId, ChannelLeaseKey, DeliveryReceipt, DeliveryState};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// 开启热点总等待超时（涵盖 WLAN 协商、信任等级降级及 BLE GATT 回退）。
@@ -560,11 +561,11 @@ pub(crate) fn format_route_failure_message(status: Option<u32>, detail: Option<&
 pub(crate) struct BleHotspotAttempt {
     service: Arc<HotspotService>,
     initial: HotspotToken,
-    close: Mutex<Option<HotspotToken>>,
+    close: LatchMutex<Option<HotspotToken>>,
     pub(crate) notify: tokio::sync::Notify,
     attempted: AtomicBool,
     is_open: bool,
-    last_route_status: Mutex<Option<u32>>,
+    last_route_status: LatchMutex<Option<u32>>,
 }
 
 impl BleHotspotAttempt {
@@ -572,11 +573,11 @@ impl BleHotspotAttempt {
         Self {
             service,
             initial: token,
-            close: Mutex::new(None),
+            close: LatchMutex::new(None),
             notify: tokio::sync::Notify::new(),
             attempted: AtomicBool::new(false),
             is_open,
-            last_route_status: Mutex::new(None),
+            last_route_status: LatchMutex::new(None),
         }
     }
 
@@ -584,7 +585,7 @@ impl BleHotspotAttempt {
         if !self.is_open || !self.service.is_operation_current(&token) {
             return false;
         }
-        *self.close.lock().unwrap() = Some(token);
+        self.close.with(|slot| *slot = Some(token));
         self.notify.notify_one();
         true
     }
@@ -592,9 +593,7 @@ impl BleHotspotAttempt {
     pub(crate) fn active(&self) -> bool {
         let token = self
             .close
-            .lock()
-            .unwrap()
-            .clone()
+            .with(|slot| slot.clone())
             .unwrap_or_else(|| self.initial.clone());
         self.service.is_operation_current(&token)
     }
@@ -604,16 +603,15 @@ impl BleHotspotAttempt {
     }
 
     pub(crate) fn has_close_request(&self) -> bool {
-        self.close
-            .lock()
-            .unwrap()
+        let token = self.close.with(|slot| slot.clone());
+        token
             .as_ref()
             .is_some_and(|token| self.service.is_operation_current(token))
     }
 
     pub(crate) fn begin_send(&self, followup_close: bool) -> bool {
         let token = if followup_close {
-            let Some(tok) = self.close.lock().unwrap().clone() else {
+            let Some(tok) = self.close.with(|slot| slot.clone()) else {
                 return false;
             };
             tok
@@ -628,7 +626,7 @@ impl BleHotspotAttempt {
     }
 
     pub(crate) fn record_route_status(&self, status: u32) {
-        *self.last_route_status.lock().unwrap() = Some(status);
+        self.last_route_status.with(|slot| *slot = Some(status));
     }
 
     pub(crate) fn record_peer_service(&self, full_service_name: String) {
@@ -644,7 +642,7 @@ impl BleHotspotAttempt {
     }
 
     pub(crate) fn finish(&self, error: Option<String>) {
-        if let Some(close_token) = self.close.lock().unwrap().clone() {
+        if let Some(close_token) = self.close.with(|slot| slot.clone()) {
             self.service.mark_close_finished(&close_token);
             return;
         }
@@ -653,7 +651,7 @@ impl BleHotspotAttempt {
             return;
         }
         if self.service.is_operation_current(&self.initial) {
-            let ble_status = *self.last_route_status.lock().unwrap();
+            let ble_status = self.last_route_status.with(|slot| *slot);
             let (wlan_status, wlan_detail) = self.service.last_route_failure(&self.initial);
             let status = ble_status.or(wlan_status);
             let message = match (status, error) {

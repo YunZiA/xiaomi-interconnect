@@ -64,6 +64,7 @@ fn detect_platform_locale() -> Option<Locale> {
     if raw.is_null() {
         return None;
     }
+    // SAFETY: 已确认 `raw` 非空且由 `CFLocaleCopyPreferredLanguages` 按 Create Rule 分配，所有权安全转移给 `CFArray<CFString>`。
     let languages: CFArray<CFString> = unsafe { CFArray::wrap_under_create_rule(raw) };
     for idx in 0..languages.len() {
         if let Some(lang) = languages.get(idx) {
@@ -83,6 +84,7 @@ fn detect_platform_locale() -> Option<Locale> {
     unsafe extern "system" {
         fn GetUserDefaultUILanguage() -> u16;
     }
+    // SAFETY: `GetUserDefaultUILanguage` 为无参数、无指针依赖的只读 Win32 `kernel32` 查询调用。
     let lang_id = unsafe { GetUserDefaultUILanguage() };
     if lang_id == 0 {
         return None;

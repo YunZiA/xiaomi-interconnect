@@ -4,6 +4,19 @@ use super::*;
 
 #[test]
 fn repeated_pcmanager_probes_reject_only_p2p_and_accept_a_subsequent_wlan_request() {
+    use crate::sdk::LanFallbackProbeStatus;
+
+    for (status, expected) in [
+        (LanFallbackProbeStatus::ChannelNotSupported, 52020),
+        (LanFallbackProbeStatus::P2pInUse, 26009),
+        (LanFallbackProbeStatus::P2pCreatedByOther, 15035),
+        (LanFallbackProbeStatus::LocalApInUse, 26013),
+    ] {
+        check_pcmanager_probe(status, expected);
+    }
+}
+
+fn check_pcmanager_probe(status: crate::sdk::LanFallbackProbeStatus, expected: u32) {
     let policy = Arc::new(P2pPolicy::new(
         Arc::new(MockP2pDriver {
             restored: Arc::new(AtomicBool::new(false)),
@@ -30,6 +43,7 @@ fn repeated_pcmanager_probes_reject_only_p2p_and_accept_a_subsequent_wlan_reques
     let registry = mishare_registry();
     let mut profile = registry.wlan_profile(MISHARE_CANONICAL).unwrap();
     profile.lan_fallback_probe_wire_service = Some(PCMANAGER_MISHARE.into());
+    profile.lan_fallback_probe_status = status;
     registry
         .set_wlan_profile(MISHARE_CANONICAL, profile)
         .unwrap();
@@ -109,7 +123,7 @@ fn repeated_pcmanager_probes_reject_only_p2p_and_accept_a_subsequent_wlan_reques
         assert!(router.take_p2p_upgrades().is_empty());
         assert!(policy.p2p_advertise_medium_for(Some(true)));
         if is_p2p {
-            assert_eq!(response.status, 52020);
+            assert_eq!(response.status, expected);
             assert!(!router.routes.contains_key(&id));
             let events = router.take_route_events();
             assert!(
@@ -121,9 +135,9 @@ fn repeated_pcmanager_probes_reject_only_p2p_and_accept_a_subsequent_wlan_reques
                         ..
                     }] if service_name == MISHARE_CANONICAL && wire_service == PCMANAGER_MISHARE
                 ),
-                "同网回复 52020 时应发出 InboundLanFallbackTriggered 事件，实际: {events:?}"
+                "同网回复 {expected} 时应发出 InboundLanFallbackTriggered 事件，实际: {events:?}"
             );
-            // 模拟对端收到 52020 后回发带非零 remote_id 的加密 ResponseAck，
+            // 模拟对端收到拒绝后回发带非零 remote_id 的加密 ResponseAck，
             // 已移除路由的迟到确认帧应静默忽略，不得触发「新建逻辑线路 ID 冲突」。
             let late_ack = encode_protocol_miconnect_frame(
                 client_id,
@@ -156,7 +170,7 @@ fn repeated_pcmanager_probes_reject_only_p2p_and_accept_a_subsequent_wlan_reques
             assert!(router.take_route_events().is_empty());
             assert!(matches!(
                 router.routes[&id].stage,
-                RouteStage::AwaitingAck(_)
+                RouteStage::Handshaking(AuthPhase::AwaitingAck(_))
             ));
         }
     }

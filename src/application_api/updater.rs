@@ -2,9 +2,9 @@
 
 use std::path::PathBuf;
 
-use super::{client::UpdaterApi, AppClient, AppResult, UpdaterState};
+use super::{client::UpdaterApi, AppResult, UpdaterState};
 use crate::host::updater::{ApplyAction, UpdateChannel};
-use crate::ipc::protocol::{RpcRequest, RpcResponse};
+use crate::ipc::protocol::updater_rpc;
 
 /// 应用更新指令返回结果。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,12 +16,11 @@ pub(crate) struct UpdaterApplyOutcome {
 impl UpdaterApi<'_> {
     pub(crate) fn snapshot(&self) -> UpdaterState {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_blocking(RpcRequest::UpdaterSnapshot) {
-                Ok(RpcResponse::UpdaterState(state)) => state,
-                _ => UpdaterState {
+            return ipc
+                .call_blocking(updater_rpc::Snapshot)
+                .unwrap_or_else(|_| UpdaterState {
                     updater: Default::default(),
-                },
-            };
+                });
         }
         let rt = self
             .0
@@ -34,13 +33,7 @@ impl UpdaterApi<'_> {
 
     pub(crate) async fn set_channel(&self, channel: UpdateChannel) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::UpdaterSetChannel { channel })
-                .await?
-            {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(updater_rpc::SetChannel { channel }).await;
         }
         self.0
             .run(move |rt| Ok(rt.set_update_channel(channel)?))
@@ -49,13 +42,7 @@ impl UpdaterApi<'_> {
 
     pub(crate) async fn set_auto_check(&self, enabled: bool) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::UpdaterSetAutoCheck { enabled })
-                .await?
-            {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(updater_rpc::SetAutoCheck { enabled }).await;
         }
         self.0
             .run(move |rt| Ok(rt.set_auto_check_updates(enabled)?))
@@ -64,13 +51,9 @@ impl UpdaterApi<'_> {
 
     pub(crate) async fn set_auto_download(&self, enabled: bool) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::UpdaterSetAutoDownload { enabled })
-                .await?
-            {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc
+                .call_async(updater_rpc::SetAutoDownload { enabled })
+                .await;
         }
         self.0
             .run(move |rt| Ok(rt.set_auto_download_updates(enabled)?))
@@ -79,13 +62,7 @@ impl UpdaterApi<'_> {
 
     pub(crate) async fn ignore_build(&self, build_id: Option<String>) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::UpdaterIgnoreBuild { build_id })
-                .await?
-            {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(updater_rpc::IgnoreBuild { build_id }).await;
         }
         self.0
             .run(move |rt| Ok(rt.set_ignored_update_build(build_id)?))
@@ -94,10 +71,7 @@ impl UpdaterApi<'_> {
 
     pub(crate) async fn check_now(&self) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_async(RpcRequest::UpdaterCheckNow).await? {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(updater_rpc::CheckNow).await;
         }
         self.0
             .run(|rt| {
@@ -109,26 +83,14 @@ impl UpdaterApi<'_> {
 
     pub(crate) async fn start_download(&self) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::UpdaterStartDownload)
-                .await?
-            {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(updater_rpc::StartDownload).await;
         }
         self.0.run(|rt| Ok(rt.start_update_download()?)).await
     }
 
     pub(crate) async fn cancel_download(&self) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::UpdaterCancelDownload)
-                .await?
-            {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(updater_rpc::CancelDownload).await;
         }
         self.0
             .run(|rt| {
@@ -140,19 +102,7 @@ impl UpdaterApi<'_> {
 
     pub(crate) async fn apply_ready(&self, reopen_ui: bool) -> AppResult<UpdaterApplyOutcome> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::UpdaterApplyReady { reopen_ui })
-                .await?
-            {
-                RpcResponse::UpdaterApplied {
-                    restarting,
-                    opened_path,
-                } => Ok(UpdaterApplyOutcome {
-                    restarting,
-                    opened_path,
-                }),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(updater_rpc::ApplyReady { reopen_ui }).await;
         }
         self.0
             .run(move |rt| match rt.apply_ready_update(reopen_ui)? {

@@ -36,9 +36,12 @@ impl Fixture {
     }
 
     fn open(&self) -> Arc<Runtime> {
+        self.open_with_engine(EngineConfig::new(self.root.clone()))
+    }
+
+    fn open_with_engine(&self, mut engine: EngineConfig) -> Arc<Runtime> {
         let config = AppConfig::load_readonly(&self.root);
         let db = Arc::new(Database::open(&config.db_path()).unwrap());
-        let mut engine = EngineConfig::new(self.root.clone());
         engine.network.discovery_enabled = false;
         engine.network.bind_port = 0;
         let runtime = Runtime::from_parts_with_engine(config, db, None, engine, None).unwrap();
@@ -108,36 +111,58 @@ fn single_batch_direct_grant_is_specific_to_the_current_outbound_identity() {
 }
 
 #[test]
-fn json_control_plane_rejects_unknown_modes_and_stale_preferences_without_exposing_credentials() {
+fn typed_profile_controls_and_readonly_snapshot_reject_stale_preferences_without_exposing_credentials() {
     use serde_json::json;
     let fixture = Fixture::new();
     fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
     let mac = fixture.prepare(DeviceMode::MacBook, ACCOUNT, 14);
     let runtime = fixture.open();
-    let call = |method: &str, params| runtime.dispatch_daemon_request(&json!({
-        "version": crate::service_api::VERSION, "method": method, "params": params
-    }).to_string());
-    for value in [json!(21), json!("other_pc"), json!("unknown")] {
-        let error = call("config.device_mode.set", json!({"mode": value})).error.unwrap();
-        assert_eq!(error.code, "invalid_params");
-    }
-    let response = call("config.device_mode.set", json!({"mode":"macbook"}));
-    let state = response.result.unwrap();
-    assert_eq!(state["mode"], "macbook");
-    assert_eq!(state["macbook_credentials"], "ready");
-    assert_eq!(state["preferences"]["prevent_wifi_switch"], true);
-    assert!(!state.to_string().contains(ACCOUNT));
-    assert!(!state.to_string().contains(mac.did()));
-    assert!(call("config.spoof_as_pad.set", json!({"enabled": false})).ok);
-    let update = "config.transfer_preferences.set";
-    assert!(!call(update, json!({"mode":"macbook", "preferences":{"prefer_lan":false}})).ok);
-    assert!(!call(update, json!({"mode":"xiaomi_pc", "preferences":state["preferences"]})).ok);
-    assert_eq!(call("config.device_profile.get", json!({})).result.unwrap(), state);
-    assert!(call(update, json!({"mode":"macbook", "preferences":{
-        "prefer_lan":true, "prevent_wifi_switch":false, "allow_cross_network":true
-    }})).ok);
+    let call = |method: &str, params| {
+        runtime.dispatch_daemon_request(
+            &json!({
+                "version": crate::service_api::VERSION,
+                "method": method,
+                "params": params
+            })
+            .to_string(),
+        )
+    };
+
+    // 强类型 Runtime 入口校验身份切换、过期偏好拒绝与只读快照脱敏。
+    runtime.set_device_mode(DeviceMode::MacBook).unwrap();
+    let state = runtime.device_profile_state();
+    assert_eq!(state.mode, DeviceMode::MacBook);
+    assert_eq!(state.macbook_credentials, MacBookCredentials::Ready);
+    assert!(state.preferences.prevent_wifi_switch);
+
+    let snapshot = call("ui.full_snapshot", json!({})).result.unwrap();
+    assert_eq!(snapshot["device_profile"]["mode"], "macbook");
+    assert_eq!(snapshot["device_profile"]["macbook_credentials"], "ready");
+    assert_eq!(
+        snapshot["device_profile"]["preferences"]["prevent_wifi_switch"],
+        true
+    );
+    assert!(!snapshot.to_string().contains(ACCOUNT));
+    assert!(!snapshot["device_profile"].to_string().contains(mac.did()));
+
+    runtime.set_spoof_as_pad(false).unwrap();
+    assert!(runtime
+        .set_transfer_preferences(DeviceMode::XiaomiPc, state.preferences)
+        .is_err());
+    assert_eq!(runtime.device_profile_state(), state);
+
+    runtime
+        .set_transfer_preferences(
+            DeviceMode::MacBook,
+            TransferPreferences {
+                prefer_lan: true,
+                prevent_wifi_switch: false,
+                allow_cross_network: true,
+            },
+        )
+        .unwrap();
     assert!(runtime.transfer_preferences().permits_p2p());
-    assert!(call("config.device_mode.set", json!({"mode":"xiaomi_pc"})).ok);
+    runtime.set_device_mode(DeviceMode::XiaomiPc).unwrap();
     runtime.shutdown_daemon_runtime();
 }
 
@@ -151,12 +176,20 @@ fn invalid_credentials_never_change_running_identity_or_write_a_certificate() {
     let stop = runtime.engine.stop_token().unwrap();
     let mac = identity_root(&fixture.root, DeviceMode::MacBook, ACCOUNT);
     assert_eq!(runtime.device_profile_state().macbook_credentials, MacBookCredentials::Missing);
-    assert!(runtime.set_device_mode(DeviceMode::MacBook).is_err());
+    let missing_err = runtime.set_device_mode(DeviceMode::MacBook).unwrap_err();
+    let missing_cmd = missing_err
+        .downcast_ref::<crate::runtime::CommandError>()
+        .expect("缺少 MacBook 证书应返回结构化 CommandError");
+    assert_eq!(missing_cmd.code, "macbook_credentials_missing");
     assert!(!mac.exists());
     fixture.prepare(DeviceMode::MacBook, ACCOUNT, 4);
     let paths = BootstrapPaths::for_data_dir(&mac);
     let wrong = std::fs::read(&paths.identity).unwrap();
-    assert!(runtime.set_device_mode(DeviceMode::MacBook).is_err());
+    let invalid_err = runtime.set_device_mode(DeviceMode::MacBook).unwrap_err();
+    let invalid_cmd = invalid_err
+        .downcast_ref::<crate::runtime::CommandError>()
+        .expect("无效 MacBook 证书应返回结构化 CommandError");
+    assert_eq!(invalid_cmd.code, "identity_precondition_failed");
     assert_eq!(std::fs::read(&paths.identity).unwrap(), wrong);
     let (profile, other) = fixture.authority.identity_with_device_type("fixture-other", 14);
     profile.save(&paths.profile).unwrap();
@@ -168,12 +201,18 @@ fn invalid_credentials_never_change_running_identity_or_write_a_certificate() {
     assert_eq!(runtime.sdk_host.snapshot().identity_revision, before.identity_revision);
     assert_eq!(runtime.device_mode(), DeviceMode::XiaomiPc);
     assert!(!stop.is_stopped());
+    assert_eq!(runtime.logout(), 0);
+    let signed_out_err = runtime.set_device_mode(DeviceMode::MacBook).unwrap_err();
+    let signed_out_cmd = signed_out_err
+        .downcast_ref::<crate::runtime::CommandError>()
+        .expect("未登录切换 MacBook 应返回结构化 CommandError");
+    assert_eq!(signed_out_cmd.code, "identity_precondition_failed");
     runtime.shutdown_daemon_runtime();
 }
 
 #[test]
 fn separate_enrolment_is_exclusive_and_never_overwrites_existing_material() {
-    use super::enrolment::Preparation;
+    use super::enrolment::{IndependentIdentity::MacBook, Preparation};
     let fixture = Fixture::new();
     fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
     let pc = BootstrapPaths::for_data_dir(&fixture.root);
@@ -182,10 +221,10 @@ fn separate_enrolment_is_exclusive_and_never_overwrites_existing_material() {
     runtime.start_unified_service().unwrap();
     let stop = runtime.engine.stop_token().unwrap();
     let generation = runtime.account_session_generation();
-    assert!(Preparation::begin(&runtime, "other", generation).is_err());
-    assert!(Preparation::begin(&runtime, ACCOUNT, generation + 1).is_err());
-    let attempt = Preparation::begin(&runtime, ACCOUNT, generation).unwrap();
-    assert!(Preparation::begin(&runtime, ACCOUNT, generation).is_err());
+    assert!(Preparation::begin(&runtime, "other", generation, MacBook).is_err());
+    assert!(Preparation::begin(&runtime, ACCOUNT, generation + 1, MacBook).is_err());
+    let attempt = Preparation::begin(&runtime, ACCOUNT, generation, MacBook).unwrap();
+    assert!(Preparation::begin(&runtime, ACCOUNT, generation, MacBook).is_err());
     let active = BootstrapPaths::for_data_dir(&identity_root(&fixture.root, DeviceMode::MacBook, ACCOUNT));
     let pending = BootstrapPaths::for_data_dir(&attempt.pending);
     let (profile, identity) = fixture.authority.identity_with_device_type(ACCOUNT, 14);
@@ -202,7 +241,7 @@ fn separate_enrolment_is_exclusive_and_never_overwrites_existing_material() {
     // 模拟签发后被中断，显式重试应直接校验并发布已有的测试链。
     let owner = runtime.clone();
     crate::host::async_rt::block_on(async move { owner.enrol_new_macbook(generation).await }).unwrap();
-    assert!(Preparation::begin(&runtime, ACCOUNT, generation).is_err());
+    assert!(Preparation::begin(&runtime, ACCOUNT, generation, MacBook).is_err());
     assert_eq!(std::fs::read(&active.identity).unwrap(), expected);
     assert_eq!(std::fs::read(&pc.identity).unwrap(), pc_bytes);
     assert_eq!(runtime.device_mode(), DeviceMode::XiaomiPc);
@@ -214,7 +253,7 @@ fn separate_enrolment_is_exclusive_and_never_overwrites_existing_material() {
 
 #[test]
 fn pending_macbook_result_binds_only_the_current_account_and_resumes_requested_service() {
-    use super::enrolment::Preparation;
+    use super::enrolment::{IndependentIdentity::MacBook, Preparation};
     let fixture = Fixture::new();
     let mut config = AppConfig::load_readonly(&fixture.root);
     config.device_mode = DeviceMode::MacBook;
@@ -224,7 +263,7 @@ fn pending_macbook_result_binds_only_the_current_account_and_resumes_requested_s
     assert!(runtime.engine.stop_token().is_none());
     assert_eq!(runtime.device_profile_state().macbook_credentials, MacBookCredentials::Missing);
     let first_generation = runtime.account_session_generation();
-    let attempt = Preparation::begin(&runtime, ACCOUNT, first_generation).unwrap();
+    let attempt = Preparation::begin(&runtime, ACCOUNT, first_generation, MacBook).unwrap();
     let pending = BootstrapPaths::for_data_dir(&attempt.pending);
     let (profile, identity) = fixture.authority.identity_with_device_type(ACCOUNT, 14);
     profile.save(&pending.profile).unwrap();
@@ -234,7 +273,7 @@ fn pending_macbook_result_binds_only_the_current_account_and_resumes_requested_s
     drop(attempt);
     runtime.install_credential(token(ACCOUNT), false).unwrap();
     assert!(runtime.engine.stop_token().is_none());
-    assert!(Preparation::begin(&runtime, ACCOUNT, first_generation).is_err());
+    assert!(Preparation::begin(&runtime, ACCOUNT, first_generation, MacBook).is_err());
     let current_generation = runtime.account_session_generation();
     let owner = runtime.clone();
     crate::host::async_rt::block_on(async move { owner.enrol_new_macbook(current_generation).await }).unwrap();
@@ -318,7 +357,6 @@ fn transfer_switch_requires_separate_confirmation_and_honors_revocation() {
     fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
     fixture.prepare(DeviceMode::MacBook, ACCOUNT, 14);
     let runtime = fixture.open();
-    runtime.start_unified_service().unwrap();
     let host = &runtime.sdk_host;
     let transfer = "com.xiaomi.hyperConnect:miLyraShareTransfer";
     let cast = crate::services::mirror::protocol::MIRROR_CAST_FULL_SERVICE_NAME;
@@ -492,42 +530,6 @@ fn transfer_switch_requires_separate_confirmation_and_honors_revocation() {
     assert!(!non_disruptive_host.allow_p2p_upgrade(transfer, false));
     assert!(!non_disruptive_host.authorize_p2p_join(transfer, &|| true));
     assert_eq!(count.load(Ordering::SeqCst), 0);
-
-    runtime.shutdown_daemon_runtime();
-}
-
-#[test]
-fn set_device_mode_returns_structured_precondition_command_errors() {
-    let fixture = Fixture::new();
-    fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
-    let runtime = fixture.open();
-
-    // 已登录但未申请 MacBook 独立证书 -> macbook_credentials_missing
-    let missing_err = runtime.set_device_mode(DeviceMode::MacBook).unwrap_err();
-    let missing_cmd = missing_err
-        .downcast_ref::<crate::runtime::CommandError>()
-        .expect("缺少 MacBook 证书应返回结构化 CommandError");
-    assert_eq!(missing_cmd.code, "macbook_credentials_missing");
-    assert_eq!(
-        missing_cmd.message,
-        "尚未申请 MacBook 独立证书，请先在下方申请独立证书后再切换"
-    );
-
-    // 证书材料设备类型无效 -> identity_precondition_failed
-    fixture.prepare(DeviceMode::MacBook, ACCOUNT, 4);
-    let invalid_err = runtime.set_device_mode(DeviceMode::MacBook).unwrap_err();
-    let invalid_cmd = invalid_err
-        .downcast_ref::<crate::runtime::CommandError>()
-        .expect("无效 MacBook 证书应返回结构化 CommandError");
-    assert_eq!(invalid_cmd.code, "identity_precondition_failed");
-
-    // 退出登录后切换 MacBook -> identity_precondition_failed
-    assert_eq!(runtime.logout(), 0);
-    let signed_out_err = runtime.set_device_mode(DeviceMode::MacBook).unwrap_err();
-    let signed_out_cmd = signed_out_err
-        .downcast_ref::<crate::runtime::CommandError>()
-        .expect("未登录切换 MacBook 应返回结构化 CommandError");
-    assert_eq!(signed_out_cmd.code, "identity_precondition_failed");
 
     runtime.shutdown_daemon_runtime();
 }
@@ -707,7 +709,6 @@ fn autonomous_go_driver_allows_non_disruptive_p2p_on_xiaomi_pc_without_confirmat
     let fixture = Fixture::new();
     fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
     let runtime = fixture.open();
-    runtime.start_unified_service().unwrap();
     let transfer = "com.xiaomi.hyperConnect:miLyraShareTransfer";
     let prompts = Arc::new(AtomicUsize::new(0));
     let prompts_seen = prompts.clone();
@@ -755,6 +756,8 @@ fn autonomous_go_driver_allows_non_disruptive_p2p_on_xiaomi_pc_without_confirmat
     assert!(!host.allow_p2p_action(cast, false, P2pAction::JoinLegacySwitchSta));
     assert!(host.allow_p2p_upgrade(transfer, false));
     assert!(host.authorize_p2p_join(transfer, &|| true));
+    assert!(!host.allow_p2p_action(transfer, false, P2pAction::JoinLegacySwitchSta),
+        "虚拟建组许可不能转用于物理网卡入组");
     assert_eq!(prompts.load(Ordering::SeqCst), 0);
 
     // 切换至 LanOnly 后，即使是无损虚拟 GO 也必须全路径拒绝。

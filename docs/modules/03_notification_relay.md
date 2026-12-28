@@ -6,7 +6,8 @@
 > - `src/services/notify_trans/mod.rs`：`MessageEntity` 封装、方法常量、默认订阅列表、加解密数据结构定义
 > - `src/services/notify_trans/client.rs`：握手状态机、阶段流转（`exc_key → key_callback → ack_key → sub → ready`）与重试退避
 > - `src/services/notify_trans/delivery.rs`：局域网与云端解密后的共同接收入口、通知指纹去重与一次性入库
-> - `src/runtime/notifications.rs`：已入库通知的桌面展示，不再次回报接收 API
+> - `src/runtime/notifications.rs` 管理桌面提醒设置，展示已入库的手机通知，不再次回报接收 API。
+> - `src/host/notification_preferences.rs` 定义通知分类、持久化字段和弹窗判定规则。
 > - `src/host/app_icon_cache.rs`：小米应用商店图标解析、异步抓取、磁盘缓存与失败冷却
 > - `src/host/notify.rs`：系统桌面通知推送（`notify-rust`）、验证码提取与操作按钮
 > - `src/host/notify/phone.rs`：来源应用名称映射、手机通知标题与应用图片
@@ -228,6 +229,15 @@ com.xingin.xhs, com.eg.android.AlipayGphone, tv.danmaku.bili
 3. **跨网段兜底与去重**：当手机与电脑不在同一局域网或局域网 Topic 尚未建链时，通知经 MiPush 云端加密下发。两条通道解密后均进入 `NotifyTransService::publish_notification`，先过滤和去重，再写入一次历史，最后调用展示钩子；桌面展示不再次调用 `notify_trans.report`。
 4. **消息身份**：使用设备身份、应用、消息序号、通知 ID/Key、通知时间、类别、标题、正文和验证码判断重放，忽略设备名称、发送目标和点击路由参数的通道差异。最近 60 秒保留最多 128 条指纹；并发通道也只允许一条入库和展示。相同文字的新序号、新通知时间或更新正文继续接收，不能仅按标题和正文去重。
 5. **历史边界**：修复后的接收逻辑不修改已保存的历史。旧版本因服务入库后又经展示回调二次回报而产生的重复行仍保留；验证时检查新通知的新增条数。
+
+## 4.6 桌面通知业务级开关
+
+「设置 → 通用 → 桌面提醒」提供剪贴板、小米互传、通知流转、设备查找四个分类开关。关闭「系统桌面通知」会隐藏分项，重新开启时恢复原有选择。单独关闭弹窗不影响剪贴板同步与历史、互传收发、手机通知入库、设备响铃或托盘闪烁。
+
+- `NotificationPreferences` 同时保存总开关和各分类原值。`config.json`、设置 IPC 快照和只读 `ui.full_snapshot` 沿用顶层的 `notifications_enabled` 与四个 `*_notification_enabled` 字段。旧配置缺字段时默认开启。某个字段出现非布尔值时仅关闭该项，保留设备身份与其他设置。
+- `SettingsApi::set_notifications` 和 `set_notification_category` 支持进程内调用及 `SettingsRpc::SetBool`。分项通过 `BoolSettingKey::NotificationCategory` 携带分类。运行时串行保存单项变更并发布 `Domain::Settings`，不重配互联服务或重新广播。JSON v1 仅提供只读诊断。
+- `bootstrap.rs` 向宿主注入读取当前偏好的回调。各入口在 `host::notify::deliver` 中通过 `NotificationPreferences::allows` 同时检查总开关和分项。策略尚未安装、运行时已释放或配置锁不可读时跳过弹窗。
+
 ---
 
 ## 5. 调试排查与真机联调指引

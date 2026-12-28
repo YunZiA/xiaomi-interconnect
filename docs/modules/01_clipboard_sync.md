@@ -243,6 +243,7 @@ stateDiagram-v2
 - **远端事件去重**：进程内事件流保留最近 64 条记录（`MAX_RECENT_XIAOMI_EVENTS`），在 4 秒窗口（`XIAOMI_EVENT_DEDUP_WINDOW`）内视为重复并丢弃。
 - **SQLite 历史治理**：`clipboard.db` 保存历史条目，支持收藏置顶；保留周期选项为 1 小时 / 12 小时 / 24 小时 / 7 天 / 30 天（`RETENTION_OPTIONS`），默认 12 小时（43200 s），运行时边界 `clamp(1h, 30d)`。
 - **临时免记录**：`clipboard.set_polling_suspended` 与 `clipboard.cleanup_ephemeral` 提供暂停轮询与清理临时条目。
+- **桌面弹窗开关**：「设置 → 通用 → 桌面提醒 → 剪贴板」控制收到文本、媒体开始接收及媒体/文件接收完成的桌面通知，不影响剪贴板同步、写入与历史入库，也不影响「状态栏图标闪烁」。详见[模块 03](03_notification_relay.md#46-桌面通知业务级开关)。
 
 ---
 
