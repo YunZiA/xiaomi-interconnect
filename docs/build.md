@@ -75,7 +75,9 @@ rustup default stable
 
 ### Linux RPM 打包
 
-Release 工作流在 Debian 容器中复用 `amd64`、`arm64`、`loong64` 和 `riscv64` 的 DEB 安装目录生成 RPM，并将校验值写入各架构的 `.sha256` 和发布页的 `SHA256SUMS.txt`。本地完成 Linux 打包后，可在 Debian / Ubuntu 上执行以下命令，RPM 默认输出到 DEB 所在目录。
+自托管 Linux 运行器负责生成 amd64 的 DEB、tar.gz 和可选的 AppImage，无需安装 Docker。GitHub 托管运行器从 `linux-deb` 生成 `linux-rpm`（含 `.rpm.sha256`）。ARM64、LoongArch64 和 RISC-V 64 分别交叉构建并上传到 `linux-cross-arm64`、`linux-cross-loong64` 和 `linux-cross-riscv64`，各自的 `.sha256` 包含 RPM 校验值。Release 汇总全部安装包到 `SHA256SUMS.txt`。
+
+本地完成 Linux 打包后，可在 Debian / Ubuntu 上执行以下命令，RPM 默认输出到 DEB 所在目录。
 
 ```bash
 sudo apt install rpm rpm2cpio cpio

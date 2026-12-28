@@ -177,7 +177,8 @@ jobs:
       - name: Download Linux cross artifacts
         uses: actions/download-artifact@v8
         with:
-          name: linux-cross-dist
+          pattern: linux-cross-*
+          merge-multiple: true
           path: release-assets
 
       - name: Download Windows artifacts
