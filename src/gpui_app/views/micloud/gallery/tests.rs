@@ -4,6 +4,24 @@ use crate::gpui_app::store::test_support::TestBackend;
 use gpui::TestAppContext;
 
 #[gpui::test]
+fn locked_gallery_never_starts_an_upload_or_prompts_for_files(cx: &mut TestAppContext) {
+    let backend = TestBackend::new();
+    let (page, cx) = cx.add_window_view(|_, cx| {
+        let services =
+            ViewServices::with_snapshot(backend.client.clone(), AppSnapshot::default(), cx);
+        services.update_cloud(cx, false, |snapshot| snapshot.lock_content());
+        CloudGalleryView::new(services, cx)
+    });
+    cx.run_until_parked();
+    page.update(cx, |page, cx| {
+        assert!(!page.can_upload(cx));
+        page.prompt_and_upload_cloud_media(cx);
+        assert!(page.busy_message(cx).is_none());
+    });
+    assert!(!cx.did_prompt_for_paths());
+}
+
+#[gpui::test]
 fn empty_tabs_and_long_album_names_respect_the_page_edges(cx: &mut TestAppContext) {
     let backend = TestBackend::new();
     let (view, cx) = cx.add_window_view(|_, cx| {

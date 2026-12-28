@@ -14,6 +14,8 @@ pub(crate) struct CloudStore {
     runtime: Entity<RuntimeStore>,
     feedback: Entity<FeedbackBus>,
     account_generation: u64,
+    /// 首次读盘结束前保留起始快照的弱引用。期间的同步请求合并为一次，等本地传输记录就绪再发起。
+    cache_baseline: Option<std::sync::Weak<CloudSnapshot>>,
     syncing: bool,
     auth: authorization::Verification,
     error: Option<CloudSyncNotice>,
@@ -86,6 +88,7 @@ impl CloudStore {
             runtime,
             feedback,
             account_generation: generation,
+            cache_baseline: None,
             syncing: false,
             auth: Default::default(),
             error: None,
@@ -94,7 +97,7 @@ impl CloudStore {
         store
     }
 
-    /// 读盘期间若发生换号、同步或本地写入，迟到的旧缓存不能覆盖新状态。
+    /// 读盘期间若发生换号或本地写入，迟到的旧缓存不能覆盖新状态。
     fn load_cache(&mut self, cx: &mut Context<Self>) {
         let runtime = self.runtime.read(cx);
         let account = runtime.snapshot();
@@ -103,28 +106,43 @@ impl CloudStore {
             user_id: uid.clone(),
             ..Default::default()
         });
+        self.cache_baseline = None;
         if !account.logged_in || uid.is_empty() {
             return;
         }
         let client = runtime.client();
-        let generation = client.account().generation();
-        let baseline = Arc::downgrade(&self.snapshot);
+        let session = client.cloud().session(&uid);
+        let generation = self.account_generation;
+        self.cache_baseline = Some(Arc::downgrade(&self.snapshot));
         cx.spawn(async move |this, cx| {
-            let reader = client.clone();
-            let cached = cx.background_executor()
-                .spawn(async move { reader.cloud().load_snapshot(&uid) })
+            let cached = cx
+                .background_executor()
+                .spawn(async move { client.cloud().load_snapshot(&uid) })
                 .await;
-            if let Some(cached) = cached {
-                let _ = this.update(cx, |store, cx| {
-                    if client.account().generation() == generation && !store.syncing
-                        && baseline.ptr_eq(&Arc::downgrade(&store.snapshot))
-                    {
-                        store.snapshot = Arc::new(cached);
-                        cx.notify();
-                    }
-                });
-            }
-        }).detach();
+            let _ = this.update(cx, |store, cx| {
+                if store.account_generation != generation {
+                    return;
+                }
+                let current = session.is_current();
+                let pending = store.finish_cache_load(cached.filter(|_| current));
+                if pending && current {
+                    store.sync_all(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 仅在读盘期间尚未修改过快照时接纳缓存。即使没有缓存，也要唤起等待的首次同步。
+    fn finish_cache_load(&mut self, cached: Option<CloudSnapshot>) -> bool {
+        let Some(baseline) = self.cache_baseline.take() else {
+            return false;
+        };
+        if let Some(cached) = cached.filter(|_| baseline.ptr_eq(&Arc::downgrade(&self.snapshot))) {
+            self.snapshot = Arc::new(cached);
+        }
+        std::mem::take(&mut self.syncing)
     }
 
     pub(crate) fn snapshot(&self) -> Arc<CloudSnapshot> {
@@ -212,6 +230,11 @@ impl CloudStore {
     pub(crate) fn sync_all(&mut self, cx: &mut Context<Self>) {
         self.align_account(cx);
         if self.syncing || self.auth.busy {
+            return;
+        }
+        if self.cache_baseline.is_some() {
+            self.syncing = true;
+            cx.notify();
             return;
         }
         self.auth = Default::default();
@@ -308,6 +331,68 @@ mod tests {
             .to_vec();
         snapshot.sync_errors.e2ee_modules = snapshot.sync_errors.modules.clone();
         snapshot
+    }
+
+    #[gpui::test]
+    fn first_sync_waits_for_local_transfer_history(cx: &mut TestAppContext) {
+        let uid = "example-startup-user";
+        let backend = TestBackend::with_cloud_account(uid);
+        let owner = cx.new(|cx| {
+            let initial = AppSnapshot {
+                logged_in: true,
+                account_user_id: uid.into(),
+                ..Default::default()
+            };
+            ViewServices::with_snapshot(backend.client.clone(), initial, cx)
+        });
+        owner.update(cx, |services, cx| {
+            services.sync_cloud_all(cx);
+            services.sync_cloud_all(cx);
+            services.cloud.update(cx, |store, _| {
+                assert!(store.syncing());
+                let mut cached = CloudSnapshot {
+                    user_id: uid.into(),
+                    ..Default::default()
+                };
+                cached.transfers.push(Default::default());
+                assert!(store.finish_cache_load(Some(cached)));
+                assert_eq!(store.snapshot.transfers.len(), 1);
+                assert!(!store.syncing());
+                assert!(!store.finish_cache_load(None));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn only_authorization_errors_clear_the_current_grant(cx: &mut TestAppContext) {
+        let uid = "example-cloud-user";
+        let backend = TestBackend::with_cloud_account(uid);
+        let owner = cx.new(|cx| {
+            let initial = AppSnapshot {
+                logged_in: true,
+                account_user_id: uid.into(),
+                ..Default::default()
+            };
+            ViewServices::with_snapshot(backend.client.clone(), initial, cx)
+        });
+        owner.update(cx, |services, cx| {
+            services.update_cloud(cx, false, |snapshot| {
+                snapshot.e2ee_enabled = true;
+                snapshot.authorization_id = Some(7);
+                snapshot.medias.push(Default::default());
+            });
+            let session = services.cloud_session(cx);
+            let edit = Err::<(), _>(AppError::PreconditionFailed("不支持编辑子笔记".into()));
+            assert!(services.accept_cloud_result(&session, &edit, cx));
+            let snapshot = services.cloud_snapshot(cx);
+            assert_eq!(snapshot.content_scope(), CloudContentScope::Authorized(7));
+            assert_eq!(snapshot.medias.len(), 1);
+            let revoked = Err::<(), _>(AppError::CloudAuthorizationRequired("授权失效".into()));
+            assert!(!services.accept_cloud_result(&session, &revoked, cx));
+            let snapshot = services.cloud_snapshot(cx);
+            assert_eq!(snapshot.content_scope(), CloudContentScope::Locked);
+            assert!(snapshot.medias.is_empty());
+        });
     }
 
     #[test]

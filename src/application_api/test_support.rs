@@ -15,6 +15,27 @@ impl TestBackend {
         Self::open(directory)
     }
 
+    /// 为需要核对账号代次的回调安装虚构凭据，不启动发现或云同步。
+    pub(crate) fn with_cloud_account(uid: &str) -> Self {
+        use crate::continuity::identity::account::{ServiceToken, XIAOMI_ACCOUNT_SID};
+        let backend = Self::new();
+        let token = ServiceToken {
+            sid: XIAOMI_ACCOUNT_SID.into(),
+            user_id: uid.into(),
+            service_token: "example-service".into(),
+            c_user_id: "example-user".into(),
+            ssecurity: "example-security".into(),
+            pass_token: Some("example-pass".into()),
+            user_name: Some("示例".into()),
+        };
+        backend
+            .client
+            .test_runtime()
+            .install_credential(token, false)
+            .unwrap();
+        backend
+    }
+
     fn open(directory: std::path::PathBuf) -> Self {
         let runtime = crate::runtime::Runtime::open_for_test(&directory).expect("打开测试运行时");
         let mut client = AppClient::new(runtime);

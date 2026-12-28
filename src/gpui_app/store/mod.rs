@@ -78,7 +78,7 @@ impl ViewServices {
         self.cloud.read(cx).session(cx)
     }
 
-    /// 迟到结果不能覆盖新授权。云内容接口用前置条件错误报告需要重新验证的状态。
+    /// 迟到结果不能覆盖新授权。只有明确的授权错误才撤下内容，编辑限制由原操作展示。
     pub(crate) fn accept_cloud_result<T: 'static, R>(
         &self,
         session: &CloudSession,
@@ -92,7 +92,7 @@ impl ViewServices {
         {
             return false;
         }
-        if matches!(result, Err(AppError::PreconditionFailed(_))) {
+        if matches!(result, Err(AppError::CloudAuthorizationRequired(_))) {
             self.cloud.update(cx, |store, cx| store.lock_content(cx));
             return false;
         }

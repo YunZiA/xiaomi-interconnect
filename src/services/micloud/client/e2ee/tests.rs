@@ -140,7 +140,15 @@ async fn unsupported_composite_writes_do_not_publish_partial_changes() {
         ),
     ] {
         let original = entry.clone();
-        assert!(client.seal_entry(&mut entry, todo).await.is_err());
+        let err = client.seal_entry(&mut entry, todo).await.unwrap_err();
+        assert!(super::super::cloud_e2ee_notice(&err).is_none());
+        let message = super::super::cloud_edit_notice(&err).unwrap();
+        assert!(message.contains(if todo {
+            "复合加密待办"
+        } else {
+            "子笔记"
+        }));
+        assert!(client.checked_keys().unwrap().is_some());
         assert_eq!(entry, original);
     }
 }

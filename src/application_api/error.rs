@@ -39,6 +39,8 @@ pub(crate) enum AppError {
     FileAlreadyExists,
     /// 前置条件未满足（如未申请 MacBook 独立证书或身份档案状态异常）。
     PreconditionFailed(String),
+    /// 云内容的授权已失效或被拒绝，界面必须撤下该授权下的内容。
+    CloudAuthorizationRequired(String),
     /// 远程文件通道连接失败，保留面向用户的中文失败原因。
     RemoteFileConnectFailed(String),
     Internal(String),
@@ -212,9 +214,9 @@ impl std::fmt::Display for AppError {
             Self::Cancelled => "操作已取消",
             Self::InvalidInput => "请检查输入内容或所选设备",
             Self::FileAlreadyExists => "目标已存在，请换一个名称",
-            Self::PreconditionFailed(message) | Self::RemoteFileConnectFailed(message) => {
-                message.as_str()
-            }
+            Self::PreconditionFailed(message)
+            | Self::CloudAuthorizationRequired(message)
+            | Self::RemoteFileConnectFailed(message) => message.as_str(),
             Self::Internal(code) if code == "macbook_enrolment_failed" => {
                 "无法完成申请，请检查账号、网络和独立档案状态。已有证书不会被覆盖"
             }

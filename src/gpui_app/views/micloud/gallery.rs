@@ -50,6 +50,8 @@ pub(crate) struct CloudGalleryView {
     album_create_open: bool,
     album_new_input: Entity<TextInput>,
     gallery_busy_id: Option<String>,
+    /// 区分文件选择器和上传回调，旧任务不得清掉新账号或新授权下的上传提示。
+    upload_generation: u64,
     gallery_subtab: CloudGalleryTab,
     lightbox_media_id: Option<String>,
     lightbox_info_open: bool,
@@ -89,6 +91,7 @@ impl CloudGalleryView {
                 this.lightbox_media_id = None;
                 this.lightbox_info_open = false;
                 this.gallery_busy_id = None;
+                this.upload_generation = this.upload_generation.wrapping_add(1);
                 this.gallery_scope_menu_open = false;
                 this.album_create_open = false;
                 this.confirm.clear();
@@ -109,6 +112,7 @@ impl CloudGalleryView {
             album_create_open: false,
             album_new_input,
             gallery_busy_id: None,
+            upload_generation: 0,
             gallery_subtab: CloudGalleryTab::Photos,
             lightbox_media_id: None,
             lightbox_info_open: false,
@@ -223,6 +227,7 @@ impl CloudGalleryView {
         let layout = PageLayout::new(window_width);
         let subtab = self.gallery_subtab;
         let snapshot = self.cloud_snapshot(cx);
+        let can_upload = self.can_upload(cx);
         self.refresh_index(&snapshot);
         let active_album_name = self.index.album_name.clone();
 
@@ -340,11 +345,12 @@ impl CloudGalleryView {
                                     ButtonSize::Sm,
                                     palette,
                                 )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
+                                .when(!can_upload, |button| button.opacity(0.4).cursor_default())
+                                .when(can_upload, |button| {
+                                    button.on_click(cx.listener(|this, _, _, cx| {
                                         this.prompt_and_upload_cloud_media(cx);
-                                    },
-                                )),
+                                    }))
+                                }),
                             )
                             .child(PageLayout::trailing_icon(
                                 ui_icon_button(

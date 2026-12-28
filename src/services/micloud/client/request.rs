@@ -12,6 +12,8 @@ pub(super) enum CloudSyncReason {
     Unavailable,
     /// 云端明确拒绝访问端到端加密的内容（11008），与可重试的状态不匹配（80005）分开处理。
     E2eeRequired,
+    /// 当前记录无法无损改写，保留授权并向用户说明具体限制。
+    EditUnsupported,
     Unsupported,
     InvalidState,
     Internal,
@@ -24,7 +26,7 @@ impl CloudSyncReason {
             Self::Timeout => "timeout",
             Self::Transport => "transport",
             Self::Unavailable => "service_unavailable",
-            Self::E2eeRequired | Self::Unsupported => "not_supported",
+            Self::E2eeRequired | Self::EditUnsupported | Self::Unsupported => "not_supported",
             Self::InvalidState => "invalid_state",
             Self::Internal => "internal",
         }
@@ -61,6 +63,12 @@ impl std::error::Error for CloudTaggedError {
 pub(crate) fn cloud_e2ee_notice(error: &anyhow::Error) -> Option<&str> {
     let tagged = error.downcast_ref::<CloudTaggedError>()?;
     (tagged.reason == CloudSyncReason::E2eeRequired).then_some(&tagged.message)
+}
+
+/// 只透传客户端为复合记录生成的编辑提示，其他错误继续由应用层脱敏。
+pub(crate) fn cloud_edit_notice(error: &anyhow::Error) -> Option<&str> {
+    let tagged = error.downcast_ref::<CloudTaggedError>()?;
+    (tagged.reason == CloudSyncReason::EditUnsupported).then_some(&tagged.message)
 }
 
 fn e2ee_rejection(content: Option<&content_access::ContentWrites>) -> anyhow::Error {

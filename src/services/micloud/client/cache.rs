@@ -14,7 +14,7 @@ pub fn micloud_thumbs_dir(data_dir: &Path) -> PathBuf {
     dir
 }
 
-fn protected_content(snap: &CloudSnapshot) -> bool {
+pub(super) fn protected_content(snap: &CloudSnapshot) -> bool {
     let encrypted = |value: &Value| !value["encryptInfo"].is_null();
     snap.content_scope() != CloudContentScope::Plain
         || snap
@@ -52,6 +52,10 @@ pub fn save_cached_cloud_snapshot(data_dir: &Path, snap: &CloudSnapshot) {
     }
     if protected_content(snap) {
         clear_cached_cloud_snapshot(data_dir, &snap.user_id);
+        return;
+    }
+    // IPC 调用方可能尚未载入旧数据，状态未知时不能用空快照覆盖本地历史。
+    if snap.sync_errors.content_unconfirmed {
         return;
     }
     let write = || {

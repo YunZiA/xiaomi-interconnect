@@ -163,6 +163,9 @@ pub struct CloudSyncErrors {
     pub e2ee_modules: Vec<String>,
     /// 至少一个失败模块沿用了当前账号的非空数据。
     pub retained_cache: bool,
+    /// 本轮未取得加密状态，普通内容只能沿用同账号旧缓存，禁止用本轮结果覆盖磁盘。
+    #[serde(default)]
+    pub(crate) content_unconfirmed: bool,
 }
 
 /// 同一账号内，只有相同的可读状态才可合并本地编辑或复用预览。

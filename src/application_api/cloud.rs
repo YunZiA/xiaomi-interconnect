@@ -219,6 +219,9 @@ impl CloudSession {
         }
         if let Err(error) = &result {
             if let Some(message) = micloud::cloud_e2ee_notice(error) {
+                return Err(AppError::CloudAuthorizationRequired(message.to_owned()));
+            }
+            if let Some(message) = micloud::cloud_edit_notice(error) {
                 return Err(AppError::PreconditionFailed(message.to_owned()));
             }
         }

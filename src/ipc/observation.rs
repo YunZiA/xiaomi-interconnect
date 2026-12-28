@@ -53,6 +53,7 @@ fn classify(error: &AppError) -> Reason {
         AppError::InvalidInput => Reason::InvalidInput,
         AppError::FileAlreadyExists => Reason::AlreadyExists,
         AppError::PreconditionFailed(_) => Reason::InvalidState,
+        AppError::CloudAuthorizationRequired(_) => Reason::Permission,
         AppError::RemoteFileConnectFailed(_) => Reason::Unavailable,
         AppError::Internal(_) => Reason::Internal,
     }

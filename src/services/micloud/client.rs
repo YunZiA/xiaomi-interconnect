@@ -60,7 +60,7 @@ mod thumbnails;
 mod note_images;
 mod notes;
 mod request;
-pub(crate) use request::cloud_e2ee_notice;
+pub(crate) use request::{cloud_e2ee_notice, cloud_edit_notice};
 mod snapshot;
 mod todo;
 

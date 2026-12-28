@@ -259,7 +259,18 @@ impl CloudGalleryView {
         .detach();
     }
 
+    pub(super) fn can_upload(&self, cx: &Context<Self>) -> bool {
+        self.content_scope != super::CloudContentScope::Locked
+            && self.cloud_snapshot(cx).content_scope() == self.content_scope
+            && self.busy_message(cx).is_none()
+    }
+
     pub(crate) fn prompt_and_upload_cloud_media(&mut self, cx: &mut Context<Self>) {
+        if !self.can_upload(cx) {
+            return;
+        }
+        self.upload_generation = self.upload_generation.wrapping_add(1);
+        let generation = self.upload_generation;
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -283,7 +294,10 @@ impl CloudGalleryView {
             if !session.is_current() {
                 return;
             }
-            let _ = this.update(cx, |this, cx| {
+            let started = this.update(cx, |this, cx| {
+                if generation != this.upload_generation || !this.can_upload(cx) {
+                    return false;
+                }
                 this.set_busy_message(
                     Some(format!(
                         "开始上传 {} 个文件，可到「传输列表」查看进度…",
@@ -292,13 +306,21 @@ impl CloudGalleryView {
                     cx,
                 );
                 cx.notify();
+                true
             });
+            if !matches!(started, Ok(true)) {
+                return;
+            }
             let res = client.upload_media(paths, group_id).await;
             let _ = this.update(cx, |this, cx| {
-                if !this.accept_cloud_result(&session, &res, cx) {
+                if generation != this.upload_generation {
                     return;
                 }
                 this.set_busy_message(None, cx);
+                cx.notify();
+                if !this.accept_cloud_result(&session, &res, cx) {
+                    return;
+                }
                 match res {
                     Ok((tasks, albums, medias)) => {
                         let count = tasks.len();

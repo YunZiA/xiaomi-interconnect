@@ -226,7 +226,7 @@ impl MiCloudAccountClient {
         let text = entry["content"].as_str().context("缺少云记录正文")?;
         if !entry["subNotes"].is_null() && entry["subNotes"] != "" {
             return Err(super::request::tagged_cloud_error(
-                super::request::CloudSyncReason::E2eeRequired,
+                super::request::CloudSyncReason::EditUnsupported,
                 "暂不支持编辑带子笔记的加密记录，原件未修改",
             ));
         }
@@ -234,7 +234,7 @@ impl MiCloudAccountClient {
         let identical = entry[preview].as_str() == Some(text);
         if todo && !identical {
             return Err(super::request::tagged_cloud_error(
-                super::request::CloudSyncReason::E2eeRequired,
+                super::request::CloudSyncReason::EditUnsupported,
                 "暂不支持改写复合加密待办的正文，仍可切换完成状态",
             ));
         }
