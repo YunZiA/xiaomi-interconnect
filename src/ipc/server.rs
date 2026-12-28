@@ -1142,6 +1142,7 @@ async fn dispatch_request(
             Ok(RpcResponse::CloudFindDevice(updated))
         }
         RpcRequest::CloudSaveNote {
+            scope,
             uid,
             generation,
             existing,
@@ -1152,11 +1153,13 @@ async fn dispatch_request(
             let note = client
                 .cloud()
                 .session_with_generation(&uid, generation)
+                .with_content_scope(scope)
                 .save_note(existing, subject, content, folder_id)
                 .await?;
             Ok(RpcResponse::CloudNote(note))
         }
         RpcRequest::CloudUpdateTodo {
+            scope,
             uid,
             generation,
             item,
@@ -1166,11 +1169,13 @@ async fn dispatch_request(
             let todo = client
                 .cloud()
                 .session_with_generation(&uid, generation)
+                .with_content_scope(scope)
                 .update_todo(item, title, done)
                 .await?;
             Ok(RpcResponse::CloudTodo(todo))
         }
         RpcRequest::CloudDownloadMedia {
+            scope,
             uid,
             generation,
             media,
@@ -1179,11 +1184,13 @@ async fn dispatch_request(
             let (path, task) = client
                 .cloud()
                 .session_with_generation(&uid, generation)
+                .with_content_scope(scope)
                 .download_media(media, dir)
                 .await?;
             Ok(RpcResponse::CloudDownloadedMedia { path, task })
         }
         RpcRequest::CloudUploadMedia {
+            scope,
             uid,
             generation,
             paths,
@@ -1192,6 +1199,7 @@ async fn dispatch_request(
             let (tasks, albums, media) = client
                 .cloud()
                 .session_with_generation(&uid, generation)
+                .with_content_scope(scope)
                 .upload_media(paths, album_id)
                 .await?;
             Ok(RpcResponse::CloudUploadedMedia {
@@ -1201,11 +1209,15 @@ async fn dispatch_request(
             })
         }
         RpcRequest::CloudSimpleCommand {
+            scope,
             uid,
             generation,
             op,
         } => {
-            let session = client.cloud().session_with_generation(&uid, generation);
+            let session = client
+                .cloud()
+                .session_with_generation(&uid, generation)
+                .with_content_scope(scope);
             match op {
                 CloudSimpleOp::CreateAlbum { name } => {
                     Ok(RpcResponse::CloudAlbum(session.create_album(name).await?))
@@ -1231,6 +1243,9 @@ async fn dispatch_request(
                 }
                 CloudSimpleOp::GetNoteImage { id } => {
                     Ok(RpcResponse::Text(session.get_note_image(id).await?))
+                }
+                CloudSimpleOp::GetMediaThumbnail { id } => {
+                    Ok(RpcResponse::Text(session.get_media_thumbnail(id).await?))
                 }
                 CloudSimpleOp::UploadNoteImage { data } => {
                     Ok(RpcResponse::Text(session.upload_note_image(data).await?))

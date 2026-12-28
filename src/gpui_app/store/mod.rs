@@ -77,6 +77,27 @@ impl ViewServices {
     pub(crate) fn cloud_session(&self, cx: &App) -> CloudSession {
         self.cloud.read(cx).session(cx)
     }
+
+    /// 迟到结果不能覆盖新授权。云内容接口用前置条件错误报告需要重新验证的状态。
+    pub(crate) fn accept_cloud_result<T: 'static, R>(
+        &self,
+        session: &CloudSession,
+        result: &crate::application_api::AppResult<R>,
+        cx: &mut Context<T>,
+    ) -> bool {
+        use crate::application_api::{AppError, CloudContentScope};
+        if !session.is_current()
+            || session.content_scope == CloudContentScope::Locked
+            || session.content_scope != self.cloud_snapshot(cx).content_scope()
+        {
+            return false;
+        }
+        if matches!(result, Err(AppError::PreconditionFailed(_))) {
+            self.cloud.update(cx, |store, cx| store.lock_content(cx));
+            return false;
+        }
+        true
+    }
     pub(crate) fn begin_snapshot_command<T: 'static>(
         &self,
         domain: Domain,

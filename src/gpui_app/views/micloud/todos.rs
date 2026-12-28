@@ -31,6 +31,7 @@ pub(crate) struct CloudTodosView {
     services: ViewServices,
     confirm: ConfirmGuard,
     account_generation: u64,
+    content_scope: crate::application_api::CloudContentScope,
     todo_filter_done: Option<bool>,
     todo_search_input: Entity<TextInput>,
     todo_new_input: Entity<TextInput>,
@@ -67,13 +68,19 @@ impl CloudTodosView {
         })
         .detach();
         let account_generation = services.cloud.read(cx).account_generation();
+        let content_scope = services.cloud_snapshot(cx).content_scope();
         cx.observe(&services.cloud, |this, cloud, cx| {
             let generation = cloud.read(cx).account_generation();
-            if this.account_generation != generation {
+            let scope = cloud.read(cx).snapshot().content_scope();
+            if this.account_generation != generation || this.content_scope != scope {
+                let account_changed = this.account_generation != generation;
                 this.account_generation = generation;
+                this.content_scope = scope;
                 this.selected_todo_id = None;
                 this.confirm.clear();
-                this.todo_new_input.update(cx, |i, cx| i.clear(cx));
+                if account_changed {
+                    this.todo_new_input.update(cx, |i, cx| i.clear(cx));
+                }
                 this.todo_edit_input.update(cx, |i, cx| i.clear(cx));
                 this.todo_search_input.update(cx, |i, cx| i.clear(cx));
             }
@@ -84,6 +91,7 @@ impl CloudTodosView {
             services,
             confirm: Default::default(),
             account_generation,
+            content_scope,
             todo_filter_done: None,
             todo_search_input,
             todo_new_input,

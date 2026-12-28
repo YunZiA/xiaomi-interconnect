@@ -73,7 +73,7 @@ impl CloudNotesView {
                     .flex_1()
                     .min_w_0(),
             )
-            .when(!self.note_trash_mode, |row| {
+            .when(!self.note_trash_mode && self.editor_available(cx), |row| {
                 row.child(
                     editor::tool(
                         "note-sort-toggle-btn",

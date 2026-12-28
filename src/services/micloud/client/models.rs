@@ -165,12 +165,24 @@ pub struct CloudSyncErrors {
     pub retained_cache: bool,
 }
 
+/// 同一账号内，只有相同的可读状态才可合并本地编辑或复用预览。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum CloudContentScope {
+    #[default]
+    Plain,
+    Locked,
+    Authorized(u64),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CloudSnapshot {
     pub user_id: String,
     pub synced_at_ms: i64,
     /// 受保护快照仅供当前会话展示，禁止序列化到普通磁盘缓存。
     pub e2ee_enabled: bool,
+    /// 仅已授权的快照携带本次授权的随机标识，普通缓存和锁定状态均为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) authorization_id: Option<u64>,
     pub quota: CloudQuotaView,
     pub find_devices: Vec<CloudFindDeviceView>,
     pub todos: Vec<CloudTodoView>,
@@ -189,6 +201,35 @@ pub struct CloudSnapshot {
 }
 
 impl CloudSnapshot {
+    /// 缺少授权标识的受保护结果不能用于恢复编辑器，关闭提示也不会解锁。
+    pub(crate) fn content_scope(&self) -> CloudContentScope {
+        if !self.sync_errors.e2ee_modules.is_empty() {
+            CloudContentScope::Locked
+        } else if let Some(id) = self.authorization_id {
+            CloudContentScope::Authorized(id)
+        } else if self.e2ee_enabled {
+            CloudContentScope::Locked
+        } else {
+            CloudContentScope::Plain
+        }
+    }
+
+    /// 一次授权覆盖所有内容业务，任一分支发现失效都要撤回其他分支已返回的明文。
+    pub(crate) fn lock_content(&mut self) {
+        self.clear_content();
+        self.e2ee_enabled = true;
+        self.authorization_id = None;
+        for name in ["待办", "笔记", "已删除笔记", "相册", "已删除相册"] {
+            let errors = &mut self.sync_errors;
+            if !errors.modules.iter().any(|m| m == name) {
+                errors.modules.push(name.into());
+            }
+            if !errors.e2ee_modules.iter().any(|m| m == name) {
+                errors.e2ee_modules.push(name.into());
+            }
+        }
+    }
+
     /// 授权失效时，独立的配额与查找设备仍可使用。
     pub(crate) fn clear_content(&mut self) {
         self.todos.clear();

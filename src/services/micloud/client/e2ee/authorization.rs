@@ -10,6 +10,64 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::Arc};
 use zeroize::Zeroizing;
 
+/// 每个业务单独计数。游标为已收到的最小版本，首次令牌请求用 0 表示从最新版本开始。
+#[derive(Default)]
+struct KeyHistory {
+    keys: Versions,
+    total: Option<u64>,
+}
+
+impl KeyHistory {
+    fn cursor(&self) -> u64 {
+        self.keys.keys().next().copied().unwrap_or(0)
+    }
+
+    fn append(&mut self, response: &Value, page: Versions) -> Result<()> {
+        if let Some(count) = response.get("totalAppKeyCnt") {
+            let count = number(count)?;
+            ensure!(self.total.is_none_or(|n| n == count), "业务密钥总数已变化");
+            self.total = Some(count);
+        }
+        let total = self.total.context("授权响应缺少业务密钥总数")?;
+        let cursor = self.cursor();
+        let newest = page.keys().next_back().context("历史密钥分页为空")?;
+        ensure!(cursor == 0 || *newest < cursor, "历史密钥游标未前进");
+        ensure!(
+            (self.keys.len() + page.len()) as u64 <= total,
+            "业务密钥超出总数"
+        );
+        self.keys.extend(page);
+        ensure!(self.cursor() > 1 || self.complete(), "历史密钥不完整");
+        Ok(())
+    }
+
+    fn complete(&self) -> bool {
+        self.total == Some(self.keys.len() as u64)
+    }
+}
+
+#[test]
+fn rejects_missing_inconsistent_or_unreachable_counts_and_stalled_pages() {
+    let page = |v| Versions::from([(v, super::Secret::new(vec![0; 32]))]);
+    let mut history = KeyHistory::default();
+    assert!(history.append(&json!({}), page(3)).is_err());
+    history
+        .append(&json!({"totalAppKeyCnt":"2"}), page(3))
+        .unwrap();
+    assert!(!history.complete());
+    assert!(history
+        .append(&json!({"totalAppKeyCnt":1}), page(2))
+        .is_err());
+    assert!(history.append(&json!({}), Versions::new()).is_err());
+    assert!(history.append(&json!({}), page(3)).is_err());
+    history.append(&json!({}), page(2)).unwrap();
+    assert!(history.complete());
+    assert!(history.append(&json!({}), page(1)).is_err());
+    assert!(KeyHistory::default()
+        .append(&json!({"totalAppKeyCnt":2}), page(1))
+        .is_err());
+}
+
 fn enabled_version(info: &Value) -> Result<Option<u64>> {
     match info["e2eeStatus"].as_str() {
         Some("open") => {
@@ -70,7 +128,7 @@ impl MiCloudAccountClient {
     pub(super) async fn refresh_protection(&self) -> Result<Arc<State>> {
         let session = &self.content_access.e2ee;
         let _guard = session.operation.lock().await;
-        let old = session.state();
+        let old = session.state()?;
         let version = enabled_version(&self.enc_info().await?)?;
         self.check_account()?;
         match (&*old, version) {
@@ -106,6 +164,7 @@ impl MiCloudAccountClient {
     pub(crate) async fn send_cloud_code(&self) -> Result<Vec<String>> {
         let session = &self.content_access.e2ee;
         let _guard = session.operation.lock().await;
+        session.state()?;
         ensure!(
             enabled_version(&self.enc_info().await?)?.is_some(),
             "请重新同步云服务状态"
@@ -130,24 +189,24 @@ impl MiCloudAccountClient {
         exchange: &Exchange,
         business: Business,
         token: &str,
-        keys: &mut Versions,
-    ) -> Result<()> {
-        let mut cursor = keys.keys().next().copied().unwrap_or(0);
+        mut history: KeyHistory,
+    ) -> Result<Versions> {
+        if history.complete() {
+            return Ok(history.keys);
+        }
         for _ in 0..20 {
             let info = self.enc_info().await?;
             ensure!(enabled_version(&info)?.is_some(), "加密状态已变化");
-            let body =
-                exchange.request(&info, business.namespace(), Proof::Token(token, cursor))?;
+            let body = exchange.request(
+                &info,
+                business.namespace(),
+                Proof::Token(token, history.cursor()),
+            )?;
             let response = self.keybag_post("getAppkeyByToken", body).await?;
             let page = exchange.open(&response, "appkeyTicket")?;
-            let count = page.keys.len();
-            for (v, key) in page.keys {
-                ensure!(cursor == 0 || v < cursor, "历史密钥游标未前进");
-                keys.insert(v, key);
-            }
-            cursor = keys.keys().next().copied().context("未取得业务密钥")?;
-            if count < 5 || cursor == 1 {
-                return Ok(());
+            history.append(&response, page.keys)?;
+            if history.complete() {
+                return Ok(history.keys);
             }
         }
         anyhow::bail!("历史密钥分页过多")
@@ -161,7 +220,7 @@ impl MiCloudAccountClient {
         );
         let session = &self.content_access.e2ee;
         let _guard = session.operation.lock().await;
-        let before = session.state();
+        let before = session.state()?;
         let uid = self.user_id.parse::<u64>()?;
         self.check_account()?;
         let exchange = tokio::task::spawn_blocking(move || Exchange::new(uid)).await??;
@@ -171,21 +230,21 @@ impl MiCloudAccountClient {
         drop(code);
         let response = self.keybag_post("getAppkeyTokenByCaptcha", body).await?;
         let first = exchange.open(&response, "tokenAppkeyTicket")?;
-        let mut gallery = first.keys;
         let token = first.token;
-        ensure!(!token.is_empty() && !gallery.is_empty(), "授权响应缺少密钥");
-        if let Some(total) = response.get("totalAppKeyCnt") {
-            let expected = number(total)?;
-            if (gallery.len() as u64) < expected {
-                self.by_token(&exchange, Business::Gallery, &token, &mut gallery)
-                    .await?;
-            }
-            ensure!(gallery.len() as u64 == expected, "相册密钥不完整");
-        }
-        let mut micloud = Versions::new();
-        self.by_token(&exchange, Business::Micloud, &token, &mut micloud)
+        ensure!(!token.is_empty(), "授权响应缺少令牌");
+        let mut history = KeyHistory::default();
+        history.append(&response, first.keys)?;
+        let gallery = self
+            .by_token(&exchange, Business::Gallery, &token, history)
             .await?;
-        let keys = Keys { gallery, micloud };
+        let micloud = self
+            .by_token(&exchange, Business::Micloud, &token, KeyHistory::default())
+            .await?;
+        let keys = Keys {
+            authorization_id: rand::random(),
+            gallery,
+            micloud,
+        };
         ensure!(
             keys.current(version) && enabled_version(&self.enc_info().await?)? == Some(version),
             "密钥版本已变化"

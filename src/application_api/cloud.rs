@@ -3,7 +3,7 @@
 use super::{
     client::{ClientBackend, CloudApi},
     map_tiles::TileCache,
-    AppClient, AppError, AppResult, CloudSnapshot,
+    AppClient, AppError, AppResult, CloudContentScope, CloudSnapshot,
 };
 use crate::ipc::protocol::{CloudSimpleOp, RpcRequest, RpcResponse};
 use crate::services::micloud::{
@@ -64,6 +64,7 @@ pub(crate) struct CloudSession {
     client: AppClient,
     generation: u64,
     uid: String,
+    pub(crate) content_scope: CloudContentScope,
 }
 
 impl CloudApi<'_> {
@@ -77,6 +78,7 @@ impl CloudApi<'_> {
             client: self.0.clone(),
             generation,
             uid: uid.into(),
+            content_scope: CloudContentScope::Plain,
         }
     }
 
@@ -110,6 +112,12 @@ impl CloudApi<'_> {
 }
 
 impl CloudSession {
+    /// 内容请求绑定界面所见的授权代次。同步、验证、配额和查找设备独立于此限制。
+    pub(crate) fn with_content_scope(mut self, scope: CloudContentScope) -> Self {
+        self.content_scope = scope;
+        self
+    }
+
     pub(crate) fn is_current(&self) -> bool {
         match &self.client.backend {
             ClientBackend::InProcess(rt) => {
@@ -134,7 +142,7 @@ impl CloudSession {
             return;
         }
         // 受保护快照只需通知后台清理旧缓存，无需为落盘回传解密后的正文和缩略图。
-        let snapshot = if snapshot.e2ee_enabled || !snapshot.sync_errors.e2ee_modules.is_empty() {
+        let snapshot = if snapshot.content_scope() != CloudContentScope::Plain {
             Arc::new(CloudSnapshot {
                 user_id: self.uid.clone(),
                 e2ee_enabled: true,
@@ -215,6 +223,23 @@ impl CloudSession {
             }
         }
         Ok(result?)
+    }
+
+    /// 发送和交付都要检查同一次授权，防止旧请求跨越密钥轮换或保护模式切换。
+    async fn run_content<T, F, Fut>(&self, f: F) -> AppResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(MiCloudAccountClient) -> Fut + Send + 'static,
+        Fut: Future<Output = anyhow::Result<T>> + Send + 'static,
+    {
+        let scope = self.content_scope;
+        self.run(move |mc| async move {
+            mc.require_content_scope(scope).await?;
+            let result = f(mc.clone()).await;
+            mc.require_content_scope(scope).await?;
+            result
+        })
+        .await
     }
 
     /// 发码时返回可提示用户查看的可信设备机型，验证成功后返回空列表。
@@ -346,6 +371,7 @@ impl CloudSession {
         if let Some(ipc) = self.client.ipc_client() {
             return match ipc
                 .request_async(RpcRequest::CloudSaveNote {
+                    scope: self.content_scope,
                     uid: self.uid.clone(),
                     generation: self.generation,
                     existing,
@@ -359,7 +385,7 @@ impl CloudSession {
                 _ => Err(AppClient::unexpected_ipc_response()),
             };
         }
-        self.run(|mc| async move {
+        self.run_content(move |mc| async move {
             match existing {
                 Some(note) => {
                     mc.update_note(&note, &subject, &content, &note.folder_id)
@@ -380,6 +406,7 @@ impl CloudSession {
         if let Some(ipc) = self.client.ipc_client() {
             return match ipc
                 .request_async(RpcRequest::CloudUpdateTodo {
+                    scope: self.content_scope,
                     uid: self.uid.clone(),
                     generation: self.generation,
                     item,
@@ -392,7 +419,7 @@ impl CloudSession {
                 _ => Err(AppClient::unexpected_ipc_response()),
             };
         }
-        self.run(|mc| async move { mc.update_todo(&item, &title, done).await })
+        self.run_content(move |mc| async move { mc.update_todo(&item, &title, done).await })
             .await
     }
 
@@ -404,6 +431,7 @@ impl CloudSession {
         if let Some(ipc) = self.client.ipc_client() {
             return match ipc
                 .request_async(RpcRequest::CloudDownloadMedia {
+                    scope: self.content_scope,
                     uid: self.uid.clone(),
                     generation: self.generation,
                     media,
@@ -415,7 +443,7 @@ impl CloudSession {
                 _ => Err(AppClient::unexpected_ipc_response()),
             };
         }
-        self.run(|mc| async move {
+        self.run_content(move |mc| async move {
             let path = mc.download_media(&media, &dir).await?;
             Ok((
                 path.clone(),
@@ -445,6 +473,7 @@ impl CloudSession {
         if let Some(ipc) = self.client.ipc_client() {
             return match ipc
                 .request_async(RpcRequest::CloudUploadMedia {
+                    scope: self.content_scope,
                     uid: self.uid.clone(),
                     generation: self.generation,
                     paths,
@@ -461,7 +490,7 @@ impl CloudSession {
             };
         }
         let session = self.clone();
-        self.run(|mc| async move {
+        self.run_content(move |mc| async move {
             let mut tasks = Vec::new();
             for path in paths {
                 if !session.is_current() {
@@ -498,6 +527,7 @@ macro_rules! cloud_commands {
                 if let Some(ipc) = self.client.ipc_client() {
                     return match ipc
                         .request_async(RpcRequest::CloudSimpleCommand {
+                            scope: self.content_scope,
                             uid: self.uid.clone(),
                             generation: self.generation,
                             op: CloudSimpleOp::$op { $($arg),+ },
@@ -508,7 +538,7 @@ macro_rules! cloud_commands {
                         _ => Err(AppClient::unexpected_ipc_response()),
                     };
                 }
-                self.run(|mc| async move { mc.$name($(&$arg),+).await }).await
+                self.run_content(move |mc| async move { mc.$name($(&$arg),+).await }).await
             })+
         }
     };
@@ -522,6 +552,7 @@ cloud_commands! {
     purge_media(id, tag) -> () => (PurgeMedia, RpcResponse::Unit => ());
     get_note_detail(id) -> CloudNoteView => (GetNoteDetail, RpcResponse::CloudNote(v) => v);
     get_note_image(id) -> String => (GetNoteImage, RpcResponse::Text(v) => v);
+    get_media_thumbnail(id) -> String => (GetMediaThumbnail, RpcResponse::Text(v) => v);
     upload_note_image(data) -> String => (UploadNoteImage, RpcResponse::Text(v) => v);
     delete_note_or_folder(id, tag) -> () => (DeleteNoteOrFolder, RpcResponse::Unit => ());
     create_note_folder(name) -> CloudNoteFolderView => (CreateNoteFolder, RpcResponse::CloudNoteFolder(v) => v);

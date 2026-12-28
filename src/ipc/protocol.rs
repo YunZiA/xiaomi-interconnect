@@ -14,7 +14,7 @@ use crate::application_api::{
     MirrorSnapshot, NotificationState, QrImageFormat, QrWaitOutcome, RelayState,
     RemoteDeviceFileState, RemoteFileCategory, RemoteFileEntry, RingState, SessionId,
     SettingsState, Update, UpdateChannel, UpdaterState, DeviceMode, TransferPreferences,
-    CloudPeerOptions,
+    CloudContentScope, CloudPeerOptions,
 };
 use crate::application_events::Domain;
 use crate::services::micloud::{CloudAlbumView, CloudNoteFolderView, CloudTransferTaskView};
@@ -114,6 +114,7 @@ pub(crate) enum CloudSimpleOp {
     PurgeMedia { id: String, tag: String },
     GetNoteDetail { id: String },
     GetNoteImage { id: String },
+    GetMediaThumbnail { id: String },
     UploadNoteImage { data: String },
     DeleteNoteOrFolder { id: String, tag: String },
     CreateNoteFolder { name: String },
@@ -349,6 +350,7 @@ pub(crate) enum RpcRequest {
         device: CloudFindDeviceView,
     },
     CloudSaveNote {
+        scope: CloudContentScope,
         uid: String,
         generation: u64,
         existing: Option<CloudNoteView>,
@@ -357,6 +359,7 @@ pub(crate) enum RpcRequest {
         folder_id: String,
     },
     CloudUpdateTodo {
+        scope: CloudContentScope,
         uid: String,
         generation: u64,
         item: CloudTodoView,
@@ -364,18 +367,21 @@ pub(crate) enum RpcRequest {
         done: bool,
     },
     CloudDownloadMedia {
+        scope: CloudContentScope,
         uid: String,
         generation: u64,
         media: CloudMediaView,
         dir: PathBuf,
     },
     CloudUploadMedia {
+        scope: CloudContentScope,
         uid: String,
         generation: u64,
         paths: Vec<PathBuf>,
         album_id: String,
     },
     CloudSimpleCommand {
+        scope: CloudContentScope,
         uid: String,
         generation: u64,
         op: CloudSimpleOp,

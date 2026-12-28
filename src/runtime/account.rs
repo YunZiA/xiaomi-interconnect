@@ -523,19 +523,21 @@ impl Runtime {
     ) -> bool {
         let mut wrote = false;
         self.with_account_cache_write_for_generation(user_id, generation, || {
-            let mut committed = self
-                .account
-                .committed_cloud_write
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Ok(mut committed) =
+                lock_required(&self.account.committed_cloud_write, "云快照提交序号")
+            else {
+                return;
+            };
             let candidate = (writer_epoch, write_seq);
             if let Some((last_uid, last_gen, last_order)) = committed.as_ref() {
                 if last_uid == user_id && *last_gen == generation && candidate <= *last_order {
                     return;
                 }
             }
+            let Ok(content) = lock_required(&self.account.cloud_content, "云内容写入限制") else {
+                return;
+            };
             *committed = Some((user_id.to_owned(), generation, candidate));
-            let content = self.account.cloud_content.lock().unwrap_or_else(|p| p.into_inner());
             if content.0 == generation && content.1.protected() {
                 crate::services::micloud::clear_cached_cloud_snapshot(&self.config.data_dir, user_id);
                 wrote = true;

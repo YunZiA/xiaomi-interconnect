@@ -88,7 +88,10 @@ impl CloudNotesView {
             };
             let result = cx.background_spawn(async move { read_image(path) }).await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if account != this.account_generation || this.note_load_generation != generation {
+                if account != this.account_generation
+                    || this.note_load_generation != generation
+                    || !this.editor_available(cx)
+                {
                     return;
                 }
                 match result {
@@ -116,17 +119,20 @@ impl CloudNotesView {
                     break;
                 }
                 let result = match client.get_note_image(id.to_string()).await {
-                    Ok(encoded) => cx
+                    Ok(encoded) => Ok(cx
                         .background_spawn(async move { preview(&STANDARD.decode(encoded)?) })
                         .await
-                        .ok(),
-                    Err(_) => None,
+                        .ok()),
+                    Err(err) => Err(err),
                 };
                 let current = this.update(cx, |this, cx| {
-                    if !client.is_current() || this.note_load_generation != generation {
+                    if !this.accept_cloud_result(&client, &result, cx)
+                        || !this.editor_available(cx)
+                        || this.note_load_generation != generation
+                    {
                         return false;
                     }
-                    if let Some(image) = result {
+                    if let Ok(Some(image)) = result {
                         this.note_body_input
                             .update(cx, |input, cx| input.cache_note_image(id, image, cx));
                     }

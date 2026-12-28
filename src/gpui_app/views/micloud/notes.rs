@@ -3,7 +3,7 @@
 use gpui::{div, prelude::*, px, Context, Entity, Focusable, MouseButton, Render, Window};
 
 use super::editor;
-use crate::application_api::CloudNoteView;
+use crate::application_api::{CloudContentScope, CloudNoteView};
 use crate::gpui_app::components::{
     render_popover_menu_row, reset_scroll, ui_button, ui_input_frame, ButtonSize, ButtonVariant,
     InputFrameStyle, FONT_BODY_SM, FONT_CAPTION, FONT_CAPTION_COMPACT, RADIUS_SM,
@@ -16,6 +16,7 @@ use crate::gpui_app::views::page_layout::PageLayout;
 use crate::gpui_app::workspace::SidebarNavItem;
 
 mod actions;
+mod authorization;
 mod document;
 mod images;
 mod list;
@@ -27,6 +28,10 @@ pub(crate) struct CloudNotesView {
     services: ViewServices,
     confirm: ConfirmGuard,
     account_generation: u64,
+    content_scope: CloudContentScope,
+    drafts: authorization::Drafts,
+    /// 原笔记已变化时恢复为副本，等待用户明确保存，离开页面不自动创建新笔记。
+    recovered_copy: bool,
     active: bool,
     selected_note_folder_id: Option<String>,
     selected_note_id: Option<String>,
@@ -86,13 +91,20 @@ impl CloudNotesView {
         })
         .detach();
         let account_generation = services.cloud.read(cx).account_generation();
+        let content_scope = services.cloud_snapshot(cx).content_scope();
         cx.observe(&services.cloud, |this, cloud, cx| {
             let generation = cloud.read(cx).account_generation();
+            let scope = cloud.read(cx).snapshot().content_scope();
             if this.account_generation != generation {
                 this.account_generation = generation;
-                this.reset_account(cx);
+                this.content_scope = scope;
+                this.drafts = Default::default();
+                this.reset_editor(cx);
+            } else if this.content_scope != scope {
+                this.change_authorization(scope, cx);
             }
             if this.active
+                && scope != CloudContentScope::Locked
                 && !cloud.read(cx).syncing()
                 && this.selected_note_id.is_none()
                 && !this.note_trash_mode
@@ -107,6 +119,9 @@ impl CloudNotesView {
             services,
             confirm: Default::default(),
             account_generation,
+            content_scope,
+            drafts: Default::default(),
+            recovered_copy: false,
             active: false,
             selected_note_folder_id: None,
             selected_note_id: None,
@@ -124,7 +139,8 @@ impl CloudNotesView {
         }
     }
 
-    fn reset_account(&mut self, cx: &mut Context<Self>) {
+    fn reset_editor(&mut self, cx: &mut Context<Self>) {
+        self.recovered_copy = false;
         self.selected_note_id = None;
         self.selected_note_folder_id = None;
         self.note_editor_base = None;
@@ -164,7 +180,7 @@ impl WorkspacePage for CloudNotesView {
     }
     fn on_deactivate(&mut self, cx: &mut Context<Self>) {
         self.active = false;
-        self.auto_save_pending = self.is_dirty(cx);
+        self.auto_save_pending = !self.recovered_copy && self.is_dirty(cx);
         self.auto_save_dirty_note_in_background(cx);
         self.close_popovers(cx);
         self.clear_confirmation(cx);
@@ -269,6 +285,9 @@ impl CloudNotesView {
     }
 
     fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editor_available(cx) {
+            return;
+        }
         self.note_scope_menu_open = false;
         self.select_cloud_note(Some("__new__".into()), cx);
         if self.selected_note_id.as_deref() == Some("__new__") && !self.note_saving {

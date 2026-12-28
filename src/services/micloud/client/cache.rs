@@ -16,8 +16,7 @@ pub fn micloud_thumbs_dir(data_dir: &Path) -> PathBuf {
 
 fn protected_content(snap: &CloudSnapshot) -> bool {
     let encrypted = |value: &Value| !value["encryptInfo"].is_null();
-    snap.e2ee_enabled
-        || !snap.sync_errors.e2ee_modules.is_empty()
+    snap.content_scope() != CloudContentScope::Plain
         || snap
             .medias
             .iter()

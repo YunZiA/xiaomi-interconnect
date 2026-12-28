@@ -103,6 +103,9 @@ impl CloudNotesView {
         cx: &Context<Self>,
     ) -> (Div, Option<Div>) {
         let tools = div();
+        if !self.editor_available(cx) {
+            return (tools, None);
+        }
         if self.note_trash_mode {
             return (
                 tools.children(note.map(|n| self.trash_actions(n, palette, cx))),

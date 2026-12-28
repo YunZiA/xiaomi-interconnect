@@ -87,5 +87,6 @@ pub(crate) use self::state::{HistoryQuery, HistoryRead, HISTORY_PAGE_SIZE};
 #[cfg(test)]
 pub(crate) use crate::services::micloud::CloudTransferTaskView;
 pub(crate) use crate::services::micloud::{
-    CloudFindDeviceView, CloudMediaView, CloudNoteView, CloudSnapshot, CloudTodoView,
+    CloudContentScope, CloudFindDeviceView, CloudMediaView, CloudNoteView, CloudSnapshot,
+    CloudTodoView,
 };

@@ -17,6 +17,7 @@ mod layout;
 mod paragraph;
 mod rich;
 use layout::TextElement;
+pub(crate) use rich::NoteDraft;
 
 actions!(
     gpui_text_input,
@@ -222,6 +223,9 @@ impl TextInput {
     /// 供表单/编辑器在加载或回写服务端数据时使用，避免 GPUI 延迟 effect 在宿主方法返回后误触发脏标记。
     pub fn set_text_silent(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.undo_stack.clear();
+        self.last_visual_lines.clear();
+        self.last_bounds = None;
+        self.is_selecting = false;
         self.note = None;
         let incoming: SharedString = text.into();
         let normalized: SharedString = if self.multiline {

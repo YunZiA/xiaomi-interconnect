@@ -8,6 +8,7 @@ use gpui::{
 };
 
 use super::render_cloud_error_banner;
+use crate::application_api::CloudContentScope;
 use crate::gpui_app::components::{
     render_popover_menu_row, reset_scroll, ui_button, ui_icon_button, ui_scope_button, ButtonSize,
     ButtonVariant,
@@ -25,22 +26,8 @@ mod index;
 mod lightbox;
 #[cfg(test)]
 mod tests;
+mod thumbnails;
 mod transfers;
-
-fn thumbnail(media: &crate::application_api::CloudMediaView) -> Option<gpui::ImageSource> {
-    use base64::Engine;
-    if let Some(encoded) = &media.session_thumb {
-        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
-        let format = match image::guess_format(&bytes).ok()? {
-            image::ImageFormat::Png => gpui::ImageFormat::Png,
-            image::ImageFormat::Jpeg => gpui::ImageFormat::Jpeg,
-            image::ImageFormat::WebP => gpui::ImageFormat::Webp,
-            _ => return None,
-        };
-        return Some(std::sync::Arc::new(gpui::Image::from_bytes(format, bytes)).into());
-    }
-    media.local_thumb_path.clone().map(Into::into)
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum CloudGalleryTab {
@@ -56,6 +43,8 @@ pub(crate) struct CloudGalleryView {
     services: ViewServices,
     confirm: ConfirmGuard,
     account_generation: u64,
+    content_scope: CloudContentScope,
+    thumbnails: std::cell::RefCell<thumbnails::Thumbnails>,
     focus_handle: FocusHandle,
     selected_album_id: Option<String>,
     album_create_open: bool,
@@ -84,10 +73,14 @@ impl CloudGalleryView {
         })
         .detach();
         let account_generation = services.cloud.read(cx).account_generation();
+        let content_scope = services.cloud_snapshot(cx).content_scope();
         cx.observe(&services.cloud, |this, cloud, cx| {
             let generation = cloud.read(cx).account_generation();
-            if this.account_generation != generation {
+            let scope = cloud.read(cx).snapshot().content_scope();
+            if this.account_generation != generation || this.content_scope != scope {
                 this.account_generation = generation;
+                this.content_scope = scope;
+                this.thumbnails = Default::default();
                 this.index = Default::default();
                 this.timeline.top();
                 reset_scroll("gal-albums-wall-scroll");
@@ -109,6 +102,8 @@ impl CloudGalleryView {
             services,
             confirm: Default::default(),
             account_generation,
+            content_scope,
+            thumbnails: Default::default(),
             focus_handle: cx.focus_handle(),
             selected_album_id: None,
             album_create_open: false,

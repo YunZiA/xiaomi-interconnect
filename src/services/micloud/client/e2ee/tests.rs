@@ -10,12 +10,13 @@ fn authorized() -> MiCloudAccountClient {
         Default::default(),
     );
     let keys = Keys {
+        authorization_id: 7,
         micloud: Versions::from([(1, Secret::new(vec![7; 32])), (2, Secret::new(vec![8; 32]))]),
         gallery: Versions::from([(2, Secret::new(vec![9; 32]))]),
     };
     let session = &client.content_access.e2ee;
     let state = session
-        .replace(&session.state(), State::Ready(keys))
+        .replace(&session.state().unwrap(), State::Ready(keys))
         .unwrap();
     assert!(client.content_state.set(state).is_ok());
     client
@@ -148,7 +149,7 @@ async fn unsupported_composite_writes_do_not_publish_partial_changes() {
 fn superseded_authorization_cannot_restore_or_write_a_newer_session() {
     let client = authorized();
     let session = &client.content_access.e2ee;
-    let old = session.state();
+    let old = session.state().unwrap();
     let State::Ready(keys) = old.as_ref() else {
         panic!()
     };
@@ -159,6 +160,113 @@ fn superseded_authorization_cannot_restore_or_write_a_newer_session() {
     assert!(session.replace(&old, State::Plain).is_err());
     assert!(client.checked_keys().is_err());
     assert!(session.protected());
+}
+
+#[test]
+fn poisoned_session_rejects_read_replacement_and_plain_cache_access() {
+    let client = authorized();
+    let session = &client.content_access.e2ee;
+    let old = session.state().unwrap();
+    let state = &session.state;
+    let _ = std::panic::catch_unwind(|| {
+        let _guard = state.write().unwrap();
+        panic!("模拟关键状态写入中断");
+    });
+    assert!(client.checked_keys().is_err());
+    assert!(session.state().is_err());
+    assert!(session.replace(&old, State::Plain).is_err());
+    assert!(session.protected());
+    assert!(session.state.is_poisoned());
+}
+
+#[tokio::test]
+async fn protected_editor_cannot_submit_to_a_new_grant_or_plain_session() -> Result<()> {
+    let client = authorized();
+    let expected = CloudContentScope::Authorized(7);
+    client.require_content_scope(expected).await?;
+    assert!(client
+        .require_content_scope(CloudContentScope::Authorized(8))
+        .await
+        .is_err());
+    assert!(client
+        .require_content_scope(CloudContentScope::Plain)
+        .await
+        .is_err());
+    let mut next = client.clone();
+    next.content_state = Default::default();
+    next.use_plain_fixture();
+    assert!(next.require_content_scope(expected).await.is_err());
+    assert!(client.require_content_scope(expected).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn switching_to_plain_after_decryption_discards_the_result_before_cache_write() -> Result<()>
+{
+    let client = authorized();
+    let mut entry = json!({"content":"受保护正文","snippet":"摘要"});
+    client.seal_entry(&mut entry, false).await?;
+    let opened = client.open_note(&entry)?;
+    let mut snap = CloudSnapshot {
+        user_id: client.user_id.clone(),
+        ..Default::default()
+    };
+    // 列表摘要没有 full_entry，磁盘层无法通过记录封装识别解密后的内容。
+    snap.notes.push(Default::default());
+    snap.notes[0].content = opened["content"].as_str().unwrap().into();
+    assert_eq!(snap.notes[0].content, "受保护正文");
+    snap.quota.total_bytes = 10;
+    let session = &client.content_access.e2ee;
+    session.replace(&session.state()?, State::Plain)?;
+    assert!(!session.protected());
+    assert!(client.request_protected());
+    assert!(!client.validate_snapshot(&mut snap));
+    assert!(snap.e2ee_enabled && snap.notes.is_empty());
+    assert_eq!(snap.quota.total_bytes, 10);
+    let dir = tempfile::tempdir()?;
+    save_cached_cloud_snapshot(dir.path(), &snap);
+    assert!(load_cached_cloud_snapshot(dir.path(), &snap.user_id).is_none());
+    Ok(())
+}
+
+#[test]
+fn even_plain_results_are_rejected_after_a_round_trip_to_the_same_mode() -> Result<()> {
+    let client = MiCloudAccountClient::new(
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    );
+    client.use_plain_fixture();
+    let session = &client.content_access.e2ee;
+    let locked = session.replace(&session.state()?, State::Locked)?;
+    session.replace(&locked, State::Plain)?;
+    let mut snap = CloudSnapshot::default();
+    snap.notes.push(Default::default());
+    assert!(!client.validate_snapshot(&mut snap));
+    assert!(snap.notes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn published_snapshot_carries_its_grant_across_ipc_but_never_to_disk() -> Result<()> {
+    let client = authorized();
+    let mut snapshot = CloudSnapshot {
+        user_id: client.user_id.clone(),
+        ..Default::default()
+    };
+    snapshot.notes.push(Default::default());
+    snapshot.notes[0].content = "受保护的列表摘要".into();
+    assert!(client.validate_snapshot(&mut snapshot));
+    let mut received: CloudSnapshot = serde_json::from_slice(&serde_json::to_vec(&snapshot)?)?;
+    assert_eq!(received.content_scope(), CloudContentScope::Authorized(7));
+    assert!(received.e2ee_enabled);
+    // 即使错误地丢失布尔标记，授权标识本身也足以禁止普通缓存写入。
+    received.e2ee_enabled = false;
+    let dir = tempfile::tempdir()?;
+    save_cached_cloud_snapshot(dir.path(), &received);
+    assert!(load_cached_cloud_snapshot(dir.path(), &received.user_id).is_none());
+    Ok(())
 }
 
 #[test]

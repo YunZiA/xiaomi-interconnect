@@ -29,7 +29,7 @@ impl CloudGalleryView {
         cx.spawn(async move |this, cx| {
             let res = client.create_album(name).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.is_current() {
+                if !this.accept_cloud_result(&session, &res, cx) {
                     return;
                 }
                 match res {
@@ -65,7 +65,7 @@ impl CloudGalleryView {
         cx.spawn(async move |this, cx| {
             let res = client.delete_album(aid_clone, tag).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.is_current() {
+                if !this.accept_cloud_result(&session, &res, cx) {
                     return;
                 }
                 match res {
@@ -102,7 +102,7 @@ impl CloudGalleryView {
         cx.spawn(async move |this, cx| {
             let res = client.download_media(media, save_dir).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.is_current() {
+                if !this.accept_cloud_result(&session, &res, cx) {
                     return;
                 }
                 this.gallery_busy_id = None;
@@ -143,7 +143,7 @@ impl CloudGalleryView {
         cx.spawn(async move |this, cx| {
             let res = client.delete_media(fid_clone, tag).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.is_current() {
+                if !this.accept_cloud_result(&session, &res, cx) {
                     return;
                 }
                 match res {
@@ -194,7 +194,7 @@ impl CloudGalleryView {
         cx.spawn(async move |this, cx| {
             let res = client.recover_media(fid_clone, tag).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.is_current() {
+                if !this.accept_cloud_result(&session, &res, cx) {
                     return;
                 }
                 match res {
@@ -235,7 +235,7 @@ impl CloudGalleryView {
         cx.spawn(async move |this, cx| {
             let res = client.purge_media(fid_clone, tag).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.is_current() {
+                if !this.accept_cloud_result(&session, &res, cx) {
                     return;
                 }
                 match res {
@@ -295,7 +295,7 @@ impl CloudGalleryView {
             });
             let res = client.upload_media(paths, group_id).await;
             let _ = this.update(cx, |this, cx| {
-                if !session.is_current() {
+                if !this.accept_cloud_result(&session, &res, cx) {
                     return;
                 }
                 this.set_busy_message(None, cx);

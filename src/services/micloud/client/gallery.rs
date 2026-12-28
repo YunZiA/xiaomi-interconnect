@@ -140,7 +140,7 @@ impl MiCloudAccountClient {
                             .to_string();
                         let candidate_thumb = thumbs_dir.join(format!("{id}_small.jpg"));
                         let thumb_info = thumbnails::metadata(item);
-                        let local_thumb_path = (!self.content_access.protected()
+                        let local_thumb_path = (!self.request_protected()
                             && thumb_info.is_null()
                             && candidate_thumb.is_file())
                         .then_some(candidate_thumb);
@@ -438,7 +438,7 @@ impl MiCloudAccountClient {
                     .to_string();
                 let candidate_thumb = thumbs_dir.join(format!("{id}_small.jpg"));
                 let thumb_info = thumbnails::metadata(item);
-                let local_thumb_path = (!self.content_access.protected()
+                let local_thumb_path = (!self.request_protected()
                     && thumb_info.is_null()
                     && candidate_thumb.is_file())
                 .then_some(candidate_thumb);

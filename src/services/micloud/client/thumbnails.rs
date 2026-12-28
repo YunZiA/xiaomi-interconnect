@@ -24,6 +24,53 @@ pub(super) fn metadata(item: &Value) -> Value {
     preferred(item)["encryptInfo"].clone()
 }
 
+/// 调用方已核对账号和授权代次。只复用新列表首屏中版本未变的图片，不把快照扩成全量图片缓存。
+pub(super) fn reuse_previews(
+    previous: &[CloudMediaView],
+    current: &mut [CloudMediaView],
+    limit: usize,
+) {
+    let cached: BTreeMap<_, _> = previous
+        .iter()
+        .filter_map(|m| Some((&m.file_id, (m, m.session_thumb.as_ref()?))))
+        .collect();
+    for media in current.iter_mut().take(limit) {
+        if let Some((old, preview)) = cached.get(&media.file_id) {
+            if media.tag == old.tag
+                && media.sha1 == old.sha1
+                && media.date_modified == old.date_modified
+            {
+                media.session_thumb = Some((*preview).clone());
+            }
+        }
+    }
+}
+
+#[test]
+fn reuses_only_unchanged_previews_inside_the_prefetch_window() {
+    let mut old: Vec<_> = (0..18)
+        .map(|i| CloudMediaView {
+            file_id: format!("fixture-{i}"),
+            tag: "old".into(),
+            session_thumb: Some(format!("preview-{i}")),
+            ..Default::default()
+        })
+        .collect();
+    let mut current = old.clone();
+    for item in &mut current {
+        item.session_thumb = None;
+    }
+    old.swap(0, 1);
+    current[1].tag = "new".into();
+    current[2].sha1 = "updated".into();
+    reuse_previews(&old, &mut current, 16);
+    assert_eq!(current[0].session_thumb.as_deref(), Some("preview-0"));
+    assert!(current[1].session_thumb.is_none());
+    assert!(current[2].session_thumb.is_none());
+    assert!(current[15].session_thumb.is_some());
+    assert!(current[16].session_thumb.is_none());
+}
+
 pub(super) fn generate(bytes: &[u8]) -> Result<[Vec<u8>; 2]> {
     let image = image::load_from_memory(bytes)?;
     let resize = |size| -> Result<Vec<u8>> {
@@ -36,7 +83,7 @@ pub(super) fn generate(bytes: &[u8]) -> Result<[Vec<u8>; 2]> {
 }
 
 impl MiCloudAccountClient {
-    /// 普通缩略图沿用本地缓存，受保护的预览仅附在本次返回值中。
+    /// 普通缩略图沿用本地缓存，受保护的预览只在首屏范围内补缺。
     pub(crate) async fn prefetch_media_thumbnails(
         &self,
         medias: &mut [CloudMediaView],
@@ -47,6 +94,7 @@ impl MiCloudAccountClient {
             .iter_mut()
             .filter(|m| m.local_thumb_path.is_none())
             .take(limit)
+            .filter(|m| m.session_thumb.is_none())
         {
             if self.checked_keys().is_err() {
                 break;
@@ -61,7 +109,7 @@ impl MiCloudAccountClient {
         } else {
             &media.small_thumb_url
         };
-        let (mut bytes, info) = match kss::fetch(http, url, MAX_THUMB_BYTES).await {
+        let (bytes, info) = match kss::fetch(http, url, MAX_THUMB_BYTES).await {
             Ok(bytes) => (bytes, media.thumb_info.take()),
             Err(_) => {
                 let (url, info) = self.fetch_fresh_thumb_url(&media.file_id).await?;
@@ -69,12 +117,7 @@ impl MiCloudAccountClient {
             }
         };
         let protected = self.checked_keys()?.is_some();
-        if !info.is_null() {
-            let record = self.open_record(&info, Business::Gallery)?;
-            kss::verify_digest(&bytes, &info["encryptedSha1"])?;
-            record.transform(0, &mut bytes)?;
-        }
-        image::guess_format(&bytes)?;
+        let bytes = self.open_thumbnail(bytes, &info)?;
         if protected {
             media.session_thumb = Some(STANDARD.encode(bytes));
         } else {
@@ -91,6 +134,25 @@ impl MiCloudAccountClient {
             media.local_thumb_path = Some(dest);
         }
         Ok(())
+    }
+
+    /// 按需加载只接受媒体标识，下载地址与密钥封装由后台从同一响应取得，禁止写入普通缓存。
+    pub(crate) async fn get_media_thumbnail(&self, id: &str) -> Result<String> {
+        ensure!(self.content_keys().await?.is_some(), "缩略图需要授权");
+        let (url, info) = self.fetch_fresh_thumb_url(id).await?;
+        let bytes = kss::fetch(&kss::http()?, &url, MAX_THUMB_BYTES).await?;
+        Ok(STANDARD.encode(self.open_thumbnail(bytes, &info)?))
+    }
+
+    fn open_thumbnail(&self, mut bytes: Vec<u8>, info: &Value) -> Result<Vec<u8>> {
+        if !info.is_null() {
+            let record = self.open_record(info, Business::Gallery)?;
+            kss::verify_digest(&bytes, &info["encryptedSha1"])?;
+            record.transform(0, &mut bytes)?;
+        }
+        image::guess_format(&bytes)?;
+        self.checked_keys()?;
+        Ok(bytes)
     }
 
     /// 两种尺寸各自携带完整的 encryptInfo，独立生成随机密钥和 IV，避免重复上传相同图片时重复使用封装随机数。

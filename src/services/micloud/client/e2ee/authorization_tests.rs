@@ -11,9 +11,10 @@ use aes_gcm::{
 use rsa::{pkcs1::DecodeRsaPublicKey, Oaep, RsaPublicKey};
 use serde_json::json;
 use sha1::Sha1;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-fn response_for(body: &Value, first: bool) -> Result<Value> {
+fn response_for(body: &Value, first: bool, omit_history: bool) -> Result<Value> {
     let public = RsaPublicKey::from_pkcs1_pem(body["tpubString"].as_str().unwrap())?;
     let secret = rand::random::<[u8; 32]>();
     let iv = rand::random::<[u8; 12]>();
@@ -34,12 +35,18 @@ fn response_for(body: &Value, first: bool) -> Result<Value> {
             1
         } else {
             assert_eq!(namespace, "micloud");
-            assert_eq!(body["lastAppKeyVersion"], 0);
-            2
+            match body["lastAppKeyVersion"].as_u64() {
+                Some(0) => 2,
+                Some(2) => 1,
+                _ => anyhow::bail!("历史密钥游标错误"),
+            }
         }
     };
     let key = if namespace == "gallery" { 11 } else { 22 };
     reply["appKey"] = json!([{"appKeyVersion":version,"appKey":b64.encode([key;32])}]);
+    if omit_history && namespace == "micloud" && version == 1 {
+        reply["appKey"] = json!([]);
+    }
     let msg = serde_json::to_vec(&reply)?;
     let sealed = Aes256Gcm::new((&secret).into())
         .encrypt((&iv).into(), Payload { msg: &msg, aad })
@@ -56,7 +63,7 @@ fn response_for(body: &Value, first: bool) -> Result<Value> {
     Ok(response)
 }
 
-async fn serve(mut socket: tokio::net::TcpStream, version: u64) -> Result<()> {
+async fn serve(mut socket: tokio::net::TcpStream, version: u64, omit_history: bool) -> Result<()> {
     let mut buffer = Vec::new();
     let mut chunk = [0; 4096];
     let (headers, body) = loop {
@@ -87,8 +94,9 @@ async fn serve(mut socket: tokio::net::TcpStream, version: u64) -> Result<()> {
             assert!(lower.contains("x-e2ee: "));
             let record = Record::new();
             let keys = Keys {
+                authorization_id: 1,
                 gallery: Default::default(),
-                micloud: Versions::from([(2, Secret::new(vec![22; 32]))]),
+                micloud: Versions::from([(1, Secret::new(vec![22; 32]))]),
             };
             let info = record.wrap(&keys, Business::Micloud)?;
             let text = record.seal_text("示例待办")?;
@@ -108,8 +116,8 @@ async fn serve(mut socket: tokio::net::TcpStream, version: u64) -> Result<()> {
                     assert_eq!(body["captchaActionType"], "micloud");
                     json!({})
                 }
-                "getAppkeyTokenByCaptcha" => response_for(&body, true)?,
-                "getAppkeyByToken" => response_for(&body, false)?,
+                "getAppkeyTokenByCaptcha" => response_for(&body, true, omit_history)?,
+                "getAppkeyByToken" => response_for(&body, false, omit_history)?,
                 _ => anyhow::bail!("意外的模拟接口"),
             }
         }
@@ -130,11 +138,14 @@ async fn verifies_both_namespaces_then_locks_on_rotation() -> Result<()> {
     let addr = listener.local_addr()?;
     let version = Arc::new(std::sync::atomic::AtomicU64::new(2));
     let server_version = version.clone();
+    let omit_history = Arc::new(AtomicBool::new(true));
+    let server_omit = omit_history.clone();
     let server = tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
             serve(
                 socket,
-                server_version.load(std::sync::atomic::Ordering::Acquire),
+                server_version.load(Ordering::Acquire),
+                server_omit.load(Ordering::Acquire),
             )
             .await
             .unwrap();
@@ -168,6 +179,15 @@ async fn verifies_both_namespaces_then_locks_on_rotation() -> Result<()> {
     };
     assert!(client.content_keys().await.is_err());
     assert_eq!(client.send_cloud_code().await?, ["示例手机"]);
+    assert!(client
+        .verify_cloud_code(Zeroizing::new("012345".into()))
+        .await
+        .is_err());
+    assert!(matches!(
+        client.content_access.e2ee.state()?.as_ref(),
+        State::Locked
+    ));
+    omit_history.store(false, Ordering::Release);
     client
         .verify_cloud_code(Zeroizing::new("012345".into()))
         .await?;
@@ -175,6 +195,8 @@ async fn verifies_both_namespaces_then_locks_on_rotation() -> Result<()> {
     let keys = next.content_keys().await?.unwrap();
     assert_eq!(keys.gallery.len(), 2);
     assert_eq!(keys.gallery[&1].as_slice(), &[11; 32]);
+    assert_eq!(keys.micloud.len(), 2);
+    assert_eq!(keys.micloud[&1].as_slice(), &[22; 32]);
     assert_eq!(keys.micloud[&2].as_slice(), &[22; 32]);
     let todos = next.list_todos_from_host(&format!("http://{addr}")).await?;
     assert_eq!(todos[0].title, "示例待办");
@@ -185,7 +207,7 @@ async fn verifies_both_namespaces_then_locks_on_rotation() -> Result<()> {
         .to_string()
         .contains("示例待办"));
     assert!(client.checked_keys().is_err());
-    version.store(3, std::sync::atomic::Ordering::Release);
+    version.store(3, Ordering::Release);
     assert!(fresh().content_keys().await.is_err());
     assert!(next.checked_keys().is_err());
     server.abort();

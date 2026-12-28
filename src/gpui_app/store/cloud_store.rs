@@ -1,7 +1,9 @@
 //! 小米云快照、账号边界和全量同步；页面不拥有独立的云数据副本。
 
 use super::{FeedbackBus, RuntimeStore};
-use crate::application_api::{events::Domain, AppError, CloudSession, CloudSnapshot};
+use crate::application_api::{
+    events::Domain, AppError, CloudContentScope, CloudSession, CloudSnapshot,
+};
 use gpui::{App, Context, Entity};
 use std::sync::Arc;
 
@@ -151,7 +153,19 @@ impl CloudStore {
         } else {
             ""
         };
-        runtime.client().cloud().session(uid)
+        runtime
+            .client()
+            .cloud()
+            .session(uid)
+            .with_content_scope(self.snapshot.content_scope())
+    }
+
+    /// 详情、预览和写入也可能首先发现授权失效，不能等待下一次全量同步才撤去内容。
+    pub(super) fn lock_content(&mut self, cx: &mut Context<Self>) {
+        Arc::make_mut(&mut self.snapshot).lock_content();
+        self.error = CloudSyncNotice::from_snapshot(&self.snapshot);
+        self.persist_current(cx);
+        cx.notify();
     }
 
     /// 登录完成与发起首次同步可以发生在同一轮 GPUI 更新中，不能等待观察回调才切换账号。
@@ -221,10 +235,14 @@ impl CloudStore {
                     return;
                 }
                 this.syncing = false;
+                if this.snapshot.content_scope() != baseline.content_scope() {
+                    cx.notify();
+                    return;
+                }
                 this.error = match result {
                     Ok(mut snapshot) => {
-                        if snapshot.sync_errors.e2ee_modules.is_empty()
-                            && snapshot.e2ee_enabled == baseline.e2ee_enabled {
+                        let scope = snapshot.content_scope();
+                        if scope != CloudContentScope::Locked && scope == baseline.content_scope() {
                             preserve_local_changes(&baseline, &this.snapshot, &mut snapshot);
                         }
                         this.snapshot = Arc::new(snapshot);

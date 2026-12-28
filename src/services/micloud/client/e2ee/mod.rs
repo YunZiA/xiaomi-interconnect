@@ -10,7 +10,8 @@ mod tests;
 mod ticket;
 pub(super) use records::Record;
 
-use super::{request, MiCloudAccountClient};
+use super::{request, CloudContentScope, MiCloudAccountClient};
+use crate::host::lock_policy::{read_required, write_required};
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::Value;
@@ -37,6 +38,8 @@ impl Business {
 }
 
 pub(super) struct Keys {
+    /// 每次完整授权重新生成。仅用于区分跨 IPC 的内容代次，不能凭此取得密钥。
+    pub(super) authorization_id: u64,
     gallery: Versions,
     micloud: Versions,
 }
@@ -92,13 +95,13 @@ pub(super) enum State {
 }
 
 impl Session {
-    fn state(&self) -> Arc<State> {
-        self.state.read().unwrap_or_else(|e| e.into_inner()).clone()
+    fn state(&self) -> Result<Arc<State>> {
+        Ok(read_required(&self.state, "云内容授权")?.clone())
     }
 
     /// 身份、授权或密钥版本发生变化时作废所有已准备的请求，避免重放过期的上传。
     fn replace(&self, old: &Arc<State>, new: State) -> Result<Arc<State>> {
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let mut state = write_required(&self.state, "云内容授权")?;
         if !Arc::ptr_eq(&state, old) {
             return Err(required());
         }
@@ -107,7 +110,8 @@ impl Session {
     }
 
     pub(super) fn protected(&self) -> bool {
-        matches!(&*self.state(), State::Locked | State::Ready(_))
+        // 读取失败时也禁止向普通缓存写入。
+        !matches!(self.state().as_deref(), Ok(State::Unknown | State::Plain))
     }
 }
 
@@ -128,13 +132,26 @@ impl MiCloudAccountClient {
         self.checked_keys()
     }
 
+    /// 内容操作绑定发起时界面所见的授权，防止旧草稿在保护关闭后被当作普通内容提交。
+    pub(crate) async fn require_content_scope(&self, expected: CloudContentScope) -> Result<()> {
+        let actual = match self.content_keys().await? {
+            Some(keys) => CloudContentScope::Authorized(keys.authorization_id),
+            None => CloudContentScope::Plain,
+        };
+        if actual != expected {
+            return Err(required());
+        }
+        Ok(())
+    }
+
     pub(super) fn checked_keys(&self) -> Result<Option<&Keys>> {
         self.check_account()?;
+        let current = self.content_access.e2ee.state().map_err(|_| required())?;
         let state = self.content_state.get().context("尚未检查云服务加密状态")?;
         if matches!(**state, State::Unknown) {
             anyhow::bail!("无法确认云服务加密状态，请稍后重试");
         }
-        if !Arc::ptr_eq(state, &self.content_access.e2ee.state()) {
+        if !Arc::ptr_eq(state, &current) {
             return Err(required());
         }
         match &**state {
@@ -142,6 +159,14 @@ impl MiCloudAccountClient {
             State::Ready(keys) => Ok(Some(keys)),
             _ => Err(required()),
         }
+    }
+
+    /// 已解密的结果始终归属发起请求的授权代次。其他请求切回普通模式不能改变其归属。
+    pub(super) fn request_protected(&self) -> bool {
+        matches!(
+            self.content_state.get().map(Arc::as_ref),
+            Some(State::Ready(_) | State::Locked)
+        ) || self.content_access.protected()
     }
 
     pub(super) fn lock_content(&self) {
@@ -153,7 +178,9 @@ impl MiCloudAccountClient {
     #[cfg(test)]
     pub(super) fn use_plain_fixture(&self) {
         let session = &self.content_access.e2ee;
-        let plain = session.replace(&session.state(), State::Plain).unwrap();
+        let plain = session
+            .replace(&session.state().unwrap(), State::Plain)
+            .unwrap();
         assert!(self.content_state.set(plain).is_ok());
     }
 }

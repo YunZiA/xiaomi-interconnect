@@ -24,7 +24,30 @@ pub(super) struct Note {
     pending: HashMap<Arc<str>, Arc<[u8]>>,
 }
 
+/// 暂存编辑中的富文本和待上传图片，不持有输入焦点、撤销历史或云端图片预览。
+pub(crate) struct NoteDraft {
+    content: SharedString,
+    note: Option<Box<Note>>,
+}
+
 impl TextInput {
+    /// 将未保存的内容移出编辑器，云端图片需在下次授权后重新加载。
+    pub(crate) fn take_note_draft(&mut self, cx: &mut Context<Self>) -> NoteDraft {
+        let mut note = self.note.take();
+        if let Some(n) = &mut note {
+            n.images.retain(|id, _| n.pending.contains_key(id));
+        }
+        let content = self.content.clone();
+        self.set_text_silent("", cx);
+        NoteDraft { content, note }
+    }
+
+    /// 调用方确认账号和授权后恢复草稿，保留图片的临时引用及原始排版。
+    pub(crate) fn restore_note_draft(&mut self, draft: NoteDraft, cx: &mut Context<Self>) {
+        self.set_text_silent(draft.content, cx);
+        self.note = draft.note;
+    }
+
     pub(crate) fn set_note_document(
         &mut self,
         source: String,

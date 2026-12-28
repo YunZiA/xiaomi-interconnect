@@ -59,7 +59,15 @@ impl MiCloudAccountClient {
         let finish_todos = self.content_access.todos.begin_sync();
         let finish_notes = self.content_access.notes.begin_sync();
         let finish_gallery = self.content_access.gallery.begin_sync();
-        let (quota_res, find_res, todo_res, note_res, del_note_res, gallery_res, del_gallery_res) = tokio::join!(
+        let (
+            quota_res,
+            find_res,
+            todo_res,
+            note_res,
+            del_note_res,
+            mut gallery_res,
+            mut del_gallery_res,
+        ) = tokio::join!(
             self.fetch_quota(),
             self.list_find_devices(),
             self.list_todos(),
@@ -69,16 +77,21 @@ impl MiCloudAccountClient {
             self.list_deleted_gallery(),
         );
 
-        let protected = self.content_access.protected();
-        if previous.e2ee_enabled != protected || (protected && self.checked_keys().is_err()) {
+        let protected = self.request_protected();
+        let scope = match self.checked_keys() {
+            Ok(Some(keys)) => CloudContentScope::Authorized(keys.authorization_id),
+            Ok(None) => CloudContentScope::Plain,
+            Err(_) => CloudContentScope::Locked,
+        };
+        let previous_scope = previous.content_scope();
+        if scope == CloudContentScope::Locked || previous_scope != scope {
             previous.clear_content();
         }
         let mut errors = CloudSyncErrors::default();
+        let todos_loaded = todo_res.is_ok();
+        let notes_loaded = note_res.is_ok() && del_note_res.is_ok();
         let gallery_loaded = gallery_res.is_ok();
         let deleted_gallery_loaded = del_gallery_res.is_ok();
-        finish_todos(todo_res.is_ok());
-        finish_notes(note_res.is_ok() && del_note_res.is_ok());
-        finish_gallery(gallery_loaded && deleted_gallery_loaded);
         let quota = keep_previous_on_error(
             quota_res,
             std::mem::take(&mut previous.quota),
@@ -93,6 +106,7 @@ impl MiCloudAccountClient {
             2,
             &mut errors,
         );
+        let retained_non_content = errors.retained_cache;
         let todos = keep_previous_on_error(
             todo_res,
             std::mem::take(&mut previous.todos),
@@ -117,6 +131,14 @@ impl MiCloudAccountClient {
             5,
             &mut errors,
         );
+        if protected && prefetch_thumbs > 0 {
+            if let Ok((_, media)) = &mut gallery_res {
+                thumbnails::reuse_previews(&previous.medias, media, prefetch_thumbs);
+            }
+            if let Ok(media) = &mut del_gallery_res {
+                thumbnails::reuse_previews(&previous.deleted_medias, media, 8);
+            }
+        }
         let (albums, mut medias) = keep_previous_on_error(
             gallery_res,
             (
@@ -134,10 +156,6 @@ impl MiCloudAccountClient {
             7,
             &mut errors,
         );
-        if errors.modules.len() == 7 && errors.e2ee_modules.is_empty() {
-            anyhow::bail!("全部云服务同步失败：{}", errors.modules.join("；"));
-        }
-
         // 失败时沿用的媒体不属于本轮结果，不再拿旧记录向受限接口请求缩略图。
         if prefetch_thumbs > 0 {
             if gallery_loaded && !medias.is_empty() {
@@ -149,25 +167,11 @@ impl MiCloudAccountClient {
             }
         }
 
-        // 预取也会遇到尚未授权的密钥版本，此时必须展示验证入口。
-        let protected = protected || self.content_access.protected();
-        if protected
-            && errors.e2ee_modules.is_empty()
-            && self
-                .checked_keys()
-                .is_err_and(|e| cloud_e2ee_notice(&e).is_some())
-        {
-            for name in ["待办", "笔记", "已删除笔记", "相册", "已删除相册"] {
-                if !errors.modules.iter().any(|m| m == name) {
-                    errors.modules.push(name.into());
-                }
-                errors.e2ee_modules.push(name.into());
-            }
-        }
         let mut snap = CloudSnapshot {
             user_id: self.user_id.clone(),
             synced_at_ms: now_ms(),
             e2ee_enabled: protected || !errors.e2ee_modules.is_empty(),
+            authorization_id: None,
             quota,
             find_devices,
             todos,
@@ -180,11 +184,42 @@ impl MiCloudAccountClient {
             transfers: previous.transfers,
             sync_errors: errors,
         };
-        // 并行分支可能在其他模块已解密后撤销授权，不向界面发布这些迟到的明文。
-        if snap.e2ee_enabled && self.checked_keys().is_err() {
-            snap.clear_content();
+        if self.validate_snapshot(&mut snap) {
+            finish_todos(todos_loaded);
+            finish_notes(notes_loaded);
+            finish_gallery(gallery_loaded && deleted_gallery_loaded);
+        } else {
+            snap.sync_errors.retained_cache = retained_non_content;
+        }
+        let errors = &snap.sync_errors;
+        // 返回整轮错误会让界面继续使用旧快照。只有可读范围未变化时才能这样保留旧数据。
+        if errors.modules.len() == 7
+            && snap.content_scope() != CloudContentScope::Locked
+            && snap.content_scope() == previous_scope
+        {
+            anyhow::bail!("全部云服务同步失败：{}", errors.modules.join("；"));
         }
         Ok(snap)
+    }
+
+    /// 查找设备与缩略图都可能晚于正文返回。即使共享状态已切回普通模式，也必须复核原请求。
+    pub(super) fn validate_snapshot(&self, snap: &mut CloudSnapshot) -> bool {
+        let keys = self.checked_keys();
+        if !snap.sync_errors.e2ee_modules.is_empty()
+            || keys.as_ref().is_err_and(|e| cloud_e2ee_notice(e).is_some())
+        {
+            snap.lock_content();
+            return false;
+        }
+        let Ok(keys) = keys else {
+            snap.e2ee_enabled |= self.request_protected();
+            snap.authorization_id = None;
+            snap.clear_content();
+            return false;
+        };
+        snap.e2ee_enabled |= keys.is_some();
+        snap.authorization_id = keys.map(|k| k.authorization_id);
+        true
     }
 }
 
