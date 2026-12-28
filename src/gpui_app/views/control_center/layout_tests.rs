@@ -748,41 +748,37 @@ async fn interconnect_network_modes_advanced_switches_and_diagnostics_shortcut(
     });
     cx.run_until_parked();
 
-    let concurrent = cx.debug_bounds("settings-wifi-mode-concurrent").unwrap();
-    let lan_only = cx.debug_bounds("settings-wifi-mode-lan-only").unwrap();
-    let allow_switch = cx.debug_bounds("settings-wifi-mode-allow-switch").unwrap();
-    assert!(concurrent.top() >= header.bottom());
-    assert!(concurrent.bottom() <= lan_only.top());
-    assert!(lan_only.bottom() <= allow_switch.top());
-    assert!(allow_switch.bottom() <= panel.bottom());
+    let onehop = cx.debug_bounds("ctrl-wifi-onehop").unwrap();
+    assert!(onehop.top() >= header.bottom());
+    assert!(onehop.bottom() <= panel.bottom());
 
-    click("settings-wifi-mode-lan-only", cx);
+    // 开启「一碰妙享」会启用 AllowSwitch 并在底层固定同网优先局域网。
+    click("ctrl-wifi-onehop", cx);
     cx.condition(&view, |view, _| {
         !view.setting_in_progress && view.pending_settings.is_empty()
     })
     .await;
     cx.run_until_parked();
-    assert_eq!(
-        view.read_with(cx, |view, cx| view.snapshot(cx).device_profile.wifi_direct_mode),
-        WifiDirectMode::LanOnly
-    );
+    view.read_with(cx, |view, cx| {
+        let profile = view.snapshot(cx).device_profile;
+        assert_eq!(profile.wifi_direct_mode, WifiDirectMode::AllowSwitch);
+        assert!(profile.network_advanced.prefer_lan_when_concurrent);
+        assert!(!profile.preferences.prevent_wifi_switch);
+    });
 
-    click("settings-wifi-mode-allow-switch", cx);
+    // 关闭「一碰妙享」退回仅局域网，不切换主 Wi-Fi。
+    click("ctrl-wifi-onehop", cx);
     cx.condition(&view, |view, _| {
         !view.setting_in_progress && view.pending_settings.is_empty()
     })
     .await;
     cx.run_until_parked();
-    assert_eq!(
-        view.read_with(cx, |view, cx| view.snapshot(cx).device_profile.wifi_direct_mode),
-        WifiDirectMode::AllowSwitch
-    );
-
-    click("settings-wifi-mode-concurrent", cx);
-    cx.condition(&view, |view, _| {
-        !view.setting_in_progress && view.pending_settings.is_empty()
-    }).await;
-    cx.run_until_parked();
+    view.read_with(cx, |view, cx| {
+        let profile = view.snapshot(cx).device_profile;
+        assert_eq!(profile.wifi_direct_mode, WifiDirectMode::LanOnly);
+        assert!(profile.network_advanced.prefer_lan_when_concurrent);
+        assert!(profile.preferences.prevent_wifi_switch);
+    });
 
     // 再继续向下滚动到「高级网络设置」卡片与诊断跳转入口可见。
     cx.simulate_event(ScrollEvent {
@@ -812,18 +808,6 @@ async fn interconnect_network_modes_advanced_switches_and_diagnostics_shortcut(
     assert!(adaptive.top() >= header.bottom());
     assert!(mirror.bottom() <= diag_entry.top());
     assert!(diag_entry.bottom() <= panel.bottom());
-
-    click("ctrl-prefer-lan-concurrent", cx);
-    cx.condition(&view, |view, _| {
-        !view.setting_in_progress && view.pending_settings.is_empty()
-    }).await;
-    cx.run_until_parked();
-    view.read_with(cx, |view, cx| {
-        let profile = view.snapshot(cx).device_profile;
-        assert!(!profile.network_advanced.prefer_lan_when_concurrent);
-        assert_eq!(profile.wifi_direct_mode, WifiDirectMode::ConcurrentOnly);
-        assert!(profile.preferences.prevent_wifi_switch);
-    });
 
     click("ctrl-adaptive-rate-limit", cx);
     click("ctrl-prioritize-mirror", cx);
