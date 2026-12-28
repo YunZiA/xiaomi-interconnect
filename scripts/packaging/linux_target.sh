@@ -35,11 +35,18 @@ configure_linux_target() {
     return 2
   fi
 
-  case "$ARCH" in
-    amd64) APPIMAGE_ARCH=x86_64; ELF_MACHINE=X86-64 ;;
-    arm64) APPIMAGE_ARCH=aarch64; ELF_MACHINE=AArch64 ;;
-    loong64) APPIMAGE_ARCH=; ELF_MACHINE=LoongArch ;;
-    riscv64) APPIMAGE_ARCH=; ELF_MACHINE=RISC-V ;;
+  configure_linux_arch "$ARCH"
+}
+
+# 原生和交叉打包共用同一组 DEB、RPM 与 ELF 架构名。
+# shellcheck disable=SC2034
+configure_linux_arch() {
+  case "$1" in
+    amd64) RPM_ARCH=x86_64; APPIMAGE_ARCH=x86_64; ELF_MACHINE=X86-64 ;;
+    arm64) RPM_ARCH=aarch64; APPIMAGE_ARCH=aarch64; ELF_MACHINE=AArch64 ;;
+    loong64) RPM_ARCH=loongarch64; APPIMAGE_ARCH=; ELF_MACHINE=LoongArch ;;
+    riscv64) RPM_ARCH=riscv64; APPIMAGE_ARCH=; ELF_MACHINE=RISC-V ;;
+    *) echo "不支持的 Linux 架构: $1" >&2; return 1 ;;
   esac
 }
 

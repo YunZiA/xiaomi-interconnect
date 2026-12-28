@@ -181,16 +181,6 @@ jobs:
           chmod +x scripts/package_release.sh
           ./scripts/package_release.sh
 
-      - name: Upload Linux tar.gz artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: linux-tarball
-          path: |
-            dist/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-linux-amd64.tar.gz
-            dist/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-linux-amd64.sha256
-          if-no-files-found: error
-          retention-days: 3
-
       - name: Upload Linux DEB artifact
         uses: actions/upload-artifact@v7
         with:
@@ -208,7 +198,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 3
 
-      - name: Cross compile Linux packages
+      - name: Cross compile Linux packages and build RPMs for all architectures
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
@@ -229,7 +219,7 @@ jobs:
           export DEBIAN_FRONTEND=noninteractive
           apt-get update
           apt-get install -y --no-install-recommends \
-            build-essential ca-certificates curl file git pkg-config libfuse2t64 mmdebstrap \
+            build-essential ca-certificates curl file git pkg-config libfuse2t64 mmdebstrap rpm rpm2cpio cpio \
             gcc-aarch64-linux-gnu gcc-loongarch64-linux-gnu gcc-riscv64-linux-gnu
           git config --global --add safe.directory /src
           mkdir -p /opt/sysroots
@@ -281,11 +271,42 @@ jobs:
               fi
             )
           done
+          # 在同一容器内打包全部架构，自托管宿主无需安装 RPM 工具链。
+          bash scripts/packaging/package_rpm.sh "/src/dist/xiaomi-interconnect-${RELEASE_VERSION}-linux-amd64.deb" "$DIST_DIR"
+          for deb in "$DIST_DIR"/*.deb; do
+            bash scripts/packaging/package_rpm.sh "$deb"
+          done
           shopt -s nullglob
-          for artifact in "$DIST_DIR"/*.tar.gz "$DIST_DIR"/*.deb "$DIST_DIR"/*.AppImage "$DIST_DIR"/*.sha256; do
+          for artifact in "$DIST_DIR"/*.tar.gz "$DIST_DIR"/*.deb "$DIST_DIR"/*.rpm "$DIST_DIR"/*.AppImage "$DIST_DIR"/*.sha256; do
             install -p -o "$ARTIFACT_UID" -g "$ARTIFACT_GID" -m "$(stat -c '%a' "$artifact")" "$artifact" /out/
           done
           BASH
+
+          cd dist
+          mv "cross/xiaomi-interconnect-${RELEASE_VERSION}-linux-amd64.rpm" .
+          for dir in . cross; do
+            (cd "$dir" && for rpm in xiaomi-interconnect-"$RELEASE_VERSION"-linux-*.rpm; do
+              sha256sum "$rpm" >> "${rpm%.rpm}.sha256"
+            done)
+          done
+
+      - name: Upload Linux tar.gz artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-tarball
+          path: |
+            dist/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-linux-amd64.tar.gz
+            dist/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-linux-amd64.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload Linux RPM artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-rpm
+          path: dist/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-linux-amd64.rpm
+          if-no-files-found: error
+          retention-days: 3
 
       - name: Upload Linux cross artifacts
         uses: actions/upload-artifact@v7
@@ -294,6 +315,7 @@ jobs:
           path: |
             dist/cross/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-linux-*.tar.gz
             dist/cross/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-linux-*.deb
+            dist/cross/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-linux-*.rpm
             dist/cross/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-linux-arm64.AppImage
             dist/cross/xiaomi-interconnect-${{ needs.prepare.outputs.release_version }}-linux-*.sha256
           if-no-files-found: error
@@ -441,6 +463,12 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: linux-deb
+          path: release-assets
+
+      - name: Download Linux RPM artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-rpm
           path: release-assets
 
       - name: Download Linux AppImage artifact
@@ -611,8 +639,9 @@ jobs:
               "### 安装包说明",
               f"- **Linux AppImage**：`xiaomi-interconnect-{release_version}-linux-amd64.AppImage`（单文件免安装，赋予执行权限直接运行）",
               f"- **Debian / Ubuntu**：`xiaomi-interconnect-{release_version}-linux-amd64.deb`（`sudo dpkg -i` 系统级安装）",
+              f"- **Fedora**：`xiaomi-interconnect-{release_version}-linux-amd64.rpm`（`sudo dnf install ./文件名.rpm` 安装或升级）",
               f"- **Linux 便携归档**：`xiaomi-interconnect-{release_version}-linux-amd64.tar.gz`（含 `install.sh` 单用户安装脚本）",
-              "- **Linux ARM64、LoongArch64 和 RISC-V 64** 提供后缀分别为 `linux-arm64`、`linux-loong64` 和 `linux-riscv64` 的 `.tar.gz` 和 `.deb`。ARM64 的 AppImage 以本次发布附件为准。",
+              "- **Linux ARM64、LoongArch64 和 RISC-V 64** 提供后缀分别为 `linux-arm64`、`linux-loong64` 和 `linux-riscv64` 的 `.tar.gz`、`.deb` 和 `.rpm`。ARM64 的 AppImage 以本次发布附件为准。",
               f"- **Windows x64**：`xiaomi-interconnect-{release_version}-windows-x64.zip`（解压后直接运行 `xiaomi_interconnect.exe`）",
               f"- **macOS Apple Silicon (M 系列)**：`xiaomi-interconnect-{release_version}-macos-arm64.dmg` / `.zip`（拖入「应用程序」后运行；未公证版本首次打开如遇提示请在系统设置「隐私与安全性」中放行）",
               f"- **macOS Intel**：`xiaomi-interconnect-{release_version}-macos-x86_64.dmg` / `.zip`",
@@ -664,13 +693,17 @@ jobs:
               ("-linux-amd64.AppImage", "linux-amd64", "appimage"),
               ("-linux-amd64.tar.gz", "linux-amd64", "tar.gz"),
               ("-linux-amd64.deb", "linux-amd64", "deb"),
+              ("-linux-amd64.rpm", "linux-amd64", "rpm"),
               ("-linux-arm64.AppImage", "linux-arm64", "appimage"),
               ("-linux-arm64.tar.gz", "linux-arm64", "tar.gz"),
               ("-linux-arm64.deb", "linux-arm64", "deb"),
+              ("-linux-arm64.rpm", "linux-arm64", "rpm"),
               ("-linux-loong64.tar.gz", "linux-loong64", "tar.gz"),
               ("-linux-loong64.deb", "linux-loong64", "deb"),
+              ("-linux-loong64.rpm", "linux-loong64", "rpm"),
               ("-linux-riscv64.tar.gz", "linux-riscv64", "tar.gz"),
               ("-linux-riscv64.deb", "linux-riscv64", "deb"),
+              ("-linux-riscv64.rpm", "linux-riscv64", "rpm"),
           ]
 
           assets = []
@@ -704,14 +737,14 @@ jobs:
                   "size": file_path.stat().st_size,
               })
 
-          required_platforms = {"linux-amd64", "windows-x64", "macos-arm64", "macos-x86_64"}
+          required_platforms = {"windows-x64", "macos-arm64", "macos-x86_64"}
           missing = sorted(required_platforms - {item["platform"] for item in assets})
-          # 交叉构建的两种必需格式对应不同安装方式，不能用可选的 AppImage 补位。
+          # 每个 Linux 架构都必须提供两种系统安装包和便携归档，AppImage 可选。
           available = {(item["platform"], item["kind"]) for item in assets}
           missing.extend(
               f"{platform}.{kind}"
-              for platform in ("linux-arm64", "linux-loong64", "linux-riscv64")
-              for kind in ("deb", "tar.gz")
+              for platform in ("linux-amd64", "linux-arm64", "linux-loong64", "linux-riscv64")
+              for kind in ("deb", "rpm", "tar.gz")
               if (platform, kind) not in available
           )
           if missing:

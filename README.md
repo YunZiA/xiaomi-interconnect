@@ -51,8 +51,8 @@
 | :--- | :--- | :--- |
 | **macOS** (13.0+) | Apple Silicon：`*-macos-arm64.dmg`<br>Intel：`*-macos-x86_64.dmg` | 打开 `.dmg` 将 `XiaomiInterconnect.app` 拖入「应用程序（`/Applications`）」。社区未公证构建首次打开若遇系统拦截，请在「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端执行下方放行命令。 |
 | **Windows** (10/11 x64) | `*-windows-x64.zip` | 解压后直接运行单文件 `xiaomi_interconnect.exe`（资源已内嵌，免安装）。首次运行如弹出 Windows 防火墙提示，请勾选允许**专用网络**通信。 |
-| **Linux** (x64) | 便携推荐：`*-linux-amd64.AppImage`<br>Debian / Ubuntu：`*-linux-amd64.deb`<br>通用归档：`*-linux-amd64.tar.gz` | AppImage 赋予执行权限即可直接运行；`.deb` 支持系统级安装；`.tar.gz` 内置单用户 `install.sh`（自动配置桌面入口与开机自启）。 |
-| **Linux** (ARM64 / AArch64) | Debian / Ubuntu 用 `*-linux-arm64.deb`<br>通用归档 `*-linux-arm64.tar.gz`<br>便携版 `*-linux-arm64.AppImage`（如有） | 适用于 64 位 ARM Linux 桌面。若所选版本没有 ARM64 附件，可[从源码原生打包](#开发者与源码构建)。 |
+| **Linux** (x64) | 便携推荐：`*-linux-amd64.AppImage`<br>Debian / Ubuntu：`*-linux-amd64.deb`<br>Fedora：`*-linux-amd64.rpm`<br>通用归档：`*-linux-amd64.tar.gz` | AppImage 赋予执行权限即可直接运行；`.deb` 和 `.rpm` 支持系统级安装；`.tar.gz` 内置单用户 `install.sh`（自动配置桌面入口与开机自启）。 |
+| **Linux** (ARM64 / AArch64) | Debian / Ubuntu 用 `*-linux-arm64.deb`<br>Fedora 用 `*-linux-arm64.rpm`<br>通用归档 `*-linux-arm64.tar.gz`<br>便携版 `*-linux-arm64.AppImage`（如有） | 适用于 64 位 ARM Linux 桌面。若所选版本没有 ARM64 附件，可[从源码原生打包](#开发者与源码构建)。 |
 
 Linux 可用 `uname -m` 查看架构。`aarch64` 或 `arm64` 选 `linux-arm64`，`x86_64` 选 `linux-amd64`。32 位 ARM 系统（如 `armv7l`）无法使用 ARM64 包。
 
@@ -72,6 +72,11 @@ xattr -cr /Applications/XiaomiInterconnect.app
 ```bash
 # Debian / Ubuntu 系统级安装，交由 apt 解析依赖
 sudo apt install ./xiaomi-interconnect-*-linux-arm64.deb
+```
+
+```bash
+# Fedora 系统级安装或升级（请从 Releases 下载新版 RPM，应用内更新目前会选择 DEB）
+sudo dnf install ./xiaomi-interconnect-*-linux-arm64.rpm
 ```
 
 ```bash

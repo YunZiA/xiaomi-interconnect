@@ -61,6 +61,15 @@ rustup default stable
   - `dist/xiaomi-interconnect-*.deb` 用于系统级安装。在 `dist/` 中选择与本机架构匹配的文件，用 `sudo apt install ./文件名.deb` 安装。
   - `dist/xiaomi-interconnect-*.tar.gz`：解压后执行 `./install.sh`（单用户安装至 `~/.local/opt/xiaomi-interconnect`），卸载执行 `~/.local/opt/xiaomi-interconnect/uninstall.sh`。
 
+### Linux RPM 打包
+
+Release 工作流在 Debian 容器中复用 `amd64`、`arm64`、`loong64` 和 `riscv64` 的 DEB 安装目录生成 RPM，并将校验值写入各架构的 `.sha256` 和发布页的 `SHA256SUMS.txt`。本地完成 Linux 打包后，可在 Debian / Ubuntu 上执行以下命令，RPM 默认输出到 DEB 所在目录。
+
+```bash
+sudo apt install rpm rpm2cpio cpio
+bash scripts/packaging/package_rpm.sh dist/xiaomi-interconnect-*-linux-amd64.deb
+```
+
 ### Linux ARM64 交叉打包
 
 在 x86_64 Linux 上，先按 [Release 工作流的 Linux 交叉构建步骤](../.github/workflows/release.yml) 准备 `gcc-aarch64-linux-gnu`、对应的 binutils 和包含 ARM64 开发库的 Debian 目标根目录。交叉工具链和目标库都要配置，单独添加 Rust 目标不足以链接桌面依赖。
