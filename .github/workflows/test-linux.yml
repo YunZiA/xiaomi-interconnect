@@ -1,0 +1,19 @@
+name: Test Linux packages
+
+on:
+  push:
+    branches: [test/linux-package-2abd3ff]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    uses: ./.github/workflows/package.yml
+    with:
+      linux: true
+      windows: false
+      macos: false
+      # 留空时由 Package 生成与手动运行相同的测试版本和构建标识。
+      release_version: ''
+      build_id: ''
