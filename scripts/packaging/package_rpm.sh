@@ -28,6 +28,7 @@ rpm_file="$work/RPMS/$name.rpm"
 [[ $(rpm -qp --qf '%{ARCH} %{VERSION}' "$rpm_file") == "$RPM_ARCH $version" ]]
 mkdir "$work/check"
 (cd "$work/check" && rpm2cpio "$rpm_file" | cpio -idm --quiet)
+test -f "$work/check/opt/xiaomi-interconnect/data/installed-by-rpm"
 for program in xiaomi_interconnect xiaomi-p2p-client; do
   path="opt/xiaomi-interconnect/$program"
   binary="$work/check/$path"

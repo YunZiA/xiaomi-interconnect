@@ -75,7 +75,7 @@ sudo apt install ./xiaomi-interconnect-*-linux-arm64.deb
 ```
 
 ```bash
-# Fedora 系统级安装或升级（请从 Releases 下载新版 RPM，应用内更新目前会选择 DEB）
+# Fedora 系统级安装或升级。通过 RPM 安装后，应用内更新会下载同架构的 RPM。
 sudo dnf install ./xiaomi-interconnect-*-linux-arm64.rpm
 ```
 

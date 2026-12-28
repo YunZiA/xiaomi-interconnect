@@ -8,21 +8,21 @@ for host in arm64 aarch64 amd64 x86_64; do
   [[ ${#TARGET_ARGS[@]} -eq 0 && -z "$TARGET_SUBDIR" && "$STRIP_TOOL" == strip ]]
   [[ "$APPIMAGE_TOOL_ARCH" == "$APPIMAGE_ARCH" ]]
   case "$host" in
-    arm64|aarch64) [[ "$ARCH" == arm64 && "$APPIMAGE_ARCH" == aarch64 && "$ELF_MACHINE" == AArch64 ]] ;;
-    amd64|x86_64) [[ "$ARCH" == amd64 && "$APPIMAGE_ARCH" == x86_64 && "$ELF_MACHINE" == X86-64 ]] ;;
+    arm64|aarch64) [[ "$ARCH" == arm64 && "$RPM_ARCH" == aarch64 && "$APPIMAGE_ARCH" == aarch64 && "$ELF_MACHINE" == AArch64 ]] ;;
+    amd64|x86_64) [[ "$ARCH" == amd64 && "$RPM_ARCH" == x86_64 && "$APPIMAGE_ARCH" == x86_64 && "$ELF_MACHINE" == X86-64 ]] ;;
   esac
 done
 
 target=aarch64-unknown-linux-gnu
 configure_linux_target amd64 --target "$target"
-[[ "$ARCH" == arm64 && "$STRIP_TOOL" == aarch64-linux-gnu-strip ]]
+[[ "$ARCH" == arm64 && "$RPM_ARCH" == aarch64 && "$STRIP_TOOL" == aarch64-linux-gnu-strip ]]
 [[ "$APPIMAGE_TOOL_ARCH" == x86_64 && "$APPIMAGE_ARCH" == aarch64 ]]
 [[ "${TARGET_ARGS[*]}" == "--locked --target $target" && "$TARGET_SUBDIR" == "/$target" ]]
 
 configure_linux_target amd64 --target loongarch64-unknown-linux-gnu
-[[ "$ARCH" == loong64 && -z "$APPIMAGE_ARCH" && "$STRIP_TOOL" == loongarch64-linux-gnu-strip ]]
+[[ "$ARCH" == loong64 && "$RPM_ARCH" == loongarch64 && -z "$APPIMAGE_ARCH" && "$STRIP_TOOL" == loongarch64-linux-gnu-strip ]]
 configure_linux_target amd64 --target riscv64gc-unknown-linux-gnu
-[[ "$ARCH" == riscv64 && -z "$APPIMAGE_ARCH" && "$STRIP_TOOL" == riscv64-linux-gnu-strip ]]
+[[ "$ARCH" == riscv64 && "$RPM_ARCH" == riscv64 && -z "$APPIMAGE_ARCH" && "$STRIP_TOOL" == riscv64-linux-gnu-strip ]]
 
 if configure_linux_target armv7l 2>/dev/null || configure_linux_target amd64 --target unknown 2>/dev/null; then
   echo "不支持的宿主或目标架构应当报错" >&2

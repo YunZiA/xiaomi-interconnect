@@ -21,6 +21,8 @@ Recommends: NetworkManager, wpa_supplicant, iw, iproute, polkit
 # 只复用系统安装目录、命令入口和桌面资源，排除 UFW 配置及单用户安装说明。
 mkdir -p "%{buildroot}/usr/share"
 cp -a "$PACKAGE_ROOT/opt" "%{buildroot}/"
+# DEB 与 RPM 共用安装目录和二进制，更新器按包内标记选择原安装格式。
+touch "%{buildroot}/opt/%{name}/data/installed-by-rpm"
 cp -a "$PACKAGE_ROOT/usr/bin" "%{buildroot}/usr/"
 cp -a "$PACKAGE_ROOT/usr/share/applications" "$PACKAGE_ROOT/usr/share/icons" "%{buildroot}/usr/share/"
 install -Dm644 "$LICENSE_FILE" "%{buildroot}/usr/share/licenses/%{name}/LICENSE"

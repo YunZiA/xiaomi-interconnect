@@ -77,10 +77,12 @@ rustup default stable
 
 自托管 Linux 运行器负责生成 amd64 的 DEB、tar.gz 和可选的 AppImage，无需安装 Docker。GitHub 托管运行器从 `linux-deb` 生成 `linux-rpm`（含 `.rpm.sha256`）。ARM64、LoongArch64 和 RISC-V 64 分别交叉构建并上传到 `linux-cross-arm64`、`linux-cross-loong64` 和 `linux-cross-riscv64`，各自的 `.sha256` 包含 RPM 校验值。Release 汇总全部安装包到 `SHA256SUMS.txt`。
 
+RPM 与 DEB 使用相同的二进制和安装目录。只有 RPM 在安装目录内附带 `data/installed-by-rpm` 标记。应用内更新据此下载同架构的 RPM，校验后交给系统打开，也可复制 `dnf` 安装命令。缺少对应 RPM 时不会回退到 DEB。
+
 本地完成 Linux 打包后，可在 Debian / Ubuntu 上执行以下命令，RPM 默认输出到 DEB 所在目录。
 
 ```bash
-sudo apt install rpm rpm2cpio cpio
+sudo apt install rpm rpm2cpio cpio binutils
 bash scripts/packaging/package_rpm.sh dist/xiaomi-interconnect-*-linux-amd64.deb
 ```
 
