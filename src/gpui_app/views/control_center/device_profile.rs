@@ -251,18 +251,25 @@ impl ControlCenterModal {
                 })))
     }
 
-    fn change_wifi_direct_mode(&mut self, direct_mode: WifiDirectMode, cx: &mut Context<Self>) {
+    fn change_onehop_direct(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let profile = self.snapshot(cx).device_profile;
-        if profile.wifi_direct_mode == direct_mode {
+        let direct_mode = if enabled {
+            WifiDirectMode::AllowSwitch
+        } else {
+            WifiDirectMode::LanOnly
+        };
+        let mut advanced = profile.network_advanced;
+        advanced.prefer_lan_when_concurrent = true;
+        if profile.wifi_direct_mode == direct_mode && profile.network_advanced == advanced {
             return;
         }
         self.update_setting(
             |snapshot| {
                 snapshot.device_profile.wifi_direct_mode = direct_mode;
-                snapshot.device_profile.preferences.allow_cross_network =
-                    direct_mode != WifiDirectMode::LanOnly;
-                snapshot.device_profile.preferences.prevent_wifi_switch =
-                    direct_mode != WifiDirectMode::AllowSwitch;
+                snapshot.device_profile.network_advanced = advanced;
+                snapshot.device_profile.preferences.prefer_lan = true;
+                snapshot.device_profile.preferences.allow_cross_network = enabled;
+                snapshot.device_profile.preferences.prevent_wifi_switch = !enabled;
                 snapshot.device_profile.confirm_network_switch = false;
                 snapshot.p2p.wifi_direct_mode = direct_mode;
             },
@@ -270,10 +277,17 @@ impl ControlCenterModal {
                 client
                     .settings()
                     .set_wifi_direct_mode(profile.mode, direct_mode)
+                    .await?;
+                client
+                    .settings()
+                    .set_network_advanced_settings(profile.mode, advanced)
                     .await
             },
             None,
-            crate::i18n::tr("保存网络连接模式失败", "Failed to save network mode"),
+            crate::i18n::tr(
+                "保存一碰妙享设置失败",
+                "Failed to save One-Hop Direct setting",
+            ),
             cx,
         );
     }
@@ -319,135 +333,24 @@ impl ControlCenterModal {
         let show_macbook_lan_hint =
             state.mode == DeviceMode::XiaomiPad && current_mode != WifiDirectMode::AllowSwitch;
 
-        let mode_options = [
-            (
-                WifiDirectMode::ConcurrentOnly,
-                "ctrl-wifi-mode-concurrent",
-                "settings-wifi-mode-concurrent",
-                crate::i18n::tr("智能连接（推荐）", "Smart Connect (Recommended)"),
-                crate::i18n::tr(
-                    "保持当前 Wi-Fi，支持时可并发直连，也可使用局域网或蓝牙传输",
-                    "Stay on Wi-Fi. Use a direct connection when supported, or transfer over LAN or Bluetooth.",
-                ),
-            ),
-            (
-                WifiDirectMode::LanOnly,
-                "ctrl-wifi-mode-lan-only",
-                "settings-wifi-mode-lan-only",
-                crate::i18n::tr("仅使用局域网", "LAN Only"),
-                crate::i18n::tr(
-                    "仅使用现有局域网传输，不建立 Wi-Fi Direct 也不回退蓝牙互传；剪贴板与响铃照常",
-                    "Transfer over existing LAN only; disable Wi-Fi Direct and Bluetooth fallback for file transfer",
-                ),
-            ),
-            (
-                WifiDirectMode::AllowSwitch,
-                "ctrl-wifi-mode-allow-switch",
-                "settings-wifi-mode-allow-switch",
-                crate::i18n::tr("允许切换网络", "Allow Network Switch"),
-                crate::i18n::tr(
-                    "局域网与并发直连均不可用时，允许临时切入手机直连网络并在结束后尝试恢复原网",
-                    "Temporarily join phone Wi-Fi Direct when LAN and concurrent direct are unavailable, then restore Wi-Fi",
-                ),
-            ),
-        ];
-
-        let mut mode_card = card(palette);
-        for (idx, (mode, row_id, selector, title, subtitle)) in mode_options.into_iter().enumerate()
-        {
-            let selected = current_mode == mode;
-            let is_last = idx == 2;
-            mode_card = mode_card.child(
-                div()
-                    .id(row_id)
-                    .debug_selector(move || selector.into())
-                    .w_full()
-                    .py_2p5()
-                    .flex()
-                    .items_start()
-                    .gap_3()
-                    .when(!is_last, |row| {
-                        row.border_b_1().border_color(palette.surface_hover)
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.change_wifi_direct_mode(mode, cx);
-                    }))
-                    .child(
-                        div()
-                            .mt(px(3.0))
-                            .size(px(16.0))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(if selected {
-                                palette.accent
-                            } else {
-                                palette.border
-                            })
-                            .bg(if selected {
-                                palette.accent_bg
-                            } else {
-                                palette.surface
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(selected, |dot| {
-                                dot.child(div().size(px(8.0)).rounded_full().bg(palette.accent))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_size(px(FONT_BODY_LG))
-                                    .font_weight(if selected {
-                                        gpui::FontWeight::MEDIUM
-                                    } else {
-                                        gpui::FontWeight::NORMAL
-                                    })
-                                    .text_color(if selected {
-                                        palette.accent
-                                    } else {
-                                        palette.text_primary
-                                    })
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(FONT_CAPTION))
-                                    .text_color(palette.text_secondary)
-                                    .child(subtitle),
-                            ),
-                    ),
-            );
-        }
+        let onehop_enabled = current_mode == WifiDirectMode::AllowSwitch;
+        let mode_card = card(palette).child(ui_switch_row_enabled(
+            "ctrl-wifi-onehop",
+            crate::i18n::tr("一碰妙享", "One-Hop Direct"),
+            Some(crate::i18n::tr(
+                "开启后自动启用跨网与 NFC 直连，会使用 P2P 协议，使用途中可能会短暂切换网络（需要无线网卡支持）",
+                "Enables P2P fallback for cross-network and NFC transfers; may briefly switch Wi-Fi (requires Wi-Fi adapter).",
+            )),
+            onehop_enabled,
+            true,
+            false,
+            palette,
+            cx.listener(move |this, _, _, cx| {
+                this.change_onehop_direct(!onehop_enabled, cx);
+            }),
+        ));
 
         let advanced_card = card(palette)
-            .child(ui_switch_row_enabled(
-                "ctrl-prefer-lan-concurrent",
-                crate::i18n::tr("同网始终优先局域网", "Prefer LAN on Same Network"),
-                Some(crate::i18n::tr(
-                    "关闭后，同网发送文件时优先尝试不切换当前 Wi-Fi 的直连",
-                    "When off, try a direct transfer first on the same network without switching Wi-Fi",
-                )),
-                advanced.prefer_lan_when_concurrent,
-                true,
-                false,
-                palette,
-                cx.listener(|this, _, _, cx| {
-                    this.change_network_advanced(
-                        |adv| adv.prefer_lan_when_concurrent = !adv.prefer_lan_when_concurrent,
-                        cx,
-                    );
-                }),
-            ))
             .child(ui_switch_row_enabled(
                 "ctrl-adaptive-rate-limit",
                 crate::i18n::tr("自动调整传输速度", "Adaptive Transfer Speed"),
